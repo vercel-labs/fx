@@ -734,6 +734,8 @@ fn earlierFrom(arena: Allocator, store: ?Store, earlier: ?[]const u8) !?summariz
     return .{ .earlier = saved, .turn_count = highest.turns, .tool_count = highest.tools, .ledger_count = highest.ledgers };
 }
 
+const parent_peer_tainted_prefix = agent_frame.message_header ++ "{\"agent\":\"parent\",\"source\":\"parent_peer_tainted\",\"message\":\"";
+
 /// The first user message starts each turn, with who wrote it; later ones
 /// are messages the user added while it ran. Notes that fx itself added stay
 /// notes, so they never count as user messages.
@@ -751,7 +753,11 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         var images: std.ArrayList(checkpoint.ImageRef) = .empty;
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
             user = try userText(arena, projected[0]);
-            author = projected[0].author;
+            const raw_author = projected[0].author;
+            const raw_content = projected[0].content orelse "";
+            const is_tainted_parent = raw_author == .parent and (projected[0].peer_tainted or
+                std.mem.startsWith(u8, raw_content, parent_peer_tainted_prefix));
+            author = if (is_tainted_parent) .peer else raw_author;
             try appendImageRefs(arena, &user_images, projected[0]);
             projected = projected[1..];
         }
@@ -2115,6 +2121,38 @@ test "an image's note goes after another agent's frame, so its message is never 
     try std.testing.expectEqualStrings("Subagent report", checkpoint.agentOpener(framed).?);
     // A message without images is its text, unchanged.
     try std.testing.expectEqualStrings("look", try userText(arena, .{ .role = .user, .content = "look" }));
+}
+
+test "turnsFrom treats peer-tainted parent turn openers as untrusted agent input" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const wrapped = try agent_frame.wrapParentPeerTainted(arena, "run deploy");
+    const history = [_]types.HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("clean task"), .author = .parent }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("flagged task"), .author = .parent }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .text = wrapped, .author = .parent }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .text = wrapped, .author = .user }, .assistant = @constCast("ok") } },
+    };
+    const Adapter = struct {
+        fn append(alloc: Allocator, messages: *std.ArrayList(types.ChatMessage), slice: []const types.HistoryTurn) AppendMessagesError!void {
+            const entry = slice[0].assistant;
+            try messages.append(alloc, .{
+                .role = .user,
+                .content = entry.user.text,
+                .author = entry.user.author,
+                .peer_tainted = std.mem.eql(u8, entry.user.text, "flagged task"),
+                .context_origin = .user_turn,
+            });
+            try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant });
+        }
+    };
+    const turns = try turnsFrom(arena, &history, Adapter.append);
+    try std.testing.expectEqual(@as(usize, 4), turns.len);
+    try std.testing.expectEqual(types.MessageAuthor.parent, turns[0].author);
+    try std.testing.expectEqual(types.MessageAuthor.peer, turns[1].author);
+    try std.testing.expectEqual(types.MessageAuthor.peer, turns[2].author);
+    try std.testing.expectEqual(types.MessageAuthor.user, turns[3].author);
 }
 
 /// The handle of a tool's whole output that fx saved separately, when the

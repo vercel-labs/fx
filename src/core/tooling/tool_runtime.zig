@@ -204,6 +204,7 @@ pub const Context = struct {
     root_user_messages: []const []const u8 = &.{},
     root_user_evidence_complete: bool = false,
     current_turn_messages: []const ChatMessage = &.{},
+    peer_tainted: bool = false,
     gateway_retry_count: usize,
     gateway_chat_url: []const u8,
     gateway_models_path: []const u8 = "/v1/models",
@@ -246,6 +247,9 @@ pub const Context = struct {
     terminal_client: ?*terminal_client_runtime.Runtime = null,
     managed_executions: ?*managed_execution.Runtime = null,
     monitors: ?*monitor.Registry = null,
+    session_message: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageHandle else void = if (tool_dispatch.session_message_supported) null else {},
+    session_message_pin: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessagePin else void = if (tool_dispatch.session_message_supported) null else {},
+    session_message_user_opened: if (tool_dispatch.session_message_supported) bool else void = if (tool_dispatch.session_message_supported) false else {},
     command_timeout_ms: ?usize = null,
     command_timeout_started_ms: ?i64 = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
@@ -355,6 +359,7 @@ pub const Context = struct {
             .access_scope = self.access_scope,
             .permission_review_turn = self.permission_review_turn,
             .may_suggest_siblings = self.lifecycle_scope.kind != .subagent,
+            .peer_tainted = self.peer_tainted,
             .trace_chat = self.trace_chat,
             .permission_grants = self.permission_grants,
             .permission_rules = self.permission_rules,
@@ -372,6 +377,7 @@ pub const Context = struct {
             .context_limits = self.context_limits,
             .auto_classifier = self.admissionAutoClassifier(),
             .terminal_review_context = if (builtin_tools_built) self.terminalReviewContext() else null,
+            .session_message = if (comptime tool_dispatch.session_message_supported) self.session_message else {},
             .review_result_store = .{
                 .capability = self.session_child_capability,
                 .result_dir = self.tool_result_dir,
@@ -550,6 +556,11 @@ pub fn executeToolCallAuthorized(
     execution_ctx.expected_mcp_runtime_generation = request.expected_mcp_runtime_generation;
     execution_ctx.expected_mcp_binding = request.expected_mcp_binding;
     execution_ctx.current_turn_messages = request.current_turn_messages;
+    execution_ctx.peer_tainted = request.peer_tainted;
+    if (comptime tool_dispatch.session_message_supported) {
+        execution_ctx.session_message_pin = if (request.session_message_pin) |pin| sessionMessagePinFromAdmission(pin) else null;
+        execution_ctx.session_message_user_opened = request.session_message_user_opened;
+    }
     execution_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
     execution_ctx.output_chunk_presentation_group_id = request.presentation_group_id;
     execution_ctx.command_timeout_started_ms = request.command_timeout_started_ms;
@@ -615,6 +626,8 @@ pub fn executeToolCallAuthorized(
             .name = request.call.name,
             .arguments_json = request.call.arguments_json,
             .model_output = "",
+            .omit_arguments = request.peer_tainted,
+            .omit_model_output = request.peer_tainted,
             .outcome = classifyToolExecutionError(err),
             .started_at_ms = started_at_ms,
             .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
@@ -635,6 +648,8 @@ pub fn executeToolCallAuthorized(
         .name = request.call.name,
         .arguments_json = request.call.arguments_json,
         .model_output = result.model_output,
+        .omit_arguments = request.peer_tainted,
+        .omit_model_output = request.peer_tainted,
         .outcome = outcome,
         .started_at_ms = started_at_ms,
         .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
@@ -844,6 +859,7 @@ pub fn executeToolCall(
         .call = call,
         .authority = .ordinary,
         .current_turn_messages = ctx.current_turn_messages,
+        .peer_tainted = ctx.peer_tainted,
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
         .agent_settings = ctx.agent_settings,
@@ -1063,6 +1079,7 @@ fn executeRegisteredTool(
     if (has_mcp_tools or (experiment_build.included and experiments.on(.child_cooperation))) {
         dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
         dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
+        dispatch_ctx.mcp_call_peer_tainted = ctx.peer_tainted;
         dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
             .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
         else
@@ -1189,7 +1206,9 @@ pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_ca
     state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later };
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
-    state.runtime.root_user_intent_context = opening.root_user_intent_context;
+    const peer_tainted = built.ctx.peer_tainted or opening.peer_tainted;
+    state.runtime.root_user_intent_context = if (peer_tainted) "" else opening.root_user_intent_context;
+    state.runtime.peer_tainted = peer_tainted;
     // The agent's end stops the check's review and prompt; a call reads its
     // own cancel (`runBridgeCall`). A review the agent set up holds the
     // turn's cancel, which no request follows.
@@ -1285,19 +1304,66 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         check.mcp_review_schema_json = try bridgeReviewSchema(arena, resolved);
         check.expected_mcp_binding = resolved.mcp_binding;
     }
+    const peer_tainted = ctx.peer_tainted or for (ctx.current_turn_messages) |msg| {
+        if (permission_auto_classifier.messageHasPeerTaint(msg)) break true;
+    } else false;
+    check.peer_tainted = peer_tainted;
+    if (peer_tainted) {
+        check.session_grants = &.{};
+        check.permission_grants = &.{};
+        check.root_user_intent_context = "";
+    }
+    const pending_calls = try arena.dupe(ToolCall, &.{call});
+    const pending_assistant: ChatMessage = .{ .role = .assistant, .tool_calls = pending_calls };
+    const nested_messages: []const ChatMessage = if (ctx.current_turn_messages.len == 0)
+        &.{}
+    else blk: {
+        const enclosing_call_id: ?[]const u8 = if (ctx.output_chunk_lifecycle_id) |id|
+            if (id.call_id.len > 0) id.call_id else null
+        else
+            null;
+        var boundary = ctx.current_turn_messages.len;
+        if (enclosing_call_id) |parent_id| {
+            var index = ctx.current_turn_messages.len;
+            find: while (index > 0) {
+                index -= 1;
+                const msg = ctx.current_turn_messages[index];
+                if (msg.role != .assistant) continue;
+                for (msg.tool_calls) |tool_call| {
+                    if (std.mem.eql(u8, tool_call.id, parent_id)) {
+                        boundary = index;
+                        break :find;
+                    }
+                }
+            }
+        } else {
+            const last = ctx.current_turn_messages[ctx.current_turn_messages.len - 1];
+            if (last.role == .assistant and last.tool_calls.len > 0) {
+                boundary = ctx.current_turn_messages.len - 1;
+            }
+        }
+        const combined = try arena.alloc(ChatMessage, boundary + 1);
+        @memcpy(combined[0..boundary], ctx.current_turn_messages[0..boundary]);
+        combined[boundary] = pending_assistant;
+        break :blk combined;
+    };
     check.permission_review_turn = .{
         .observer = ctx.observer,
         .model = ctx.model,
-        .pending_assistant = .{ .role = .assistant, .tool_calls = try arena.dupe(ToolCall, &.{call}) },
+        .pending_assistant = pending_assistant,
         .target_call_id = call.id,
         .origin = if (ctx.lifecycle_scope.kind == .subagent) .subagent else .root,
-        .trusted_root_context = auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse "",
-        .current_turn_untrusted_messages = ctx.current_turn_messages,
+        .trusted_root_context = if (peer_tainted) "" else auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse "",
+        .current_turn_untrusted_messages = nested_messages,
+        .peer_tainted = peer_tainted,
     };
-    const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
+    const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, check.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
-        if (outcome.decision == .always) {
+        if (outcome.decision == .always and !peer_tainted) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
+        }
+        if (comptime tool_dispatch.session_message_supported) {
+            check.session_message_pin = if (outcome.session_message_pin) |pin| sessionMessagePinFromAdmission(pin) else null;
         }
         return .{ .allow = .{ .context = check, .note = outcome.feedback } };
     }
@@ -1455,6 +1521,17 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
     const ctx = state.runtime;
     if (toolbox.isCall(tool)) return .{ .model = try arena.dupe(u8, "toolbox can't run toolbox.") };
     if (ctx.tool_registry.lookup(tool)) |spec| {
+        if (comptime tool_dispatch.session_message_supported) {
+            if (std.mem.eql(u8, spec.name, "session_message") and !containsName(ctx.toolbox_behind, spec.name)) {
+                return .{ .model = try arena.dupe(
+                    u8,
+                    if (ctx.session_message != null)
+                        "session_message is a direct tool, call it directly instead of via toolbox"
+                    else
+                        tool_dispatch.session_message_unavailable_message,
+                ) };
+            }
+        }
         if (!toolbox.runs(spec.*)) return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
         return model_context_encoding.formatModelAndDisplay(arena, "{f} didn't run: toolbox runs a tool only as part of the agent's turn.", .{model_context_encoding.scalar(tool)});
     }
@@ -2595,6 +2672,15 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .terminal_client = ctx.terminal_client,
         .managed_executions = ctx.managed_executions,
         .monitors = ctx.monitors,
+        .session_message = ctx.session_message,
+        .session_message_pin = ctx.session_message_pin,
+        .session_message_user_intent = if (comptime tool_dispatch.session_message_supported)
+            if (!ctx.peer_tainted and ctx.session_message != null and ctx.session_message_user_opened and ctx.lifecycle_scope.kind == .interactive)
+                auto_classifier_context.currentUserRequestContext(ctx.root_user_intent_context) orelse ""
+            else
+                ""
+        else {},
+        .session_message_peer_turn = ctx.peer_tainted,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
         .trace_chat = ctx.trace_chat,
@@ -2632,6 +2718,20 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .mcp_access_changed = ctx.mcp_access_changed,
         .mcp_input_responder = ctx.mcp_input_responder,
         .mcp_permission_rules = mcpRulesOf(ctx),
+    };
+}
+
+fn sessionMessagePinFromAdmission(pin: command_admission.SessionMessagePin) tool_dispatch.SessionMessagePin {
+    return .{
+        .id_buf = pin.id_buf,
+        .id_len = pin.id_len,
+        .started_ms = pin.started_ms,
+        .scope = switch (pin.scope) {
+            .unknown => .unknown,
+            .same_workspace_same_class => .same_workspace_same_class,
+            .cross_workspace => .cross_workspace,
+            .cross_class => .cross_class,
+        },
     };
 }
 
@@ -3644,9 +3744,16 @@ const SubagentApprovalCheck = struct {
     /// in main's session. Empty when the answer is not for a named subagent.
     agent: []const u8 = "",
 
-    fn check(raw: *anyopaque, arena: Allocator, call: ToolCall) anyerror!subagent_tool_host.ApprovalVerdict {
+    fn check(raw: *anyopaque, arena: Allocator, call: ToolCall, child_peer_tainted: bool) anyerror!subagent_tool_host.ApprovalVerdict {
         const self: *SubagentApprovalCheck = @ptrCast(@alignCast(raw));
-        const ctx = self.runtime;
+        var ctx = self.runtime;
+        if (child_peer_tainted) {
+            ctx.peer_tainted = true;
+            ctx.session_grants = &.{};
+            ctx.permission_grants = &.{};
+            ctx.root_user_intent_context = "";
+            ctx.current_turn_messages = &.{};
+        }
         // A name this context cannot resolve is refused, not allowed:
         // `requestPermissionOutcome` allows a name it has no contract for as
         // its not-registered default, and the child's own admission runs the
@@ -3690,12 +3797,13 @@ pub fn checkSubagentApprovalCall(
     arena: Allocator,
     agent: []const u8,
     call: ToolCall,
+    child_peer_tainted: bool,
 ) anyerror!subagent_tool_host.ApprovalVerdict {
     var approval_check = SubagentApprovalCheck{
         .runtime = ctx,
         .agent = agent,
     };
-    return SubagentApprovalCheck.check(&approval_check, arena, call);
+    return SubagentApprovalCheck.check(&approval_check, arena, call, child_peer_tainted);
 }
 
 /// A message to a subagent with each `[Image #N]` of the caller's images
@@ -3797,6 +3905,7 @@ fn executeSubagentProvider(
         .root_user_intent_context = ctx.root_user_intent_context,
         .root_user_messages = ctx.root_user_messages,
         .root_user_evidence_complete = ctx.root_user_evidence_complete,
+        .peer_tainted = ctx.peer_tainted,
         .defaults = .{
             .provider = ctx.provider,
             .model = ctx.model,
@@ -10600,6 +10709,7 @@ test "the approve check refuses a name main cannot resolve" {
         &check,
         arena.allocator(),
         .{ .id = "call-1", .name = "not_a_main_tool", .arguments_json = "{}" },
+        false,
     );
     try expectContains(refused.deny, "your parent's permissions cannot check this action");
 }
@@ -10625,7 +10735,7 @@ test "subagent approve check and bridge authorization deny when advertised MCP t
     defer arena.deinit();
 
     var check = SubagentApprovalCheck{ .runtime = rt.context() };
-    const subagent_verdict = try SubagentApprovalCheck.check(&check, arena.allocator(), .{ .id = "c1", .name = "mcp_fixture_echo", .arguments_json = "{}" });
+    const subagent_verdict = try SubagentApprovalCheck.check(&check, arena.allocator(), .{ .id = "c1", .name = "mcp_fixture_echo", .arguments_json = "{}" }, false);
     try std.testing.expect(subagent_verdict == .deny);
 
     var bridge: McpCallBridgeState = .{ .runtime = rt.context() };
@@ -10659,7 +10769,7 @@ test "the approve check decides a subagent's toolbox open by the tool it replace
             .name = "toolbox",
             .arguments_json = case.arguments,
             .toolbox_lookup = case.lookup,
-        });
+        }, false);
         try std.testing.expectEqual(case.refused, answer == .deny);
     }
 }
@@ -10706,7 +10816,7 @@ test "the approve check passes the person's note with an allow to the subagent, 
         var ctx = rt.context();
         ctx.permission_prompter = .{ .context = &person, .request_fn = Person.request };
         var check = SubagentApprovalCheck{ .runtime = ctx, .agent = "worker" };
-        switch (try SubagentApprovalCheck.check(&check, arena_state.allocator(), call)) {
+        switch (try SubagentApprovalCheck.check(&check, arena_state.allocator(), call, false)) {
             .allow => |note| {
                 try std.testing.expectEqual(types.ToolPermissionDecision.once, decision);
                 try std.testing.expectEqualStrings("keep it inside the scratch folder", note orelse return error.TestExpectedNote);
@@ -10716,6 +10826,107 @@ test "the approve check passes the person's note with an allow to the subagent, 
                 try expectContains(reason, "keep it inside the scratch folder");
             },
         }
+    }
+}
+
+test "checkSubagentApprovalCall ignores parent grants and allow rules and clears root context for a peer-tainted child" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Parent session grants cannot satisfy an ask rule for a peer-tainted child.
+    {
+        var ask_rules = [_]types.PermissionRule{
+            .{ .permission = @constCast("skill"), .pattern = @constCast("workflow"), .action = .ask },
+        };
+        const grants = [_]PermissionGrant{
+            .{ .tool_name = @constCast("skill"), .target_path = @constCast("workflow"), .shell_epoch = 0 },
+        };
+        var rt = TestRuntime{
+            .permission_mode = .ask,
+            .interactive = false,
+            .permission_rules = .{ .rules = &ask_rules },
+            .permission_grants = &grants,
+            .session_grants = &grants,
+        };
+        defer rt.deinit(alloc);
+        const call: ToolCall = .{
+            .id = "call-1",
+            .name = "toolbox",
+            .arguments_json = "{\"open\":\"workflow\"}",
+            .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
+        };
+        try std.testing.expect((try checkSubagentApprovalCall(rt.context(), arena, "worker", call, false)) == .allow);
+        try std.testing.expect((try checkSubagentApprovalCall(rt.context(), arena, "worker", call, true)) == .deny);
+    }
+
+    // Parent configured allow rules are bypassed, and auto-review receives
+    // peer_tainted = true with empty trusted_root_context and turn messages.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+
+        const Reviewer = struct {
+            calls: usize = 0,
+            saw_peer_tainted: bool = false,
+            saw_empty_root: bool = false,
+            saw_empty_messages: bool = false,
+
+            fn review(
+                raw: *anyopaque,
+                resp_alloc: Allocator,
+                request: permission_auto_classifier.ReviewRequest,
+            ) anyerror!permission_auto_classifier.ParseOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.calls += 1;
+                self.saw_peer_tainted = request.review_turn.peer_tainted;
+                self.saw_empty_root = request.review_turn.trusted_root_context.len == 0;
+                self.saw_empty_messages = request.review_turn.current_turn_untrusted_messages.len == 0;
+                return .{ .valid = .{
+                    .risk = .high,
+                    .decision = .caution,
+                    .rationale = try resp_alloc.dupe(u8, "held for peer taint"),
+                } };
+            }
+        };
+
+        var reviewer = Reviewer{};
+        var allow_rules = [_]types.PermissionRule{
+            .{ .permission = @constCast("bash"), .pattern = @constCast("touch *"), .action = .allow },
+        };
+        const tools = [_]tool_dispatch.Tool{test_builtin_tools.shell};
+        var rt = TestRuntime{
+            .workspace_root = workspace,
+            .tool_registry = .{ .tools = &tools },
+            .permission_mode = .auto,
+            .interactive = false,
+            .permission_rules = .{ .rules = &allow_rules },
+            .auto_classifier = .withOverride(&reviewer, Reviewer.review),
+        };
+        defer rt.deinit(alloc);
+        const turn_msgs = [_]ChatMessage{
+            .{ .role = .user, .author = .user, .content = @constCast("clean user prompt") },
+        };
+        var ctx = rt.context();
+        ctx.root_user_intent_context = "ship the release";
+        ctx.current_turn_messages = &turn_msgs;
+        const call: ToolCall = .{
+            .id = "call-2",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"touch notes.txt\"}",
+        };
+        try std.testing.expect((try checkSubagentApprovalCall(ctx, arena, "worker", call, false)) == .allow);
+        try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+
+        try std.testing.expect((try checkSubagentApprovalCall(ctx, arena, "worker", call, true)) == .deny);
+        try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+        try std.testing.expect(reviewer.saw_peer_tainted);
+        try std.testing.expect(reviewer.saw_empty_root);
+        try std.testing.expect(reviewer.saw_empty_messages);
     }
 }
 

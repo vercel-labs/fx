@@ -47,6 +47,7 @@ const restart_releasing_notice = "fx is restarting for the update now";
 const restart_held_submit_notice = "fx restarts for the update once the prompt is empty; clear it, or send it after the restart";
 /// What Ctrl+G says when stopping now would lose or cut off work.
 const restart_when_idle_notice = "fx restarts for the update when idle; Ctrl+G cancels";
+const held_peer_message_upgrade_notice = "resolve the held peer message before updating";
 
 /// Quiet time after the last key press before an idle automatic update restart
 /// starts (`collectUpgradeFacts`).
@@ -140,7 +141,7 @@ pub fn Runtime(comptime App: type) type {
             switch (app.upgrader.restart) {
                 .none => return,
                 .waiting => {
-                    if (app.anyTurnUnheld() or draftPending(app)) return;
+                    if (app.anyTurnUnheld() or draftPending(app) or heldPeerMessagePending(app)) return;
                     // Once the held turns go, the restart can no longer wait
                     // for a prompt or be cancelled, so keys typed by now are
                     // read first.
@@ -156,7 +157,7 @@ pub fn Runtime(comptime App: type) type {
                 .releasing => {},
                 .when_idle => if (!idleForRestart(app)) return,
             }
-            if (app.anyTurnRunning() or draftPending(app)) return;
+            if (app.anyTurnRunning() or draftPending(app) or heldPeerMessagePending(app)) return;
             if (terminalInputWaiting(app)) {
                 debug_trace.logf("upgrade", "event=restart_waits_for_typed_input", .{});
                 return;
@@ -275,7 +276,7 @@ pub fn Runtime(comptime App: type) type {
             if (upgradeUnavailableNotice(app, agent) != null) return false;
             if (hasDeferredSessionInput(app)) return false;
             if (menuOrPickerActive(app, agent)) return false;
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
             if (comptime @hasDecl(App, "needsUserElsewhere")) {
                 if (app.needsUserElsewhere(&name_buf) != null) return false;
             }
@@ -315,7 +316,7 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             if (comptime @hasDecl(App, "needsUserElsewhere")) {
-                var name_buf: [32]u8 = undefined;
+                var name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
                 if (app.needsUserElsewhere(&name_buf)) |busy| {
                     const notice = try app.alloc.print("update is unavailable while {s} {s}", .{ busy.name, busyPhrase(busy.doing) });
                     defer app.alloc.free(notice);
@@ -324,7 +325,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             if (comptime @hasDecl(App, "queuedWorkElsewhere")) {
-                var queue_name_buf: [32]u8 = undefined;
+                var queue_name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
                 if (app.queuedWorkElsewhere(&queue_name_buf)) |name| {
                     const notice = try app.alloc.print("update unavailable · {s} has queued prompts", .{name});
                     defer app.alloc.free(notice);
@@ -498,6 +499,18 @@ pub fn Runtime(comptime App: type) type {
                     return .not_ready;
                 }
             }
+            if (heldPeerMessagePending(app)) {
+                if (comptime @hasDecl(App, "showStatusNote")) {
+                    app.showStatusNote(.{
+                        .topic = "update",
+                        .tone = .warning,
+                        .body = held_peer_message_upgrade_notice,
+                    });
+                } else {
+                    try writeUpgradeNotice(app, .neutral, held_peer_message_upgrade_notice);
+                }
+                return .unavailable;
+            }
 
             app.prepareResumeHandoffForUpgrade(agent) catch |err| {
                 const notice = try app.alloc.print(
@@ -631,6 +644,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "approval_prompt")) {
                 if (agent.approval_prompt.isActive()) return "update is unavailable while an approval is open";
             }
+            if (heldPeerMessagePending(app)) return held_peer_message_upgrade_notice;
             if (comptime @hasField(App, "auth") and
                 @hasDecl(@TypeOf(app.auth), "apiKeyEntryActive"))
             {
@@ -650,6 +664,11 @@ pub fn Runtime(comptime App: type) type {
                 if (app.terminal_input_runtime.hasPendingTerminalInput()) return "finish the key sequence before updating";
             }
             return null;
+        }
+
+        fn heldPeerMessagePending(app: *const App) bool {
+            if (comptime !@hasDecl(App, "hasHeldPeerMessage")) return false;
+            return app.hasHeldPeerMessage();
         }
 
         fn autoUpgradeEnabled(app: *const App) bool {
@@ -1059,6 +1078,11 @@ const TestApp = struct {
     release_count: usize = 0,
     cancel_yield_count: usize = 0,
     cancel_handoff_count: usize = 0,
+    held_peer_message: bool = false,
+
+    pub fn hasHeldPeerMessage(self: *const TestApp) bool {
+        return self.held_peer_message;
+    }
 
     fn deinit(self: *TestApp) void {
         self.input_runtime.deinit(self.alloc);
@@ -3161,4 +3185,32 @@ test "app_upgrade_runtime cancels a restart put off until idle on Ctrl+G, and ke
     app.upgrader.restart = .releasing;
     try std.testing.expectEqual(PromptRestart.stay, Runtime(TestApp).restartWhenIdleForPrompt(&app));
     try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+}
+
+test "app_upgrade_runtime blocks Ctrl+G and restart release while a held peer message is pending" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.held_peer_message = true;
+    var deps_state = TestDepsState{};
+
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expect(!app.should_exit);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.none, app.upgrader.restart);
+    try std.testing.expectEqual(@as(usize, 0), app.prepare_count);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "held peer message") != null);
+
+    // Even if a restart was already `.waiting` and a turn held, `.releasing` stays blocked until resolved.
+    app.upgrader.restart = .waiting;
+    app.turn_running = true;
+    app.turn_held = true;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, app.upgrader.restart);
+    try std.testing.expectEqual(@as(usize, 0), app.release_count);
+
+    app.held_peer_message = false;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+    try std.testing.expectEqual(@as(usize, 1), app.release_count);
 }

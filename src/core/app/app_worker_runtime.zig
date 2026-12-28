@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const agent_frame = @import("../shared/agent_frame.zig");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
 const monitor_supported = @import("../monitor/monitor.zig").supported;
@@ -48,6 +49,12 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
 const HeadSegmentProgress = worker_runtime.HeadSegmentProgress;
+
+/// Whether a drained `.append_agent_message` event carries peer taint, derived
+/// from the event itself rather than the worker's live active-turn flag.
+fn agentMessageEventIsPeerTainted(author: types.MessageAuthor, text: []const u8, explicit_taint: bool) bool {
+    return explicit_taint or author == .peer or (author != .user and agent_frame.isPeerTaintedFrameNoAlloc(text));
+}
 
 pub const AuthoritativeStartHold = authoritative_start_test_controls.Hold;
 
@@ -1390,9 +1397,17 @@ pub fn Runtime(comptime App: type) type {
             const snapshot = agent.worker.snapshotState(app.alloc) catch return;
             defer snapshot.deinit(app.alloc);
 
-            // Read before the sync: one its parent was to answer did not ask
-            // the person, so a replacement that waits on them signals.
-            const person_was_asked = agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent);
+            // Read before the sync: one its parent was to answer (or a
+            // host-owned peer message) did not ask the person for a worker
+            // approval, so a replacement that waits on them signals.
+            const peer_message_before = if (comptime @hasDecl(
+                @TypeOf(agent.approval_prompt),
+                "isPeerMessage",
+            ))
+                agent.approval_prompt.isPeerMessage()
+            else
+                false;
+            const person_was_asked = agent.approval_prompt.isActive() and !peer_message_before and approvalWaitsOnPerson(app, agent);
             // Every agent's approval comes from its own worker, a subagent's
             // as main's. A subagent's is labeled with its name, on its
             // own screen and when main's screen shows it.
@@ -1419,7 +1434,12 @@ pub fn Runtime(comptime App: type) type {
                 agent.approval_prompt.rule_management != null
             else
                 false;
-            const approval_changed = if (keep_lent or (management_active and pending_request == null))
+            if (!keep_lent and peer_message_before and pending_request != null) {
+                if (comptime @hasDecl(App, "preemptPeerMessageApproval")) {
+                    app.preemptPeerMessageApproval(agent);
+                }
+            }
+            const approval_changed = if (keep_lent or ((management_active or peer_message_before) and pending_request == null))
                 false
             else
                 agent.approval_prompt.syncRequest(app.alloc, pending_request) catch false;
@@ -1465,9 +1485,17 @@ pub fn Runtime(comptime App: type) type {
             if (approval_changed or review_changed) {
                 app.shell.render_requests.request(.modal);
             }
-            // An approval its parent is to answer gets no attention signal
-            // as it opens (`announceUnansweredApprovals`).
-            if (!person_was_asked and agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent)) {
+            const peer_message_now = if (comptime @hasDecl(
+                @TypeOf(agent.approval_prompt),
+                "isPeerMessage",
+            ))
+                agent.approval_prompt.isPeerMessage()
+            else
+                false;
+            // An approval its parent is to answer (or a host-owned peer
+            // message, which coalesces on 0 -> 1 hold count) gets no worker
+            // attention signal here (`announceUnansweredApprovals`).
+            if (!person_was_asked and agent.approval_prompt.isActive() and !peer_message_now and approvalWaitsOnPerson(app, agent)) {
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(agent, snapshot.active_turn_id, .permission);
                 }
@@ -1488,7 +1516,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            const modal_active = agent.approval_prompt.isActive() or agent.question_prompt.isActive();
+            const modal_active = (agent.approval_prompt.isActive() and !peer_message_now) or agent.question_prompt.isActive();
             const worker_events_pending = if (comptime @hasField(@TypeOf(snapshot), "pending_event_count"))
                 snapshot.pending_event_count > 0
             else
@@ -1590,6 +1618,15 @@ pub fn Runtime(comptime App: type) type {
             return agent != on_screen;
         }
 
+        /// True when a picker requested by a peer-initiated turn belongs to an
+        /// off-screen sibling instance and must not steal the active composer;
+        /// user-initiated hidden instances and subagents keep existing routing.
+        fn suppressOffscreenPeerPicker(app: *const App, agent: *const AppAgent, from_peer: bool) bool {
+            if (!from_peer) return false;
+            if (comptime !agents.hasAgentField(App, "role")) return false;
+            return agent.role == .instance and offScreen(app, agent);
+        }
+
         /// Once fx exits, or its restart let the held turns go so it can exit,
         /// only a turn's new result changes the terminal's record: a turn
         /// that returns for the relaunch goes on after it, so its return is
@@ -1621,7 +1658,14 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.pending_request_resume != null
             else
                 false;
-            const activity: program_status.Activity = if (agent.approval_prompt.isActive())
+            const is_peer_message = if (comptime @hasDecl(
+                @TypeOf(agent.approval_prompt),
+                "isPeerMessage",
+            ))
+                agent.approval_prompt.isPeerMessage()
+            else
+                false;
+            const activity: program_status.Activity = if (agent.approval_prompt.isActive() and !is_peer_message)
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
@@ -2181,15 +2225,33 @@ pub fn Runtime(comptime App: type) type {
                         else
                             session_notices.resumed_request_notice);
                     },
-                    .append_user_feedback, .append_agent_message => |text| {
+                    .append_user_feedback => |text| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
-                        // A subagent's message draws as its card.
-                        const author: types.MessageAuthor = if (event == .append_agent_message) .child else .user;
-                        try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
+                        try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = .user });
+                        if (agent.stream.active and agent.stream.phase != .working) {
+                            agent.stream.phase = .working;
+                            app.shell.render_requests.request(.footer);
+                        }
+                    },
+                    .append_agent_message => |msg| {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        // A subagent's message draws as its card, and a
+                        // linked session's as the peer's.
+                        try handlers.write_user_prompt(handlers.ctx, .{ .text = msg.text, .author = msg.author });
+                        if (comptime agents.hasAgentField(App, "child_run")) {
+                            const explicit_taint = if (comptime @hasField(@TypeOf(msg), "peer_tainted")) msg.peer_tainted else false;
+                            if (agent.child_run != null and agentMessageEventIsPeerTainted(msg.author, msg.text, explicit_taint)) {
+                                app_agents_runtime.Runtime(App).promoteChildPeerTaint(app, agent);
+                            }
+                        }
                         // The model has not read the message yet, so the
                         // row says Working until it thinks or writes
                         // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
@@ -2331,6 +2393,13 @@ pub fn Runtime(comptime App: type) type {
                             if (comptime @hasDecl(App, "returnLentQuestion")) {
                                 if (!isSubagent(app, agent)) app.returnLentQuestion();
                             }
+                            if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "isPeerMessage")) {
+                                if (agent.approval_prompt.isPeerMessage()) {
+                                    if (comptime @hasDecl(App, "preemptPeerMessageApproval")) {
+                                        app.preemptPeerMessageApproval(agent);
+                                    }
+                                }
+                            }
                             const was_active = agent.question_prompt.isActive();
                             agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries) catch |err| {
                                 try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
@@ -2366,32 +2435,38 @@ pub fn Runtime(comptime App: type) type {
                         }
                         traceMainEvent(app, "agent_event_applied", event, null);
                     },
-                    .open_model_picker => {
+                    .open_model_picker => |picker| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
-                        try handlers.open_model_picker(handlers.ctx);
-                        app.shell.render_requests.request(.modal);
+                        if (!suppressOffscreenPeerPicker(app, agent, picker.from_peer)) {
+                            try handlers.open_model_picker(handlers.ctx);
+                            app.shell.render_requests.request(.modal);
+                        }
                     },
-                    .open_google_api_key_picker => {
+                    .open_google_api_key_picker => |picker| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
-                        try handlers.open_google_api_key_picker(handlers.ctx);
-                        app.shell.render_requests.request(.modal);
+                        if (!suppressOffscreenPeerPicker(app, agent, picker.from_peer)) {
+                            try handlers.open_google_api_key_picker(handlers.ctx);
+                            app.shell.render_requests.request(.modal);
+                        }
                     },
-                    .open_provider_picker => {
+                    .open_provider_picker => |picker| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
-                        try handlers.open_provider_picker(handlers.ctx);
-                        app.shell.render_requests.request(.modal);
+                        if (!suppressOffscreenPeerPicker(app, agent, picker.from_peer)) {
+                            try handlers.open_provider_picker(handlers.ctx);
+                            app.shell.render_requests.request(.modal);
+                        }
                     },
                     .semantic_notice => |notice| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -2460,7 +2535,9 @@ pub fn Runtime(comptime App: type) type {
                         // already continued this worker before its queued
                         // `.need_user` status drained.
                         const worker_still_waiting = if (comptime @hasField(@TypeOf(agent.*), "worker"))
-                            if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting"))
+                            if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaitingForUser"))
+                                agent.worker.recoverySignInWaitingForUser()
+                            else if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting"))
                                 agent.worker.recoverySignInWaiting()
                             else
                                 true
@@ -3561,6 +3638,7 @@ const FakeWorker = struct {
 const FakeApprovalPrompt = struct {
     sync_count: usize = 0,
     force_active: bool = false,
+    peer_message: bool = false,
     request: ?permission_request.OwnedPermissionRequest = null,
     review: ?diff_mod.OwnedReview = null,
     /// The review the owned copy was taken from, only to tell one review from
@@ -3633,6 +3711,10 @@ const FakeApprovalPrompt = struct {
 
     fn isActive(self: FakeApprovalPrompt) bool {
         return self.force_active or self.request != null;
+    }
+
+    pub fn isPeerMessage(self: FakeApprovalPrompt) bool {
+        return self.peer_message;
     }
 };
 
@@ -3924,6 +4006,8 @@ const FakeApp = struct {
     /// The one approval request id the parent is to answer, as the app's
     /// `approvalWaitsOnPerson` reads it from the shown prompt.
     parent_routed_request: ?u64 = null,
+    peer_message_preempt_count: usize = 0,
+    peer_message_preempted_before_question: bool = false,
 
     fn init(alloc: std.mem.Allocator) FakeApp {
         return .{ .alloc = alloc };
@@ -3955,6 +4039,15 @@ const FakeApp = struct {
 
     pub fn beginRecoverySignIn(self: *FakeApp, _: anytype) !void {
         self.recovery_sign_in_starts += 1;
+    }
+
+    pub fn preemptPeerMessageApproval(self: *FakeApp, target: @TypeOf(&self.main_agent)) void {
+        self.peer_message_preempt_count += 1;
+        if (!target.question_prompt.isActive()) {
+            self.peer_message_preempted_before_question = true;
+        }
+        target.approval_prompt.peer_message = false;
+        target.approval_prompt.force_active = false;
     }
 
     fn pacerCallbacks(self: *FakeApp) void {
@@ -6789,7 +6882,7 @@ test "core.app_worker_runtime model picker event drains before one callback and 
     handlers.ctx = @ptrCast(&capture);
     handlers.drain_assistant_text = Capture.drain;
     handlers.open_model_picker = Capture.open;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .open_model_picker);
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .open_model_picker = .{} });
 
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
 
@@ -10122,4 +10215,41 @@ test "program status writes only a turn's result once a restart lets the held tu
     app.program_status_reports.clearRetainingCapacity();
     RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_500);
     try std.testing.expectEqualStrings("", app.program_status_reports.items);
+}
+
+test "question_requested preempts an active peer_message approval before activating question_prompt" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().worker.processing = true;
+    app.agent().approval_prompt.force_active = true;
+    app.agent().approval_prompt.peer_message = true;
+    app.agent().worker.pending_question = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);
+    try tickNoop(&app);
+
+    try std.testing.expectEqual(@as(usize, 1), app.peer_message_preempt_count);
+    try std.testing.expect(app.peer_message_preempted_before_question);
+    try std.testing.expect(!app.agent().approval_prompt.isPeerMessage());
+    try std.testing.expect(app.agent().question_prompt.isActive());
+
+    // A non-peer approval prompt is not preempted by question_requested.
+    app.agent().question_prompt.active = false;
+    app.agent().approval_prompt.force_active = true;
+    app.agent().approval_prompt.peer_message = false;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);
+    try tickNoop(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.peer_message_preempt_count);
+}
+
+test "agentMessageEventIsPeerTainted inspects the event instead of live turn state" {
+    const clean_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"output\":\"ok\"}\n";
+    const tainted_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    const peer_msg = agent_frame.message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n";
+    try std.testing.expect(!agentMessageEventIsPeerTainted(.child, clean_report, false));
+    try std.testing.expect(agentMessageEventIsPeerTainted(.child, clean_report, true));
+    try std.testing.expect(agentMessageEventIsPeerTainted(.child, tainted_report, false));
+    try std.testing.expect(agentMessageEventIsPeerTainted(.peer, "unframed", false));
+    try std.testing.expect(agentMessageEventIsPeerTainted(.peer, peer_msg, false));
+    try std.testing.expect(!agentMessageEventIsPeerTainted(.user, tainted_report, false));
 }

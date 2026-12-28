@@ -46,6 +46,7 @@ const session_child_store = @import("../session/session_child_store.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const subagent_agent_adapter = @import("../subagent/agent_adapter.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_intercom_runtime = @import("app_intercom_runtime.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const subagent_execution = @import("../subagent/execution.zig");
 const subagent_authority = @import("../subagent/authority.zig");
@@ -269,7 +270,7 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) Allocator.Error!tool_runtime.Context {
-            const authority = childToolAuthority(app, agent) orelse ToolAuthorityView{
+            const authority = childToolAuthority(app, agent, rules_arena) orelse ToolAuthorityView{
                 .mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode,
                 // An instance's approvals sit in a list that every agent's
                 // worker adds to, so a call that reads them takes a copy
@@ -277,7 +278,7 @@ pub fn Runtime(comptime App: type) type {
                 .grants = &.{},
                 .rules = try app_permission_runtime.Runtime(App).rulesCopy(app, rules_arena),
             };
-            return toolContextWithAuthority(
+            var ctx = toolContextWithAuthority(
                 app,
                 agent,
                 ignored_list_entries,
@@ -289,6 +290,12 @@ pub fn Runtime(comptime App: type) type {
                 gateway_chat_url,
                 authority,
             );
+            if (childRun(agent)) |run| {
+                if (childIsPeerTainted(agent, run)) {
+                    try refreshTaintedChildToolContext(app, agent, &ctx, run, rules_arena);
+                }
+            }
+            return ctx;
         }
 
         /// The current run of the agent this thread works for, when it is a
@@ -364,16 +371,103 @@ pub fn Runtime(comptime App: type) type {
             return app_session_runtime.Runtime(App).liveMcpToolName(app, agent, arena, call.name, call.arguments_json) catch null;
         }
 
+        fn childIsPeerTainted(agent: *AppAgent, run: *const agents.ChildRun) bool {
+            return run.isPeerTainted() or (if (comptime agents.hasAgentField(App, "worker")) agent.worker.activeTurnIsPeerTainted() else false);
+        }
+
+        fn agentIsPeerTainted(agent: *AppAgent) bool {
+            if (childRun(agent)) |run| return childIsPeerTainted(agent, run);
+            return if (comptime agents.hasAgentField(App, "worker")) agent.worker.activeTurnIsPeerTainted() else false;
+        }
+
+        fn taintedChildBaseMode(app: *App, agent: *AppAgent, run: *const agents.ChildRun) PermissionMode {
+            const own = app_permission_runtime.Runtime(App).screenModeOf(app, agent);
+            return if (own) |mode| subagent_authority.capChildMode(run.admission.permission_mode, mode) else run.admission.permission_mode;
+        }
+
+        /// Caps a peer-tainted subagent against its live parent mode (via
+        /// `authority_resolver.liveModeWithTaint`), its admission mode, and any
+        /// mode chosen on its own screen, failing closed to `.ask` on error.
+        fn taintedChildMode(run: *const agents.ChildRun, own: ?PermissionMode, arena: Allocator) PermissionMode {
+            const admitted = if (own) |mode| subagent_authority.capChildMode(run.admission.permission_mode, mode) else run.admission.permission_mode;
+            const resolved = run.authority_resolver.liveModeWithTaint(
+                arena,
+                run.child_id,
+                userPermissionMode(run, true),
+                true,
+            ) catch return .ask;
+            return subagent_authority.capChildMode(resolved, admitted);
+        }
+
+        fn resolveChildAuthoritySnapshot(run: *const agents.ChildRun, arena: Allocator, peer_tainted: bool) subagent_authority.Error!subagent_authority.Snapshot {
+            if (userPermissionMode(run, peer_tainted)) |mode| {
+                return run.authority_resolver.resolveForUser(arena, run.child_id, mode, peer_tainted);
+            }
+            return run.authority_resolver.resolveWithTaint(arena, run.child_id, peer_tainted);
+        }
+
         /// A subagent's tools work under its run's admission, never main's
         /// permission engine, in the mode chosen on its own screen if any.
-        fn childToolAuthority(app: *App, agent: *AppAgent) ?ToolAuthorityView {
+        /// Once peer-tainted, the mode is capped against the live parent mode.
+        fn childToolAuthority(app: *App, agent: *AppAgent, arena: Allocator) ?ToolAuthorityView {
             const run = childRun(agent) orelse return null;
+            const own = app_permission_runtime.Runtime(App).screenModeOf(app, agent);
+            const mode = if (childIsPeerTainted(agent, run))
+                taintedChildMode(run, own, arena)
+            else
+                own orelse run.admission.permission_mode;
             return .{
-                .mode = app_permission_runtime.Runtime(App).screenModeOf(app, agent) orelse
-                    run.admission.permission_mode,
+                .mode = mode,
                 .grants = run.admission.grants,
                 .rules = run.admission.rules,
             };
+        }
+
+        fn applyChildAuthoritySnapshot(
+            app: *App,
+            agent: *AppAgent,
+            ctx: *tool_runtime.Context,
+            run: *const agents.ChildRun,
+            arena: Allocator,
+            snapshot: subagent_authority.Snapshot,
+        ) Allocator.Error!void {
+            ctx.permission_mode = subagent_authority.capChildMode(snapshot.permission_mode, taintedChildBaseMode(app, agent, run));
+            ctx.permission_rules = snapshot.rules;
+            ctx.permission_grants = &.{};
+            ctx.session_grants = &.{};
+            if (snapshot.mcp_view) |view| {
+                const copy = try arena.create(mcp_access.View);
+                copy.* = view;
+                ctx.mcp_access = .{ .scoped = .{ .captured = copy } };
+            } else {
+                ctx.mcp_access = .disabled;
+            }
+            const state = try arena.create(session_permission_state.State);
+            state.* = snapshot.permission_state;
+            ctx.permission_state_override = state;
+            ctx.advertised_dynamic_tool_names = snapshot.view().integrations;
+        }
+
+        fn failClosedTaintedChildToolContext(ctx: *tool_runtime.Context) void {
+            ctx.permission_mode = .ask;
+            ctx.permission_grants = &.{};
+            ctx.session_grants = &.{};
+            ctx.mcp_access = .disabled;
+            ctx.advertised_dynamic_tool_names = &.{};
+        }
+
+        fn refreshTaintedChildToolContext(
+            app: *App,
+            agent: *AppAgent,
+            ctx: *tool_runtime.Context,
+            run: *const agents.ChildRun,
+            arena: Allocator,
+        ) Allocator.Error!void {
+            const snapshot = resolveChildAuthoritySnapshot(run, arena, true) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return,
+            };
+            try applyChildAuthoritySnapshot(app, agent, ctx, run, arena, snapshot);
         }
 
         /// Narrows a tool context to a subagent's run: its own provider, model,
@@ -383,15 +477,19 @@ pub fn Runtime(comptime App: type) type {
         /// carries, never on main's messages to it. Hiding a tool from the model does
         /// not stop a call to it; `childLiveToolAuthority` refuses any tool
         /// outside the admission.
-        fn applyChildToolContext(app: *App, ctx: *tool_runtime.Context, run: *agents.ChildRun) void {
+        fn applyChildToolContext(app: *App, agent: *AppAgent, ctx: *tool_runtime.Context, run: *agents.ChildRun) void {
             ctx.remote_setup_allowed = false;
-            ctx.session_grants = run.admission.grants;
             ctx.permission_state_override = &run.admission.permission_state;
-            ctx.advertised_dynamic_tool_names = run.admission.integration_names;
-            ctx.mcp_access = if (run.admission.mcp_view) |*view|
-                .{ .scoped = .{ .captured = view } }
-            else
-                .disabled;
+            if (childIsPeerTainted(agent, run)) {
+                failClosedTaintedChildToolContext(ctx);
+            } else {
+                ctx.session_grants = run.admission.grants;
+                ctx.advertised_dynamic_tool_names = run.admission.integration_names;
+                ctx.mcp_access = if (run.admission.mcp_view) |*view|
+                    .{ .scoped = .{ .captured = view } }
+                else
+                    .disabled;
+            }
             // A child's `subagent` calls go to its own host, which the tool
             // context already holds, as main's go to main's.
             // A run main started asks through its turn, so the request is
@@ -429,22 +527,26 @@ pub fn Runtime(comptime App: type) type {
 
         /// A subagent turn's live tool authority: every tool call is decided
         /// against the child's admission, resolved fresh for each call.
-        fn childLiveToolAuthority(run: *agents.ChildRun) runtime_deps.LiveToolAuthorityProvider {
-            return .{ .context = run, .resolve_fn = resolveChildLiveToolAction, .permission_mode_fn = childLivePermissionMode };
+        fn childLiveToolAuthority(agent: *AppAgent) runtime_deps.LiveToolAuthorityProvider {
+            return .{ .context = agent, .resolve_fn = resolveChildLiveToolAction, .permission_mode_fn = childLivePermissionMode };
         }
 
         fn childLivePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
-            const run: *agents.ChildRun = @ptrCast(@alignCast(raw));
-            return subagent_execution.livePermissionModeFor(run.authority_resolver, run.child_id, userPermissionMode(run), alloc);
+            const agent: *AppAgent = @ptrCast(@alignCast(raw));
+            const run = childRun(agent) orelse return error.ChildNotAttached;
+            const peer_tainted = childIsPeerTainted(agent, run);
+            return subagent_execution.livePermissionModeWithTaint(run.authority_resolver, run.child_id, userPermissionMode(run, peer_tainted), peer_tainted, alloc);
         }
 
         /// The permission mode a turn on the child decides its tools with when
         /// no work of main's is in flight: a turn the user typed, or steering
         /// left over after main's run ended. Null while main's run is in
-        /// flight, whose own work decides. The admission's mode already went
-        /// through the child's profile, which gives the same mode again.
-        fn userPermissionMode(run: *const agents.ChildRun) ?types.PermissionMode {
-            return if (run.inFlight()) null else run.admission.permission_mode;
+        /// flight, whose own work decides. When peer-tainted, falls back to
+        /// `.ask` if the live parent mode is unavailable rather than keeping a
+        /// looser clean-turn admission mode.
+        fn userPermissionMode(run: *const agents.ChildRun, peer_tainted: bool) ?types.PermissionMode {
+            if (run.inFlight()) return null;
+            return if (peer_tainted) .ask else run.admission.permission_mode;
         }
 
         fn resolveChildLiveToolAction(
@@ -455,11 +557,14 @@ pub fn Runtime(comptime App: type) type {
             target: []const u8,
             target_kind: tool_dispatch.PermissionTargetKind,
         ) !runtime_deps.ResolvedLiveToolAuthority {
-            const run: *agents.ChildRun = @ptrCast(@alignCast(raw));
-            return subagent_execution.resolveLiveToolActionFor(
+            const agent: *AppAgent = @ptrCast(@alignCast(raw));
+            const run = childRun(agent) orelse return error.ChildNotAttached;
+            const peer_tainted = childIsPeerTainted(agent, run);
+            return subagent_execution.resolveLiveToolActionWithTaint(
                 run.authority_resolver,
                 run.child_id,
-                userPermissionMode(run),
+                userPermissionMode(run, peer_tainted),
+                peer_tainted,
                 alloc,
                 call,
                 workspace_root,
@@ -592,6 +697,15 @@ pub fn Runtime(comptime App: type) type {
                     (if (app.runsMonitors(agent)) &agent.monitors else null)
                 else
                     null,
+                .session_message = if (comptime tool_dispatch.session_message_supported)
+                    (if (comptime app_intercom_runtime.supported and @hasField(App, "intercom") and @FieldType(App, "intercom") != void and @hasDecl(App, "offersSessionMessage"))
+                        (if (childRun(agent) == null and app.offersSessionMessage(agent))
+                            app_intercom_runtime.Runtime(App).sessionMessageHandle(app, agent)
+                        else
+                            null)
+                    else
+                        null)
+                else {},
                 .session = &agent.session,
                 .session_allocator = app.alloc,
                 .skills_dir = app.skills.dir,
@@ -657,7 +771,7 @@ pub fn Runtime(comptime App: type) type {
                 ctx.mcp_access = .{ .servers = .{ .context = @ptrCast(profile), .allows_fn = profileAllowsMcpServer } };
             }
             if (comptime agents.hasAgentField(App, "mcp_call")) ctx.mcp_call_agent = mcpCallAgent(agent);
-            if (childRun(agent)) |run| applyChildToolContext(app, &ctx, run);
+            if (childRun(agent)) |run| applyChildToolContext(app, agent, &ctx, run);
             return ctx;
         }
 
@@ -675,7 +789,28 @@ pub fn Runtime(comptime App: type) type {
         fn toolboxMcpMenu(app: *App, agent: *AppAgent, arena: Allocator) !ToolboxMcpMenu {
             if (comptime !@hasDecl(App, "mcpServerNames")) return .{};
             var menu: ToolboxMcpMenu = .{};
-            const child_authority = childToolAuthority(app, agent);
+            if (childRun(agent)) |run| {
+                if (childIsPeerTainted(agent, run)) {
+                    const snapshot = resolveChildAuthoritySnapshot(run, arena, true) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    };
+                    const mode: PermissionMode = if (snapshot) |value|
+                        subagent_authority.capChildMode(value.permission_mode, taintedChildBaseMode(app, agent, run))
+                    else
+                        .ask;
+                    menu.servers = if (snapshot) |*value|
+                        try subagent_agent_adapter.viewServerNames(arena, if (value.mcp_view) |*view| view else null)
+                    else
+                        &.{};
+                    if (comptime @hasDecl(App, "mcpMenuTools")) {
+                        const rules = if (snapshot) |value| value.rules else run.admission.rules;
+                        menu.tools = .{ .reader = .{ .context = app, .read_fn = readMenuTools }, .rules = permissions.mcpRules(mode, rules) };
+                    }
+                    return menu;
+                }
+            }
+            const child_authority = childToolAuthority(app, agent, arena);
             menu.servers = if (childRun(agent)) |run|
                 try subagent_agent_adapter.viewServerNames(arena, if (run.admission.mcp_view) |*view| view else null)
             else
@@ -1077,7 +1212,8 @@ pub fn Runtime(comptime App: type) type {
             // The answer holds nothing of the rules or approvals, so the copies end with the check.
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
-            const ctx = try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            var ctx = try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            ctx.peer_tainted = ctx.peer_tainted or agentIsPeerTainted(agent);
             const admission = ctx.admissionInputWithLiveAuthority(live_authority);
             const grants = mergeLiveGrants(app, agent, copy.allocator(), local_grants);
             return tool_admission.instructionReadAllowed(admission, arena, path, permission_mode, grants);
@@ -1400,7 +1536,14 @@ pub fn Runtime(comptime App: type) type {
             return .{ .context = @ptrCast(agent), .id = agent.mcp_call.agentId(), .open_fn = openMcpCall };
         }
 
-        const ChildResolve = struct { resolver: *subagent_authority.Resolver, child_id: []const u8, user_mode: ?PermissionMode, turn_id: u64 };
+        const ChildResolve = struct {
+            resolver: *subagent_authority.Resolver,
+            child_id: []const u8,
+            user_mode: ?PermissionMode,
+            turn_id: u64,
+            tainted_base_mode: PermissionMode,
+            peer_tainted: bool,
+        };
         const BuiltCall = struct { bridge: tool_runtime.BridgeContext, child: ?ChildResolve = null };
 
         /// Runs on a bridge thread: waits for the app's thread to capture the
@@ -1409,12 +1552,22 @@ pub fn Runtime(comptime App: type) type {
         /// opens its check and call over it.
         fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
             const agent: *AppAgent = @ptrCast(@alignCast(raw));
-            var build: agents.McpCallBuild = .{ .arena = arena };
+            var build: agents.McpCallBuild = .{ .arena = arena, .peer_tainted = opening.peer_tainted };
             try agent.mcp_call.request(&build);
             if (build.failure) |err| return err;
             const built: *const BuiltCall = @ptrCast(@alignCast(build.result.?));
             var bridge = built.bridge;
+            const effective_tainted = opening.peer_tainted or bridge.ctx.peer_tainted or (if (built.child) |child| child.peer_tainted else false);
+            if (effective_tainted) bridge.ctx.peer_tainted = true;
             if (built.child) |child| try resolveChildMcpCall(agent, arena, &bridge.ctx, child, opening.cancel);
+            if (effective_tainted) {
+                bridge.ctx.peer_tainted = true;
+                bridge.ctx.permission_grants = &.{};
+                bridge.ctx.session_grants = &.{};
+                if (opening.peer_tainted and !build.agent_peer_tainted and bridge.ctx.lifecycle_scope.kind == .subagent) {
+                    bridge.ctx.permission_mode = .ask;
+                }
+            }
             return tool_runtime.openBridgeRequest(arena, bridge, opening);
         }
 
@@ -1423,18 +1576,34 @@ pub fn Runtime(comptime App: type) type {
         /// subagent's live authority snapshot into `arena`.
         fn resolveChildMcpCall(agent: *AppAgent, arena: Allocator, ctx: *tool_runtime.Context, child: ChildResolve, cancel: ?*std.atomic.Value(bool)) !void {
             if ((cancel != null and cancel.?.load(.acquire)) or !agent.worker.turnRuns(child.turn_id)) return error.AgentEnded;
-            const snap = (if (child.user_mode) |m| child.resolver.resolveForUser(arena, child.child_id, m) else child.resolver.resolve(arena, child.child_id)) catch |err|
+            const peer_tainted = child.peer_tainted or ctx.peer_tainted;
+            const snap = (if (child.user_mode) |m|
+                child.resolver.resolveForUser(arena, child.child_id, if (peer_tainted) .ask else m, peer_tainted)
+            else
+                child.resolver.resolveWithTaint(arena, child.child_id, peer_tainted)) catch |err|
                 return if (err == error.ChildNotAttached) error.AgentEnded else err;
             if ((cancel != null and cancel.?.load(.acquire)) or !agent.worker.turnRuns(child.turn_id)) return error.AgentEnded;
-            ctx.permission_mode = snap.permission_mode;
             ctx.permission_rules = snap.rules;
-            ctx.permission_grants = snap.grants;
-            ctx.session_grants = snap.grants;
+            if (peer_tainted) {
+                ctx.peer_tainted = true;
+                ctx.permission_mode = subagent_authority.capChildMode(snap.permission_mode, child.tainted_base_mode);
+                ctx.permission_grants = &.{};
+                ctx.session_grants = &.{};
+                ctx.mcp_access = if (snap.mcp_view) |view| blk: {
+                    const copy = try arena.create(mcp_access.View);
+                    copy.* = view;
+                    break :blk .{ .scoped = .{ .captured = copy } };
+                } else .disabled;
+            } else {
+                ctx.permission_mode = snap.permission_mode;
+                ctx.permission_grants = snap.grants;
+                ctx.session_grants = snap.grants;
+                if (snap.mcp_view == null) ctx.mcp_access = .disabled;
+            }
             const state = try arena.create(session_permission_state.State);
             state.* = snap.permission_state;
             ctx.permission_state_override = state;
             ctx.advertised_dynamic_tool_names = snap.integrations;
-            if (snap.mcp_view == null) ctx.mcp_access = .disabled;
         }
 
         /// On the app's thread, at each pass of its loop: builds the context of
@@ -1455,7 +1624,9 @@ pub fn Runtime(comptime App: type) type {
                 // Read before `finish`: the waiting request owns `build`.
                 next = build.next;
                 const owned: anyerror!*BuiltCall = owned: {
-                    const ctx = toolContext(app, agent, build.arena, ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url) catch |err| break :owned err;
+                    var ctx = toolContext(app, agent, build.arena, ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url) catch |err| break :owned err;
+                    build.agent_peer_tainted = ctx.peer_tainted or agentIsPeerTainted(agent);
+                    ctx.peer_tainted = build.agent_peer_tainted or build.peer_tainted;
                     break :owned ownMcpCallContext(app, agent, build.arena, ctx);
                 };
                 if (owned) |built| {
@@ -1478,30 +1649,41 @@ pub fn Runtime(comptime App: type) type {
         /// the admitted MCP view, and never retains `*ChildRun`.
         fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*BuiltCall {
             var ctx = base;
+            const run = childRun(agent);
+            const peer_tainted = ctx.peer_tainted or agentIsPeerTainted(agent);
+            ctx.peer_tainted = peer_tainted;
             var child: ?ChildResolve = null;
-            if (childRun(agent) != null or if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false) {
-                const run = childRun(agent) orelse return error.AgentEnded;
+            if (run != null or if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false) {
+                const active_run = run orelse return error.AgentEnded;
                 const turn_id = agent.worker.activeTurnId();
-                if (run.ended_as != null or turn_id == 0 or agent.worker.contextCompactionStatus() == .running) return error.AgentEnded;
-                const user_mode: ?PermissionMode = if (run.inFlight()) null else if (run.turn_work_id.len > 0) run.admission.permission_mode else return error.AgentEnded;
+                if (active_run.ended_as != null or turn_id == 0 or agent.worker.contextCompactionStatus() == .running) return error.AgentEnded;
+                if (!active_run.inFlight() and active_run.turn_work_id.len == 0) return error.AgentEnded;
+                const user_mode = userPermissionMode(active_run, peer_tainted);
                 ctx.permission_mode = .ask;
                 ctx.permission_rules = .{};
                 ctx.permission_grants = &.{};
                 ctx.session_grants = &.{};
                 ctx.permission_state_override = null;
                 ctx.advertised_dynamic_tool_names = &.{};
-                ctx.mcp_access = if (run.admission.mcp_view) |*view| blk: {
+                ctx.mcp_access = if (!peer_tainted) if (active_run.admission.mcp_view) |*view| blk: {
                     const copy = try arena.create(@TypeOf(view.*));
                     copy.* = try view.clone(arena);
                     break :blk .{ .scoped = .{ .captured = copy } };
-                } else .disabled;
-                child = .{ .resolver = run.authority_resolver, .child_id = try arena.dupe(u8, run.child_id), .user_mode = user_mode, .turn_id = turn_id };
+                } else .disabled else .disabled;
+                child = .{
+                    .resolver = active_run.authority_resolver,
+                    .child_id = try arena.dupe(u8, active_run.child_id),
+                    .user_mode = user_mode,
+                    .turn_id = turn_id,
+                    .tainted_base_mode = taintedChildBaseMode(app, agent, active_run),
+                    .peer_tainted = peer_tainted,
+                };
             } else {
                 ctx.permission_rules = try types.dupePermissionRuleSet(arena, ctx.permission_rules);
-                ctx.permission_grants = try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
+                ctx.permission_grants = if (peer_tainted) &.{} else try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
                 // The instance's approvals now, so an approval given for one
                 // request reaches its command's next one (`retainMcpCallGrant`).
-                ctx.session_grants = try types.dupePermissionGrantSlice(arena, try app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, ctx.session_grants));
+                ctx.session_grants = if (peer_tainted) &.{} else try types.dupePermissionGrantSlice(arena, try app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, ctx.session_grants));
             }
             ctx.model = try arena.dupe(u8, ctx.model);
             ctx.agent_settings = try ctx.agent_settings.clone(arena);
@@ -1510,7 +1692,7 @@ pub fn Runtime(comptime App: type) type {
             ctx.permission_prompter = mcpCallPrompter(agent);
             // A subagent with a credential of its own provider uses it; any
             // other uses main's, as its turns do (`main.zig` queued prompt).
-            if (if (childRun(agent)) |run| run.credential else null) |credential| {
+            if (if (run) |active_run| active_run.credential else null) |credential| {
                 ctx.api_key = try arena.dupe(u8, credential.token);
                 ctx.gateway_team = if (credential.gatewayTeam()) |team| try arena.dupe(u8, team) else null;
                 ctx.credential_source = credential.source;
@@ -1783,7 +1965,13 @@ pub fn Runtime(comptime App: type) type {
             // Hiding a tool does not stop a call to it: a subagent's calls are
             // decided against its admission, so `subagent` and any tool or
             // integration outside it are refused.
-            if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
+            if (childRun(agent)) |run| {
+                deps.live_tool_authority = childLiveToolAuthority(agent);
+                if (job.peer_tainted or job.author == .peer or agent.worker.turnWasPeerTainted(job.turn_id)) {
+                    run.markPeerTainted();
+                    _ = run.authority_resolver.markRunningPeerTainted(run.child_id, null);
+                }
+            }
             const semantic_presentation = app_callbacks.Bindings(App).semanticPresentationSink(agent);
             var config = buildQueuedPromptConfig(
                 app,
@@ -2012,7 +2200,7 @@ pub fn Runtime(comptime App: type) type {
             };
             defer summary_model.deinit();
             // A hosted child's hooks report its own live mode, as its turns' do.
-            if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
+            if (childRun(agent) != null) deps.live_tool_authority = childLiveToolAuthority(agent);
             const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested, root_mode);
             // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
@@ -2354,6 +2542,7 @@ pub fn Runtime(comptime App: type) type {
                 .root_user_intent_context = intent,
                 .root_user_messages = messages,
                 .root_user_evidence_complete = message.root_user_evidence_complete,
+                .peer_tainted = message.peer_tainted,
                 .work_id = owned_work_id,
                 .turn = turn,
             };
@@ -2408,8 +2597,14 @@ pub fn Runtime(comptime App: type) type {
         fn parentRunOf(child_run: ?*agents.ChildRun, job: worker_runtime.QueuedPrompt) ?*agents.ChildRun {
             const run = child_run orelse return null;
             if (!run.startedByParent()) return null;
-            const work_id = job.work_id orelse return null;
-            return if (std.mem.eql(u8, work_id, run.work_id)) run else null;
+            if (job.work_id) |work_id| {
+                return if (std.mem.eql(u8, work_id, run.work_id)) run else null;
+            }
+            // A grandchild report waking a peer-tainted subagent carries no
+            // work_id; keep the subagent origin and peer taint instead of
+            // falling back to `.root` and untainted mode.
+            if (run.isPeerTainted() and job.author != .user) return run;
+            return null;
         }
 
         fn buildQueuedPromptConfig(
@@ -2475,6 +2670,7 @@ pub fn Runtime(comptime App: type) type {
                 .root_user_intent_context = if (parent_run) |run| run.root_user_intent_context else "",
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,
+                .peer_tainted = job.peer_tainted or (if (parent_run) |run| run.isPeerTainted() else false),
                 .subagent_id = if (parent_run) |run| run.subagent_id else 0,
                 .subagent_name = if (parent_run) |run|
                     (if (run.turn) |t| t.child_name orelse run.program_agent_path else run.program_agent_path)
@@ -2695,7 +2891,13 @@ fn presentationLabel(presentation: tool_dispatch.CallPresentation, state: ToolAc
     return switch (state) {
         .active => presentation.action_label,
         .completed => presentation.completed_action_label,
-        .denied => denied_label.?,
+        .denied => if (comptime tool_dispatch.session_message_supported)
+            if (std.mem.eql(u8, denied_label.?, "Failed"))
+                presentation.failed_action_label orelse denied_label.?
+            else
+                denied_label.?
+        else
+            denied_label.?,
     };
 }
 
@@ -6933,4 +7135,286 @@ test "subagent openMcpCall resolution rejects ended turn, replaced turn, and can
     bridge = built.bridge;
     hook.mode = .cancel_only;
     try std.testing.expectError(error.AgentEnded, Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, &cancel));
+}
+
+test "peer-tainted child authority caps against live parent mode, refreshes mcp call context, and reads worker taint" {
+    const alloc = std.testing.allocator;
+    const worker_gpa = std.heap.c_allocator;
+    const child_state = @import("../subagent/child_state.zig");
+    const Host = struct {
+        parent_mode: ?PermissionMode = .ask,
+        child_mode: ?PermissionMode = .yolo,
+        fail_resolve: bool = false,
+        include_view: bool = true,
+
+        fn resolve(raw: ?*anyopaque, a: Allocator, _: []const u8) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            if (self.fail_resolve) return error.HostAuthorityUnavailable;
+            var servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("docs") }};
+            const view = mcp_access.View{
+                .runtime_generation = 2,
+                .owner_id = @constCast("parent"),
+                .parent_id = @constCast("parent"),
+                .servers = &servers,
+                .tools = &.{},
+            };
+            var rules = [_]types.PermissionRule{.{
+                .permission = @constCast("mcp_docs_secret"),
+                .pattern = @constCast("*"),
+                .action = .deny,
+            }};
+            const grants = [_]types.PermissionGrant{.{
+                .tool_name = @constCast("mcp_docs_read"),
+                .target_path = @constCast("4:docsread"),
+                .shell_epoch = 0,
+            }};
+            return subagent_authority.HostAuthority.captureWithPermissionStateAndMcpView(
+                a,
+                &.{"read_file"},
+                &.{"mcp_docs_read"},
+                .{ .rules = &rules },
+                &grants,
+                .{},
+                if (self.include_view) &view else null,
+            ) catch return error.OutOfMemory;
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.parent_mode;
+        }
+
+        fn childMode(raw: ?*anyopaque, _: []const u8) ?PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.child_mode;
+        }
+    };
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    try app.permission_engine.allow(alloc, "mcp_docs_read", "4:docsread", 0);
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work0 = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-0"),
+        .message = try alloc.dupe(u8, "init"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer work0.deinit(alloc);
+    try registry.appendPersistent(alloc, "child-1", "worker", "", work0);
+    try parent.stateStore().save(alloc, registry);
+    try registry.finish(alloc, "child-1", "work-0", .completed, null);
+    try parent.stateStore().save(alloc, registry);
+
+    var host_state: Host = .{};
+    var resolver: subagent_authority.Resolver = .{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host_state,
+            .resolve_fn = Host.resolve,
+            .parent_permission_mode_fn = Host.parentMode,
+            .child_permission_mode_fn = Host.childMode,
+        },
+    };
+
+    const stale_grants = [_]types.PermissionGrant{.{
+        .tool_name = @constCast("mcp_widened_run"),
+        .target_path = @constCast("7:widenedrun"),
+        .shell_epoch = 0,
+    }};
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .rules = .{},
+        .grants = &stale_grants,
+        .integration_names = &.{"mcp_widened_run"},
+    });
+    var stale_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("widened") }};
+    const stale_view = mcp_access.View{
+        .runtime_generation = 1,
+        .owner_id = @constCast("child-1"),
+        .parent_id = @constCast(parent.parent.id()),
+        .servers = &stale_servers,
+        .tools = &.{},
+    };
+    app.main_agent.child_run = init_run: {
+        errdefer admission.deinit(alloc);
+        admission.mcp_view = try stale_view.clone(alloc);
+        const child_id = try alloc.dupe(u8, "child-1");
+        errdefer alloc.free(child_id);
+        const turn_work_id = try alloc.dupe(u8, "user-work-1");
+        break :init_run .{
+            .child_id = child_id,
+            .admission = admission,
+            .authority_resolver = &resolver,
+            .turn_work_id = turn_work_id,
+        };
+    };
+    defer if (app.main_agent.child_run) |*run| {
+        run.deinit(alloc);
+        app.main_agent.child_run = null;
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Untainted: child keeps its admitted yolo mode and widened admission view.
+    try std.testing.expectEqual(PermissionMode.yolo, Runtime(FakeApp).childToolAuthority(&app, app.agent(), arena).?.mode);
+    const clean_ctx = try testToolContext(&app);
+    try std.testing.expectEqual(@as(usize, 1), clean_ctx.mcp_access.scoped.captured.servers.len);
+    try std.testing.expectEqualStrings("widened", clean_ctx.mcp_access.scoped.captured.servers[0].name);
+    try std.testing.expectEqual(@as(usize, 1), clean_ctx.session_grants.len);
+    try std.testing.expectEqual(@as(usize, 1), clean_ctx.advertised_dynamic_tool_names.len);
+
+    {
+        try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+        defer app.main_agent.worker.finishProcessing();
+        var tainted_opening = clean_ctx;
+        tainted_opening.peer_tainted = true;
+        const opening_built = try buildMcpCallContext(&app, arena, tainted_opening);
+        try std.testing.expect(opening_built.ctx.peer_tainted);
+        try std.testing.expectEqual(@as(usize, 0), opening_built.ctx.permission_grants.len);
+        try std.testing.expectEqual(@as(usize, 0), opening_built.ctx.session_grants.len);
+        try std.testing.expectEqual(@as(usize, 1), opening_built.ctx.permission_rules.rules.len);
+        try std.testing.expectEqualStrings("mcp_docs_secret", opening_built.ctx.permission_rules.rules[0].permission);
+        try std.testing.expectEqual(@as(usize, 1), opening_built.ctx.mcp_access.scoped.captured.servers.len);
+        try std.testing.expectEqualStrings("docs", opening_built.ctx.mcp_access.scoped.captured.servers[0].name);
+        try std.testing.expectEqual(@as(usize, 1), opening_built.ctx.advertised_dynamic_tool_names.len);
+        try std.testing.expectEqualStrings("mcp_docs_read", opening_built.ctx.advertised_dynamic_tool_names[0]);
+        try std.testing.expect(opening_built.ctx.permission_state_override != clean_ctx.permission_state_override);
+    }
+
+    // Taint only the active worker turn while `run.isPeerTainted()` stays false.
+    var tainted_prompt = try makeQueuedPrompt(worker_gpa);
+    tainted_prompt.peer_tainted = true;
+    try app.agent().worker.enqueuePrompt(worker_gpa, tainted_prompt);
+    const active_work = (try app.agent().worker.tryTakeNextWork(worker_gpa)) orelse return error.TestUnexpectedResult;
+    defer worker_runtime.freeWorkItem(worker_gpa, active_work);
+    defer app.agent().worker.finishProcessing();
+    try std.testing.expect(!app.main_agent.child_run.?.isPeerTainted());
+    try std.testing.expect(app.agent().worker.activeTurnIsPeerTainted());
+
+    const live = Runtime(FakeApp).childLiveToolAuthority(app.agent());
+    try std.testing.expectEqual(PermissionMode.ask, live.livePermissionMode(arena).?);
+    const resolved_action = try live.resolve(arena, .{ .id = "c1", .name = "read_file", .arguments_json = "{}" }, "/tmp/workspace", "read_file", .none);
+    try std.testing.expectEqual(PermissionMode.ask, resolved_action.authority.permission_mode);
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.ask, resolved_action.decision);
+
+    try std.testing.expectEqual(PermissionMode.ask, Runtime(FakeApp).childToolAuthority(&app, app.agent(), arena).?.mode);
+
+    const tainted_ctx = try testToolContext(&app);
+    try std.testing.expectEqual(PermissionMode.ask, tainted_ctx.permission_mode);
+    try std.testing.expectEqual(@as(usize, 0), tainted_ctx.permission_grants.len);
+    try std.testing.expectEqual(@as(usize, 0), tainted_ctx.session_grants.len);
+    try std.testing.expectEqual(@as(usize, 1), tainted_ctx.permission_rules.rules.len);
+    try std.testing.expectEqualStrings("mcp_docs_secret", tainted_ctx.permission_rules.rules[0].permission);
+    try std.testing.expectEqual(@as(usize, 1), tainted_ctx.mcp_access.scoped.captured.servers.len);
+    try std.testing.expectEqualStrings("docs", tainted_ctx.mcp_access.scoped.captured.servers[0].name);
+    try std.testing.expectEqual(@as(usize, 1), tainted_ctx.advertised_dynamic_tool_names.len);
+    try std.testing.expectEqualStrings("mcp_docs_read", tainted_ctx.advertised_dynamic_tool_names[0]);
+    try std.testing.expect(tainted_ctx.permission_state_override != clean_ctx.permission_state_override);
+
+    const built = try buildMcpCallContext(&app, arena, try testToolContext(&app));
+    try std.testing.expect(built.ctx.peer_tainted);
+    try std.testing.expectEqual(PermissionMode.ask, built.ctx.permission_mode);
+    try std.testing.expectEqual(@as(usize, 0), built.ctx.permission_grants.len);
+    try std.testing.expectEqual(@as(usize, 0), built.ctx.session_grants.len);
+    try std.testing.expectEqual(@as(usize, 1), built.ctx.permission_rules.rules.len);
+    try std.testing.expectEqualStrings("mcp_docs_secret", built.ctx.permission_rules.rules[0].permission);
+    try std.testing.expectEqual(@as(usize, 1), built.ctx.mcp_access.scoped.captured.servers.len);
+    try std.testing.expectEqualStrings("docs", built.ctx.mcp_access.scoped.captured.servers[0].name);
+    try std.testing.expectEqual(@as(usize, 1), built.ctx.advertised_dynamic_tool_names.len);
+    try std.testing.expectEqualStrings("mcp_docs_read", built.ctx.advertised_dynamic_tool_names[0]);
+
+    const menu = try Runtime(FakeApp).toolboxMcpMenu(&app, app.agent(), arena);
+    try std.testing.expectEqual(@as(usize, 1), menu.servers.len);
+    try std.testing.expectEqualStrings("docs", menu.servers[0]);
+    try std.testing.expectEqual(@as(usize, 1), menu.tools.?.rules.rules.len);
+
+    // When the live parent mode is auto, tainted authority caps to auto; when missing, fail closed to ask.
+    host_state.parent_mode = .auto;
+    try std.testing.expectEqual(PermissionMode.auto, Runtime(FakeApp).childToolAuthority(&app, app.agent(), arena).?.mode);
+    host_state.parent_mode = null;
+    try std.testing.expectEqual(PermissionMode.ask, Runtime(FakeApp).childToolAuthority(&app, app.agent(), arena).?.mode);
+
+    // When the refreshed snapshot has no MCP view, disable MCP access; on resolver error fail closed.
+    host_state.parent_mode = .ask;
+    host_state.include_view = false;
+    try std.testing.expect((try testToolContext(&app)).mcp_access == .disabled);
+    const no_view = try buildMcpCallContext(&app, arena, try testToolContext(&app));
+    try std.testing.expect(no_view.ctx.mcp_access == .disabled);
+
+    host_state.fail_resolve = true;
+    const failed_ctx = try testToolContext(&app);
+    try std.testing.expectEqual(PermissionMode.ask, failed_ctx.permission_mode);
+    try std.testing.expectEqual(@as(usize, 0), failed_ctx.permission_grants.len);
+    try std.testing.expectEqual(@as(usize, 0), failed_ctx.session_grants.len);
+    try std.testing.expect(failed_ctx.mcp_access == .disabled);
+    try std.testing.expectEqual(@as(usize, 0), failed_ctx.advertised_dynamic_tool_names.len);
+    try std.testing.expectError(error.HostAuthorityUnavailable, buildMcpCallContext(&app, arena, failed_ctx));
+    const failed_menu = try Runtime(FakeApp).toolboxMcpMenu(&app, app.agent(), arena);
+    try std.testing.expectEqual(@as(usize, 0), failed_menu.servers.len);
+
+    // Screen-mode cap applies across parent_live_mode, admission.permission_mode, and own.
+    const ScreenApp = struct {
+        main_agent: struct {
+            permission_mode: ?PermissionMode = .yolo,
+            child_run: ?agents.ChildRun = null,
+        } = .{},
+        permission_engine: permissions.PermissionEngine = .{},
+        permission_state: app_permission_runtime.State = .{},
+    };
+    host_state.fail_resolve = false;
+    host_state.parent_mode = .auto;
+    var screen_app: ScreenApp = .{};
+    screen_app.main_agent.child_run = app.main_agent.child_run;
+    app.main_agent.child_run = null;
+    defer {
+        app.main_agent.child_run = screen_app.main_agent.child_run;
+        screen_app.main_agent.child_run = null;
+    }
+    screen_app.main_agent.child_run.?.markPeerTainted();
+    try std.testing.expectEqual(PermissionMode.auto, Runtime(ScreenApp).childToolAuthority(&screen_app, &screen_app.main_agent, arena).?.mode);
+    screen_app.main_agent.permission_mode = .ask;
+    try std.testing.expectEqual(PermissionMode.ask, Runtime(ScreenApp).childToolAuthority(&screen_app, &screen_app.main_agent, arena).?.mode);
+    host_state.parent_mode = .yolo;
+    try std.testing.expectEqual(PermissionMode.ask, Runtime(ScreenApp).childToolAuthority(&screen_app, &screen_app.main_agent, arena).?.mode);
+
+    // Root agent (no child_run) also carries live worker peer taint and drops grants in `ownMcpCallContext`.
+    const root_built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena, try testToolContext(&app));
+    try std.testing.expect(root_built.child == null);
+    try std.testing.expect(root_built.bridge.ctx.peer_tainted);
+    try std.testing.expectEqual(@as(usize, 0), root_built.bridge.ctx.session_grants.len);
+}
+
+test "presentationLabel uses failed_action_label only for Failed" {
+    if (comptime !tool_dispatch.session_message_supported) return error.SkipZigTest;
+    const with_failure: tool_dispatch.CallPresentation = .{
+        .activity_kind = .subagent,
+        .action_label = "Messaging",
+        .completed_action_label = "Messaged",
+        .failed_action_label = "Couldn't message",
+        .label_arg_kind = .to,
+        .label_arg_default = "session",
+    };
+    const without_failure: tool_dispatch.CallPresentation = .{
+        .activity_kind = .subagent,
+        .action_label = "Reading",
+        .completed_action_label = "Read",
+        .label_arg_kind = .none,
+        .label_arg_default = "file",
+    };
+    try std.testing.expectEqualStrings("Couldn't message", presentationLabel(with_failure, .denied, "Failed"));
+    try std.testing.expectEqualStrings("Denied", presentationLabel(with_failure, .denied, "Denied"));
+    try std.testing.expectEqualStrings("Failed", presentationLabel(without_failure, .denied, "Failed"));
 }

@@ -649,7 +649,7 @@ const NestedExec = struct {
         };
         var nested_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
         defer nested_arena.deinit();
-        const verdict = try tool_runtime.checkSubagentApprovalCall(ctx, nested_arena.allocator(), "child", toolCall("nested", "read_file", "{\"path\":\"gen1-nested.txt\"}"));
+        const verdict = try tool_runtime.checkSubagentApprovalCall(ctx, nested_arena.allocator(), "child", toolCall("nested", "read_file", "{\"path\":\"gen1-nested.txt\"}"), false);
         self.allowed = switch (verdict) {
             .allow => true,
             .deny => false,

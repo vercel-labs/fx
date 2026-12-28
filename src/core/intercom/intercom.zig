@@ -21,6 +21,8 @@
 //! module along the model. The module imports only the standard library,
 //! so the driver's lab builds it alone.
 
+pub const supported = false;
+pub const max_handle_bytes: usize = 32;
 const contact = @import("contact.zig");
 const contacts = @import("contacts.zig");
 const availability = @import("availability.zig");

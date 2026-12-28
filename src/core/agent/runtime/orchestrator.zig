@@ -1,6 +1,7 @@
 const std = @import("std");
 const experiment_build = @import("../../config/experiment_build.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
+const agent_frame = @import("../../shared/agent_frame.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -29,6 +30,7 @@ const session_usage = @import("../../session_usage/session_usage.zig");
 const experiments = @import("../../config/experiments.zig");
 const history_range = @import("../../shared/history_range.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const agent_mentions = @import("../../agent_mentions/agent_mentions.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const session_runtime = @import("../../session/session.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -47,6 +49,7 @@ const hold_marker = @import("../../shared/hold_marker.zig");
 const test_markers = @import("../../shared/test_markers.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
+const peer_mentions_enabled = experiment_build.native and !host_target.is_wasm;
 const secret = @import("../../auth/secret.zig");
 const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
@@ -696,8 +699,56 @@ fn take_steering_boundary(
     const take = deps.take_steering_boundary orelse
         return if (kind == .cancelled) .interrupt else .none;
     const boundary = try take(deps.ctx, arena, turn_id, kind);
-    if (boundary == .continue_turn) finalization.noteJoined(boundary.continue_turn);
+    if (boundary == .continue_turn) {
+        finalization.noteJoined(boundary.continue_turn);
+        // Probe live peer state at context entry, outside `worker_mutex`,
+        // rather than freezing status at submit (`HonestStatus`).
+        if (comptime peer_mentions_enabled) {
+            for (boundary.continue_turn) |*message| {
+                message.mention_note = try peerMentionNote(deps, arena, message.peer_mentions);
+            }
+        }
+    }
     return boundary;
+}
+
+/// Probes bound `.peer` mentions by immutable `session_id` at context entry and
+/// formats `<agent_mentions>` with validated `session_id` and `state` only, or
+/// `null` when gated off, empty, or no valid peers remain. Owned by `arena`.
+fn peerMentionNote(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    refs: []const agent_mentions.Ref,
+) Allocator.Error!?[]u8 {
+    if (comptime !peer_mentions_enabled) return null;
+    if (!experiments.on(.walkie_talkie)) return null;
+    if (refs.len == 0) return null;
+    const resolve = deps.resolve_peer_mentions orelse return null;
+    const capped = refs[0..@min(refs.len, agent_mentions.max_refs_per_prompt)];
+    var resolved_buf: [agent_mentions.max_refs_per_prompt]agent_mentions.ResolvedPeer = undefined;
+    const count = @min(resolve(deps.ctx, capped, &resolved_buf), capped.len);
+    if (count == 0) return null;
+    return agent_mentions.formatContextBlock(arena, resolved_buf[0..count]);
+}
+
+/// Inserts `<agent_mentions>` as a `.context_note` at the turn's first boundary
+/// without altering the saved user prompt or `log.jsonl` schema. A turn resumed
+/// from a checkpoint that already holds `<agent_mentions>` keeps it once.
+fn carryPeerMentions(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    refs: []const agent_mentions.Ref,
+) Allocator.Error!void {
+    if (comptime !peer_mentions_enabled) return;
+    var boundary: usize = 0;
+    while (boundary < within_turn_suffix.items.len and within_turn_suffix.items[boundary].role == .system and
+        within_turn_suffix.items[boundary].context_note) : (boundary += 1)
+    {
+        if (std.mem.startsWith(u8, within_turn_suffix.items[boundary].content orelse "", agent_mentions.note_heading)) return;
+    }
+    const note = try peerMentionNote(deps, arena, refs) orelse return;
+    try within_turn_suffix.insert(arena, boundary, .{ .role = .system, .content = note, .context_note = true });
 }
 
 /// A handoff ends the turn so the queued prompt can run as its own turn.
@@ -706,6 +757,7 @@ fn take_steering_boundary(
 fn finish_steering_handoff(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     job: QueuedPrompt,
     partial_assistant: ?[]const u8,
     completed_tool_names: [][]u8,
@@ -728,6 +780,7 @@ fn finish_steering_handoff(
         stop_state.retained_candidate,
         &stop_state.terminal_materializing,
     );
+    peer_mail.syncAndFlush(deps);
     finish_trace.finish("steering_handoff");
 }
 
@@ -743,6 +796,125 @@ const SteeringBoundaryAction = enum {
     handoff,
 };
 
+/// Tracks inbound peer message IDs taken by the current turn until their
+/// prompt or steering entry is persisted and synced (or flushed immediately
+/// when the host keeps neither `append_turn_piece` nor `recovery_checkpoint`).
+const PeerMailPersistence = struct {
+    const Entry = struct {
+        bytes: [worker_runtime.peer_msg_id_bytes]u8 = @splat(0),
+        len: u8 = 0,
+
+        fn slice(self: *const Entry) []const u8 {
+            return self.bytes[0..@min(@as(usize, self.len), self.bytes.len)];
+        }
+    };
+
+    items: std.ArrayList(Entry) = .empty,
+    job: ?*const QueuedPrompt = null,
+
+    fn hasAny(self: *const PeerMailPersistence) bool {
+        return self.items.items.len > 0;
+    }
+
+    fn note(self: *PeerMailPersistence, arena: Allocator, deps: *const AgentRuntimeDeps, msg_id: []const u8) Allocator.Error!void {
+        if (deps.peer_mail_persisted == null or msg_id.len == 0) return;
+        const n = @min(msg_id.len, worker_runtime.peer_msg_id_bytes);
+        var entry: Entry = .{ .len = @intCast(n) };
+        @memcpy(entry.bytes[0..n], msg_id[0..n]);
+        try self.items.append(arena, entry);
+    }
+
+    fn noteGuidance(
+        self: *PeerMailPersistence,
+        arena: Allocator,
+        deps: *const AgentRuntimeDeps,
+        guidance: []const worker_runtime.SteeringMessage,
+    ) Allocator.Error!bool {
+        if (deps.peer_mail_persisted == null) return false;
+        const before = self.items.items.len;
+        for (guidance) |*message| {
+            try self.note(arena, deps, message.peerMsgId());
+        }
+        return self.items.items.len > before;
+    }
+
+    fn flush(self: *PeerMailPersistence, deps: *const AgentRuntimeDeps) void {
+        if (self.items.items.len == 0) return;
+        if (deps.peer_mail_persisted) |notify| {
+            for (self.items.items) |*entry| {
+                notify(deps.ctx, entry.slice());
+            }
+        }
+        self.items.clearRetainingCapacity();
+    }
+
+    fn syncAndFlush(self: *PeerMailPersistence, deps: *const AgentRuntimeDeps) void {
+        if (!self.hasAny()) return;
+        if (deps.sync_session_log) |sync| {
+            sync(deps.ctx) catch |err| {
+                debug_trace.logf("session", "event=peer_mail_sync_failed err={s}", .{@errorName(err)});
+                return;
+            };
+        }
+        self.flush(deps);
+    }
+
+    fn ackAfterStart(
+        self: *PeerMailPersistence,
+        deps: *const AgentRuntimeDeps,
+        finalization: *TurnFinalizationGuard,
+        job: QueuedPrompt,
+        current_turn_messages: []const ChatMessage,
+        attempted_start_write: bool,
+    ) void {
+        if (!self.hasAny()) return;
+        if (deps.peer_mail_persisted == null) {
+            self.items.clearRetainingCapacity();
+            return;
+        }
+        if (deps.append_turn_piece == null and deps.recovery_checkpoint == null) {
+            self.flush(deps);
+            return;
+        }
+        if (deps.append_turn_piece == null) return;
+        if (attempted_start_write) {
+            if (finalization.prompt_unsaved) return;
+        } else {
+            persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err| {
+                debug_trace.logf("session", "event=peer_mail_persist_failed err={s}", .{@errorName(err)});
+                return;
+            };
+        }
+        self.syncAndFlush(deps);
+    }
+
+    fn persistAndAckSteering(
+        self: *PeerMailPersistence,
+        deps: *const AgentRuntimeDeps,
+        finalization: *TurnFinalizationGuard,
+        current_turn_messages: []const ChatMessage,
+    ) void {
+        if (!self.hasAny()) return;
+        const job = self.job orelse return;
+        self.ackAfterStart(deps, finalization, job.*, current_turn_messages, false);
+    }
+};
+
+fn appendSteeringAndAckPeerMail(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
+    finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
+    guidance: []const worker_runtime.SteeringMessage,
+) !void {
+    try append_steering_guidance(arena, within_turn_suffix, compacted_suffix_len, guidance);
+    if (try peer_mail.noteGuidance(arena, deps, guidance)) {
+        peer_mail.persistAndAckSteering(deps, finalization, within_turn_suffix.items);
+    }
+}
+
 /// Observes one steering boundary and drains any guidance into the
 /// within-turn suffix. Handoff is only classified here; finishing the turn is
 /// the caller's decision.
@@ -751,14 +923,16 @@ fn observe_steering_boundary(
     arena: Allocator,
     result_alloc: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     turn_id: u64,
     kind: worker_runtime.SteeringBoundaryKind,
 ) !SteeringBoundaryAction {
     const boundary = try take_steering_boundary(deps, finalization, result_alloc, turn_id, kind);
     switch (boundary) {
         .continue_turn => |guidance| {
-            try append_steering_guidance(arena, within_turn_suffix, guidance);
+            try appendSteeringAndAckPeerMail(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, guidance);
             return .continued;
         },
         .handoff => return .handoff,
@@ -773,15 +947,27 @@ fn observe_steering_boundary(
 fn append_steering_guidance(
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
     guidance: []const worker_runtime.SteeringMessage,
 ) !void {
     for (guidance) |message| {
         try within_turn_suffix.append(arena, .{
             .role = .user,
-            .content = try framedMessage(arena, message.author, message.text),
+            .content = try framedMessage(arena, message.author, message.text, message.peer_tainted),
+            .author = message.author,
+            .peer_tainted = message.peer_tainted,
             .input_id = message.input_id,
         });
         if (message.author == .child) subagent_reports.traceTaken(arena, .{}, message.text);
+    }
+    if (comptime peer_mentions_enabled) {
+        var notes: std.ArrayList(ChatMessage) = .empty;
+        defer notes.deinit(arena);
+        for (guidance) |message| {
+            const note = message.mention_note orelse continue;
+            try notes.append(arena, .{ .role = .system, .content = try arena.dupe(u8, note), .context_note = true });
+        }
+        try insertBoundaryNotes(arena, within_turn_suffix, compacted_suffix_len, notes.items);
     }
 }
 
@@ -815,7 +1001,7 @@ const SteeringGuidanceKind = enum {
 fn classifySteeringGuidance(guidance: []const worker_runtime.SteeringMessage) SteeringGuidanceKind {
     if (guidance.len == 0) return .none;
     for (guidance) |message| {
-        if (message.author != .child) return .other;
+        if (!message.author.framedBySender()) return .other;
     }
     return .child_only;
 }
@@ -884,7 +1070,9 @@ fn append_pending_steering_after_assistant(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     turn_id: u64,
     assistant_text: []const u8,
     provider_replay: ?types.ProviderReplay,
@@ -914,17 +1102,37 @@ fn append_pending_steering_after_assistant(
             .provider_replay = provider_replay,
         });
     }
-    try append_steering_guidance(arena, within_turn_suffix, guidance);
+    try appendSteeringAndAckPeerMail(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, guidance);
     return guidance_kind;
 }
 
+/// Validates that `text` consists strictly of one or more `\n\n`-delimited
+/// frames produced by `agent_frame.wrapParentPeerTainted` (which returns its
+/// input verbatim only when `agent_frame`'s own `isParentPeerTaintedFrame`
+/// accepts it).
+fn isParentPeerTaintedFrames(text: []const u8) bool {
+    var rest = text;
+    while (true) {
+        if (std.mem.find(u8, rest, "\n\n\n")) |sep| {
+            if (!agent_frame.isParentPeerTaintedFrame(rest[0 .. sep + 1])) return false;
+            rest = rest[sep + 3 ..];
+        } else {
+            return agent_frame.isParentPeerTaintedFrame(rest);
+        }
+    }
+}
+
 /// A message an agent receives mid-turn, framed by its author.
-fn framedMessage(arena: Allocator, author: worker_runtime.MessageAuthor, text: []const u8) ![]u8 {
+fn framedMessage(arena: Allocator, author: worker_runtime.MessageAuthor, text: []const u8, peer_tainted: bool) ![]u8 {
     return switch (author) {
         .user => runtime_execution_memory.steeringMessage(arena, text),
-        .parent => runtime_execution_memory.parentSteeringMessage(arena, text),
-        // Framed by the sender, as an untrusted report.
-        .child => arena.dupe(u8, text),
+        .parent => if (peer_tainted and isParentPeerTaintedFrames(text))
+            arena.dupe(u8, text)
+        else
+            runtime_execution_memory.parentSteeringMessage(arena, text),
+        // Framed by the sender, as an untrusted report or a linked
+        // session's message (`agent_frame.peerMessage`).
+        .child, .peer => arena.dupe(u8, text),
     };
 }
 
@@ -957,7 +1165,9 @@ fn append_immediate_steering_after_cancel(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     turn_id: u64,
     assistant_text: []const u8,
 ) !bool {
@@ -974,7 +1184,7 @@ fn append_immediate_steering_after_cancel(
             .content = try arena.dupe(u8, remaining_assistant),
         });
     }
-    try append_steering_guidance(arena, within_turn_suffix, guidance);
+    try appendSteeringAndAckPeerMail(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, guidance);
     return true;
 }
 
@@ -986,7 +1196,9 @@ fn continue_steering_after_stop(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     turn_id: u64,
     stop_state: *CommonStopState,
     joined_replies: *std.ArrayList([]const u8),
@@ -999,7 +1211,7 @@ fn continue_steering_after_stop(
     };
     const guidance_kind = classifySteeringGuidance(guidance);
     if (guidance_kind == .none) return false;
-    try append_steering_guidance(arena, within_turn_suffix, guidance);
+    try appendSteeringAndAckPeerMail(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, guidance);
     if (guidance_kind == .child_only and !stop_state.retained_candidate_is_synthetic) {
         if (stop_state.retained_candidate) |retained| {
             if (try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, retained)) {
@@ -1022,13 +1234,15 @@ fn steerAfterCancelledStop(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     turn_id: u64,
     stop_state: *CommonStopState,
     step_left: bool,
 ) !bool {
     if (!step_left) return false;
-    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, finalization, turn_id, "")) return false;
+    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, "")) return false;
     stop_state.retained_candidate = null;
     stop_state.retained_candidate_is_synthetic = false;
     stop_state.latest_partial = null;
@@ -1043,7 +1257,9 @@ fn continueAfterFxStopAllowed(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     turn_id: u64,
     stop_state: *CommonStopState,
     joined_replies: *std.ArrayList([]const u8),
@@ -1057,7 +1273,7 @@ fn continueAfterFxStopAllowed(
     const user_stop_may_continue = user_stop_message != null or
         user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done);
     const kind: worker_runtime.SteeringBoundaryKind = if (user_stop_may_continue) .model else .finalizing;
-    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, joined_replies, kind)) return true;
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, stop_state, joined_replies, kind)) return true;
     const message = user_stop_message orelse if (can_continue)
         user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
     else
@@ -1071,7 +1287,7 @@ fn continueAfterFxStopAllowed(
         });
         return true;
     }
-    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, joined_replies, .finalizing);
+    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, stop_state, joined_replies, .finalizing);
 }
 
 /// Settles a cancel that steering asked for as a finished reply's tools phase ended, before the reply's Stop hooks
@@ -1083,7 +1299,9 @@ fn settleSteeringAfterReply(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     turn_id: u64,
     cancel_flag: *const std.atomic.Value(bool),
     reply: []const u8,
@@ -1095,7 +1313,7 @@ fn settleSteeringAfterReply(
         _ = try take_steering_boundary(deps, finalization, arena, turn_id, .release);
         return false;
     }
-    return (try append_pending_steering_after_assistant(deps, arena, within_turn_suffix, finalization, turn_id, reply, provider_replay, .model)) != .none;
+    return (try append_pending_steering_after_assistant(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, reply, provider_replay, .model)) != .none;
 }
 
 /// The resend a step's request planned after a failed attempt.
@@ -1134,6 +1352,8 @@ const StepCancel = struct {
     turn_id: u64,
     resend: PlannedResend,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: *const usize,
+    peer_mail: *PeerMailPersistence,
     completed_tool_names: *const std.ArrayList([]u8),
     interrupted_persisted: *bool,
     step_ctx: TraceContext,
@@ -1303,7 +1523,7 @@ const StepCancel = struct {
             try self.within_turn_suffix.append(self.arena, .{ .role = .assistant, .content = try self.arena.dupe(u8, remaining_assistant) });
             try endReply(self.deps);
         }
-        try append_steering_guidance(self.arena, self.within_turn_suffix, guidance);
+        try appendSteeringAndAckPeerMail(self.deps, self.arena, self.within_turn_suffix, self.compacted_suffix_len.*, self.finalization, self.peer_mail, guidance);
         stream_ctx.forgetInterruptedSource();
         self.resend.drop();
         return .continued;
@@ -1392,6 +1612,9 @@ const StepCancel = struct {
             stream_ctx.forgetAttemptText();
             steered = true;
             try checkpoint.save(self, request_recovery);
+            if (self.deps.append_turn_piece != null or self.deps.recovery_checkpoint != null) {
+                self.peer_mail.syncAndFlush(self.deps);
+            }
             debug_trace.eventf("agent", "steering_joined_retry_wait", self.step_ctx, "try={d}", .{request_recovery.attempt()});
         }
     }
@@ -1400,7 +1623,7 @@ const StepCancel = struct {
     /// (`joinSteeringAfter`). It is the person's new request, so the resend
     /// the step planned is dropped. Returns false when none waits.
     fn joinSteering(self: *const StepCancel, partial_assistant: []const u8) !bool {
-        if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, partial_assistant)) return false;
+        if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.compacted_suffix_len.*, self.finalization, self.peer_mail, self.turn_id, partial_assistant)) return false;
         self.resend.drop();
         // The cancel that ended this step's request was the steering's, and the turn goes on with it, so the trace
         // reads the request as replaced, not failed.
@@ -1419,7 +1642,7 @@ const StepCancel = struct {
         earlier_run: *EarlierRun,
         semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     ) !CancelledStepEnd {
-        if (try earlier_run.joinSteering(self.deps, semantic_presentation, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, self.step_ctx.step_id)) {
+        if (try earlier_run.joinSteering(self.deps, semantic_presentation, self.arena, self.within_turn_suffix, self.compacted_suffix_len.*, self.finalization, self.peer_mail, self.turn_id, self.step_ctx.step_id)) {
             self.resend.drop();
             return .steered;
         }
@@ -1487,11 +1710,13 @@ fn joinSteeringAfter(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    compacted_suffix_len: usize,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     turn_id: u64,
     partial_assistant: []const u8,
 ) !bool {
-    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, finalization, turn_id, partial_assistant)) return false;
+    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, partial_assistant)) return false;
     if (partial_assistant.len > 0) try endReply(deps);
     return true;
 }
@@ -1575,12 +1800,14 @@ const EarlierRun = struct {
         semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
         arena: Allocator,
         within_turn_suffix: *std.ArrayList(ChatMessage),
+        compacted_suffix_len: usize,
         finalization: *TurnFinalizationGuard,
+        peer_mail: *PeerMailPersistence,
         turn_id: u64,
         step_id: u64,
     ) !bool {
         try self.show(deps, semantic_presentation, turn_id, step_id);
-        if (!try joinSteeringAfter(deps, arena, within_turn_suffix, finalization, turn_id, self.text())) return false;
+        if (!try joinSteeringAfter(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, self.text())) return false;
         self.steered = true;
         return true;
     }
@@ -1597,11 +1824,13 @@ const EarlierRun = struct {
         arena: Allocator,
         result_alloc: Allocator,
         within_turn_suffix: *std.ArrayList(ChatMessage),
+        compacted_suffix_len: usize,
         finalization: *TurnFinalizationGuard,
+        peer_mail: *PeerMailPersistence,
         turn_id: u64,
         step_id: u64,
     ) !SteeringBoundaryAction {
-        if (!self.waits()) return observe_steering_boundary(deps, arena, result_alloc, within_turn_suffix, finalization, turn_id, .model);
+        if (!self.waits()) return observe_steering_boundary(deps, arena, result_alloc, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, .model);
         try self.show(deps, semantic_presentation, turn_id, step_id);
         const guidance = switch (try take_steering_boundary(deps, finalization, result_alloc, turn_id, .model)) {
             .continue_turn => |messages| messages,
@@ -1613,7 +1842,7 @@ const EarlierRun = struct {
             try within_turn_suffix.append(arena, .{ .role = .assistant, .content = try arena.dupe(u8, earlier_text) });
             try endReply(deps);
         }
-        try append_steering_guidance(arena, within_turn_suffix, guidance);
+        try appendSteeringAndAckPeerMail(deps, arena, within_turn_suffix, compacted_suffix_len, finalization, peer_mail, guidance);
         self.steered = true;
         return .continued;
     }
@@ -1635,6 +1864,7 @@ fn endBeforeFirstStep(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     finalization: *TurnFinalizationGuard,
+    peer_mail: *PeerMailPersistence,
     job: QueuedPrompt,
     earlier_run: *EarlierRun,
     completed_tool_names: [][]u8,
@@ -1661,6 +1891,7 @@ fn endBeforeFirstStep(
                 null,
                 &terminal_materializing,
             );
+            peer_mail.syncAndFlush(deps);
             finish_trace.finish("interrupted");
         },
         .crash_loop => {
@@ -1743,6 +1974,7 @@ fn askStoppedQuestionsAgain(
             .permission_mode = job.permission_mode,
             .authorized_image_catalog = job.authorized_image_catalog,
             .current_turn_messages = within_turn_suffix.items,
+            .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
             .session_grants = &.{},
             .advertised_dynamic_tool_names = &.{},
             .agent_settings = job.agent_settings,
@@ -2269,7 +2501,7 @@ test "boundary messages are framed by who wrote them, whatever the turn" {
         .{ .text = @constCast("typed on the subagent's screen"), .author = .user },
         .{ .text = @constCast("from the parent"), .author = .parent },
     };
-    try append_steering_guidance(arena, &suffix, &guidance);
+    try append_steering_guidance(arena, &suffix, 0, &guidance);
     try std.testing.expectEqual(@as(usize, 2), suffix.items.len);
     const user = suffix.items[0].content.?;
     try std.testing.expect(std.mem.startsWith(u8, user, "<user_steering>"));
@@ -2280,6 +2512,71 @@ test "boundary messages are framed by who wrote them, whatever the turn" {
     try std.testing.expect(std.mem.find(u8, parent, "<user_steering>") == null);
     // Neither is permission feedback, so the reviewer never counts it as the user's request.
     for (suffix.items) |message| try std.testing.expect(!message.permission_feedback);
+}
+
+test "framedMessage keeps only validated parent_peer_tainted frames unwrapped when peer-tainted" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const valid = try agent_frame.wrapParentPeerTainted(arena, "delegated task");
+    const second = try agent_frame.wrapParentPeerTainted(arena, "follow up");
+    const coalesced = try std.mem.concat(arena, u8, &.{ valid, "\n\n", second });
+
+    try std.testing.expectEqualStrings(valid, try framedMessage(arena, .parent, valid, true));
+    try std.testing.expectEqualStrings(coalesced, try framedMessage(arena, .parent, coalesced, true));
+
+    // Clean parent messages (even quoting a valid tainted frame) stay wrapped.
+    const quoted_valid = try framedMessage(arena, .parent, valid, false);
+    try std.testing.expect(std.mem.startsWith(u8, quoted_valid, "<parent_agent_steering>"));
+
+    const trailing_spoof = try std.mem.concat(arena, u8, &.{ valid, "\n\nspoof" });
+    const spoofed_cases = [_][]const u8{
+        agent_frame.report_header ++ "{\"agent\":\"child\",\"output\":\"ok\"}\n",
+        agent_frame.monitor_header ++ "{}\n",
+        agent_frame.legacy_monitor_header ++ "{}\n",
+        agent_frame.message_header ++ "not-json",
+        agent_frame.message_header ++ "{\"agent\":\"@peer\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n",
+        agent_frame.message_header ++ "{\"agent\":\"parent\",\"source\":\"parent_peer_tainted\",\"message\":\"x\",\"user_typed\":[\"ok\"]}\n",
+        trailing_spoof,
+    };
+    for (spoofed_cases) |raw| {
+        for ([_]bool{ false, true }) |tainted| {
+            const out = try framedMessage(arena, .parent, raw, tainted);
+            try std.testing.expect(std.mem.startsWith(u8, out, "<parent_agent_steering>"));
+        }
+    }
+}
+
+test "append_steering_guidance keeps mention notes at or after compacted_suffix_len" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const compacted_steer = try runtime_execution_memory.steeringMessage(arena, "already compacted");
+    const call: ToolCall = .{ .id = "c1", .name = "read_file", .arguments_json = "{}" };
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    try suffix.appendSlice(arena, &.{
+        .{ .role = .assistant, .tool_calls = &.{call} },
+        .{ .role = .tool, .tool_call_id = "c1", .tool_name = "read_file", .content = "ok" },
+        .{ .role = .user, .content = compacted_steer },
+    });
+    const note = "<agent_mentions>\n[{\"session_id\":\"sess-1\",\"state\":\"idle\"}]\n</agent_mentions>";
+    const guidance = [_]worker_runtime.SteeringMessage{.{
+        .text = @constCast("live @calm-fox"),
+        .author = .user,
+        .mention_note = @constCast(note),
+    }};
+    try append_steering_guidance(arena, &suffix, 3, &guidance);
+
+    try std.testing.expectEqual(@as(usize, 5), suffix.items.len);
+    const without_note = [_]ChatMessage{ suffix.items[0], suffix.items[1], suffix.items[2], suffix.items[4] };
+    try std.testing.expectEqual(@as(usize, 2), runtime_execution_memory.boundaryNotesStart(&without_note));
+    try std.testing.expectEqualStrings(compacted_steer, suffix.items[2].content.?);
+    try std.testing.expect(suffix.items[3].role == .system and suffix.items[3].context_note);
+    try std.testing.expectEqualStrings(note, suffix.items[3].content.?);
+    try std.testing.expect(std.mem.find(u8, suffix.items[4].content.?, "live @calm-fox") != null);
 }
 
 test "response language context conflicts reads a CJK context message whole past the probe limit" {
@@ -5007,10 +5304,16 @@ fn boundRejectedOversizedArguments(
 /// when the call isn't a valid toolbox run, or names toolbox itself, a host's
 /// own tool, or nothing fx can find now; that call stays a toolbox run, whose
 /// result says why.
+fn toolboxBehindContains(behind: []const []const u8, name: []const u8) bool {
+    for (behind) |entry| if (std.mem.eql(u8, entry, name)) return true;
+    return false;
+}
+
 fn toolboxRunSubject(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
+    toolbox_behind: []const []const u8,
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
@@ -5021,7 +5324,12 @@ fn toolboxRunSubject(
     subject.name = run.name;
     subject.arguments_json = run.arguments_json;
     subject.carried_by = call.name;
-    if (deps.tool_registry.lookup(run.name)) |spec| return if (toolbox.runs(spec.*)) subject else null;
+    if (deps.tool_registry.lookup(run.name)) |spec| {
+        if (comptime tool_dispatch.session_message_supported) {
+            if (std.mem.eql(u8, spec.name, "session_message") and !toolboxBehindContains(toolbox_behind, spec.name)) return null;
+        }
+        return if (toolbox.runs(spec.*)) subject else null;
+    }
     for (advertised_tools.*) |tool| {
         if (std.mem.eql(u8, tool.name, run.name)) return if (tool.mcp_binding != null) subject else null;
     }
@@ -5060,11 +5368,12 @@ fn toolboxSubject(
     call: ToolCall,
     locations: ?*const skill_contract.Locations,
     servers: []const []const u8,
+    toolbox_behind: []const []const u8,
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
     if (!toolbox.isCall(call.name) or call.argument_integrity != .valid) return null;
-    if (try toolboxRunSubject(deps, arena, call, advertised_tools, advertised_names)) |subject| return subject;
+    if (try toolboxRunSubject(deps, arena, call, toolbox_behind, advertised_tools, advertised_names)) |subject| return subject;
     const lookup = (try toolbox.lookupOf(arena, call, locations, servers, deps.tool_registry)) orelse return null;
     var marked = call;
     marked.toolbox_lookup = lookup;
@@ -9324,7 +9633,7 @@ fn waitForUser(
             // The request keeps waiting while the provider picker is open:
             // a switch ends it, and closing the picker leaves Enter and Esc.
             .switch_provider => {
-                try deps.push_event(deps.ctx, .open_provider_picker);
+                try deps.push_event(deps.ctx, .{ .open_provider_picker = .{} });
                 return waitForAnswer(request_recovery);
             },
             .cancel => .cancelled,
@@ -9339,7 +9648,7 @@ fn waitForUser(
             // As for credits: the request waits while the provider picker is
             // open, and a switch ends it with the prompt back.
             .switch_provider => {
-                try deps.push_event(deps.ctx, .open_provider_picker);
+                try deps.push_event(deps.ctx, .{ .open_provider_picker = .{} });
                 return waitForAnswer(request_recovery);
             },
             .cancel => .cancelled,
@@ -11638,6 +11947,12 @@ pub fn processAgentPrompt(
         effective_job.turn_id = debug_trace.nextTurnId();
     }
     var effective_config = config;
+    if (effective_job.peer_tainted or
+        (effective_job.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(effective_job.prompt)) or
+        (if (effective_job.resumed.checkpoint) |checkpoint| checkpoint.execution.peer_tainted_prefix else false))
+    {
+        effective_config.peer_tainted = true;
+    }
     if (effective_config.origin == .subagent and effective_config.subagent_id == 0) {
         effective_config.subagent_id = debug_trace.nextSubagentId();
     }
@@ -11672,7 +11987,7 @@ pub fn processAgentPrompt(
         .session_id = effective_lifecycle.scope.session_id orelse "",
         .model = effective_job.model,
         .effort = effective_job.agent_settings.effort.label(),
-        .prompt = effective_job.prompt,
+        .prompt = if (effective_job.author == .peer or effective_config.peer_tainted) "" else effective_job.prompt,
         .started_at_ms = io_mod.milliTimestamp(),
     });
     defer {
@@ -13397,11 +13712,13 @@ fn processQueuedPromptInner(
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
     earlier_run.workspace_root = config.workspace_root;
+    var peer_mail: PeerMailPersistence = .{};
+    try peer_mail.note(arena, deps, job.peerMsgId());
     // The crash-loop guard is a resumed turn's first decision: at it the turn
     // takes no step, whatever waits, such as steering or a saved reply
     // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
     if (recovery_rules.stopsTurn(earlier_run.crashes)) {
-        return endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .crash_loop);
+        return endBeforeFirstStep(deps, semantic_presentation, finalization, &peer_mail, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .crash_loop);
     }
 
     // A resumed turn's images must still be the ones its earlier run sent.
@@ -13413,8 +13730,8 @@ fn processQueuedPromptInner(
                 .{ .cancel_flag = config.cancel_flag },
             ) catch |err| {
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
-                    if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :verify;
-                    try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+                    if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, 0, finalization, &peer_mail, turn_id, 0)) continue :verify;
+                    try endBeforeFirstStep(deps, semantic_presentation, finalization, &peer_mail, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                     return;
                 }
                 debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={s}", .{ attachment.id, @errorName(err) });
@@ -13428,8 +13745,8 @@ fn processQueuedPromptInner(
     // A question the stop left open is asked again before anything goes to
     // the model (D118); the crash-loop guard above came first.
     if (try askStoppedQuestionsAgain(deps, finalization, arena, config, job, turn_id, &within_turn_suffix) == .cancelled) {
-        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) {
-            try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, 0, finalization, &peer_mail, turn_id, 0)) {
+            try endBeforeFirstStep(deps, semantic_presentation, finalization, &peer_mail, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
             return;
         }
     }
@@ -13448,8 +13765,8 @@ fn processQueuedPromptInner(
         const read = read: while (true) {
             break :read read_fn(deps.ctx, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
-                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :read;
-                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, 0, finalization, &peer_mail, turn_id, 0)) continue :read;
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, &peer_mail, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
         };
@@ -13492,8 +13809,8 @@ fn processQueuedPromptInner(
         resolve_capabilities: while (true) {
             request_capabilities = deps.resolve_model_capabilities(deps.ctx, arena, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
-                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :resolve_capabilities;
-                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, 0, finalization, &peer_mail, turn_id, 0)) continue :resolve_capabilities;
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, &peer_mail, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
             break :resolve_capabilities;
@@ -13503,8 +13820,8 @@ fn processQueuedPromptInner(
     // A resumed turn's image snapshot reads above are host waits that a
     // one-thread host does not pulse.
     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
-        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) {
-            try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, 0, finalization, &peer_mail, turn_id, 0)) {
+            try endBeforeFirstStep(deps, semantic_presentation, finalization, &peer_mail, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
             return;
         }
     }
@@ -13515,8 +13832,8 @@ fn processQueuedPromptInner(
         explicit_section = load_explicit: while (true) {
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
-                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :load_explicit;
-                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, 0, finalization, &peer_mail, turn_id, 0)) continue :load_explicit;
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, &peer_mail, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
             break :load_explicit prepared;
@@ -13542,6 +13859,9 @@ fn processQueuedPromptInner(
             explicit_note_index = try carryExplicitSkill(arena, &within_turn_suffix, section.text);
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
+    }
+    if (comptime peer_mentions_enabled) {
+        try carryPeerMentions(deps, arena, &within_turn_suffix, job.peer_mentions);
     }
     const job_route = try model_provider.routeKey(arena, job.provider, job.model);
     agent.restoreRequestTokenCalibration(job.history, job_route);
@@ -13645,9 +13965,15 @@ fn processQueuedPromptInner(
     // any tool acts.
     const fresh = !job.delivery.isSteering();
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .begin);
-    if (fresh and !resumed_request and job.resumed.checkpoint == null) {
+    peer_mail.job = &job;
+    // Idle-opened peer mail arrives with `delivery = .continuation` (`fresh` is
+    // false), so persist it here whenever `peer_mail_persisted` expects an ack
+    // after durable log write and sync.
+    const should_persist_start = (fresh or peer_mail.hasAny()) and !resumed_request and job.resumed.checkpoint == null;
+    if (should_persist_start) {
         persistPromptAtStart(deps, finalization, job, within_turn_suffix.items);
     }
+    peer_mail.ackAfterStart(deps, finalization, job, within_turn_suffix.items, should_persist_start);
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .capture);
     // The turn owns the start capture's task: however it ends, failed or
     // paused before any tool and before any end capture included, the
@@ -13655,15 +13981,18 @@ fn processQueuedPromptInner(
     // closes.
     inner_scope.settle_workspace_capture = true;
 
+    const current_author = if (!job.delivery.isContinuation() and resumed_request) .user else job.author;
     const current_user_message: ChatMessage = .{
         .role = .user,
         .content = if (job.delivery.isContinuation())
-            try framedMessage(arena, job.author, job.prompt)
+            try framedMessage(arena, job.author, job.prompt, config.peer_tainted or job.peer_tainted)
         else if (resumed_request)
             session_runtime.resumedRequestNote(resumed_history)
         else
             job.prompt,
         .human_prompt = isHumanPrompt(job),
+        .author = current_author,
+        .peer_tainted = current_author == .peer or (current_author != .user and (config.peer_tainted or job.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(job.prompt))),
         .images = job.images,
         .effort_update = finalization.effort_update,
     };
@@ -13702,6 +14031,7 @@ fn processQueuedPromptInner(
         &stop_state,
         agent,
         &earlier_run,
+        &peer_mail,
     ) catch |err| {
         // A turn that yielded stays open for the host to resume, so nothing
         // it did is finished as a failure, and its trace says it yielded.
@@ -13721,6 +14051,7 @@ fn processQueuedPromptInner(
             // before that step does (`endBeforeFirstStep`).
             try earlier_run.show(deps, semantic_presentation, turn_id, 0);
             try persistCancelledTurn(deps, finalization, job, earlier_run.text(), .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            peer_mail.syncAndFlush(deps);
             finish_trace.finish("interrupted");
             return;
         }
@@ -13845,6 +14176,66 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
     return false;
 }
 
+fn hasPeerMessage(messages: []const ChatMessage) bool {
+    for (messages) |message| {
+        if (permission_auto_classifier.messageHasPeerTaint(message)) return true;
+    }
+    return false;
+}
+
+fn hasLocalUserMessage(messages: []const ChatMessage) bool {
+    for (messages) |message| {
+        if (message.role == .user and message.author == .user) return true;
+    }
+    return false;
+}
+
+fn turnIsPeerTainted(
+    config: *const Config,
+    job: *const QueuedPrompt,
+    peer_tainted_prefix: bool,
+    current_turn_messages: []const ChatMessage,
+) bool {
+    return config.peer_tainted or
+        job.author == .peer or
+        job.peer_tainted or
+        peer_tainted_prefix or
+        (if (job.resumed.checkpoint) |cp| cp.execution.peer_tainted_prefix else false) or
+        hasPeerMessage(current_turn_messages);
+}
+
+fn latchPeerTurn(
+    is_peer_turn: *bool,
+    taint_started_step: *?usize,
+    messages: []const ChatMessage,
+    step: usize,
+) void {
+    if (!is_peer_turn.* and hasPeerMessage(messages)) {
+        is_peer_turn.* = true;
+        if (taint_started_step.* == null) taint_started_step.* = step;
+    }
+}
+
+test "hasPeerMessage detects tainted child frames and ignores user messages quoting them" {
+    const tainted = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    const clean = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"ok\"}\n";
+    try std.testing.expect(hasPeerMessage(&.{.{ .role = .user, .author = .child, .content = tainted }}));
+    try std.testing.expect(!hasPeerMessage(&.{.{ .role = .user, .author = .child, .content = clean }}));
+    try std.testing.expect(!hasPeerMessage(&.{.{ .role = .user, .author = .user, .content = tainted }}));
+}
+
+const max_peer_turn_steps: usize = 16;
+
+fn effectiveStepLimit(configured: usize, peer_turn: bool, taint_started_step: ?usize) usize {
+    if (!peer_turn) return configured;
+    const peer_cap = (taint_started_step orelse 0) +| max_peer_turn_steps;
+    return if (configured == 0) peer_cap else @min(configured, peer_cap);
+}
+
+fn canSteerInStep(configured: usize, peer_turn: bool, taint_started_step: ?usize, step: usize) bool {
+    return !peer_turn or agent_steps.allowsStep(effectiveStepLimit(configured, peer_turn, taint_started_step), step + 1);
+}
+
 noinline fn buildReviewTurnContext(
     config: *const Config,
     model: []const u8,
@@ -13859,8 +14250,20 @@ noinline fn buildReviewTurnContext(
     user_hooks: *runtime_user_hooks.TurnHooks,
     review_wait_line: *runtime_tool_admission.ReviewWaitLine,
     credential_refresher: *ReviewCredentialRefresher,
+    peer_tainted_prefix: bool,
 ) permission_auto_classifier.ReviewTurnContext {
-    const trusted_root_context = auto_classifier_context.rootUserRequestContext(
+    const has_opening_peer = job.author == .peer and job.prompt.len > 0;
+    const checkpoint_peer_prefix = if (job.resumed.checkpoint) |checkpoint|
+        checkpoint.execution.peer_tainted_prefix
+    else
+        false;
+    const has_suffix_peer = hasPeerMessage(current_turn_messages);
+    const peer_tainted = turnIsPeerTainted(config, job, peer_tainted_prefix, current_turn_messages);
+    const opener_evidence_omitted = (config.peer_tainted or job.peer_tainted) and !has_opening_peer;
+    const peer_evidence_omitted = peer_tainted_prefix or checkpoint_peer_prefix or
+        (config.origin == .subagent and config.peer_tainted) or
+        opener_evidence_omitted;
+    const trusted_root_context = if (peer_tainted) "" else auto_classifier_context.rootUserRequestContext(
         root_user_intent_context,
     ) orelse "";
     return .{
@@ -13874,7 +14277,16 @@ noinline fn buildReviewTurnContext(
             .subagent => .subagent,
         },
         .trusted_root_context = trusted_root_context,
+        .peer_forwarded_root_context = if (comptime permission_auto_classifier.session_message_evidence_supported)
+            if (config.origin == .root and has_opening_peer and job.permission_mode == .auto and !peer_tainted_prefix and !checkpoint_peer_prefix and !has_suffix_peer and !hasLocalUserMessage(current_turn_messages))
+                auto_classifier_context.currentUserRequestContext(job.peerUserIntent()) orelse ""
+            else
+                ""
+        else {},
         .current_turn_untrusted_messages = current_turn_messages,
+        .peer_tainted = peer_tainted,
+        .opening_peer_message = if (has_opening_peer) job.prompt else null,
+        .peer_evidence_omitted = peer_evidence_omitted,
         .hook_permission = hook_permission,
         .permission_request_hook = user_hooks.permissionRequestHook(),
         .wait_status = review_wait_line.status(),
@@ -15236,6 +15648,7 @@ const LoopResultScope = struct {
 /// down: the parent's context, or the user's verified requests. Returns
 /// `config` memory or memory in `arena`.
 fn turnRootUserContext(arena: Allocator, config: Config, job: QueuedPrompt) ![]const u8 {
+    if (config.peer_tainted or job.author == .peer) return "";
     return switch (config.origin) {
         .subagent => if (config.root_user_intent_context.len > 0)
             config.root_user_intent_context
@@ -15502,10 +15915,14 @@ fn processQueuedPromptLoop(
     stop_state: *CommonStopState,
     agent: *runtime_agent.Agent,
     earlier_run: *EarlierRun,
+    peer_mail: *PeerMailPersistence,
 ) !void {
     // A refresh can move the job to another Vercel team (see
     // `refreshGatewayCredentialForJobPinned`), so the loop keeps its own copy.
     var job = initial_job;
+    const prev_peer_mail_job = peer_mail.job;
+    peer_mail.job = &job;
+    defer peer_mail.job = prev_peer_mail_job;
     var request_capabilities = initial_request_capabilities;
     // The image route core's turn state. This loop is its shell: it runs each
     // effect `image_route.step` returns and feeds the result back, and tells
@@ -15756,6 +16173,7 @@ fn processQueuedPromptLoop(
     var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
     const response_language_expectation = if (config.enforce_response_language and
         config.origin == .root and
+        job.author == .user and
         job.resumed.checkpoint == null)
         response_language.infer_expectation(job.prompt)
     else
@@ -15796,6 +16214,8 @@ fn processQueuedPromptLoop(
     else
         null;
     var step: usize = 0;
+    var is_peer_turn = turnIsPeerTainted(&config, &job, finalization.peer_tainted_prefix, within_turn_suffix.items);
+    var peer_taint_started_step: ?usize = if (is_peer_turn) step else null;
     // Set when steering that came before the step's model replied joins the
     // step: the loop runs the step again with the steering, as a fresh first
     // attempt, and the step is not spent, nor does the host see a new one.
@@ -15807,9 +16227,13 @@ fn processQueuedPromptLoop(
         const note = job.untrusted_context orelse break :blk null;
         break :blk if (note.len > 0) note else null;
     } else null;
-    agent_steps_loop: while (agent_steps.allowsStep(config.agent_step_limit, step)) : (step += @intFromBool(!steering_joins_step)) {
+    agent_steps_loop: while (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step)) : ({
+        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
+        step += @intFromBool(!steering_joins_step or is_peer_turn);
+    }) {
         const joined_by_steering = steering_joins_step;
         steering_joins_step = false;
+        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
         // Each step is one reply, which the user's Stop hooks judge on its own. A steering or
         // nudge continue loops back here too, so no earlier answer carries into the next reply.
         stop_state.user_stop_done = false;
@@ -15832,7 +16256,13 @@ fn processQueuedPromptLoop(
         };
         defer step_scope.release();
         errdefer step_scope.on_error = true;
-        const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id, .chat = config.trace_chat };
+        var step_ctx: TraceContext = .{
+            .turn_id = turn_id,
+            .step_id = debug_trace.nextStepId(),
+            .subagent_id = config.subagent_id,
+            .chat = config.trace_chat,
+            .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
+        };
         const presentation_group_id = runtime_tool_presentation.presentationGroupForStep(
             active_presentation_group_id,
             turn_id,
@@ -15847,6 +16277,8 @@ fn processQueuedPromptLoop(
             .turn_id = turn_id,
             .resend = .{ .strategy = &recovery_strategy, .cause = &recovery_cause, .tool_evidence = &preserved_tool_evidence },
             .within_turn_suffix = &within_turn_suffix,
+            .compacted_suffix_len = &compacted_suffix_len,
+            .peer_mail = peer_mail,
             .completed_tool_names = &completed_tool_names,
             .interrupted_persisted = &interrupted_persisted,
             .step_ctx = step_ctx,
@@ -15885,7 +16317,9 @@ fn processQueuedPromptLoop(
             debug_trace.logf("context", "runtime context update queued step={d} bytes={d}", .{ current_step_index, note.len });
         }
         const earlier_run_waited = earlier_run.waits();
-        const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, finalization, turn_id, step_ctx.step_id);
+        const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, step_ctx.step_id);
+        step_ctx.peer_tainted = step_ctx.peer_tainted or hasPeerMessage(within_turn_suffix.items);
+        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
         if (steering_action == .handoff) {
             // A resumed turn's first step keeps the text its earlier run
             // wrote, as a cancel before it does.
@@ -15893,6 +16327,7 @@ fn processQueuedPromptLoop(
             try finish_steering_handoff(
                 deps,
                 finalization,
+                peer_mail,
                 job,
                 earlier_run.text(),
                 completed_tool_names.items,
@@ -15912,7 +16347,7 @@ fn processQueuedPromptLoop(
             if (earlier_run.steered) {
                 step_cancel.resend.drop();
             } else if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) switch (try step_cancel.beforeRequest(earlier_run, semantic_presentation)) {
-                .steered => {},
+                .steered => latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step),
                 .interrupted => return,
             };
         }
@@ -15939,8 +16374,9 @@ fn processQueuedPromptLoop(
             @intFromBool(initial_decision_pending);
         var current_user_message_index = provider_prompt.current_user_index;
 
-        debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
-        debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
+        const step_limit = effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step);
+        debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, step_limit, gateway_instructions.items.len + gateway_messages.items.len });
+        debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, step_limit, gateway_instructions.items.len + gateway_messages.items.len });
 
         var stream_ctx = runtime_assistant_stream.StreamChunkContext{
             .workspace_root = config.workspace_root,
@@ -16130,9 +16566,13 @@ fn processQueuedPromptLoop(
                     try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
                     return;
                 }
-                switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                switch (try step_cancel.endWithSteering(
+                    try step_cancel.stopRequest(&request_recovery, &stream_ctx),
+                    .turn,
+                    !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
+                )) {
                     .steered => {
-                        steering_joins_step = true;
+                        steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
                         continue :agent_steps_loop;
                     },
                     .interrupted => return,
@@ -16144,6 +16584,7 @@ fn processQueuedPromptLoop(
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
         defer mem_utils.deinit_arena(attempt_arena_state);
         attempt: while (true) {
+            latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
             // Every attempt of the request starts here: the first, each
@@ -16159,9 +16600,13 @@ fn processQueuedPromptLoop(
             // calls never run, so its tools phase ends first, and the steer
             // that waited for them is seen here too.
             if (reset_stream_for_next_attempt) runtime_assistant_stream.endToolsPhase(&stream_ctx);
-            if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+            if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.endWithSteering(
+                try step_cancel.stopRequest(&request_recovery, &stream_ctx),
+                .turn,
+                !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
+            )) {
                 .steered => {
-                    steering_joins_step = true;
+                    steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
                     continue :agent_steps_loop;
                 },
                 .interrupted => return,
@@ -16723,7 +17168,7 @@ fn processQueuedPromptLoop(
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
                         .agent_trace = lifecycle.agentTrace(),
-                        .starts_user_turn = step == 0 and config.origin == .root,
+                        .starts_user_turn = step == 0 and config.origin == .root and job.author != .peer,
                         .retry_count = config.gateway_retry_count,
                         .provider_options = request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
@@ -16857,7 +17302,13 @@ fn processQueuedPromptLoop(
                             // image or `$skill` steer that the boundary reports
                             // as `.interrupt`, ends the turn as a cancelled
                             // compaction.
-                            if (try step_cancel.steerInStep(&stream_ctx)) continue;
+                            if ((!is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) and
+                                try step_cancel.steerInStep(&stream_ctx))
+                            {
+                                // `continue` targets the enclosing `attempt` loop, so peer turns exit to `agent_steps_loop` to charge the step.
+                                if (is_peer_turn or hasPeerMessage(within_turn_suffix.items)) continue :agent_steps_loop;
+                                continue;
+                            }
                             try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction);
                             return;
                         }
@@ -16952,6 +17403,9 @@ fn processQueuedPromptLoop(
                             .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
                             .steering = finalization.compacted_execution.steering + active_cut.steering,
                         };
+                        if (active_cut.steering > 0 and (config.peer_tainted or job.peer_tainted or hasPeerMessage(within_turn_suffix.items[0..compacted_suffix_len]))) {
+                            finalization.peer_tainted_prefix = true;
+                        }
                         if (overflow_pending) {
                             context_overflow_recovery = .used;
                             // The shorter history can fit more images than the
@@ -16970,14 +17424,19 @@ fn processQueuedPromptLoop(
                         agent.request_token_calibration = null;
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the
-                        // rebuilt request, not wait for the reply after it.
-                        const post_compaction_action = try step_cancel.observeSteeringInStep(&stream_ctx, attempt_arena);
+                        // rebuilt request, not wait for the reply after it,
+                        // unless a peer turn has already spent its final step.
+                        const post_compaction_action: SteeringBoundaryAction = if (canSteerInStep(config.agent_step_limit, is_peer_turn, peer_taint_started_step, step))
+                            try step_cancel.observeSteeringInStep(&stream_ctx, attempt_arena)
+                        else
+                            .none;
                         if (post_compaction_action == .handoff) {
                             // The turn is saved with the text the stream holds,
                             // such as a resumed turn's earlier text.
                             try finish_steering_handoff(
                                 deps,
                                 finalization,
+                                peer_mail,
                                 job,
                                 stream_ctx.interruption_source_or(""),
                                 completed_tool_names.items,
@@ -16994,7 +17453,7 @@ fn processQueuedPromptLoop(
                         // try with no retries of the cut-off attempt, checked
                         // again for its size, which the steering adds to.
                         if (post_compaction_action == .continued) {
-                            steering_joins_step = true;
+                            steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
                             continue :agent_steps_loop;
                         }
                         continue;
@@ -17036,12 +17495,15 @@ fn processQueuedPromptLoop(
                 // start failed to write goes now, and fails the turn if it
                 // fails again: no request leaves before its prompt is in the
                 // log (`RULES.md` H1).
-                if (finalization.prompt_unsaved) try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
+                if (finalization.prompt_unsaved or peer_mail.hasAny()) try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
                 // Its record goes on the turn that write opened.
                 request_recovery.flushRecord();
             }
             disarmCacheWarming(deps);
             try syncBefore(deps, step_ctx, .send);
+            if (deps.append_turn_piece != null or job.provider == .gateway or deps.recovery_checkpoint == null) {
+                peer_mail.flush(deps);
+            }
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
             // leaves the same row after a resume.
@@ -17096,20 +17558,28 @@ fn processQueuedPromptLoop(
                             // As below: the close for the restart was not fx's
                             // exit, so the cancel ends the request as it ends any other.
                             request_recovery.reopenToCancel();
-                            switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                            switch (try step_cancel.endWithSteering(
+                                try step_cancel.stopRequest(&request_recovery, &stream_ctx),
+                                .turn,
+                                !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
+                            )) {
                                 .steered => {
-                                    steering_joins_step = true;
+                                    steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
                                     continue :agent_steps_loop;
                                 },
                                 .interrupted => return,
                             }
                         }
-                        if (try step_cancel.steerInStep(&stream_ctx)) {
+                        if ((!is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) and
+                            try step_cancel.steerInStep(&stream_ctx))
+                        {
                             // The steering is new context for the response
                             // language: the rebuilt request decides the hold.
                             // The rebuilt request's checkpoint saves the
                             // send's record (`reopenForRebuild`).
                             try request_recovery.reopenForRebuild();
+                            // `continue` targets the enclosing `attempt` loop, so peer turns exit to `agent_steps_loop` to charge the step.
+                            if (is_peer_turn or hasPeerMessage(within_turn_suffix.items)) continue :agent_steps_loop;
                             continue;
                         }
                         // The close for the restart was not fx's exit, so
@@ -17147,7 +17617,7 @@ fn processQueuedPromptLoop(
             gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw, .confirm_fn = ProviderAdmission.confirm };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
-                .starts_user_turn = step == 0 and config.origin == .root,
+                .starts_user_turn = step == 0 and config.origin == .root and job.author != .peer,
                 .credential = if (job.credential_source == .host_managed)
                     .host_managed
                 else
@@ -17427,12 +17897,17 @@ fn processQueuedPromptLoop(
                             stopped.showed_text = stream_ctx.raw_text.items.len > 0;
                             noteModelCall(deps, finalization, stopped);
                         }
-                        switch (try step_cancel.end(interruption_source, .turn)) {
+                        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
+                        switch (try step_cancel.endWithSteering(
+                            interruption_source,
+                            .turn,
+                            !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
+                        )) {
                             .steered => {
                                 // No reply came: the cancel stopped the request
                                 // on the wire, or came as the step waited to
                                 // resend it, so its steering joins the step.
-                                steering_joins_step = true;
+                                steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
                                 continue :agent_steps_loop;
                             },
                             .interrupted => return,
@@ -17907,9 +18382,14 @@ fn processQueuedPromptLoop(
                         if (wait == .yield_cancelled) {
                             stream_result.deinit(arena);
                             stream_result_set = false;
-                            switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                            latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
+                            switch (try step_cancel.endWithSteering(
+                                try step_cancel.stopRequest(&request_recovery, &stream_ctx),
+                                .turn,
+                                !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
+                            )) {
                                 .steered => {
-                                    steering_joins_step = true;
+                                    steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
                                     continue :agent_steps_loop;
                                 },
                                 .interrupted => return,
@@ -18015,9 +18495,14 @@ fn processQueuedPromptLoop(
                 if (wait == .yield_cancelled) {
                     stream_result.deinit(arena);
                     stream_result_set = false;
-                    switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                    latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
+                    switch (try step_cancel.endWithSteering(
+                        try step_cancel.stopRequest(&request_recovery, &stream_ctx),
+                        .turn,
+                        !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
+                    )) {
                         .steered => {
-                            steering_joins_step = true;
+                            steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
                             continue :agent_steps_loop;
                         },
                         .interrupted => return,
@@ -18146,7 +18631,7 @@ fn processQueuedPromptLoop(
                             // as the draft and the user can send it again on
                             // the new model.
                             _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
-                            try deps.push_event(deps.ctx, .open_model_picker);
+                            try deps.push_event(deps.ctx, .{ .open_model_picker = .{} });
                             // A subagent has no composer to send from again:
                             // its wait stays open across the picker, and the
                             // person's choice continues this request with the
@@ -18166,7 +18651,7 @@ fn processQueuedPromptLoop(
                         },
                         .use_gemini_api_key => {
                             _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
-                            try deps.push_event(deps.ctx, .open_google_api_key_picker);
+                            try deps.push_event(deps.ctx, .{ .open_google_api_key_picker = .{} });
                         },
                         // The request was built for the provider the person
                         // left, so it ends on its failure and an unanswered
@@ -18213,17 +18698,18 @@ fn processQueuedPromptLoop(
                 // or whose reply failed or was cut off, gave none: the cancel
                 // came as it waited to resend or for the person, so its
                 // steering joins the step.
+                latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
                 const steering_joins_this_step = response_failure != null or settled_disposition != .completed;
                 // Esc on a request a model refused before it answered gives
                 // the prompt back in place of an interrupted turn.
                 switch (try step_cancel.endOrGiveBack(
                     stream_ctx.interruption_source_or(attempt_completion.content orelse ""),
                     .turn,
-                    steering_joins_this_step or agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                    (!is_peer_turn and steering_joins_this_step) or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                     cancelled_model_rejection,
                 )) {
                     .steered => {
-                        steering_joins_step = steering_joins_this_step;
+                        steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items)) and steering_joins_this_step;
                         continue :agent_steps_loop;
                     },
                     .interrupted => return,
@@ -18554,9 +19040,14 @@ fn processQueuedPromptLoop(
                                     stream_result.deinit(arena);
                                     stream_result_set = false;
                                 }
-                                switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                                latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
+                                switch (try step_cancel.endWithSteering(
+                                    try step_cancel.stopRequest(&request_recovery, &stream_ctx),
+                                    .turn,
+                                    !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
+                                )) {
                                     .steered => {
-                                        steering_joins_step = true;
+                                        steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
                                         continue :agent_steps_loop;
                                     },
                                     .interrupted => return,
@@ -18590,12 +19081,17 @@ fn processQueuedPromptLoop(
                         attempt_completion.tool_calls,
                         advertised_dynamic_tool_names,
                     );
-                    switch (try step_cancel.end(unjoined_partial, .turn)) {
+                    latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
+                    switch (try step_cancel.endWithSteering(
+                        unjoined_partial,
+                        .turn,
+                        !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
+                    )) {
                         // The cancel came as the step waited to resend a
                         // request the provider failed, before any reply the
                         // step kept, so its steering joins the step.
                         .steered => {
-                            steering_joins_step = true;
+                            steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
                             continue :agent_steps_loop;
                         },
                         .interrupted => return,
@@ -18976,7 +19472,7 @@ fn processQueuedPromptLoop(
         imitated_replies = if (reply_imitated) imitated_replies + 1 else 0;
         if (reply_imitated) {
             try stream_ctx.provisional_statuses.finishImitatedStarts(deps, stream_ctx.alloc, arena, turn_id);
-            const step_left = agent_steps.allowsStep(config.agent_step_limit, step + 1);
+            const step_left = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1);
             if (imitated_turn.decide(imitated_replies - 1, step_left) == .continue_turn) {
                 output_limit_cuts = 0;
                 if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) {
@@ -19065,7 +19561,7 @@ fn processQueuedPromptLoop(
             .cut_calls = calls.cut,
             .text = reply_text,
             .provider_executed = types.hasProviderExecutedCall(completion.tool_calls),
-            .step_left = agent_steps.allowsStep(config.agent_step_limit, step + 1),
+            .step_left = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
         }) else null;
         if (disposition == .completed) try stream_ctx.start_response();
         var step_has_visible_tool_calls = false;
@@ -19329,8 +19825,8 @@ fn processQueuedPromptLoop(
             // The turn's text gains the notice, so it is never the provider's
             // content: the replay keeps no text part, and no part of a call
             // the turn does not send.
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                (try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, try cutReplyReplay(deps, arena, provider_replay, &.{}, false), .finalizing)) != .none)
+            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1) and
+                (try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, assistant_text, try cutReplyReplay(deps, arena, provider_replay, &.{}, false), .finalizing)) != .none)
             {
                 try endReply(deps);
                 continue :agent_steps_loop;
@@ -19424,7 +19920,7 @@ fn processQueuedPromptLoop(
                 try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
-            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1))) {
                 try endReply(deps);
                 continue;
             }
@@ -19437,18 +19933,18 @@ fn processQueuedPromptLoop(
             {
                 // A stalled empty reply never reaches Stop: it nudges or fails below. The hooks are not asked,
                 // and marking the reply done gives the steering boundary the value a turn without hooks gets.
-                if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and !empty_other)
+                if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1) and !empty_other)
                     user_stop_message = user_hooks.stop(arena, rendered, stop_state.user_stop_continuations);
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
 
             // After the nudge the check below has closed the turn to mail, so a
             // second empty reply waits for nothing.
-            if (empty_other and !empty_reply_nudged and !lifecycle.view.hasStop() and agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+            if (empty_other and !empty_reply_nudged and !lifecycle.view.hasStop() and agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) {
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
+            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) {
+                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
                 if (steering_kind != .none) {
                     if (steering_kind == .child_only and has_content) {
                         try retainJoinedReply(arena, &joined_replies, stop_state, history_text);
@@ -19463,7 +19959,7 @@ fn processQueuedPromptLoop(
                 // One nudge per stall, and never past the step limit
                 // (`tests/tla/agent_runtime/EmptyReply.tla` NoDoubleNudge, StepsBounded).
                 // An answer of only media gets none: it would be media again.
-                const nudge = !completion.only_media and !empty_reply_nudged and agent_steps.allowsStep(config.agent_step_limit, step + 1);
+                const nudge = !completion.only_media and !empty_reply_nudged and agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1);
                 debug_trace.eventfDynamic("agent", if (nudge) "empty_reply_nudge" else "empty_reply_failed", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
                     provider_reason,
                     if (empty_reply_nudged) "true" else "false",
@@ -19571,7 +20067,7 @@ fn processQueuedPromptLoop(
                     .step_index = current_step_index,
                     .assistant_text = rendered,
                     .provider_disposition = disposition,
-                    .can_continue = agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                    .can_continue = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                 },
             ) catch |err| switch (err) {
                 error.Cancelled => {
@@ -19579,10 +20075,12 @@ fn processQueuedPromptLoop(
                         deps,
                         arena,
                         &within_turn_suffix,
+                        compacted_suffix_len,
                         finalization,
+                        peer_mail,
                         turn_id,
                         stop_state,
-                        agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                        agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                     )) continue :agent_steps_loop;
                     runtime_telemetry.traceCancelObserved(step_ctx, false);
                     try runtime_interruption.persistInterruptedTurnOnce(
@@ -19607,7 +20105,7 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)))
                         continue :agent_steps_loop;
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
@@ -19762,7 +20260,7 @@ fn processQueuedPromptLoop(
         // record, and PostToolBatch name it as its hooks did.
         const toolbox_subjects = try arena.alloc(?ToolCall, prepared_tool_calls.len);
         for (prepared_tool_calls, toolbox_subjects) |prepared_call, *subject| subject.* = switch (prepared_call) {
-            .ready => toolboxSubject(deps, arena, prepared_call.call(), if (skills.catalog) |catalog| &catalog.locations else null, config.toolbox_mcp_servers, &advertised_dynamic_tools, &advertised_dynamic_tool_names) catch |err| {
+            .ready => toolboxSubject(deps, arena, prepared_call.call(), if (skills.catalog) |catalog| &catalog.locations else null, config.toolbox_mcp_servers, config.toolbox_behind, &advertised_dynamic_tools, &advertised_dynamic_tool_names) catch |err| {
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
                     try finishPreparedCallsOnCancellation(
@@ -20103,7 +20601,11 @@ fn processQueuedPromptLoop(
                 provider_replay,
         );
         try appendRunningToolCalls(deps, finalization, job, within_turn_suffix.items, effective_tool_calls);
-        if (effective_tool_calls.len > 0) try syncBefore(deps, step_ctx, .tools);
+        step_ctx.peer_tainted = step_ctx.peer_tainted or hasPeerMessage(within_turn_suffix.items);
+        if (effective_tool_calls.len > 0) {
+            try syncBefore(deps, step_ctx, .tools);
+            if (deps.append_turn_piece != null) peer_mail.flush(deps);
+        }
 
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
@@ -20443,6 +20945,7 @@ fn processQueuedPromptLoop(
                         &user_hooks,
                         &review_wait_line,
                         &parallel_review_refresher,
+                        finalization.peer_tainted_prefix,
                     );
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
@@ -20452,7 +20955,7 @@ fn processQueuedPromptLoop(
                             "call_id={s} tool_name={s}",
                             .{ parallel_call.id, parallel_call.name },
                         );
-                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, config.trace_chat);
+                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, parallel_review_context.peer_tainted or job.author == .peer, config.trace_chat);
                     }
                     const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
                         outcome
@@ -20499,7 +21002,7 @@ fn processQueuedPromptLoop(
                         continue;
                     }
 
-                    if (decision == .always) {
+                    if (decision == .always and !parallel_review_context.peer_tainted) {
                         const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
                         try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
                     }
@@ -20576,6 +21079,7 @@ fn processQueuedPromptLoop(
                                 &user_hooks,
                                 &review_wait_line,
                                 &parallel_review_refresher,
+                                finalization.peer_tainted_prefix,
                             );
                             const revalidated = (try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
                                 try parallel_cancel.finish(admitted_len, slot.call);
@@ -20592,7 +21096,7 @@ fn processQueuedPromptLoop(
                                 latest_generation_stale = true;
                                 continue;
                             }
-                            if (revalidated.decision == .always and slot.permission_outcome.decision != .always) {
+                            if (revalidated.decision == .always and slot.permission_outcome.decision != .always and !barrier_review_context.peer_tainted) {
                                 const target_path = try deps.permission_target_for_call(deps.ctx, arena, slot.call, advertised_dynamic_tool_names);
                                 try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, slot.call, revalidated.mcp_permission, target_path, revalidated.human_approval.shell_epoch);
                             }
@@ -20681,6 +21185,7 @@ fn processQueuedPromptLoop(
                         .root_user_evidence_complete = true,
                         .authorized_image_catalog = job.authorized_image_catalog,
                         .current_turn_messages = within_turn_suffix.items,
+                        .peer_tainted = turnIsPeerTainted(&config, &job, finalization.peer_tainted_prefix, within_turn_suffix.items),
                         .admitted_calls = parallel_scope.executable_admitted[0..executable_admitted_count],
                         .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                         .agent_settings = job.agent_settings,
@@ -21570,6 +22075,7 @@ fn processQueuedPromptLoop(
                 &user_hooks,
                 &review_wait_line,
                 &review_refresher,
+                finalization.peer_tainted_prefix,
             );
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(
                 call_allocator,
@@ -21602,7 +22108,7 @@ fn processQueuedPromptLoop(
             }
             // The review hold decides the call only when nothing before it does.
             if (live_target_failure == null and preserved_denial == null) {
-                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent, config.trace_chat);
+                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent, review_context.peer_tainted, config.trace_chat);
             }
             const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
                 null
@@ -21693,6 +22199,7 @@ fn processQueuedPromptLoop(
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
                 try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, effective_tool_calls[tool_call_index + 1 ..]);
+                peer_mail.syncAndFlush(deps);
                 finish_trace.finish("interrupted");
                 return;
             };
@@ -21937,7 +22444,7 @@ fn processQueuedPromptLoop(
             // grants kept here are what its next call, its siblings, and main
             // find (`src/core/agent/runtime/tests/tool_flow.zig`, "a subagent's
             // always approval of a command stores the session grant").
-            if (decision == .always) {
+            if (decision == .always and !review_context.peer_tainted) {
                 if (execution_authority == .file_mutation) {
                     const offer = execution_authority.file_mutation.grant_offer orelse
                         return error.MissingToolExecutionAuthority;
@@ -22071,6 +22578,7 @@ fn processQueuedPromptLoop(
                 .root_user_evidence_complete = true,
                 .authorized_image_catalog = job.authorized_image_catalog,
                 .current_turn_messages = within_turn_suffix.items,
+                .peer_tainted = turnIsPeerTainted(&config, &job, finalization.peer_tainted_prefix, within_turn_suffix.items),
                 .session_grants = execution_grants,
                 .live_authority = if (live_authority) |resolved| resolved.authority else null,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
@@ -22090,6 +22598,8 @@ fn processQueuedPromptLoop(
                 .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
                 .trace_turn_id = step_ctx.turn_id,
                 .trace_step_id = step_ctx.step_id,
+                .session_message_pin = permission_outcome.session_message_pin,
+                .session_message_user_opened = if (comptime @FieldType(runtime_tool_contracts.ToolExecutionRequest, "session_message_user_opened") != void) job.author == .user else {},
                 .has_trailing_ready_call = hasTrailingReadyCall(
                     prepared_tool_calls,
                     preparation_batch.preparations,
@@ -22568,13 +23078,16 @@ fn processQueuedPromptLoop(
         if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
             runtime_telemetry.traceCancelObserved(step_ctx, true);
             try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+            latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
             if (step_batch.stop_reason == null and
-                agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+                agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1) and
                 (try append_pending_steering_after_assistant(
                     deps,
                     arena,
                     &within_turn_suffix,
+                    compacted_suffix_len,
                     finalization,
+                    peer_mail,
                     turn_id,
                     terminal_history orelse "",
                     terminal_replay,
@@ -22604,6 +23117,7 @@ fn processQueuedPromptLoop(
             &step_batch,
             &within_turn_suffix,
         );
+        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
         if (step_batch.stop_reason) |hook_reason| {
             const hook_notice = try runtime_user_hooks.stopNoticeText(arena, hook_reason);
             deps.pushHookNotice(.warning, hook_notice) catch |err| debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
@@ -22633,8 +23147,8 @@ fn processQueuedPromptLoop(
             return;
         }
         if (retry_limit) |limit| {
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, finalization, turn_id, .finalizing);
+            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) {
+                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, .finalizing);
                 switch (terminal_action) {
                     // The turn is already ending; an ineligible prompt runs as
                     // the next turn after the normal terminal finish.
@@ -22672,7 +23186,7 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
-            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, terminal_history.?, terminal_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, config.cancel_flag, terminal_history.?, terminal_replay, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1))) {
                 try endReply(deps);
                 continue;
             }
@@ -22683,13 +23197,13 @@ fn processQueuedPromptLoop(
             if (!(lifecycle.view.hasStop() and !stop_state.dispatched) and
                 user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done))
             {
-                if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
+                if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1))
                     user_stop_message = user_hooks.stop(arena, rendered, stop_state.user_stop_continuations);
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
 
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, terminal_history.?, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
+            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) {
+                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, terminal_history.?, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
                 if (steering_kind != .none) {
                     if (steering_kind == .child_only) {
                         try retainJoinedReply(arena, &joined_replies, stop_state, raw_final);
@@ -22765,7 +23279,7 @@ fn processQueuedPromptLoop(
                     .step_index = current_step_index,
                     .assistant_text = rendered,
                     .provider_disposition = disposition,
-                    .can_continue = agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                    .can_continue = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                 },
             ) catch |err| switch (err) {
                 error.Cancelled => {
@@ -22773,10 +23287,12 @@ fn processQueuedPromptLoop(
                         deps,
                         arena,
                         &within_turn_suffix,
+                        compacted_suffix_len,
                         finalization,
+                        peer_mail,
                         turn_id,
                         stop_state,
-                        agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                        agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                     )) continue :agent_steps_loop;
                     runtime_telemetry.traceCancelObserved(step_ctx, false);
                     try runtime_interruption.persistInterruptedTurnOnce(
@@ -22801,7 +23317,7 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)))
                         continue :agent_steps_loop;
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
@@ -22843,7 +23359,7 @@ fn processQueuedPromptLoop(
     runtime_telemetry.traceStepLimitReached(.{
         .ctx = last_step_ctx,
         .step_index = current_step_index,
-        .step_limit = config.agent_step_limit,
+        .step_limit = effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step),
         .gateway_message_count = last_gateway_message_count,
         .completed_tool_names = completed_tool_names.items,
         .last_tool_call_name = last_tool_call_name,
@@ -23165,7 +23681,7 @@ test "eb03: append_steering_guidance carries SteeringMessage.input_id onto ChatM
         .{ .text = @constCast("steer one"), .author = .user, .input_id = 33 },
         .{ .text = @constCast("child note"), .author = .child, .input_id = null },
     };
-    try append_steering_guidance(arena, &suffix, &guidance);
+    try append_steering_guidance(arena, &suffix, 0, &guidance);
     try std.testing.expectEqual(@as(usize, 2), suffix.items.len);
     try std.testing.expectEqual(@as(?u64, 33), suffix.items[0].input_id);
     try std.testing.expectEqual(@as(?u64, null), suffix.items[1].input_id);
@@ -24009,6 +24525,512 @@ test "waitForUser checks sign_in_renewed immediately after publishing sign-in wa
     try std.testing.expect(saw_retrying);
 }
 
+test "effectiveStepLimit caps peer turns at max_peer_turn_steps and leaves non-peer turns unchanged" {
+    try std.testing.expectEqual(max_peer_turn_steps, effectiveStepLimit(0, true, null));
+    try std.testing.expectEqual(@as(usize, 5), effectiveStepLimit(5, true, null));
+    try std.testing.expectEqual(max_peer_turn_steps, effectiveStepLimit(max_peer_turn_steps, true, 0));
+    try std.testing.expectEqual(max_peer_turn_steps, effectiveStepLimit(50, true, 0));
+    try std.testing.expectEqual(@as(usize, 0), effectiveStepLimit(0, false, null));
+    try std.testing.expectEqual(@as(usize, 5), effectiveStepLimit(5, false, 20));
+    try std.testing.expectEqual(@as(usize, 50), effectiveStepLimit(50, false, null));
+    try std.testing.expect(canSteerInStep(0, true, 0, max_peer_turn_steps - 2));
+    try std.testing.expect(!canSteerInStep(0, true, 0, max_peer_turn_steps - 1));
+    try std.testing.expect(!canSteerInStep(4, true, 0, 3));
+    try std.testing.expect(canSteerInStep(0, false, null, max_peer_turn_steps - 1));
+
+    // Mid-turn taint grants max_peer_turn_steps starting from the step where taint began.
+    const mid_limit = effectiveStepLimit(0, true, 20);
+    try std.testing.expectEqual(@as(usize, 20) + max_peer_turn_steps, mid_limit);
+    try std.testing.expect(agent_steps.allowsStep(mid_limit, 20));
+    try std.testing.expect(agent_steps.allowsStep(mid_limit, 35));
+    try std.testing.expect(!agent_steps.allowsStep(mid_limit, 36));
+    try std.testing.expectEqual(@as(usize, 30), effectiveStepLimit(30, true, 20));
+    try std.testing.expectEqual(@as(usize, 36), effectiveStepLimit(50, true, 20));
+    try std.testing.expect(canSteerInStep(0, true, 20, 34));
+    try std.testing.expect(!canSteerInStep(0, true, 20, 35));
+}
+
+test "processAgentPrompt caps peer-tainted child and parent turns at max_peer_turn_steps" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const step_calls = comptime blk: {
+        var out: [max_peer_turn_steps + 1][1]ToolCall = undefined;
+        for (0..out.len) |i| {
+            out[i] = .{.{
+                .id = std.fmt.comptimePrint("c{d}", .{i}),
+                .name = "read_file",
+                .arguments_json = std.fmt.comptimePrint("{{\"path\":\"f{d}\"}}", .{i}),
+            }};
+        }
+        break :blk out;
+    };
+    const completions = comptime blk: {
+        var out: [max_peer_turn_steps + 2]support.FakeCompletion = undefined;
+        for (0..step_calls.len) |i| {
+            out[i] = .{ .content = "step", .tool_calls = &step_calls[i] };
+        }
+        out[step_calls.len] = .{ .content = "done" };
+        break :blk out;
+    };
+    const Case = struct {
+        author: worker_runtime.MessageAuthor,
+        job_tainted: bool,
+        config_tainted: bool,
+        origin: @FieldType(Config, "origin"),
+        capped: bool,
+    };
+    const cases = [_]Case{
+        .{ .author = .child, .job_tainted = true, .config_tainted = false, .origin = .root, .capped = true },
+        .{ .author = .parent, .job_tainted = false, .config_tainted = true, .origin = .subagent, .capped = true },
+        .{ .author = .user, .job_tainted = false, .config_tainted = false, .origin = .root, .capped = false },
+    };
+    for (cases) |case| {
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        var fixture: support.PromptFixture = .{};
+        var config = fixture.config();
+        config.agent_step_limit = 0;
+        config.origin = case.origin;
+        config.peer_tainted = case.config_tainted;
+        var job = fixture.job();
+        job.author = case.author;
+        job.peer_tainted = case.job_tainted;
+        job.permission_mode = .auto;
+        try support.runFakePrompt(&gateway, &fake, config, job);
+        if (case.capped) {
+            try std.testing.expectEqual(max_peer_turn_steps, gateway.index);
+            try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, .step_limited), fake.finalized_disposition);
+        } else {
+            try std.testing.expectEqual(@as(usize, completions.len), gateway.index);
+            try std.testing.expectEqual(types.TurnPresentationOutcome.completed, fake.finalized_outcome.?);
+        }
+    }
+}
+
+test "buildReviewTurnContext sets peer taint, opener, and omission across root and subagent turns" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const root_context = "current_request: trusted prompt\n";
+    try std.testing.expect(auto_classifier_context.rootUserRequestContext(root_context) != null);
+    const pending_assistant: ChatMessage = .{ .role = .assistant };
+
+    const Case = struct {
+        origin: @FieldType(Config, "origin") = .root,
+        config_peer_tainted: bool = false,
+        author: worker_runtime.MessageAuthor,
+        prompt: []const u8 = "peer hello",
+        job_peer_tainted: bool = false,
+        peer_tainted_prefix: bool = false,
+        checkpoint_peer_prefix: bool = false,
+        current_turn_messages: []const ChatMessage = &.{},
+        expect_opening: ?[]const u8,
+        expect_omitted: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .config_peer_tainted = true,
+            .author = .peer,
+            .expect_opening = "peer hello",
+            .expect_omitted = false,
+        },
+        .{
+            .config_peer_tainted = true,
+            .author = .peer,
+            .peer_tainted_prefix = true,
+            .expect_opening = "peer hello",
+            .expect_omitted = true,
+        },
+        .{
+            .config_peer_tainted = true,
+            .author = .peer,
+            .checkpoint_peer_prefix = true,
+            .expect_opening = "peer hello",
+            .expect_omitted = true,
+        },
+        .{
+            .author = .child,
+            .prompt = "child report",
+            .job_peer_tainted = true,
+            .expect_opening = null,
+            .expect_omitted = true,
+        },
+        .{
+            .origin = .subagent,
+            .config_peer_tainted = true,
+            .author = .peer,
+            .expect_opening = "peer hello",
+            .expect_omitted = true,
+        },
+        .{
+            .origin = .subagent,
+            .config_peer_tainted = true,
+            .author = .parent,
+            .prompt = "parent task",
+            .expect_opening = null,
+            .expect_omitted = true,
+        },
+        .{
+            .author = .child,
+            .prompt = "child report",
+            .job_peer_tainted = true,
+            .current_turn_messages = &.{.{ .role = .user, .author = .peer, .peer_tainted = true, .content = "ok" }},
+            .expect_opening = null,
+            .expect_omitted = true,
+        },
+    };
+
+    for (cases) |case| {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        const deps = fake.deps();
+        var fixture: support.PromptFixture = .{};
+        var config = fixture.config();
+        config.origin = case.origin;
+        config.peer_tainted = case.config_peer_tainted;
+        var job = fixture.job();
+        job.author = case.author;
+        job.prompt = @constCast(case.prompt);
+        job.peer_tainted = case.job_peer_tainted;
+        job.permission_mode = .auto;
+        if (case.checkpoint_peer_prefix) {
+            job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(
+                .{ .text = @constCast(case.prompt) },
+                .{ .peer_tainted_prefix = true },
+                .gateway,
+                job.model,
+            );
+        }
+        var active_api_key: []const u8 = "key";
+        var owned_api_key: ?[]u8 = null;
+        var user_hooks = runtime_user_hooks.TurnHooks.init(
+            support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root),
+            &deps,
+            null,
+            null,
+            .auto,
+        );
+        var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = &deps };
+        var credential_refresher: ReviewCredentialRefresher = .{
+            .deps = &deps,
+            .job = &job,
+            .job_arena = alloc,
+            .active_api_key = &active_api_key,
+            .owned_api_key = &owned_api_key,
+            .trace_ctx = .{},
+        };
+
+        const ctx = buildReviewTurnContext(
+            &config,
+            job.model,
+            root_context,
+            case.current_turn_messages,
+            &pending_assistant,
+            active_api_key,
+            &job,
+            "c1",
+            true,
+            .none,
+            &user_hooks,
+            &review_wait_line,
+            &credential_refresher,
+            case.peer_tainted_prefix,
+        );
+        try std.testing.expect(ctx.peer_tainted);
+        try std.testing.expectEqual(case.expect_omitted, ctx.peer_evidence_omitted);
+        try std.testing.expectEqualStrings("", ctx.trusted_root_context);
+        if (case.expect_opening) |expected| {
+            try std.testing.expect(ctx.opening_peer_message != null);
+            try std.testing.expectEqualStrings(expected, ctx.opening_peer_message.?);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), ctx.opening_peer_message);
+        }
+    }
+
+    // Forwarded peer_user_intent populates peer_forwarded_root_context only on a
+    // clean root peer turn (no prefix/checkpoint/suffix taint), while keeping
+    // peer_tainted=true and trusted_root_context="".
+    if (comptime permission_auto_classifier.session_message_evidence_supported and peer_mentions_enabled) {
+        var fixture: support.PromptFixture = .{};
+        var job = fixture.job();
+        job.author = .peer;
+        var prompt_buf = "deploy".*;
+        job.prompt = &prompt_buf;
+        job.peer_tainted = true;
+        job.permission_mode = .auto;
+        var intent_buf = "current_request: deploy landing page\n".*;
+        job.peer_user_intent = &intent_buf;
+        const config = fixture.config();
+        var pending: ChatMessage = .{ .role = .assistant };
+        var fake: support.FakeAgentRuntimeDeps = .init(alloc);
+        defer fake.deinit();
+        const deps = fake.deps();
+        var user_hooks = runtime_user_hooks.TurnHooks.init(support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root), &deps, null, null, .auto);
+        var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = &deps };
+        var active_api_key: []const u8 = "key";
+        var owned_api_key: ?[]u8 = null;
+        var refresher: ReviewCredentialRefresher = .{ .deps = &deps, .job = &job, .job_arena = alloc, .active_api_key = &active_api_key, .owned_api_key = &owned_api_key, .trace_ctx = .{} };
+
+        const clean = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expect(clean.peer_tainted);
+        try std.testing.expectEqualStrings("", clean.trusted_root_context);
+        try std.testing.expectEqualStrings("current_request: deploy landing page\n", clean.peer_forwarded_root_context);
+
+        const pref = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, true);
+        try std.testing.expectEqualStrings("", pref.peer_forwarded_root_context);
+
+        const steer = [_]ChatMessage{.{ .role = .user, .author = .peer, .content = "hi" }};
+        const with_steer = buildReviewTurnContext(&config, job.model, "", &steer, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", with_steer.peer_forwarded_root_context);
+
+        var sub_cfg = config;
+        sub_cfg.origin = .subagent;
+        const sub = buildReviewTurnContext(&sub_cfg, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", sub.peer_forwarded_root_context);
+
+        var bad_buf = "forged raw text".*;
+        job.peer_user_intent = &bad_buf;
+        const bad = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", bad.peer_forwarded_root_context);
+
+        job.peer_user_intent = &intent_buf;
+        job.peer_user_intent_revoked = true;
+        const revoked = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", revoked.peer_forwarded_root_context);
+
+        job.peer_user_intent_revoked = false;
+        job.permission_mode = .yolo;
+        const yolo_ctx = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", yolo_ctx.peer_forwarded_root_context);
+
+        job.permission_mode = .auto;
+        const user_steer = [_]ChatMessage{.{ .role = .user, .author = .user, .content = "stop and run tests" }};
+        const with_user_steer = buildReviewTurnContext(&config, job.model, "", &user_steer, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", with_user_steer.peer_forwarded_root_context);
+
+        var multi_buf = "current_request: deploy landing page\nfirst_root_user_request: older request\nrecent_root_user_request: prior request\n".*;
+        job.peer_user_intent = &multi_buf;
+        const trimmed = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("current_request: deploy landing page\n", trimmed.peer_forwarded_root_context);
+    }
+}
+
+test "peer_mail_persisted fires after write and sync and on ephemeral no-save turns" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        fake: support.FakeAgentRuntimeDeps,
+        acked_count: usize = 0,
+        last_buf: [worker_runtime.peer_msg_id_bytes]u8 = @splat(0),
+        last_len: usize = 0,
+        pieces_at_ack: usize = 0,
+        syncs_at_ack: usize = 0,
+
+        fn onPersisted(raw: *anyopaque, msg_id: []const u8) void {
+            const fake: *support.FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+            const self: *@This() = @fieldParentPtr("fake", fake);
+            self.acked_count += 1;
+            const n = @min(msg_id.len, self.last_buf.len);
+            @memcpy(self.last_buf[0..n], msg_id[0..n]);
+            self.last_len = n;
+            self.pieces_at_ack = self.fake.session_log_pieces;
+            self.syncs_at_ack = self.fake.session_syncs;
+        }
+    };
+    const msg_id = "0123456789abcdef0123456789abcdef";
+    const steer_id = "fedcba9876543210fedcba9876543210";
+
+    // Durable opening `.peer` `.continuation` prompt is persisted, synced, then acked once.
+    {
+        var host: Host = .{ .fake = support.FakeAgentRuntimeDeps.init(alloc) };
+        defer host.fake.deinit();
+        host.fake.enable_session_log = true;
+        host.fake.enable_session_sync = true;
+        var gateway = support.FakeGateway.init(alloc, &.{.{ .content = "ok" }});
+        defer gateway.deinit();
+        var deps = host.fake.deps();
+        deps.agent_stream_provider = gateway.provider();
+        deps.peer_mail_persisted = Host.onPersisted;
+        var fixture: support.PromptFixture = .{};
+        var job = fixture.job();
+        job.author = .peer;
+        job.delivery = .continuation;
+        job.peer_tainted = true;
+        @memcpy(job.peer_msg_id[0..msg_id.len], msg_id);
+        job.peer_msg_id_len = msg_id.len;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        try processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 1), host.acked_count);
+        try std.testing.expectEqualStrings(msg_id, host.last_buf[0..host.last_len]);
+        try std.testing.expect(host.pieces_at_ack >= 1);
+        try std.testing.expect(host.syncs_at_ack >= 1);
+    }
+
+    // Failed session sync prevents acking.
+    {
+        var host: Host = .{ .fake = support.FakeAgentRuntimeDeps.init(alloc) };
+        defer host.fake.deinit();
+        host.fake.enable_session_log = true;
+        host.fake.enable_session_sync = true;
+        host.fake.session_sync_error = error.InputOutput;
+        var gateway = support.FakeGateway.init(alloc, &.{.{ .content = "ok" }});
+        defer gateway.deinit();
+        var deps = host.fake.deps();
+        deps.agent_stream_provider = gateway.provider();
+        deps.peer_mail_persisted = Host.onPersisted;
+        var fixture: support.PromptFixture = .{};
+        var job = fixture.job();
+        job.author = .peer;
+        job.delivery = .continuation;
+        job.peer_tainted = true;
+        @memcpy(job.peer_msg_id[0..msg_id.len], msg_id);
+        job.peer_msg_id_len = msg_id.len;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        try std.testing.expectError(error.InputOutput, processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job));
+        try std.testing.expectEqual(@as(usize, 0), host.acked_count);
+    }
+
+    // Ephemeral `--no-save` host (no append_turn_piece, no recovery_checkpoint) still acks.
+    {
+        var host: Host = .{ .fake = support.FakeAgentRuntimeDeps.init(alloc) };
+        defer host.fake.deinit();
+        var gateway = support.FakeGateway.init(alloc, &.{.{ .content = "ok" }});
+        defer gateway.deinit();
+        var deps = host.fake.deps();
+        deps.agent_stream_provider = gateway.provider();
+        deps.peer_mail_persisted = Host.onPersisted;
+        var fixture: support.PromptFixture = .{};
+        var job = fixture.job();
+        job.author = .peer;
+        job.delivery = .continuation;
+        job.peer_tainted = true;
+        @memcpy(job.peer_msg_id[0..msg_id.len], msg_id);
+        job.peer_msg_id_len = msg_id.len;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        try processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 1), host.acked_count);
+        try std.testing.expectEqualStrings(msg_id, host.last_buf[0..host.last_len]);
+        try std.testing.expectEqual(@as(usize, 0), host.pieces_at_ack);
+        try std.testing.expectEqual(@as(usize, 0), host.syncs_at_ack);
+    }
+
+    // Peer steering persists and syncs before acking, and stays pending on sync failure.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var host: Host = .{ .fake = support.FakeAgentRuntimeDeps.init(alloc) };
+        defer host.fake.deinit();
+        host.fake.enable_session_log = true;
+        host.fake.enable_session_sync = true;
+        var deps = host.fake.deps();
+        deps.peer_mail_persisted = Host.onPersisted;
+        var fixture: support.PromptFixture = .{};
+        const job = fixture.job();
+        var guard = TurnFinalizationGuard.init(&deps, 77, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.workspace_root));
+        defer guard.deinit();
+        var suffix: std.ArrayList(ChatMessage) = .empty;
+        var peer_mail: PeerMailPersistence = .{ .job = &job };
+        var steer: worker_runtime.SteeringMessage = .{ .text = @constCast("peer steer"), .author = .peer, .peer_tainted = true };
+        @memcpy(steer.peer_msg_id[0..steer_id.len], steer_id);
+        steer.peer_msg_id_len = steer_id.len;
+        try appendSteeringAndAckPeerMail(&deps, arena, &suffix, 0, &guard, &peer_mail, &.{steer});
+        try std.testing.expectEqual(@as(usize, 1), host.acked_count);
+        try std.testing.expectEqualStrings(steer_id, host.last_buf[0..host.last_len]);
+        try std.testing.expectEqual(@as(usize, 1), host.pieces_at_ack);
+        try std.testing.expectEqual(@as(usize, 1), host.syncs_at_ack);
+        try std.testing.expect(!peer_mail.hasAny());
+
+        host.fake.session_sync_error = error.InputOutput;
+        try appendSteeringAndAckPeerMail(&deps, arena, &suffix, 0, &guard, &peer_mail, &.{steer});
+        try std.testing.expectEqual(@as(usize, 1), host.acked_count);
+        try std.testing.expect(peer_mail.hasAny());
+    }
+}
+
+test "carryPeerMentions probes live state at context entry, deduplicates checkpoints, and honors walkie_talkie gate" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Probe = struct {
+        calls: usize = 0,
+        state: agent_mentions.PeerState = .idle,
+
+        fn resolve(raw: *anyopaque, refs: []const agent_mentions.Ref, out: []agent_mentions.ResolvedPeer) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            var n: usize = 0;
+            for (refs) |ref| {
+                if (n == out.len or ref.relation != .peer) continue;
+                out[n] = .{ .session_id = ref.id, .handle = ref.label, .state = self.state };
+                n += 1;
+            }
+            return n;
+        }
+    };
+
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var probe: Probe = .{};
+    var test_deps = fake.deps();
+    test_deps.ctx = &probe;
+    test_deps.resolve_peer_mentions = Probe.resolve;
+
+    const refs = [_]agent_mentions.Ref{.{
+        .start = 4,
+        .len = "@calm-fox".len,
+        .relation = .peer,
+        .id = "sess-live-1",
+        .label = "calm-fox",
+    }};
+
+    const prev_flag = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, prev_flag);
+
+    // Flag off: zero resolver calls and zero emitted context notes.
+    experiments.forceForTest(.walkie_talkie, false);
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    try carryPeerMentions(&test_deps, arena, &suffix, &refs);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    try std.testing.expectEqual(@as(usize, 0), suffix.items.len);
+
+    // Flag on: probes current state (.working, not frozen .idle) at context entry.
+    experiments.forceForTest(.walkie_talkie, true);
+    probe.state = .working;
+    try carryPeerMentions(&test_deps, arena, &suffix, &refs);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(usize, 1), suffix.items.len);
+    try std.testing.expect(suffix.items[0].role == .system and suffix.items[0].context_note);
+    try std.testing.expectEqualStrings(
+        "<agent_mentions>\n[{\"session_id\":\"sess-live-1\",\"handle\":\"calm-fox\",\"state\":\"working\"}]\n</agent_mentions>",
+        suffix.items[0].content.?,
+    );
+
+    // Recovered checkpoint already holding `<agent_mentions>` is not probed again.
+    probe.state = .exited;
+    try carryPeerMentions(&test_deps, arena, &suffix, &refs);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(usize, 1), suffix.items.len);
+
+    // Fresh turn entry sees the updated `.exited` state.
+    var fresh: std.ArrayList(ChatMessage) = .empty;
+    try carryPeerMentions(&test_deps, arena, &fresh, &refs);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    try std.testing.expectEqualStrings(
+        "<agent_mentions>\n[{\"session_id\":\"sess-live-1\",\"handle\":\"calm-fox\",\"state\":\"exited\"}]\n</agent_mentions>",
+        fresh.items[0].content.?,
+    );
+}
+
 test "toolboxRunSubject propagates Cancelled and OutOfMemory while keeping other errors null" {
     const FakeResolver = struct {
         err: anyerror,
@@ -24037,17 +25059,17 @@ test "toolboxRunSubject propagates Cancelled and OutOfMemory while keeping other
 
     var cancelled = FakeResolver{ .err = error.Cancelled };
     deps.ctx = @ptrCast(&cancelled);
-    try std.testing.expectError(error.Cancelled, toolboxRunSubject(&deps, arena, call, &advertised_tools, &advertised_names));
+    try std.testing.expectError(error.Cancelled, toolboxRunSubject(&deps, arena, call, &.{}, &advertised_tools, &advertised_names));
     try std.testing.expectEqual(@as(usize, 1), cancelled.calls);
 
     var oom = FakeResolver{ .err = error.OutOfMemory };
     deps.ctx = @ptrCast(&oom);
-    try std.testing.expectError(error.OutOfMemory, toolboxRunSubject(&deps, arena, call, &advertised_tools, &advertised_names));
+    try std.testing.expectError(error.OutOfMemory, toolboxRunSubject(&deps, arena, call, &.{}, &advertised_tools, &advertised_names));
 
     for ([_]anyerror{ error.Canceled, error.TestLookupFailed }) |other_err| {
         var other = FakeResolver{ .err = other_err };
         deps.ctx = @ptrCast(&other);
-        try std.testing.expectEqual(@as(?ToolCall, null), try toolboxRunSubject(&deps, arena, call, &advertised_tools, &advertised_names));
+        try std.testing.expectEqual(@as(?ToolCall, null), try toolboxRunSubject(&deps, arena, call, &.{}, &advertised_tools, &advertised_names));
         try std.testing.expectEqual(@as(usize, 1), other.calls);
     }
 }

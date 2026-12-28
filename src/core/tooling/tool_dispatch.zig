@@ -1,4 +1,7 @@
 const std = @import("std");
+const build_options = @import("build_options");
+const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -70,6 +73,85 @@ pub const default_max_list_entries: usize = 100;
 pub const default_read_file_lines: usize = 400;
 pub const default_max_read_file_lines: usize = 1000;
 pub const default_max_read_file_line_len: usize = 2000;
+
+pub const session_message_supported = experiment_build.native and build_options.builtin_tools and !host_target.is_wasm;
+pub const session_message_unavailable_message =
+    "{\"ok\":false,\"status\":\"failed\",\"message_id\":\"\",\"detail\":\"session_message is unavailable in this session.\",\"retryable\":false}";
+
+pub const SessionMessageTargetScope = if (session_message_supported) enum {
+    unknown,
+    same_workspace_same_class,
+    cross_workspace,
+    cross_class,
+} else void;
+
+pub const SessionMessageTargetInfo = if (session_message_supported) struct {
+    scope: SessionMessageTargetScope = .unknown,
+    handle_buf: [64]u8 = undefined,
+    handle_len: u8 = 0,
+    id_buf: [64]u8 = undefined,
+    id_len: u8 = 0,
+    started_ms: i64 = 0,
+
+    pub fn handle(self: *const @This()) []const u8 {
+        return self.handle_buf[0..self.handle_len];
+    }
+
+    pub fn id(self: *const @This()) []const u8 {
+        return self.id_buf[0..self.id_len];
+    }
+} else void;
+
+pub const SessionMessagePin = if (session_message_supported) struct {
+    id_buf: [64]u8 = undefined,
+    id_len: u8 = 0,
+    started_ms: i64 = 0,
+    scope: SessionMessageTargetScope = .unknown,
+
+    pub fn id(self: *const @This()) []const u8 {
+        return self.id_buf[0..self.id_len];
+    }
+
+    pub fn fromInfo(info: SessionMessageTargetInfo) @This() {
+        return .{
+            .id_buf = info.id_buf,
+            .id_len = info.id_len,
+            .started_ms = info.started_ms,
+            .scope = info.scope,
+        };
+    }
+} else void;
+
+/// Per-instance capability handle for `session_message`. Always `null` for
+/// subagents, `fx ask`, ACP, libfx, or when `experimental.walkie_talkie` is off.
+pub const SessionMessageHandle = if (session_message_supported) struct {
+    ctx: *anyopaque,
+    /// Calling session's validated id (borrowed for the duration of the call).
+    self_id: []const u8,
+    /// Runs `list`, `send`, or `status` in the native intercom host without
+    /// coupling `tool_dispatch` or `session_message` to `src/core/intercom/`.
+    execute_fn: *const fn (
+        ctx: *anyopaque,
+        self_id: []const u8,
+        dispatch_ctx: DispatchContext,
+        input: ToolInput,
+    ) DispatchError!ToolResult,
+    inspect_target_fn: ?*const fn (
+        ctx: *anyopaque,
+        self_id: []const u8,
+        target: []const u8,
+        sender_mode: []const u8,
+    ) SessionMessageTargetInfo = null,
+
+    pub fn execute(self: @This(), dispatch_ctx: DispatchContext, input: ToolInput) DispatchError!ToolResult {
+        return self.execute_fn(self.ctx, self.self_id, dispatch_ctx, input);
+    }
+
+    pub fn inspectTarget(self: @This(), target: []const u8, sender_mode: []const u8) SessionMessageTargetInfo {
+        const f = self.inspect_target_fn orelse return .{};
+        return f(self.ctx, self.self_id, target, sender_mode);
+    }
+} else void;
 
 pub const web_search_unavailable_message = "web_search is unavailable: no local runtime with a configured Gateway transport policy is installed";
 const terminal_unavailable_message =
@@ -322,6 +404,15 @@ pub const DispatchContext = struct {
     /// main agent; a `monitor` call without it says so.
     monitors: ?*monitor.Registry = null,
     monitor_output: ?monitor.CaptureConfig = null,
+    /// Per-instance handle for `session_message`. Always `null` when unavailable.
+    session_message: if (session_message_supported) ?SessionMessageHandle else void = if (session_message_supported) null else {},
+    session_message_pin: if (session_message_supported) ?SessionMessagePin else void = if (session_message_supported) null else {},
+    /// Host-canonicalized root-user request context for clean, untainted
+    /// hop-0 `session_message` sends. Empty on tainted/subagent turns.
+    session_message_user_intent: if (session_message_supported) []const u8 else void = if (session_message_supported) "" else {},
+    /// Whether this call executes in a `.peer` (or peer-tainted) turn, used to
+    /// increment the outbound `session_message` hop counter.
+    session_message_peer_turn: bool = false,
     tool_result_dir: ?[]const u8 = null,
     session_child_capability: ?*session_child_store.SessionChildCapability = null,
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
@@ -391,6 +482,7 @@ pub const DispatchContext = struct {
     /// The user's requests as this tool call's turn saw them, which the
     /// command's calls' automatic review trusts. Valid while this call runs.
     mcp_call_root_user_intent_context: []const u8 = "",
+    mcp_call_peer_tainted: bool = false,
     /// What `toolbox {run}` runs through: the permission check and execution
     /// a direct call of the named tool gets. Valid while this call runs.
     toolbox_run: ?ToolboxRun = null,
@@ -493,6 +585,7 @@ pub const LabelArgKind = enum {
     open,
     run,
     search,
+    to,
 };
 
 pub const PermissionTargetKind = core_permissions.PermissionTargetKind;
@@ -510,6 +603,7 @@ pub const ExecutorKind = enum {
     terminal,
     install_skill,
     subagent,
+    session_message,
     ask_user_question,
     vision,
     host,
@@ -606,6 +700,7 @@ pub const CallPresentation = struct {
     activity_kind: core_types.ToolActivityKind,
     action_label: []const u8,
     completed_action_label: []const u8,
+    failed_action_label: if (session_message_supported) ?[]const u8 else void = if (session_message_supported) null else {},
     label_arg_kind: LabelArgKind,
     label_arg_default: []const u8,
 };
@@ -1016,6 +1111,7 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
         .run => tool_args.optionalStringArg(args, "run"),
         .search => tool_args.optionalStringArg(args, "search"),
+        .to => tool_args.optionalStringArg(args, "to"),
     };
 }
 
@@ -1443,6 +1539,13 @@ fn localToolAvailabilityFailure(
                 .message = terminal_saved_session_required_message,
                 .suggestion = terminal_saved_session_required_suggestion,
             }),
+        .session_message => if (comptime session_message_supported)
+            (if (ctx.session_message != null)
+                null
+            else
+                try ctx.allocator.dupe(u8, session_message_unavailable_message))
+        else
+            null,
         else => null,
     };
 }

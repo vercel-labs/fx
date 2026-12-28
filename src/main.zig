@@ -2964,7 +2964,7 @@ const App = struct {
         if (try subagent_reports.row(self.alloc, user)) |shown| {
             defer shown.deinit(self.alloc);
             const entry_id = try self.writeCompletedToolStatusReturningEntryId(shown.outcome, shown.status, true);
-            try self.shell.attachSubagentReportDetail(self.alloc, entry_id, subagent_reports.Row.call, shown.result(io_mod.milliTimestamp()), shown.from_monitor);
+            try self.shell.attachSubagentReportDetail(self.alloc, entry_id, subagent_reports.Row.call, shown.result(io_mod.milliTimestamp()), shown.source);
             return;
         }
         _ = try self.shell.writeUserPromptCard(
@@ -3760,6 +3760,10 @@ const App = struct {
     /// `mail` names what it is; a `.message` uses the place
     /// `reserveMessagePlace` held for it.
     pub fn postAgentMessage(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind) !void {
+        return self.postAgentMessageWithTaint(agent, text, author, mail, false);
+    }
+
+    pub fn postAgentMessageWithTaint(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind, peer_tainted: bool) !void {
         std.debug.assert(author != .user);
         // Until the worker takes it, a message still holds its place.
         var place_held = mail == .message;
@@ -3773,6 +3777,7 @@ const App = struct {
         var owned = true;
         defer if (owned) worker_runtime.freeQueuedPrompt(std.heap.c_allocator, prompt);
         prompt.mail = mail;
+        prompt.peer_tainted = peer_tainted or prompt.peer_tainted;
         try self.startWorkerForWork(agent);
         if (mail == .message) {
             place_held = false;

@@ -263,6 +263,7 @@ const pending_web_search_bare_label = "Preparing a web search";
 const pending_web_search_target_label = "Preparing a web search for";
 pub const pending_command_label = "Writing a command";
 const pending_monitor_label = "Preparing to monitor";
+const pending_session_message_label = "Preparing a session message";
 pub const pending_toolbox_label = "Preparing a tool call";
 const pending_skill_install_bare_label = "Preparing to install a skill";
 const pending_skill_install_target_label = "Preparing to install skill";
@@ -298,6 +299,9 @@ pub fn pendingActionLabel(
     if (toolbox.isCall(tool_name)) return pending_toolbox_label;
     if (std.mem.eql(u8, tool_name, "install_skill")) return pending_skill_install_bare_label;
     if (std.mem.eql(u8, tool_name, "subagent")) return pending_subagent_bare_label;
+    if (comptime tool_dispatch.session_message_supported) {
+        if (std.mem.eql(u8, tool_name, "session_message")) return pending_session_message_label;
+    }
     if (std.mem.eql(u8, tool_name, "ask_user_question")) return pending_question_label;
     if (std.mem.eql(u8, tool_name, "vision")) return pending_vision_label;
     if (std.mem.eql(u8, tool_name, "read_tool_result")) return pending_output_read_bare_label;
@@ -363,7 +367,7 @@ pub fn streamedRunLabelValue(kind: tool_dispatch.LabelArgKind, json: []const u8)
 /// kinds whose value is not such a string.
 fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
     return switch (kind) {
-        .none, .action, .command, .session_id, .id, .open, .run, .search => null,
+        .none, .action, .command, .session_id, .id, .open, .run, .search, .to => null,
         .name, .path, .pattern, .url, .description, .source, .resource, .query, .server, .selector => @tagName(kind),
     };
 }
@@ -2330,7 +2334,22 @@ const ShownAction = struct {
 /// Resolve display words separately from the raw targets kept in JSON.
 pub fn shownAction(arena: Allocator, registry: tool_dispatch.Registry, spec: *const tool_dispatch.Tool, args: std.json.ObjectMap, call: ToolCall) Allocator.Error!ShownAction {
     const base = tool_dispatch.presentationForArgs(spec.*, args);
-    if (!toolbox.isCall(call.name)) return .{ .presentation = base, .value = try statusLabelValue(arena, base, args) };
+    if (!toolbox.isCall(call.name)) {
+        const value = try statusLabelValue(arena, base, args);
+        if (comptime tool_dispatch.session_message_supported) {
+            if (base.label_arg_kind == .to) {
+                if (value) |target| {
+                    if (tool_args.optionalStringArg(args, "message")) |msg| {
+                        const preview = try subagentPreview(arena, msg);
+                        if (preview.len > 0) {
+                            return .{ .presentation = base, .value = try arena.print("{s}: {s}", .{ target, preview }) };
+                        }
+                    }
+                }
+            }
+        }
+        return .{ .presentation = base, .value = value };
+    }
     const raw = tool_dispatch.presentationLabelValue(base, args);
     if (base.label_arg_kind == .server) {
         const server = std.mem.trim(u8, raw orelse "", " \t\r\n");
@@ -2620,7 +2639,8 @@ fn rawPermissionLabelWithRiskNote(scratch: Allocator, alloc: Allocator, registry
     // A monitor call that runs no command, such as a reminder, a list, or a
     // stop, names what its row names (`monitor.presentation`), never a
     // `command` it carries that the tool does not run.
-    const presentation = if (std.mem.eql(u8, call.name, "monitor"))
+    const presentation = if (std.mem.eql(u8, call.name, "monitor") or
+        ((comptime tool_dispatch.session_message_supported) and std.mem.eql(u8, call.name, "session_message")))
         tool_dispatch.presentationForArgs(spec.*, args)
     else
         tool_dispatch.staticPresentation(spec.*);

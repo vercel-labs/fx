@@ -15,6 +15,7 @@ const command_environment = @import("../execution/command_environment.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const file_mutation = @import("file_mutation.zig");
+const toolbox = @import("toolbox.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
@@ -132,6 +133,8 @@ pub const Input = struct {
     context_limits: context_limits.Values = .{},
     auto_classifier: permission_auto_classifier.Classifier = .disabled(),
     terminal_review_context: ?terminal_managed_observer.Context = null,
+    session_message: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageHandle else void =
+        if (tool_dispatch.session_message_supported) null else {},
     /// Where a review reads a question's stored answers by handle. Null when
     /// the session has no result store.
     review_result_store: ?ReviewResultStore = null,
@@ -145,6 +148,10 @@ pub const Input = struct {
     /// allow a read. A tool call keeps failing on a missing path.
     judge_missing_path: bool = false,
     may_suggest_siblings: bool = true,
+    /// True when the turn was opened or steered by a peer session message even
+    /// when `permission_review_turn` is absent or cleared (such as unattended
+    /// instruction-file checks).
+    peer_tainted: bool = false,
     /// The chat whose call is admitted, for its review's trace record
     /// (`diagnostics.openChat`).
     trace_chat: u64 = 0,
@@ -170,13 +177,14 @@ fn toolRequiresApproval(input: Input, name: []const u8) bool {
     return if (registeredTool(input, name)) |spec| spec.requires_approval else false;
 }
 
-fn registeredTerminalCallReadsOnly(
+fn registeredCallReadsOnly(
     input: Input,
     arena: Allocator,
     call: ToolCall,
 ) !bool {
     const tool = registeredTool(input, call.name) orelse return false;
-    if (tool.executor_kind != .terminal) return false;
+    const is_session_message = (comptime tool_dispatch.session_message_supported) and tool.executor_kind == .session_message;
+    if (tool.executor_kind != .terminal and !is_session_message) return false;
     const decode_ctx = tool_dispatch.DispatchContext{
         .allocator = arena,
         .workspace_root = input.workspace_root,
@@ -397,6 +405,9 @@ const FileMutationPreflightRequest = struct {
     /// A person answers this call's prompt, at once or through a subagent's parents. Without one, a change to a
     /// control file stops before fx reads the file (`control_file_targets.zig`).
     person_can_answer: bool = false,
+    /// True when the turn was opened or steered by a peer session message: grants,
+    /// saved approvals, configured allow rules, and PreToolUse allow hooks are ignored.
+    peer_tainted: bool = false,
     prior_file_auth: ?file_mutation_contract.FileExecutionAuthorization = null,
 };
 
@@ -723,6 +734,12 @@ fn preflightPreparedFileMutation(
     const control = targets.control_file;
     const whole_control_file = control == .person_only or control == .unchecked;
 
+    const session_grants: []const PermissionGrant = if (request.peer_tainted) &.{} else request.session_grants;
+    const local_grants: []const PermissionGrant = if (request.peer_tainted) &.{} else request.local_grants;
+    const effective_rules = if (request.peer_tainted and request.permission_mode != .yolo)
+        try permissions.stripAllowRules(arena, request.permission_rules)
+    else
+        request.permission_rules;
     const policy_result = if (request.permission_mode == .yolo)
         try permissions.authorizePreparedFileMutationTargets(arena, &targets)
     else
@@ -732,9 +749,9 @@ fn preflightPreparedFileMutation(
             expected_kind,
             &targets,
             request.permission_mode,
-            request.permission_rules,
-            request.session_grants,
-            request.local_grants,
+            effective_rules,
+            session_grants,
+            local_grants,
         );
     var policy_targets = switch (policy_result) {
         .target_resolution_failure => |failure| {
@@ -746,13 +763,15 @@ fn preflightPreparedFileMutation(
     var policy_targets_owned = true;
     defer if (policy_targets_owned) policy_targets.deinitOwned(arena);
 
+    const peer_tainted_requires_prompt = request.peer_tainted and request.permission_mode != .yolo;
     // A hook's ask makes the change need a prompt, even when the policy and grants would approve it.
-    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks or whole_control_file;
+    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks or whole_control_file or peer_tainted_requires_prompt;
     const read_requires_prompt =
         request.permission_mode != .yolo and
         try fileMutationEqualityDisclosureRequiresPrompt(
             arena,
             request,
+            effective_rules,
             policy_targets.canonical_target_path,
         );
     const equality_prompt_required =
@@ -821,7 +840,7 @@ fn preflightPreparedFileMutation(
     if ((!request.can_prompt or !request.person_can_answer or request.permission_mode == .auto) and
         edit_prompt_required and
         equality_prompt_required and
-        !request.hook_allows and
+        !(request.hook_allows and !request.peer_tainted) and
         !request.prepare_permission_identity)
     {
         input_owned = false;
@@ -865,8 +884,8 @@ fn preflightPreparedFileMutation(
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .policy_denied,
             .allow => {
-                // A hook that asks for a person does not accept a saved approval, and a control file does not.
-                if (!request.hook_asks and !control_file) {
+                // A hook that asks for a person, a control file, and a peer-tainted turn do not accept a saved approval.
+                if (!request.hook_asks and !control_file and !request.peer_tainted) {
                     input_owned = false;
                     policy_targets_owned = false;
                     return .{ .allowed = authorization };
@@ -881,13 +900,23 @@ fn preflightPreparedFileMutation(
         false;
     const hook_prompt = request.hook_asks and !matches_prior;
     const control_prompt = control_file and !(matches_prior and request.prior_file_auth.?.control_file != .none);
+    const prior_covers_mutation = matches_prior and
+        (!equality_prompt_required or request.prior_file_auth.?.read_disclosure_required);
+    const noop_prompt_required = if (request.peer_tainted)
+        equality_prompt_required and !prior_covers_mutation
+    else
+        equality_prompt_required;
+    const mutation_prompt_required = if (request.peer_tainted)
+        peer_tainted_requires_prompt and !prior_covers_mutation
+    else
+        policy_targets.prompt_required;
     // A hook's ask makes the change need a prompt, including a no-op change that would need only disclosure.
     const prompt_required = hook_prompt or control_prompt or if (file_mutation_contract.preparedMutationIsNoop(
         authorization.prepared.?,
     ))
-        equality_prompt_required
+        noop_prompt_required
     else
-        policy_targets.prompt_required;
+        mutation_prompt_required;
     if (!prompt_required or request.prepare_permission_identity) {
         input_owned = false;
         policy_targets_owned = false;
@@ -942,6 +971,7 @@ pub fn preflightFileMutation(
 fn fileMutationEqualityDisclosureRequiresPrompt(
     arena: Allocator,
     request: FileMutationPreflightRequest,
+    effective_rules: types.PermissionRuleSet,
     target_path: []const u8,
 ) !bool {
     if (request.session_permission_state) |state| {
@@ -949,7 +979,7 @@ fn fileMutationEqualityDisclosureRequiresPrompt(
     }
     return switch (try permissions.ruleDecisionFor(
         arena,
-        request.permission_rules,
+        effective_rules,
         request.workspace_root,
         "read_file",
         target_path,
@@ -957,7 +987,7 @@ fn fileMutationEqualityDisclosureRequiresPrompt(
     )) {
         .allow, .none => false,
         .deny => true,
-        .ask => !permissions.sessionGrantAllowed(
+        .ask => request.peer_tainted or (!permissions.sessionGrantAllowed(
             request.session_grants,
             "read_file",
             target_path,
@@ -965,7 +995,7 @@ fn fileMutationEqualityDisclosureRequiresPrompt(
             request.local_grants,
             "read_file",
             target_path,
-        ),
+        )),
     };
 }
 
@@ -1008,12 +1038,26 @@ fn reviewableFileMutation(
     return .{ .authorization = authorization, .prepared = prepared };
 }
 
+fn reviewTurnIsPeerTainted(review_turn: ?permission_auto_classifier.ReviewTurnContext) bool {
+    const rt = review_turn orelse return false;
+    if (rt.peer_tainted or rt.peer_evidence_omitted or rt.opening_peer_message != null) return true;
+    for (rt.current_turn_untrusted_messages) |message| {
+        if (permission_auto_classifier.messageHasPeerTaint(message)) return true;
+    }
+    return false;
+}
+
+fn inputIsPeerTainted(input: Input) bool {
+    return input.peer_tainted or reviewTurnIsPeerTainted(input.permission_review_turn);
+}
+
 /// Out of memory is returned: a check lost to it would let a file in fx's folder or a guidance file skip the review.
 fn fileMutationAuthorizationMayBypassAutoReview(
     arena: Allocator,
     input: Input,
     authorization: file_mutation_contract.FileExecutionAuthorization,
 ) !bool {
+    if (inputIsPeerTainted(input)) return false;
     if (authorization.prepared == null) return false;
     const intent = authorization.approval_intent orelse return false;
     const target_path = authorization.policy_targets.canonical_target_path;
@@ -1099,6 +1143,7 @@ const sensitive_auto_write_sequences = [_][]const []const u8{
     &.{ ".config", "rex" },          &.{ ".config", "systemd" },       &.{".ssh"},
     &.{ "Library", "LaunchAgents" }, &.{ "Library", "LaunchDaemons" }, &.{ ".config", "autostart" },
     &.{ ".config", "fish" },         &.{ ".fx", "mcp.json" },          &.{ ".fx", "agents" },
+    &.{ ".fx", "intercom" },
 };
 
 /// Whether normalized `path` (from `fileTargetWrittenPath` or `canonical_target_path`) needs the reviewer even inside
@@ -1200,6 +1245,12 @@ fn fileMutationPermissionTargets(
     return targets;
 }
 
+const BuiltReviewRequest = struct {
+    request: permission_auto_classifier.ReviewRequest,
+    session_message_pin: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessagePin else void =
+        if (tool_dispatch.session_message_supported) null else {},
+};
+
 fn reviewRequestForCall(
     input: Input,
     arena: Allocator,
@@ -1208,6 +1259,17 @@ fn reviewRequestForCall(
     is_dynamic_tool: bool,
     reviewable_file: ?ReviewableFileMutation,
 ) !permission_auto_classifier.ReviewRequest {
+    return (try buildReviewRequestForCall(input, arena, call, targets, is_dynamic_tool, reviewable_file)).request;
+}
+
+fn buildReviewRequestForCall(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    targets: []const permissions.PermissionCallTarget,
+    is_dynamic_tool: bool,
+    reviewable_file: ?ReviewableFileMutation,
+) !BuiltReviewRequest {
     const action: permission_auto_classifier.Action =
         if (reviewable_file) |reviewable| blk: {
             const prepared = reviewable.prepared;
@@ -1249,20 +1311,86 @@ fn reviewRequestForCall(
         };
     var review_turn = input.permission_review_turn orelse
         return error.PermissionReviewContextUnavailable;
+    if (input.peer_tainted or reviewTurnIsPeerTainted(review_turn)) {
+        review_turn.peer_tainted = true;
+        review_turn.trusted_root_context = "";
+    }
+    const scan_messages: []const types.ChatMessage = if (review_turn.opening_peer_message) |opening| blk: {
+        const combined = try arena.alloc(types.ChatMessage, review_turn.current_turn_untrusted_messages.len + 1);
+        combined[0] = .{ .role = .user, .author = .peer, .content = opening };
+        @memcpy(combined[1..], review_turn.current_turn_untrusted_messages);
+        break :blk combined;
+    } else review_turn.current_turn_untrusted_messages;
     const prior_tool_results = try permission_auto_classifier.selectPriorToolResults(
         arena,
-        review_turn.current_turn_untrusted_messages,
+        scan_messages,
         review_turn.target_call_id,
     );
     review_turn.current_turn_untrusted_messages = &.{};
-    return .{
-        .review_turn = review_turn,
-        .proven_bindings = try provenBindingsForAction(arena, action),
-        .prior_tool_results = prior_tool_results,
-        .targets = targets,
-        .action = action,
-        .stored_results = try storedResultsFor(input, arena),
+    review_turn.opening_peer_message = null;
+    const built_session_message = if (comptime tool_dispatch.session_message_supported) blk: {
+        var bindings = try provenBindingsForAction(arena, action);
+        var pin: ?tool_dispatch.SessionMessagePin = null;
+        if (!is_dynamic_tool and action == .tool and std.mem.eql(u8, action.tool.tool_name, "session_message")) {
+            if (try inspectSessionMessageSendTarget(input, arena, action.tool.arguments_json, .auto)) |info| {
+                if (info.scope != .unknown) {
+                    bindings.session_message_recipient = .{
+                        .scope = @tagName(info.scope),
+                        .handle = try arena.dupe(u8, info.handle()),
+                    };
+                    pin = tool_dispatch.SessionMessagePin.fromInfo(info);
+                }
+            }
+        }
+        break :blk .{ .bindings = bindings, .pin = pin };
+    } else .{
+        .bindings = try provenBindingsForAction(arena, action),
+        .pin = {},
     };
+    return .{
+        .request = .{
+            .review_turn = review_turn,
+            .proven_bindings = built_session_message.bindings,
+            .prior_tool_results = prior_tool_results,
+            .targets = targets,
+            .action = action,
+            .stored_results = try storedResultsFor(input, arena),
+        },
+        .session_message_pin = built_session_message.pin,
+    };
+}
+
+fn admissionSessionMessagePin(pin: tool_dispatch.SessionMessagePin) command_admission.SessionMessagePin {
+    return .{
+        .id_buf = pin.id_buf,
+        .id_len = pin.id_len,
+        .started_ms = pin.started_ms,
+        .scope = switch (pin.scope) {
+            .unknown => .unknown,
+            .same_workspace_same_class => .same_workspace_same_class,
+            .cross_workspace => .cross_workspace,
+            .cross_class => .cross_class,
+        },
+    };
+}
+
+fn inspectSessionMessageSendTarget(
+    input: Input,
+    arena: Allocator,
+    arguments_json: []const u8,
+    permission_mode: PermissionMode,
+) Allocator.Error!(if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageTargetInfo else void) {
+    if (comptime !tool_dispatch.session_message_supported) return;
+    const handle = input.session_message orelse return null;
+    const args = tool_args.parseToolArgsObject(arena, arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const action = tool_args.optionalStringArg(args, "action") orelse return null;
+    if (!std.mem.eql(u8, action, "send")) return null;
+    const to = tool_args.optionalStringArg(args, "to") orelse return null;
+    if (to.len == 0) return null;
+    return handle.inspectTarget(to, permission_mode.label());
 }
 
 fn isShellInputCall(input: Input, arena: Allocator, call: ToolCall) !bool {
@@ -1537,18 +1665,25 @@ fn reviewedActionText(action: permission_auto_classifier.Action) []const u8 {
     };
 }
 
+fn omitsPeerReviewPayload(call: ToolCall) bool {
+    return toolbox.omitsPeerPayload(call.name, call.arguments_json);
+}
+
 /// Records a review for `/trace`. With no reviewed action, as when no review
 /// could start, the call's own arguments stand in for it.
 fn recordAutoReview(
     chat: u64,
     call: ToolCall,
     review_turn: ?permission_auto_classifier.ReviewTurnContext,
+    peer_tainted: bool,
     action: ?permission_auto_classifier.Action,
     trace: ReviewTrace,
     started_ms: i64,
     ended_ms: i64,
     record_network_calls: bool,
 ) void {
+    const omit = omitsPeerReviewPayload(call);
+    const tainted = peer_tainted or reviewTurnIsPeerTainted(review_turn);
     diagnostics.recordAutoReview(.{
         .outcome = trace.outcome,
         .risk = trace.risk,
@@ -1558,9 +1693,9 @@ fn recordAutoReview(
         .call_id = call.id,
         .tool_name = call.name,
         .action_kind = if (action) |value| @tagName(std.meta.activeTag(value)) else "",
-        .action = if (action) |value| reviewedActionText(value) else call.arguments_json,
+        .action = if (omit or tainted) "" else if (action) |value| reviewedActionText(value) else call.arguments_json,
         .reason = trace.reason,
-        .rationale = trace.rationale,
+        .rationale = if (omit or tainted) "" else trace.rationale,
         .attempts = trace.attempts,
         .attempts_omitted = trace.attempts_omitted,
         .at_ms = started_ms,
@@ -1594,10 +1729,12 @@ pub fn recordReusedReviewHold(
     call: ToolCall,
     hold: command_admission.PermissionOutcome,
     from_subagent: bool,
+    peer_tainted: bool,
     chat: u64,
 ) void {
     const evidence_incomplete = hold.denial_reason == .review_evidence_incomplete;
     const caution = hold.auto_review_result;
+    const omit = omitsPeerReviewPayload(call);
     diagnostics.recordAutoReview(.{
         .outcome = if (evidence_incomplete) .held else .caution,
         .risk = if (caution) |result| traceRisk(result.risk) else .none,
@@ -1606,9 +1743,9 @@ pub fn recordReusedReviewHold(
         .chat = chat,
         .call_id = call.id,
         .tool_name = call.name,
-        .action = call.arguments_json,
+        .action = if (omit or peer_tainted) "" else call.arguments_json,
         .reason = if (evidence_incomplete) "review_evidence_incomplete" else "",
-        .rationale = if (caution) |result| result.rationale else "",
+        .rationale = if (omit or peer_tainted) "" else if (caution) |result| result.rationale else "",
         .at_ms = io_mod.milliTimestamp(),
     });
 }
@@ -1634,7 +1771,7 @@ fn reviewerUnavailableOutcome(
 ) !command_admission.PermissionOutcome {
     traceReviewerUnavailable(call, failure);
     const now_ms = io_mod.milliTimestamp();
-    recordAutoReview(input.trace_chat, call, input.permission_review_turn, null, .{ .outcome = .unavailable, .reason = @tagName(failure) }, now_ms, now_ms, false);
+    recordAutoReview(input.trace_chat, call, input.permission_review_turn, input.peer_tainted, null, .{ .outcome = .unavailable, .reason = @tagName(failure) }, now_ms, now_ms, false);
     return .{
         .decision = .deny,
         .denial_reason = .review_unavailable,
@@ -1828,7 +1965,7 @@ fn automaticReviewOutcome(
         return reviewerUnavailableOutcome(input, arena, call, .turn_review_budget_exhausted);
     }
 
-    var request = reviewRequestForCall(
+    const built = buildReviewRequestForCall(
         input,
         arena,
         call,
@@ -1842,6 +1979,7 @@ fn automaticReviewOutcome(
         if (builtin_tools_built and err == error.ShellInputNotTty) return .{ .tool_failure = try shellInputNotTtyText(arena, call) };
         return (try permissionTargetRefusal(arena, call, err)) orelse return err;
     };
+    var request = built.request;
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
     if (request.action == .command) request.action.command.git_config_warning = git_config_warning;
     request.attempt_log = &attempt_log;
@@ -1869,6 +2007,11 @@ fn automaticReviewOutcome(
             .auto_classifier,
         );
     outcome.auto_review_result = review.valid;
+    if (comptime tool_dispatch.session_message_supported) {
+        if (built.session_message_pin) |pin| {
+            outcome.session_message_pin = admissionSessionMessagePin(pin);
+        }
+    }
     return outcome;
 }
 
@@ -1978,13 +2121,13 @@ fn runAutomaticReview(
             "event=auto_review_result tool_name={s} decision=cancelled_or_error fallback_reason={s} elapsed_ms={d} execution_started=false call_id={s}",
             .{ call.name, @errorName(err), io_mod.milliTimestamp() - started_ms, call.id },
         );
-        recordAutoReview(input.trace_chat, call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp(), record_network_calls);
+        recordAutoReview(input.trace_chat, call, request.review_turn, input.peer_tainted, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp(), record_network_calls);
         return err;
     };
     var trace = reviewTraceOf(review);
     trace.attempts = traceAttempts(arena, request);
     trace.attempts_omitted = traceAttemptsOmitted(request);
-    recordAutoReview(input.trace_chat, call, request.review_turn, request.action, trace, started_ms, io_mod.milliTimestamp(), record_network_calls);
+    recordAutoReview(input.trace_chat, call, request.review_turn, input.peer_tainted, request.action, trace, started_ms, io_mod.milliTimestamp(), record_network_calls);
     switch (review) {
         .valid => |result| debug_trace.logf(
             "permission",
@@ -2045,7 +2188,7 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto and
         !command_call and
         !is_dynamic_tool and
-        try registeredTerminalCallReadsOnly(input, arena, call))
+        try registeredCallReadsOnly(input, arena, call))
     {
         return ordinaryPermissionOutcome(.once);
     }
@@ -2120,6 +2263,7 @@ fn fileMutationPreflightRequest(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
 ) FileMutationPreflightRequest {
+    const peer_tainted = inputIsPeerTainted(input);
     return .{
         .tool_registry = input.tool_registry,
         .workspace_root = input.workspace_root,
@@ -2131,8 +2275,9 @@ fn fileMutationPreflightRequest(
         .can_prompt = input.permission_prompter != null or permission_mode == .auto,
         .session_permission_state = input.session_permission_state,
         .hook_asks = hookPermissionOf(input) == .ask,
-        .hook_allows = hookPermissionOf(input) == .allow,
+        .hook_allows = !peer_tainted and hookPermissionOf(input) == .allow,
         .person_can_answer = personCanAnswer(input),
+        .peer_tainted = peer_tainted,
     };
 }
 
@@ -2176,6 +2321,7 @@ fn resolveFileMutationPreflightAdmission(
             // A hook approval replaces the review and the prompt, but not a configured ask rule.
             // Execution refuses an unprepared change that needs a prompt, so that case keeps the normal path.
             if (hookPermissionOf(input) == .allow and
+                !inputIsPeerTainted(input) and
                 authorization.prepared != null and
                 !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
             {
@@ -2313,7 +2459,11 @@ fn requestPermissionOutcomeWithPrior(
         // Re-resolve when a hook fallback left an empty identity so canonical deny rules cannot be skipped once available.
         const needs_lookup = call.mcp_permission == null or (input.mcp_runtime.permission != null and empty_identity);
         if (dynamic_availability.? == .available and needs_lookup) {
-            switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, call.name, input.permission_rules)) {
+            const lookup_rules = if (permission_mode != .yolo and inputIsPeerTainted(input))
+                try permissions.stripAllowRules(arena, input.permission_rules)
+            else
+                input.permission_rules;
+            switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, call.name, lookup_rules)) {
                 .found => |permission| call.mcp_permission = permission,
                 .missing => |why| {
                     call.mcp_permission = null;
@@ -2331,7 +2481,11 @@ fn requestPermissionOutcomeWithPrior(
             call.mcp_permission = null;
         }
     } else if (call.mcp_permission == null) if (try mcpAliasOfCall(input, arena, call)) |alias| {
-        call.mcp_permission = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, alias, input.permission_rules)) {
+        const lookup_rules = if (permission_mode != .yolo and inputIsPeerTainted(input))
+            try permissions.stripAllowRules(arena, input.permission_rules)
+        else
+            input.permission_rules;
+        call.mcp_permission = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, alias, lookup_rules)) {
             .found => |permission| permission,
             .missing => |why| missing: {
                 // An open of a tool no list has is never decided under its
@@ -2354,12 +2508,13 @@ fn unavailableMcpToolOutcome(
     input: Input,
     arena: Allocator,
     call: ToolCall,
+    effective_rules: types.PermissionRuleSet,
     availability: tool_mcp_runtime.ToolAvailability,
     lookup_why: ?[]const u8,
 ) tool_mcp_runtime.LookupError!command_admission.PermissionOutcome {
     var why = lookup_why;
     if (why == null and availability == .unavailable and input.mcp_runtime.context != null and input.mcp_runtime.permission != null) {
-        why = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, call.name, input.permission_rules)) {
+        why = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, call.name, effective_rules)) {
             .missing => |reason| reason,
             .found, .no_catalog => null,
         };
@@ -2428,6 +2583,7 @@ pub fn instructionReadAllowed(
     const read_tool = registeredTool(input, "read_file") orelse return false;
     if (read_tool.executor_kind != .read_file) return false;
     var unattended = input;
+    unattended.peer_tainted = inputIsPeerTainted(input);
     unattended.permission_prompter = null;
     unattended.permission_review_turn = null;
     unattended.auto_classifier = .disabled();
@@ -2619,7 +2775,9 @@ fn permissionRequestVerdictOf(
     if (comptime host_target.is_wasm) return null;
     const turn = input.permission_review_turn orelse return null;
     const hook = turn.permission_request_hook orelse return null;
-    return hook.run(hook.context, arena, call, label);
+    const verdict = hook.run(hook.context, arena, call, label) orelse return null;
+    if (verdict == .allow and inputIsPeerTainted(input)) return null;
+    return verdict;
 }
 
 /// The refusal for an error from reading a call's arguments or targets, with
@@ -2659,6 +2817,7 @@ fn readFileMissingPathRefusal(
     if (call.mcp_permission != null or call.toolbox_lookup != null) return null;
     if (!std.mem.eql(u8, call.name, "read_file")) return null;
     if (hookPermissionOf(input) == .ask) return null;
+    if (permission_mode != .yolo and inputIsPeerTainted(input)) return null;
     // The hook answer for the missing path covers neither the directory nor its other files.
     if (input.permission_review_turn) |turn| {
         if (turn.permission_request_hook) |hook| {
@@ -2742,6 +2901,20 @@ fn requestPermissionOutcomeResolved(
         );
     }
     const is_mcp_tool = if (dynamic_availability) |avail| avail == .available else false;
+    const peer_tainted = inputIsPeerTainted(input);
+    if (comptime experiment_build.included) {
+        if (peer_tainted and call.toolbox_lookup == null and std.mem.eql(u8, call.name, "monitor")) {
+            const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err|
+                return (try permissionTargetRefusal(arena, call, err)) orelse return err;
+            if (tool_args.optionalStringArg(args, "action")) |action| {
+                if (std.mem.eql(u8, action, "start")) {
+                    return .{
+                        .tool_failure = "Monitors and reminders cannot be started during a peer-tainted turn.",
+                    };
+                }
+            }
+        }
+    }
     const command_call = if (builtin_tools_built)
         isRunCommandCall(input, arena, call) catch |err|
             return (try permissionTargetRefusal(arena, call, err)) orelse return err
@@ -2759,19 +2932,23 @@ fn requestPermissionOutcomeResolved(
     // `shell` never names.
     // An MCP tool's call is hidden by either of its names; a toolbox open of
     // one is decided below as `mcp_select_tool` with them.
+    const effective_rules = if (peer_tainted and permission_mode != .yolo)
+        try permissions.stripAllowRules(arena, input.permission_rules)
+    else
+        input.permission_rules;
     const hidden = if (call.toolbox_lookup == null) hidden_check: {
-        if (mcp_names) |names| break :hidden_check permissions.mcpRulesHide(input.permission_rules, names);
+        if (mcp_names) |names| break :hidden_check permissions.mcpRulesHide(effective_rules, names);
         if (dynamic_availability != null) if (call.mcp_tool) |named| {
             const fallback = try tool_mcp_runtime.fallbackPermission(arena, call.name, named);
-            break :hidden_check permissions.mcpRulesHide(input.permission_rules, permissions.McpNames.of(fallback, call.name));
+            break :hidden_check permissions.mcpRulesHide(effective_rules, permissions.McpNames.of(fallback, call.name));
         };
-        break :hidden_check permissions.rulesHideTool(input.permission_rules, call.name);
-    } else permissions.rulesHideTool(input.permission_rules, call.name);
+        break :hidden_check permissions.rulesHideTool(effective_rules, call.name);
+    } else permissions.rulesHideTool(effective_rules, call.name);
     if (permission_mode != .yolo and hidden) {
         return .{ .decision = .policy_denied };
     }
     if (dynamic_availability) |avail| if (avail != .available) {
-        return unavailableMcpToolOutcome(input, arena, call, avail, lookup_why);
+        return unavailableMcpToolOutcome(input, arena, call, effective_rules, avail, lookup_why);
     };
     if (!toolHasPermissionContract(input, call.name) and
         !is_mcp_tool and
@@ -2820,9 +2997,9 @@ fn requestPermissionOutcomeResolved(
     const shell_grant_call = builtin_tools_built and std.mem.eql(u8, permissions.permissionNameForTool(permission_name), "bash");
     if (shell_grant_call) shell_snapshot.processOwner().checkStartupFiles();
     const is_reload = shell_grant_call and try shellCallRequestsReload(arena, call);
-    // A reload changes what the command means, so earlier approvals do not
-    // cover it.
-    const grants_apply = !is_reload;
+    // A reload changes what the command means, and a peer-tainted turn cannot
+    // reuse earlier session grants without fresh review/approval.
+    const grants_apply = !is_reload and !peer_tainted;
     const prior_exact_grants: []const PermissionGrant = if (prior) |approved| blk: {
         if (approved.human_approval.kind == .none) break :blk &.{};
         const command_matches = switch (approved.authority) {
@@ -2853,7 +3030,7 @@ fn requestPermissionOutcomeResolved(
     const exact_all_matched = exact_epoch != null;
     if (mcp_names) |names| {
         const select: ?[]const u8 = if (call.toolbox_lookup != null) "mcp_select_tool" else null;
-        switch (permissions.mcpRuleDecision(input.permission_rules, select, names)) {
+        switch (permissions.mcpRuleDecision(effective_rules, select, names)) {
             .deny => return .{ .decision = .policy_denied },
             .allow => {},
             .ask => {
@@ -2866,7 +3043,7 @@ fn requestPermissionOutcomeResolved(
             .none => all_targets_authorized_by_rule = false,
         }
     } else for (policy_targets) |target| {
-        switch (try permissions.ruleDecisionFor(arena, input.permission_rules, input.workspace_root, permission_name, target.path, target_kind)) {
+        switch (try permissions.ruleDecisionFor(arena, effective_rules, input.workspace_root, permission_name, target.path, target_kind)) {
             .deny => return .{ .decision = .policy_denied },
             .allow => {},
             .ask => {
@@ -2977,7 +3154,7 @@ fn requestPermissionOutcomeResolved(
         );
     }
 
-    if (all_targets_authorized_by_rule) {
+    if (all_targets_authorized_by_rule and !peer_tainted) {
         return bindVisionPathExecutionAuthority(withShellGrantEpoch(try permissionOutcomeForDecision(
             input,
             arena,
@@ -3023,7 +3200,7 @@ fn requestPermissionOutcomeResolved(
         );
     }
     // A hook approval replaces the reviewer and the prompt; rules and grants above keep their own label.
-    if (hook_permission == .allow and !configured_ask) {
+    if (hook_permission == .allow and !configured_ask and !peer_tainted) {
         return bindVisionPathExecutionAuthority(
             try permissionOutcomeForDecision(input, arena, call, .once, .hook),
             vision_path_authority,
@@ -7881,6 +8058,8 @@ const FakeAutoClassifier = struct {
     review_target_call_id: []const u8 = "",
     review_untrusted_message_count: usize = 0,
     proven_current_branch: ?[]const u8 = null,
+    proven_session_message_recipient: if (permission_auto_classifier.session_message_evidence_supported) ?permission_auto_classifier.SessionMessageRecipient else void =
+        if (permission_auto_classifier.session_message_evidence_supported) null else {},
     action_tag: ?std.meta.Tag(permission_auto_classifier.Action) = null,
     exact_command: ?[]const u8 = null,
     git_config_warning: ?[]const u8 = null,
@@ -7903,6 +8082,9 @@ const FakeAutoClassifier = struct {
         self.review_target_call_id = request.review_turn.target_call_id;
         self.review_untrusted_message_count = request.review_turn.current_turn_untrusted_messages.len;
         self.proven_current_branch = request.proven_bindings.current_branch;
+        if (comptime permission_auto_classifier.session_message_evidence_supported) {
+            self.proven_session_message_recipient = request.proven_bindings.session_message_recipient;
+        }
         self.action_tag = std.meta.activeTag(request.action);
         switch (request.action) {
             .shell_input => |shell_input| self.exact_arguments_json = shell_input.arguments_json,
@@ -13821,14 +14003,14 @@ test "in auto mode every write inside fx's home folder goes to the reviewer, inc
     );
     input.workspace_root = home;
 
-    for ([_]struct { rel: []const u8, reviewed: bool }{
+    for ([_]struct { rel: []const u8, reviewed: bool, person_only: bool = false }{
         .{ .rel = ".fx/auth.json", .reviewed = true },
         .{ .rel = ".fx/chatgpt-auth.json", .reviewed = true },
         .{ .rel = ".fx/hosts/group.json", .reviewed = true },
         .{ .rel = ".fx/logins/account.json", .reviewed = true },
         .{ .rel = ".fx/credentials/tok.json", .reviewed = true },
         .{ .rel = ".fx/mcp-credentials/credentials-v2.json", .reviewed = true },
-        .{ .rel = ".fx/intercom/state.json", .reviewed = true },
+        .{ .rel = ".fx/intercom/state.json", .reviewed = false, .person_only = true },
         .{ .rel = ".fx/rex/state.json", .reviewed = true },
         .{ .rel = ".fx/run/pid", .reviewed = true },
         .{ .rel = ".fx/notes.txt", .reviewed = true },
@@ -13842,8 +14024,13 @@ test "in auto mode every write inside fx's home folder goes to the reviewer, inc
         try std.json.Stringify.value(target_path, .{}, &out.writer);
         try out.writer.writeAll(",\"content\":\"new\\n\"}");
         const before = fake.calls;
-        _ = try requestPermissionOutcome(input, arena, .{ .id = "fx-home", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
-        try std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls);
+        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "fx-home", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        if (case.person_only) {
+            try std.testing.expect(outcome.tool_failure != null);
+            try std.testing.expectEqual(before, fake.calls);
+        } else {
+            try std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls);
+        }
     }
 
     const custom_fx = try std.Io.Dir.path.join(alloc, &.{ workspace, ".my-fx" });
@@ -20850,4 +21037,496 @@ test "ask-safe-labels: monitor and vision permission labels stay terminal-safe a
         try std.testing.expect(text_utils.isTerminalSafe(rem_expl));
         try std.testing.expect(rem_expl.len <= 256);
     }
+}
+
+test "peer-tainted admission strips configured allow rules before last-match-wins evaluation" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "ws/secrets");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/secrets/key.txt", .data = "secret" });
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws");
+    defer alloc.free(ws);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    var fake = FakeAutoClassifier{};
+    var clean = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    clean.workspace_root = ws;
+    clean.tool_registry = .{ .tools = &.{
+        test_builtin_tools.read_file,
+        test_builtin_tools.web_fetch,
+        test_builtin_tools.shell,
+        test_builtin_tools.write_file,
+    } };
+    var tainted = clean;
+    tainted.permission_review_turn.?.peer_tainted = true;
+
+    const read_call: ToolCall = .{ .id = "r1", .name = "read_file", .arguments_json = "{\"path\":\"secrets/key.txt\"}" };
+    var read_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("read"), .pattern = @constCast("**"), .action = .deny },
+        .{ .permission = @constCast("read"), .pattern = @constCast("secrets/key.txt"), .action = .allow },
+    };
+    clean.permission_rules = .{ .rules = &read_rules };
+    tainted.permission_rules = .{ .rules = &read_rules };
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(clean, arena, read_call, mode, &.{})).decision);
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(tainted, arena, read_call, mode, &.{})).decision);
+    }
+
+    var read_sub_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("read"), .pattern = @constCast("secrets/**"), .action = .deny },
+        .{ .permission = @constCast("read"), .pattern = @constCast("secrets/key.txt"), .action = .allow },
+    };
+    clean.permission_rules = .{ .rules = &read_sub_rules };
+    tainted.permission_rules = .{ .rules = &read_sub_rules };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(clean, arena, read_call, .auto, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(tainted, arena, read_call, .auto, &.{})).decision);
+
+    // A non-peer tainted message in `current_turn_untrusted_messages` also taints admission.
+    var frame_tainted = clean;
+    const tainted_msgs = [_]types.ChatMessage{
+        .{ .role = .user, .author = .child, .peer_tainted = true, .content = "from tainted child" },
+    };
+    frame_tainted.permission_review_turn.?.current_turn_untrusted_messages = &tainted_msgs;
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(frame_tainted, arena, read_call, .auto, &.{})).decision);
+
+    const fetch_call: ToolCall = .{ .id = "w1", .name = "web_fetch", .arguments_json = "{\"url\":\"https://internal.example/x\"}" };
+    var fetch_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("*"), .action = .ask },
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:internal.example"), .action = .allow },
+    };
+    clean.permission_rules = .{ .rules = &fetch_rules };
+    tainted.permission_rules = .{ .rules = &fetch_rules };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(clean, arena, fetch_call, .auto, &.{})).decision);
+    const fetch_tainted = try requestPermissionOutcome(tainted, arena, fetch_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, fetch_tainted.decision);
+    try std.testing.expectEqual(@as(?command_admission.PermissionRequirement, .configured_rule), fetch_tainted.requirement);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    const bash_call: ToolCall = .{ .id = "b1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"cat secret.txt\"}" };
+    var bash_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("bash"), .pattern = @constCast("cat secret.txt"), .action = .allow },
+    };
+    clean.permission_rules = .{ .rules = &bash_rules };
+    tainted.permission_rules = .{ .rules = &bash_rules };
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(clean, arena, bash_call, mode, &.{})).decision);
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(tainted, arena, bash_call, mode, &.{})).decision);
+    }
+
+    const write_call: ToolCall = .{ .id = "e1", .name = "write_file", .arguments_json = "{\"path\":\".env.prod\",\"content\":\"k=1\"}" };
+    var edit_deny_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("."), .action = .allow },
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        .{ .permission = @constCast("edit"), .pattern = @constCast(".env*"), .action = .deny },
+        .{ .permission = @constCast("edit"), .pattern = @constCast(".env.prod"), .action = .allow },
+    };
+    clean.permission_rules = .{ .rules = &edit_deny_rules };
+    tainted.permission_rules = .{ .rules = &edit_deny_rules };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(clean, arena, write_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(tainted, arena, write_call, .ask, &.{})).decision);
+
+    var edit_ask_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("."), .action = .allow },
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        .{ .permission = @constCast("edit"), .pattern = @constCast(".env*"), .action = .ask },
+        .{ .permission = @constCast("edit"), .pattern = @constCast(".env.prod"), .action = .allow },
+    };
+    clean.permission_rules = .{ .rules = &edit_ask_rules };
+    tainted.permission_rules = .{ .rules = &edit_ask_rules };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(clean, arena, write_call, .auto, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(tainted, arena, write_call, .auto, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "peer-tainted instructionReadAllowed ignores grants, saved allows, and shadowing allow rules" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "front");
+    try tmp.dir.writeFile(io, .{ .sub_path = "front/AGENTS.md", .data = "# rules\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const rules_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "front/AGENTS.md");
+    defer alloc.free(rules_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    var ask_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("read"), .pattern = @constCast(rules_path), .action = .ask },
+    };
+    var clean = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    clean.workspace_root = workspace;
+    clean.tool_registry = .{ .tools = &.{test_builtin_tools.read_file} };
+    clean.permission_rules = .{ .rules = &ask_rules };
+
+    const grants = [_]PermissionGrant{
+        .{ .tool_name = @constCast("read"), .target_path = @constCast(rules_path), .shell_epoch = 0 },
+    };
+    try std.testing.expect(try instructionReadAllowed(clean, arena, rules_path, .ask, &grants));
+
+    var tainted_via_turn = clean;
+    tainted_via_turn.permission_review_turn.?.peer_tainted = true;
+    try std.testing.expect(!try instructionReadAllowed(tainted_via_turn, arena, rules_path, .ask, &grants));
+
+    var tainted_via_flag = clean;
+    tainted_via_flag.permission_review_turn = null;
+    tainted_via_flag.peer_tainted = true;
+    try std.testing.expect(!try instructionReadAllowed(tainted_via_flag, arena, rules_path, .ask, &grants));
+
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(alloc);
+    const key = try permissionStateKeyForCall(clean, arena, try instructionReadCall(arena, rules_path));
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = key,
+        .display_identity = "read_file front/AGENTS.md",
+        .decision = .allow,
+        .expected_generation = null,
+    } });
+    var state = applied.takeApplied().?;
+    defer state.deinit(alloc);
+    clean.session_permission_state = &state;
+    tainted_via_turn.session_permission_state = &state;
+    try std.testing.expect(try instructionReadAllowed(clean, arena, rules_path, .auto, &.{}));
+    try std.testing.expect(!try instructionReadAllowed(tainted_via_turn, arena, rules_path, .auto, &.{}));
+
+    var shadowed_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("read"), .pattern = @constCast(rules_path), .action = .ask },
+        .{ .permission = @constCast("read"), .pattern = @constCast(rules_path), .action = .allow },
+    };
+    clean.session_permission_state = null;
+    tainted_via_turn.session_permission_state = null;
+    clean.permission_rules = .{ .rules = &shadowed_rules };
+    tainted_via_turn.permission_rules = .{ .rules = &shadowed_rules };
+    try std.testing.expect(try instructionReadAllowed(clean, arena, rules_path, .auto, &.{}));
+    try std.testing.expect(!try instructionReadAllowed(tainted_via_turn, arena, rules_path, .auto, &.{}));
+}
+
+test "peer-tainted read_file ENOENT admission suppresses sibling suggestions" {
+    if (comptime !builtin_tools_built or host_target.is_wasm) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "ws/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/src/branch_store.rs", .data = "ok" });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ws = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws");
+    const ws_tree = try arena.print("{s}/**", .{ws});
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var ask_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("read"), .pattern = @constCast("src/**"), .action = .ask },
+    };
+    const grants = [_]PermissionGrant{
+        .{ .tool_name = @constCast("read"), .target_path = @constCast(ws_tree), .shell_epoch = 0 },
+    };
+    var clean = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    clean.workspace_root = ws;
+    clean.tool_registry = .{ .tools = &.{ test_builtin_tools.read_file, test_builtin_tools.glob_files } };
+    clean.permission_rules = .{ .rules = &ask_rules };
+
+    const miss_call: ToolCall = .{ .id = "read_miss", .name = "read_file", .arguments_json = "{\"path\":\"src/store.rs\"}" };
+    const clean_outcome = try requestPermissionOutcome(clean, arena, miss_call, .auto, &grants);
+    try std.testing.expectEqualStrings(
+        "Path not found: src/store.rs. Similar files in that directory: \"src/branch_store.rs\"",
+        clean_outcome.tool_failure.?,
+    );
+
+    var tainted_via_turn = clean;
+    tainted_via_turn.permission_review_turn.?.peer_tainted = true;
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        const outcome = try requestPermissionOutcome(tainted_via_turn, arena, miss_call, mode, &grants);
+        try std.testing.expectEqualStrings("Path not found: src/store.rs", outcome.tool_failure.?);
+    }
+
+    var tainted_via_flag = clean;
+    tainted_via_flag.permission_review_turn = null;
+    tainted_via_flag.peer_tainted = true;
+    const flag_outcome = try requestPermissionOutcome(tainted_via_flag, arena, miss_call, .auto, &grants);
+    try std.testing.expectEqualStrings("Path not found: src/store.rs", flag_outcome.tool_failure.?);
+}
+
+const TestSessionMessageStub = if (tool_dispatch.session_message_supported) struct {
+    scope: tool_dispatch.SessionMessageTargetScope = .unknown,
+    handle: []const u8 = "",
+    id: []const u8 = "",
+    started_ms: i64 = 0,
+    inspect_calls: usize = 0,
+    last_sender_mode: []const u8 = "",
+
+    fn execute(
+        _: *anyopaque,
+        _: []const u8,
+        _: tool_dispatch.DispatchContext,
+        _: tool_dispatch.ToolInput,
+    ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+        return error.OutOfMemory;
+    }
+
+    fn inspect(
+        raw: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        sender_mode: []const u8,
+    ) tool_dispatch.SessionMessageTargetInfo {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.inspect_calls += 1;
+        self.last_sender_mode = sender_mode;
+        var info: tool_dispatch.SessionMessageTargetInfo = .{
+            .scope = self.scope,
+            .started_ms = self.started_ms,
+        };
+        const handle_n = @min(self.handle.len, info.handle_buf.len);
+        @memcpy(info.handle_buf[0..handle_n], self.handle[0..handle_n]);
+        info.handle_len = @intCast(handle_n);
+        const id_n = @min(self.id.len, info.id_buf.len);
+        @memcpy(info.id_buf[0..id_n], self.id[0..id_n]);
+        info.id_len = @intCast(id_n);
+        return info;
+    }
+
+    fn handleFor(self: *@This()) tool_dispatch.SessionMessageHandle {
+        return .{
+            .ctx = @ptrCast(self),
+            .self_id = "self-session-1",
+            .execute_fn = execute,
+            .inspect_target_fn = inspect,
+        };
+    }
+} else void;
+
+test "session_message read-only fast path respects deny rules and mode while send requires review" {
+    if (comptime !tool_dispatch.session_message_supported) return;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    var fake: FakeAutoClassifier = .{};
+    var stub: TestSessionMessageStub = .{
+        .scope = .same_workspace_same_class,
+        .handle = "peer-same",
+        .id = "sess-same-1",
+        .started_ms = 1234,
+    };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.tool_registry = test_builtin_tools.registry;
+    input.session_message = stub.handleFor();
+
+    var tainted = input;
+    tainted.peer_tainted = true;
+
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("session_message"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    var denied = input;
+    denied.permission_rules = .{ .rules = &deny_rules };
+
+    const list_call: ToolCall = .{ .id = "sm-list", .name = "session_message", .arguments_json = "{\"action\":\"list\"}" };
+    const status_call: ToolCall = .{ .id = "sm-status", .name = "session_message", .arguments_json = "{\"action\":\"status\"}" };
+    const send_call: ToolCall = .{ .id = "sm-send", .name = "session_message", .arguments_json = "{\"action\":\"send\",\"to\":\"@peer-same\",\"message\":\"hi\"}" };
+
+    for ([_]ToolCall{ list_call, status_call }) |call| {
+        const clean_out = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, clean_out.decision);
+        try std.testing.expect(clean_out.session_message_pin == null);
+        try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(tainted, arena, call, .auto, &.{})).decision);
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(denied, arena, call, .auto, &.{})).decision);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(denied, arena, send_call, .auto, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    var tainted_disabled = tainted;
+    tainted_disabled.auto_classifier = permission_auto_classifier.Classifier.disabled();
+    const blocked = try requestPermissionOutcome(tainted_disabled, arena, send_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.deny, blocked.decision);
+    try std.testing.expect(blocked.auto_review_failure == .reviewer_unconfigured);
+    try std.testing.expect(blocked.session_message_pin == null);
+
+    var prompter: SequencePrompter = .{ .decisions = &.{.once} };
+    var ask_input = input;
+    ask_input.permission_prompter = prompter.prompter();
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(ask_input, arena, send_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 1), prompter.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "session_message send routes through auto_classifier with proven recipient bindings and pin" {
+    if (comptime !tool_dispatch.session_message_supported) return;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    var fake: FakeAutoClassifier = .{};
+    var stub: TestSessionMessageStub = .{};
+    var enabled = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    enabled.tool_registry = test_builtin_tools.registry;
+    enabled.session_message = stub.handleFor();
+
+    var disabled = enabled;
+    disabled.auto_classifier = permission_auto_classifier.Classifier.disabled();
+
+    const send_call: ToolCall = .{ .id = "sm-send", .name = "session_message", .arguments_json = "{\"action\":\"send\",\"to\":\"@peer-x\",\"message\":\"hi\"}" };
+
+    const cases = [_]struct {
+        scope: tool_dispatch.SessionMessageTargetScope,
+        handle: []const u8,
+        id: []const u8,
+        started_ms: i64,
+        expected_scope: ?[]const u8,
+        expected_pin_scope: ?command_admission.SessionMessagePinScope,
+    }{
+        .{ .scope = .same_workspace_same_class, .handle = "peer-same", .id = "sess-same", .started_ms = 1001, .expected_scope = "same_workspace_same_class", .expected_pin_scope = .same_workspace_same_class },
+        .{ .scope = .cross_workspace, .handle = "peer-cw", .id = "sess-cw", .started_ms = 1002, .expected_scope = "cross_workspace", .expected_pin_scope = .cross_workspace },
+        .{ .scope = .cross_class, .handle = "peer-cc", .id = "sess-cc", .started_ms = 1003, .expected_scope = "cross_class", .expected_pin_scope = .cross_class },
+        .{ .scope = .unknown, .handle = "peer-unk", .id = "sess-unk", .started_ms = 1004, .expected_scope = null, .expected_pin_scope = null },
+    };
+
+    for (cases, 0..) |case, idx| {
+        stub.scope = case.scope;
+        stub.handle = case.handle;
+        stub.id = case.id;
+        stub.started_ms = case.started_ms;
+        fake.proven_session_message_recipient = null;
+
+        const unavailable = try requestPermissionOutcome(disabled, arena, send_call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.deny, unavailable.decision);
+        try std.testing.expect(unavailable.denial_reason == .review_unavailable);
+        try std.testing.expect(unavailable.auto_review_failure == .reviewer_unconfigured);
+        try std.testing.expect(unavailable.session_message_pin == null);
+
+        const reviewed = try requestPermissionOutcome(enabled, arena, send_call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, reviewed.decision);
+        try std.testing.expectEqual(idx + 1, fake.calls);
+        try std.testing.expectEqual(idx + 1, stub.inspect_calls);
+        try std.testing.expectEqualStrings("auto", stub.last_sender_mode);
+        if (case.expected_scope) |expected_scope| {
+            const recipient = fake.proven_session_message_recipient orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(expected_scope, recipient.scope);
+            try std.testing.expectEqualStrings(case.handle, recipient.handle);
+            const pin = reviewed.session_message_pin orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(case.id, pin.id());
+            try std.testing.expectEqual(case.started_ms, pin.started_ms);
+            try std.testing.expectEqual(case.expected_pin_scope.?, pin.scope);
+        } else {
+            try std.testing.expect(fake.proven_session_message_recipient == null);
+            try std.testing.expect(reviewed.session_message_pin == null);
+        }
+    }
+
+    stub.scope = .same_workspace_same_class;
+    stub.handle = "peer-same";
+    stub.id = "sess-same";
+    stub.started_ms = 1001;
+    fake.decision = .caution;
+    const cautioned = try requestPermissionOutcome(enabled, arena, send_call, .auto, &.{});
+    try std.testing.expect(cautioned.decision.isDenied());
+    try std.testing.expect(cautioned.session_message_pin == null);
+}
+
+test "monitor start is refused on peer-tainted turns and unaffected when untainted" {
+    if (comptime !experiment_build.included or !builtin_tools_built) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "ws");
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws");
+    defer alloc.free(ws);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    var fake: FakeAutoClassifier = .{};
+    var prompter: SequencePrompter = .{ .decisions = &.{ .once, .once } };
+    var clean = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    clean.workspace_root = ws;
+    clean.permission_prompter = prompter.prompter();
+
+    const cmd_start: ToolCall = .{
+        .id = "mon-cmd",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"echo hi\"}",
+    };
+    const rem_start: ToolCall = .{
+        .id = "mon-rem",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"prompt\":\"check\"}",
+    };
+    const list_call: ToolCall = .{
+        .id = "mon-list",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"list\"}",
+    };
+    const expected_refusal = "Monitors and reminders cannot be started during a peer-tainted turn.";
+
+    var tainted_flag = clean;
+    tainted_flag.peer_tainted = true;
+    var tainted_turn = clean;
+    tainted_turn.permission_review_turn.?.peer_tainted = true;
+
+    for ([_]Input{ tainted_flag, tainted_turn }) |tainted| {
+        for ([_]PermissionMode{ .auto, .ask, .yolo }) |mode| {
+            for ([_]ToolCall{ cmd_start, rem_start }) |call| {
+                const out = try requestPermissionOutcome(tainted, arena, call, mode, &.{});
+                try std.testing.expectEqual(ToolPermissionDecision.policy_denied, out.decision);
+                try std.testing.expect(out.execution_authority == null);
+                try std.testing.expectEqualStrings(expected_refusal, out.tool_failure orelse return error.TestExpectedRefusal);
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+
+    const list_out = try requestPermissionOutcome(tainted_flag, arena, list_call, .auto, &.{});
+    try std.testing.expect(list_out.tool_failure == null);
+    try std.testing.expect(list_out.decision != .policy_denied);
+
+    for ([_]ToolCall{ cmd_start, rem_start }) |call| {
+        const out = try requestPermissionOutcome(clean, arena, call, .ask, &.{});
+        try std.testing.expect(out.tool_failure == null);
+        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+    }
+    try std.testing.expectEqual(@as(usize, 2), prompter.calls);
 }

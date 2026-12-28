@@ -5,6 +5,12 @@
 //! paints.
 
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
+const experiments = @import("../config/experiments.zig");
+const host_target = @import("../hosts/target.zig");
+const intercom = @import("../intercom/intercom.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const mention_picker = @import("../input/mention_picker.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
@@ -357,8 +363,9 @@ pub const AgentsMenu = struct {
     };
 };
 
-/// Room for an instance's name in the agent list, such as "fx 12".
-const instance_name_bytes = 24;
+/// Room for an instance's formatted label, including a disambiguated session
+/// handle (`adj-noun.ffff`, 22 bytes) and multi-instance position (` 64/64`).
+pub const max_instance_label_bytes = agents.max_instance_label_bytes;
 /// Room for a subagent row's state with the time its turn has run, such
 /// as "working 59m59s".
 const activity_bytes = 32;
@@ -514,7 +521,7 @@ fn instanceStateWithMonitors(
     worker: WorkerRead,
     monitors_enabled: bool,
 ) InstanceState {
-    if (agent.approval_prompt.isActive()) return .needs_approval;
+    if (agent.approval_prompt.isActive() and !agent.approval_prompt.isPeerMessage()) return .needs_approval;
     if (agent.question_prompt.isActive()) return .has_question;
     if (request_waits) return .needs_you;
     if (worker.inFlight(agent)) return .working;
@@ -824,6 +831,8 @@ const ReportPost = struct {
     end: subagent_child_state.EndFacts = .{},
     /// Whether a report's child is idle once it goes.
     idle: bool = false,
+    /// True when the delivery originated from a peer-tainted subagent turn.
+    peer_tainted: bool = false,
     /// A message's lines the user typed in the turn that sent it.
     typed_lines: [][]u8 = &.{},
     /// Who started the turn that sent a message, read while that turn ran
@@ -855,6 +864,7 @@ const ReportPost = struct {
             .dropped = if (delivery == .report) delivery.report.dropped else 0,
             .end = if (delivery == .report) delivery.report.end else .{},
             .idle = delivery == .report and delivery.report.idle,
+            .peer_tainted = delivery.isPeerTainted(),
             .started_by = if (delivery == .message) started_by else null,
         };
         if (delivery == .message) {
@@ -1649,7 +1659,7 @@ pub fn Runtime(comptime App: type) type {
                 return awaited != lent.id;
             }
             const prompt = &agent.approval_prompt;
-            const shown: ?u64 = if (prompt.rule_management != null) null else if (prompt.request) |request| request.id else null;
+            const shown: ?u64 = if (prompt.rule_management != null or prompt.isPeerMessage()) null else if (prompt.request) |request| request.id else null;
             return awaited != shown;
         }
 
@@ -1687,6 +1697,7 @@ pub fn Runtime(comptime App: type) type {
             if (host.beginUserWork(app.alloc, child.id, &child.agent.worker, prompt_turn_id)) |work_id| {
                 run.resetTurnState();
                 run.turn_work_id = work_id;
+                run.turn_work_turn_id = prompt_turn_id orelse 0;
             }
         }
 
@@ -1702,7 +1713,7 @@ pub fn Runtime(comptime App: type) type {
             var run = try app_agent_runtime.Runtime(App).prepareOwnTurnRun(app, child.id, host.authorityResolver(), admitted.instructions, admitted.admission);
             errdefer run.deinit(app.alloc);
             // A user turn the last run opened and never saw end ends now.
-            if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, .cancelled, "");
+            if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, &child.agent.worker, .cancelled, "");
             try installChildRun(app, child, run);
             debug_trace.eventf("host", "own_turn_admitted", .{}, "agent={s} model={s} permission_mode={s}", .{
                 child.id,
@@ -1751,12 +1762,13 @@ pub fn Runtime(comptime App: type) type {
             if (viewPickerHoldsItem(app)) return;
             if (viewSignInHoldsItem(app)) return;
             if (viewHookHoldsPick(app, borrower)) return;
-            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
+            const borrower_has_peer_message = borrower.approval_prompt.isPeerMessage();
+            if ((borrower.approval_prompt.isActive() and !borrower_has_peer_message) or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
                 const approval = &child.agent.approval_prompt;
-                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
+                if (approval.isActive() and approval.rule_management == null and !approval.isPeerMessage() and !parentRoutedApproval(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
                 }
                 if (child.agent.question_prompt.isActive()) {
@@ -1767,6 +1779,13 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             const lent = oldest orelse return;
+            if (borrower_has_peer_message) {
+                if (comptime @hasDecl(App, "preemptPeerMessageApproval")) {
+                    app.preemptPeerMessageApproval(borrower);
+                } else {
+                    return;
+                }
+            }
             switch (lent.kind) {
                 .approval => lendApproval(app, borrower, lent.child),
                 .question => lendQuestion(app, borrower, lent.child),
@@ -2161,7 +2180,7 @@ pub fn Runtime(comptime App: type) type {
         /// here, so its turn's saved end keeps the line its own screen's
         /// cancel would ask.
         fn cancelInContext(_: void, app: *App, agent: *AppAgent) anyerror!void {
-            noteUserStop(app, agent);
+            noteSubagentUserStop(app, agent);
             _ = agent.worker.cancelTurnOnScreen(agent.worker.activeTurnId(), .kept_in_log, input_interrupt_runtime.InterruptRuntime(App).cancelQuestion(app));
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "wait_card_cancel");
         }
@@ -2603,15 +2622,51 @@ pub fn Runtime(comptime App: type) type {
         /// Whether agent `target`'s name, title, or purpose has `search` in
         /// it, case aside.
         fn matchesSearch(app: *App, target: ?*ChildAgent, search: []const u8) bool {
-            var buf: [instance_name_bytes]u8 = undefined;
+            var buf: [max_instance_label_bytes]u8 = undefined;
             return matchesSearchText(noteName(app, target, &buf), targetAgent(app, target).session_title.items, purposeOf(target), search);
+        }
+
+        inline fn walkieTalkieOn(app: *App) bool {
+            if (comptime !experiment_build.native or !intercom.supported) return false;
+            if (comptime !@hasField(App, "intercom")) return false;
+            if (comptime @FieldType(App, "intercom") == void) return false;
+            return app.intercom.enabled;
+        }
+
+        fn instanceHandle(app: *App, child: ?*ChildAgent, buf: []u8) ?[]const u8 {
+            if (comptime !experiment_build.native or !intercom.supported) return null;
+            if (!walkieTalkieOn(app)) return null;
+            if (child) |value| if (value.agent.role == .subagent) return null;
+            const agent = targetAgent(app, child);
+            const id = app_session_runtime.Runtime(App).activeSessionId(agent) orelse return null;
+            if (id.len == 0) return null;
+            var collides = false;
+            if (child != null and firstOpen(app)) {
+                if (app_session_runtime.Runtime(App).activeSessionId(&app.main_agent)) |other_id| {
+                    if (!std.mem.eql(u8, id, other_id) and intercom.sameBaseHandle(id, other_id)) collides = true;
+                }
+            }
+            if (!collides) {
+                for (app.child_agents.items) |other| {
+                    if (other == child or other.agent.role != .instance) continue;
+                    const other_id = app_session_runtime.Runtime(App).activeSessionId(&other.agent) orelse continue;
+                    if (!std.mem.eql(u8, id, other_id) and intercom.sameBaseHandle(id, other_id)) {
+                        collides = true;
+                        break;
+                    }
+                }
+            }
+            return intercom.formatHandle(id, collides, buf);
         }
 
         /// How the waiting note names agent `child`, null for the first
         /// instance: an instance by its place, "fx 3", while several are
-        /// open, else "main"; a subagent by its own name. May use `buf`.
+        /// open, else "main" (or its deterministic session handle when
+        /// `experimental.walkie_talkie` is active); a subagent by its own name.
+        /// May use `buf`.
         pub fn noteName(app: *App, child: ?*ChildAgent, buf: []u8) []const u8 {
             if (child) |value| if (value.agent.role == .subagent) return value.displayName();
+            if (instanceHandle(app, child, buf)) |handle| return handle;
             if (openInstanceCount(app) <= 1) return "main";
             const number = instanceNumber(app, child) orelse return "fx";
             return std.mem.print(buf, "fx {d}", .{number}) catch "fx";
@@ -2671,9 +2726,13 @@ pub fn Runtime(comptime App: type) type {
             var state: InstanceState = .needs_approval;
             var count: usize = 0;
             if (app.agent_on_screen != null and firstOpen(app)) {
-                // Main's own request, not a subagent's that main also shows.
-                const main_waiting = if (app.main_agent.approval_prompt.request) |request|
-                    request.origin == .active_session
+                // Main's own request, not a subagent's that main also shows, and
+                // not a host-owned peer message hold (shown on-screen separately).
+                const main_waiting = if (!app.main_agent.approval_prompt.isPeerMessage())
+                    if (app.main_agent.approval_prompt.request) |request|
+                        request.origin == .active_session
+                    else
+                        false
                 else
                     false;
                 const asks = app.main_agent.question_prompt.isActive();
@@ -2689,7 +2748,7 @@ pub fn Runtime(comptime App: type) type {
                 if (viewShows(app, child)) continue;
                 // A request main answers is not a wait for the person: the
                 // screen shows no prompt for it and the footer stays quiet.
-                const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(app, child);
+                const approval = child.agent.approval_prompt.isActive() and !child.agent.approval_prompt.isPeerMessage() and !parentRoutedApproval(app, child);
                 const asks = child.agent.question_prompt.isActive();
                 if (!approval and !asks and !requestWaitsForUser(app, child)) continue;
                 if (!found) {
@@ -2701,7 +2760,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (!found) return finishedNote(app, buf);
             if (count > 1) return std.mem.print(buf, "{d} agents require attention", .{count}) catch "";
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [max_instance_label_bytes]u8 = undefined;
             return std.mem.print(buf, "{s} {s}", .{ noteName(app, first, &name_buf), state.label() }) catch "";
         }
 
@@ -2984,7 +3043,7 @@ pub fn Runtime(comptime App: type) type {
         /// stays owed in its parent's log and comes again after the restart.
         pub fn logHeldWork(app: *App) void {
             if (!debug_trace.isScopeEnabled("upgrade")) return;
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [max_instance_label_bytes]u8 = undefined;
             const main_queued = app.main_agent.worker.queuedPromptCount();
             if (firstOpen(app) and main_queued > 0) {
                 debug_trace.logf("upgrade", "event=held_work_dropped agent={s} prompts={d} reason=upgrade_restart", .{ noteName(app, null, &name_buf), main_queued });
@@ -3302,7 +3361,7 @@ pub fn Runtime(comptime App: type) type {
                 count += 1;
             }
             if (!found) return "";
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [max_instance_label_bytes]u8 = undefined;
             const name = noteName(app, first, &name_buf);
             return if (count > 1)
                 std.mem.print(buf, "{s} and {d} more finished", .{ name, count - 1 }) catch ""
@@ -3605,7 +3664,7 @@ pub fn Runtime(comptime App: type) type {
             menu.rows.clearRetainingCapacity();
             menu.rows.ensureTotalCapacity(app.alloc, total) catch return .{};
             menu.names.clearRetainingCapacity();
-            menu.names.ensureTotalCapacity(app.alloc, list.agents.items.len * instance_name_bytes) catch return .{};
+            menu.names.ensureTotalCapacity(app.alloc, list.agents.items.len * max_instance_label_bytes) catch return .{};
             menu.activities.clearRetainingCapacity();
             menu.activities.ensureTotalCapacity(app.alloc, list.agents.items.len * activity_bytes) catch return .{};
             menu.monitor_summaries.clearRetainingCapacity();
@@ -3617,7 +3676,7 @@ pub fn Runtime(comptime App: type) type {
                 const subagent: ?*ChildAgent = if (target) |child| (if (child.agent.role == .subagent) child else null) else null;
                 const model = provider_runtime.modelOf(app, agent);
                 const state = stateOf(app, target);
-                const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(instance_name_bytes));
+                const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(max_instance_label_bytes));
                 const activity_state = rowActivityState(subagent, state, now_ms, menu.activities.addManyAsArrayAssumeCapacity(activity_bytes));
                 menu.rows.appendAssumeCapacity(.{
                     .kind = .agent,
@@ -4040,7 +4099,7 @@ pub fn Runtime(comptime App: type) type {
                 if (entry.agent.child_run) |*run| {
                     finishRun(run, .cancelled);
                     // A turn the user started ends with the close, owing nothing.
-                    if (hostOf(app, entry)) |host| endUserWork(app.alloc, host, run, .cancelled, "");
+                    if (hostOf(app, entry)) |host| endUserWork(app.alloc, host, run, &entry.agent.worker, .cancelled, "");
                 }
             }
         }
@@ -4155,12 +4214,37 @@ pub fn Runtime(comptime App: type) type {
         /// shows its own label. A single instance shows "main" when the
         /// picker offers subagents or monitors. Valid until the next call.
         pub fn footerIndicator(app: *App) []const u8 {
-            if (openAgentCount(app) <= 1 and !hasActiveMonitors(app)) return "";
-            var name_buf: [32]u8 = undefined;
+            const held_prefix = " · ";
+            var held_buf: [40]u8 = undefined;
+            const held_suffix = formatHeldPeerSuffix(instanceDeferredHeldPeerCount(app, app.agent_on_screen), &held_buf);
+            if (openAgentCount(app) <= 1 and !hasActiveMonitors(app)) {
+                var handle_buf: [max_instance_label_bytes]u8 = undefined;
+                if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
+                    const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
+                    return std.mem.print(&app.instances.label_buf, "@{s}{s}{s}", .{ handle, suffix, held_suffix }) catch "";
+                }
+                if (held_suffix.len > held_prefix.len) {
+                    return std.mem.print(&app.instances.label_buf, "{s}", .{held_suffix[held_prefix.len..]}) catch "";
+                }
+                return "";
+            }
+            var name_buf: [max_instance_label_bytes]u8 = undefined;
             const name = footerName(app, &name_buf);
             const key = switchKey(app);
             const separator = if (composerIdle(app)) " " else " · ";
-            return std.mem.print(&app.instances.label_buf, "{s}{s}{s}", .{ name, separator, key }) catch key;
+            return std.mem.print(&app.instances.label_buf, "{s}{s}{s}{s}", .{ name, held_suffix, separator, key }) catch key;
+        }
+
+        fn formatHeldPeerSuffix(count: usize, buf: *[40]u8) []const u8 {
+            if (count == 0) return "";
+            if (count == 1) return " · 1 held peer message";
+            return std.mem.print(buf, " · {d} held peer messages", .{count}) catch "";
+        }
+
+        fn instanceDeferredHeldPeerCount(app: *App, child: ?*ChildAgent) usize {
+            if (comptime !@hasDecl(App, "deferredHeldPeerCount")) return 0;
+            if (child) |value| if (value.agent.role == .subagent) return 0;
+            return app.deferredHeldPeerCount(targetAgent(app, child));
         }
 
         /// The agent on screen as the indicator names it: a subagent's own
@@ -4169,9 +4253,22 @@ pub fn Runtime(comptime App: type) type {
         fn footerName(app: *App, buf: []u8) []const u8 {
             if (app.agent_on_screen) |child| if (child.agent.role == .subagent) return child.footerLabel();
             const total = openInstanceCount(app);
+            var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
+            if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
+                const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
+                if (total <= 1) return std.mem.print(buf, "{s}{s}", .{ handle, suffix }) catch "fx";
+                const position = instanceNumber(app, app.agent_on_screen) orelse 1;
+                return std.mem.print(buf, "{s} {d}/{d}{s}", .{ handle, position, total, suffix }) catch "fx";
+            }
             if (total <= 1) return "main";
             const position = instanceNumber(app, app.agent_on_screen) orelse 1;
             return std.mem.print(buf, "fx {d}/{d}", .{ position, total }) catch "fx";
+        }
+
+        fn instancePeerMuted(app: *App, child: ?*ChildAgent) bool {
+            if (comptime !@hasDecl(App, "isIntercomPeerMuted")) return false;
+            if (child) |value| if (value.agent.role == .subagent) return false;
+            return app.isIntercomPeerMuted(targetAgent(app, child));
         }
 
         /// The instance whose tree subagent `child` is in: the one that
@@ -4248,7 +4345,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn announceUnansweredApprovals(app: *App) void {
             for (app.child_agents.items) |child| {
                 const prompt = &child.agent.approval_prompt;
-                if (!prompt.isActive() or prompt.rule_management != null) continue;
+                if (!prompt.isActive() or prompt.rule_management != null or prompt.isPeerMessage()) continue;
                 // Each approval has its own stamp, so one that opens right
                 // after another closed is announced too.
                 if (child.announced_approval == child.approval_asked) continue;
@@ -4843,6 +4940,49 @@ pub fn Runtime(comptime App: type) type {
             stopCommands(&app.main_agent, mode);
         }
 
+        /// The subagents and parent `screen`'s composer can mention, in switch
+        /// order: its own subagents, siblings on its parent's host, and its
+        /// parent via `parent_mention_name`. Never `screen` itself and never
+        /// another instance's subagents. Empty when `walkie_talkie` is off.
+        /// Main loop only; slices borrow the agents' strings until modified.
+        pub fn mentionRows(app: *App, screen: *AppAgent, out: *std.ArrayList(mention_picker.AgentRow)) !void {
+            out.clearRetainingCapacity();
+            if (comptime !experiment_build.native or !intercom.supported or host_target.is_wasm) return;
+            if (!walkieTalkieOn(app) or !experiments.on(.walkie_talkie)) return;
+            const own_host = app_session_runtime.Runtime(App).ownSubagentHost(screen);
+            const screen_child = hostedOf(app, screen);
+            const parent_host: ?*subagent_tool_host.Runtime = if (screen_child) |child| if (child.agent.role == .subagent) hostOf(app, child) else null else null;
+            var order: std.ArrayList(?*ChildAgent) = .empty;
+            defer order.deinit(app.alloc);
+            try fullSwitchList(app, &order);
+            for (order.items) |target| {
+                const child = target orelse continue;
+                if (child.agent.role != .subagent or &child.agent == screen) continue;
+                const host = hostOf(app, child);
+                const kind: mention_picker.Kind = if (own_host != null and host == own_host)
+                    .child
+                else if (parent_host != null and host == parent_host)
+                    .sibling
+                else
+                    continue;
+                try out.append(app.alloc, .{
+                    .id = child.id,
+                    .mention = child.displayName(),
+                    .kind = kind,
+                    .state = stateOf(app, child).label(),
+                    .title = purposeOf(child),
+                });
+            }
+            const host = parent_host orelse return;
+            const owner = ownerOf(app, host) orelse return;
+            try out.append(app.alloc, .{
+                .id = host.root_id,
+                .mention = agent_mentions.parent_mention_name,
+                .kind = .parent,
+                .state = stateOf(app, hostedOf(app, owner)).label(),
+            });
+        }
+
         /// Closes the hand-offs at shutdown, releasing every slot thread still
         /// waiting for a hand-off.
         fn closeHandoffs(app: *App) void {
@@ -4986,7 +5126,11 @@ pub fn Runtime(comptime App: type) type {
             if (receiver.worker.stopsForRestart()) return error.ReceiverRestarting;
             // The receiver outlives the sender's call: a tree closes its
             // subagents' threads before the agents that started them.
-            if (!receiver.worker.reserveAgentMessage()) return error.QueueFull;
+            switch (receiver.worker.tryReserveAgentMessage()) {
+                .reserved => {},
+                .closed => return error.AgentGone,
+                .queue_full => return error.QueueFull,
+            }
         }
 
         pub fn releaseMessagePlace(app: *App, host: *subagent_tool_host.Runtime, from_owner: bool) void {
@@ -5041,14 +5185,15 @@ pub fn Runtime(comptime App: type) type {
                     .dropped = post.dropped,
                     .end = post.end,
                     .idle = post.idle,
+                    .peer_tainted = post.peer_tainted,
                 }, limit),
-                .message => subagent_reports.messageText(app.alloc, sender, post.child_id, post.text, limit, post.started_by, post.typed_lines) catch |err| {
+                .message => subagent_reports.messageTextWithTaint(app.alloc, sender, post.child_id, post.text, limit, post.started_by, post.typed_lines, post.peer_tainted) catch |err| {
                     target.worker.releaseAgentMessage();
                     return err;
                 },
             };
             defer app.alloc.free(text);
-            app.postAgentMessage(target, text, .child, if (message) .message else .report) catch |err| {
+            app.postAgentMessageWithTaint(target, text, .child, if (message) .message else .report, post.peer_tainted) catch |err| {
                 // A message that came after its receiver began to stop for
                 // fx's restart is not kept across it.
                 if (err == error.ReceiverRestarting) try noteMessageDroppedForRestart(app, target, sender, text.len);
@@ -5227,6 +5372,7 @@ pub fn Runtime(comptime App: type) type {
                 finishRun(&child.agent.child_run.?, .failed);
                 return err;
             };
+            child.agent.child_run.?.prompt_turn_id = child.agent.last_prompt_turn_id;
             // Only now has the turn begun: a start that failed stays in
             // flight until its slot saves that end, so an upgrade's restart
             // cannot exit first and save it as the quit's
@@ -5357,6 +5503,7 @@ pub fn Runtime(comptime App: type) type {
         /// Adds a new top-level instance, last among the hosted agents, with a
         /// placeholder id until its session names it.
         pub fn addInstance(app: *App) !*ChildAgent {
+            if (openInstanceCount(app) >= agents.max_instances) return error.TooManyInstances;
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
             child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
@@ -5419,7 +5566,7 @@ pub fn Runtime(comptime App: type) type {
             app.main_screen.deinit(app.alloc);
             app.main_screen = .{};
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
-            app.instances.first_open = false;
+            @atomicStore(bool, &app.instances.first_open, false, .release);
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
             if (comptime hasFullAgentsMenu()) {
                 const menu = &app.instances.agents_menu;
@@ -5534,6 +5681,9 @@ pub fn Runtime(comptime App: type) type {
             // start before the close counts it (`dropPrompts`,
             // `tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop,
             // `mutant-close-cancels-only`, `mutant-join-before-stop`).
+            if (comptime @hasDecl(App, "withdrawIntercomSession")) {
+                if (app_session_runtime.Runtime(App).activeSessionId(root)) |session_id| app.withdrawIntercomSession(session_id);
+            }
             root.worker.requestShutdown();
             stopSet(app, tree.items, root_host);
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });
@@ -5762,7 +5912,7 @@ pub fn Runtime(comptime App: type) type {
             if (!std.mem.eql(u8, saved_work orelse return, run.work_id)) return;
             const outcome = finished.terminal_outcome orelse .completed;
             debug_trace.eventf("host", "child_turn_committed", .{}, "agent={s} work_id={s} outcome={s}", .{ run.child_id, run.work_id, @tagName(outcome) });
-            endRun(run, outcome);
+            endRun(app, agent, run, outcome);
         }
 
         /// The user stops a turn on its screen (Esc, cancelling its approval
@@ -5774,6 +5924,11 @@ pub fn Runtime(comptime App: type) type {
         /// those waiting there (`subagent_tool_host.Runtime.userStopped`). A
         /// turn the user started there has no parent's messages behind it.
         pub fn noteUserStop(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(App, "noteIntercomUserStop")) _ = app.noteIntercomUserStop(agent);
+            noteSubagentUserStop(app, agent);
+        }
+
+        fn noteSubagentUserStop(app: *App, agent: *AppAgent) void {
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
@@ -5801,7 +5956,7 @@ pub fn Runtime(comptime App: type) type {
                 // Settle the prior turn (e.g. a failed turn with no
                 // `.finish_prompt` while this queued turn was already pending)
                 // before opening the new turn's work on the same `ChildRun`.
-                endUserWork(app.alloc, open_host, open_run, workOutcome(open_run.handed_off, ended), "");
+                endUserWork(app.alloc, open_host, open_run, &open_child.agent.worker, workOutcome(open_run.handed_off, ended), "");
             }
             const child = hostedOf(app, agent) orelse return;
             if (child.agent.role != .subagent) return;
@@ -5816,10 +5971,55 @@ pub fn Runtime(comptime App: type) type {
             // begins no next turn before the loop saves this one's end, so the
             // turn that runs now is this one, or none once it ended.
             const turn_id = child.agent.worker.activeTurnId();
-            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null)) |work_id| {
+            const initial_tainted = begunTurnPeerTainted(&child.agent.worker, turn_id);
+            const cleared_prior_taint = started_by == .user and clearPriorTurnTaint(run, initial_tainted);
+            // Re-check after `swap(false, .seq_cst)`: the worker updates turn taint
+            // under `worker_mutex` before setting `acquired_peer_taint`, so any taint
+            // cleared by `swap` is observed here and never lost.
+            const turn_tainted = initial_tainted or (cleared_prior_taint and begunTurnPeerTainted(&child.agent.worker, turn_id));
+            const inherited_tainted = started_by != .user and run.isPeerTainted();
+            const peer_tainted = inherited_tainted or turn_tainted;
+            if (peer_tainted) run.markPeerTainted();
+            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null, peer_tainted, .ask)) |work_id| {
                 run.resetTurnState();
                 run.turn_work_id = work_id;
+                run.turn_work_turn_id = turn_id;
+                if (peer_tainted or run.acquired_peer_taint.load(.acquire) or begunTurnPeerTainted(&child.agent.worker, turn_id)) {
+                    run.markPeerTainted();
+                    _ = host.promotePeerTaint(child.id, work_id);
+                }
+            } else if (cleared_prior_taint) {
+                run.markPeerTainted();
             }
+        }
+
+        fn begunTurnPeerTainted(worker: *worker_runtime.WorkerRuntime, turn_id: u64) bool {
+            return if (turn_id != 0) worker.turnWasPeerTainted(turn_id) else worker.lastTurnIsPeerTainted();
+        }
+
+        fn nextTurnPeerTainted(worker: *worker_runtime.WorkerRuntime, next_turn_id: u64, prev_turn_id: u64) bool {
+            if (next_turn_id != 0) return worker.turnWasPeerTainted(next_turn_id);
+            if (worker.activeTurnIsPeerTainted()) return true;
+            if (prev_turn_id == 0) return worker.lastTurnIsPeerTainted();
+            return worker.lastBegunTurn() != prev_turn_id and worker.lastTurnIsPeerTainted();
+        }
+
+        fn clearPriorTurnTaint(run: *agents.ChildRun, already_tainted: bool) bool {
+            if (already_tainted) return false;
+            const was_tainted = run.isPeerTainted();
+            return run.acquired_peer_taint.swap(false, .seq_cst) or was_tainted;
+        }
+
+        /// Promotes peer taint acquired during `agent`'s active turn into both
+        /// its `ChildRun` and its parent host's active or waiting work.
+        pub fn promoteChildPeerTaint(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "child_agents")) return;
+            const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
+            run.markPeerTainted();
+            const child = hostedOf(app, agent) orelse return;
+            const host = hostOf(app, child) orelse return;
+            const work_id = if (run.inFlight()) run.work_id else run.turn_work_id;
+            _ = host.promotePeerTaint(child.id, if (work_id.len > 0) work_id else null);
         }
 
         /// Records how a child's turn ended. The finished turn can still be
@@ -5828,6 +6028,9 @@ pub fn Runtime(comptime App: type) type {
         pub fn noteChildTurnFinished(app: *App, agent: *AppAgent, finished: types.TurnFinished) void {
             noteLastEnd(app, agent, finished);
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
+            if (agent.worker.turnWasPeerTainted(finished.turn_id)) {
+                promoteChildPeerTaint(app, agent);
+            }
             run.ended_as = finished.outcome;
             // The parent hears why, such as a reply cut off at the output
             // limit, in place of `agent_turn_failed`. A provider's own error
@@ -5859,7 +6062,7 @@ pub fn Runtime(comptime App: type) type {
                     continue;
                 }
                 if (!run.inFlight()) continue;
-                endRun(run, outcome);
+                endRun(app, &child.agent, run, outcome);
                 settled = true;
             }
             if (settled) app.shell.render_requests.request(.footer);
@@ -5892,24 +6095,41 @@ pub fn Runtime(comptime App: type) type {
         /// so it opens the next work.
         fn endAndFollowUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, worker: *worker_runtime.WorkerRuntime, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             const handed_off = run.handed_off;
-            endUserWork(alloc, host, run, outcome, reply);
+            const prev_turn_id = run.turn_work_turn_id;
+            endUserWork(alloc, host, run, worker, outcome, reply);
+            if (!handed_off) return;
             const next_turn_id = worker.handOffPromptTurnId();
-            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker, if (next_turn_id != 0) next_turn_id else null)) |work_id| {
+            const initial_tainted = nextTurnPeerTainted(worker, next_turn_id, prev_turn_id);
+            const cleared_prior_taint = clearPriorTurnTaint(run, initial_tainted);
+            const pre_tainted = initial_tainted or (cleared_prior_taint and nextTurnPeerTainted(worker, next_turn_id, prev_turn_id));
+            if (pre_tainted) run.markPeerTainted();
+            if (host.beginUserWork(alloc, run.child_id, worker, if (next_turn_id != 0) next_turn_id else null)) |work_id| {
                 run.turn_work_id = work_id;
-            };
+                run.turn_work_turn_id = next_turn_id;
+                if (pre_tainted or run.acquired_peer_taint.load(.acquire) or nextTurnPeerTainted(worker, next_turn_id, prev_turn_id)) {
+                    run.markPeerTainted();
+                    _ = host.promotePeerTaint(run.child_id, work_id);
+                }
+            } else if (cleared_prior_taint) {
+                run.markPeerTainted();
+            }
         }
 
         /// Ends the work a user's turn opened, once.
-        fn endUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, outcome: subagent_child_state.Outcome, reply: []const u8) void {
+        fn endUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, worker: *worker_runtime.WorkerRuntime, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             if (run.turn_work_id.len == 0) return;
             const work_id = run.turn_work_id;
+            const turn_id = run.turn_work_turn_id;
+            const peer_tainted = run.acquired_peer_taint.load(.acquire) or
+                (if (turn_id != 0) worker.turnWasPeerTainted(turn_id) else (run.ended_as != null and worker.lastTurnIsPeerTainted()));
             const failure = if (outcome == .failed) run.failure else null;
             const recovered_from_retry = outcome == .completed and run.recovered_from_retry;
             run.turn_work_id = &.{};
+            run.turn_work_turn_id = 0;
             run.resetTurnState();
             defer alloc.free(work_id);
             debug_trace.eventf("host", "user_work_ended", .{}, "agent={s} work_id={s} outcome={s}", .{ run.child_id, work_id, @tagName(outcome) });
-            host.endUserWorkWithDetails(run.child_id, work_id, outcome, reply, failure, recovered_from_retry);
+            host.endUserWorkWithDetails(run.child_id, work_id, outcome, reply, failure, recovered_from_retry, peer_tainted);
         }
 
         /// A subagent's request that starts waiting for the user waits for
@@ -6021,7 +6241,14 @@ pub fn Runtime(comptime App: type) type {
             run.finish(outcome);
         }
 
-        fn endRun(run: *agents.ChildRun, outcome: types.TurnPresentationOutcome) void {
+        fn endRun(app: *App, agent: *AppAgent, run: *agents.ChildRun, outcome: types.TurnPresentationOutcome) void {
+            const turn_tainted = if (run.prompt_turn_id != 0)
+                agent.worker.turnWasPeerTainted(run.prompt_turn_id)
+            else
+                agent.worker.lastTurnIsPeerTainted();
+            if (run.isPeerTainted() or turn_tainted) {
+                promoteChildPeerTaint(app, agent);
+            }
             const ended = workOutcome(run.handed_off, outcome);
             if (run.turn) |turn| {
                 // Keeps the provider's own error when the worker set one.
@@ -7269,4 +7496,227 @@ test "full transcript screen isolation: attach clears while visitScreen preserve
     try std.testing.expect(app.shell.full_transcript_installed_page_retired);
     try std.testing.expect(task.cancel_requested.load(.acquire));
     try std.testing.expectEqual(reports_before, input_loop_guard.reportCountForTest());
+}
+
+test "noteChildTurnBegun and endAndFollowUserWork clear stale taint without dropping concurrent peer steering" {
+    const alloc = std.testing.allocator;
+    const subagent_domain = @import("../subagent/domain.zig");
+    const TestApp = struct {
+        alloc: Allocator,
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*ChildAgent) = .empty,
+        screen_owner: ?*agents.Agent = null,
+    };
+    const Helpers = struct {
+        fn noAuthority(_: ?*anyopaque, _: Allocator, _: []const u8) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+            return error.HostAuthorityUnavailable;
+        }
+
+        fn makePrompt(a: Allocator, text: []const u8, author: types.MessageAuthor, peer_tainted: bool) !worker_runtime.QueuedPrompt {
+            return .{
+                .author = author,
+                .peer_tainted = peer_tainted,
+                .prompt = try a.dupe(u8, text),
+                .images = &.{},
+                .model = try a.dupe(u8, "test-model"),
+                .api_key = try a.dupe(u8, "test-key"),
+                .permission_mode = .auto,
+                .history = try a.alloc(types.HistoryTurn, 0),
+                .grants = try a.alloc(types.PermissionGrant, 0),
+            };
+        }
+
+        fn activeWorkInfo(parent: *subagent_child_state.TestParent, a: Allocator, child_id: []const u8) !struct { peer_tainted: bool, mode: types.PermissionMode } {
+            var lock = parent.stateStore().acquireLock();
+            defer lock.release();
+            var reg = try parent.stateStore().load(a);
+            defer reg.deinit(a);
+            const active = reg.findById(child_id).?.active.?;
+            return .{ .peer_tainted = active.peer_tainted, .mode = active.permission_mode };
+        }
+    };
+
+    var parent: subagent_child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var registry = try subagent_child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var init_work: subagent_child_state.ActiveWork = .{
+        .id = try alloc.dupe(u8, "work-0"),
+        .message = try alloc.dupe(u8, "init"),
+        .permission_mode = .auto,
+        .created_at_ms = 1,
+    };
+    defer init_work.deinit(alloc);
+    try registry.appendPersistent(alloc, "child-1", "worker", "", init_work);
+    try parent.stateStore().save(alloc, registry);
+    try registry.finish(alloc, "child-1", "work-0", .completed, null);
+    try parent.stateStore().save(alloc, registry);
+
+    const host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Helpers.noAuthority }, .{});
+    defer host.deinit();
+
+    var app: TestApp = .{ .alloc = alloc };
+    defer app.child_agents.deinit(alloc);
+    defer app.main_agent.worker.deinit(alloc);
+    app.main_agent.session_persistence.subagent_host = host;
+
+    var child_id = "child-1".*;
+    var child: ChildAgent = .{ .id = &child_id, .agent = .{ .role = .subagent } };
+    defer child.agent.worker.deinit(alloc);
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .rules = .{},
+    });
+    child.agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-1"),
+        .admission = admission,
+        .authority_resolver = host.authorityResolver(),
+    };
+    defer if (child.agent.child_run) |*run| {
+        if (run.turn_work_id.len > 0) Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+        run.deinit(alloc);
+        child.agent.child_run = null;
+    };
+    try app.child_agents.append(alloc, &child);
+    const run = &child.agent.child_run.?;
+
+    // A clean user turn clears stale `acquired_peer_taint` and records `.ask` fallback mode.
+    {
+        run.markPeerTainted();
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "clean", .user, false));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+
+        Runtime(TestApp).noteChildTurnBegun(&app, &child.agent, .user);
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(!run.acquired_peer_taint.load(.acquire));
+        const info = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(!info.peer_tainted);
+        try std.testing.expectEqual(types.PermissionMode.ask, info.mode);
+        Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+    }
+
+    // A user turn that already absorbed peer-tainted steering stays tainted and promotes the host work,
+    // while keeping `.ask` fallback mode even when the prior admission was `.yolo`.
+    {
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "clean-start", .user, false));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+        try child.agent.worker.postMail(alloc, try Helpers.makePrompt(alloc, "peer steer", .peer, true));
+        switch (try child.agent.worker.takeSteeringBoundary(alloc, work.prompt.turn_id, .model)) {
+            .continue_turn => |msgs| worker_runtime.freeSteeringMessages(alloc, msgs),
+            else => return error.TestUnexpectedResult,
+        }
+        run.markPeerTainted();
+
+        Runtime(TestApp).noteChildTurnBegun(&app, &child.agent, .user);
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(run.acquired_peer_taint.load(.acquire));
+        const info = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(info.peer_tainted);
+        try std.testing.expectEqual(types.PermissionMode.ask, info.mode);
+
+        // `endAndFollowUserWork` hands off to a clean turn and clears stale taint.
+        run.handed_off = true;
+        child.agent.worker.hand_off_prompt_turn_id = work.prompt.turn_id + 100;
+        Runtime(TestApp).endAndFollowUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(!run.acquired_peer_taint.load(.acquire));
+        const clean_next = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(!clean_next.peer_tainted);
+        Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+    }
+
+    // `endAndFollowUserWork` handing off to an already-tainted turn keeps `acquired_peer_taint`
+    // and promotes taint on the newly opened user work.
+    {
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "next-tainted", .user, true));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+        run.handed_off = true;
+        child.agent.worker.hand_off_prompt_turn_id = work.prompt.turn_id;
+        Runtime(TestApp).endAndFollowUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(run.acquired_peer_taint.load(.acquire));
+        const tainted_next = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(tainted_next.peer_tainted);
+        Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+    }
+
+    // Failing to open turn work restores prior taint instead of clearing it.
+    {
+        var missing_id = "missing-child".*;
+        child.id = &missing_id;
+        defer child.id = &child_id;
+        run.markPeerTainted();
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "clean-missing", .user, false));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+
+        Runtime(TestApp).noteChildTurnBegun(&app, &child.agent, .user);
+        try std.testing.expectEqual(@as(usize, 0), run.turn_work_id.len);
+        try std.testing.expect(run.acquired_peer_taint.load(.acquire));
+    }
+
+    // Concurrent peer steering arriving while `beginTurnWork` is blocked on the
+    // state store lock is neither overwritten back to false nor missed on the host work.
+    if (comptime !builtin.single_threaded) {
+        run.markPeerTainted();
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "raced", .user, false));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+
+        var store_lock = parent.stateStore().acquireLock();
+        var released = false;
+        defer if (!released) store_lock.release();
+
+        const Runner = struct {
+            fn call(a: *TestApp, agent: *agents.Agent) void {
+                Runtime(TestApp).noteChildTurnBegun(a, agent, .user);
+            }
+        };
+        const thread = try std.Thread.spawn(.{}, Runner.call, .{ &app, &child.agent });
+        var joined = false;
+        defer {
+            if (!released) {
+                store_lock.release();
+                released = true;
+            }
+            if (!joined) thread.join();
+        }
+
+        const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+        while (run.acquired_peer_taint.load(.acquire)) {
+            if (io_mod.awakeMilliTimestamp() >= deadline) return error.TestUnexpectedResult;
+            std.Thread.yield() catch {};
+        }
+
+        try child.agent.worker.postMail(alloc, try Helpers.makePrompt(alloc, "late peer steer", .peer, true));
+        switch (try child.agent.worker.takeSteeringBoundary(alloc, work.prompt.turn_id, .model)) {
+            .continue_turn => |msgs| worker_runtime.freeSteeringMessages(alloc, msgs),
+            else => return error.TestUnexpectedResult,
+        }
+        run.markPeerTainted();
+
+        store_lock.release();
+        released = true;
+        thread.join();
+        joined = true;
+
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(run.acquired_peer_taint.load(.acquire));
+        const info = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(info.peer_tainted);
+        Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+    }
 }

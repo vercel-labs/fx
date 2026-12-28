@@ -49,19 +49,30 @@ pub fn livePermissionModeFor(
     user_mode: ?types.PermissionMode,
     alloc: Allocator,
 ) !types.PermissionMode {
-    return resolver.liveMode(alloc, child_id, user_mode);
+    return livePermissionModeWithTaint(resolver, child_id, user_mode, false, alloc);
+}
+
+pub fn livePermissionModeWithTaint(
+    resolver: *authority_mod.Resolver,
+    child_id: []const u8,
+    user_mode: ?types.PermissionMode,
+    user_peer_tainted: bool,
+    alloc: Allocator,
+) !types.PermissionMode {
+    return resolver.liveModeWithTaint(alloc, child_id, user_mode, user_peer_tainted);
 }
 
 fn liveSnapshot(
     resolver: *authority_mod.Resolver,
     child_id: []const u8,
     user_mode: ?types.PermissionMode,
+    user_peer_tainted: bool,
     alloc: Allocator,
 ) !authority_mod.Snapshot {
     return if (user_mode) |mode|
-        try resolver.resolveForUser(alloc, child_id, mode)
+        try resolver.resolveForUser(alloc, child_id, mode, user_peer_tainted)
     else
-        try resolver.resolve(alloc, child_id);
+        try resolver.resolveWithTaint(alloc, child_id, user_peer_tainted);
 }
 
 /// Decides one tool call against a subagent's live authority, resolved fresh
@@ -80,7 +91,21 @@ pub fn resolveLiveToolActionFor(
     target: []const u8,
     target_kind: tool_dispatch.PermissionTargetKind,
 ) !runtime_deps.ResolvedLiveToolAuthority {
-    const snapshot = try liveSnapshot(resolver, child_id, user_mode, alloc);
+    return resolveLiveToolActionWithTaint(resolver, child_id, user_mode, false, alloc, call, workspace_root, target, target_kind);
+}
+
+pub fn resolveLiveToolActionWithTaint(
+    resolver: *authority_mod.Resolver,
+    child_id: []const u8,
+    user_mode: ?types.PermissionMode,
+    user_peer_tainted: bool,
+    alloc: Allocator,
+    call: types.ToolCall,
+    workspace_root: []const u8,
+    target: []const u8,
+    target_kind: tool_dispatch.PermissionTargetKind,
+) !runtime_deps.ResolvedLiveToolAuthority {
+    const snapshot = try liveSnapshot(resolver, child_id, user_mode, user_peer_tainted, alloc);
     const decision = try authority_mod.decideToolAuthority(
         alloc,
         snapshot.view(),
@@ -568,7 +593,7 @@ pub const TurnContext = struct {
     fn livePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
         const self: *TurnContext = @ptrCast(@alignCast(raw));
         const resolver = self.live_authority orelse return error.HostAuthorityUnavailable;
-        return livePermissionModeFor(resolver, self.child_id orelse return error.ChildNotAttached, null, alloc);
+        return livePermissionModeWithTaint(resolver, self.child_id orelse return error.ChildNotAttached, null, self.workerRuntime().activeTurnIsPeerTainted(), alloc);
     }
 
     pub fn toolActivityRecorder(self: *TurnContext) runtime_deps.ToolActivityRecorder {
@@ -689,10 +714,11 @@ pub const TurnContext = struct {
     ) !runtime_deps.ResolvedLiveToolAuthority {
         const self: *TurnContext = @ptrCast(@alignCast(raw));
         const resolver = self.live_authority orelse return error.HostAuthorityUnavailable;
-        return resolveLiveToolActionFor(
+        return resolveLiveToolActionWithTaint(
             resolver,
             self.child_id orelse return error.ChildNotAttached,
             null,
+            self.workerRuntime().activeTurnIsPeerTainted(),
             alloc,
             call,
             workspace_root,

@@ -11,6 +11,7 @@ const execution = @import("execution.zig");
 const managed_owner = @import("managed_owner.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
+const history_range = @import("../shared/history_range.zig");
 const live_metrics = @import("live_metrics.zig");
 const activity_status = @import("../output/activity_status.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -55,6 +56,7 @@ const sender_sentences = std.EnumArray(types.MessageAuthor, []const u8).init(.{
     .user = "The user sent a message.",
     .parent = "The agent that started you sent a message.",
     .child = "A report or message arrived.",
+    .peer = "Another session sent a message.",
 });
 const reads_now_one = "It follows this result.";
 const reads_now_several = "They follow this result.";
@@ -372,6 +374,13 @@ pub const Delivery = union(enum) {
     report: reports.Report,
     /// A subagent's message to its parent.
     message: reports.Message,
+
+    pub fn isPeerTainted(self: Delivery) bool {
+        return switch (self) {
+            .report => |report| report.peer_tainted,
+            .message => |message| message.peer_tainted,
+        };
+    }
 };
 
 /// `QueueFull`: the receiving agent's queue already holds
@@ -421,17 +430,19 @@ pub const ApprovalVerdict = union(enum) {
 };
 
 /// Checks a subagent's waiting call as if the parent made it, under the
-/// parent's own permission mode, rules, grants, reviewer and prompter.
+/// parent's own permission mode, rules, grants, reviewer and prompter. The
+/// final `bool` is true when the waiting child is peer-tainted.
 const ApprovalCheck = struct {
     context: *anyopaque,
-    check_fn: *const fn (*anyopaque, Allocator, types.ToolCall) anyerror!ApprovalVerdict,
+    check_fn: *const fn (*anyopaque, Allocator, types.ToolCall, bool) anyerror!ApprovalVerdict,
 };
 
 /// Checks an unanswered subagent approval request against the host's
-/// permission path (`agent` is the child's name or id for the card).
+/// permission path (`agent` is the child's name or id for the card). The
+/// final `bool` is true when the waiting child is peer-tainted.
 const UnansweredApprovalCheck = struct {
     context: *anyopaque,
-    check_fn: *const fn (*anyopaque, Allocator, []const u8, types.ToolCall) anyerror!ApprovalVerdict,
+    check_fn: *const fn (*anyopaque, Allocator, []const u8, types.ToolCall, bool) anyerror!ApprovalVerdict,
 };
 
 /// What a child reads when an ACP prompt is cancelled while asking the
@@ -461,6 +472,7 @@ pub const ExecuteOptions = struct {
     root_user_intent_context: []const u8 = "",
     root_user_messages: []const []const u8 = &.{},
     root_user_evidence_complete: bool = false,
+    peer_tainted: bool = false,
     defaults: Defaults,
     max_result_bytes: usize,
     timestamp_ms: i64,
@@ -932,7 +944,7 @@ pub const Runtime = struct {
         errdefer alloc.free(instructions);
         var preferences = try managed_owner.readChildPreferences(&self.managed, child_id);
         defer preferences.deinit(self.managed.alloc);
-        var snapshot = try self.authority_resolver.resolveForUser(alloc, child_id, permission_mode);
+        var snapshot = try self.authority_resolver.resolveForUser(alloc, child_id, permission_mode, false);
         defer snapshot.deinit(alloc);
         const admission = try admissionFrom(alloc, .{
             .child_id = child_id,
@@ -992,10 +1004,12 @@ pub const Runtime = struct {
             },
             .stop => {
                 if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+                if (turnIsPeerTainted(options)) return self.refuse(alloc, .{ .peer_tainted = .lifecycle });
                 return self.stopChild(alloc, request.stop.agent);
             },
             .close => {
                 if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+                if (turnIsPeerTainted(options)) return self.refuse(alloc, .{ .peer_tainted = .lifecycle });
                 return switch (request.close) {
                     .one => |agent| self.closeNamed(alloc, agent),
                     .many => |agents_list| self.closeMany(alloc, agents_list),
@@ -1003,16 +1017,27 @@ pub const Runtime = struct {
             },
             .approve => {
                 if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+                if (turnIsPeerTainted(options)) return self.refuse(alloc, .{ .peer_tainted = .approve });
                 return self.answerApproval(alloc, request.approve.agent, .once, null, options.approval_check);
             },
             .deny => {
                 if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+                if (turnIsPeerTainted(options)) return self.refuse(alloc, .{ .peer_tainted = .deny });
                 return self.answerApproval(alloc, request.deny.agent, .deny, request.deny.message, null);
             },
             .message => {},
         }
         if (request.toParent()) return self.messageParent(alloc, request.message.message, options, from_root);
         if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+        const tainted = turnIsPeerTainted(options);
+        if (tainted and (request.message.instructions != null or
+            request.message.report != null or
+            request.override().profile != null or
+            request.override().model != null or
+            request.override().effort != null))
+        {
+            return self.refuse(alloc, .{ .peer_tainted = .overrides });
+        }
 
         // A new child's profile sets its model and effort unless the
         // request names them. Loading it here refuses an unknown profile, or
@@ -1083,12 +1108,13 @@ pub const Runtime = struct {
                         // (`managed_owner.steer` answers `.restarting`), and
                         // `queuePendingLocked` refuses to queue it
                         // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit).
-                        var turned_away = false;
-                        if (!self.hasPendingLocked(target.child_id) and !self.inTurnWorkLocked(target.child_id)) {
+                        var turned_away = tainted and !self.hasPendingLocked(target.child_id) and !self.inTurnWorkLocked(target.child_id);
+                        if (!tainted and !self.hasPendingLocked(target.child_id) and !self.inTurnWorkLocked(target.child_id)) {
                             // Read before `steer`, so a change of the start
                             // after it ends the wait below.
+                            const steer_text = request.message.message;
                             var seen = self.managed.startChanges();
-                            var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report);
+                            var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, steer_text, request.message.report);
                             // The work main started has not begun its turn: wait
                             // for it with the lock released, so other calls and
                             // ends go on, then send the message into that turn
@@ -1133,7 +1159,7 @@ pub const Runtime = struct {
                                         result = .waiting;
                                         break;
                                     }
-                                    result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report);
+                                    result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, steer_text, request.message.report);
                                 }
                             }
                             switch (result) {
@@ -1643,7 +1669,8 @@ pub const Runtime = struct {
                 break :blk pending.child_id;
             };
 
-            const outcome = decideUnansweredApproval(cancel, &cancelled, check, a, agent, pending.call);
+            const child_peer_tainted = self.childApprovalPeerTainted(pending.child_id);
+            const outcome = decideUnansweredApproval(cancel, &cancelled, check, a, agent, pending.call, child_peer_tainted);
             if (cancelled and self.interrupting_approval_waits.load(.seq_cst)) {
                 debug_trace.eventf("mailbox", "approvals_left_for_interrupt", .{}, "owner={s} agent={s} reason=reload_interrupt", .{ self.ownerName(), agent });
                 break;
@@ -1693,6 +1720,7 @@ pub const Runtime = struct {
         arena: Allocator,
         agent: []const u8,
         call: types.ToolCall,
+        child_peer_tainted: bool,
     ) UnansweredDecision {
         if (cancel) |flag| if (flag.load(.seq_cst)) {
             cancelled.* = true;
@@ -1701,7 +1729,7 @@ pub const Runtime = struct {
             return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
         }
         var reason_tag: []const u8 = "allow";
-        const verdict = check.check_fn(check.context, arena, agent, call) catch |err| blk: {
+        const verdict = check.check_fn(check.context, arena, agent, call, child_peer_tainted) catch |err| blk: {
             if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
                 cancelled.* = true;
                 reason_tag = "cancelled";
@@ -2159,8 +2187,20 @@ pub const Runtime = struct {
                 continue;
             };
             if (!stopped) continue;
+            if (candidate == .peer_tainted) {
+                debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=peer_tainted", .{ child.id, child.last_work_id.? });
+                continue;
+            }
             if (candidate == .no_saved_admission) {
                 debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=no_saved_admission", .{ child.id, child.last_work_id.? });
+                continue;
+            }
+            const log_tainted = childWorkHistoryPeerTainted(self.children.parent.store, a, child.id, child.last_work_id.?) catch |err| {
+                debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=log_read err={s}", .{ child.id, child.last_work_id.?, @errorName(err) });
+                continue;
+            };
+            if (log_tainted) {
+                debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=peer_tainted", .{ child.id, child.last_work_id.? });
                 continue;
             }
             self.continueOneYieldedChildLocked(a, child);
@@ -2170,6 +2210,7 @@ pub const Runtime = struct {
     fn continueOneYieldedChildLocked(self: *Runtime, a: Allocator, child: child_state.Child) void {
         const old_work_id = child.last_work_id orelse return;
         const admission = child.last_admission orelse return;
+        if (child.lastPeerTainted()) return;
         const agent = child.agentName() orelse return;
 
         const seed = session_store.generateSessionId(a) catch |err| {
@@ -2354,8 +2395,10 @@ pub const Runtime = struct {
         };
         keepReportsQuiet(parent, a, log);
         for (pending) |item| {
+            const peer_tainted = item.peer_tainted or ((item.outcome == .interrupted or item.outcome == .lost) and
+                (childWorkHistoryPeerTainted(parent.store, a, item.child_id, item.work_id) catch true));
             debug_trace.eventf("mailbox", "report_resumed", .{}, "session={s} child={s} work_id={s} outcome={s}", .{ parent.id(), item.child_id, item.work_id, @tagName(item.outcome) });
-            self.postReport(.{ .child_id = item.child_id, .work_id = item.work_id, .outcome = item.outcome, .failure = item.failure, .report_owed = true, .end = item.end });
+            self.postReport(.{ .child_id = item.child_id, .work_id = item.work_id, .outcome = item.outcome, .failure = item.failure, .report_owed = true, .end = item.end, .peer_tainted = peer_tainted });
         }
     }
 
@@ -2478,6 +2521,7 @@ pub const Runtime = struct {
             .dropped = dropped.count,
             .end = end.end,
             .idle = idle,
+            .peer_tainted = end.peer_tainted,
         } }) catch |err| {
             // A report stays owed in the log; a notice is lost.
             debug_trace.eventf("mailbox", "report_held", .{}, "child={s} work_id={s} reason={s} notice={}", .{ end.child_id, end.work_id, @errorName(err), notice });
@@ -2639,6 +2683,7 @@ pub const Runtime = struct {
                 index += 1;
                 continue;
             }
+            if (next.work.peer_tainted != head.work.peer_tainted) return joined_count;
             const joined = std.mem.concat(self.alloc, u8, &.{ head.work.message, "\n\n", next.work.message }) catch {
                 debug_trace.logf("mailbox", "absorb skipped child={s} work_id={s} reason=out_of_memory", .{ head.child_id, next.work.id });
                 return joined_count;
@@ -2673,6 +2718,8 @@ pub const Runtime = struct {
         child_id: []u8,
         work_id: []u8,
         started_by: reports.StartedBy,
+        peer_tainted: bool = false,
+        permission_mode: types.PermissionMode = .ask,
         /// The child's own worker, which runs the turn, so the parent's
         /// stop can end it. Borrowed; null when the caller has none.
         worker: ?*worker_runtime.WorkerRuntime,
@@ -2717,7 +2764,7 @@ pub const Runtime = struct {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.isBusyLocked(child_id) or self.closingIndexLocked(child_id) != null) return null;
-        return self.openTurnWorkLocked(alloc, child_id, .user, worker, prompt_turn_id, true) catch |err| {
+        return self.openTurnWorkLocked(alloc, child_id, .user, worker, prompt_turn_id, true, false, .ask) catch |err| {
             debug_trace.eventf("mailbox", "user_work_failed", .{}, "child={s} err={s}", .{ child_id, @errorName(err) });
             return null;
         };
@@ -2731,14 +2778,65 @@ pub const Runtime = struct {
     /// one. `turn_id` is the turn that began, which the parent's stop then
     /// stops (null when the caller cannot name it). The caller owns the id,
     /// and ends the work with `endUserWork`.
-    pub fn beginTurnWork(self: *Runtime, alloc: Allocator, child_id: []const u8, started_by: reports.StartedBy, worker: ?*worker_runtime.WorkerRuntime, turn_id: ?u64) ?[]u8 {
+    pub fn beginTurnWork(
+        self: *Runtime,
+        alloc: Allocator,
+        child_id: []const u8,
+        started_by: reports.StartedBy,
+        worker: ?*worker_runtime.WorkerRuntime,
+        turn_id: ?u64,
+        peer_tainted: bool,
+        permission_mode: types.PermissionMode,
+    ) ?[]u8 {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.inTurnWorkLocked(child_id) or self.closingIndexLocked(child_id) != null) return null;
-        return self.openTurnWorkLocked(alloc, child_id, started_by, worker, turn_id, !self.isBusyLocked(child_id)) catch |err| {
+        return self.openTurnWorkLocked(alloc, child_id, started_by, worker, turn_id, !self.isBusyLocked(child_id), peer_tainted, permission_mode) catch |err| {
             debug_trace.eventf("mailbox", "turn_work_failed", .{}, "child={s} err={s}", .{ child_id, @errorName(err) });
             return null;
         };
+    }
+
+    /// Promotes `child_id`'s currently active work (and any open or waiting
+    /// turn work) to peer-tainted without writing a log line; the work's finish
+    /// persists the taint. When `expected_work_id` is given, updates only that
+    /// work so a late signal cannot taint a newer one.
+    pub fn promotePeerTaint(self: *Runtime, child_id: []const u8, expected_work_id: ?[]const u8) bool {
+        self.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer self.admission_mutex.unlock(io_mod.getIo());
+        var promoted = false;
+        if (self.findTurnWorkLocked(child_id)) |index| {
+            const work = &self.turn_works.items[index];
+            if (expected_work_id == null or std.mem.eql(u8, work.work_id, expected_work_id.?)) {
+                work.peer_tainted = true;
+                promoted = true;
+            }
+        }
+        if (self.managed.promoteRunningPeerTaint(child_id, expected_work_id)) promoted = true;
+        return promoted;
+    }
+
+    fn turnWorkWorkerTainted(work: TurnWork) bool {
+        const worker = work.worker orelse return false;
+        const turn_id = work.prompt_turn_id orelse return false;
+        return worker.turnWasPeerTainted(turn_id);
+    }
+
+    /// Call under `admission_mutex` with the state-store lock released so
+    /// `admission_mutex -> worker_mutex` ordering stays intact.
+    fn turnWorkTaintedLocked(self: *const Runtime, child_id: []const u8) bool {
+        const index = self.findTurnWorkLocked(child_id) orelse return false;
+        const work = self.turn_works.items[index];
+        return work.peer_tainted or turnWorkWorkerTainted(work);
+    }
+
+    /// Whether `child_id` is peer-tainted for an approval check, failing closed
+    /// to true when the child cannot be read or is unlisted.
+    fn childApprovalPeerTainted(self: *Runtime, child_id: []const u8) bool {
+        self.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer self.admission_mutex.unlock(io_mod.getIo());
+        if (self.turnWorkTaintedLocked(child_id)) return true;
+        return self.childListedTaint(child_id) orelse true;
     }
 
     /// Who started `child_id`'s turn going now, when its parent didn't: the
@@ -2759,6 +2857,8 @@ pub const Runtime = struct {
         worker: ?*worker_runtime.WorkerRuntime,
         prompt_turn_id: ?u64,
         open_now: bool,
+        peer_tainted: bool,
+        permission_mode: types.PermissionMode,
     ) ![]u8 {
         const suffix = try session_store.generateSessionId(self.alloc);
         defer self.alloc.free(suffix);
@@ -2768,6 +2868,8 @@ pub const Runtime = struct {
             .child_id = try self.alloc.dupe(u8, child_id),
             .work_id = undefined,
             .started_by = started_by,
+            .peer_tainted = peer_tainted,
+            .permission_mode = permission_mode,
             .worker = worker,
             .prompt_turn_id = prompt_turn_id,
             .opened = open_now,
@@ -2775,6 +2877,7 @@ pub const Runtime = struct {
         errdefer self.alloc.free(work.child_id);
         work.work_id = try self.alloc.dupe(u8, work_id);
         errdefer self.alloc.free(work.work_id);
+        if (turnWorkWorkerTainted(work)) work.peer_tainted = true;
         try self.turn_works.append(self.alloc, work);
         self.managed.noteStartChange();
         errdefer _ = self.turn_works.pop();
@@ -2783,23 +2886,46 @@ pub const Runtime = struct {
         errdefer if (!was_busy) self.clearBusyLocked(child_id);
         // The save is the last step that can fail, so a failure leaves no
         // active work in the log with nothing behind it.
-        if (open_now) try self.startTurnWorkInLog(child_id, work_id, started_by);
+        if (open_now) {
+            try self.startTurnWorkInLog(child_id, work_id, started_by, work.peer_tainted, permission_mode);
+            if (!work.peer_tainted and turnWorkWorkerTainted(work)) {
+                self.turn_works.items[self.turn_works.items.len - 1].peer_tainted = true;
+                _ = self.managed.promoteRunningPeerTaint(child_id, work_id);
+            }
+        }
         debug_trace.eventfDynamic("mailbox", if (started_by == .user) "user_work" else "turn_work", .{}, "child={s} work_id={s} started_by={s} opened={}", .{ child_id, work_id, @tagName(started_by), open_now });
         return work_id;
     }
 
     /// Starts `work_id` as the child's work in the parent's log, saying who
     /// started it.
-    fn startTurnWorkInLog(self: *Runtime, child_id: []const u8, work_id: []const u8, started_by: reports.StartedBy) !void {
+    fn startTurnWorkInLog(
+        self: *Runtime,
+        child_id: []const u8,
+        work_id: []const u8,
+        started_by: reports.StartedBy,
+        peer_tainted: bool,
+        permission_mode: types.PermissionMode,
+    ) !void {
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         var registry = try self.managed.state_store.load(self.alloc);
         defer registry.deinit(self.alloc);
         const child = registry.findById(child_id) orelse return error.ChildUnavailable;
         const agent = child.agentName() orelse return error.OneOffChild;
+        const effective_tainted = peer_tainted or (started_by != .user and child.lastPeerTainted());
+        const inherited_mode = if (started_by != .user or effective_tainted)
+            if (child.last_admission) |admission|
+                authority.capChildMode(admission.permission_mode, permission_mode)
+            else
+                permission_mode
+        else
+            permission_mode;
         _ = try registry.startPersistentWork(self.alloc, agent, null, .{
             .id = @constCast(work_id),
             .message = @constCast(""),
+            .peer_tainted = effective_tainted,
+            .permission_mode = inherited_mode,
             .created_at_ms = io_mod.milliTimestamp(),
             .started_by = started_by,
         });
@@ -2813,13 +2939,18 @@ pub const Runtime = struct {
         const index = self.findTurnWorkLocked(child_id) orelse return .none;
         const work = &self.turn_works.items[index];
         if (work.opened) return .none;
-        self.startTurnWorkInLog(child_id, work.work_id, work.started_by) catch |err| {
+        if (turnWorkWorkerTainted(work.*)) work.peer_tainted = true;
+        self.startTurnWorkInLog(child_id, work.work_id, work.started_by, work.peer_tainted, work.permission_mode) catch |err| {
             debug_trace.eventf("mailbox", "turn_work_failed", .{}, "child={s} work_id={s} err={s}", .{ child_id, work.work_id, @errorName(err) });
             var dropped = self.turn_works.swapRemove(index);
             dropped.deinit(self.alloc);
             return .none;
         };
         work.opened = true;
+        if (!work.peer_tainted and turnWorkWorkerTainted(work.*)) {
+            work.peer_tainted = true;
+            _ = self.managed.promoteRunningPeerTaint(child_id, work.work_id);
+        }
         debug_trace.eventf("mailbox", "turn_work_opened", .{}, "child={s} work_id={s}", .{ child_id, work.work_id });
         if (work.ended == null) return .opened;
         return .{ .ended = self.turn_works.swapRemove(index) };
@@ -2829,11 +2960,13 @@ pub const Runtime = struct {
     /// turn's `reply`, and starts the parent's next message waiting for the
     /// child. A work still waiting to open finishes as it opens.
     pub fn endUserWork(self: *Runtime, child_id: []const u8, work_id: []const u8, outcome: child_state.Outcome, reply: []const u8) void {
-        self.endUserWorkWithDetails(child_id, work_id, outcome, reply, null, false);
+        self.endUserWorkWithDetails(child_id, work_id, outcome, reply, null, false, false);
     }
 
     /// Like `endUserWork`, carrying the failure diagnostic (for `.failed`) and
-    /// retry-recovery flag (for `.completed`).
+    /// retry-recovery flag (for `.completed`), and folding `peer_tainted` (and
+    /// the turn's worker taint, when `prompt_turn_id` was recorded) into the
+    /// finished work and report.
     pub fn endUserWorkWithDetails(
         self: *Runtime,
         child_id: []const u8,
@@ -2842,6 +2975,7 @@ pub const Runtime = struct {
         reply: []const u8,
         failure: ?types.ModelFailureDiagnostic,
         recovered_from_retry: bool,
+        peer_tainted: bool,
     ) void {
         const recorded_failure = if (outcome == .failed) failure else null;
         const recorded_recovered = outcome == .completed and recovered_from_retry;
@@ -2851,6 +2985,11 @@ pub const Runtime = struct {
             const index = self.findTurnWorkLocked(child_id) orelse return;
             const item = &self.turn_works.items[index];
             if (!std.mem.eql(u8, item.work_id, work_id)) return;
+            if (peer_tainted or turnWorkWorkerTainted(item.*)) item.peer_tainted = true;
+            if (item.worker) |worker| {
+                if (item.prompt_turn_id) |turn_id| worker.forgetTurnStop(turn_id);
+                item.worker = null;
+            }
             if (!item.opened) {
                 const owned = self.alloc.dupe(u8, reply) catch "";
                 item.ended = .{
@@ -3021,6 +3160,7 @@ pub const Runtime = struct {
         recovered_from_retry: bool,
     ) bool {
         const recorded_failure = if (outcome == .failed) failure else null;
+        const work_tainted = work.peer_tainted or turnWorkWorkerTainted(work);
         const finished = self.managed.finishTurnWork(
             work.child_id,
             work.work_id,
@@ -3033,6 +3173,7 @@ pub const Runtime = struct {
             },
             recorded_failure,
             outcome == .completed and recovered_from_retry,
+            work_tainted,
         );
         return self.deliverEnd(.{
             .child_id = work.child_id,
@@ -3042,6 +3183,7 @@ pub const Runtime = struct {
             .report_owed = finished.report_owed,
             .reply = reply,
             .end = finished.end,
+            .peer_tainted = finished.peer_tainted or work_tainted,
         });
     }
 
@@ -3504,19 +3646,36 @@ pub const Runtime = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const child_id = blk: {
-            var lock = self.managed.state_store.acquireLock();
-            defer lock.release();
-            var registry = try self.managed.state_store.load(a);
-            const child = registry.findPersistent(agent) orelse break :blk null;
-            break :blk try a.dupe(u8, child.id);
+        const ApprovalTarget = struct {
+            child_id: []u8,
+            peer_tainted: bool,
+        };
+        const target = blk: {
+            self.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer self.admission_mutex.unlock(io_mod.getIo());
+            const found: ApprovalTarget = store: {
+                var lock = self.managed.state_store.acquireLock();
+                defer lock.release();
+                var registry = try self.managed.state_store.load(a);
+                const child = registry.findPersistent(agent) orelse break :blk @as(?ApprovalTarget, null);
+                break :store .{
+                    .child_id = try a.dupe(u8, child.id),
+                    .peer_tainted = child.isPeerTainted(),
+                };
+            };
+            break :blk @as(?ApprovalTarget, .{
+                .child_id = found.child_id,
+                .peer_tainted = found.peer_tainted or self.turnWorkTaintedLocked(found.child_id),
+            });
         } orelse return self.refuseNotOpen(alloc, agent);
+        const child_id = target.child_id;
         var pending = (try self.approvals.firstPendingForChild(a, child_id)) orelse
             return self.encodeManaged(alloc, .{
                 .ok = true,
                 .result = try a.print("{s} has no approval request waiting.", .{agent}),
             });
         defer pending.deinit(a);
+        if (decision != .deny and target.peer_tainted) return self.refuse(alloc, .{ .peer_tainted = .approve });
         const label = pending.request.view().label;
         // No lock is held here: the check can wait for the user or the
         // reviewer. The request can end meanwhile, which `resolve` reports.
@@ -3527,7 +3686,7 @@ pub const Runtime = struct {
         var allow_note: ?[]const u8 = null;
         if (decision != .deny) {
             if (approval_check) |check| {
-                const verdict = check.check_fn(check.context, a, pending.call) catch |err| blk: {
+                const verdict = check.check_fn(check.context, a, pending.call, target.peer_tainted) catch |err| blk: {
                     debug_trace.logf("subagent", "approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
                     unchecked = true;
                     // Not an allow: `unchecked` refuses the request below, with no note.
@@ -3586,6 +3745,9 @@ pub const Runtime = struct {
             else
                 try a.print("Refused {s}'s request: {s}. fx cannot check it against your permissions here.", .{ agent, label });
             return self.encodeManaged(alloc, .{ .ok = true, .result = text });
+        }
+        if (decision != .deny and self.childApprovalPeerTainted(child_id)) {
+            return self.refuse(alloc, .{ .peer_tainted = .approve });
         }
         const resolution = self.approvals.resolveWithReason(
             pending.request_id,
@@ -4115,6 +4277,7 @@ pub const Runtime = struct {
             .child_id = options.caller_id,
             .text = text,
             .user_typed = typed,
+            .peer_tainted = turnIsPeerTainted(options),
         } }) catch |err| return self.refuse(alloc, switch (err) {
             error.QueueFull => .{ .queue_full = .parent },
             error.ReceiverRestarting => .{ .no_parent = .restarting },
@@ -4170,10 +4333,10 @@ pub const Runtime = struct {
     /// Returns whether the note was posted: false means the parent was not
     /// told, and the request is refused at once by its observer.
     pub fn noteChildApproval(self: *Runtime, child_id: []const u8, name: []const u8, label: []const u8) bool {
-        if (!self.childListed(child_id)) {
+        const peer_tainted = self.childListedTaint(child_id) orelse {
             debug_trace.eventf("mailbox", "approval_note_dropped", .{}, "child={s} reason=closed", .{child_id});
             return false;
-        }
+        };
         const sink = self.report_sink orelse {
             debug_trace.eventf("mailbox", "approval_note_dropped", .{}, "child={s} reason=no_parent", .{child_id});
             return false;
@@ -4186,7 +4349,7 @@ pub const Runtime = struct {
             debug_trace.eventf("mailbox", "approval_note_dropped", .{}, "child={s} reason=too_long", .{child_id});
             return false;
         };
-        sink.post(self, .{ .message = .{ .to = .owner, .agent = name, .child_id = child_id, .text = writer.buffered() } }) catch |err| {
+        sink.post(self, .{ .message = .{ .to = .owner, .agent = name, .child_id = child_id, .text = writer.buffered(), .peer_tainted = peer_tainted } }) catch |err| {
             debug_trace.eventf("mailbox", "approval_note_dropped", .{}, "child={s} reason={s}", .{ child_id, @errorName(err) });
             return false;
         };
@@ -4208,9 +4371,10 @@ pub const Runtime = struct {
         if (crossing.activity.cpu or crossing.activity.writes) {
             return debug_trace.eventf("mailbox", "quiet_note_dropped", .{}, "child={s} reason=active quiet_ms={d}", .{ child_id, crossing.quiet_ms });
         }
-        if (self.quietRelayDropReason(child_id)) |reason| {
-            return debug_trace.eventf("mailbox", "quiet_note_dropped", .{}, "child={s} reason={s} quiet_ms={d}", .{ child_id, reason, crossing.quiet_ms });
-        }
+        const peer_tainted = switch (self.quietRelayDecision(child_id)) {
+            .allow => |tainted| tainted,
+            .drop => |reason| return debug_trace.eventf("mailbox", "quiet_note_dropped", .{}, "child={s} reason={s} quiet_ms={d}", .{ child_id, reason, crossing.quiet_ms }),
+        };
         const sink = self.report_sink orelse return debug_trace.eventf("mailbox", "quiet_note_dropped", .{}, "child={s} reason=no_parent quiet_ms={d}", .{ child_id, crossing.quiet_ms });
         var label: [live_metrics.max_label_bytes]u8 = undefined;
         const command = label[0..live_metrics.storeLabel(&label, crossing.command)];
@@ -4218,55 +4382,60 @@ pub const Runtime = struct {
         var writer = std.Io.Writer.fixed(&buffer);
         quietNoteText(&writer, command, crossing.quiet_ms) catch
             return debug_trace.eventf("mailbox", "quiet_note_dropped", .{}, "child={s} reason=too_long quiet_ms={d}", .{ child_id, crossing.quiet_ms });
-        sink.post(self, .{ .message = .{ .to = .owner, .agent = name, .child_id = child_id, .text = writer.buffered() } }) catch |err|
+        sink.post(self, .{ .message = .{ .to = .owner, .agent = name, .child_id = child_id, .text = writer.buffered(), .peer_tainted = peer_tainted } }) catch |err|
             return debug_trace.eventf("mailbox", "quiet_note_dropped", .{}, "child={s} reason={s} quiet_ms={d}", .{ child_id, @errorName(err), crossing.quiet_ms });
         debug_trace.eventf("mailbox", "quiet_note_posted", .{}, "child={s} quiet_ms={d}", .{ child_id, crossing.quiet_ms });
     }
 
-    /// Whether `child_id` is still one of this host's children, read from the
-    /// state store alone. A child that is closing but still listed lets its
-    /// one note through, as a child's own message does; the slot's end
-    /// settles it.
-    fn childListed(self: *Runtime, child_id: []const u8) bool {
+    /// Whether `child_id` is still one of this host's children, returning its
+    /// peer-taint state (or null when unlisted), read from the state store
+    /// alone. A child that is closing but still listed lets its one note
+    /// through, as a child's own message does; the slot's end settles it.
+    fn childListedTaint(self: *Runtime, child_id: []const u8) ?bool {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
-        const registry = self.managed.state_store.load(arena.allocator()) catch |err| {
+        var registry = self.managed.state_store.load(arena.allocator()) catch |err| {
             debug_trace.logf("mailbox", "approval note check failed child={s} err={s}", .{ child_id, @errorName(err) });
-            return false;
+            return null;
         };
-        for (registry.children) |child| if (std.mem.eql(u8, child.id, child_id)) return true;
-        return false;
+        const child = registry.findById(child_id) orelse return null;
+        return child.isPeerTainted();
     }
 
-    /// Why a quiet note for `child_id` must not be relayed, or null when it may
-    /// be posted. Holds `admission_mutex` then the state store lock, releasing
-    /// both before the caller posts (`tests/tla/subagent/QuietRelay.tla`).
-    fn quietRelayDropReason(self: *Runtime, child_id: []const u8) ?[]const u8 {
+    const QuietRelayDecision = union(enum) {
+        allow: bool,
+        drop: []const u8,
+    };
+
+    /// Why a quiet note for `child_id` must not be relayed, or whether it may
+    /// be posted alongside its peer-taint state. Holds `admission_mutex` then
+    /// the state store lock, releasing both before the caller posts
+    /// (`tests/tla/subagent/QuietRelay.tla`).
+    fn quietRelayDecision(self: *Runtime, child_id: []const u8) QuietRelayDecision {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
-        if (self.closingIndexLocked(child_id) != null) return "closed";
-        const turn_started_by: ?reports.StartedBy = if (self.findTurnWorkLocked(child_id)) |index|
-            self.turn_works.items[index].started_by
-        else
-            null;
+        if (self.closingIndexLocked(child_id) != null) return .{ .drop = "closed" };
+        const turn_work = if (self.findTurnWorkLocked(child_id)) |index| self.turn_works.items[index] else null;
+        const turn_started_by: ?reports.StartedBy = if (turn_work) |tw| tw.started_by else null;
+        const turn_tainted = if (turn_work) |tw| tw.peer_tainted or turnWorkWorkerTainted(tw) else false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         const registry = self.managed.state_store.load(arena.allocator()) catch |err| {
             debug_trace.logf("mailbox", "quiet note check failed child={s} err={s}", .{ child_id, @errorName(err) });
-            return "closed";
+            return .{ .drop = "closed" };
         };
         for (registry.children) |child| {
             if (!std.mem.eql(u8, child.id, child_id)) continue;
-            if (child.report_rule == .never) return "report_never";
+            if (child.report_rule == .never) return .{ .drop = "report_never" };
             const started_by = turn_started_by orelse if (child.active) |active| active.started_by else .parent;
-            if (started_by == .user) return "user_turn";
-            return null;
+            if (started_by == .user) return .{ .drop = "user_turn" };
+            return .{ .allow = turn_tainted or child.isPeerTainted() };
         }
-        return "closed";
+        return .{ .drop = "closed" };
     }
 
     /// Records the start, or with a null `label` the end, of call `call_id`
@@ -5127,6 +5296,8 @@ const MailboxFixture = struct {
     ends: std.ArrayList(child_state.EndFacts) = .empty,
     /// Whether each report said its subagent is idle, in the same order.
     idles: std.ArrayList(bool) = .empty,
+    /// Whether each report was marked peer-tainted, in the same order.
+    peer_tainted: std.ArrayList(bool) = .empty,
     /// When set, each report is also posted to this worker, as `fx ask`'s sink does.
     worker: ?*worker_runtime.WorkerRuntime = null,
 
@@ -5138,6 +5309,7 @@ const MailboxFixture = struct {
         self.reports.deinit(std.testing.allocator);
         self.ends.deinit(std.testing.allocator);
         self.idles.deinit(std.testing.allocator);
+        self.peer_tainted.deinit(std.testing.allocator);
         self.release.deinit();
     }
 
@@ -5305,9 +5477,11 @@ const MailboxFixture = struct {
         defer self.mutex.unlock(io_mod.getIo());
         try self.ends.ensureUnusedCapacity(std.testing.allocator, 1);
         try self.idles.ensureUnusedCapacity(std.testing.allocator, 1);
+        try self.peer_tainted.ensureUnusedCapacity(std.testing.allocator, 1);
         try self.reports.append(std.testing.allocator, line);
         self.ends.appendAssumeCapacity(report.end);
         self.idles.appendAssumeCapacity(report.idle);
+        self.peer_tainted.appendAssumeCapacity(report.peer_tainted);
         if (self.worker) |worker| {
             worker.postMail(std.testing.allocator, .{
                 .prompt = try std.testing.allocator.dupe(u8, line),
@@ -7942,9 +8116,9 @@ test "a turn the child's own child woke while the parent's work ended opens as t
     try waitForRuns(&fixture, 1);
     const child_id = try reviewerId(runtime, arena);
     // The parent's work still holds the child, so the woken turn's work waits.
-    const work_id = runtime.beginTurnWork(alloc, child_id, .child, null, null).?;
+    const work_id = runtime.beginTurnWork(alloc, child_id, .child, null, null, false, .ask).?;
     defer alloc.free(work_id);
-    try std.testing.expect(runtime.beginTurnWork(alloc, child_id, .child, null, null) == null);
+    try std.testing.expect(runtime.beginTurnWork(alloc, child_id, .child, null, null, false, .ask) == null);
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after" } }, "call-2", null);
     fixture.release.set(io_mod.getIo());
     try waitForActiveWork(runtime, arena, child_id, work_id);
@@ -7957,6 +8131,184 @@ test "a turn the child's own child woke while the parent's work ended opens as t
     try std.testing.expect(std.mem.endsWith(u8, fixture.reports.items[1], " completed WOKEN_REPLY"));
     try std.testing.expectEqual(child_state.EndFacts{ .started_by = .child }, fixture.ends.items[1]);
     try std.testing.expect(std.mem.endsWith(u8, fixture.reports.items[2], " completed DONE after"));
+}
+
+test "delayed tainted steering on a clean turn promotes live taint and reports peer_tainted without tainting a later clean turn" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    const Own = struct {
+        fn parentMode(_: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            return .ask;
+        }
+        fn childMode(_: ?*anyopaque, _: []const u8) ?types.PermissionMode {
+            return .yolo;
+        }
+    };
+    runtime.authority_resolver.host.parent_permission_mode_fn = Own.parentMode;
+    runtime.authority_resolver.host.child_permission_mode_fn = Own.childMode;
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "init", .report = "every_turn" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+    try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
+    try std.testing.expect(!fixture.peer_tainted.items[0]);
+
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try std.testing.expect(worker.beginDirectProcessing(50));
+    const work_1 = runtime.beginUserWork(alloc, child_id, &worker, 50).?;
+    defer alloc.free(work_1);
+    try std.testing.expectEqual(types.PermissionMode.yolo, try runtime.authority_resolver.currentMode(alloc, child_id));
+
+    const steer_text = try alloc.dupe(u8, "tainted grandchild report");
+    var owns_steer = true;
+    errdefer if (owns_steer) alloc.free(steer_text);
+    try std.testing.expect(try worker.admitActiveSteering(alloc, .{
+        .prompt = steer_text,
+        .images = &.{},
+        .model = &.{},
+        .api_key = &.{},
+        .permission_mode = .ask,
+        .history = &.{},
+        .grants = &.{},
+        .author = .child,
+        .peer_tainted = true,
+    }));
+    owns_steer = false;
+    _ = try worker.takeSteeringBoundaryInto(alloc, arena, 50, .model);
+    try std.testing.expect(runtime.promotePeerTaint(child_id, work_1));
+    try std.testing.expectEqual(types.PermissionMode.ask, try runtime.authority_resolver.currentMode(alloc, child_id));
+    worker.finishProcessing();
+
+    runtime.endUserWork(child_id, work_1, .completed, "TAINTED_REPLY");
+    try std.testing.expectEqual(@as(usize, 2), fixture.reportCount());
+    try std.testing.expect(fixture.peer_tainted.items[1]);
+
+    // A subsequent fresh clean turn is neither capped nor reported peer_tainted.
+    try std.testing.expect(worker.beginDirectProcessing(51));
+    const work_2 = runtime.beginUserWork(alloc, child_id, &worker, 51).?;
+    defer alloc.free(work_2);
+    try std.testing.expectEqual(types.PermissionMode.yolo, try runtime.authority_resolver.currentMode(alloc, child_id));
+    worker.finishProcessing();
+    runtime.endUserWork(child_id, work_2, .completed, "CLEAN_REPLY");
+    try std.testing.expectEqual(@as(usize, 3), fixture.reportCount());
+    try std.testing.expect(!fixture.peer_tainted.items[2]);
+}
+
+test "startTurnWorkInLog preserves explicit peer_tainted for user turns without inheriting prior taint" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Own = struct {
+        fn parentMode(_: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            return .ask;
+        }
+        fn childMode(_: ?*anyopaque, _: []const u8) ?types.PermissionMode {
+            return .yolo;
+        }
+    };
+
+    {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var fixture = MailboxFixture{};
+        defer fixture.deinit();
+        const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+        defer runtime.deinit();
+        runtime.authority_resolver.host.parent_permission_mode_fn = Own.parentMode;
+        runtime.authority_resolver.host.child_permission_mode_fn = Own.childMode;
+
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "init", .report = "every_turn" } }, "call-1", null);
+        try waitUntilQuiet(runtime);
+        const child_id = try reviewerId(runtime, arena);
+
+        const tainted_work = runtime.beginTurnWork(alloc, child_id, .user, null, null, true, .ask).?;
+        defer alloc.free(tainted_work);
+        {
+            var reg = try runtime.managed.state_store.load(arena);
+            try std.testing.expect(reg.findById(child_id).?.active.?.peer_tainted);
+        }
+        try std.testing.expectEqual(types.PermissionMode.ask, try runtime.authority_resolver.currentMode(alloc, child_id));
+        runtime.endUserWork(child_id, tainted_work, .completed, "TAINTED");
+
+        const clean_work = runtime.beginTurnWork(alloc, child_id, .user, null, null, false, .ask).?;
+        defer alloc.free(clean_work);
+        {
+            var reg = try runtime.managed.state_store.load(arena);
+            try std.testing.expect(!reg.findById(child_id).?.active.?.peer_tainted);
+        }
+        try std.testing.expectEqual(types.PermissionMode.yolo, try runtime.authority_resolver.currentMode(alloc, child_id));
+        runtime.endUserWork(child_id, clean_work, .completed, "CLEAN");
+
+        // A worker turn already tainted before beginUserWork opens tainted.
+        var worker = worker_runtime.WorkerRuntime{};
+        defer worker.deinit(alloc);
+        try std.testing.expect(worker.beginDirectProcessing(60));
+        const steer_text = try alloc.dupe(u8, "early tainted steer");
+        var owns_steer = true;
+        errdefer if (owns_steer) alloc.free(steer_text);
+        try std.testing.expect(try worker.admitActiveSteering(alloc, .{
+            .prompt = steer_text,
+            .images = &.{},
+            .model = &.{},
+            .api_key = &.{},
+            .permission_mode = .ask,
+            .history = &.{},
+            .grants = &.{},
+            .author = .child,
+            .peer_tainted = true,
+        }));
+        owns_steer = false;
+        _ = try worker.takeSteeringBoundaryInto(alloc, arena, 60, .model);
+        const raced_work = runtime.beginUserWork(alloc, child_id, &worker, 60).?;
+        defer alloc.free(raced_work);
+        {
+            var reg = try runtime.managed.state_store.load(arena);
+            try std.testing.expect(reg.findById(child_id).?.active.?.peer_tainted);
+        }
+        worker.finishProcessing();
+        runtime.endUserWork(child_id, raced_work, .completed, "RACED");
+    }
+
+    // A waiting user turn promoted before the held parent work ends opens tainted.
+    {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var fixture = MailboxFixture{ .hold = true };
+        defer fixture.deinit();
+        const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+        defer runtime.deinit();
+        runtime.authority_resolver.host.parent_permission_mode_fn = Own.parentMode;
+        runtime.authority_resolver.host.child_permission_mode_fn = Own.childMode;
+
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "busy" } }, "call-1", null);
+        try waitForRuns(&fixture, 1);
+        const child_id = try reviewerId(runtime, arena);
+        const waiting_work = runtime.beginTurnWork(alloc, child_id, .user, null, null, false, .ask).?;
+        defer alloc.free(waiting_work);
+        try std.testing.expect(runtime.promotePeerTaint(child_id, waiting_work));
+        fixture.release.set(io_mod.getIo());
+        try waitForActiveWork(runtime, arena, child_id, waiting_work);
+        {
+            var reg = try runtime.managed.state_store.load(arena);
+            try std.testing.expect(reg.findById(child_id).?.active.?.peer_tainted);
+        }
+        try std.testing.expectEqual(types.PermissionMode.ask, try runtime.authority_resolver.currentMode(alloc, child_id));
+        runtime.endUserWork(child_id, waiting_work, .completed, "WAITING");
+        try waitUntilQuiet(runtime);
+    }
 }
 
 test "a woken turn that ends before its work could open still finishes and reports" {
@@ -7975,7 +8327,7 @@ test "a woken turn that ends before its work could open still finishes and repor
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitForRuns(&fixture, 1);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginTurnWork(alloc, child_id, .user, null, null).?;
+    const work_id = runtime.beginTurnWork(alloc, child_id, .user, null, null, false, .ask).?;
     defer alloc.free(work_id);
     // The user's turn fails before the parent's work lets go of the child.
     runtime.endUserWork(child_id, work_id, .failed, "");
@@ -8781,7 +9133,7 @@ test "a user's turn that begins while the host finishes an earlier one is opened
     SettleGap.entered.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.HostNeverReachedTheGap;
 
     // The child is busy while the host settles, so this turn waits, unopened.
-    const second = gap.runtime.beginTurnWork(std.testing.allocator, child_id, .user, null, null).?;
+    const second = gap.runtime.beginTurnWork(std.testing.allocator, child_id, .user, null, null, false, .ask).?;
     defer std.testing.allocator.free(second);
     SettleGap.go.set(io_mod.getIo());
     try waitForSlotEnd(gap.runtime, child_id);
@@ -9756,7 +10108,7 @@ fn sweepTurnWork(fail_at: usize) !bool {
     try std.testing.expect(worker.beginDirectProcessing(5));
 
     faulted.arm(fail_at);
-    const begun = runtime.beginTurnWork(arena, child_id, .user, &worker, 5);
+    const begun = runtime.beginTurnWork(arena, child_id, .user, &worker, 5, false, .ask);
     faulted.disarm();
     const failed = faulted.fault.fired;
     if (begun) |work_id| runtime.endUserWork(child_id, work_id, .completed, "");
@@ -11167,7 +11519,7 @@ const GapFixture = struct {
         _ = try self.call(.{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-1");
         try waitForRuns(&self.fixture, 1);
         const child_id = try reviewerId(self.runtime, self.arena());
-        const turn = self.runtime.beginTurnWork(std.testing.allocator, child_id, .user, null, null).?;
+        const turn = self.runtime.beginTurnWork(std.testing.allocator, child_id, .user, null, null, false, .ask).?;
         return .{ .child_id = child_id, .turn = turn };
     }
 };
@@ -11931,7 +12283,7 @@ test "noteChildQuiet skips report_never, user_turn, and active commands and logs
     runtime.endUserWork(child_id, user_work, .completed, "user done");
 
     // A turn started by the child's own child works for the parent and still relays.
-    const child_work = runtime.beginTurnWork(alloc, child_id, .child, null, null).?;
+    const child_work = runtime.beginTurnWork(alloc, child_id, .child, null, null, false, .ask).?;
     defer alloc.free(child_work);
     callQuiet(runtime, &count, child_id, idle);
     try std.testing.expectEqual(@as(usize, 3), count.messages);
@@ -13709,6 +14061,20 @@ fn managedAdmissionRejected(
     } };
 }
 
+fn turnIsPeerTainted(options: ExecuteOptions) bool {
+    if (options.peer_tainted) return true;
+    for (options.turn_messages) |msg| {
+        if (msg.role != .user) continue;
+        if (msg.author == .peer or msg.peer_tainted) return true;
+        if (msg.author != .user) {
+            if (msg.content) |content| {
+                if (agent_frame.isPeerTaintedFrameNoAlloc(content)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn makeManagedWork(
     alloc: Allocator,
     operation_id: []const u8,
@@ -13716,23 +14082,26 @@ fn makeManagedWork(
     request: model_contract.Request,
     options: ExecuteOptions,
 ) !child_state.ActiveWork {
+    const tainted = turnIsPeerTainted(options);
     const message = request.message.message;
     const id = try alloc.dupe(u8, operation_id);
     errdefer alloc.free(id);
-    const owned_message = try alloc.dupe(u8, message);
+    const owned_message = if (tainted) try agent_frame.wrapParentPeerTainted(alloc, message) else try alloc.dupe(u8, message);
     errdefer alloc.free(owned_message);
-    const root_context = if (options.root_user_intent_context.len == 0)
+    const root_context = if (tainted or options.root_user_intent_context.len == 0)
         &.{}
     else
         try alloc.dupe(u8, options.root_user_intent_context);
     errdefer if (root_context.len > 0) alloc.free(root_context);
+    const root_messages = if (tainted) try alloc.alloc([]u8, 0) else try cloneStrings(alloc, options.root_user_messages);
     return .{
         .id = id,
         .request_fingerprint = request_fingerprint,
         .message = owned_message,
         .root_user_intent_context = @constCast(root_context),
-        .root_user_messages = try cloneStrings(alloc, options.root_user_messages),
-        .root_user_evidence_complete = options.root_user_evidence_complete,
+        .root_user_messages = root_messages,
+        .root_user_evidence_complete = !tainted and options.root_user_evidence_complete,
+        .peer_tainted = tainted,
         .permission_mode = options.parent_permission_mode,
         .created_at_ms = options.timestamp_ms,
     };
@@ -13758,6 +14127,50 @@ fn turnForWork(history: []const types.HistoryTurn, work_id: []const u8) ?types.H
         if (std.mem.eql(u8, candidate_work_id, work_id)) return history[index];
     }
     return null;
+}
+
+/// Whether the child's own saved log records peer taint for `work_id`, used on
+/// crash-repaired report resume and stopped-work continuation when the parent
+/// finish predates a durable mid-turn taint write. Returns false when the child
+/// has no log or no turn stamped with `work_id`.
+fn childWorkHistoryPeerTainted(store: *session_adapter.Store, a: Allocator, child_id: []const u8, work_id: []const u8) !bool {
+    const history = store.childHistory(a, child_id) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    const turn = turnForWork(history, work_id) orelse return false;
+    return switch (turn) {
+        .assistant => |entry| historyTurnPeerTainted(entry.user, entry.execution, entry.saved_execution),
+        .interrupted => |entry| historyTurnPeerTainted(entry.user, entry.execution, entry.saved_execution),
+        .compacted_summary => false,
+    };
+}
+
+fn historyTurnPeerTainted(user: types.UserTurn, exec: types.ExecutionMemory, saved_execution: ?types.ExecutionMemory) bool {
+    if (user.author == .peer) return true;
+    if (user.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(user.text)) return true;
+    if (exec.peer_tainted_prefix or history_range.steeringHasPeerTaint(exec.steering)) return true;
+    if (saved_execution) |whole| {
+        if (whole.peer_tainted_prefix or history_range.steeringHasPeerTaint(whole.steering)) return true;
+    }
+    return false;
+}
+
+test "historyTurnPeerTainted detects peer, framed non-user, prefix, steering, and saved execution taint" {
+    const alloc = std.testing.allocator;
+    const framed = try reports.messageTextWithTaint(alloc, "worker", "c1", "hi", 4096, null, &.{}, true);
+    defer alloc.free(framed);
+    var steering = [_]types.PersistedSteering{
+        .{ .text = @constCast("note"), .after_tool_step_count = 0, .peer_tainted = true },
+    };
+
+    try std.testing.expect(!historyTurnPeerTainted(.{ .text = @constCast("clean"), .author = .user }, .{}, null));
+    try std.testing.expect(!historyTurnPeerTainted(.{ .text = framed, .author = .user }, .{}, null));
+    try std.testing.expect(historyTurnPeerTainted(.{ .text = framed, .author = .child }, .{}, null));
+    try std.testing.expect(historyTurnPeerTainted(.{ .text = @constCast("hi"), .author = .peer }, .{}, null));
+    try std.testing.expect(historyTurnPeerTainted(.{ .text = @constCast("clean"), .author = .user }, .{ .peer_tainted_prefix = true }, null));
+    try std.testing.expect(historyTurnPeerTainted(.{ .text = @constCast("clean"), .author = .user }, .{ .steering = &steering }, null));
+    try std.testing.expect(historyTurnPeerTainted(.{ .text = @constCast("clean"), .author = .user }, .{}, .{ .peer_tainted_prefix = true }));
 }
 
 /// The files `files` changed, each path once, as one list; null when none.
@@ -13934,6 +14347,7 @@ fn runChild(
 const YieldedCandidate = enum {
     skip,
     no_saved_admission,
+    peer_tainted,
     ready,
 };
 
@@ -13948,6 +14362,7 @@ fn yieldedContinuationCandidate(child: child_state.Child, closing: bool) Yielded
     const outcome = child.last_outcome orelse return .skip;
     if (outcome != .cancelled and outcome != .interrupted) return .skip;
     if (child.last_work_id == null) return .skip;
+    if (child.lastPeerTainted()) return .peer_tainted;
     if (child.last_admission == null) return .no_saved_admission;
     return .ready;
 }
@@ -16391,10 +16806,14 @@ const FakeApprovalCheck = struct {
     /// The person's note on an allow.
     note: ?[]const u8 = null,
     fail: bool = false,
+    calls: usize = 0,
     saw_call: bool = false,
+    saw_peer_tainted: bool = false,
 
-    fn check(raw: *anyopaque, _: Allocator, call: types.ToolCall) anyerror!ApprovalVerdict {
+    fn check(raw: *anyopaque, _: Allocator, call: types.ToolCall, child_peer_tainted: bool) anyerror!ApprovalVerdict {
         const self: *FakeApprovalCheck = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        self.saw_peer_tainted = child_peer_tainted;
         self.saw_call = std.mem.eql(u8, call.name, self.expected_name) and
             std.mem.eql(u8, call.arguments_json, self.expected_arguments);
         if (self.fail) return error.ReviewUnavailable;
@@ -16406,6 +16825,59 @@ const FakeApprovalCheck = struct {
         return .{ .context = self, .check_fn = check };
     }
 };
+
+test "approve refuses a peer-tainted child without running the parent check and leaves the request waiting" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+    var registry = try t.runtime.managed.state_store.load(t.arena());
+    try registry.appendPersistent(t.arena(), "child-2", "tainted", "", .{
+        .id = @constCast("work-2"),
+        .message = @constCast("peer task"),
+        .peer_tainted = true,
+        .created_at_ms = 2,
+    });
+    try t.parent.stateStore().save(t.arena(), registry);
+
+    var worker2 = ApprovalWorker{};
+    try t.runtime.approvals.registerTool(
+        "approval-2",
+        "child-2",
+        t.runtime.root_id,
+        "work-2",
+        .{ .id = 8, .label = "run touch marker" },
+        .{ .id = "call-2", .name = "write_file", .arguments_json = "{\"path\":\"parent-approved.txt\"}" },
+        &.{},
+        worker2.route(),
+        8,
+    );
+
+    var check = FakeApprovalCheck{
+        .expected_name = "write_file",
+        .expected_arguments = "{\"path\":\"parent-approved.txt\"}",
+    };
+    const refused = try t.runtime.answerApproval(t.arena(), "tainted", .once, null, check.hook());
+    try std.testing.expect(!refused.success);
+    try std.testing.expect(std.mem.find(u8, refused.body, "peer_tainted") != null);
+    try std.testing.expectEqual(@as(usize, 0), check.calls);
+    try std.testing.expect(worker2.decision == null);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-2")) != null);
+
+    // A clean parent turn can still deny the tainted child's waiting request.
+    const denied = try t.runtime.answerApproval(t.arena(), "tainted", .deny, "no", null);
+    try expectAnswerHas(denied.body, "Refused tainted's request: run touch marker.");
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker2.decision);
+
+    // A child whose active TurnWork is peer-tainted is also refused.
+    try t.register("run touch clean");
+    const turn_work = t.runtime.beginTurnWork(t.arena(), "child-1", .user, null, null, true, .ask).?;
+    defer t.runtime.endUserWork("child-1", turn_work, .completed, "done");
+    const refused_turn = try t.runtime.answerApproval(t.arena(), "reviewer", .once, null, check.hook());
+    try std.testing.expect(!refused_turn.success);
+    try std.testing.expect(std.mem.find(u8, refused_turn.body, "peer_tainted") != null);
+    try std.testing.expectEqual(@as(usize, 0), check.calls);
+    try std.testing.expect(t.worker.decision == null);
+}
 
 test "a note tells the parent that a subagent waits on its approval" {
     var t: ApprovalFixture = undefined;
@@ -16703,7 +17175,7 @@ test "an answer whose request ends during the check says it is no longer waiting
     const Check = struct {
         approvals: *approval_registry.Registry,
 
-        fn check(raw: *anyopaque, _: Allocator, _: types.ToolCall) anyerror!ApprovalVerdict {
+        fn check(raw: *anyopaque, _: Allocator, _: types.ToolCall, _: bool) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.approvals.withdraw("approval-1");
             return .{ .allow = null };
@@ -16863,7 +17335,7 @@ test "an unanswered approval the person allows with a note while the prompt is c
     const Check = struct {
         cancel: *std.atomic.Value(bool),
 
-        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!ApprovalVerdict {
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall, _: bool) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.cancel.store(true, .seq_cst);
             return .{ .allow = "only touch the marker file" };
@@ -16926,7 +17398,7 @@ test "askUnansweredApprovals resolves each noted approval through the check and 
         saw_reviewer: bool = false,
         saw_planner: bool = false,
 
-        fn ask(raw: *anyopaque, arena: Allocator, agent: []const u8, call: types.ToolCall) anyerror!ApprovalVerdict {
+        fn ask(raw: *anyopaque, arena: Allocator, agent: []const u8, call: types.ToolCall, _: bool) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             if (std.mem.eql(u8, agent, "reviewer") and std.mem.eql(u8, call.id, "call-1")) {
@@ -17000,7 +17472,7 @@ test "askUnansweredApprovals leaves waiting requests unresolved when reload inte
         runtime: *Runtime,
         calls: usize = 0,
 
-        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!ApprovalVerdict {
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall, _: bool) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             // Simulate ACP `reloadActiveSession` setting the reload flag and
@@ -17064,7 +17536,7 @@ test "askUnansweredApprovals stops on non-RequestNotFound resolve error without 
         approvals: *approval_registry.Registry,
         calls: usize = 0,
 
-        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!ApprovalVerdict {
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall, _: bool) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             if (self.calls >= 3) {
@@ -17119,7 +17591,7 @@ test "askUnansweredApprovals only asks approvals noted on entry and leaves new o
         worker2: *ApprovalWorker,
         calls: usize = 0,
 
-        fn ask(raw: *anyopaque, _: Allocator, agent: []const u8, _: types.ToolCall) anyerror!ApprovalVerdict {
+        fn ask(raw: *anyopaque, _: Allocator, agent: []const u8, _: types.ToolCall, _: bool) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             if (std.mem.eql(u8, agent, "reviewer")) {
@@ -17156,10 +17628,81 @@ test "askUnansweredApprovals only asks approvals noted on entry and leaves new o
     try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-2")) != null);
 }
 
+test "askUnansweredApprovals forwards child peer taint and fails closed for unlisted children" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    var registry = try t.runtime.managed.state_store.load(t.arena());
+    try registry.appendPersistent(t.arena(), "child-2", "tainted", "", .{
+        .id = @constCast("work-2"),
+        .message = @constCast("peer task"),
+        .peer_tainted = true,
+        .created_at_ms = 2,
+    });
+    try t.parent.stateStore().save(t.arena(), registry);
+
+    try t.register("clean call");
+    t.runtime.approvals.markNoted("approval-1");
+
+    var worker2 = ApprovalWorker{};
+    try t.runtime.approvals.registerTool(
+        "approval-2",
+        "child-2",
+        t.runtime.root_id,
+        "work-2",
+        .{ .id = 8, .label = "tainted call" },
+        .{ .id = "call-2", .name = "write_file", .arguments_json = "{\"path\":\"two.txt\"}" },
+        &.{},
+        worker2.route(),
+        2,
+    );
+    t.runtime.approvals.markNoted("approval-2");
+
+    var worker3 = ApprovalWorker{};
+    try t.runtime.approvals.registerTool(
+        "approval-3",
+        "child-missing",
+        t.runtime.root_id,
+        "work-3",
+        .{ .id = 9, .label = "missing call" },
+        .{ .id = "call-3", .name = "write_file", .arguments_json = "{\"path\":\"three.txt\"}" },
+        &.{},
+        worker3.route(),
+        3,
+    );
+    t.runtime.approvals.markNoted("approval-3");
+
+    const Check = struct {
+        clean_tainted: ?bool = null,
+        tainted_tainted: ?bool = null,
+        missing_tainted: ?bool = null,
+
+        fn ask(raw: *anyopaque, _: Allocator, agent: []const u8, _: types.ToolCall, child_peer_tainted: bool) anyerror!ApprovalVerdict {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, agent, "reviewer")) self.clean_tainted = child_peer_tainted;
+            if (std.mem.eql(u8, agent, "tainted")) self.tainted_tainted = child_peer_tainted;
+            if (std.mem.eql(u8, agent, "child-missing")) self.missing_tainted = child_peer_tainted;
+            return .{ .deny = "checked" };
+        }
+    };
+    var check = Check{};
+    var cancel = std.atomic.Value(bool).init(false);
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 3), resolved);
+    try std.testing.expectEqual(@as(?bool, false), check.clean_tainted);
+    try std.testing.expectEqual(@as(?bool, true), check.tainted_tainted);
+    try std.testing.expectEqual(@as(?bool, true), check.missing_tainted);
+}
+
 /// Posts a note to the owner as child `child_id`'s own message, and traces one
 /// the sink lost, naming the kind of note and the error (`RULES D9`).
 fn postNote(runtime: *Runtime, sink: ReportSink, child_id: []const u8, name: []const u8, text: []const u8, kind: []const u8) void {
-    sink.post(runtime, .{ .message = .{ .to = .owner, .agent = name, .child_id = child_id, .text = text } }) catch |err|
+    const peer_tainted = runtime.childListedTaint(child_id) orelse true;
+    sink.post(runtime, .{ .message = .{ .to = .owner, .agent = name, .child_id = child_id, .text = text, .peer_tainted = peer_tainted } }) catch |err|
         debug_trace.logf("mailbox", "note lost child={s} kind={s} err={s}", .{ child_id, kind, @errorName(err) });
 }
 

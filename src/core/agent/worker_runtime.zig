@@ -30,12 +30,17 @@ const command_output_content = @import("../tooling/command_output_content.zig");
 const language_script = @import("../shared/language_script.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
+const history_range = @import("../shared/history_range.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const StartupState = @import("../config/startup_state.zig").StartupState;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const assistant_presentation = @import("assistant_presentation.zig");
+
+const peer_mentions_enabled = experiment_build.native and !host_target.is_wasm;
 const compaction_activity = @import("../output/compaction_activity.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const stream_provider = @import("stream_provider.zig");
@@ -354,11 +359,30 @@ pub const SteeringReceipt = struct {
 
 pub const MessageAuthor = types.MessageAuthor;
 
+/// Fixed capacity for an in-flight peer message's spool ID (32-byte hex IDs
+/// with headroom), kept inline to avoid heap allocations on steering and queue
+/// teardown.
+pub const peer_msg_id_bytes: usize = 64;
+
 /// One message a turn takes at a steering boundary, with who wrote it.
 pub const SteeringMessage = struct {
     text: []u8,
     author: MessageAuthor = .user,
+    peer_tainted: bool = false,
     input_id: ?u64 = null,
+    peer_msg_id: if (peer_mentions_enabled) [peer_msg_id_bytes]u8 else void = if (peer_mentions_enabled) @splat(0) else {},
+    peer_msg_id_len: if (peer_mentions_enabled) u8 else void = if (peer_mentions_enabled) 0 else {},
+    /// Immutable peer mentions carried into a running turn; probed at context
+    /// entry outside `worker_mutex`. Compiled to `void` when disabled.
+    peer_mentions: if (peer_mentions_enabled) []agent_mentions.Ref else void = if (peer_mentions_enabled) &.{} else {},
+    /// Formatted `<agent_mentions>` context note populated at context entry in
+    /// the caller's turn/boundary arena (not freed by `freeSteeringMessages`).
+    mention_note: if (peer_mentions_enabled) ?[]u8 else void = if (peer_mentions_enabled) null else {},
+
+    pub fn peerMsgId(self: *const SteeringMessage) []const u8 {
+        if (comptime !peer_mentions_enabled) return "";
+        return self.peer_msg_id[0..@min(@as(usize, self.peer_msg_id_len), self.peer_msg_id.len)];
+    }
 };
 
 /// Host persistence callbacks for crash-safe accepted user inputs.
@@ -376,7 +400,10 @@ fn typedLineDropped(turn_id: u64, text: []const u8) void {
 }
 
 pub fn freeSteeringMessages(alloc: std.mem.Allocator, messages: []SteeringMessage) void {
-    for (messages) |message| alloc.free(message.text);
+    for (messages) |message| {
+        alloc.free(message.text);
+        if (comptime peer_mentions_enabled) agent_mentions.freeRefs(alloc, message.peer_mentions);
+    }
     alloc.free(messages);
 }
 
@@ -466,6 +493,18 @@ pub const QueuedPrompt = struct {
     /// Another agent's report or message, which `agent_frame.queue_cap`
     /// counts (messages only).
     mail: agent_frame.MailKind = .none,
+    /// In-memory only: true when a non-peer delivery (such as a report or note
+    /// from a peer-tainted subagent) carries peer taint into the turn.
+    peer_tainted: bool = false,
+    /// Spool message ID for an inbound peer message awaiting durable log
+    /// persistence acknowledgement. Stored inline so teardown needs no free.
+    peer_msg_id: if (peer_mentions_enabled) [peer_msg_id_bytes]u8 else void = if (peer_mentions_enabled) @splat(0) else {},
+    peer_msg_id_len: if (peer_mentions_enabled) u8 else void = if (peer_mentions_enabled) 0 else {},
+    /// In-memory only: canonical root-user intent forwarded from a clean hop-0,
+    /// same-workspace, same-class peer session for contextual auto-review.
+    /// Compiled to `void` when native experiments are off or on wasm.
+    peer_user_intent: if (peer_mentions_enabled) ?[]u8 else void = if (peer_mentions_enabled) null else {},
+    peer_user_intent_revoked: if (peer_mentions_enabled) bool else void = if (peer_mentions_enabled) false else {},
     /// Runtime-derived delivery state. The worker retains ownership in every state.
     delivery: PromptDelivery = .ordinary,
     /// Steering that would have stopped the running turn as it came, but
@@ -493,6 +532,10 @@ pub const QueuedPrompt = struct {
     grants: []types.PermissionGrant,
     skill_bindings: []SkillBinding = &.{},
     skill_display_spans: []SkillDisplaySpan = &.{},
+    /// In-memory immutable peer mentions picked in the composer; probed at
+    /// context entry, never written to `log.jsonl`. Compiled to `void` when
+    /// `!experiment_build.native or host_target.is_wasm`.
+    peer_mentions: if (peer_mentions_enabled) []agent_mentions.Ref else void = if (peer_mentions_enabled) &.{} else {},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     /// The files this turn's attachments name by workspace path, and the
     /// sources that were no files. The runtime delivers their folders' rules
@@ -521,6 +564,17 @@ pub const QueuedPrompt = struct {
     /// Never updated while queued so a stale queued prompt cannot arm after a
     /// mid-turn auth, route, or setting change.
     warming_epoch: u64 = 0,
+
+    pub fn peerMsgId(self: *const QueuedPrompt) []const u8 {
+        if (comptime !peer_mentions_enabled) return "";
+        return self.peer_msg_id[0..@min(@as(usize, self.peer_msg_id_len), self.peer_msg_id.len)];
+    }
+
+    pub fn peerUserIntent(self: *const QueuedPrompt) []const u8 {
+        if (comptime !peer_mentions_enabled) return "";
+        if (self.peer_user_intent_revoked) return "";
+        return self.peer_user_intent orelse "";
+    }
 };
 
 pub const ContextCompactionTask = struct {
@@ -913,6 +967,12 @@ const RestartedPrompt = struct {
     author: MessageAuthor,
 };
 
+/// Whether a worker-requested picker originated from a peer-initiated turn,
+/// stamped under `worker_mutex` when queued so drain does not race turn end.
+const PickerOrigin = struct {
+    from_peer: bool = false,
+};
+
 /// Something a worker hands the screen. A payload over 56 bytes is boxed, so
 /// a queued event stays small whatever its kind. In an event passed to
 /// `pushEvent`, the boxes and slices are borrowed; in a queued event they are
@@ -929,17 +989,21 @@ pub const WorkerEvent = union(enum) {
     /// that opened it, so no card is written.
     begin_continued_prompt: RestartedPrompt,
     append_user_feedback: []u8,
-    /// A subagent's report or message a boundary took into the running
-    /// turn. The screen shows it as the subagent's card, never as the user's.
-    append_agent_message: []u8,
+    /// A subagent's report or message, or a linked session's message, a
+    /// boundary took into the running turn. The screen shows it as that
+    /// agent's card, never as the user's.
+    append_agent_message: struct {
+        text: []u8,
+        author: types.MessageAuthor = .child,
+    },
     assistant_presentation: assistant_presentation.Event,
     notification: notification_contract.Notification,
     question_requested,
-    open_model_picker,
-    open_google_api_key_picker,
+    open_model_picker: PickerOrigin,
+    open_google_api_key_picker: PickerOrigin,
     /// The out-of-credits picker's "Switch provider": `/provider` opens while
     /// the request waits.
-    open_provider_picker,
+    open_provider_picker: PickerOrigin,
     semantic_notice: *const types.SemanticNotice,
     /// A turn checked the launch `--effort` against the model's levels: the
     /// screen shows the effort it runs at as the session's, and the launch
@@ -1335,6 +1399,18 @@ pub const WorkerRuntime = struct {
     /// Places held for other agents' messages on their way to this queue
     /// (`reserveAgentMessage`), which the cap counts as waiting.
     reserved_agent_messages: usize = 0,
+    /// Subset of `reserved_agent_messages` held for peer messages on their way
+    /// to this queue (`tryReservePeerMessage`). Guarded by `worker_mutex`.
+    reserved_peer_messages: if (peer_mentions_enabled) usize else void = if (peer_mentions_enabled) 0 else {},
+    /// Author of the currently executing turn (`.user` when idle). Guarded by `worker_mutex`.
+    active_turn_author: MessageAuthor = .user,
+    /// True when the most recently begun turn opened from or absorbed
+    /// peer-tainted mail. Guarded by `worker_mutex`.
+    last_begun_turn_peer_tainted: bool = false,
+    /// Id of the most recent turn that opened from or absorbed peer-tainted
+    /// mail, kept across a later clean turn so completion paths can still read
+    /// the finished turn's exact taint without racing. Guarded by `worker_mutex`.
+    last_tainted_turn_id: u64 = 0,
     /// The last turn a boundary ended so a waiting image or `$skill` could
     /// run as the next turn (`handedOff`).
     handed_off_turn_id: u64 = 0,
@@ -1740,6 +1816,17 @@ pub const WorkerRuntime = struct {
         return self.worker_stop_requested;
     }
 
+    /// True once shutdown has been requested or the exit decision closed the queue.
+    pub fn closedForAdmission(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.closedForAdmissionLocked();
+    }
+
+    fn closedForAdmissionLocked(self: *const WorkerRuntime) bool {
+        return self.worker_stop_requested or self.exit_queue_closed;
+    }
+
     /// Set once fx exits (`requestShutdown`). A turn whose request waits to
     /// be sent again then leaves its turn open for the next launch rather
     /// than ending it as cancelled (`Config.exit_flag`,
@@ -2016,10 +2103,56 @@ pub const WorkerRuntime = struct {
         return self.worker_processing and self.active_turn_id == turn_id;
     }
 
+    fn activeTurnIsPeerLocked(self: *const WorkerRuntime) bool {
+        return self.worker_processing and self.active_turn_id != 0 and
+            (self.active_turn_author == .peer or self.last_begun_turn_peer_tainted);
+    }
+
+    pub fn recoverySignInWaitingForUser(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.recovery_sign_in_waiting.load(.seq_cst)) return false;
+        return !self.activeTurnIsPeerLocked();
+    }
+
+    pub fn lastTurnIsPeerTainted(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.last_begun_turn_peer_tainted;
+    }
+
+    pub fn activeTurnIsPeerTainted(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.worker_processing and self.last_begun_turn_peer_tainted;
+    }
+
+    pub fn turnWasPeerTainted(self: *WorkerRuntime, turn_id: u64) bool {
+        if (turn_id == 0) return false;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.last_tainted_turn_id == turn_id or
+            (self.last_begun_turn_id == turn_id and self.last_begun_turn_peer_tainted);
+    }
+
+    fn promptIsPeerTainted(prompt: QueuedPrompt) bool {
+        if (prompt.peer_tainted or prompt.author == .peer) return true;
+        if (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt)) return true;
+        if (prompt.resumed.checkpoint) |checkpoint| {
+            if (checkpoint.execution.peer_tainted_prefix) return true;
+            if (history_range.steeringHasPeerTaint(checkpoint.execution.steering)) return true;
+        }
+        return false;
+    }
+
     /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
-    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64) void {
+    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64, author: MessageAuthor, peer_tainted: bool) void {
+        const tainted = peer_tainted or author == .peer;
         self.active_turn_id = turn_id;
+        self.active_turn_author = author;
         self.last_begun_turn_id = turn_id;
+        self.last_begun_turn_peer_tainted = tainted;
+        if (tainted and turn_id != 0) self.last_tainted_turn_id = turn_id;
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -2154,7 +2287,14 @@ pub const WorkerRuntime = struct {
         try self.worker_events.ensureUnusedCapacity(alloc, 1);
         var tool_transition = try self.prepareActiveToolTransitionLocked(alloc, event);
         errdefer tool_transition.deinit(alloc);
-        self.worker_events.appendAssumeCapacity(event);
+        var queued_event = event;
+        switch (queued_event) {
+            .open_model_picker => |*picker| picker.from_peer = picker.from_peer or self.activeTurnIsPeerLocked(),
+            .open_google_api_key_picker => |*picker| picker.from_peer = picker.from_peer or self.activeTurnIsPeerLocked(),
+            .open_provider_picker => |*picker| picker.from_peer = picker.from_peer or self.activeTurnIsPeerLocked(),
+            else => {},
+        }
+        self.worker_events.appendAssumeCapacity(queued_event);
         // A turn's phase is published from its first step's begin on
         // (`processQueuedPromptLoop` in runtime/orchestrator.zig), so the
         // turn no longer waits to start.
@@ -2265,7 +2405,7 @@ pub const WorkerRuntime = struct {
         if (self.finalization_failure) |failure| {
             return .{ .finalization_failed = failure };
         }
-        if (self.worker_stop_requested) return .stopped;
+        if (self.closedForAdmissionLocked()) return .stopped;
         return .open;
     }
 
@@ -2334,7 +2474,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (!self.worker_processing or self.active_turn_id == 0 or
-            self.direct_steering_closed or self.worker_stop_requested or
+            self.direct_steering_closed or self.closedForAdmissionLocked() or
             self.worker_cancel_requested.load(.seq_cst) or self.olderMailWaitsLocked()) return false;
         var queued = prompt;
         queued.delivery = .{ .active_turn = self.active_turn_id };
@@ -2375,8 +2515,11 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (reserved and self.reserved_agent_messages > 0) self.reserved_agent_messages -= 1;
+        if (comptime peer_mentions_enabled) {
+            if (reserved and queued.author == .peer and self.reserved_peer_messages > 0) self.reserved_peer_messages -= 1;
+        }
         if (self.finalization_failure != null) return error.TurnFinalizationDeliveryFailed;
-        if (self.worker_stop_requested) return error.WorkerStopped;
+        if (self.closedForAdmissionLocked()) return error.WorkerStopped;
         if (!reserved and queued.mail == .message and self.agentMessageCountLocked() >= agent_frame.queue_cap) {
             return error.QueueFull;
         }
@@ -2434,23 +2577,153 @@ pub const WorkerRuntime = struct {
         return prompt.delivery.activeTurnId() == self.active_turn_id;
     }
 
+    pub const AgentReserveResult = enum { reserved, closed, queue_full };
+
     /// Holds a place in this queue for another agent's message that is on
-    /// its way, so the sender can be told at once.
-    /// False when the queue already holds `agent_frame.queue_cap` of them,
-    /// waiting or on their way. `postMail` of that message uses the place;
-    /// `releaseAgentMessage` gives it back when the message never comes.
-    pub fn reserveAgentMessage(self: *WorkerRuntime) bool {
+    /// its way, so the sender can be told at once. Returns `.closed` when
+    /// admission has closed (`closedForAdmission`), and `.queue_full` when the
+    /// queue already holds `agent_frame.queue_cap` of them, waiting or on their
+    /// way. `postReservedMail` uses the place; `releaseAgentMessage` gives it
+    /// back when the message never comes.
+    pub fn tryReserveAgentMessage(self: *WorkerRuntime) AgentReserveResult {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.agentMessageCountLocked() >= agent_frame.queue_cap) return false;
+        if (self.closedForAdmissionLocked()) return .closed;
+        if (self.agentMessageCountLocked() >= agent_frame.queue_cap) return .queue_full;
         self.reserved_agent_messages += 1;
-        return true;
+        return .reserved;
+    }
+
+    /// Holds a place in this queue for another agent's message that is on
+    /// its way, so the sender can be told at once.
+    /// False when admission is closed (`closedForAdmission`) or the queue
+    /// already holds `agent_frame.queue_cap` of them, waiting or on their way.
+    /// `postReservedMail` uses the place; `releaseAgentMessage` gives it back
+    /// when the message never comes.
+    pub fn reserveAgentMessage(self: *WorkerRuntime) bool {
+        return self.tryReserveAgentMessage() == .reserved;
     }
 
     pub fn releaseAgentMessage(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.reserved_agent_messages > 0) self.reserved_agent_messages -= 1;
+    }
+
+    /// At most half of `agent_frame.queue_cap` may be occupied by peer
+    /// messages (queued or reserved), keeping at least 32 slots for subagents.
+    pub const max_queued_peer_messages: usize = 32;
+
+    comptime {
+        std.debug.assert(max_queued_peer_messages <= agent_frame.queue_cap / 2);
+    }
+
+    pub const PeerReserveResult = enum { reserved, queue_full, deferred };
+
+    pub const PeerQueueCounts = struct { total: usize, sender: usize };
+
+    /// Holds one slot in `reserved_agent_messages` and `reserved_peer_messages`
+    /// for an incoming peer message. Returns `.deferred` while admission is
+    /// held, closing, restarting, failed, or cancelling, and `.queue_full` when
+    /// either the peer cap or `agent_frame.queue_cap` is reached.
+    pub fn tryReservePeerMessage(self: *WorkerRuntime) PeerReserveResult {
+        if (comptime !peer_mentions_enabled) return .deferred;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.closedForAdmissionLocked() or self.turn_start_held or self.switchHeldLocked() or
+            self.stopsForRestart() or self.finalization_failure != null or
+            self.worker_cancel_requested.load(.seq_cst))
+        {
+            return .deferred;
+        }
+        if (self.peerMessageCountLocked() >= max_queued_peer_messages or
+            self.agentMessageCountLocked() >= agent_frame.queue_cap)
+        {
+            return .queue_full;
+        }
+        self.reserved_agent_messages += 1;
+        self.reserved_peer_messages += 1;
+        return .reserved;
+    }
+
+    /// Releases a slot held by `tryReservePeerMessage` when the message is not posted.
+    pub fn releasePeerMessage(self: *WorkerRuntime) void {
+        if (comptime !peer_mentions_enabled) return;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.reserved_peer_messages > 0) {
+            self.reserved_peer_messages -= 1;
+            if (self.reserved_agent_messages > 0) self.reserved_agent_messages -= 1;
+        }
+    }
+
+    fn peerMessageCountLocked(self: *const WorkerRuntime) usize {
+        var count: usize = if (comptime peer_mentions_enabled) self.reserved_peer_messages else 0;
+        for (self.queued_prompts.items) |prompt| {
+            count += @intFromBool(prompt.author == .peer and prompt.mail == .message);
+        }
+        return count;
+    }
+
+    /// Counts reserved plus queued `.peer` `.message` prompts (`total`) and
+    /// queued `.peer` `.message` prompts whose frame names `sender_peer_id`.
+    pub fn queuedPeerMessageCounts(self: *WorkerRuntime, sender_peer_id: []const u8) PeerQueueCounts {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        var counts: PeerQueueCounts = .{ .total = if (comptime peer_mentions_enabled) self.reserved_peer_messages else 0, .sender = 0 };
+        for (self.queued_prompts.items) |prompt| {
+            if (prompt.author != .peer or prompt.mail != .message) continue;
+            counts.total += 1;
+            if (peerPromptHasSender(prompt.prompt, sender_peer_id)) counts.sender += 1;
+        }
+        return counts;
+    }
+
+    const peer_scan_buf_bytes: usize = 512;
+
+    /// Matches the top-level JSON `"peer_id"` field of a framed peer message
+    /// without heap allocation.
+    fn peerPromptHasSender(text: []const u8, sender_peer_id: []const u8) bool {
+        if (sender_peer_id.len == 0 or !std.mem.startsWith(u8, text, agent_frame.message_header)) return false;
+        const json_line = std.mem.trimEnd(u8, text[agent_frame.message_header.len..], "\n");
+        var buf: [peer_scan_buf_bytes]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), json_line);
+        defer scanner.deinit();
+        if ((scanner.next() catch return false) != .object_begin) return false;
+        while (true) {
+            const peek = scanner.peekNextTokenType() catch return false;
+            if (peek == .object_end) return false;
+            if (peek != .string) return false;
+            const is_peer_id = jsonStringEquals(&scanner, "peer_id") orelse return false;
+            if (is_peer_id) return jsonStringEquals(&scanner, sender_peer_id) orelse false;
+            scanner.skipValue() catch return false;
+        }
+    }
+
+    fn jsonStringEquals(scanner: *std.json.Scanner, expected: []const u8) ?bool {
+        var matched: usize = 0;
+        var equal = true;
+        while (true) {
+            const tok = scanner.next() catch return null;
+            const chunk: []const u8 = switch (tok) {
+                .string => |s| s,
+                .partial_string => |s| s,
+                .partial_string_escaped_1 => |*a| a[0..],
+                .partial_string_escaped_2 => |*a| a[0..],
+                .partial_string_escaped_3 => |*a| a[0..],
+                .partial_string_escaped_4 => |*a| a[0..],
+                else => return null,
+            };
+            if (equal) {
+                if (chunk.len <= expected.len - matched and std.mem.eql(u8, expected[matched..][0..chunk.len], chunk)) {
+                    matched += chunk.len;
+                } else {
+                    equal = false;
+                }
+            }
+            if (tok == .string) return equal and matched == expected.len;
+        }
     }
 
     /// Other agents' messages waiting in this queue or on their way to it.
@@ -2529,15 +2802,26 @@ pub const WorkerRuntime = struct {
         const messages = try out_alloc.alloc(SteeringMessage, count);
         var copied: usize = 0;
         errdefer {
-            for (messages[0..copied]) |message| out_alloc.free(message.text);
+            for (messages[0..copied]) |message| {
+                out_alloc.free(message.text);
+                if (comptime peer_mentions_enabled) agent_mentions.freeRefs(out_alloc, message.peer_mentions);
+            }
             out_alloc.free(messages);
         }
         for (self.queued_prompts.items[0..count], messages) |entry, *message| {
             const text = try out_alloc.dupe(u8, entry.prompt);
+            errdefer out_alloc.free(text);
+            const mentions = if (comptime peer_mentions_enabled)
+                try agent_mentions.dupeRefs(out_alloc, entry.peer_mentions)
+            else {};
             message.* = .{
                 .text = text,
                 .author = entry.author,
+                .peer_tainted = entry.peer_tainted or entry.author == .peer or (entry.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(entry.prompt)),
                 .input_id = entry.input_id,
+                .peer_msg_id = entry.peer_msg_id,
+                .peer_msg_id_len = entry.peer_msg_id_len,
+                .peer_mentions = mentions,
             };
             copied += 1;
         }
@@ -2613,7 +2897,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id);
+        self.beginActiveTurnLocked(turn_id, prompt.author, promptIsPeerTainted(prompt));
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         const absorbed = self.absorbContinuationsLocked(turn_id, prompt.author, true);
@@ -2862,7 +3146,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.finalization_failure != null) return error.TurnFinalizationDeliveryFailed;
-        if (self.worker_stop_requested) return error.WorkerStopped;
+        if (self.closedForAdmissionLocked()) return error.WorkerStopped;
         if (self.worker_processing or self.queued_prompts.items.len > 0 or
             self.queued_context_compaction != null)
         {
@@ -2950,7 +3234,7 @@ pub const WorkerRuntime = struct {
             self.worker_mutex.unlock(io_mod.getIo());
             return error.TurnFinalizationDeliveryFailed;
         }
-        if (self.worker_stop_requested) {
+        if (self.closedForAdmissionLocked()) {
             self.worker_mutex.unlock(io_mod.getIo());
             return error.WorkerStopped;
         }
@@ -2989,7 +3273,7 @@ pub const WorkerRuntime = struct {
             withdrawUnadmittedInput(accepted_hooks, recorded_here);
             return error.TurnFinalizationDeliveryFailed;
         }
-        if (self.worker_stop_requested) {
+        if (self.closedForAdmissionLocked()) {
             self.worker_mutex.unlock(io_mod.getIo());
             locked = false;
             withdrawUnadmittedInput(accepted_hooks, recorded_here);
@@ -3113,11 +3397,12 @@ pub const WorkerRuntime = struct {
     /// Every newly submitted user/parent prompt stays visible from admission
     /// until its turn paints it: as steering while it can join the running
     /// turn, or queued once it must wait for a turn of its own. Subagent
-    /// reports/messages (`author == .child`), already-presented turns, and
+    /// reports/messages and linked sessions' messages
+    /// (`author.framedBySender()`), already-presented turns, and
     /// turns that resume a stopped one (`resumed`) are omitted so internal notes
     /// and resumed turns are never shown as fresh user input or painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
-        if (prompt.author == .child) return false;
+        if (prompt.author.framedBySender()) return false;
         if (prompt.user_prompt_already_presented or prompt.resumed.checkpoint != null) return false;
         if (prompt.resumed.request != null or prompt.resumed.stop != null) return false;
         return true;
@@ -3125,10 +3410,11 @@ pub const WorkerRuntime = struct {
 
     /// Whether steering `prompt` moves a running shell command to the
     /// background so the turn takes it at once. The user's and a parent
-    /// agent's steering do; a subagent's report waits for the tool, so a
-    /// stream of reports does not detach every command main runs.
+    /// agent's steering do; a subagent's report or a linked session's
+    /// message waits for the tool, so a stream of them does not detach every
+    /// command main runs.
     fn yieldsRunningTools(prompt: QueuedPrompt) bool {
-        return prompt.author != .child;
+        return !prompt.author.framedBySender();
     }
 
     /// Clears a pending tool yield; the caller holds `worker_mutex`.
@@ -3464,7 +3750,10 @@ pub const WorkerRuntime = struct {
         const messages = try result_alloc.alloc(SteeringMessage, steering_count);
         var copied: usize = 0;
         errdefer {
-            for (messages[0..copied]) |message| result_alloc.free(message.text);
+            for (messages[0..copied]) |message| {
+                result_alloc.free(message.text);
+                if (comptime peer_mentions_enabled) agent_mentions.freeRefs(result_alloc, message.peer_mentions);
+            }
             result_alloc.free(messages);
         }
         const events = try alloc.alloc(WorkerEvent, steering_count);
@@ -3475,14 +3764,34 @@ pub const WorkerRuntime = struct {
         }
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) continue;
-            messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author, .input_id = prompt.input_id };
+            const entry = blk: {
+                const steer_text = try result_alloc.dupe(u8, prompt.prompt);
+                errdefer result_alloc.free(steer_text);
+                const steer_mentions = if (comptime peer_mentions_enabled)
+                    try agent_mentions.dupeRefs(result_alloc, prompt.peer_mentions)
+                else {};
+                errdefer if (comptime peer_mentions_enabled) agent_mentions.freeRefs(result_alloc, steer_mentions);
+                const text = try alloc.dupe(u8, prompt.prompt);
+                break :blk .{
+                    .message = SteeringMessage{
+                        .text = steer_text,
+                        .author = prompt.author,
+                        .peer_tainted = prompt.peer_tainted or prompt.author == .peer or (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt)),
+                        .input_id = prompt.input_id,
+                        .peer_msg_id = prompt.peer_msg_id,
+                        .peer_msg_id_len = prompt.peer_msg_id_len,
+                        .peer_mentions = steer_mentions,
+                    },
+                    .text = text,
+                };
+            };
+            messages[copied] = entry.message;
             copied += 1;
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
-            const text = try alloc.dupe(u8, prompt.prompt);
-            events[event_count] = if (prompt.author == .child)
-                .{ .append_agent_message = text }
+            events[event_count] = if (prompt.author.framedBySender())
+                .{ .append_agent_message = .{ .text = entry.text, .author = prompt.author } }
             else
-                .{ .append_user_feedback = text };
+                .{ .append_user_feedback = entry.text };
             event_count += 1;
         }
         try self.worker_events.ensureUnusedCapacity(alloc, event_count);
@@ -3492,6 +3801,7 @@ pub const WorkerRuntime = struct {
         // One stable pass takes this turn's prompts and keeps the rest in
         // order, so a boundary costs the same however many wait.
         var kept: usize = 0;
+        var taken: usize = 0;
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) {
                 self.queued_prompts.items[kept] = prompt;
@@ -3502,6 +3812,11 @@ pub const WorkerRuntime = struct {
                 receipt.state.store(.applied, .seq_cst);
                 debug_trace.eventf("subagent", "feedback_applied", .{}, "operation={s}", .{receipt.operation_id});
             }
+            if (messages[taken].peer_tainted) {
+                self.last_begun_turn_peer_tainted = true;
+                if (turn_id != 0) self.last_tainted_turn_id = turn_id;
+            }
+            taken += 1;
             if (typedByUser(prompt)) self.noteTypedLocked(alloc, turn_id, prompt.prompt);
             self.noteSteeringUnsentLocked(prompt);
             freeQueuedPrompt(alloc, prompt);
@@ -3954,6 +4269,97 @@ pub const WorkerRuntime = struct {
         return drop;
     }
 
+    pub const DroppedPeerId = struct {
+        buf: [peer_msg_id_bytes]u8 = @splat(0),
+        len: u8 = 0,
+
+        pub fn slice(self: *const @This()) []const u8 {
+            return self.buf[0..@min(@as(usize, self.len), self.buf.len)];
+        }
+    };
+
+    pub const DropPeerResult = struct {
+        dropped: usize = 0,
+        ids_len: usize = 0,
+        overflow: bool = false,
+    };
+
+    fn collectDroppedPeerId(result: *DropPeerResult, out: []DroppedPeerId, id: []const u8) void {
+        if (id.len == 0) return;
+        if (result.ids_len < out.len) {
+            var entry: DroppedPeerId = .{ .len = @intCast(id.len) };
+            @memcpy(entry.buf[0..id.len], id);
+            out[result.ids_len] = entry;
+            result.ids_len += 1;
+        } else {
+            result.overflow = true;
+        }
+    }
+
+    /// Drops only `.peer` prompts from `held_back_feedback` and `queued_prompts`,
+    /// keeping `.child`, `.parent`, and `.user` items intact, and records each
+    /// non-empty `peer_msg_id` into `out` (setting `overflow` if `out` is full).
+    /// `alloc` is the queue's.
+    pub fn dropPeerMessagesCollecting(self: *WorkerRuntime, alloc: std.mem.Allocator, out: []DroppedPeerId) DropPeerResult {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        var result: DropPeerResult = .{};
+        var held_index: usize = 0;
+        while (held_index < self.held_back_feedback.items.len) {
+            if (self.held_back_feedback.items[held_index].author != .peer) {
+                held_index += 1;
+                continue;
+            }
+            const prompt = self.held_back_feedback.orderedRemove(held_index);
+            debug_trace.eventf("worker", "agent_message_dropped", .{ .turn_id = prompt.turn_id }, "author=peer reason=stopped_by_user", .{});
+            result.dropped += 1;
+            collectDroppedPeerId(&result, out, prompt.peerMsgId());
+            freeQueuedPrompt(alloc, prompt);
+        }
+        var index: usize = 0;
+        var removed = false;
+        while (index < self.queued_prompts.items.len) {
+            if (self.queued_prompts.items[index].author != .peer) {
+                index += 1;
+                continue;
+            }
+            const prompt = self.queued_prompts.orderedRemove(index);
+            debug_trace.eventf("worker", "agent_message_dropped", .{ .turn_id = prompt.turn_id }, "author=peer reason=stopped_by_user", .{});
+            result.dropped += 1;
+            collectDroppedPeerId(&result, out, prompt.peerMsgId());
+            removed = true;
+            freeQueuedPrompt(alloc, prompt);
+        }
+        if (removed and self.queued_prompts.items.len == 0) {
+            types.freeHistoryTurnSlice(alloc, self.queued_history);
+            self.queued_history = &.{};
+        }
+        return result;
+    }
+
+    /// Drops only `.peer` prompts from `held_back_feedback` and `queued_prompts`,
+    /// keeping `.child`, `.parent`, and `.user` items intact. `alloc` is the queue's.
+    pub fn dropPeerMessages(self: *WorkerRuntime, alloc: std.mem.Allocator) usize {
+        return self.dropPeerMessagesCollecting(alloc, &.{}).dropped;
+    }
+
+    pub fn hasPeerActivity(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.activeTurnIsPeerLocked()) return true;
+        if (self.worker_processing and self.last_begun_turn_peer_tainted) return true;
+        if (comptime peer_mentions_enabled) {
+            if (self.reserved_peer_messages > 0) return true;
+        }
+        for (self.held_back_feedback.items) |prompt| {
+            if (prompt.author == .peer) return true;
+        }
+        for (self.queued_prompts.items) |prompt| {
+            if (prompt.author == .peer) return true;
+        }
+        return false;
+    }
+
     /// Drops the parent's messages that still wait to join the running
     /// turn and returns how many, counting the ones fx could not keep in
     /// `lost_parent_steering`. A stop calls it after its cancel, so the
@@ -4172,6 +4578,7 @@ pub const WorkerRuntime = struct {
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
+            self.active_turn_author = .user;
             self.tool_phase_step_id = null;
             if (gate_ms) |ms| {
                 if (!self.waitCommitGateLocked(ms)) break;
@@ -4196,6 +4603,7 @@ pub const WorkerRuntime = struct {
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
+            self.active_turn_author = .user;
             self.tool_phase_step_id = null;
             if (gate_ms) |ms| {
                 if (!self.waitCommitGateLocked(ms)) break;
@@ -4272,7 +4680,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn takeNextWorkLocked(self: *WorkerRuntime, alloc: std.mem.Allocator) !?WorkItem {
-        if (self.worker_stop_requested) return null;
+        if (self.closedForAdmissionLocked()) return null;
         if (self.queued_context_compaction) |task| {
             self.queued_context_compaction = null;
             self.turn_cancel_requested.store(false, .seq_cst);
@@ -4280,7 +4688,7 @@ pub const WorkerRuntime = struct {
             self.worker_processing = true;
             self.began_work = true;
             self.noteTurnBegins();
-            self.beginActiveTurnLocked(task.turn_id);
+            self.beginActiveTurnLocked(task.turn_id, .user, false);
             self.tool_phase_step_id = null;
             self.clearToolYieldLocked();
             self.active_context_compaction = true;
@@ -4388,7 +4796,7 @@ pub const WorkerRuntime = struct {
         self.noteTurnBegins();
         // Before the main loop can take the begin event, under the lock it takes it with.
         self.turn_wait.begin(io_mod.milliTimestamp());
-        self.beginActiveTurnLocked(job.turn_id);
+        self.beginActiveTurnLocked(job.turn_id, job.author, promptIsPeerTainted(job));
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);
@@ -4433,6 +4841,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = false;
         self.turn_wait.end();
         self.active_turn_id = 0;
+        self.active_turn_author = .user;
         self.steering_cancel_turn_id = null;
         self.clearActiveToolCallsLocked();
         self.tool_phase_step_id = null;
@@ -4448,13 +4857,13 @@ pub const WorkerRuntime = struct {
     pub fn beginDirectProcessing(self: *WorkerRuntime, turn_id: u64) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.worker_processing or self.worker_stop_requested) return false;
+        if (self.worker_processing or self.closedForAdmissionLocked()) return false;
         self.direct_steering_closed = false;
         self.beginPromptTurnCancelsLocked(turn_id);
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id);
+        self.beginActiveTurnLocked(turn_id, .user, false);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "processing_begun", .{ .turn_id = turn_id }, "worker={x} queued={d}", .{ @intFromPtr(self), self.queued_prompts.items.len });
@@ -4752,8 +5161,8 @@ pub const WorkerRuntime = struct {
     fn pendingFeedbackText(event: WorkerEvent) ?[]const u8 {
         return switch (event) {
             .append_user_feedback => |text| text,
-            .begin_prompt => |turn| if (turn.author != .child) turn.text else null,
-            .begin_prompt_with_skill_bindings => |begin| if (begin.prompt.author != .child) begin.prompt.text else null,
+            .begin_prompt => |turn| if (!turn.author.framedBySender()) turn.text else null,
+            .begin_prompt_with_skill_bindings => |begin| if (!begin.prompt.author.framedBySender()) begin.prompt.text else null,
             else => null,
         };
     }
@@ -4887,7 +5296,8 @@ pub const WorkerRuntime = struct {
         for (self.queued_prompts.items) |queued| {
             if (comptime !runtime_profile.host.durable_sessions) return false;
             if (queued.author != .user or queued.input_id == null) return false;
-            if (queued.images.len > 0 or queued.skill_bindings.len > 0) return false;
+            const has_peer_mentions = if (comptime peer_mentions_enabled) queued.peer_mentions.len > 0 else false;
+            if (queued.images.len > 0 or queued.skill_bindings.len > 0 or has_peer_mentions) return false;
         }
         return true;
     }
@@ -5185,6 +5595,11 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         for (self.queued_prompts.items) |*prompt| {
+            if (comptime peer_mentions_enabled) {
+                if (prompt.permission_mode != snapshot.mode or snapshot.mode != .auto) {
+                    prompt.peer_user_intent_revoked = true;
+                }
+            }
             prompt.permission_mode = snapshot.mode;
         }
     }
@@ -5323,6 +5738,11 @@ pub const WorkerRuntime = struct {
             const next_grants = try types.dupePermissionGrantSlice(alloc, grants);
             types.freePermissionGrantSlice(alloc, prompt.grants);
             prompt.grants = next_grants;
+            if (comptime peer_mentions_enabled) {
+                if (prompt.permission_mode != snapshot.mode or snapshot.mode != .auto) {
+                    prompt.peer_user_intent_revoked = true;
+                }
+            }
             prompt.permission_mode = snapshot.mode;
         }
     }
@@ -6723,6 +7143,10 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     types.freePermissionGrantSlice(alloc, prompt.grants);
     freeSkillBindings(alloc, prompt.skill_bindings);
     freeSkillDisplaySpans(alloc, prompt.skill_display_spans);
+    if (comptime peer_mentions_enabled) {
+        agent_mentions.freeRefs(alloc, prompt.peer_mentions);
+        if (prompt.peer_user_intent) |intent| alloc.free(intent);
+    }
     var context_snapshot = prompt.context_snapshot;
     context_snapshot.deinit(alloc);
     for (prompt.snapshot_file_ownerships) |ownership| ownership.release();
@@ -8732,15 +9156,15 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .begin_resumed_prompt => |started| .{ .begin_resumed_prompt = started },
         .begin_continued_prompt => |started| .{ .begin_continued_prompt = started },
         .append_user_feedback => |text| .{ .append_user_feedback = try alloc.dupe(u8, text) },
-        .append_agent_message => |text| .{ .append_agent_message = try alloc.dupe(u8, text) },
+        .append_agent_message => |msg| .{ .append_agent_message = .{ .text = try alloc.dupe(u8, msg.text), .author = msg.author } },
         .assistant_presentation => |presentation| .{
             .assistant_presentation = try presentation.clone(alloc),
         },
         .notification => |notification| .{ .notification = notification },
         .question_requested => .question_requested,
-        .open_model_picker => .open_model_picker,
-        .open_google_api_key_picker => .open_google_api_key_picker,
-        .open_provider_picker => .open_provider_picker,
+        .open_model_picker => |picker| .{ .open_model_picker = picker },
+        .open_google_api_key_picker => |picker| .{ .open_google_api_key_picker = picker },
+        .open_provider_picker => |picker| .{ .open_provider_picker = picker },
         .semantic_notice => |notice| .{ .semantic_notice = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .launch_effort_settled => |settled| .{ .launch_effort_settled = try boxOrFree(alloc, settled.*, freeNothing(model_capabilities.SettledLaunchEffort)) },
         .model_call => |record| .{ .model_call = try boxOrFree(alloc, try types.dupeModelCallRecord(alloc, record.*), types.freeModelCallRecordStrings) },
@@ -8810,7 +9234,8 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .begin_prompt => |prompt| freeBox(alloc, prompt, types.freeUserTurn),
         .begin_prompt_with_skill_bindings => |begin| freeBox(alloc, begin, freeBeginPromptWithSkillBindings),
         .begin_presented_prompt, .begin_resumed_prompt, .begin_continued_prompt => {},
-        .append_user_feedback, .append_agent_message => |text| alloc.free(text),
+        .append_user_feedback => |text| alloc.free(text),
+        .append_agent_message => |msg| alloc.free(msg.text),
         .assistant_presentation => |presentation| {
             var owned = presentation;
             owned.deinit(alloc);
@@ -9846,6 +10271,83 @@ test "direct steering output allocation failure preserves feedback and cancellat
     try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .cancelled)) == .interrupt);
     runtime.deinit(alloc);
     try std.testing.expectEqual(SteeringDelivery.not_applied, receipt.state.load(.seq_cst));
+}
+
+test "takeSteeringLocked avoids double-free and leaks when alloc fails after result_alloc.dupe" {
+    const alloc = testing_allocator.no_resize;
+    const msg_id = if (comptime peer_mentions_enabled) "0123456789abcdef0123456789abcdef" else "";
+
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var runtime: WorkerRuntime = .{};
+        defer runtime.deinit(alloc);
+        try std.testing.expect(runtime.beginDirectProcessing(41));
+        {
+            var prompt = try makePrompt(alloc, "must not double-free on alloc OOM", "model");
+            errdefer freeQueuedPrompt(alloc, prompt);
+            prompt.author = .peer;
+            prompt.mail = .message;
+            prompt.peer_tainted = true;
+            if (comptime peer_mentions_enabled) {
+                @memcpy(prompt.peer_msg_id[0..msg_id.len], msg_id);
+                prompt.peer_msg_id_len = msg_id.len;
+                prompt.peer_mentions = try agent_mentions.dupeRefs(alloc, &.{.{
+                    .start = 0,
+                    .len = "@calm-fox".len,
+                    .relation = .peer,
+                    .id = "sess-peer-1",
+                    .label = "calm-fox",
+                }});
+            }
+            if (!try runtime.admitActiveSteering(alloc, prompt)) return error.TestUnexpectedResult;
+        }
+        // Index 1 fails `alloc.dupe` right after `result_alloc.dupe` (and `dupeRefs`) succeed.
+        var failing_queue = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (runtime.takeSteeringBoundaryInto(failing_queue.allocator(), std.testing.allocator, 41, .model)) |boundary| {
+            try std.testing.expect(fail_index >= 2);
+            const messages = boundary.continue_turn;
+            defer freeSteeringMessages(std.testing.allocator, messages);
+            try std.testing.expectEqual(@as(usize, 1), messages.len);
+            try std.testing.expectEqualStrings(msg_id, messages[0].peerMsgId());
+            try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+            try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
+        }
+    } else return error.TestUnexpectedResult;
+
+    var shared_fail: usize = 0;
+    while (shared_fail < 32) : (shared_fail += 1) {
+        var runtime: WorkerRuntime = .{};
+        defer runtime.deinit(alloc);
+        try std.testing.expect(runtime.beginDirectProcessing(42));
+        {
+            var prompt = try makePrompt(alloc, "shared allocator OOM sweep", "model");
+            errdefer freeQueuedPrompt(alloc, prompt);
+            if (comptime peer_mentions_enabled) {
+                prompt.peer_mentions = try agent_mentions.dupeRefs(alloc, &.{.{
+                    .start = 0,
+                    .len = "@calm-fox".len,
+                    .relation = .peer,
+                    .id = "sess-peer-2",
+                    .label = "calm-fox",
+                }});
+            }
+            if (!try runtime.admitActiveSteering(alloc, prompt)) return error.TestUnexpectedResult;
+        }
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = shared_fail });
+        if (runtime.takeSteeringBoundary(failing.allocator(), 42, .model)) |boundary| {
+            const messages = boundary.continue_turn;
+            defer freeSteeringMessages(alloc, messages);
+            try std.testing.expectEqual(@as(usize, 1), messages.len);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+        }
+    } else return error.TestUnexpectedResult;
 }
 
 test "direct steering rejects inactive cancelled and full-allocation admission without taking ownership" {
@@ -11565,7 +12067,29 @@ test "a subagent's message a boundary takes shows as the subagent's, not as the 
     const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 9, .model));
     defer freeSteeringMessages(alloc, guidance);
     try std.testing.expectEqual(types.MessageAuthor.child, guidance[0].author);
-    try std.testing.expectEqualStrings("a report", runtime.worker_events.pending()[0].append_agent_message);
+    try std.testing.expectEqualStrings("a report", runtime.worker_events.pending()[0].append_agent_message.text);
+    try std.testing.expectEqual(types.MessageAuthor.child, runtime.worker_events.pending()[0].append_agent_message.author);
+    try std.testing.expectEqualStrings("a steer", runtime.worker_events.pending()[1].append_user_feedback);
+}
+
+test "a linked session's message a boundary takes shows as the peer's card, and never previews as the user's steering" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 9;
+
+    try runtime.postMail(alloc, try makePrompt(alloc, "a peer's message", "model"));
+    runtime.queued_prompts.items[0].author = .peer;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(runtime.queued_prompts.items[0]));
+    try std.testing.expect(!WorkerRuntime.yieldsRunningTools(runtime.queued_prompts.items[0]));
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "a steer", "model"));
+    runtime.queued_prompts.items[1].delivery = .{ .active_turn = 9 };
+    const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 9, .model));
+    defer freeSteeringMessages(alloc, guidance);
+    try std.testing.expectEqual(types.MessageAuthor.peer, guidance[0].author);
+    try std.testing.expectEqualStrings("a peer's message", runtime.worker_events.pending()[0].append_agent_message.text);
+    try std.testing.expectEqual(types.MessageAuthor.peer, runtime.worker_events.pending()[0].append_agent_message.author);
     try std.testing.expectEqualStrings("a steer", runtime.worker_events.pending()[1].append_user_feedback);
 }
 
@@ -16026,6 +16550,125 @@ fn finishedTurn(answer: []const u8) types.HistoryTurn {
     } };
 }
 
+test "postMailWith rejects new mail once exit_queue_closed is set" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.exit_queue_closed = true;
+    var prompt = try makePrompt(alloc, "hi", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+    prompt.author = .peer;
+    prompt.mail = .message;
+    try std.testing.expectError(error.WorkerStopped, runtime.postMail(alloc, prompt));
+}
+
+test "exit_queue_closed rejects admission and take paths" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(1));
+    runtime.exit_queue_closed = true;
+
+    try std.testing.expect(runtime.interactiveAdmissionSnapshot() == .stopped);
+    const steer = try makePrompt(alloc, "steer", "model");
+    defer freeQueuedPrompt(alloc, steer);
+    try std.testing.expect(!try runtime.admitActiveSteering(alloc, steer));
+
+    runtime.finishProcessing();
+    try std.testing.expect(!runtime.beginDirectProcessing(2));
+    const prompt = try makePrompt(alloc, "hi", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+    try std.testing.expectError(error.WorkerStopped, runtime.admitInteractivePrompt(alloc, prompt));
+    try std.testing.expectError(error.WorkerStopped, enqueueTestCompaction(alloc, &runtime, 3));
+
+    var queued: WorkerRuntime = .{};
+    defer queued.deinit(alloc);
+    try enqueueTestCompaction(alloc, &queued, 4);
+    queued.exit_queue_closed = true;
+    queued.worker_mutex.lockUncancelable(io_mod.getIo());
+    defer queued.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expect((try queued.takeNextWorkLocked(alloc)) == null);
+}
+
+test "pushEvent stamps picker events with peer turn origin under worker_mutex" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    runtime.worker_processing = true;
+    runtime.beginActiveTurnLocked(7, .peer, true);
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    try runtime.pushEvent(alloc, .{ .open_model_picker = .{} });
+    try runtime.pushEvent(alloc, .{ .open_google_api_key_picker = .{} });
+    try runtime.pushEvent(alloc, .{ .open_provider_picker = .{} });
+    runtime.finishProcessing();
+
+    try std.testing.expect(runtime.beginDirectProcessing(8));
+    try runtime.pushEvent(alloc, .{ .open_model_picker = .{} });
+    runtime.finishProcessing();
+
+    var events = runtime.takeEvents();
+    defer {
+        for (events.items) |event| freeWorkerEvent(alloc, event);
+        events.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 4), events.items.len);
+    try std.testing.expect(events.items[0].open_model_picker.from_peer);
+    try std.testing.expect(events.items[1].open_google_api_key_picker.from_peer);
+    try std.testing.expect(events.items[2].open_provider_picker.from_peer);
+    try std.testing.expect(!events.items[3].open_model_picker.from_peer);
+}
+
+test "activeTurnIsPeerLocked covers peer-tainted child, parent, and mid-turn steered turns" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.recovery_sign_in_waiting.store(true, .seq_cst);
+
+    for ([_]MessageAuthor{ .child, .parent }, 0..) |author, idx| {
+        const turn_id: u64 = 10 + @as(u64, idx);
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(turn_id, author, true);
+        runtime.worker_mutex.unlock(io_mod.getIo());
+        try std.testing.expect(!runtime.recoverySignInWaitingForUser());
+        try runtime.pushEvent(alloc, .{ .open_model_picker = .{} });
+        runtime.finishProcessing();
+    }
+
+    // Clean user turn starts unlocked, then locks after absorbing a peer-tainted steer.
+    try std.testing.expect(runtime.beginDirectProcessing(20));
+    try std.testing.expect(runtime.recoverySignInWaitingForUser());
+    try runtime.pushEvent(alloc, .{ .open_provider_picker = .{} });
+    {
+        var steer = try makePrompt(alloc, "tainted child steer", "model");
+        errdefer freeQueuedPrompt(alloc, steer);
+        steer.author = .child;
+        steer.peer_tainted = true;
+        if (!try runtime.admitActiveSteering(alloc, steer)) return error.TestUnexpectedResult;
+    }
+    const boundary = try runtime.takeSteeringBoundary(alloc, 20, .model);
+    freeSteeringMessages(alloc, boundary.continue_turn);
+    try std.testing.expect(!runtime.recoverySignInWaitingForUser());
+    try runtime.pushEvent(alloc, .{ .open_google_api_key_picker = .{} });
+    runtime.finishProcessing();
+
+    // A subsequent clean turn is unlocked again.
+    try std.testing.expect(runtime.beginDirectProcessing(21));
+    try std.testing.expect(runtime.recoverySignInWaitingForUser());
+    runtime.finishProcessing();
+
+    var events = runtime.takeEvents();
+    defer freeEventList(alloc, &events);
+    try std.testing.expectEqual(@as(usize, 5), events.items.len);
+    try std.testing.expect(events.items[0].open_model_picker.from_peer);
+    try std.testing.expect(events.items[1].open_model_picker.from_peer);
+    try std.testing.expect(!events.items[2].open_provider_picker.from_peer);
+    try std.testing.expectEqual(MessageAuthor.child, events.items[3].append_agent_message.author);
+    try std.testing.expect(events.items[4].open_google_api_key_picker.from_peer);
+}
+
 /// Mail posted after the worker finished a turn that the loop has not committed:
 /// the history it brings is the one the loop had then, without that turn.
 fn postMailWithEarlierHistory(alloc: std.mem.Allocator, runtime: *WorkerRuntime, text: []const u8, mail: agent_frame.MailKind) !void {
@@ -17432,6 +18075,436 @@ test "a later turn began after an earlier turn, and after no turn never" {
     // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
     try std.testing.expect(!worker.laterTurnBegan(0));
     worker.finishProcessing();
+}
+
+test "tryReservePeerMessage defers on closed, held, switching, restarting, failed, and cancelled workers" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Gate = enum {
+        turn_start_held,
+        exit_queue_closed,
+        worker_stop_requested,
+        worker_cancel_requested,
+        session_transition_held,
+        parent_switch_held,
+        restarting,
+        finalization_failure,
+    };
+    const gates = [_]Gate{
+        .turn_start_held,
+        .exit_queue_closed,
+        .worker_stop_requested,
+        .worker_cancel_requested,
+        .session_transition_held,
+        .parent_switch_held,
+        .restarting,
+        .finalization_failure,
+    };
+    for (gates) |gate| {
+        var runtime: WorkerRuntime = .{};
+        var phase: RestartPhase = .{};
+        defer runtime.deinit(alloc);
+        switch (gate) {
+            .turn_start_held => runtime.turn_start_held = true,
+            .exit_queue_closed => runtime.exit_queue_closed = true,
+            .worker_stop_requested => runtime.worker_stop_requested = true,
+            .worker_cancel_requested => runtime.worker_cancel_requested.store(true, .seq_cst),
+            .session_transition_held => runtime.session_transition_held = true,
+            .parent_switch_held => runtime.parent_switch_held = true,
+            .restarting => askRestartForTest(&runtime, &phase),
+            .finalization_failure => runtime.finalization_failure = .{ .turn_id = 1, .outcome = .failed },
+        }
+        try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.deferred, runtime.tryReservePeerMessage());
+        try std.testing.expectEqual(@as(usize, 0), runtime.reserved_peer_messages);
+        try std.testing.expectEqual(@as(usize, 0), runtime.reserved_agent_messages);
+    }
+}
+
+test "tryReservePeerMessage caps peers at max_queued_peer_messages and reserves remaining slots for subagents" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    for (0..WorkerRuntime.max_queued_peer_messages) |_| {
+        try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+    }
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.queue_full, runtime.tryReservePeerMessage());
+    try std.testing.expectEqual(WorkerRuntime.max_queued_peer_messages, runtime.reserved_peer_messages);
+    try std.testing.expectEqual(WorkerRuntime.max_queued_peer_messages, runtime.reserved_agent_messages);
+
+    const remaining = agent_frame.queue_cap - WorkerRuntime.max_queued_peer_messages;
+    try std.testing.expect(remaining >= 32);
+    for (0..remaining) |_| {
+        try std.testing.expect(runtime.reserveAgentMessage());
+    }
+    try std.testing.expect(!runtime.reserveAgentMessage());
+
+    var shared: WorkerRuntime = .{};
+    defer shared.deinit(alloc);
+    for (0..agent_frame.queue_cap - 1) |_| try std.testing.expect(shared.reserveAgentMessage());
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, shared.tryReservePeerMessage());
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.queue_full, shared.tryReservePeerMessage());
+}
+
+test "tryReserveAgentMessage distinguishes closed admission from queue_full" {
+    const alloc = std.testing.allocator;
+    var exiting: WorkerRuntime = .{};
+    defer exiting.deinit(alloc);
+    try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.reserved, exiting.tryReserveAgentMessage());
+    exiting.closeQueueForExitDecision();
+    try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.closed, exiting.tryReserveAgentMessage());
+    try std.testing.expect(!exiting.reserveAgentMessage());
+    try std.testing.expect(exiting.closedForAdmission());
+
+    var stopping: WorkerRuntime = .{};
+    defer stopping.deinit(alloc);
+    stopping.requestShutdown();
+    try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.closed, stopping.tryReserveAgentMessage());
+    try std.testing.expect(!stopping.reserveAgentMessage());
+
+    var full: WorkerRuntime = .{};
+    defer full.deinit(alloc);
+    for (0..agent_frame.queue_cap) |_| {
+        try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.reserved, full.tryReserveAgentMessage());
+    }
+    try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.queue_full, full.tryReserveAgentMessage());
+    try std.testing.expect(!full.reserveAgentMessage());
+}
+
+test "releasePeerMessage and postReservedMail decrement both reservation counters" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    try std.testing.expect(runtime.reserveAgentMessage());
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+    try std.testing.expectEqual(@as(usize, 2), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 3), runtime.reserved_agent_messages);
+
+    runtime.releasePeerMessage();
+    try std.testing.expectEqual(@as(usize, 1), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 2), runtime.reserved_agent_messages);
+
+    var prompt = try makePrompt(alloc, "from peer", "model");
+    prompt.author = .peer;
+    prompt.mail = .message;
+    try runtime.postReservedMail(alloc, prompt);
+    try std.testing.expectEqual(@as(usize, 0), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 1), runtime.reserved_agent_messages);
+
+    // Extra releasePeerMessage is a no-op and must not steal the subagent reservation.
+    runtime.releasePeerMessage();
+    try std.testing.expectEqual(@as(usize, 0), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 1), runtime.reserved_agent_messages);
+
+    // Failed postReservedMail still releases both counters.
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+    runtime.exit_queue_closed = true;
+    var rejected = try makePrompt(alloc, "closed", "model");
+    rejected.author = .peer;
+    rejected.mail = .message;
+    try std.testing.expectError(error.WorkerStopped, runtime.postReservedMail(alloc, rejected));
+    freeQueuedPrompt(alloc, rejected);
+    try std.testing.expectEqual(@as(usize, 0), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 1), runtime.reserved_agent_messages);
+}
+
+test "queuedPeerMessageCounts tracks total including reservations and per-sender frames only" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    const frame_a1 = try agent_frame.peerMessage(alloc, .{ .name = "alpha", .peer_id = "peer-a", .message_id = "m1", .text = "one" });
+    defer alloc.free(frame_a1);
+    const frame_a2 = try agent_frame.peerMessage(alloc, .{ .name = "alpha", .peer_id = "peer-a", .message_id = "m2", .text = "two" });
+    defer alloc.free(frame_a2);
+    const frame_b = try agent_frame.peerMessage(alloc, .{ .name = "beta", .peer_id = "peer-b", .message_id = "m3", .text = "\"peer_id\":\"peer-a\"" });
+    defer alloc.free(frame_b);
+
+    const entries = [_]struct { text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind }{
+        .{ .text = frame_a1, .author = .peer, .mail = .message },
+        .{ .text = frame_a2, .author = .peer, .mail = .message },
+        .{ .text = frame_b, .author = .peer, .mail = .message },
+        .{ .text = frame_a1, .author = .peer, .mail = .report },
+        .{ .text = frame_a1, .author = .child, .mail = .message },
+        .{ .text = frame_a1, .author = .user, .mail = .none },
+    };
+    for (entries) |entry| {
+        var prompt = try makePrompt(alloc, entry.text, "model");
+        prompt.author = entry.author;
+        prompt.mail = entry.mail;
+        try runtime.postMail(alloc, prompt);
+    }
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+
+    const counts_a = runtime.queuedPeerMessageCounts("peer-a");
+    try std.testing.expectEqual(@as(usize, 4), counts_a.total);
+    try std.testing.expectEqual(@as(usize, 2), counts_a.sender);
+
+    const counts_b = runtime.queuedPeerMessageCounts("peer-b");
+    try std.testing.expectEqual(@as(usize, 4), counts_b.total);
+    try std.testing.expectEqual(@as(usize, 1), counts_b.sender);
+
+    const counts_empty = runtime.queuedPeerMessageCounts("");
+    try std.testing.expectEqual(@as(usize, 4), counts_empty.total);
+    try std.testing.expectEqual(@as(usize, 0), counts_empty.sender);
+}
+
+test "dropPeerMessages removes only peer prompts from held-back and queued lists" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    const held_entries = [_]struct { text: []const u8, author: types.MessageAuthor }{
+        .{ .text = "held peer", .author = .peer },
+        .{ .text = "held child", .author = .child },
+        .{ .text = "held parent", .author = .parent },
+    };
+    for (held_entries) |entry| {
+        var prompt = try makePrompt(alloc, entry.text, "model");
+        errdefer freeQueuedPrompt(alloc, prompt);
+        prompt.author = entry.author;
+        try runtime.held_back_feedback.append(alloc, prompt);
+    }
+
+    const queued_entries = [_]struct { text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind }{
+        .{ .text = "queued peer msg", .author = .peer, .mail = .message },
+        .{ .text = "queued child msg", .author = .child, .mail = .message },
+        .{ .text = "queued user", .author = .user, .mail = .none },
+        .{ .text = "queued peer steer", .author = .peer, .mail = .none },
+    };
+    for (queued_entries) |entry| {
+        var prompt = try makePrompt(alloc, entry.text, "model");
+        prompt.author = entry.author;
+        prompt.mail = entry.mail;
+        try runtime.postMail(alloc, prompt);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), runtime.dropPeerMessages(alloc));
+    try std.testing.expectEqual(@as(usize, 2), runtime.held_back_feedback.items.len);
+    try std.testing.expectEqualStrings("held child", runtime.held_back_feedback.items[0].prompt);
+    try std.testing.expectEqualStrings("held parent", runtime.held_back_feedback.items[1].prompt);
+    try std.testing.expectEqual(@as(usize, 2), runtime.queued_prompts.items.len);
+    try std.testing.expectEqualStrings("queued child msg", runtime.queued_prompts.items[0].prompt);
+    try std.testing.expectEqualStrings("queued user", runtime.queued_prompts.items[1].prompt);
+
+    var peer_only: WorkerRuntime = .{};
+    defer peer_only.deinit(alloc);
+    var with_history = try makePromptWithHistory(alloc, "only peer", "earlier");
+    with_history.author = .peer;
+    with_history.mail = .message;
+    try peer_only.postMail(alloc, with_history);
+    try std.testing.expectEqual(@as(usize, 1), peer_only.queued_history.len);
+    try std.testing.expectEqual(@as(usize, 1), peer_only.dropPeerMessages(alloc));
+    try std.testing.expectEqual(@as(usize, 0), peer_only.queued_history.len);
+}
+
+test "dropPeerMessagesCollecting records dropped peer message ids and flags overflow" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    const setId = struct {
+        fn apply(prompt: *QueuedPrompt, id: []const u8) void {
+            prompt.peer_msg_id_len = @intCast(id.len);
+            @memcpy(prompt.peer_msg_id[0..id.len], id);
+        }
+    }.apply;
+
+    var held = try makePrompt(alloc, "held peer", "model");
+    errdefer freeQueuedPrompt(alloc, held);
+    held.author = .peer;
+    setId(&held, "id-held-1");
+    try runtime.held_back_feedback.append(alloc, held);
+
+    var queued_no_id = try makePrompt(alloc, "queued no id", "model");
+    queued_no_id.author = .peer;
+    try runtime.postMail(alloc, queued_no_id);
+
+    var queued_child = try makePrompt(alloc, "queued child", "model");
+    queued_child.author = .child;
+    setId(&queued_child, "id-child");
+    try runtime.postMail(alloc, queued_child);
+
+    var queued = try makePrompt(alloc, "queued peer", "model");
+    queued.author = .peer;
+    queued.mail = .message;
+    setId(&queued, "id-queued-2");
+    try runtime.postMail(alloc, queued);
+
+    var out: [2]WorkerRuntime.DroppedPeerId = undefined;
+    const res = runtime.dropPeerMessagesCollecting(alloc, &out);
+    try std.testing.expectEqual(@as(usize, 3), res.dropped);
+    try std.testing.expectEqual(@as(usize, 2), res.ids_len);
+    try std.testing.expect(!res.overflow);
+    try std.testing.expectEqualStrings("id-held-1", out[0].slice());
+    try std.testing.expectEqualStrings("id-queued-2", out[1].slice());
+    try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items.len);
+
+    var p1 = try makePrompt(alloc, "p1", "model");
+    p1.author = .peer;
+    setId(&p1, "m1");
+    try runtime.postMail(alloc, p1);
+    var p2 = try makePrompt(alloc, "p2", "model");
+    p2.author = .peer;
+    setId(&p2, "m2");
+    try runtime.postMail(alloc, p2);
+
+    var small: [1]WorkerRuntime.DroppedPeerId = undefined;
+    const overflowed = runtime.dropPeerMessagesCollecting(alloc, &small);
+    try std.testing.expectEqual(@as(usize, 2), overflowed.dropped);
+    try std.testing.expectEqual(@as(usize, 1), overflowed.ids_len);
+    try std.testing.expect(overflowed.overflow);
+    try std.testing.expectEqualStrings("m1", small[0].slice());
+}
+
+test "hasPeerActivity tracks reservations, active peer and tainted turns, and queued or held peer prompts" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    if (comptime peer_mentions_enabled) {
+        try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+        try std.testing.expect(runtime.hasPeerActivity());
+        runtime.releasePeerMessage();
+        try std.testing.expect(!runtime.hasPeerActivity());
+    }
+
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    runtime.worker_processing = true;
+    runtime.beginActiveTurnLocked(1, .peer, false);
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expect(runtime.hasPeerActivity());
+    runtime.finishProcessing();
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    runtime.worker_processing = true;
+    runtime.beginActiveTurnLocked(2, .user, true);
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expect(runtime.hasPeerActivity());
+    runtime.finishProcessing();
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    try std.testing.expect(runtime.beginDirectProcessing(3));
+    try std.testing.expect(!runtime.hasPeerActivity());
+    runtime.finishProcessing();
+
+    var child = try makePrompt(alloc, "child", "model");
+    child.author = .child;
+    child.mail = .message;
+    try runtime.postMail(alloc, child);
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    var peer = try makePrompt(alloc, "peer", "model");
+    peer.author = .peer;
+    peer.mail = .message;
+    try runtime.postMail(alloc, peer);
+    try std.testing.expect(runtime.hasPeerActivity());
+    try std.testing.expectEqual(@as(usize, 1), runtime.dropPeerMessages(alloc));
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    {
+        var held = try makePrompt(alloc, "held peer", "model");
+        errdefer freeQueuedPrompt(alloc, held);
+        held.author = .peer;
+        try runtime.held_back_feedback.append(alloc, held);
+    }
+    try std.testing.expect(runtime.hasPeerActivity());
+    try std.testing.expectEqual(@as(usize, 1), runtime.dropPeerMessages(alloc));
+    try std.testing.expect(!runtime.hasPeerActivity());
+}
+
+test "peer mentions ride with mid-turn steering and block restart-survival like skill bindings" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(52));
+
+    {
+        var prompt = try makePrompt(alloc, "check @calm-fox", "model");
+        errdefer freeQueuedPrompt(alloc, prompt);
+        prompt.peer_mentions = try agent_mentions.dupeRefs(alloc, &.{.{
+            .start = 6,
+            .len = "@calm-fox".len,
+            .relation = .peer,
+            .id = "sess-peer-1",
+            .label = "calm-fox",
+        }});
+        try runtime.admitInteractivePrompt(alloc, prompt);
+    }
+
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    const boundary = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 52, .model);
+    try std.testing.expect(boundary == .continue_turn);
+    try std.testing.expectEqual(@as(usize, 1), boundary.continue_turn[0].peer_mentions.len);
+    try std.testing.expectEqualStrings("sess-peer-1", boundary.continue_turn[0].peer_mentions[0].id);
+    runtime.finishProcessing();
+
+    {
+        var queued = try makePrompt(alloc, "ask @calm-fox", "model");
+        errdefer freeQueuedPrompt(alloc, queued);
+        queued.input_id = 9;
+        queued.peer_mentions = try agent_mentions.dupeRefs(alloc, &.{.{
+            .start = 4,
+            .len = "@calm-fox".len,
+            .relation = .peer,
+            .id = "sess-peer-1",
+            .label = "calm-fox",
+        }});
+        try runtime.enqueuePrompt(alloc, queued);
+    }
+    try std.testing.expect(!runtime.queuedWorkSurvivesRestart());
+}
+
+test "syncQueuedPromptPermissionSnapshot revokes peer_user_intent permanently on mode leave" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const intent = "review the diff";
+
+    {
+        var runtime: WorkerRuntime = .{};
+        defer runtime.deinit(alloc);
+        var prompt = try makePrompt(alloc, "from peer", "model");
+        errdefer freeQueuedPrompt(alloc, prompt);
+        prompt.author = .peer;
+        prompt.permission_mode = .auto;
+        prompt.peer_user_intent = try alloc.dupe(u8, intent);
+        try runtime.postMail(alloc, prompt);
+
+        runtime.syncQueuedPromptPermissionSnapshot(.{ .mode = .auto });
+        try std.testing.expect(!runtime.queued_prompts.items[0].peer_user_intent_revoked);
+        try std.testing.expectEqualStrings(intent, runtime.queued_prompts.items[0].peerUserIntent());
+    }
+
+    for ([_]types.PermissionMode{ .ask, .yolo }) |next_mode| {
+        var runtime: WorkerRuntime = .{};
+        defer runtime.deinit(alloc);
+        var prompt = try makePrompt(alloc, "from peer", "model");
+        errdefer freeQueuedPrompt(alloc, prompt);
+        prompt.author = .peer;
+        prompt.permission_mode = .auto;
+        prompt.peer_user_intent = try alloc.dupe(u8, intent);
+        try runtime.postMail(alloc, prompt);
+
+        runtime.syncQueuedPromptPermissionSnapshot(.{ .mode = next_mode });
+        try std.testing.expectEqual(next_mode, runtime.queued_prompts.items[0].permission_mode);
+        try std.testing.expect(runtime.queued_prompts.items[0].peer_user_intent_revoked);
+        try std.testing.expectEqualStrings("", runtime.queued_prompts.items[0].peerUserIntent());
+
+        runtime.syncQueuedPromptPermissionSnapshot(.{ .mode = .auto });
+        try std.testing.expectEqual(types.PermissionMode.auto, runtime.queued_prompts.items[0].permission_mode);
+        try std.testing.expect(runtime.queued_prompts.items[0].peer_user_intent_revoked);
+        try std.testing.expectEqualStrings("", runtime.queued_prompts.items[0].peerUserIntent());
+    }
 }
 
 test "takeQueuedPromptForTurn absorbs matching continuations up to caps and demotes unconsumed ones on finish" {

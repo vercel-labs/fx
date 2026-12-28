@@ -83,6 +83,9 @@ pub const ActiveWork = struct {
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
+    /// True when started from a peer-tainted parent turn; prevents child mode
+    /// escalation past `inherited` and auto-continuation on restart.
+    peer_tainted: bool = false,
     permission_mode: types.PermissionMode = .yolo,
     created_at_ms: i64,
     /// Who started the work: its parent's message, or a turn the user typed
@@ -120,6 +123,7 @@ pub const ActiveWork = struct {
             .root_user_intent_context = context,
             .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
             .root_user_evidence_complete = self.root_user_evidence_complete,
+            .peer_tainted = self.peer_tainted,
             .permission_mode = self.permission_mode,
             .created_at_ms = self.created_at_ms,
             .started_by = self.started_by,
@@ -154,6 +158,7 @@ pub const ActiveWork = struct {
             .root_user_intent_context = root_context,
             .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
             .root_user_evidence_complete = self.root_user_evidence_complete,
+            .peer_tainted = self.peer_tainted,
             .created_at_ms = self.created_at_ms,
         };
     }
@@ -168,6 +173,7 @@ pub const Admission = struct {
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
+    peer_tainted: bool = false,
 
     fn deinit(self: *Admission, alloc: Allocator) void {
         if (self.root_user_intent_context.len > 0) alloc.free(self.root_user_intent_context);
@@ -184,6 +190,7 @@ pub const Admission = struct {
             .root_user_intent_context = context,
             .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
             .root_user_evidence_complete = self.root_user_evidence_complete,
+            .peer_tainted = self.peer_tainted,
         };
     }
 };
@@ -233,6 +240,10 @@ pub const Child = struct {
     /// since such a line names no permission mode, and a continuation must
     /// not run under a guessed one. Owned.
     last_admission: ?Admission = null,
+    /// Whether the last work on this child was started from a peer-tainted
+    /// turn. Kept alongside `last_admission` so taint survives when
+    /// `workMembers` omits `permission_mode` and after in-process finishes.
+    last_peer_tainted: bool = false,
 
     pub fn deinit(self: *Child, alloc: Allocator) void {
         alloc.free(self.id);
@@ -288,7 +299,16 @@ pub const Child = struct {
             .report_rule = self.report_rule,
             .logged_rule = self.logged_rule,
             .last_admission = last_admission,
+            .last_peer_tainted = self.last_peer_tainted,
         };
+    }
+
+    pub fn lastPeerTainted(self: Child) bool {
+        return self.last_peer_tainted or (self.last_admission != null and self.last_admission.?.peer_tainted);
+    }
+
+    pub fn isPeerTainted(self: Child) bool {
+        return if (self.active) |work| work.peer_tainted else self.lastPeerTainted();
     }
 
     pub fn agentName(self: Child) ?[]const u8 {
@@ -560,6 +580,8 @@ pub const Registry = struct {
         child.last_failure = failure;
         child.last_report_owed = report_owed;
         child.last_end = if (report_owed) end else .{};
+        child.last_peer_tainted = active.peer_tainted;
+        if (child.last_admission) |*admission| admission.peer_tainted = active.peer_tainted;
         child.active.?.deinit(alloc);
         child.active = null;
         child.phase = switch (child.kind) {
@@ -579,6 +601,8 @@ pub const Registry = struct {
                 child.last_request_fingerprint = active.request_fingerprint;
                 child.last_outcome = .interrupted;
                 child.last_failure = null;
+                child.last_peer_tainted = active.peer_tainted;
+                if (child.last_admission) |*admission| admission.peer_tainted = active.peer_tainted;
                 child.active.?.deinit(alloc);
                 child.active = null;
             }
@@ -636,6 +660,13 @@ pub const Store = struct {
     /// and its save.
     pub fn setRunningReportRule(self: Store, child_id: []const u8, rule: reports.Rule) !bool {
         return self.children.setRunningReportRule(child_id, rule);
+    }
+
+    /// Marks child `child_id`'s currently active work peer-tainted without
+    /// writing a log line (`V2Children.markRunningPeerTainted`). Hold the lock,
+    /// as for a load and its save.
+    pub fn markRunningPeerTainted(self: Store, child_id: []const u8, expected_work_id: ?[]const u8) !bool {
+        return self.children.markRunningPeerTainted(child_id, expected_work_id);
     }
 
     /// Closes idle child `child_id` for good under work id `work_id`, as
@@ -795,6 +826,26 @@ pub const V2Children = struct {
         const child = current.findById(child_id) orelse return error.InvalidState;
         if (child.active == null) return false;
         try current.setReportRule(child_id, rule);
+        self.changed.broadcast(io_mod.getIo());
+        return true;
+    }
+
+    /// Marks child `child_id`'s currently active work peer-tainted in this copy
+    /// without writing a log line, matching `setRunningReportRule`: the work's
+    /// finish persists the taint (`planLines`). When `expected_work_id` is
+    /// given, updates only that work so a late signal cannot taint a newer one.
+    /// Allocates nothing once the registry is loaded. Hold the lock, as for a
+    /// load and its save.
+    fn markRunningPeerTainted(self: *V2Children, child_id: []const u8, expected_work_id: ?[]const u8) !bool {
+        self.state.lockUncancelable(io_mod.getIo());
+        defer self.state.unlock(io_mod.getIo());
+        const current = try self.currentLocked();
+        const child = current.findById(child_id) orelse return false;
+        const active = &(child.active orelse return false);
+        if (expected_work_id) |work_id| if (!std.mem.eql(u8, active.id, work_id)) return false;
+        if (active.peer_tainted) return true;
+        active.peer_tainted = true;
+        current.generation +|= 1;
         self.changed.broadcast(io_mod.getIo());
         return true;
     }
@@ -990,6 +1041,7 @@ const SpawnData = struct {
     root_user_intent_context: ?[]const u8 = null,
     root_user_messages: ?[]const []const u8 = null,
     root_user_evidence_complete: ?bool = null,
+    peer_tainted: ?bool = null,
 };
 
 /// A spawn line's data. `rule` is null only for a converted v1 session,
@@ -1041,7 +1093,8 @@ const AdmissionPart = enum { whole, without_root_requests, replaces_only };
 fn workMembers(arena: Allocator, work: ?ActiveWork, part: AdmissionPart) ![]const u8 {
     const saved = work orelse return "{}";
     const replaces = nonEmptyText(saved.replaces);
-    if (part == .replaces_only) return stringifyOmittingNulls(arena, .{ .replaces = replaces });
+    const peer_tainted: ?bool = if (saved.peer_tainted) true else null;
+    if (part == .replaces_only or saved.peer_tainted) return stringifyOmittingNulls(arena, .{ .replaces = replaces, .peer_tainted = peer_tainted });
     const whole = part == .whole;
     return stringifyOmittingNulls(arena, .{
         .replaces = replaces,
@@ -1275,6 +1328,20 @@ pub fn spawnReplaces(data: ?[]const u8, work_id: []const u8) bool {
     return std.mem.eql(u8, replaces, work_id);
 }
 
+/// Whether a `child_spawned` line's data marks the work peer-tainted.
+pub fn spawnPeerTainted(data: ?[]const u8) bool {
+    const bytes = data orelse return false;
+    var buf: ChildDataBuffer = undefined;
+    const Wire = struct { peer_tainted: ?bool = null };
+    const wire = parseChildData(Wire, .string_or_bytes, &buf, bytes) orelse return false;
+    return wire.peer_tainted orelse false;
+}
+
+/// Whether a `child_finished` line's data marks the finished work peer-tainted.
+pub fn finishPeerTainted(data: ?[]const u8) bool {
+    return spawnPeerTainted(data);
+}
+
 /// A `child_finished` line's `report` flag: true when its work owes a
 /// report, false when the line says it owes none, and null when the line
 /// carries no fx data, as a finish the manager's crash repair writes.
@@ -1337,6 +1404,9 @@ const FinishData = struct {
     /// the work ran, so its spawn line holds another (`planLines`). Older fx
     /// ignores it and reads the spawn's rule.
     rule: ?json_decode.Text = null,
+    /// True when the finished work was peer-tainted (including taint acquired
+    /// mid-turn after a clean spawn). Omitted when false; older fx ignores it.
+    peer_tainted: ?bool = null,
 };
 
 /// Pure: whether folded child `entry`'s newest line closed it for good.
@@ -1522,8 +1592,9 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
     // fold keeps, so its rule is older than the open work's spawn.
     const finished_rule: ?reports.Rule = if (entry.open) null else finishRule(entry.finish_data);
     const rule: ?json_decode.Text = if (finished_rule) |value| .{ .text = @tagName(value) } else null;
+    const finished_tainted = !entry.open and finishPeerTainted(entry.finish_data);
     // An allocating writer fails only when it cannot grow.
-    std.json.Stringify.value(FinishData{ .failure = failure, .report = false, .rule = rule }, .{ .emit_null_optional_fields = false }, &data.writer) catch return error.OutOfMemory;
+    std.json.Stringify.value(FinishData{ .failure = failure, .report = false, .rule = rule, .peer_tainted = if (finished_tainted) true else null }, .{ .emit_null_optional_fields = false }, &data.writer) catch return error.OutOfMemory;
     return .{
         .id = entry.id,
         .work_id = entry.work_id,
@@ -1537,8 +1608,8 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
 /// it. A finish with no data that ended interrupted or lost reads as crash
 /// repair's, which owes the report (`finishOwed`), so such a finish that
 /// owes nothing says so.
-fn finishLineData(arena: Allocator, outcome: session_adapter.ChildOutcome, failure: ?[]const u8, report_owed: bool, end: EndFacts, rule: ?reports.Rule) Allocator.Error!?[]const u8 {
-    if (try finishData(arena, failure, report_owed, end, rule)) |data| return data;
+fn finishLineData(arena: Allocator, outcome: session_adapter.ChildOutcome, failure: ?[]const u8, report_owed: bool, end: EndFacts, rule: ?reports.Rule, peer_tainted: bool) Allocator.Error!?[]const u8 {
+    if (try finishDataWithTaint(arena, failure, report_owed, end, rule, peer_tainted)) |data| return data;
     if (outcome != .interrupted and outcome != .lost) return null;
     return try arena.dupe(u8, "{\"report\":false}");
 }
@@ -1548,7 +1619,11 @@ fn finishLineData(arena: Allocator, outcome: session_adapter.ChildOutcome, failu
 /// when it has none of them, so a finish that owes nothing is written as
 /// before.
 fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: EndFacts, rule: ?reports.Rule) Allocator.Error!?[]const u8 {
-    if (failure == null and !report_owed and rule == null) return null;
+    return finishDataWithTaint(arena, failure, report_owed, end, rule, false);
+}
+
+fn finishDataWithTaint(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: EndFacts, rule: ?reports.Rule, peer_tainted: bool) Allocator.Error!?[]const u8 {
+    if (failure == null and !report_owed and rule == null and !peer_tainted) return null;
     var out: std.Io.Writer.Allocating = .init(arena);
     // An allocating writer fails only when it cannot grow.
     std.json.Stringify.value(
@@ -1560,6 +1635,7 @@ fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: En
             .unrun = if (report_owed) end.unrun_messages else null,
             .recovered = if (report_owed and end.recovered_from_retry) true else null,
             .rule = if (rule) |value| .{ .text = @tagName(value) } else null,
+            .peer_tainted = if (peer_tainted) true else null,
         },
         .{ .emit_null_optional_fields = false },
         &out.writer,
@@ -1798,7 +1874,7 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
     const fingerprint: [64]u8 = @splat('0');
     const work: ActiveWork = .{ .id = @constCast("w"), .message = @constCast(""), .created_at_ms = 0, .replaces = replaces };
     const spawn = try spawnData(arena, name, &fingerprint, null, rule, started_by, null, null, work);
-    const finish = if (outcome) |ended| try finishLineData(arena, ended, failure, owed, end, finish_rule) else try finishData(arena, failure, owed, end, finish_rule);
+    const finish = if (outcome) |ended| try finishLineData(arena, ended, failure, owed, end, finish_rule, false) else try finishData(arena, failure, owed, end, finish_rule);
     const entry: session_adapter.Child = .{
         .id = @constCast("c"),
         .work_id = @constCast("w"),
@@ -2688,8 +2764,12 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
     errdefer if (purpose) |text| alloc.free(text);
     const started_with = try savedStartedWith(alloc, sa, entry, profile);
     errdefer if (started_with) |started| started_with_mod.free(alloc, started);
-    const last_admission = try savedAdmission(alloc, entry.id, spawn);
+    const last_peer_tainted = (spawn.peer_tainted orelse false) or finishPeerTainted(entry.finish_data);
+    var last_admission = try savedAdmission(alloc, entry.id, spawn);
     errdefer if (last_admission) |*admission| admission.deinit(alloc);
+    if (last_peer_tainted) if (last_admission) |*admission| {
+        admission.peer_tainted = true;
+    };
     // A finish names the rule only when a message changed it while its work
     // ran, so that rule is newer than the spawn's.
     const spawn_rule: reports.Rule = if (textOf(spawn.report)) |name| std.meta.stringToEnum(reports.Rule, name) orelse .final else .final;
@@ -2701,6 +2781,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .started_with = started_with,
         .purpose = purpose,
         .last_admission = last_admission,
+        .last_peer_tainted = last_peer_tainted,
         .phase = switch (last_outcome) {
             .interrupted, .lost => .interrupted,
             .completed, .failed, .cancelled => switch (kind) {
@@ -2756,6 +2837,7 @@ fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Ad
         .root_user_intent_context = context,
         .root_user_messages = copies,
         .root_user_evidence_complete = spawn.root_user_evidence_complete orelse false,
+        .peer_tainted = spawn.peer_tainted orelse false,
     };
 }
 
@@ -2783,7 +2865,7 @@ fn planLines(arena: Allocator, old: Registry, next: Registry) ![]session_adapter
                         // The rule goes on the line only when a message changed
                         // it while the work ran, so the log holds the newest one
                         // (`tests/tla/subagent/SteerQueue.tla` IdleRuleLogged).
-                        .data = try finishLineData(arena, outcome, if (after.last_failure) |failure| failure.view() else null, after.last_report_owed, after.last_end, if (after.report_rule != after.logged_rule) after.report_rule else null),
+                        .data = try finishLineData(arena, outcome, if (after.last_failure) |failure| failure.view() else null, after.last_report_owed, after.last_end, if (after.report_rule != after.logged_rule) after.report_rule else null, after.last_peer_tainted),
                     },
                 });
             }
@@ -3501,6 +3583,69 @@ test "a v2 registry change writes only the child lines it implies (D22)" {
     try lost.finish(alloc, named, "work-3", .completed, null);
     lost.children[1].last_outcome = .lost;
     try std.testing.expectError(error.InvalidState, planLines(a, old, lost));
+}
+
+test "markRunningPeerTainted persists on finish without altering clean finishes or a later clean work" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parent: TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    const child_id = "01J00000000000000000000009";
+    {
+        var registry = try Registry.init(alloc, parent.parent.id());
+        defer registry.deinit(alloc);
+        var first = try testWork(alloc, "work-1", 0xab);
+        defer first.deinit(alloc);
+        try registry.appendPersistent(alloc, child_id, "reviewer", "", first);
+        try store.save(alloc, registry);
+    }
+    // Mismatched work id does not promote.
+    {
+        var lock = store.acquireLock();
+        defer lock.release();
+        try std.testing.expect(!try store.markRunningPeerTainted(child_id, "other-work"));
+        try std.testing.expect(try store.markRunningPeerTainted(child_id, "work-1"));
+    }
+    // Active taint is visible immediately and persists on finish.
+    {
+        var lock = store.acquireLock();
+        defer lock.release();
+        var loaded = try store.load(alloc);
+        defer loaded.deinit(alloc);
+        try std.testing.expect(loaded.findById(child_id).?.isPeerTainted());
+        try loaded.finishWithReport(alloc, child_id, "work-1", .completed, null, true, .{});
+        try store.save(alloc, loaded);
+    }
+    const folded = try parent.parent.children(a);
+    try std.testing.expectEqual(@as(usize, 1), folded.len);
+    try std.testing.expect(finishPeerTainted(folded[0].finish_data));
+    var reopened = try childFromFolded(alloc, folded[0]);
+    defer reopened.deinit(alloc);
+    try std.testing.expect(reopened.lastPeerTainted());
+
+    // A subsequent fresh, clean work clears last_peer_tainted and omits peer_tainted on finish.
+    {
+        var lock = store.acquireLock();
+        defer lock.release();
+        var loaded = try store.load(alloc);
+        defer loaded.deinit(alloc);
+        var second = try testWork(alloc, "work-2", 0xcd);
+        defer second.deinit(alloc);
+        _ = try loaded.startPersistentWork(alloc, "reviewer", null, second);
+        try std.testing.expect(!loaded.findById(child_id).?.isPeerTainted());
+        try store.save(alloc, loaded);
+        try loaded.finish(alloc, child_id, "work-2", .completed, null);
+        try std.testing.expect(!loaded.findById(child_id).?.lastPeerTainted());
+        try store.save(alloc, loaded);
+    }
+    const folded_clean = try parent.parent.children(a);
+    try std.testing.expectEqual(@as(usize, 1), folded_clean.len);
+    try std.testing.expect(folded_clean[0].finish_data == null);
+    try std.testing.expect(!finishPeerTainted(folded_clean[0].finish_data));
 }
 
 test "a finish that owes a report says so on its line, and the fold reads it back" {
