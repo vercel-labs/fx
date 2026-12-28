@@ -411,6 +411,9 @@ pub const DispatchContext = struct {
     /// Per-instance handle for `session_message`. Always `null` when unavailable.
     session_message: if (session_message_supported) ?SessionMessageHandle else void = if (session_message_supported) null else {},
     session_message_pin: if (session_message_supported) ?SessionMessagePin else void = if (session_message_supported) null else {},
+    /// Host-canonicalized root-user request context for clean, untainted
+    /// hop-0 `session_message` sends. Empty on tainted/subagent turns.
+    session_message_user_intent: if (session_message_supported) []const u8 else void = if (session_message_supported) "" else {},
     /// Whether this call executes in a `.peer` (or peer-tainted) turn, used to
     /// increment the outbound `session_message` hop counter.
     session_message_peer_turn: bool = false,

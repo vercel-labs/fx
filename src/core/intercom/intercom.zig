@@ -95,6 +95,7 @@ pub const max_sender_pending = spool.max_sender_pending;
 pub const max_scan_entries = spool.max_scan_entries;
 pub const max_message_bytes = spool.max_message_bytes;
 pub const max_reply_to_bytes = spool.max_reply_to_bytes;
+pub const max_user_intent_bytes = spool.max_user_intent_bytes;
 pub const msg_id_bytes = spool.msg_id_bytes;
 pub const file_name_bytes = spool.file_name_bytes;
 pub const EnqueueResult = spool.EnqueueResult;

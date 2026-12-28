@@ -764,11 +764,14 @@ fn callSend(
         return failEnvelope(ctx.allocator, .not_found, message_id, "No matching live session found.", null, false);
     }
 
+    const target_scope: tool_dispatch.SessionMessageTargetScope = if (comptime tool_dispatch.session_message_supported)
+        try classifyTargetScope(io, scratch, handle, ctx.permission_mode.label(), target)
+    else
+        .unresolved;
     if (comptime tool_dispatch.session_message_supported) {
         if (ctx.session_message_pin) |pin| {
             const id_and_start_match = std.mem.eql(u8, target.id, pin.id()) and target.started_ms == pin.started_ms;
-            const scope_matches = id_and_start_match and
-                (try classifyTargetScope(io, scratch, handle, ctx.permission_mode.label(), target)) == pin.scope;
+            const scope_matches = id_and_start_match and target_scope == pin.scope;
             if (!scope_matches) {
                 return failEnvelope(
                     ctx.allocator,
@@ -831,6 +834,13 @@ fn callSend(
         }
     }
 
+    const forwarded_intent: ?[]const u8 = if (comptime tool_dispatch.session_message_supported) blk: {
+        if (hop != 0 or ctx.session_message_peer_turn or target_scope != .same_workspace_same_class) break :blk null;
+        const intent = ctx.session_message_user_intent;
+        if (intent.len == 0 or intent.len > intercom.max_user_intent_bytes) break :blk null;
+        break :blk intent;
+    } else null;
+
     const enqueued = intercom.spoolEnqueue(io, scope_dir, .{
         .msg_id = spool_msg_id,
         .source = .intercom,
@@ -844,6 +854,7 @@ fn callSend(
         .host = info.host(),
         .body = input.message,
         .notify_when_idle = arm_idle_watch,
+        .user_intent = forwarded_intent,
     }, now_ms) catch |err| return switch (err) {
         error.MessageTooLarge => failEnvelope(ctx.allocator, .failed, message_id, "Encoded message exceeds the 64 KiB limit.", .too_large, false),
         error.Invalid => failEnvelope(ctx.allocator, .failed, message_id, "Message contains invalid UTF-8 or disallowed control characters.", .invalid, false),

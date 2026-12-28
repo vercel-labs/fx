@@ -3961,6 +3961,10 @@ const App = struct {
     }
 
     pub fn postPeerMailWithId(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind, peer_tainted: bool, msg_id: []const u8) !void {
+        return self.postPeerMailWithIntent(agent, text, author, mail, peer_tainted, msg_id, null);
+    }
+
+    pub fn postPeerMailWithIntent(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind, peer_tainted: bool, msg_id: []const u8, user_intent: ?[]const u8) !void {
         std.debug.assert(author != .user);
         // Until the worker takes it, a message still holds its place.
         var place_held = mail == .message;
@@ -3980,6 +3984,13 @@ const App = struct {
         if (author == .peer and msg_id.len > 0 and msg_id.len <= worker_runtime.peer_msg_id_bytes) {
             @memcpy(prompt.peer_msg_id[0..msg_id.len], msg_id);
             prompt.peer_msg_id_len = @intCast(msg_id.len);
+        }
+        if (comptime experiment_build.native and !host_target.is_wasm) {
+            if (author == .peer) {
+                if (user_intent) |intent| {
+                    if (intent.len > 0) prompt.peer_user_intent = try std.heap.c_allocator.dupe(u8, intent);
+                }
+            }
         }
         try self.startWorkerForWork(agent);
         if (mail == .message) {

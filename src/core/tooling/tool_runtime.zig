@@ -2674,6 +2674,12 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .monitors = ctx.monitors,
         .session_message = ctx.session_message,
         .session_message_pin = ctx.session_message_pin,
+        .session_message_user_intent = if (comptime tool_dispatch.session_message_supported)
+            if (!ctx.peer_tainted and ctx.session_message != null and ctx.subagent_caller_id == null)
+                auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse ""
+            else
+                ""
+        else {},
         .session_message_peer_turn = ctx.peer_tainted,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,

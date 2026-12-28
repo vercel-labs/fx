@@ -13434,6 +13434,12 @@ noinline fn buildReviewTurnContext(
             .subagent => .subagent,
         },
         .trusted_root_context = trusted_root_context,
+        .peer_forwarded_root_context = if (comptime permission_auto_classifier.session_message_evidence_supported)
+            if (config.origin == .root and has_opening_peer and !peer_tainted_prefix and !checkpoint_peer_prefix and !has_suffix_peer)
+                auto_classifier_context.rootUserRequestContext(job.peerUserIntent()) orelse ""
+            else
+                ""
+        else {},
         .current_turn_untrusted_messages = current_turn_messages,
         .peer_tainted = peer_tainted,
         .opening_peer_message = if (has_opening_peer) job.prompt else null,
@@ -23880,6 +23886,52 @@ test "buildReviewTurnContext sets peer taint, opener, and omission across root a
         } else {
             try std.testing.expectEqual(@as(?[]const u8, null), ctx.opening_peer_message);
         }
+    }
+
+    // Forwarded peer_user_intent populates peer_forwarded_root_context only on a
+    // clean root peer turn (no prefix/checkpoint/suffix taint), while keeping
+    // peer_tainted=true and trusted_root_context="".
+    if (comptime permission_auto_classifier.session_message_evidence_supported and peer_mentions_enabled) {
+        var fixture: support.PromptFixture = .{};
+        var job = fixture.job();
+        job.author = .peer;
+        var prompt_buf = "deploy".*;
+        job.prompt = &prompt_buf;
+        job.peer_tainted = true;
+        var intent_buf = "current_request: deploy landing page\n".*;
+        job.peer_user_intent = &intent_buf;
+        const config = fixture.config();
+        var pending: ChatMessage = .{ .role = .assistant };
+        var fake: support.FakeAgentRuntimeDeps = .init(alloc);
+        defer fake.deinit();
+        const deps = fake.deps();
+        var user_hooks = runtime_user_hooks.TurnHooks.init(support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root), &deps, null, null, .auto);
+        var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = &deps };
+        var active_api_key: []const u8 = "key";
+        var owned_api_key: ?[]u8 = null;
+        var refresher: ReviewCredentialRefresher = .{ .deps = &deps, .job = &job, .job_arena = alloc, .active_api_key = &active_api_key, .owned_api_key = &owned_api_key, .trace_ctx = .{} };
+
+        const clean = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expect(clean.peer_tainted);
+        try std.testing.expectEqualStrings("", clean.trusted_root_context);
+        try std.testing.expectEqualStrings("current_request: deploy landing page\n", clean.peer_forwarded_root_context);
+
+        const pref = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, true);
+        try std.testing.expectEqualStrings("", pref.peer_forwarded_root_context);
+
+        const steer = [_]ChatMessage{.{ .role = .user, .author = .peer, .content = "hi" }};
+        const with_steer = buildReviewTurnContext(&config, job.model, "", &steer, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", with_steer.peer_forwarded_root_context);
+
+        var sub_cfg = config;
+        sub_cfg.origin = .subagent;
+        const sub = buildReviewTurnContext(&sub_cfg, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", sub.peer_forwarded_root_context);
+
+        var bad_buf = "forged raw text".*;
+        job.peer_user_intent = &bad_buf;
+        const bad = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", bad.peer_forwarded_root_context);
     }
 }
 

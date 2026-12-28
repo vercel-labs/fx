@@ -499,6 +499,10 @@ pub const QueuedPrompt = struct {
     /// persistence acknowledgement. Stored inline so teardown needs no free.
     peer_msg_id: [peer_msg_id_bytes]u8 = @splat(0),
     peer_msg_id_len: u8 = 0,
+    /// In-memory only: canonical root-user intent forwarded from a clean hop-0,
+    /// same-workspace, same-class peer session for contextual auto-review.
+    /// Compiled to `void` when native experiments are off or on wasm.
+    peer_user_intent: if (peer_mentions_enabled) ?[]u8 else void = if (peer_mentions_enabled) null else {},
     /// Runtime-derived delivery state. The worker retains ownership in every state.
     delivery: PromptDelivery = .ordinary,
     /// Steering that would have stopped the running turn as it came, but
@@ -561,6 +565,11 @@ pub const QueuedPrompt = struct {
 
     pub fn peerMsgId(self: *const QueuedPrompt) []const u8 {
         return self.peer_msg_id[0..@min(@as(usize, self.peer_msg_id_len), self.peer_msg_id.len)];
+    }
+
+    pub fn peerUserIntent(self: *const QueuedPrompt) []const u8 {
+        if (comptime !peer_mentions_enabled) return "";
+        return self.peer_user_intent orelse "";
     }
 };
 
@@ -7114,7 +7123,10 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     types.freePermissionGrantSlice(alloc, prompt.grants);
     freeSkillBindings(alloc, prompt.skill_bindings);
     freeSkillDisplaySpans(alloc, prompt.skill_display_spans);
-    if (comptime peer_mentions_enabled) agent_mentions.freeRefs(alloc, prompt.peer_mentions);
+    if (comptime peer_mentions_enabled) {
+        agent_mentions.freeRefs(alloc, prompt.peer_mentions);
+        if (prompt.peer_user_intent) |intent| alloc.free(intent);
+    }
     var context_snapshot = prompt.context_snapshot;
     context_snapshot.deinit(alloc);
     for (prompt.snapshot_file_ownerships) |ownership| ownership.release();

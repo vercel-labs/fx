@@ -1853,7 +1853,7 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
                     return;
                 }
-                switch (deliverPeerMessage(app, arena.allocator(), io, dirs.scope, &drain, slot, g, id, agent, &presented.item.entry, id16, msg, awake_now, now)) {
+                switch (deliverPeerMessage(app, arena.allocator(), io, dirs.scope, &drain, slot, g, id, agent, &presented.item.entry, id16, msg, null, awake_now, now)) {
                     .delivered => {
                         const is_cli = presented.item.is_cli or std.mem.eql(u8, msg.from_id, "cli");
                         if (decision == .always and !is_cli) {
@@ -2644,6 +2644,7 @@ pub fn Runtime(comptime App: type) type {
                 var sender_info: SenderTrust = .{};
                 var effective_sender_class: ?intercom.PeerClass = null;
                 var hold_reason: ?intercom.HoldReason = null;
+                var used_watch_fallback = false;
                 if (valid_envelope) {
                     sender_info = resolveSenderTrust(app.alloc, io, scope_dir, chat.id, host, msg, app.workspace_root);
                     // A watched peer withdraws its contact offer right after emitting
@@ -2658,6 +2659,7 @@ pub fn Runtime(comptime App: type) type {
                                 .started_ms = watched.started_ms,
                                 .cross_folder = !std.mem.eql(u8, &watched.folder_hash, &ws_hash),
                             };
+                            used_watch_fallback = true;
                         }
                     }
                     const claimed_class = intercom.PeerClass.classifyMode(msg.from_mode.label());
@@ -2723,7 +2725,22 @@ pub fn Runtime(comptime App: type) type {
                     break;
                 }
 
-                switch (deliverPeerMessage(app, a, io, scope_dir, &drain, slot, guards, chat.id, chat.agent, entry, id16, msg, awake_now, now)) {
+                const forwarded_intent: ?[]const u8 = if (valid_envelope and
+                    !is_cli and
+                    msg.source == .intercom and
+                    msg.hop == 0 and
+                    hold_reason == null and
+                    !used_watch_fallback and
+                    recipient_class != null and
+                    sender_info.class != null and
+                    sender_info.class == recipient_class and
+                    effective_sender_class == recipient_class and
+                    !sender_info.cross_folder)
+                    msg.user_intent
+                else
+                    null;
+
+                switch (deliverPeerMessage(app, a, io, scope_dir, &drain, slot, guards, chat.id, chat.agent, entry, id16, msg, forwarded_intent, awake_now, now)) {
                     .delivered => {
                         delivered_count += 1;
                         delivered_bytes +|= msg.body.len;
@@ -2757,6 +2774,7 @@ pub fn Runtime(comptime App: type) type {
             entry: *const intercom.PendingEntry,
             id16: [16]u8,
             msg: intercom.SpoolMessage,
+            forwarded_intent: ?[]const u8,
             awake_now: i64,
             now: i64,
         ) DeliverOutcome {
@@ -2836,7 +2854,10 @@ pub fn Runtime(comptime App: type) type {
                 return .deferred_stop;
             }
 
-            app.postPeerMailWithId(agent, framed, .peer, .message, true, msg.msg_id) catch |err| {
+            (if (comptime @hasDecl(App, "postPeerMailWithIntent"))
+                app.postPeerMailWithIntent(agent, framed, .peer, .message, true, msg.msg_id, forwarded_intent)
+            else
+                app.postPeerMailWithId(agent, framed, .peer, .message, true, msg.msg_id)) catch |err| {
                 state.guard_mutex.lockUncancelable(io);
                 if (slot.pending_in_flight) |inflight| {
                     _ = inflight.removeById16(id16);

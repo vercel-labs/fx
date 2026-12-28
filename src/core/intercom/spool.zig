@@ -57,6 +57,7 @@ const max_ack_bytes = 1024;
 const max_watches_bytes = 16_384;
 const max_name_bytes = 128;
 pub const max_reply_to_bytes = 128;
+pub const max_user_intent_bytes = 4 * 1024;
 const max_reason_bytes = 32;
 pub const max_hop: u8 = core.max_hop;
 pub const msg_id_bytes = 32;
@@ -124,6 +125,9 @@ pub const SpoolMessage = struct {
     host: []const u8,
     body: []const u8,
     notify_when_idle: bool = false,
+    /// Optional host-authored canonical root-user intent from a clean
+    /// hop-0, same-workspace, same-class sending turn (`<= 4 KiB`).
+    user_intent: ?[]const u8 = null,
 };
 
 pub const AckStatus = enum { delivered, denied, rejected, expired };
@@ -177,6 +181,7 @@ const WireMessage = struct {
     host: []const u8,
     body: []const u8,
     notify_when_idle: ?bool = null,
+    user_intent: ?[]const u8 = null,
 };
 
 const WireAck = struct {
@@ -203,6 +208,7 @@ const WireMessageDecode = struct {
     host: StrictString,
     body: StrictString,
     notify_when_idle: ?bool = null,
+    user_intent: ?StrictString = null,
 };
 
 const WireAckDecode = struct {
@@ -264,6 +270,7 @@ fn validMessageEnvelope(msg: SpoolMessage) bool {
     if (msg.reply_to) |rt| if (!validUtf8Text(rt, max_reply_to_bytes, false)) return false;
     if (!validUtf8Text(msg.host, contact.max_host_bytes, false)) return false;
     if (!validUtf8Text(msg.body, max_message_bytes, true)) return false;
+    if (msg.user_intent) |ui| if (!validUtf8Text(ui, max_user_intent_bytes, true)) return false;
     return true;
 }
 
@@ -312,6 +319,7 @@ fn encodeMessageFixed(msg: SpoolMessage, buf: *[max_message_bytes]u8) error{ Inv
         .host = msg.host,
         .body = msg.body,
         .notify_when_idle = if (msg.notify_when_idle) true else null,
+        .user_intent = msg.user_intent,
     }, .{ .emit_null_optional_fields = false }, &w) catch |err| switch (err) {
         error.WriteFailed => return error.MessageTooLarge,
     };
@@ -342,6 +350,7 @@ fn decodeMessageEnvelope(arena: Allocator, bytes: []const u8) DecodeError!SpoolM
         .host = wire.host.value,
         .body = wire.body.value,
         .notify_when_idle = wire.notify_when_idle orelse false,
+        .user_intent = if (wire.user_intent) |ui| ui.value else null,
     };
     if (!validMessageEnvelope(msg)) return error.Invalid;
     return msg;
@@ -3707,4 +3716,43 @@ test "Intercom spool operations preserve queue caps, sender-scoped write-once ac
     try std.testing.fuzz(ctx, fuzzSpoolState, .{
         .corpus = &(seeds ++ @import("fuzz_corpus").intercom_spool_state.*),
     });
+}
+
+test "SpoolMessage user_intent round-trips when valid and rejects oversize or control chars" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [max_message_bytes]u8 = undefined;
+
+    const base: SpoolMessage = .{
+        .msg_id = "0123456789abcdef0123456789abcdef",
+        .source = .intercom,
+        .from_id = "sender-1",
+        .from_name = "calm-fox",
+        .from_mode = .auto,
+        .to_id = "target-1",
+        .sent_ms = 100,
+        .hop = 0,
+        .host = "studio",
+        .body = "deploy please",
+        .user_intent = "current_request: deploy landing page\n",
+    };
+    const encoded = try encodeMessageFixed(base, &buf);
+    const decoded = try decodeMessage(a, encoded);
+    try std.testing.expectEqualStrings("current_request: deploy landing page\n", decoded.user_intent.?);
+
+    var no_intent = base;
+    no_intent.user_intent = null;
+    const encoded_plain = try encodeMessageFixed(no_intent, &buf);
+    try std.testing.expect(std.mem.find(u8, encoded_plain, "user_intent") == null);
+    try std.testing.expectEqual(@as(?[]const u8, null), (try decodeMessage(a, encoded_plain)).user_intent);
+
+    var bad_ctrl = base;
+    bad_ctrl.user_intent = "hi\x1b[31m";
+    try std.testing.expectError(error.Invalid, encodeMessageFixed(bad_ctrl, &buf));
+
+    const big: [max_user_intent_bytes + 1]u8 = @splat('a');
+    var too_big = base;
+    too_big.user_intent = &big;
+    try std.testing.expectError(error.Invalid, encodeMessageFixed(too_big, &buf));
 }
