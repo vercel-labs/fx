@@ -1568,10 +1568,9 @@ tmuxTest("mid-tool /model switch applies to next turn with ordered provider trac
     expect(session.paneStatus(), diag).toEqual({ dead: true, status: 0 }); expect(gw.records.filter((r) => !r.isPing).map((r) => r.model), diag).toEqual([WARM_MODEL, WARM_MODEL, ALT_MODEL]);
     for (const secret of [WARM_MODEL, ALT_MODEL, SUBJECT_KEY]) expect(sliced, diag).not.toContain(secret);
     for (const line of sliced.split("\n").filter((l) => l.includes("[provider] event=selection."))) {
-      expect(line, diag).toContain("v=1");
-      if (line.includes("event=selection.swap")) { expect(line, diag).toContain("synced=true"); expect(line, diag).toContain("atomic=true"); seen.add(`${line.match(/target=(\S+)/)?.[1]}:${line.match(/gen=(\d+)/)?.[1]}`); counts.swap += 1; }
-      else if (line.includes("event=selection.free")) { expect(line, diag).toContain("synced=true"); expect(line, diag).toContain("after_swap=true"); expect(seen.has(`${line.match(/target=(\S+)/)?.[1]}:${line.match(/gen=(\d+)/)?.[1]}`), diag).toBe(true); counts.free += 1; }
-      else if (line.includes("event=selection.snapshot")) { if (line.includes("source=live")) expect(line, diag).toContain("locked=true owned=true reads=1"); counts.snap += 1; } else if (line.includes("event=selection.lease_apply")) { expect(line, diag).toContain("child=false web_search=true source=snapshot"); counts.lease += 1; }
+      const sw = line.match(/\[provider\] event=selection\.swap v=1 target=(app|preferences) gen=(\d+) synced=true atomic=true$/), fr = line.match(/\[provider\] event=selection\.free v=1 target=(app|preferences) gen=(\d+) synced=true after_swap=true$/);
+      if (sw) { const k = `${sw[1]}:${sw[2]}`; expect(seen.has(k), diag).toBe(false); seen.add(k); counts.swap += 1; } else if (fr) { expect(seen.delete(`${fr[1]}:${fr[2]}`), diag).toBe(true); counts.free += 1; }
+      else if (/\[provider\] event=selection\.snapshot v=1 source=live locked=true owned=true reads=1$/.test(line)) counts.snap += 1; else if (/\[provider\] event=selection\.lease_apply v=1 child=false web_search=true source=snapshot$/.test(line)) counts.lease += 1; else expect(false, `unexpected: ${line}\n${diag}`).toBe(true);
     }
     expect(Math.min(...Object.values(counts)), `${JSON.stringify(counts)} ${diag}`).toBeGreaterThanOrEqual(1);
   } finally { if (existsSync(subj.workspace)) writeFileSync(go, "1"); await session?.kill(); runTeardownSync([["gateway.stop", () => gw.host.stop()], ["cleanup", () => cleanupIsolatedTestHome(subj.home)]]); }

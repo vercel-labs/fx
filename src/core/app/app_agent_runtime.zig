@@ -6836,7 +6836,8 @@ test "provider selection sync: toolContext copies model into caller arena" {
     try std.testing.expectEqualStrings("test-model", ctx.model);
     const log = try trace.finish(alloc, 16 * 1024);
     defer alloc.free(log);
-    try std.testing.expect(std.mem.find(u8, log, "event=selection.snapshot v=1 source=live locked=true owned=true reads=1") != null and std.mem.find(u8, log, "test-model") == null and std.mem.find(u8, log, "replacement/") == null);
+    try std.testing.expect(std.mem.find(u8, log, "[provider] event=selection.snapshot v=1 source=live locked=true owned=true reads=1\n") != null and std.mem.find(u8, log, "test-model") == null and std.mem.find(u8, log, "replacement/") == null);
+    try provider_runtime.expectMutexBlocks(&app.provider_selection.mutex, testToolContext, .{&app});
 }
 test "provider selection sync: applyCredentialLease skips subagent web search and uses snapshot for root" {
     const alloc = std.testing.allocator;
@@ -6847,14 +6848,19 @@ test "provider selection sync: applyCredentialLease skips subagent web search an
     s.trace = try .start(alloc);
     defer s.trace.deinit(alloc);
     defer if (s.app.main_agent.child_run) |*r| r.deinit(alloc);
-    s.app.main_agent.child_run = .{ .child_id = try alloc.dupe(u8, "child"), .admission = try subagent_domain.captureAdmission(alloc, .{ .parent_id = "parent", .source_id = "parent", .model = "sub/model", .effort = .auto }), .authority_resolver = undefined };
+    s.app.main_agent.child_run = blk: {
+        const cid = try alloc.dupe(u8, "child");
+        errdefer alloc.free(cid);
+        break :blk .{ .child_id = cid, .admission = try subagent_domain.captureAdmission(alloc, .{ .parent_id = "parent", .source_id = "parent", .model = "sub/model", .effort = .auto }), .authority_resolver = undefined };
+    };
     for ([_]bool{ true, false }) |has_run| {
         s.app.main_agent.role = if (has_run) .instance else .subagent;
-        ctx.web_search_backend = null;
+        const cctx = try testToolContext(&s.app);
+        ctx.web_search_backend = s.app.web_search_runtime.dispatchBackend();
         Runtime(FakeApp).applyCredentialLease(&s.app, s.app.agent(), &ctx, .{ .direct = .{ .secret_bytes = "child-key", .source = .ai_gateway_api_key } }, 2, test_gateway_chat_url);
         var snap = try s.app.web_search_runtime.inputsSnapshot(alloc);
         defer snap.deinit(alloc);
-        try std.testing.expect(ctx.web_search_backend == null and std.mem.eql(u8, "child-key", ctx.api_key) and std.mem.eql(u8, "root-key", snap.api_key) and std.mem.eql(u8, "root/model", snap.worker_model));
+        try std.testing.expect(cctx.web_search_backend == null and (!has_run or std.mem.eql(u8, cctx.model, "sub/model")) and ctx.web_search_backend == null and std.mem.eql(u8, "child-key", ctx.api_key) and std.mem.eql(u8, "root-key", snap.api_key) and std.mem.eql(u8, "root/model", snap.worker_model));
         if (s.app.main_agent.child_run) |*r| r.deinit(alloc);
         s.app.main_agent.child_run = null;
     }
@@ -6866,6 +6872,6 @@ test "provider selection sync: applyCredentialLease skips subagent web search an
     defer snap.deinit(alloc);
     const log = try s.trace.finish(alloc, 16 * 1024);
     defer alloc.free(log);
-    try std.testing.expect(std.mem.eql(u8, "next-key", snap.api_key) and std.mem.eql(u8, "ctx-snapshot/model", snap.worker_model) and std.mem.count(u8, log, "event=selection.lease_apply v=1 child=true web_search=false source=none") == 2 and std.mem.count(u8, log, "event=selection.lease_apply v=1 child=false web_search=true source=snapshot") == 1);
-    for ([_][]const u8{ "source=live", "root-key", "child-key", "next-key", "root/model", "sub/model", "ctx-snapshot/model", "live/model" }) |needle| try std.testing.expect(std.mem.find(u8, log, needle) == null);
+    try std.testing.expect(std.mem.eql(u8, "next-key", snap.api_key) and std.mem.eql(u8, "ctx-snapshot/model", snap.worker_model) and std.mem.count(u8, log, "[provider] event=selection.snapshot v=1 source=admission locked=false owned=false reads=0\n") == 1 and std.mem.count(u8, log, "[provider] event=selection.lease_apply ") == 3 and std.mem.count(u8, log, "[provider] event=selection.lease_apply v=1 child=true web_search=false source=none\n") == 2 and std.mem.count(u8, log, "[provider] event=selection.lease_apply v=1 child=false web_search=true source=snapshot\n") == 1);
+    for ([_][]const u8{ "web_search=true source=live", "root-key", "child-key", "next-key", "root/model", "sub/model", "ctx-snapshot/model", "live/model" }) |needle| try std.testing.expect(std.mem.find(u8, log, needle) == null);
 }

@@ -22450,5 +22450,6 @@ test "provider selection sync: applySessionPreferencePatch swaps child model bef
     const log = try st.cap.finish(base);
     defer base.free(log);
     try provider_runtime.expectTestSelectionTrace(base, log, 1, 1, 2, &.{ "child/", "main/" });
-    try std.testing.expect(std.mem.find(u8, log, "target=preferences") != null);
+    try std.testing.expect(std.mem.find(u8, log, " target=preferences ") != null);
+    try provider_runtime.expectMutexBlocks(&st.app.provider_selection.mutex, Runtime(PatchApp).applySessionPreferencePatch, .{ &st.app, &st.child, SessionPreferencePatch{ .model = "child/probe" } });
 }
