@@ -1900,8 +1900,7 @@ pub fn Runtime(comptime App: type) type {
             const waited = advanceWaitBlink(app, agent, now_ms);
             const compaction_active = if (compaction.operation) |op| op.active() and op.visible(now_ms) else false;
             if (!compaction_active and !agent.stream.active and !app.pacer.hasCompletedAssistantPresentationTail()) {
-                const subagent_waited = advanceSubagentWaitBlink(app, agent, now_ms);
-                return waited or subagent_waited;
+                return waited;
             }
             const animated = advanceTurnAnimation(app, agent, presenter, compaction, now_ms);
             const stage_changed = if (comptime @hasDecl(@TypeOf(app.shell), "syncCollapsedRunningStage"))
@@ -1946,7 +1945,7 @@ pub fn Runtime(comptime App: type) type {
         /// (`app_render_runtime.Runtime.waitingRowClock`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            return app.shell.render_requests.requestWaitRowDue(app_render_runtime.Runtime(App).waitingRowClock(app, agent), now_ms);
+            return app.shell.render_requests.requestWaitRowDue(app_render_runtime.Runtime(App).waitingRowClock(app, agent) orelse inlineWaitClock(app, agent), now_ms);
         }
 
         /// The start of turn `turn_id`'s clock as it begins on screen at
@@ -1959,22 +1958,11 @@ pub fn Runtime(comptime App: type) type {
             return turn_clock.turnStartMs(pending.clock, turn_id, now_ms);
         }
 
-        /// Keeps frames coming while the idle agent on screen shows "Waiting
-        /// on ..." for subagents or active monitors, so its bullet blinks and
-        /// its elapsed clock ticks like a turn's.
-        fn advanceSubagentWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
-            if (offScreen(app, agent)) return false;
-            if (agent.approval_prompt.isActive() or agent.question_prompt.isActive() or !app.shell.shimmer_active) return false;
-            // A worker status, such as a failed request, shows in its place.
-            switch (app.shell.activityProjection()) {
-                .turn_thinking => |status| if (!status.tone.blinks()) return false,
-                .none, .tool_slot => {},
-            }
-            // Counting walks subagents and locks the monitor registry, so wait until a frame is due.
-            if (!app.shell.render_requests.animationDue(now_ms)) return false;
-            const has_subagents = if (comptime @hasDecl(App, "subagentWaitCount")) app.subagentWaitCount() > 0 else false;
-            if (!has_subagents and !activeWatchOnAgent(app, agent)) return false;
-            return app.shell.render_requests.requestAnimationDue(now_ms);
+        fn inlineWaitClock(app: *App, agent: *AppAgent) ?turn_clock.Marks {
+            if (comptime !@hasDecl(App, "subagentWaitStatus") or !@hasField(@TypeOf(app.shell), "shimmer_is_overlay") or !@hasDecl(@TypeOf(app.shell), "fullTranscriptActive")) return null;
+            if (agent.stream.active or !app.shell.shimmer_is_overlay or app.shell.fullTranscriptActive()) return null;
+            const wait = app.subagentWaitStatus();
+            return if (wait.label.len > 0) .{ .started_ms = wait.since_ms } else null;
         }
 
         fn activityShimmerLabel(
@@ -10006,6 +9994,12 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
         fn writeProgramStatus(self: *@This(), report: []const u8) void {
             self.program_status_reports.appendSlice(self.alloc, report) catch unreachable;
         }
+
+        pub fn subagentWaitStatus(self: *@This()) @import("app_agents_runtime.zig").SubagentWait {
+            const act = self.main_agent.monitors.activity();
+            if (act.count == 0) return .{ .monitors = act };
+            return .{ .label = "• Waiting on 1 monitor (0s)", .since_ms = act.earliest_started_at_ms, .monitors = act };
+        }
     };
 
     var app: MonitorFakeApp = .{
@@ -10027,35 +10021,39 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_000);
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
     app.program_status_reports.clearRetainingCapacity();
-    app.shell.shimmer_active = true;
-    app.shell.render_requests.animation_visible = true;
-    app.shell.render_requests.animation_next_deadline_ms = 10_000;
-    try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 10_000));
+    app.shell.shimmer_is_overlay = true;
+    try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_000));
 
-    // Adding a live stream monitor switches program_status to working and drives wait-row blink.
+    // Adding a live stream monitor switches program_status to working and drives inline wait-row blink on 500ms beats.
     const mon_id = try app.main_agent.monitors.add(alloc, "shell-1", "poll", "sleep 60", null);
     defer alloc.free(mon_id);
+    app.main_agent.monitors.items.items[1].started_at_ms = 10_000;
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_100);
     try std.testing.expectEqualStrings("\x1b]7501;state=working:app=fx\x1b\\", app.program_status_reports.items);
     app.program_status_reports.clearRetainingCapacity();
-    app.shell.render_requests.animation_next_deadline_ms = 10_100;
-    try std.testing.expect(RT.advanceSubagentWaitBlink(&app, &app.main_agent, 10_100));
+    app.shell.shimmer_is_overlay = false;
+    try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_100));
+    app.shell.shimmer_is_overlay = true;
+    try std.testing.expect(RT.advanceWaitBlink(&app, &app.main_agent, 10_100));
+    try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_400));
+    try std.testing.expect(RT.advanceWaitBlink(&app, &app.main_agent, 10_500));
 
-    // An approval prompt outranks monitoring in program_status and stops wait-row blink.
+    // An approval prompt outranks monitoring in program_status, and clearing shimmer_is_overlay stops inline wait blink.
     try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" }));
-    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_200);
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_600);
     try std.testing.expect(std.mem.find(u8, app.program_status_reports.items, "state=blocked:kind=permission") != null);
     app.program_status_reports.clearRetainingCapacity();
-    app.shell.render_requests.animation_next_deadline_ms = 10_500;
-    try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 10_500));
+    app.shell.shimmer_is_overlay = false;
+    _ = RT.advanceWaitBlink(&app, &app.main_agent, 10_600);
+    try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 11_000));
     app.main_agent.approval_prompt.clear(alloc);
 
-    // Stopping the stream monitor clears program_status back to settled and stops wait-row blink.
+    // Stopping the stream monitor clears program_status back to settled and stops inline wait blink.
     try std.testing.expect(app.main_agent.monitors.remove(mon_id));
-    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_600);
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 11_100);
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
-    app.shell.render_requests.animation_next_deadline_ms = 11_000;
-    try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 11_000));
+    app.shell.shimmer_is_overlay = true;
+    try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 11_500));
 }
 
 test "program status writes only a turn's result once a restart lets the held turns go or fx exits" {

@@ -1082,6 +1082,7 @@ pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
 pub const SubagentWait = struct {
     label: []const u8 = "",
     since_ms: i64 = 0,
+    subagents: usize = 0,
     monitors: monitor.Registry.Activity = .{},
 };
 
@@ -1328,11 +1329,13 @@ pub fn Runtime(comptime App: type) type {
             app.screen_owner = agent;
             app.shell.swapSlot(&screen.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &screen.pacer);
+            const saved_shimmer = .{ app.shell.shimmer_active, app.shell.shimmer_is_overlay };
             std.mem.swap(bool, &app.fast_mode, &screen.fast_mode);
             defer {
                 std.mem.swap(bool, &app.fast_mode, &screen.fast_mode);
                 std.mem.swap(AssistantPacer, &app.pacer, &screen.pacer);
                 app.shell.swapSlot(&screen.transcript);
+                app.shell.shimmer_active, app.shell.shimmer_is_overlay = saved_shimmer;
                 app.screen_owner = previous;
             }
             try body(context, app, agent);
@@ -3277,8 +3280,7 @@ pub fn Runtime(comptime App: type) type {
                 activity_status.writeElapsed(&out, @divTrunc(now_ms - since_ms, activity_status.activity_clock_ms_per_second)) catch return background;
                 out.writeByte(')') catch return background;
             }
-            out.print(" · {s} to view", .{switchKey(app)}) catch return background;
-            return .{ .label = out.buffered(), .since_ms = since_ms, .monitors = monitor_act };
+            return .{ .label = out.buffered(), .since_ms = since_ms, .subagents = subagent_count, .monitors = monitor_act };
         }
 
         /// The footer note for hidden instances whose turns ended since they
@@ -5845,6 +5847,7 @@ pub fn Runtime(comptime App: type) type {
         /// its pacer. A turn cancelled before it said anything ends here.
         /// Runs on the main loop each pass, after the children's events.
         pub fn settleChildRuns(app: *App) void {
+            var settled = false;
             for (app.child_agents.items) |child| {
                 const run = if (child.agent.child_run) |*value| value else continue;
                 const outcome = run.ended_as orelse continue;
@@ -5852,11 +5855,14 @@ pub fn Runtime(comptime App: type) type {
                 if (run.turn_work_id.len > 0) {
                     const host = hostOf(app, child) orelse continue;
                     endAndFollowUserWork(app.alloc, host, run, &child.agent.worker, workOutcome(run.handed_off, outcome), "");
+                    settled = true;
                     continue;
                 }
                 if (!run.inFlight()) continue;
                 endRun(run, outcome);
+                settled = true;
             }
+            if (settled) app.shell.render_requests.request(.footer);
         }
 
         /// The run of a turn the parent didn't start, while the work it
