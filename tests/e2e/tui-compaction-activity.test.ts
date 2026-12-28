@@ -1,10 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
+import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedSessionIds, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { tapeHoldsText } from "./tape-writes";
@@ -17,7 +17,7 @@ const {
   hasEmptyComposer, nonRepeatingText, tmuxAvailable,
   turnSettled,
 } = await import("./tmux-helpers");
-const { FX_BIN, HAS_API_KEY } = await import("../evals/eval-helpers");
+const { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, HAS_API_KEY } = await import("../evals/eval-helpers");
 const { bunSpawnFx } = await import("./fx-spawn");
 
 const HEAD = "HISTORY_HEAD_29b7";
@@ -2167,4 +2167,1485 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     expect(written).toEqual([]);
     expect(full).not.toMatch(RECORD_ID);
   }, 180_000);
+});
+
+const TRANSITION_SEED_HEAD = "TRANSITION_SEED_HEAD_91c4";
+const TRANSITION_OLDER_PROMPT = "TRANSITION_OLDER_PROMPT_44a2";
+const TRANSITION_OLDER_REPLY = "TRANSITION_OLDER_REPLY_77e9";
+const TRANSITION_SLOW_MARKER = "INTERNAL_HANDOFF_SLOW_30S";
+// Strict 200 ms input-responsiveness bound over direct Bun.Terminal PTY (no
+// tmux CLI fork/exec RTT, which measured 73-88 ms echo and 262-268 ms resize).
+// Idle raw-PTY echo measures 2-3 ms and live /fork resize 110->124 measures
+// ~5 ms, leaving ~40-80x headroom while guaranteeing a 500 ms block fails.
+const TRANSITION_RESPONSE_TIMEOUT_MS = 200;
+const TRANSITION_RESIZE_TIMEOUT_MS = 200;
+const TRANSITION_POST_SAVE_TIMEOUT_MS = 3_000;
+const TRANSITION_PTY_RESET_TIMEOUT_MS = 2_000;
+const TRANSITION_PTY_RESPONSE_TIMEOUT_MS = 200;
+const TRANSITION_QUIT_TIMEOUT_MS = 3_000;
+const TRANSITION_CTRLC_EXIT_TIMEOUT_MS = 2_000;
+const TRANSITION_SLOW_HOLD_MS = 30_000;
+const TRANSITION_TEST_TIMEOUT_MS = 30_000;
+const TRANSITION_INPUT_BURST_LEN = 2_500;
+const TRANSITION_ANSI_RE = /\x1b\[[0-9;?<>!=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\|\x1b_[^\x1b]*\x1b\\|\x1b[@-Z\\-_]|\x1b[78]/g;
+const TRANSITION_PROBE_RE = /(\x1b\[\??6n|\x1b\[0?c|\x1b\[>0?c|\x1b\[>0?q|\x1b\[\?u|\x1b\[\?(\d+)\$p|\x1b\[(\d+)\$p|\x1b\](10|11|12);\?(?:\x07|\x1b\\)|\x1b\[16t|\x1b\[18t|\x1b\[(\d+)G|\x1b\[(\d+);(\d+)H|\x1b\[H)/g;
+const TRANSITION_PROMPT_VISIBLE_RE = /Out of credits|Switch to another model|I added credits|Allow|Once|Always|Deny|Run command|Pick one|1–3 choose/;
+const pendingTransitionCleanups = new Set<() => Promise<void> | void>();
+
+afterEach(async () => {
+  for (const run of [...pendingTransitionCleanups]) {
+    pendingTransitionCleanups.delete(run);
+    try { await run(); } catch {}
+  }
+});
+
+function anySessionLogContains(home: string, needle: string): boolean {
+  const v2 = join(home, ".fx", "sessions", "v2");
+  if (!existsSync(v2)) return false;
+  for (const entry of readdirSync(v2)) {
+    const logPath = join(v2, entry, "log.jsonl");
+    if (existsSync(logPath) && readFileSync(logPath, "utf8").includes(needle)) return true;
+  }
+  return false;
+}
+
+function assertDistinctSessionHasMarker(home: string, origSessionId: string, marker: string, label: string) {
+  const ids = savedSessionIds(home);
+  const others = ids.filter((id) => id !== origSessionId);
+  expect(others.length, `${label}: expected a new session distinct from ${origSessionId}; ids=${JSON.stringify(ids)}`).toBeGreaterThanOrEqual(1);
+  const origLog = readFileSync(join(sessionDir(home, origSessionId), "log.jsonl"), "utf8");
+  expect(origLog, `${label}: original session ${origSessionId} unexpectedly received ${marker}`).not.toContain(marker);
+  const hit = others.find((id) => readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").includes(marker));
+  expect(hit, `${label}: no new session recorded ${marker}; others=${JSON.stringify(others)}`).toBeDefined();
+  return hit!;
+}
+
+async function waitForPredicate(predicate: () => boolean, timeoutMs: number, intervalMs = 1): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(intervalMs);
+  }
+  return true;
+}
+
+function stripTransitionAnsi(text: string): string {
+  return text.replace(TRANSITION_ANSI_RE, "");
+}
+
+function crashReportPath(home: string): string {
+  return join(home, ".fx", "diagnostics", "last-crash.jsonl");
+}
+
+function createCancellableHeldText() {
+  const encoder = new TextEncoder();
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let closed = false;
+  let cancelled = false;
+  let pendingText: string | null = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let response: Response | null = null;
+
+  const stopTimer = () => {
+    if (timer) clearInterval(timer);
+    timer = null;
+  };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    stopTimer();
+    try { controller?.close(); } catch {}
+  };
+  const enqueue = (chunk: string) => {
+    if (closed || !controller) return;
+    try {
+      controller.enqueue(encoder.encode(chunk));
+    } catch {
+      cancelled = true;
+      close();
+    }
+  };
+  const release = (text: string) => {
+    if (closed) return;
+    if (!controller) {
+      pendingText = text;
+      return;
+    }
+    stopTimer();
+    enqueue(
+      sseData({ type: "text-delta", id: "summary_2", delta: text }) +
+      sseData({
+        type: "finish",
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: { inputTokens: { total: 40 }, outputTokens: { total: 20 } },
+      }) +
+      "data: [DONE]\n\n",
+    );
+    close();
+  };
+  const buildResponse = () => new Response(
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+        if (closed) {
+          c.close();
+          return;
+        }
+        enqueue(": hold\n\n");
+        if (!closed) timer = setInterval(() => enqueue(": hold\n\n"), 50);
+        if (pendingText !== null) release(pendingText);
+      },
+      cancel() {
+        cancelled = true;
+        closed = true;
+        stopTimer();
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+  return {
+    get response() {
+      response ??= buildResponse();
+      return response;
+    },
+    isCancelled: () => cancelled,
+    release,
+    dispose: close,
+  };
+}
+
+function transitionLoopbackEnv(
+  home: string,
+  gateway: { baseUrl: string; chatUrl: string },
+  model: string,
+): Record<string, string> {
+  return {
+    HOME: home,
+    FX_HOME: join(home, ".fx"),
+    AI_GATEWAY_API_KEY: "synthetic-transition-key",
+    FX_MODEL: model,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_SOUND: "0",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_AUTO_UPGRADE: "0",
+  };
+}
+
+async function seedTransitionSession(opts: {
+  workspace: string;
+  env: Record<string, string>;
+  args: string[];
+}) {
+  const child = bunSpawnFx(["ask", "--json", "--auto", ...opts.args], {
+    cwd: opts.workspace,
+    env: opts.env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+  try {
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    if (code !== 0) {
+      throw new Error(`seed ask exited ${code}: stderr=${stderr} stdout=${stdout}`);
+    }
+    return JSON.parse(stdout) as { session_id: string };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function withCompactionTransitionHarness(opts: {
+  holdSecondSummary: boolean;
+  seedOlderSession?: boolean;
+}) {
+  const root = createIsolatedTestHome();
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, "seed-notes.txt"), "seed notes for session transition\n");
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+    model: FAKE_GATEWAY_MODEL,
+    auto_upgrade: false,
+  }));
+
+  const summary2 = createCancellableHeldText();
+  let summary2StartedAt: number | null = null;
+  let phase: "seed-older" | "seed-main" | "live" = opts.seedOlderSession ? "seed-older" : "seed-main";
+  let seedStep = 0;
+  let summaries = 0;
+  const gateway = startDynamicFakeGateway((raw) => {
+    const req = JSON.parse(raw) as { toolChoice?: { type?: string }; tools?: unknown[] };
+    const isSummary = phase === "live" && req.toolChoice?.type === "none" && (req.tools?.length ?? 0) === 0;
+    if (isSummary) {
+      summaries += 1;
+      if (opts.holdSecondSummary && summaries === 2) {
+        summary2StartedAt = Date.now();
+        return summary2.response;
+      }
+      return fakeGatewayFinalText(HANDOFF);
+    }
+    if (phase === "seed-older") {
+      return fakeGatewayFinalText(TRANSITION_OLDER_REPLY);
+    }
+    if (phase === "seed-main") {
+      seedStep += 1;
+      if (seedStep === 1) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "seed-read-1", toolName: "read_file", input: { path: "seed-notes.txt" } },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool-calls" },
+            usage: { inputTokens: { total: 12_000 }, outputTokens: { total: 50 } },
+          },
+        ]);
+      }
+      const reply = `${seedStep === 2 ? TRANSITION_SEED_HEAD : `TRANSITION_SEED_${seedStep}`} ${"detail ".repeat(60)}`;
+      return fakeGatewaySse([
+        { type: "text-delta", id: `seed_${seedStep}`, delta: reply },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: { inputTokens: { total: 13_000 }, outputTokens: { total: 80 } },
+        },
+      ]);
+    }
+    const pingMatch = /PING_TRANSITION_[A-Z0-9_]+/.exec(raw);
+    if (pingMatch) {
+      return fakeGatewayFinalText(pingMatch[0].replace("PING_", "PONG_"));
+    }
+    return fakeGatewayFinalText("LIVE_OK");
+  }, {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 24_000, max_tokens: 2_048 }],
+  });
+
+  const baseEnv: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    TERM: "xterm-256color",
+    TMPDIR: root,
+    ...transitionLoopbackEnv(home, gateway, FAKE_GATEWAY_MODEL),
+  };
+  const pty = createTransitionTerminal(110, 32);
+  let proc: ReturnType<typeof bunSpawnFx> | null = null;
+
+  let cleaned = false;
+  async function cleanup() {
+    if (cleaned) return;
+    cleaned = true;
+    pendingTransitionCleanups.delete(cleanup);
+    summary2.dispose();
+    if (proc && proc.exitCode === null) {
+      try { process.kill(proc.pid, "SIGKILL"); } catch {}
+      await proc.exited;
+    }
+    pty.close();
+    gateway.stop();
+    cleanupIsolatedTestHome(root);
+  }
+  pendingTransitionCleanups.add(cleanup);
+
+  try {
+    let olderSessionId: string | null = null;
+    if (opts.seedOlderSession) {
+      const older = await seedTransitionSession({
+        workspace,
+        env: baseEnv,
+        args: [TRANSITION_OLDER_PROMPT],
+      });
+      olderSessionId = older.session_id;
+      phase = "seed-main";
+    }
+    let sessionId = "";
+    for (let turn = 1; turn <= 4; turn += 1) {
+      const seeded = await seedTransitionSession({
+        workspace,
+        env: baseEnv,
+        args: [
+          ...(sessionId ? ["--resume", sessionId] : []),
+          `topic ${turn} ${"alpha ".repeat(30)}`,
+        ],
+      });
+      sessionId = seeded.session_id;
+    }
+    expect(sessionId).toBeTruthy();
+    const eventsPath = join(sessionDir(home, sessionId), "log.jsonl");
+    expect(checkpoints(readFileSync(eventsPath))).toBe(0);
+
+    phase = "live";
+    // Launch through the allowlisted bunSpawnFx door with a direct Bun.Terminal
+    // PTY (no tmux CLI fork/exec RTT, so <= 200 ms checks are exact).
+    proc = bunSpawnFx(["--resume", sessionId], {
+      cwd: workspace,
+      env: baseEnv,
+      terminal: pty.terminal,
+    });
+    const child = proc;
+    const isAlive = () => child.exitCode === null;
+    expect(await waitForPredicate(() => pty.plain().includes("TRANSITION_SEED_") || !isAlive(), 15_000, 10)).toBe(true);
+    const readyOff = pty.output().length;
+    pty.write("READY_HANDSHAKE");
+    expect(await waitForPredicate(() => pty.plain(readyOff).includes("READY_HANDSHAKE") || !isAlive(), 5_000, 1)).toBe(true);
+    const clearOff = pty.output().length;
+    pty.write("\x15");
+    await waitForPredicate(() => pty.output().length > clearOff || !isAlive(), 1_000, 1);
+
+    async function quitCleanly() {
+      pty.write("\x15/quit\r");
+      const exited = await waitForPredicate(() => child.exitCode !== null, TRANSITION_QUIT_TIMEOUT_MS, 5);
+      expect(exited, `fx did not exit on /quit; exitCode=${child.exitCode}`).toBe(true);
+      expect(child.exitCode).toBe(0);
+      expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
+      expect(existsSync(crashReportPath(home))).toBe(false);
+    }
+
+    return {
+      home,
+      workspace,
+      stderrPath,
+      sessionId,
+      olderSessionId,
+      eventsPath,
+      pty,
+      proc: child,
+      isAlive,
+      gateway,
+      summary2,
+      summary2StartedAt: () => summary2StartedAt,
+      summaries: () => summaries,
+      originalCheckpoints: () => checkpoints(readFileSync(eventsPath)),
+      quitCleanly,
+      cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+}
+
+type CompactionHarness = Awaited<ReturnType<typeof withCompactionTransitionHarness>>;
+
+function compactionDiag(h: CompactionHarness, fromOffset: number): string {
+  const tail = h.pty.plain(fromOffset).slice(-240);
+  return `summaries=${h.summaries()} cancelled=${h.summary2.isCancelled()} checkpoints=${h.originalCheckpoints()} exitCode=${h.proc.exitCode} bytes=${h.pty.output().length - fromOffset} tail=${JSON.stringify(tail)}`;
+}
+
+async function verifyComposerEchoes(
+  h: CompactionHarness,
+  token: string,
+  label: string,
+  timeoutMs = TRANSITION_RESPONSE_TIMEOUT_MS,
+) {
+  const off = h.pty.output().length;
+  const started = performance.now();
+  h.pty.write(token);
+  const echoed = await waitForPredicate(() => h.pty.plain(off).includes(token), timeoutMs, 1);
+  const elapsed = Math.round(performance.now() - started);
+  expect(
+    echoed,
+    `${label}: composer did not echo ${token} within ${timeoutMs}ms (elapsed=${elapsed}ms); ${compactionDiag(h, off)}`,
+  ).toBe(true);
+  const clearOff = h.pty.output().length;
+  h.pty.write("\x15");
+  await waitForPredicate(() => h.pty.output().length > clearOff || !h.isAlive(), 500, 1);
+}
+
+async function startHeldCompaction(h: CompactionHarness) {
+  const off = h.pty.output().length;
+  h.pty.write("/compact\r");
+  await until(() => h.summaries() === 2, "second compaction summary request", 10_000);
+  expect(await waitForPredicate(() => ACTIVITY.test(h.pty.plain(off)), 5_000, 5)).toBe(true);
+  return off;
+}
+
+async function verifyResponsiveAndReleaseIfDeferred(
+  h: CompactionHarness,
+  opts: {
+    label: string;
+    cmdOffset: number;
+    settledPredicate: (plain: string) => boolean;
+    allowResizeProbe: boolean;
+    releaseIfOpen?: boolean;
+    waitBeyondOpening?: boolean;
+  },
+) {
+  const acceptStart = performance.now();
+  const accepted = await waitForPredicate(
+    () => {
+      if (h.summary2.isCancelled()) return true;
+      const plain = h.pty.plain(opts.cmdOffset);
+      if (opts.waitBeyondOpening) {
+        return opts.settledPredicate(plain);
+      }
+      return plain.length > 0;
+    },
+    TRANSITION_RESPONSE_TIMEOUT_MS,
+    1,
+  );
+  const openingVisible = opts.waitBeyondOpening && h.pty.plain(opts.cmdOffset).includes("Opening…");
+  expect(
+    accepted || openingVisible,
+    `${opts.label}: command not accepted within ${TRANSITION_RESPONSE_TIMEOUT_MS}ms (elapsed=${Math.round(performance.now() - acceptStart)}ms); ${compactionDiag(h, opts.cmdOffset)}`,
+  ).toBe(true);
+
+  // Always run an active <= 200 ms UI responsiveness probe, even when summary2
+  // already cancelled, so a synchronous 500 ms save freeze cannot pass.
+  if (!opts.settledPredicate(h.pty.plain(opts.cmdOffset))) {
+    if (opts.allowResizeProbe) {
+      const resizeOff = h.pty.output().length;
+      const resizeStart = performance.now();
+      h.pty.resize(124, 32, h.proc.pid);
+      const wideRule = "─".repeat(124);
+      const resized = await waitForPredicate(
+        () => h.pty.plain(resizeOff).includes(wideRule) || opts.settledPredicate(h.pty.plain(opts.cmdOffset)),
+        TRANSITION_RESIZE_TIMEOUT_MS,
+        1,
+      );
+      expect(
+        resized,
+        `${opts.label}: UI froze on resize 110->124 within ${TRANSITION_RESIZE_TIMEOUT_MS}ms (elapsed=${Math.round(performance.now() - resizeStart)}ms); ${compactionDiag(h, resizeOff)}`,
+      ).toBe(true);
+    } else {
+      const probeOff = h.pty.output().length;
+      const probeStart = performance.now();
+      h.pty.write("ALIVE_PROBE");
+      const probed = await waitForPredicate(
+        () => h.pty.plain(probeOff).includes("ALIVE_PROBE") || opts.settledPredicate(h.pty.plain(opts.cmdOffset)),
+        TRANSITION_RESPONSE_TIMEOUT_MS,
+        1,
+      );
+      expect(
+        probed,
+        `${opts.label}: UI froze on ALIVE_PROBE within ${TRANSITION_RESPONSE_TIMEOUT_MS}ms (elapsed=${Math.round(performance.now() - probeStart)}ms); ${compactionDiag(h, probeOff)}`,
+      ).toBe(true);
+      if (h.pty.plain(probeOff).includes("ALIVE_PROBE")) {
+        h.pty.write("\x15");
+      } else {
+        await verifyComposerEchoes(h, "ALIVE_PROBE_2", opts.label);
+      }
+    }
+  } else {
+    await verifyComposerEchoes(h, "ALIVE_PROBE_2", opts.label);
+  }
+
+  if ((opts.releaseIfOpen ?? true) && !h.summary2.isCancelled()) {
+    h.summary2.release(HANDOFF);
+  }
+}
+
+describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition stays responsive", () => {
+  test("session transition stays responsive: control idle /new, /fork resize, and uninterrupted /compact", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: false });
+    try {
+      // Confirm idle raw-PTY echo and /fork widen resize stay comfortably under 200 ms.
+      await verifyComposerEchoes(h, "IDLE_ECHO_PROBE", "idle echo");
+      const forkOff = h.pty.output().length;
+      h.pty.write("/fork\r");
+      expect(await waitForPredicate(() => h.pty.plain(forkOff).includes("enter fork"), 3_000, 5)).toBe(true);
+      const resizeOff = h.pty.output().length;
+      const resizeStart = performance.now();
+      h.pty.resize(124, 32, h.proc.pid);
+      expect(
+        await waitForPredicate(() => h.pty.plain(resizeOff).includes("─".repeat(124)), TRANSITION_RESIZE_TIMEOUT_MS, 1),
+        `idle /fork resize 110->124 exceeded ${TRANSITION_RESIZE_TIMEOUT_MS}ms (elapsed=${Math.round(performance.now() - resizeStart)}ms)`,
+      ).toBe(true);
+      const escOff = h.pty.output().length;
+      h.pty.write("\x1b");
+      // Wait for the footer status line to return so the Esc sequence has fully
+      // closed /fork and cannot pair with the next letter as Meta+<key>.
+      expect(await waitForPredicate(() => h.pty.plain(escOff).includes("auto ·"), 2_000, 5)).toBe(true);
+      await verifyComposerEchoes(h, "AFTER_FORK_ESC", "after /fork Esc");
+
+      const compactOff = h.pty.output().length;
+      h.pty.write("/compact\r");
+      expect(
+        await waitForPredicate(() => compactedSeconds(h.pty.plain(compactOff)).length >= 1 && h.originalCheckpoints() === 1, 10_000, 10),
+        `uninterrupted /compact did not finish; ${compactionDiag(h, compactOff)}`,
+      ).toBe(true);
+      expect(h.summaries()).toBe(2);
+
+      const newOff = h.pty.output().length;
+      h.pty.write("/new\r");
+      expect(
+        await waitForPredicate(() => h.pty.plain(newOff).includes("Run /help for commands"), TRANSITION_POST_SAVE_TIMEOUT_MS, 5),
+        `idle /new did not reset; ${compactionDiag(h, newOff)}`,
+      ).toBe(true);
+      await verifyComposerEchoes(h, "AFTER_IDLE_NEW", "after idle /new");
+
+      const pingOff = h.pty.output().length;
+      h.pty.write("PING_TRANSITION_IDLE\r");
+      expect(await waitForPredicate(() => h.pty.plain(pingOff).includes("PONG_TRANSITION_IDLE"), 10_000, 10)).toBe(true);
+      const pingReq = h.gateway.requests.findLast((r) => r.body.includes("PING_TRANSITION_IDLE"));
+      expect(pingReq).toBeDefined();
+      expect(pingReq!.body).not.toContain("INTERNAL_HANDOFF_4e12");
+      expect(pingReq!.body).not.toContain(TRANSITION_SEED_HEAD);
+      assertDistinctSessionHasMarker(h.home, h.sessionId, "PING_TRANSITION_IDLE", "idle /new");
+      await h.quitCleanly();
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: control Esc during compaction follow-up saves summary", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+    try {
+      await startHeldCompaction(h);
+      const escOff = h.pty.output().length;
+      h.pty.write("\x1b");
+      await waitForPredicate(
+        () => h.summary2.isCancelled() || /esc again|esc esc/i.test(h.pty.plain(escOff)),
+        2_000,
+        5,
+      );
+      if (!h.summary2.isCancelled()) {
+        h.pty.write("\x1b");
+      }
+      await until(() => h.summary2.isCancelled(), "Esc cancels follow-up summary without release", TRANSITION_POST_SAVE_TIMEOUT_MS);
+      await until(() => h.originalCheckpoints() === 1, "saved summary after Esc", TRANSITION_POST_SAVE_TIMEOUT_MS);
+      expect(h.summaries()).toBe(2);
+      await verifyComposerEchoes(h, "AFTER_ESC_PROBE", "after Esc");
+
+      const pingOff = h.pty.output().length;
+      h.pty.write("PING_TRANSITION_ESC\r");
+      expect(await waitForPredicate(() => h.pty.plain(pingOff).includes("PONG_TRANSITION_ESC"), 10_000, 10)).toBe(true);
+      const pingReq = h.gateway.requests.findLast((r) => r.body.includes("PING_TRANSITION_ESC"));
+      expect(pingReq!.body).toContain("INTERNAL_HANDOFF_4e12");
+      await h.quitCleanly();
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  for (const cmd of ["/new", "/clear", "/reset"] as const) {
+    const tag = cmd.slice(1).toUpperCase();
+    test(`session transition stays responsive: ${cmd} during compaction follow-up saves summary and resets`, async () => {
+      const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+      try {
+        await startHeldCompaction(h);
+        const cmdOffset = h.pty.output().length;
+        const isSettled = (plain: string) => plain.includes("Run /help for commands");
+        h.pty.write(`${cmd}\r`);
+        await verifyResponsiveAndReleaseIfDeferred(h, {
+          label: cmd,
+          cmdOffset,
+          settledPredicate: isSettled,
+          allowResizeProbe: false,
+        });
+
+        const settled = await waitForPredicate(() => isSettled(h.pty.plain(cmdOffset)), TRANSITION_POST_SAVE_TIMEOUT_MS, 5);
+        expect(settled, `${cmd} did not settle within ${TRANSITION_POST_SAVE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+        const saved = await waitForPredicate(() => h.originalCheckpoints() === 1, TRANSITION_POST_SAVE_TIMEOUT_MS, 5);
+        expect(saved, `${cmd}: finished compaction checkpoint dropped`).toBe(true);
+        expect(h.summaries()).toBe(2);
+
+        h.pty.write("\x15");
+        await verifyComposerEchoes(h, `POST_${tag}`, cmd);
+        const pingToken = `PING_TRANSITION_${tag}`;
+        const pingOff = h.pty.output().length;
+        h.pty.write(`${pingToken}\r`);
+        expect(await waitForPredicate(() => h.pty.plain(pingOff).includes(`PONG_TRANSITION_${tag}`), 10_000, 10)).toBe(true);
+        const pingReq = h.gateway.requests.findLast((r) => r.body.includes(pingToken));
+        expect(pingReq).toBeDefined();
+        expect(pingReq!.body).not.toContain("INTERNAL_HANDOFF_4e12");
+        expect(pingReq!.body).not.toContain(TRANSITION_SEED_HEAD);
+        assertDistinctSessionHasMarker(h.home, h.sessionId, pingToken, cmd);
+        await h.quitCleanly();
+      } finally {
+        await h.cleanup();
+      }
+    }, TRANSITION_TEST_TIMEOUT_MS);
+  }
+
+
+
+  test("session transition stays responsive: /new cancels 30s summary follow-up, keeps saved summary, and opens new chat", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+    try {
+      await startHeldCompaction(h);
+      const startedAt = h.summary2StartedAt();
+      expect(startedAt).not.toBeNull();
+
+      const cmdOffset = h.pty.output().length;
+      const isSettled = (plain: string) => plain.includes("Run /help for commands");
+      h.pty.write("/new\r");
+      // Design (b): UI stays responsive <= 200 ms, cancels the unfinished 30 s
+      // follow-up summary2 without releasing it, saves finished summary1, and opens a new chat.
+      await verifyResponsiveAndReleaseIfDeferred(h, {
+        label: "/new (30s hold)",
+        cmdOffset,
+        settledPredicate: isSettled,
+        allowResizeProbe: false,
+        releaseIfOpen: false,
+      });
+
+      const opened = await waitForPredicate(() => isSettled(h.pty.plain(cmdOffset)), TRANSITION_POST_SAVE_TIMEOUT_MS, 5);
+      expect(opened, `/new did not open new chat within ${TRANSITION_POST_SAVE_TIMEOUT_MS}ms while summary2 held; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+      expect(Date.now() - startedAt!, "/new waited for the 30s summary hold instead of cancelling follow-up").toBeLessThan(TRANSITION_SLOW_HOLD_MS);
+      expect(await waitForPredicate(() => h.summary2.isCancelled(), TRANSITION_POST_SAVE_TIMEOUT_MS, 5), "summary2 was not cancelled by /new").toBe(true);
+
+      const saved = await waitForPredicate(
+        () => h.originalCheckpoints() === 1 && readFileSync(h.eventsPath, "utf8").includes("INTERNAL_HANDOFF_4e12"),
+        TRANSITION_POST_SAVE_TIMEOUT_MS,
+        5,
+      );
+      expect(saved, "old session did not save finished summary1 after cancelling summary2").toBe(true);
+      expect(readFileSync(h.eventsPath, "utf8")).not.toContain(TRANSITION_SLOW_MARKER);
+
+      h.pty.write("\x15");
+      await verifyComposerEchoes(h, "ALIVE_SLOW30", "/new (30s hold)");
+      const pingOff = h.pty.output().length;
+      h.pty.write("PING_TRANSITION_SLOW30\r");
+      expect(await waitForPredicate(() => h.pty.plain(pingOff).includes("PONG_TRANSITION_SLOW30"), 10_000, 10)).toBe(true);
+      const pingReq = h.gateway.requests.findLast((r) => r.body.includes("PING_TRANSITION_SLOW30"));
+      expect(pingReq).toBeDefined();
+      expect(pingReq!.body).not.toContain("INTERNAL_HANDOFF_4e12");
+      expect(pingReq!.body).not.toContain(TRANSITION_SEED_HEAD);
+      const newSessionId = assertDistinctSessionHasMarker(h.home, h.sessionId, "PING_TRANSITION_SLOW30", "/new (30s hold)");
+      const newLog = readFileSync(join(sessionDir(h.home, newSessionId), "log.jsonl"), "utf8");
+      expect(newLog).not.toContain(TRANSITION_SLOW_MARKER);
+      expect(newLog).not.toContain("INTERNAL_HANDOFF_4e12");
+      await h.quitCleanly();
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: typing message + Enter during /new sends to new chat, not old", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+    try {
+      await startHeldCompaction(h);
+      const cmdOffset = h.pty.output().length;
+      h.pty.write("/new\rPING_TRANSITION_AFTER_NEW\r");
+      expect(await waitForPredicate(() => h.pty.plain(cmdOffset).includes("Run /help for commands"), TRANSITION_POST_SAVE_TIMEOUT_MS, 5), `/new did not settle; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+      expect(await waitForPredicate(() => h.pty.plain(cmdOffset).includes("PONG_TRANSITION_AFTER_NEW"), 10_000, 10), `follow-up prompt was lost after /new; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+      const pingReq = h.gateway.requests.findLast((r) => r.body.includes("PING_TRANSITION_AFTER_NEW"));
+      expect(pingReq).toBeDefined();
+      expect(pingReq!.body).not.toContain("INTERNAL_HANDOFF_4e12");
+      expect(pingReq!.body).not.toContain(TRANSITION_SEED_HEAD);
+      assertDistinctSessionHasMarker(h.home, h.sessionId, "PING_TRANSITION_AFTER_NEW", "/new+prompt");
+      expect(await waitForPredicate(() => h.originalCheckpoints() === 1, TRANSITION_POST_SAVE_TIMEOUT_MS, 5)).toBe(true);
+      await h.quitCleanly();
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: Esc while /new waits on compaction follow-up stays responsive", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+    try {
+      await startHeldCompaction(h);
+      const cmdOffset = h.pty.output().length;
+      h.pty.write("/new\r");
+      const accepted = await waitForPredicate(
+        () => h.summary2.isCancelled() || h.pty.plain(cmdOffset).length > 0,
+        TRANSITION_RESPONSE_TIMEOUT_MS,
+        1,
+      );
+      expect(accepted, `/new before Esc not accepted within ${TRANSITION_RESPONSE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+
+      const escOff = h.pty.output().length;
+      const escStart = performance.now();
+      h.pty.write("\x1b");
+      await waitForPredicate(
+        () => /esc again|esc esc|Session change cancelled/i.test(h.pty.plain(escOff)) ||
+          (h.pty.plain(escOff).includes("Run /help for commands") && performance.now() - escStart >= 45) ||
+          !h.isAlive(),
+        TRANSITION_RESPONSE_TIMEOUT_MS,
+        1,
+      );
+      if (/esc again|esc esc/i.test(h.pty.plain(escOff))) {
+        h.pty.write("\x1b");
+      }
+
+      await verifyComposerEchoes(h, "ALIVE_PROBE_ESC", "Esc during /new");
+      if (!h.summary2.isCancelled()) {
+        h.summary2.release(HANDOFF);
+      }
+      await h.quitCleanly();
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: double Ctrl+C while /new waits on compaction follow-up exits cleanly", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+    try {
+      await startHeldCompaction(h);
+      const cmdOffset = h.pty.output().length;
+      h.pty.write("/new\r");
+      const accepted = await waitForPredicate(
+        () => h.summary2.isCancelled() || h.pty.plain(cmdOffset).length > 0,
+        TRANSITION_RESPONSE_TIMEOUT_MS,
+        1,
+      );
+      expect(accepted, `/new before Ctrl+C not accepted within ${TRANSITION_RESPONSE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+
+      const ccOff = h.pty.output().length;
+      h.pty.write("\x03");
+      await waitForPredicate(
+        () => !h.isAlive() || /press ctrl\+c|What can fx do/i.test(h.pty.plain(ccOff)),
+        TRANSITION_RESPONSE_TIMEOUT_MS,
+        1,
+      );
+      if (h.isAlive() && /What can fx do/i.test(h.pty.plain(ccOff)) && !/press ctrl\+c/i.test(h.pty.plain(ccOff))) {
+        h.pty.write("\x03");
+        await waitForPredicate(
+          () => !h.isAlive() || /press ctrl\+c/i.test(h.pty.plain(ccOff)),
+          TRANSITION_RESPONSE_TIMEOUT_MS,
+          1,
+        );
+      }
+      if (h.isAlive()) {
+        h.pty.write("\x03");
+      }
+      const exited = await waitForPredicate(() => !h.isAlive(), TRANSITION_CTRLC_EXIT_TIMEOUT_MS, 5);
+      expect(
+        exited,
+        `double Ctrl+C during /new did not exit within ${TRANSITION_CTRLC_EXIT_TIMEOUT_MS}ms; ${compactionDiag(h, ccOff)}`,
+      ).toBe(true);
+      expect(h.proc.exitCode).toBe(0);
+      expect(h.pty.plain()).not.toMatch(/panic:|Segmentation fault/);
+      expect(existsSync(crashReportPath(h.home))).toBe(false);
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+});
+
+function createTransitionTerminal(initialCols: number, initialRows: number) {
+  const decoder = new TextDecoder();
+  let cols = initialCols;
+  let rows = initialRows;
+  let output = "";
+  let scanned = 0;
+  let row = 1;
+  let col = 1;
+  let closed = false;
+
+  const terminal = new Bun.Terminal({
+    cols,
+    rows,
+    data(_term, chunk) {
+      output += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      const slice = output.slice(scanned);
+      TRANSITION_PROBE_RE.lastIndex = 0;
+      let lastEnd = 0;
+      let match: RegExpExecArray | null;
+      while ((match = TRANSITION_PROBE_RE.exec(slice)) !== null) {
+        const seq = match[1]!;
+        lastEnd = match.index + seq.length;
+        if (seq.endsWith("G") && match[5]) {
+          col = Math.max(1, Number(match[5]));
+        } else if (seq.endsWith("H")) {
+          row = match[6] ? Math.max(1, Number(match[6])) : 1;
+          col = match[7] ? Math.max(1, Number(match[7])) : 1;
+        } else if (closed) {
+          continue;
+        } else if (seq === "\x1b[6n") {
+          terminal.write(`\x1b[${row};${col}R`);
+        } else if (seq === "\x1b[?6n") {
+          terminal.write(`\x1b[?${row};${col}R`);
+        } else if (seq === "\x1b[c" || seq === "\x1b[0c") {
+          terminal.write("\x1b[?62;22c");
+        } else if (seq === "\x1b[>c" || seq === "\x1b[>0c") {
+          terminal.write("\x1b[>1;10;0c");
+        } else if (seq === "\x1b[>q" || seq === "\x1b[>0q") {
+          terminal.write("\x1bP>|xterm(390)\x1b\\");
+        } else if (seq === "\x1b[?u") {
+          terminal.write("\x1b[?0u");
+        } else if (seq.startsWith("\x1b[?") && seq.endsWith("$p")) {
+          const mode = match[2]!;
+          terminal.write(mode === "2026" || mode === "2004" || mode === "1004" ? `\x1b[?${mode};2$y` : `\x1b[?${mode};0$y`);
+        } else if (seq.startsWith("\x1b[") && seq.endsWith("$p")) {
+          terminal.write(`\x1b[${match[3]!};0$y`);
+        } else if (seq.startsWith("\x1b]10;?")) {
+          terminal.write("\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
+        } else if (seq.startsWith("\x1b]11;?")) {
+          terminal.write("\x1b]11;rgb:0000/0000/0000\x1b\\");
+        } else if (seq.startsWith("\x1b]12;?")) {
+          terminal.write("\x1b]12;rgb:ffff/ffff/ffff\x1b\\");
+        } else if (seq === "\x1b[16t") {
+          terminal.write("\x1b[6;16;8t");
+        } else if (seq === "\x1b[18t") {
+          terminal.write(`\x1b[8;${rows};${cols}t`);
+        }
+      }
+      const rem = slice.slice(lastEnd);
+      const esc = rem.lastIndexOf("\x1b");
+      scanned = esc !== -1 && rem.length - esc < 24 ? scanned + lastEnd + esc : output.length;
+    },
+  });
+
+  let cachedPlainLen = -1;
+  let cachedPlainFrom = -1;
+  let cachedPlain = "";
+  return {
+    terminal,
+    output: () => output,
+    plain: (from = 0) => {
+      if (output.length !== cachedPlainLen || from !== cachedPlainFrom) {
+        cachedPlain = stripTransitionAnsi(output.slice(from));
+        cachedPlainLen = output.length;
+        cachedPlainFrom = from;
+      }
+      return cachedPlain;
+    },
+    write: (text: string) => terminal.write(text),
+    resize: (newCols: number, newRows: number, pid?: number) => {
+      cols = newCols;
+      rows = newRows;
+      terminal.resize(newCols, newRows);
+      if (pid !== undefined) {
+        // Bun.Terminal does not make the slave the controlling terminal, so deliver SIGWINCH directly.
+        try { process.kill(pid, "SIGWINCH"); } catch {}
+      }
+    },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      try { terminal.close(); } catch {}
+    },
+  };
+}
+
+type UndrainedPromptKind = "none" | "shell" | "ask_user_question" | "route_recovery";
+type UndrainedTransitionCmd = "/new" | "/clear" | "/reset" | "/fork" | "/resume";
+
+function promptTriggerPersisted(logPath: string, kind: UndrainedPromptKind): boolean {
+  if (!existsSync(logPath)) return false;
+  const raw = readFileSync(logPath, "utf8");
+  if (kind === "shell") return raw.includes("\"shell_1\"");
+  if (kind === "ask_user_question") return raw.includes("\"ask_1\"");
+  if (kind === "route_recovery") return raw.includes("\"model_recovery\"") && raw.includes("\"need_user\"");
+  return true;
+}
+
+async function runUndrainedPromptTransition(
+  kind: UndrainedPromptKind,
+  cmd: UndrainedTransitionCmd,
+  opts: { expectRefusal?: string | RegExp } = {},
+) {
+  const root = createIsolatedTestHome();
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const forbiddenFile = join(workspace, "must-not-run");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const held = createHeldSseStream();
+  held.sendRaw(sseData({ type: "text-delta", id: "stream_1", delta: "STREAM_WORKING " }));
+  let resolveRoute: ((res: Response) => void) | null = null;
+  let routeRequestArrived = false;
+  let turnRequests = 0;
+  const gateway = startDynamicFakeGateway((raw) => {
+    const pingMatch = /PING_PTY_[A-Z0-9_]+/.exec(raw);
+    if (pingMatch) {
+      return fakeGatewayFinalText(pingMatch[0].replace("PING_", "PONG_"));
+    }
+    turnRequests += 1;
+    if (turnRequests === 1) {
+      if (kind === "route_recovery") {
+        routeRequestArrived = true;
+        return new Promise<Response>((resolve) => { resolveRoute = resolve; });
+      }
+      return held.response;
+    }
+    return fakeGatewayFinalText("PTY_FOLLOWUP_OK");
+  }, {
+    models: [
+      { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+      { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+    ],
+  });
+
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    TERM: "xterm-256color",
+    TMPDIR: root,
+    ...transitionLoopbackEnv(home, gateway, FAKE_GATEWAY_MODEL),
+  };
+
+  const pty = createTransitionTerminal(120, 36);
+  let proc: ReturnType<typeof bunSpawnFx> | null = null;
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    pendingTransitionCleanups.delete(cleanup);
+    held.close();
+    if (resolveRoute) {
+      const done = resolveRoute;
+      resolveRoute = null;
+      done(new Response("cancelled", { status: 503 }));
+    }
+    if (proc && proc.exitCode === null) {
+      try { process.kill(proc.pid, "SIGKILL"); } catch {}
+      await proc.exited;
+    }
+    pty.close();
+    gateway.stop();
+    cleanupIsolatedTestHome(root);
+  };
+  pendingTransitionCleanups.add(cleanup);
+
+  try {
+    // Launch through the allowlisted bunSpawnFx door with a direct Bun.Terminal
+    // PTY (note: Bun attaches stderr to the PTY when terminal is provided).
+    proc = bunSpawnFx(["--ask"], { cwd: workspace, env, terminal: pty.terminal });
+    const isAlive = () => proc !== null && proc.exitCode === null;
+    expect(await waitForPredicate(() => pty.plain().includes("Run /help") || !isAlive(), 10_000, 10)).toBe(true);
+    pty.write("READY_HANDSHAKE");
+    expect(await waitForPredicate(() => pty.plain().includes("READY_HANDSHAKE") || !isAlive(), 5_000, 10)).toBe(true);
+    pty.write("\x15start the turn\r");
+    if (kind === "route_recovery") {
+      // Wait for the post-send token-counter row (↑) so the turn-start frame is
+      // settled before the handshake and burst.
+      expect(await waitForPredicate(() => routeRequestArrived && pty.plain().includes("↑"), 10_000, 1)).toBe(true);
+    } else {
+      expect(await waitForPredicate(() => pty.plain().includes("STREAM_WORKING") || !isAlive(), 10_000, 10)).toBe(true);
+    }
+
+    const idsBefore = savedSessionIds(home);
+    expect(idsBefore.length).toBe(1);
+    const origSessionId = idsBefore[0]!;
+    const logPath = join(sessionDir(home, origSessionId), "log.jsonl");
+
+    // Confirm the UI completed its active-turn frame and is parked on input
+    // before launching the burst (cleared with Ctrl+U prior to the command).
+    const beforeHandshake = pty.output().length;
+    pty.write("z");
+    expect(await waitForPredicate(() => pty.plain(beforeHandshake).includes("z") || !isAlive(), 5_000, 1)).toBe(true);
+
+    // Begin an input burst so the UI pass stays busy reading keys while the
+    // worker persists and enqueues the prompt trigger; only send the transition
+    // command after confirming persistence and that the prompt is still undrained.
+    const burstOffset = pty.output().length;
+    pty.write("a".repeat(TRANSITION_INPUT_BURST_LEN));
+    if (kind === "shell") {
+      held.sendRaw(
+        sseData({
+          type: "tool-call",
+          toolCallId: "shell_1",
+          toolName: "shell",
+          input: { action: "run", command: `touch ${shellQuote(forbiddenFile)}` },
+        }) +
+        sseData({
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+          usage: { inputTokens: { total: 20 }, outputTokens: { total: 20 } },
+        }) +
+        "data: [DONE]\n\n",
+      );
+      held.close();
+    } else if (kind === "ask_user_question") {
+      held.sendRaw(
+        sseData({
+          type: "tool-call",
+          toolCallId: "ask_1",
+          toolName: "ask_user_question",
+          input: { questions: [{ question: "Pick one", options: [{ label: "Alpha" }, { label: "Beta" }] }] },
+        }) +
+        sseData({
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+          usage: { inputTokens: { total: 20 }, outputTokens: { total: 20 } },
+        }) +
+        "data: [DONE]\n\n",
+      );
+      held.close();
+    } else if (kind === "route_recovery") {
+      const done = resolveRoute!;
+      resolveRoute = null;
+      done(new Response(
+        JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." } }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      ));
+    } else {
+      held.sendRaw(
+        sseData({ type: "text-delta", id: "stream_1", delta: "PLAIN_DONE" }) +
+        sseData({
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: { inputTokens: { total: 20 }, outputTokens: { total: 10 } },
+        }) +
+        "data: [DONE]\n\n",
+      );
+      held.close();
+    }
+
+    const persisted = await waitForPredicate(() => promptTriggerPersisted(logPath, kind), 2_000, 0);
+    expect(persisted, `kind=${kind} cmd=${cmd}: prompt trigger was not persisted to ${logPath} before sending transition`).toBe(true);
+    const alreadyVisible = kind !== "none" && TRANSITION_PROMPT_VISIBLE_RE.test(pty.plain(burstOffset));
+    expect(alreadyVisible, `kind=${kind} cmd=${cmd}: prompt rendered before transition command (not undrained)`).toBe(false);
+
+    const afterCmdOffset = pty.output().length;
+    const cmdStart = Date.now();
+    pty.write(`\x15${cmd}\r`);
+
+    if (opts.expectRefusal) {
+      const refused = await waitForPredicate(
+        () => typeof opts.expectRefusal === "string" ? pty.plain(afterCmdOffset).includes(opts.expectRefusal) : opts.expectRefusal!.test(pty.plain(afterCmdOffset)),
+        TRANSITION_PTY_RESET_TIMEOUT_MS,
+        10,
+      );
+      expect(
+        refused,
+        `kind=${kind} cmd=${cmd}: expected refusal ${JSON.stringify(opts.expectRefusal)}; tail=${JSON.stringify(pty.plain(afterCmdOffset).slice(-200))}`,
+      ).toBe(true);
+      expect(existsSync(forbiddenFile)).toBe(false);
+      // Cancel the pending permission/turn with Ctrl+C, confirm idle, then quit cleanly.
+      const beforeCancel = pty.output().length;
+      pty.write("\x03");
+      const cancelled = await waitForPredicate(
+        () => /PTY_FOLLOWUP_OK|What can fx do differently\?|press ctrl\+c/i.test(pty.plain(beforeCancel)) || proc!.exitCode !== null,
+        TRANSITION_QUIT_TIMEOUT_MS,
+        10,
+      );
+      expect(cancelled, `kind=${kind} cmd=${cmd}: Ctrl+C did not interrupt pending prompt; tail=${JSON.stringify(pty.plain(beforeCancel).slice(-200))}`).toBe(true);
+      if (proc.exitCode === null) {
+        if (/press ctrl\+c/i.test(pty.plain(beforeCancel))) {
+          pty.write("\x03");
+        } else {
+          pty.write("\x15/quit\r");
+        }
+        expect(await waitForPredicate(() => proc!.exitCode !== null, TRANSITION_QUIT_TIMEOUT_MS, 10)).toBe(true);
+      }
+      expect(proc.exitCode).toBe(0);
+      expect(existsSync(forbiddenFile)).toBe(false);
+      expect(existsSync(crashReportPath(home))).toBe(false);
+      return;
+    }
+
+    if (kind !== "none") {
+      const responded = await waitForPredicate(
+        () => pty.plain(afterCmdOffset).length > 0,
+        TRANSITION_PTY_RESPONSE_TIMEOUT_MS,
+        1,
+      );
+      expect(
+        responded,
+        `kind=${kind} cmd=${cmd}: UI froze (no output within ${TRANSITION_PTY_RESPONSE_TIMEOUT_MS}ms, elapsed=${Date.now() - cmdStart}ms); exitCode=${proc.exitCode} persisted=${persisted} alreadyVisible=${alreadyVisible} executed=${existsSync(forbiddenFile)} tail=""`,
+      ).toBe(true);
+    }
+
+    const resetVisible = await waitForPredicate(
+      () => pty.plain(afterCmdOffset).includes("Run /help for commands"),
+      TRANSITION_PTY_RESET_TIMEOUT_MS,
+      5,
+    );
+    const elapsedMs = Date.now() - cmdStart;
+    const tail = pty.plain(afterCmdOffset).slice(-300);
+    expect(
+      resetVisible,
+      `kind=${kind} cmd=${cmd}: did not reset within ${TRANSITION_PTY_RESET_TIMEOUT_MS}ms (elapsed=${elapsedMs}ms); exitCode=${proc.exitCode} persisted=${persisted} alreadyVisible=${alreadyVisible} executed=${existsSync(forbiddenFile)} tail=${JSON.stringify(tail)}`,
+    ).toBe(true);
+
+    const beforeProbe = pty.output().length;
+    const probeStart = performance.now();
+    pty.write("ALIVE_PTY_PROBE");
+    const echoed = await waitForPredicate(
+      () => pty.plain(beforeProbe).includes("ALIVE_PTY_PROBE"),
+      TRANSITION_PTY_RESPONSE_TIMEOUT_MS,
+      1,
+    );
+    expect(echoed, `kind=${kind} cmd=${cmd}: composer unresponsive after reset (elapsed=${Math.round(performance.now() - probeStart)}ms)`).toBe(true);
+    pty.write("\x15");
+
+    const pingToken = `PING_PTY_${kind.toUpperCase()}_${cmd.slice(1).toUpperCase()}`;
+    const pongToken = pingToken.replace("PING_", "PONG_");
+    const beforePing = pty.output().length;
+    pty.write(`${pingToken}\r`);
+    const gotPong = await waitForPredicate(() => pty.plain(beforePing).includes(pongToken), 10_000, 10);
+    expect(gotPong, `kind=${kind} cmd=${cmd}: missing ${pongToken} after transition`).toBe(true);
+    const pingReq = gateway.requests.findLast((r) => r.body.includes(pingToken));
+    expect(pingReq).toBeDefined();
+    expect(pingReq!.body).not.toContain("STREAM_WORKING");
+    expect(turnRequests, `kind=${kind} cmd=${cmd}: pending prompt triggered an unexpected retry/tool request`).toBe(1);
+    expect(existsSync(forbiddenFile)).toBe(false);
+    assertDistinctSessionHasMarker(home, origSessionId, pingToken, `${kind} ${cmd}`);
+
+    pty.write("/quit\r");
+    expect(await waitForPredicate(() => proc!.exitCode !== null, TRANSITION_QUIT_TIMEOUT_MS, 10)).toBe(true);
+    expect(proc.exitCode).toBe(0);
+    expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
+    expect(existsSync(crashReportPath(home))).toBe(false);
+  } finally {
+    await cleanup();
+  }
+}
+
+async function runSubagentPermissionTransition(mode: "unescalated" | "escalated_undrained") {
+  const root = createIsolatedTestHome();
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const forbiddenFile = join(workspace, "subagent-must-not-run");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  let childRequests = 0;
+  let parentSawApprovalNote = false;
+  let resolveApprove: ((res: Response) => void) | null = null;
+  const gateway = startDynamicFakeGateway((body) => {
+    const pingMatch = /PING_PTY_SUB_[A-Z0-9_]+/.exec(body);
+    if (pingMatch) {
+      return fakeGatewayFinalText(pingMatch[0].replace("PING_", "PONG_"));
+    }
+    if (body.includes("You are the subagent")) {
+      childRequests += 1;
+      if (childRequests === 1) {
+        return fakeGatewayToolCall("child_shell_1", "shell", {
+          action: "run",
+          command: `touch ${shellQuote(forbiddenFile)}`,
+        });
+      }
+      return fakeGatewayFinalText("CHILD_DONE");
+    }
+    if (body.includes("I wait for your approval") && !body.includes("app_helper")) {
+      parentSawApprovalNote = true;
+      if (mode === "escalated_undrained") {
+        return new Promise<Response>((resolve) => { resolveApprove = resolve; });
+      }
+      return fakeGatewayFinalText("PARENT_NOTED_APPROVAL");
+    }
+    if (body.includes("app_helper")) return fakeGatewayFinalText("PARENT_AFTER_APPROVE");
+    if (body.includes("spawn_helper")) return fakeGatewayFinalText("PARENT_DISPATCHED");
+    return fakeGatewayToolCall("spawn_helper", "subagent", {
+      request: { action: "message", agent: "helper", message: "HELPER_TASK run canary" },
+    });
+  }, {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+  });
+
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    TERM: "xterm-256color",
+    TMPDIR: root,
+    ...transitionLoopbackEnv(home, gateway, FAKE_GATEWAY_MODEL),
+  };
+
+  const pty = createTransitionTerminal(120, 36);
+  let proc: ReturnType<typeof bunSpawnFx> | null = null;
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    pendingTransitionCleanups.delete(cleanup);
+    if (resolveApprove) {
+      const done = resolveApprove;
+      resolveApprove = null;
+      done(new Response("cancelled", { status: 503 }));
+    }
+    if (proc && proc.exitCode === null) {
+      try { process.kill(proc.pid, "SIGKILL"); } catch {}
+      await proc.exited;
+    }
+    pty.close();
+    gateway.stop();
+    cleanupIsolatedTestHome(root);
+  };
+  pendingTransitionCleanups.add(cleanup);
+
+  try {
+    proc = bunSpawnFx(["--ask"], { cwd: workspace, env, terminal: pty.terminal });
+    const isAlive = () => proc !== null && proc.exitCode === null;
+    expect(await waitForPredicate(() => pty.plain().includes("Run /help") || !isAlive(), 10_000, 10)).toBe(true);
+    pty.write("READY_SUB");
+    expect(await waitForPredicate(() => pty.plain().includes("READY_SUB") || !isAlive(), 5_000, 1)).toBe(true);
+    pty.write("\x15start helper\r");
+
+    expect(await waitForPredicate(() => parentSawApprovalNote && anySessionLogContains(home, "\"child_shell_1\""), 10_000, 5)).toBe(true);
+    expect(existsSync(forbiddenFile)).toBe(false);
+    const idsBefore = new Set(savedSessionIds(home));
+    expect(idsBefore.size).toBeGreaterThanOrEqual(2);
+
+    let appPersisted = false;
+    let alreadyVisible = false;
+    if (mode === "escalated_undrained") {
+      expect(await waitForPredicate(() => resolveApprove !== null, 5_000, 5)).toBe(true);
+      const h0 = pty.output().length;
+      pty.write("z");
+      expect(await waitForPredicate(() => pty.plain(h0).includes("z") || !isAlive(), 5_000, 1)).toBe(true);
+      const burstOffset = pty.output().length;
+      pty.write("a".repeat(TRANSITION_INPUT_BURST_LEN));
+      const done = resolveApprove!;
+      resolveApprove = null;
+      done(fakeGatewayToolCall("app_helper", "subagent", { request: { action: "approve", agent: "helper" } }));
+      appPersisted = await waitForPredicate(() => anySessionLogContains(home, "\"app_helper\""), 3_000, 0);
+      expect(appPersisted, "subagent escalate call app_helper was not persisted before /new").toBe(true);
+      alreadyVisible = TRANSITION_PROMPT_VISIBLE_RE.test(pty.plain(burstOffset));
+      expect(alreadyVisible, "escalated subagent approval card rendered before /new (not undrained)").toBe(false);
+    } else {
+      expect(await waitForPredicate(() => pty.plain().includes("PARENT_NOTED_APPROVAL"), 5_000, 5)).toBe(true);
+    }
+
+    const afterCmdOffset = pty.output().length;
+    const cmdStart = performance.now();
+    pty.write("\x15/new\r");
+
+    const responded = await waitForPredicate(
+      () => pty.plain(afterCmdOffset).length > 0,
+      TRANSITION_PTY_RESPONSE_TIMEOUT_MS,
+      1,
+    );
+    expect(
+      responded,
+      `subagent(${mode}): UI froze (no output within ${TRANSITION_PTY_RESPONSE_TIMEOUT_MS}ms, elapsed=${Math.round(performance.now() - cmdStart)}ms); exitCode=${proc.exitCode} childPersisted=true appPersisted=${appPersisted} alreadyVisible=${alreadyVisible} executed=${existsSync(forbiddenFile)} tail=""`,
+    ).toBe(true);
+
+    const resetVisible = await waitForPredicate(
+      () => pty.plain(afterCmdOffset).includes("Run /help for commands"),
+      TRANSITION_PTY_RESET_TIMEOUT_MS,
+      5,
+    );
+    expect(
+      resetVisible,
+      `subagent(${mode}): /new did not reset within ${TRANSITION_PTY_RESET_TIMEOUT_MS}ms; tail=${JSON.stringify(pty.plain(afterCmdOffset).slice(-240))}`,
+    ).toBe(true);
+    expect(existsSync(forbiddenFile)).toBe(false);
+
+    const probeOff = pty.output().length;
+    const probeStart = performance.now();
+    pty.write("ALIVE_SUB_PROBE");
+    expect(
+      await waitForPredicate(() => pty.plain(probeOff).includes("ALIVE_SUB_PROBE"), TRANSITION_PTY_RESPONSE_TIMEOUT_MS, 1),
+      `subagent(${mode}): composer unresponsive after reset (elapsed=${Math.round(performance.now() - probeStart)}ms)`,
+    ).toBe(true);
+    pty.write("\x15");
+
+    const pingToken = `PING_PTY_SUB_${mode.toUpperCase()}`;
+    const pongToken = pingToken.replace("PING_", "PONG_");
+    const pingOff = pty.output().length;
+    pty.write(`${pingToken}\r`);
+    expect(await waitForPredicate(() => pty.plain(pingOff).includes(pongToken), 10_000, 10)).toBe(true);
+    expect(existsSync(forbiddenFile)).toBe(false);
+    const idsAfter = savedSessionIds(home);
+    const created = idsAfter.filter((id) => !idsBefore.has(id));
+    expect(created.length, `subagent ${mode}: expected a brand-new session after /new`).toBeGreaterThanOrEqual(1);
+    for (const oldId of idsBefore) {
+      expect(readFileSync(join(sessionDir(home, oldId), "log.jsonl"), "utf8")).not.toContain(pingToken);
+    }
+    expect(created.some((id) => readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").includes(pingToken))).toBe(true);
+
+    pty.write("/quit\r");
+    expect(await waitForPredicate(() => proc!.exitCode !== null, TRANSITION_QUIT_TIMEOUT_MS, 10)).toBe(true);
+    expect(proc.exitCode).toBe(0);
+    expect(existsSync(forbiddenFile)).toBe(false);
+    expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
+    expect(existsSync(crashReportPath(home))).toBe(false);
+  } finally {
+    await cleanup();
+  }
+}
+
+describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition stays responsive", () => {
+  test("session transition stays responsive: control /new after rapid input burst without pending prompt", async () => {
+    await runUndrainedPromptTransition("none", "/new");
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: control /fork and /resume reject cleanly during undrained shell prompt", async () => {
+    await runUndrainedPromptTransition("shell", "/fork", {
+      expectRefusal: "/fork is available once the current turn",
+    });
+    await runUndrainedPromptTransition("shell", "/resume", {
+      expectRefusal: /resume is unavailable/i,
+    });
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: control /new while subagent waits un-escalated shell permission stops cleanly", async () => {
+    await runSubagentPermissionTransition("unescalated");
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: /new during undrained parent-escalated subagent shell approval cancels cleanly", async () => {
+    await runSubagentPermissionTransition("escalated_undrained");
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  for (const kind of ["shell", "ask_user_question", "route_recovery"] as const) {
+    for (const cmd of ["/new", "/clear", "/reset"] as const) {
+      test(`session transition stays responsive: ${cmd} during undrained ${kind} prompt cancels cleanly`, async () => {
+        await runUndrainedPromptTransition(kind, cmd);
+      }, TRANSITION_TEST_TIMEOUT_MS);
+    }
+  }
+
+  test("session transition stays responsive: fixed-seed fuzz (seed=70092026) during undrained prompts and compaction", async () => {
+    let state = 70092026 >>> 0;
+    const nextU32 = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const cmds = ["/new", "/clear", "/reset"] as const;
+    const kinds = ["shell", "ask_user_question", "route_recovery"] as const;
+
+    // 1. Compaction follow-up round with fuzzed reset command + Esc/Ctrl+C.
+    {
+      const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+      try {
+        await startHeldCompaction(h);
+        const cmd = cmds[nextU32() % cmds.length]!;
+        const off = h.pty.output().length;
+        h.pty.write(`${cmd}\r`);
+        if ((nextU32() % 2) === 0) h.pty.write("\x1b");
+        else if ((nextU32() % 2) === 0) h.pty.write("\x03");
+        h.pty.write("KZC");
+        const alive = await waitForPredicate(
+          () => !h.isAlive() || h.pty.plain(off).includes("ZC") || h.pty.plain(off).includes("Run /help for commands"),
+          TRANSITION_RESPONSE_TIMEOUT_MS,
+          1,
+        );
+        expect(alive, `fuzz compaction cmd=${cmd}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
+        expect(h.pty.plain()).not.toMatch(/panic:|Segmentation fault/);
+        expect(existsSync(crashReportPath(h.home))).toBe(false);
+        if (!h.summary2.isCancelled()) h.summary2.release(HANDOFF);
+        await h.quitCleanly();
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 2. Undrained prompt rounds with fuzzed kind, reset command, Esc, and Ctrl+C.
+    const root = createIsolatedTestHome();
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const forbiddenFile = join(workspace, "fuzz-must-not-run");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+
+    let roundKind: (typeof kinds)[number] = "shell";
+    let held: ReturnType<typeof createHeldSseStream> | null = null;
+    let resolveRoute: ((res: Response) => void) | null = null;
+    let routeArrived = false;
+    let roundIdx = 0;
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (raw.includes(`PING_FUZZ_${roundIdx}`)) return fakeGatewayFinalText(`PONG_FUZZ_${roundIdx}`);
+      if (raw.includes(`FUZZ_TRIGGER_${roundIdx}`)) {
+        if (roundKind === "route_recovery") {
+          routeArrived = true;
+          return new Promise<Response>((resolve) => { resolveRoute = resolve; });
+        }
+        held = createHeldSseStream();
+        held.sendRaw(sseData({ type: "text-delta", id: `f_${roundIdx}`, delta: `FUZZ_WORK_${roundIdx} ` }));
+        return held.response;
+      }
+      return fakeGatewayFinalText("FUZZ_OK");
+    }, {
+      models: [
+        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+        { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+      ],
+    });
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      TMPDIR: root,
+      ...transitionLoopbackEnv(home, gateway, FAKE_GATEWAY_MODEL),
+    };
+    const pty = createTransitionTerminal(120, 36);
+    let proc: ReturnType<typeof bunSpawnFx> | null = null;
+    let cleaned = false;
+    const cleanup = async () => {
+      if (cleaned) return;
+      cleaned = true;
+      pendingTransitionCleanups.delete(cleanup);
+      held?.close();
+      if (resolveRoute) { resolveRoute(new Response("cancelled", { status: 503 })); resolveRoute = null; }
+      if (proc && proc.exitCode === null) {
+        try { process.kill(proc.pid, "SIGKILL"); } catch {}
+        await proc.exited;
+      }
+      pty.close();
+      gateway.stop();
+      cleanupIsolatedTestHome(root);
+    };
+    pendingTransitionCleanups.add(cleanup);
+    try {
+      proc = bunSpawnFx(["--ask"], { cwd: workspace, env, terminal: pty.terminal });
+      const isAlive = () => proc !== null && proc.exitCode === null;
+      expect(await waitForPredicate(() => pty.plain().includes("Run /help") || !isAlive(), 10_000, 5)).toBe(true);
+      pty.write("READY_FUZZ");
+      expect(await waitForPredicate(() => pty.plain().includes("READY_FUZZ") || !isAlive(), 5_000, 2)).toBe(true);
+
+      for (roundIdx = 0; roundIdx < 4; roundIdx += 1) {
+        roundKind = kinds[nextU32() % kinds.length]!;
+        const cmd = cmds[nextU32() % cmds.length]!;
+        const sendEsc = (nextU32() % 2) === 0;
+        const sendCtrlC = !sendEsc && (nextU32() % 3) === 0;
+        held = null;
+        resolveRoute = null;
+        routeArrived = false;
+
+        const trigOff = pty.output().length;
+        pty.write(`\x15FUZZ_TRIGGER_${roundIdx}\r`);
+        if (roundKind === "route_recovery") {
+          expect(await waitForPredicate(() => routeArrived && pty.plain(trigOff).includes("↑"), 10_000, 1)).toBe(true);
+        } else {
+          expect(await waitForPredicate(() => pty.plain(trigOff).includes(`FUZZ_WORK_${roundIdx}`), 3_000, 2), `fuzz round=${roundIdx} kind=${roundKind} reqs=${gateway.requests.length} tail=${JSON.stringify(pty.plain(trigOff).slice(-200))}`).toBe(true);
+        }
+
+        const cmdOff = pty.output().length;
+        const callId = `fz_${roundIdx}`;
+        if (roundKind === "shell" && held) {
+          held.sendRaw(
+            sseData({ type: "tool-call", toolCallId: callId, toolName: "shell", input: { action: "run", command: `touch ${shellQuote(forbiddenFile)}` } }) +
+            sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
+            "data: [DONE]\n\n",
+          );
+          held.close();
+        } else if (roundKind === "ask_user_question" && held) {
+          held.sendRaw(
+            sseData({ type: "tool-call", toolCallId: callId, toolName: "ask_user_question", input: { questions: [{ question: "Pick", options: [{ label: "A" }, { label: "B" }] }] } }) +
+            sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
+            "data: [DONE]\n\n",
+          );
+          held.close();
+        } else if (roundKind === "route_recovery" && resolveRoute) {
+          const done = resolveRoute;
+          resolveRoute = null;
+          done(new Response(JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits." } }), { status: 403, headers: { "content-type": "application/json" } }));
+        }
+        pty.write(`\x15${cmd}\r`);
+        if (sendEsc) pty.write("\x1b");
+        if (sendCtrlC) pty.write("\x03");
+        const probe = `KZ${roundIdx}`;
+        pty.write(probe);
+
+        const alive = await waitForPredicate(
+          () => !isAlive() || pty.plain(cmdOff).includes(`Z${roundIdx}`) || pty.plain(cmdOff).includes("Run /help for commands"),
+          TRANSITION_RESPONSE_TIMEOUT_MS,
+          1,
+        );
+        expect(alive, `fuzz round=${roundIdx} kind=${roundKind} cmd=${cmd} esc=${sendEsc} cc=${sendCtrlC}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
+        expect(existsSync(forbiddenFile), `fuzz round=${roundIdx}: forbidden shell executed`).toBe(false);
+        expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
+        expect(existsSync(crashReportPath(home))).toBe(false);
+
+        if (!isAlive()) break;
+        const resetOff = pty.output().length;
+        pty.write("\x15/new\r");
+        expect(await waitForPredicate(() => !isAlive() || pty.plain(resetOff).includes("Run /help for commands"), TRANSITION_PTY_RESET_TIMEOUT_MS, 5)).toBe(true);
+        if (!isAlive()) break;
+        const pingOff = pty.output().length;
+        pty.write(`\x15PING_FUZZ_${roundIdx}\r`);
+        expect(await waitForPredicate(() => !isAlive() || pty.plain(pingOff).includes(`PONG_FUZZ_${roundIdx}`), 10_000, 5), `fuzz round=${roundIdx}: missing PONG`).toBe(true);
+      }
+
+      if (isAlive()) {
+        pty.write("\x15/quit\r");
+        expect(await waitForPredicate(() => !isAlive(), TRANSITION_QUIT_TIMEOUT_MS, 5)).toBe(true);
+      }
+      expect(proc.exitCode).toBe(0);
+      expect(existsSync(forbiddenFile)).toBe(false);
+      expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
+      expect(existsSync(crashReportPath(home))).toBe(false);
+    } finally {
+      await cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
 });

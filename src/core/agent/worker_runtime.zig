@@ -4441,6 +4441,7 @@ pub const WorkerRuntime = struct {
         self.active_context_compaction = false;
         self.worker_cond.broadcast(io_mod.getIo());
         self.worker_mutex.unlock(io_mod.getIo());
+        loop_wake.notify();
     }
 
     /// Marks an agent turn that is executed directly rather than dequeued by
@@ -5825,7 +5826,7 @@ pub const WorkerRuntime = struct {
         _ = self.permission_requests_in_line.fetchAdd(1, .release);
         // Tells a waiter on the worker that one more request is in line.
         self.worker_cond.broadcast(io_mod.getIo());
-        while (self.pending_permission_waiting and !self.worker_stop_requested) {
+        while (self.pending_permission_waiting and !self.worker_stop_requested and (any_time or !self.worker_cancel_requested.load(.seq_cst))) {
             self.waitForChange() catch break;
         }
         _ = self.permission_requests_in_line.fetchSub(1, .release);
@@ -5883,7 +5884,7 @@ pub const WorkerRuntime = struct {
         }
 
         _ = self.permission_waits.fetchAdd(1, .release);
-        while (self.pending_permission_response == null and !self.worker_stop_requested) {
+        while (self.pending_permission_response == null and !self.worker_stop_requested and (any_time or !self.worker_cancel_requested.load(.seq_cst))) {
             self.waitForChange() catch break;
         }
         _ = self.permission_waits.fetchSub(1, .release);
@@ -6060,11 +6061,12 @@ pub const WorkerRuntime = struct {
     ) !?[][]u8 {
         const owned = try dupeOwnedQuestionBatch(alloc, entries, source);
         var owns_pending_question = true;
-        errdefer if (owns_pending_question) freeOwnedQuestionBatch(alloc, owned);
+        defer if (owns_pending_question) freeOwnedQuestionBatch(alloc, owned);
 
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
 
+        if (self.worker_processing and self.worker_cancel_requested.load(.seq_cst)) return null;
         std.debug.assert(self.pending_question_shared == null);
         self.pending_question_shared = owned;
         freeQuestionResponse(alloc, self.pending_question_response);
@@ -6082,7 +6084,7 @@ pub const WorkerRuntime = struct {
         self.worker_cond.broadcast(io_mod.getIo());
 
         _ = self.question_waits.fetchAdd(1, .release);
-        while (self.pending_question_response == .pending and !self.worker_stop_requested) {
+        while (self.pending_question_response == .pending and !self.worker_stop_requested and (!self.worker_processing or !self.worker_cancel_requested.load(.seq_cst))) {
             self.waitForChange() catch break;
         }
         _ = self.question_waits.fetchSub(1, .release);
@@ -14920,6 +14922,175 @@ test "cancelling a turn declines a permission request that waits on a file revie
     try std.testing.expect(ended);
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, state.decision.?);
     try std.testing.expect(runtime.pending_permission_review == null);
+}
+
+test "b9a: cancelled permission and question waits unblock while any_time stays open" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
+    const Helpers = struct {
+        fn runCompaction(s: *QuestionThreadState, rt: *WorkerRuntime, e: []const types.QuestionBatchEntry) void {
+            defer s.returned.set(io_mod.getIo());
+            s.answers = rt.requestCompactionAnswerBlocking(std.testing.allocator, e) catch |err| {
+                s.err = err;
+                return;
+            };
+        }
+    };
+
+    // 1. Pre-set worker_cancel_requested denies non-any_time permission without waiting.
+    {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        runtime.requestCancel();
+        var state = PermissionThreadState{};
+        const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "before_enter" });
+        const ended = testing_event.setWithin(&state.returned, 150);
+        if (!ended) runtime.requestStop();
+        thread.join();
+        try std.testing.expect(ended);
+        try std.testing.expectEqual(types.ToolPermissionDecision.deny, state.decision.?);
+        try std.testing.expect(!runtime.permissionWaiting());
+    }
+
+    // 2. Queued turn permission unblocks and denies when requestTurnCancel fires.
+    {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        var first = PermissionThreadState{};
+        var second = PermissionThreadState{};
+        const t1 = try std.Thread.spawn(.{}, runPermissionRequest, .{ &first, &runtime, "first" });
+        _ = try waitForPermissionLabel(&runtime, "first");
+        const t2 = try std.Thread.spawn(.{}, runPermissionRequest, .{ &second, &runtime, "second" });
+        {
+            runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.worker_mutex.unlock(io_mod.getIo());
+            while (runtime.permission_requests_in_line.load(.acquire) == 0) {
+                runtime.waitForChangeTimeout(.{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .boot } }) catch break;
+            }
+        }
+        runtime.requestTurnCancel();
+        const e1 = testing_event.setWithin(&first.returned, 200);
+        const e2 = testing_event.setWithin(&second.returned, 200);
+        if (!e1 or !e2) runtime.requestStop();
+        t1.join();
+        t2.join();
+        try std.testing.expect(e1 and e2);
+        try std.testing.expectEqual(types.ToolPermissionDecision.deny, first.decision.?);
+        try std.testing.expectEqual(types.ToolPermissionDecision.deny, second.decision.?);
+    }
+
+    // 3. Stale worker_cancel_requested while idle keeps any_time=true permission waiting.
+    {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = false;
+        runtime.requestCancel();
+        var state = PermissionThreadState{};
+        const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &state, &runtime, "any_time" });
+        const request_id = try waitForPermissionLabel(&runtime, "any_time");
+        try std.testing.expect(!testing_event.setWithin(&state.returned, 20));
+        try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+        const ended = testing_event.setInTime(&state.returned);
+        if (!ended) runtime.requestStop();
+        thread.join();
+        try std.testing.expect(ended);
+        try std.testing.expectEqual(types.ToolPermissionDecision.once, state.decision.?);
+    }
+
+    // 4. All 4 QuestionPromptSource waits return null immediately when pre-cancelled or cancelled while waiting.
+    inline for (.{ runQuestionRequest, runRouteRecoveryRequest, Helpers.runCompaction, runMcpElicitationRequest }) |runner| {
+        var pre_rt = WorkerRuntime{};
+        defer pre_rt.deinit(alloc);
+        pre_rt.worker_processing = true;
+        pre_rt.requestCancel();
+        var pre = QuestionThreadState{};
+        const tp = try std.Thread.spawn(.{}, runner, .{ &pre, &pre_rt, &entries });
+        const ep = testing_event.setWithin(&pre.returned, 150);
+        if (!ep) pre_rt.requestStop();
+        tp.join();
+        defer freeAnswers(alloc, pre.answers);
+        try std.testing.expect(ep);
+        try std.testing.expect(pre.answers == null);
+
+        var live_rt = WorkerRuntime{};
+        defer live_rt.deinit(alloc);
+        live_rt.worker_processing = true;
+        var live = QuestionThreadState{};
+        const tl = try std.Thread.spawn(.{}, runner, .{ &live, &live_rt, &entries });
+        var snap = try waitForQuestionSnapshot(&live_rt);
+        snap.deinit(alloc);
+        live_rt.requestCancel();
+        const el = testing_event.setWithin(&live.returned, 150);
+        if (!el) live_rt.requestStop();
+        tl.join();
+        defer freeAnswers(alloc, live.answers);
+        try std.testing.expect(el);
+        try std.testing.expect(live.answers == null);
+    }
+}
+
+test "b9a: compaction question stays open after Esc leaves cancel flag set" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
+    const Helpers = struct {
+        fn runCompaction(s: *QuestionThreadState, rt: *WorkerRuntime, e: []const types.QuestionBatchEntry) void {
+            defer s.returned.set(io_mod.getIo());
+            s.answers = rt.requestCompactionAnswerBlocking(std.testing.allocator, e) catch |err| {
+                s.err = err;
+                return;
+            };
+        }
+    };
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(1));
+    runtime.requestCancel();
+    runtime.finishProcessing();
+    try std.testing.expect(runtime.isCancelRequested());
+
+    try runtime.enqueueContextCompaction(.{
+        .turn_id = 2,
+        .model = try alloc.dupe(u8, "anthropic/claude-opus-4.6"),
+        .api_key = try alloc.dupe(u8, "key"),
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+    });
+    const work = (try runtime.tryTakeNextWork(alloc)).?;
+    defer freeWorkItem(alloc, work);
+    try std.testing.expect(!runtime.isCancelRequested());
+
+    var state = QuestionThreadState{};
+    const thread = try std.Thread.spawn(.{}, Helpers.runCompaction, .{ &state, &runtime, &entries });
+    var snap = try waitForQuestionSnapshot(&runtime);
+    snap.deinit(alloc);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    const ended = testing_event.setInTime(&state.returned);
+    if (!ended) runtime.requestStop();
+    thread.join();
+    defer freeAnswers(alloc, state.answers);
+    try std.testing.expect(ended);
+    try std.testing.expectEqual(@as(usize, 1), state.answers.?.len);
+    try std.testing.expectEqualStrings("Yes", state.answers.?[0]);
+
+    // Idle MCP elicitation after Esc (worker_processing=false, cancel_requested=true) stays open until answered.
+    runtime.finishProcessing();
+    runtime.requestCancel();
+    try std.testing.expect(!runtime.isProcessing() and runtime.isCancelRequested());
+    var mcp_state = QuestionThreadState{};
+    const mcp_thread = try std.Thread.spawn(.{}, runMcpElicitationRequest, .{ &mcp_state, &runtime, &entries });
+    var mcp_snap = try waitForQuestionSnapshot(&runtime);
+    mcp_snap.deinit(alloc);
+    try std.testing.expect(!testing_event.setWithin(&mcp_state.returned, 20));
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    const mcp_ended = testing_event.setInTime(&mcp_state.returned);
+    if (!mcp_ended) runtime.requestStop();
+    mcp_thread.join();
+    defer freeAnswers(alloc, mcp_state.answers);
+    try std.testing.expect(mcp_ended);
+    try std.testing.expectEqualStrings("Yes", mcp_state.answers.?[0]);
 }
 
 test "question resume observer runs only for accepted answers before releasing the worker" {

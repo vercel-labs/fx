@@ -1087,6 +1087,12 @@
       "iterations": 5000000
     },
     {
+      "name": "live_session_transition_decision",
+      "module": "fx",
+      "test": "live session transition decisions keep defer invariants on fuzzed sequences",
+      "iterations": 5000000
+    },
+    {
       "name": "subagent_task_line",
       "module": "fx",
       "test": "trace subagent records stay valid JSON lines and never show part of a planted secret for fuzzed text",

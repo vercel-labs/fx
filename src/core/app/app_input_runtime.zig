@@ -1833,6 +1833,11 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             const session_rt = app_session_runtime.Runtime(App);
             defer session_rt.finishDeferredSessionInputReplay(app, agents.screenAgentOf(app));
+            const defer_enter = byte == '\r' and !app.input_runtime.paste.active() and !command_specs.matchesSlashExact(app.slashRegistry(), std.mem.trim(u8, app.input_runtime.edit_state.input.items, " \t\r\n"), .quit);
+            if (session_rt.isWaitingOnWorker(agents.screenAgentOf(app)) and !defer_enter and (byte == ctrl_c_byte or byte == 0x1b or app.terminal_input_runtime.hasPendingTerminalAction() or !app.terminal_input_runtime.hasDeferredSessionInput())) {
+                try handleTerminalByteWithLimitsAt(app, byte, arrival_ms, input_limits, max_prompt_history);
+                return;
+            }
             while (true) {
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy != null or
                     app.terminal_input_runtime.hasDeferredSessionInput())
@@ -5834,6 +5839,13 @@ pub fn Runtime(comptime App: type) type {
 
         fn resolveEscape(app: *App, agent: *AppAgent, was_cancel_pending: bool, now: i64) !void {
             if (try full_transcript_rt.routeAction(app, agent, .escape)) return;
+            if (comptime agents.hasAgentField(App, "session_persistence")) if (app_session_runtime.Runtime(App).isWaitingOnWorker(agent)) {
+                try app_session_runtime.Runtime(App).cancelPendingLiveSessionForEscape(app, agent);
+                _ = disarmEscapeClear(app);
+                _ = disarmEscapeInterrupt(app, "session_transition");
+                app.shell.render_requests.request(.footer);
+                return;
+            };
             // Ahead of the prompts: the open agent list shows `agent` only as
             // a preview, and Esc goes back from it, unless the sign-in picker
             // covers it.
