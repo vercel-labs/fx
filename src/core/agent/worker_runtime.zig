@@ -3091,8 +3091,8 @@ pub const WorkerRuntime = struct {
         };
     }
 
-    /// Records a prompt the person typed that waits before this worker, such as one the submit gate holds while a
-    /// hook check runs, through the same writer as the worker's own admission, so a crash during the wait keeps
+    /// Records a prompt the person typed that waits before this worker, through the same writer as the worker's
+    /// own admission, so a crash during the wait keeps
     /// it (RULES H1). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
     /// gets no second record, and withdraws it if the prompt leaves first (`withdrawAcceptedInput`).
     pub fn acceptUserInput(self: *WorkerRuntime, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
@@ -5088,7 +5088,7 @@ pub const WorkerRuntime = struct {
     }
 
     /// Generation of the active unconsumed root/instance missing-model wait for
-    /// the current turn, or 0 when nothing waits. Captured before deferred hooks
+    /// the current turn, or 0 when nothing waits. Captured before later waits
     /// so a late completion cannot resume a different wait.
     pub fn activeMissingModelWaitGeneration(self: *WorkerRuntime) u64 {
         self.worker_mutex.lockUncancelable(io_mod.getIo());

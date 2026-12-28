@@ -93,7 +93,7 @@ pub const TurnFinalizationGuard = struct {
     /// the turn theirs, so it ends with its turn-end sound.
     monitor_events_only: bool = false,
     /// The user stopped the turn with a cancel, not a steering message. Set in `finish`
-    /// once the host has said so; `processAgentPrompt` runs the user's Interrupt hooks for it.
+    /// once the host has said so.
     ended_by_user: bool = false,
     compacted_execution: execution_memory.CompactedExecutionBoundary = .{},
     /// The runtime context this turn captured for the session, if it did.
@@ -743,27 +743,6 @@ pub fn finishExecutionOnlyFailureIfNeeded(
 
     try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
     return true;
-}
-
-/// A turn that a hook stopped before its first request is saved as a failed
-/// turn with its prompt even when it did nothing else, so each stopped turn
-/// keeps its prompt, not only one that happened to hold a turn note.
-pub fn finishFailureKeepingPrompt(
-    deps: *const AgentRuntimeDeps,
-    finalization: *TurnFinalizationGuard,
-    arena: Allocator,
-    job: QueuedPrompt,
-    current_turn_messages: []const ChatMessage,
-    summary: *TurnSummaryAccumulator,
-    finish_trace: *PromptFinishTrace,
-    terminal_materializing: *bool,
-    trace_outcome: []const u8,
-) !void {
-    const execution = try execution_memory.buildExecutionMemory(
-        arena,
-        current_turn_messages,
-    );
-    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
 }
 
 fn finishFailedTurn(

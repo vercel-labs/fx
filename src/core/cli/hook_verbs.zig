@@ -803,64 +803,6 @@ pub fn statusHooks(arena: Allocator, enabled: bool, home: ?[]const u8, workspace
     return .{ .summary = summary };
 }
 
-/// Reads one old run-log line for the decoder fuzz target. Null when the line is not a JSON object
-/// with every field the old log wrote.
-pub fn parseHookLogLine(arena: Allocator, line: []const u8) !?output_contracts.HookLogEntry {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    if (parsed != .object) return null;
-    return readHookLogEntry(parsed.object) catch null;
-}
-
-const LogFieldError = error{MalformedLogField};
-
-fn readHookLogEntry(object: std.json.ObjectMap) LogFieldError!output_contracts.HookLogEntry {
-    return .{
-        .time_ms = try logInteger(object, "time_ms"),
-        .event = try logText(object, "event"),
-        .match = try logOptionalText(object, "match"),
-        .surface = try logText(object, "surface"),
-        .session_id = try logOptionalText(object, "session_id"),
-        .ran = try logCount(object, "ran"),
-        .decision = try logText(object, "decision"),
-        .decided_by = try logOptionalText(object, "decided_by"),
-        .reason = try logOptionalText(object, "reason"),
-        .notices = try logCount(object, "notices"),
-    };
-}
-
-fn logValue(object: std.json.ObjectMap, key: []const u8) LogFieldError!std.json.Value {
-    return object.get(key) orelse error.MalformedLogField;
-}
-
-fn logText(object: std.json.ObjectMap, key: []const u8) LogFieldError![]const u8 {
-    const value = try logValue(object, key);
-    if (value != .string) return error.MalformedLogField;
-    return value.string;
-}
-
-fn logOptionalText(object: std.json.ObjectMap, key: []const u8) LogFieldError!?[]const u8 {
-    const value = try logValue(object, key);
-    return switch (value) {
-        .null => null,
-        .string => |text| text,
-        else => error.MalformedLogField,
-    };
-}
-
-fn logInteger(object: std.json.ObjectMap, key: []const u8) LogFieldError!i64 {
-    const value = try logValue(object, key);
-    if (value != .integer) return error.MalformedLogField;
-    return value.integer;
-}
-
-fn logCount(object: std.json.ObjectMap, key: []const u8) LogFieldError!usize {
-    const number = try logInteger(object, key);
-    return std.math.cast(usize, number) orelse error.MalformedLogField;
-}
-
 test "fx's own agent is refused changing verbs before the home or any file is read" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();

@@ -215,8 +215,6 @@ class Repo:
     def check(self, name: str, env: dict[str, str] | None = None, add: bool = True) -> subprocess.CompletedProcess[bytes]:
         if add:
             git(self.path, "add", "-A")
-        if name == "hooks":
-            return subprocess.run(["python3", "-B", "-m", "scripts.check_boundaries", name], cwd=self.path, capture_output=True, env=env)
         return subprocess.run(["bash", f"scripts/check-{name}-boundary.sh"], cwd=self.path, capture_output=True, env=env)
 
 
@@ -650,6 +648,34 @@ class OwnImportsTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stderr)
                 self.assertIn(f'{source}:1:@import("out.zig")'.encode(), result.stderr)
 
+    def test_the_hooks_check_reads_each_target_whole(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/libfx/hooks/answer.zig": 'const std = @import("std");\n'})
+        self.assertEqual(0, repo.check("hooks").returncode)
+        repo.write({"src/libfx/hooks/answer.zig": r'const r = @import("std:1:@import(\"answer.zig");' + "\n"})
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/libfx/hooks/answer.zig:1:@import("std:1:@import("answer.zig")', result.stderr)
+
+    def test_the_hook_decisions_import_nothing_of_fx_and_do_no_io(self) -> None:
+        repo = Repo(self)
+        repo.write({
+            "src/core/shared/other.zig": "",
+            "src/libfx/hooks/merge.zig": 'const other = @import("../../core/shared/other.zig");\n',
+        })
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/libfx/hooks/merge.zig:1:@import("../../core/shared/other.zig")', result.stderr)
+
+        repo.write({"src/libfx/hooks/merge.zig": 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n'})
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/libfx/hooks/merge.zig:3:     std.debug.print("x", .{});', result.stderr)
+
+
+class NoReachTests(unittest.TestCase):
+    """An agent reaches no screen, also through one file it imports."""
+
     def setUp(self) -> None:
         self.repo = Repo(self)
 
@@ -873,7 +899,7 @@ class ScanTests(unittest.TestCase):
     def test_code_after_the_first_test_outside_every_test_is_the_module_s(self) -> None:
         # These rules read code after a file's first top-level test too,
         # outside every test.
-        files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING]
+        files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING] + [("hooks", "src/libfx/hooks/plan.zig")]
         for name, path in files:
             for text, line, shown in (
                 ('const std = @import("std");\ntest "t" {}\nconst io = std.Io;\n', 3, "const io = std.Io;"),
@@ -2480,10 +2506,8 @@ class NameFrontDoorTests(unittest.TestCase):
 class RulesTests(unittest.TestCase):
     def test_every_check_script_runs_its_rule(self) -> None:
         scripts = {path.name for path in (ROOT / "scripts").glob("check-*-boundary.sh")} - {"check-libfx-boundary.sh"}
-        self.assertEqual({f"check-{name}-boundary.sh" for name in check_boundaries.RULES if name != "hooks"}, scripts)
+        self.assertEqual({f"check-{name}-boundary.sh" for name in check_boundaries.RULES}, scripts)
         for name in check_boundaries.RULES:
-            if name == "hooks":
-                continue
             with self.subTest(name):
                 text = (ROOT / "scripts" / f"check-{name}-boundary.sh").read_text(encoding="utf-8")
                 self.assertIn(f"exec python3 -B -m scripts.check_boundaries {name}\n", text)

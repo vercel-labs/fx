@@ -1389,7 +1389,6 @@ pub fn Runtime(comptime App: type) type {
                 else
                     false,
                 .status_note_replaces_hint = orphanDiscardHintShown(app),
-                .gate_status = "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
                 else

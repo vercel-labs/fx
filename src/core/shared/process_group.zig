@@ -2,7 +2,7 @@
 //! `run`), and the one list of the children fx has not reaped yet and of
 //! its connections to the shared MCP owner.
 //!
-//! Each entry is listed with its owner and with how it stops, until its
+//! Each entry is listed with how it stops, until its
 //! caller calls `release`: once it reaped the child, or after it killed a
 //! child it stops and before it reaps it (`killAndReap`), or once it closed
 //! the connection:
@@ -19,14 +19,11 @@
 //! - `connection`: a connection to the shared MCP owner is shut down, so the
 //!   owner stops the servers only this fx held.
 //!
-//! The owner is the hooks runtime that started a hook, or 0 for a child that
-//! belongs to fx itself. A cancel stops only what the turns own
-//! (`killTurnChildren`), and leaves fx's own children to fx's exit. A close,
-//! the end of the client's input, and the window's hang-up while no turn
-//! runs stop every entry, each by how it stops, in the same one pass
+//! A close, the end of the client's input, and the window's hang-up while no
+//! turn runs stop every entry, each by how it stops, in the same one pass
 //! (`stopEvery`). A handler that ends fx in signal context stops every child
 //! it can by signal (`killLive`) (`tests/tla/recovery/HeadlessClose.tla`
-//! CloseStop, StopsByKind, CancelScope).
+//! CloseStop, StopsByKind).
 //!
 //! A start takes its slot in one step with the check that fx's end began
 //! (`stopEvery`, `stopAll`): once it began, no start spawns. From a close's
@@ -186,19 +183,12 @@ pub const Stop = enum(u3) {
 /// The signal a foreground supervisor takes as its force request.
 pub const supervisor_stop_signal = std.posix.SIG.USR1;
 
-/// Who started a child, for `killOwned`: a hooks runtime, or 0 for fx itself.
-pub const Owner = u32;
-
-/// Owners fit the list's entries, which keep 28 bits for them.
-pub const owner_limit: Owner = 1 << 28;
-
 /// What a start asks of the door besides `std.process.spawn`'s options.
 pub const How = struct {
     /// The child is a foreground supervisor (`Stop.supervisor`).
     supervisor: bool = false,
     /// The child is a terminal's launcher (`Stop.terminal`).
     terminal: bool = false,
-    owner: Owner = 0,
 };
 
 /// A listed child: its entry and the value the entry holds, which `release`
@@ -265,7 +255,7 @@ fn spawnListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError
         entries[index].store(0, .seq_cst);
         return err;
     };
-    const value = pack(child.id.?, stop, how.owner);
+    const value = pack(child.id.?, stop);
     entries[index].store(value, .seq_cst);
     // A close's save, or an ending signal, that came after the slot was taken
     // may have passed this child: the close's pass waits for it, a signal's
@@ -644,31 +634,9 @@ pub fn killLive() void {
     for (&entries) |*entry| stopEntry(entry.load(.seq_cst));
 }
 
-/// Stops the listed children that `owner` started, and no other. Signal-safe
-/// as `killLive`.
-pub fn killOwned(owner: Owner) void {
-    std.debug.assert(owner != 0);
-    for (&entries) |*entry| {
-        const value = entry.load(.seq_cst);
-        if (value != 0 and value != reserved and ownerOf(value) == owner) stopEntry(value);
-    }
-}
-
-/// For a cancel: stops the listed children the turns own, the hooks their
-/// runtimes started, and none that belongs to fx itself, such as a terminal
-/// or a server, which fx's exit ends by its own stop
-/// (`tests/tla/recovery/HeadlessClose.tla` CancelScope). Signal-safe as
-/// `killLive`.
-pub fn killTurnChildren() void {
-    for (&entries) |*entry| {
-        const value = entry.load(.seq_cst);
-        if (value != 0 and value != reserved and ownerOf(value) != 0) stopEntry(value);
-    }
-}
-
 /// Whether an entry is free: a hint for a caller that refuses before it
 /// prepares a start; `spawn` decides.
-pub fn hasRoom() bool {
+fn hasRoom() bool {
     for (&entries) |*entry| {
         if (entry.load(.seq_cst) == 0) return true;
     }
@@ -767,7 +735,7 @@ pub fn listConnection(fd: std.posix.fd_t) ?Slot {
         debug_trace.logf("process_group", "refused kind=connection reason=every list entry is taken", .{});
         return null;
     };
-    const value = pack(fd, .connection, 0);
+    const value = pack(fd, .connection);
     entries[index].store(value, .seq_cst);
     if (close_latch.isClosing() or stopBegun()) {
         lockConnections();
@@ -814,7 +782,7 @@ fn unlockConnections() void {
 }
 
 /// How many children are listed now.
-pub fn listedCount() usize {
+fn listedCount() usize {
     var count: usize = 0;
     for (&entries) |*entry| {
         const value = entry.load(.seq_cst);
@@ -853,10 +821,10 @@ const stop_poll_ms = 5;
 const ending_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
 const SigInt = @typeInfo(std.posix.SIG).@"enum".tag_type;
 
-/// The children fx started and has not released: each entry packs a pid, its
-/// stop, and its owner in one word, so a signal handler never reads one
-/// child's pid with another's stop; 0 is free, and `reserved` holds an entry
-/// for a start that has not spawned yet.
+/// The children fx started and has not released: each entry packs a pid and
+/// its stop in one word, so a signal handler never reads one child's pid
+/// with another's stop; 0 is free, and `reserved` holds an entry for a start
+/// that has not spawned yet.
 var entries: [max_children]std.atomic.Value(Word) = @splat(.init(0));
 const max_children = 512;
 const reserved: Word = std.math.maxInt(Word);
@@ -1032,10 +1000,10 @@ fn closePipes(io: std.Io, child: *std.process.Child) void {
 }
 
 /// The pid, or a connection's descriptor, in the low 32 bits, the stop in
-/// the next 3, the owner above.
-fn pack(id: std.posix.pid_t, stop: Stop, owner: Owner) Word {
-    std.debug.assert((id > 0 or (stop == .connection and id == 0)) and owner < owner_limit);
-    return @intCast((@as(u64, owner) << 35) | (@as(u64, @backingInt(stop)) << 32) | @as(u32, @bitCast(id)));
+/// the next 3.
+fn pack(id: std.posix.pid_t, stop: Stop) Word {
+    std.debug.assert(id > 0 or (stop == .connection and id == 0));
+    return @intCast((@as(u64, @backingInt(stop)) << 32) | @as(u32, @bitCast(id)));
 }
 
 fn pidOf(value: Word) std.posix.pid_t {
@@ -1044,10 +1012,6 @@ fn pidOf(value: Word) std.posix.pid_t {
 
 fn stopOf(value: Word) Stop {
     return @fromBackingInt(@as(u3, @truncate(@as(u64, value) >> 32)));
-}
-
-fn ownerOf(value: Word) Owner {
-    return @intCast(@as(u64, value) >> 35);
 }
 
 fn reserve() ?usize {
@@ -1098,7 +1062,7 @@ pub fn fillForTest(out: []Slot) usize {
     var count: usize = 0;
     while (count < out.len) : (count += 1) {
         const index = reserve() orelse break;
-        const value = pack(fake_pid, .process, 0);
+        const value = pack(fake_pid, .process);
         entries[index].store(value, .seq_cst);
         out[count] = .{ .index = index, .value = value };
     }
@@ -1890,20 +1854,6 @@ test "a stop closes the door first: a run that entered before it starts no child
     try std.testing.expectEqual(@as(u32, 0), in_flight.load(.seq_cst));
 }
 
-test "a cancel stops what the turns own and leaves fx's own children" {
-    const io = std.testing.io;
-    var own = try spawn(io, sleeperOptions(0), .{});
-    defer release(own.slot);
-    var hook = try spawn(io, sleeperOptions(0), .{ .owner = 7 });
-    defer release(hook.slot);
-    killTurnChildren();
-    try expectKilled(io, &hook.child);
-    // kill(2) sends SIGKILL before it returns, so had the cancel reached fx's
-    // own child, it would end by SIGKILL, not by the SIGTERM sent now.
-    _ = std.c.kill(-own.child.id.?, std.c.SIG.TERM);
-    try expectEndedBy(io, &own.child, .TERM);
-}
-
 var terminal_stops: std.atomic.Value(u32) = .init(0);
 
 fn countTerminalStop() void {
@@ -1919,7 +1869,6 @@ test "no signal from fx reaches a terminal's launcher, and the pass runs the ter
     defer release(launcher.slot);
     try std.testing.expectEqual(@as(?Stop, .terminal), stopOfListedForTest(launcher.child.id.?));
     killLive();
-    killTurnChildren();
     // The launcher stays listed until its terminal's stop reaps it, so the
     // pass counts it at its bound.
     defer resetStopForTest();

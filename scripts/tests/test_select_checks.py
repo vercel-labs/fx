@@ -175,6 +175,12 @@ class GroupTests(unittest.TestCase):
             seconds=577,
         ),
         select_checks.Group(
+            name="tla-hooks",
+            covers=("src/hooks/",),
+            own=("tests/tla/hooks/",),
+            jobs=("tla-hooks",),
+        ),
+        select_checks.Group(
             name="sdk",
             covers=("src/acp/",),
             own=("sdk/",),
@@ -212,6 +218,7 @@ class GroupTests(unittest.TestCase):
             "tests/e2e/tmux-helpers.ts",
             "tests/e2e/fx-spawn.ts",
         },
+        "tla-hooks": {"tests/tla/hooks/Hooks.tla"},
         "sdk": {"sdk/engine.js", "sdk/README.md"},
         "macos": set(),
         "fuzz": {"tests/fuzz/targets.json"},
@@ -258,7 +265,7 @@ class GroupTests(unittest.TestCase):
         # Without a coverage map, pure models (no `measure`) still ignore
         # unrelated src/ changes, while measured groups run as "not measured yet".
         result = self.chosen(["src/core/unrelated.zig"], coverage=None)
-        self.assertNotIn("tla-models", result)
+        self.assertNotIn("tla-hooks", result)
         self.assertEqual(result["tla-mcp"], ["not measured yet"])
         self.assertEqual(result["macos"], ["not measured yet"])
         self.assertEqual(result["sdk"], ["not measured yet"])
@@ -313,7 +320,7 @@ class GroupTests(unittest.TestCase):
         for path in ("build.zig", ".github/workflows/pr.yml", "scripts/select_checks.py", "scripts/ci_gate.py", "scripts/ci_checks/tla.json"):
             with self.subTest(path=path):
                 result = self.chosen([path])
-                self.assertEqual(sorted(result), ["fuzz", "fuzz:acp_decode", "macos", "sdk", "tla-mcp"])
+                self.assertEqual(sorted(result), ["fuzz", "fuzz:acp_decode", "macos", "sdk", "tla-hooks", "tla-mcp"])
 
     def test_docs_and_guides_run_no_group(self) -> None:
         self.assertEqual(
@@ -420,6 +427,7 @@ class GroupTests(unittest.TestCase):
             self.assertEqual(by_name[libfx_group].measure.kind, "libfx")
             self.assertGreater(len(by_name[libfx_group].measure.value), 0)
         self.assertEqual(by_name["fuzz:acp_decode"].measure, select_checks.Measure("zig-test", "acp_decode"))
+        self.assertIsNone(by_name["tla-hooks"].measure)
         self.assertIn("sdk", by_name)
         self.assertIn("sdk-model", by_name)
         self.assertIn("examples", by_name)

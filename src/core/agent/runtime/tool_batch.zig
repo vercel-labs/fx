@@ -118,7 +118,7 @@ pub fn appendToolResultContent(
     }
     // Only well-formed calls escalate: malformed-argument rejections never
     // execute and already have their own hard-stop path. Escalation adds to the
-    // final output, so a hook's replacement keeps the escalation text.
+    // final output.
     if (tool_call.argument_integrity == .valid) {
         if (batch.identical_failure_escalation) |escalation| {
             const record_failure = accounting.increment_error and accounting.escalate;

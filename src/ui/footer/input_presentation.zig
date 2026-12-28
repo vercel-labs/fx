@@ -603,14 +603,12 @@ pub fn composeHintRow(
     // gives way before the status, which names a key to press.
     var note_buf: [max_status_line_len]u8 = undefined;
     const fitted_note = fitStatusNote(ctx.status_note, ctx.agent_label, width, &note_buf);
-    const shows_note = ctx.waiting_note.len == 0 and ctx.upgrade_status.len == 0 and ctx.gate_status.len == 0 and
+    const shows_note = ctx.waiting_note.len == 0 and ctx.upgrade_status.len == 0 and
         ctx.hook_status.len == 0 and ctx.status_note.len > 0;
     const status_text = if (ctx.waiting_note.len > 0)
         ctx.waiting_note
     else if (ctx.upgrade_status.len > 0)
         ctx.upgrade_status
-    else if (ctx.gate_status.len > 0)
-        ctx.gate_status
     else if (ctx.hook_status.len > 0)
         ctx.hook_status
     else if (ctx.status_note.len > 0)
@@ -2516,14 +2514,12 @@ test "compose hint row joins the subagent count to hook and trace statuses and w
     ctx.background = .{ .working_subagents = 1 };
     var right_buf: [256]u8 = undefined;
 
-    const statuses = [_]struct { gate: []const u8, hook: []const u8, trace: []const u8 = "", shown: []const u8 }{
-        .{ .gate = "Checking hooks for the model change… Esc twice stops it", .hook = "", .shown = "Checking hooks for the model change… Esc twice stops it · 1 subagent working" },
-        .{ .gate = "", .hook = "Running /hook test… Esc twice stops it", .trace = "Preparing trace…", .shown = "Running /hook test… Esc twice stops it · 1 subagent working" },
-        .{ .gate = "", .hook = "", .trace = "Preparing trace…", .shown = "Preparing trace… · 1 subagent working" },
-        .{ .gate = "", .hook = "", .shown = "1 subagent working" },
+    const statuses = [_]struct { hook: []const u8, trace: []const u8 = "", shown: []const u8 }{
+        .{ .hook = "Running /hook test… Esc twice stops it", .trace = "Preparing trace…", .shown = "Running /hook test… Esc twice stops it · 1 subagent working" },
+        .{ .hook = "", .trace = "Preparing trace…", .shown = "Preparing trace… · 1 subagent working" },
+        .{ .hook = "", .shown = "1 subagent working" },
     };
     for (statuses) |status| {
-        ctx.gate_status = status.gate;
         ctx.hook_status = status.hook;
         ctx.trace_status = status.trace;
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
@@ -2532,7 +2528,6 @@ test "compose hint row joins the subagent count to hook and trace statuses and w
     }
 
     // With no agent label, the count still gives way first on a short row.
-    ctx.gate_status = "";
     ctx.hook_status = "";
     ctx.trace_status = "";
     ctx.upgrade_status = "update ready: ctrl+g to reload";
@@ -2931,7 +2926,7 @@ test "a warning note cut to nothing leaves the agent label in its usual tone" {
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 19);
 }
 
-test "a question row shows a status note while an update, a wait, a gate, or a hook holds the status" {
+test "a question row shows a status note while an update, a wait, or a hook holds the status" {
     var prompt = question_prompt.QuestionPrompt{};
     defer prompt.deinit(std.testing.allocator);
     try syncHintTestQuestion(&prompt);
@@ -2939,13 +2934,12 @@ test "a question row shows a status note while an update, a wait, a gate, or a h
     defer input.deinit(std.testing.allocator);
     const hint = "1–4 choose now    ↑↓ options    enter answer    esc cancel";
     const note = "No assistant reply to copy right now.";
-    for (0..4) |held| {
+    for (0..3) |held| {
         var ctx = testRenderContext(&input);
         ctx.question = prompt.projection();
         switch (held) {
             0 => ctx.upgrade_status = "update ready: ctrl+g to reload",
             1 => ctx.waiting_note = "waiting for 1 subagent",
-            2 => ctx.gate_status = "gate: checking",
             else => ctx.hook_status = "hook: running",
         }
         ctx.status_note = note;

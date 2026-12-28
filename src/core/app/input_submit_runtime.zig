@@ -484,8 +484,8 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Moves the waiting prompt of an agent that another one hides on as far as it can go without its screen:
-        /// from its adoption on, once it passed its credential check, through Token Pass, the skill refresh, the
-        /// hook check, and the worker's queue with the prompts held behind it. The rest waits until it shows again.
+        /// from its adoption on, once it passed its credential check, through Token Pass, the skill refresh, and
+        /// the worker's queue with the prompts held behind it. The rest waits until it shows again.
         pub fn collectHiddenPendingSubmissionFacts(app: *App, agent: *AppAgent) void {
             collectWaitingPrompt(app, agent, .off_screen);
         }

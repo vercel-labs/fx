@@ -823,7 +823,6 @@ fn runCommand(
         .environment = environment,
         .input = stdin,
         .timeout_seconds = hook.timeout,
-        .owner = 0,
         .cancel_extra = stop_extra,
     }, cancel.flag);
     const duration_ms = io_mod.awakeMilliTimestamp() - started_ms;

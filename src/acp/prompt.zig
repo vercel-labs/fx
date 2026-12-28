@@ -6743,33 +6743,6 @@ pub fn deliverHookNotification(raw: *anyopaque, session_id: []const u8, text: []
     };
 }
 
-/// Shows a settings or model change's hook notices on `session_id`. Such a change has no prompt
-/// turn. A client that did not set `session.notices` gets nothing: agent text outside a turn would
-/// show as a stray assistant message.
-pub fn sendSettingsHookNotices(
-    state: *server.ServerState,
-    alloc: Allocator,
-    session_id: []const u8,
-    notices: []const agent_runtime.HookNotice,
-) void {
-    if (comptime host_target.is_wasm) return;
-    if (notices.len == 0) return;
-    if (!state.client_notices) {
-        if (debug_trace.isScopeEnabled("hooks")) {
-            for (notices) |notice| {
-                debug_trace.logf("hooks", "kept hook notice off ACP: client has no notices: bytes={d}", .{notice.text.len});
-            }
-        }
-        return;
-    }
-    var ctx: AcpContext = .{ .alloc = alloc, .state = state, .session_id = session_id };
-    for (notices) |notice| {
-        pushHookNotice(&ctx, notice.tone, notice.text) catch |err| {
-            debug_trace.logf("hooks", "dropped settings hook notice for ACP: bytes={d}: {s}", .{ notice.text.len, @errorName(err) });
-        };
-    }
-}
-
 /// Shows the startup notes once per process, on the first session that starts, each as a warning or an info notice.
 /// A client without `session.notices` gets none: agent text outside a turn would show as a stray message.
 pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void {
@@ -8989,33 +8962,6 @@ test "no sender sends an empty agent chunk: live text, a notice, or reasoning" {
 
     try pushReasoningDelta(@ptrCast(&ctx), "thinking");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_thought_chunk\""));
-}
-
-test "a settings hook notice reaches an ACP client only when it set notices" {
-    const alloc = std.testing.allocator;
-    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
-    defer state.deinit();
-    var capture: HookNoticeCapture = .{};
-    defer capture.bytes.deinit(alloc);
-    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
-    const notices = [_]agent_runtime.HookNotice{
-        .{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" },
-        .{ .tone = .neutral, .text = "Hook lint: checked 3 files" },
-    };
-
-    state.client_notices = false;
-    sendSettingsHookNotices(&state, alloc, "session_1", &notices);
-    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
-
-    state.client_notices = true;
-    sendSettingsHookNotices(&state, alloc, "session_1", &notices);
-    // Each notice once, in order, with its own severity.
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
-    try expectInOrder(capture.bytes.items, &.{
-        "\"severity\":\"warning\",\"title\":\"Hook guard failed: exited with code 1: oops\"",
-        "\"severity\":\"info\",\"title\":\"Hook lint: checked 3 files\"",
-    });
-    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "agent_message_chunk") == null);
 }
 
 /// Fails unless each of `parts` appears in `frames` once, in this order.

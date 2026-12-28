@@ -705,7 +705,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 r"std\.debug\.print",
                 r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
             ),
-            "The libfx hooks module does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals:",
+            "The libfx hooks module does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
             globals=True,
         ),
         FrontDoor("src/host/hooks", "hooks.zig", "Only src/host/hooks/hooks.zig may be imported from outside the host hooks module:"),

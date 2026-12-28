@@ -159,7 +159,7 @@ const AttentionRequiredCheckpoint = struct {
     kind: AttentionKind,
 };
 
-pub const PreparedToolBlockKind = enum {
+const PreparedToolBlockKind = enum {
     malformed_arguments,
     lifecycle_block,
     route_unavailable,

@@ -617,8 +617,6 @@ pub const RenderContext = struct {
     /// widths (used while orphan control-string discard is ignoring plain keys
     /// so the recovery hint is never hidden, RULES D9).
     status_note_replaces_hint: bool = false,
-    /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
-    gate_status: []const u8 = "",
     /// What runs out of sight, such as "1 subagent working · 2 monitors",
     /// shown on the right after the status above it (`input_presentation.composeHintRow`).
     background: BackgroundWork = .{},

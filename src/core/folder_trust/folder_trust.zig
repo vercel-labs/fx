@@ -24,9 +24,8 @@ const temp_attempts = 32;
 /// reads or writes them.
 const private_file_mode = 0o600;
 /// The mode bits that let the group or others write a file. A trust file that has any of them
-/// is refused, and a profile hook file that has any of them is ignored, because someone else
-/// could change what runs or what is trusted.
-pub const group_or_other_write = 0o022;
+/// is refused, because someone else could change what is trusted.
+const group_or_other_write = 0o022;
 
 /// How long `/trust` and `fx hook trust` wait for another fx process to release the trust file.
 /// Past it, the step says the file is busy and changes nothing.

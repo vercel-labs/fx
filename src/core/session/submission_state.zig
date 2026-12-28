@@ -75,7 +75,7 @@ pub const PendingSubmission = struct {
     }
 
     /// Whether the person signs in for the prompt, the one wait on the person
-    /// that holds its clock still. A hook check is fx's own work and counts.
+    /// that holds its clock still.
     pub fn waitsOnPerson(self: PendingSubmission) bool {
         return self.phase == .awaiting_auth;
     }
@@ -318,7 +318,7 @@ pub const State = struct {
 
     /// What the activity row shows for the waiting prompt while no turn runs:
     /// nothing with no prompt, nothing of its own while the prompt shows its
-    /// own state (a sign-in, a hook check), or Working on the prompt's clock.
+    /// own state (a sign-in), or Working on the prompt's clock.
     pub fn row(self: *const State) PromptRow {
         const pending = self.pending orelse return .none;
         if (pending.showsOwnState()) return .own_state;
@@ -365,7 +365,7 @@ pub const PromptRow = union(enum) {
     /// No prompt waits.
     none,
     /// Something shows its own state in the row's place: the prompt's
-    /// sign-in or hook check, or a running turn (`agents.waitingRowOf`).
+    /// sign-in, or a running turn (`agents.waitingRowOf`).
     own_state,
     /// Working, on the prompt's clock from Enter.
     clock: turn_clock.Marks,

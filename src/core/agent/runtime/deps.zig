@@ -273,12 +273,6 @@ pub const ChangedFxLoginProof = union(enum) {
 /// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
 pub const HookNoticeTone = enum { neutral, warning };
 
-/// One hook notice with the tone it shows with.
-pub const HookNotice = struct {
-    tone: HookNoticeTone,
-    text: []const u8,
-};
-
 /// The provider and model a waiting request continues with, as the worker
 /// holds them: its own copy, set under that worker's lock.
 pub const CurrentSelection = struct {

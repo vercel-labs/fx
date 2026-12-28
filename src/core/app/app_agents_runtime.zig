@@ -5617,9 +5617,8 @@ pub fn Runtime(comptime App: type) type {
         /// What an agent that leaves takes with it, in the one step both
         /// closes run (`dropHosted`, `closeFirstInstance`), before a new agent
         /// can take its address: a clipboard read it started finishes without
-        /// it, and a hook check it started stops, so its answer is dropped and
-        /// no view waits on it any more (`tests/tla/subagent/ViewWaits.tla`
-        /// HeldOnlyWhileOpen).
+        /// it, so its answer is dropped and no view waits on it any more
+        /// (`tests/tla/subagent/ViewWaits.tla` HeldOnlyWhileOpen).
         /// `screen_id` is the agent's own, taken before its teardown reset it.
         fn forgetAgent(app: *App, agent: *AppAgent, screen_id: u64) void {
             if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
@@ -5630,8 +5629,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The open agent at address `key`: the first instance's while it is
         /// open, or a subagent's or another instance's in the list. Null once
-        /// it closed. The one lookup of the agent a hook check belongs to
-        /// (`app_agent_runtime.gatedTarget`, `viewHookHoldsPick`).
+        /// it closed.
         pub fn openAgentAt(app: *App, key: usize) ?*AppAgent {
             if (firstOpen(app) and key == @intFromPtr(&app.main_agent)) return &app.main_agent;
             for (app.child_agents.items) |child| {

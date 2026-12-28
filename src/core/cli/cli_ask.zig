@@ -3892,7 +3892,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
 
 /// Takes the subagent mail that joined the running turn at a model or final
 /// boundary. An ask has no one to steer it, so a cancel always ends the
-/// turn, as it does with no hook.
+/// turn.
 fn takeSteeringBoundary(
     raw_ctx: *anyopaque,
     arena: Allocator,
@@ -14578,7 +14578,7 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
     }
 
     // Real "T1" skips synthetic .all, keeps literal .none "Done.", skips .history_only on final_source,
-    // skips post-normalization empty "` `", and preserves final_source on Stop-hook .allow.
+    // skips post-normalization empty "` `", and preserves final_source on a later reply.
     {
         var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
         defer ctx.deinit();

@@ -23,7 +23,6 @@ pub const Request = struct {
     environment: *const std.process.Environ.Map,
     input: []const u8 = "",
     timeout_seconds: u32,
-    owner: process_group.Owner = 0,
     /// A second cancel flag, such as fx shutting the hooks module down.
     cancel_extra: ?*const std.atomic.Value(bool) = null,
 };
@@ -122,7 +121,7 @@ fn start(arena: Allocator, io: std.Io, request: Request) Allocator.Error!Started
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
-    }, .{ .owner = request.owner }) catch |err| {
+    }, .{}) catch |err| {
         return .{ .finished = try spawnFailure(arena, io, request, err) };
     };
     return .{ .running = Owner.init(spawned) };
