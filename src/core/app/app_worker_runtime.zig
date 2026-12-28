@@ -10044,7 +10044,7 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     try std.testing.expect(std.mem.find(u8, app.program_status_reports.items, "state=blocked:kind=permission") != null);
     app.program_status_reports.clearRetainingCapacity();
     app.shell.shimmer_is_overlay = false;
-    _ = RT.advanceWaitBlink(&app, &app.main_agent, 10_600);
+    try std.testing.expect(RT.advanceWaitBlink(&app, &app.main_agent, 10_600));
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 11_000));
     app.main_agent.approval_prompt.clear(alloc);
 

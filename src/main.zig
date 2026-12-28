@@ -35192,7 +35192,7 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
     try std.testing.expect(std.mem.find(u8, try fx.row(srow), "Waiting on") == null and std.mem.endsWith(u8, try fx.footerRow(), "1 subagent working · main ↓"));
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var run = try testChildRun(alloc, &resolver, false, null);
-    var comp: @import("core/agents/child_run.zig").Completion = .{};
+    var comp: agents.ChildRunCompletion = .{};
     run.completion = &comp;
     run.ended_as = .completed;
     a1.agent.worker.worker_processing = false;
@@ -35230,7 +35230,7 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         var children: [10]*app_agents_runtime.ChildAgent = undefined;
         for (0..subs) |i| {
             var ib: [8]u8 = undefined;
-            children[i] = try fx.addChild(try std.fmt.bufPrint(&ib, "s{d}", .{i}), false);
+            children[i] = try fx.addChild(try std.mem.print(&ib, "s{d}", .{i}), false);
         }
         try flushFrameForTest(&fx.app);
         const base_row = fx.summaryRow();
@@ -35242,7 +35242,7 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         var mids: [5][]u8 = undefined;
         for (0..mons) |i| {
             var ib: [8]u8 = undefined;
-            mids[i] = try fx.app.main_agent.monitors.add(alloc, try std.fmt.bufPrint(&ib, "m{d}", .{i}), "w", "sleep 60", null);
+            mids[i] = try fx.app.main_agent.monitors.add(alloc, try std.mem.print(&ib, "m{d}", .{i}), "w", "sleep 60", null);
             fx.app.main_agent.monitors.items.items[i].started_at_ms = io_mod.milliTimestamp() - elapsed_s * std.time.ms_per_s;
         }
         defer for (0..mons) |i| alloc.free(mids[i]);

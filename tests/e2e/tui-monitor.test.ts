@@ -265,7 +265,8 @@ scenario("the footer shows a running monitor beside a working subagent, and a sh
     expect(wide).not.toContain("↓ to view");
     await shell.session.resizeWindow(44, 48);
     const short = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("main ↓"), 15_000);
-    expect(footerRow(short)).toMatch(/^full access · gpt-5 +main ↓$|^gpt-5 +main ↓$/);
+    expect(footerRow(short)).toMatch(/^full access · gpt-5 +main ↓$/);
+    expect(short).not.toContain("↓ to view");
     expect(short.match(/\b1 monitor\b/g)).toHaveLength(1);
     expect(shell.stderrText()).toBe("");
   } finally {
@@ -292,6 +293,7 @@ scenario("the mixed wait row keeps both counts and a long model name", async (pr
     await shell.session.resizeWindow(50, 48);
     const short = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("main ↓") && !footerRow(pane).includes("1 subagent working"), 15_000);
     expect(footerRow(short)).toContain("gpt-6-astra");
+    expect(short).not.toContain("↓ to view");
     expect(short.match(/\b1 monitor\b/g)).toHaveLength(1);
     expect(shell.stderrText()).toBe("");
   } finally {
@@ -2545,9 +2547,9 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
   await shell.session.sendKeys("d", "r", "a", "f", "t");
   await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\)/.test(pane) && footerRow(pane).endsWith("main · ctrl+x"), 10_000);
   await shell.session.resizeWindow(40, 28, 150);
-  await shell.session.waitForPane((pane) => /Waiting on 1 monitor/.test(pane) && !pane.includes("to view"), 10_000);
+  await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\)/.test(pane) && !pane.includes("to view"), 10_000);
   const narrowGrid = await shell.session.capturePaneGrid();
-  const narrowRow = narrowGrid.find((row) => /Waiting on 1 monitor/.test(row));
+  const narrowRow = narrowGrid.find((row) => /Waiting on 1 monitor \([^)]+\)/.test(row));
   expect(narrowRow).toBeDefined();
   expect(narrowRow!.trimEnd().length).toBeLessThanOrEqual(40);
   expect(narrowRow).not.toContain("to view");
@@ -2632,10 +2634,11 @@ scenario("monitor activity: mixed subagent and monitor shows combined row, fits 
       const matchedPane = await shell.session.waitForPane((pane) => {
         if (pane.includes("to view") || pane.includes("waiting on")) return false;
         const rows = pane.split("\n").filter((row) => /^  [• ] Waiting on /.test(row));
-        return rows.length === 1 && rows[0]!.trimEnd().length <= w && (w > 54 || rows[0]!.trimEnd().endsWith("…"));
+        return rows.length === 1 && rows[0]!.trimEnd().length <= w && (w > 54 ? rows[0]!.includes("1 subagent and 1 monitor") : rows[0]!.trimEnd().endsWith("…"));
       }, 10_000);
       expect(matchedPane).not.toContain("to view");
       expect(matchedPane).not.toContain("waiting on");
+      if (w > 54) expect(matchedPane.split("\n").find((row) => /^  [• ] Waiting on /.test(row))).toContain("1 subagent and 1 monitor");
     }
     await shell.session.resizeWindow(100, 28, 150);
 
@@ -4528,7 +4531,7 @@ const IDLE_WAIT_RE = /^  [• ] Waiting on /;
 type ObsFrame = { kind: string; bands?: { transcript: [number, number]; activity: [number, number]; footer: [number, number] }; visible_rows?: Array<{ row: number; text: string; provenance?: { entry_class?: string } }> };
 const paneLines = (p: string) => p.replace(/\n$/, "").split("\n").map((l) => l.trimEnd());
 const blanksAboveComposer = (lines: string[]) => { let c = lines.length - 1; while (c >= 0 && !lines[c]!.startsWith("┃")) c -= 1; let n = 0; for (let i = c - 1; i >= 0 && lines[i] === ""; i -= 1) n += 1; return c < 0 ? -1 : n; };
-const readObs = (dir: string): ObsFrame[] => existsSync(join(dir, "frames.jsonl")) ? readFileSync(join(dir, "frames.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as ObsFrame).filter((f) => f.kind === "normal_frame") : [];
+const readObs = (dir: string): ObsFrame[] => { const p = join(dir, "frames.jsonl"); if (!existsSync(p)) return []; const raw = readFileSync(p, "utf8"); return raw.slice(0, raw.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((l) => JSON.parse(l) as ObsFrame).filter((f) => f.kind === "normal_frame"); };
 const tapeLen = (p: string) => (existsSync(p) ? readTapeFrames(p, { ignoreTruncatedTail: true }).length : 0);
 const countEsc3J = (p: string, after: number) => existsSync(p) ? readTapeFrames(p, { ignoreTruncatedTail: true }).filter((f) => f.kind === 1 && f.index > after).reduce((n, f) => n + f.payload.toString("latin1").split("\x1b[3J").length - 1, 0) : 0;
 const traceSince = (p: string, off: number) => (existsSync(p) ? readFileSync(p, "utf8").slice(off).split("\n").filter(Boolean) : []);
@@ -4552,7 +4555,11 @@ test.skipIf(!tmuxAvailable())("inline idle wait: full-screen transitions keep co
     await sh.session.sendText("RUN_DELEGATE");
     expect(await sh.session.waitForPane((p) => oneSeen && footerRow(p).endsWith("1 subagent working · main ↓"), 20_000)).not.toContain("Waiting on");
     mainFin.release("MAIN_IDLE_1");
-    const waiting = await sh.session.waitForPane((p) => p.includes("MAIN_IDLE_1") && p.includes("Waiting on 1 subagent"), 20_000);
+    const waiting = await sh.session.waitForPane((p) => {
+      if (!p.includes("MAIN_IDLE_1") || !p.includes("Waiting on 1 subagent")) return false;
+      const rows = readObs(obsDir).at(-1)?.visible_rows;
+      return rows != null && rows.some((r) => r.text.includes("MAIN_IDLE_1")) && rows.some((r) => r.text.includes("Waiting on 1 subagent"));
+    }, 20_000);
     const wLines = paneLines(waiting), row75 = wLines[74]!;
     expect(wLines).toHaveLength(79);
     expect(row75).toMatch(/^  [• ] Waiting on 1 subagent \(\d+s\) · Ran 4 commands · /);
@@ -4623,7 +4630,11 @@ test.skipIf(!tmuxAvailable())("inline idle wait: narrow truncation, notice below
     await sh.session.waitForPane(() => traceSince(profile.wiring, trA).some((l) => l.includes("event=processing_finished")), 15_000);
     const obsA = readObs(obsDir).length, trEsc = traceLen(profile.wiring);
     await sh.session.sendKeys("Escape");
-    const afterAlt = await sh.session.waitForPane((p) => !p.includes("esc close") && !p.includes("Waiting on") && p.includes("Ran 1 command") && readObs(obsDir).length > obsA, 10_000);
+    const afterAlt = await sh.session.waitForPane((p) => {
+      if (p.includes("esc close") || p.includes("Waiting on") || !p.includes("Ran 1 command")) return false;
+      const obs = readObs(obsDir), rows = obs.at(-1)?.visible_rows;
+      return obs.length > obsA && rows != null && rows.some((r) => r.text.includes("Ran 1 command")) && !rows.some((r) => r.text.includes("Waiting on"));
+    }, 10_000);
     expect(paneLines(afterAlt)[altRow]).toContain("Ran 1 command");
     expect(countEsc3J(sh.tape, tA)).toBe(0);
     for (const l of traceSince(profile.wiring, trEsc).filter((x) => x.includes("[frame_diff] attempt_result"))) expect(l).toContain("planned_scroll_rows=0");
@@ -4667,7 +4678,11 @@ test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): idle wait keeps transc
       }
       calls.push(() => fakeGatewayFinalText(rng.chance(0.5) ? `${Array.from({ length: 30 }, (_, i) => `z-${step}-${i}`).join("\n")}\nFD_${step}` : `FD_${step}`));
       profile.script(prompt, calls); await sh.session.sendText(prompt);
-      const waiting = await sh.session.waitForPane((p) => p.includes(`FD_${step}`) && p.includes("Waiting on"), 20_000);
+      const waiting = await sh.session.waitForPane((p) => {
+        if (!p.includes(`FD_${step}`) || !p.includes("Waiting on")) return false;
+        const rows = readObs(obsDir).at(-1)?.visible_rows;
+        return rows != null && rows.some((r) => r.text.includes(`FD_${step}`)) && rows.some((r) => r.text.includes("Waiting on"));
+      }, 20_000);
       const wLines = paneLines(waiting), wRows = wLines.filter((l) => l.includes("Waiting on"));
       expect(wRows).toHaveLength(1); expect(wRows[0]).toMatch(IDLE_WAIT_RE);
       expect(!wRows[0]!.includes("to view") && [...wRows[0]!].length <= width).toBe(true);
