@@ -155,9 +155,11 @@ fn addSubcommands(
     arena: Allocator,
     registry: command_specs.TopLevelRegistry,
     parent_path: []const u8,
+    filter_kind: ?command_specs.TopLevelKind,
     subcommands: []const PackedSubcommand,
 ) !void {
     for (subcommands) |sub| {
+        if (filter_kind) |kind| if (!registry.subcommandVisible(kind, sub)) continue;
         const name = sub.name(registry.blob);
         {
             const parent = try model.node(arena, parent_path);
@@ -168,7 +170,7 @@ fn addSubcommands(
         try addOptions(model, arena, child, registry.subcommandOptions(sub));
         try addEntry(arena, &child.flags, help_flag);
         if (sub.takesSettingKey(registry.blob)) child.keys = if (sub.settable_key) .settable else .all;
-        try addSubcommands(model, arena, registry, path, registry.subcommandChildren(sub));
+        try addSubcommands(model, arena, registry, path, null, registry.subcommandChildren(sub));
     }
 }
 
@@ -212,7 +214,7 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
         const command = try model.node(arena, token);
         try addOptions(&model, arena, command, registry.specOptions(spec));
         try addEntry(arena, &command.flags, help_flag);
-        try addSubcommands(&model, arena, registry, token, registry.specSubcommands(spec));
+        try addSubcommands(&model, arena, registry, token, spec.kind, registry.specSubcommands(spec));
     }
 
     // The launch flags' values, such as `--permission-mode`'s, also complete
@@ -498,7 +500,7 @@ test "the model follows subcommands, keeps parent flags, and marks setting-key p
     try std.testing.expect(!contains(model.settable_keys.items, "permission_mode"));
 }
 
-test "a registry without child cooperation leaves session current, info, and status out of completion, and keeps the other words" {
+test "a registry gates child cooperation and walkie talkie session subcommands independently in completion" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -512,6 +514,7 @@ test "a registry without child cooperation leaves session current, info, and sta
             .{ .usage = "current", .description = "Inspect this command's session" },
             .{ .usage = "info", .description = "Ask the live session" },
             .{ .usage = "status TEXT", .description = "Set the command's status line" },
+            .{ .usage = "send <target> <text|->", .description = "Send a message to a live local session" },
         },
     }};
     const registry = command_specs.TopLevelRegistry.fromSpec(.{
@@ -521,22 +524,30 @@ test "a registry without child cooperation leaves session current, info, and sta
         .flags = &.{.{ .usage = "--permission-mode <mode>", .description = "Set the mode" }},
     });
     const launch = command_specs.packOptions(&.{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }});
-    for ([_]bool{ false, true }) |dark| {
-        const model = try buildModel(arena, if (dark) registry.withoutChildCooperation() else registry, launch);
-        var last = false;
-        var current = false;
-        var info = false;
-        var status = false;
-        for (model.nodes.items) |n| {
-            if (std.mem.eql(u8, n.path, "session last")) last = true;
-            if (std.mem.eql(u8, n.path, "session current")) current = true;
-            if (std.mem.eql(u8, n.path, "session info")) info = true;
-            if (std.mem.eql(u8, n.path, "session status")) status = true;
+    for ([_]bool{ false, true }) |hide_child| {
+        for ([_]bool{ false, true }) |hide_wt| {
+            var view = registry;
+            if (hide_child) view = view.withoutChildCooperation();
+            if (hide_wt) view = view.withoutWalkieTalkie();
+            const model = try buildModel(arena, view, launch);
+            var last = false;
+            var current = false;
+            var info = false;
+            var status = false;
+            var send = false;
+            for (model.nodes.items) |n| {
+                if (std.mem.eql(u8, n.path, "session last")) last = true;
+                if (std.mem.eql(u8, n.path, "session current")) current = true;
+                if (std.mem.eql(u8, n.path, "session info")) info = true;
+                if (std.mem.eql(u8, n.path, "session status")) status = true;
+                if (std.mem.eql(u8, n.path, "session send")) send = true;
+            }
+            try std.testing.expect(last);
+            try std.testing.expectEqual(!hide_child, current);
+            try std.testing.expectEqual(!hide_child, info);
+            try std.testing.expectEqual(!hide_child, status);
+            try std.testing.expectEqual(!hide_wt, send);
         }
-        try std.testing.expect(last);
-        try std.testing.expectEqual(!dark, current);
-        try std.testing.expectEqual(!dark, info);
-        try std.testing.expectEqual(!dark, status);
     }
 }
 

@@ -3595,10 +3595,17 @@ test "session detail text shows saved control bytes as escapes and keeps lines a
     }
 }
 
+pub const LiveIntercom = session_list_text.LiveIntercom;
+pub const parseWirePermissionMode = session_list_text.parseWirePermissionMode;
+
 /// `fx sessions --live`: each session an fx process has open now, with its
 /// subagents, nested under the subagent that started them.
 pub const LiveSessionListSnapshot = struct {
     sessions: []const session_store.LiveSession,
+    /// Optional 1:1 intercom metadata aligned with `sessions` when
+    /// `show_intercom` is true; ignored when false.
+    intercom: []const LiveIntercom = &.{},
+    show_intercom: bool = false,
     all_workspaces: bool = false,
     style: ListStyle = .{},
 
@@ -3612,11 +3619,18 @@ pub const LiveSessionListSnapshot = struct {
     pub fn renderText(self: LiveSessionListSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        try session_list_text.writeLive(&out.writer, alloc, self.sessions, self.all_workspaces, self.style);
+        try session_list_text.writeLive(&out.writer, alloc, .{
+            .sessions = self.sessions,
+            .intercom = self.intercom,
+            .show_intercom = self.show_intercom,
+            .all_workspaces = self.all_workspaces,
+        }, self.style);
         return try out.toOwnedSlice();
     }
 
     pub fn renderJson(self: LiveSessionListSnapshot, alloc: Allocator) ![]u8 {
+        std.debug.assert(self.intercom.len == 0 or self.intercom.len == self.sessions.len);
+        const show_intercom = if (comptime experiment_build.included) self.show_intercom else false;
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.print("{{\"kind\":\"live_sessions\",\"count\":{d},\"sessions\":[", .{self.sessions.len});
@@ -3634,6 +3648,22 @@ pub const LiveSessionListSnapshot = struct {
             try text_utils.writeJsonCompact(entry.pid, &out.writer);
             try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"agents\":", .{ entry.summary.created_at_ms, entry.summary.updated_at_ms });
             try writeLiveAgentsJson(&out.writer, entry.agents);
+            if (show_intercom) {
+                if (i < self.intercom.len) {
+                    const info = self.intercom[i];
+                    if (info.handle) |handle| {
+                        try out.writer.writeAll(",\"handle\":");
+                        try text_utils.writeJsonCompact(handle, &out.writer);
+                    }
+                    if (info.permission_mode) |raw| if (parseWirePermissionMode(raw)) |mode| {
+                        try out.writer.writeAll(",\"permission_mode\":");
+                        try text_utils.writeJsonCompact(permissionModeLabel(mode), &out.writer);
+                    };
+                    if (info.reachable) |reachable| {
+                        try out.writer.writeAll(if (reachable) ",\"reachable\":true" else ",\"reachable\":false");
+                    }
+                }
+            }
             try out.writer.writeByte('}');
         }
         try out.writer.writeAll("]}");
@@ -3691,6 +3721,48 @@ test "a live listing prints each subagent under the one that started it, and esc
     const empty = try (LiveSessionListSnapshot{ .sessions = &.{} }).render(std.testing.allocator, .json);
     defer std.testing.allocator.free(empty);
     try std.testing.expectEqualStrings("{\"kind\":\"live_sessions\",\"count\":0,\"sessions\":[]}", empty);
+}
+
+test "a live listing writes canonical wire permission modes when intercom is enabled and omits fields when off" {
+    const alloc = std.testing.allocator;
+    const sessions = [_]session_store.LiveSession{
+        .{ .summary = .{ .id = @constCast("s1"), .title = @constCast("One"), .workspace_root = @constCast("/Users/example/w"), .created_at_ms = 1, .updated_at_ms = 2, .conversation_language = types.ConversationLanguage.default(), .history_len = 0 }, .saved_model = null, .state = .working, .agents = &.{}, .pid = 10 },
+        .{ .summary = .{ .id = @constCast("s2"), .title = @constCast("Two"), .workspace_root = @constCast("/Users/example/w"), .created_at_ms = 1, .updated_at_ms = 2, .conversation_language = types.ConversationLanguage.default(), .history_len = 0 }, .saved_model = null, .state = .idle, .agents = &.{}, .pid = 11 },
+        .{ .summary = .{ .id = @constCast("s3"), .title = @constCast("Three"), .workspace_root = @constCast("/Users/example/w"), .created_at_ms = 1, .updated_at_ms = 2, .conversation_language = types.ConversationLanguage.default(), .history_len = 0 }, .saved_model = null, .state = .idle, .agents = &.{}, .pid = 12 },
+        .{ .summary = .{ .id = @constCast("s4"), .title = @constCast("Four"), .workspace_root = @constCast("/Users/example/w"), .created_at_ms = 1, .updated_at_ms = 2, .conversation_language = types.ConversationLanguage.default(), .history_len = 0 }, .saved_model = null, .state = .idle, .agents = &.{}, .pid = 13 },
+    };
+    const intercom = [_]LiveIntercom{
+        .{ .handle = "round-yak", .permission_mode = "ask", .reachable = true },
+        .{ .handle = "calm-cedar", .permission_mode = "auto", .reachable = true },
+        .{ .handle = "bold-otter", .permission_mode = "full-access", .reachable = true },
+        .{ .handle = "plain-lark", .permission_mode = "yolo", .reachable = false },
+    };
+    const json = try (LiveSessionListSnapshot{ .sessions = &sessions, .intercom = &intercom, .show_intercom = true }).renderJson(alloc);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.startsWith(u8, json, "{\"kind\":\"live_sessions\",\"count\":4,\"sessions\":["));
+    try std.testing.expect(std.mem.find(u8, json, "schema_version") == null);
+    try std.testing.expect(std.mem.find(u8, json, "\"handle\":\"round-yak\",\"permission_mode\":\"ask\",\"reachable\":true}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"handle\":\"calm-cedar\",\"permission_mode\":\"auto\",\"reachable\":true}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"handle\":\"bold-otter\",\"permission_mode\":\"full-access\",\"reachable\":true}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"handle\":\"plain-lark\",\"reachable\":false}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "yolo") == null);
+
+    const text = try (LiveSessionListSnapshot{ .sessions = &sessions, .intercom = &intercom, .show_intercom = true }).renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "full access") != null);
+    try std.testing.expect(std.mem.find(u8, text, "yolo") == null);
+
+    const baseline_json = try (LiveSessionListSnapshot{ .sessions = &sessions }).renderJson(alloc);
+    defer alloc.free(baseline_json);
+    const off_json = try (LiveSessionListSnapshot{ .sessions = &sessions, .intercom = &intercom, .show_intercom = false }).renderJson(alloc);
+    defer alloc.free(off_json);
+    try std.testing.expectEqualStrings(baseline_json, off_json);
+
+    const baseline_text = try (LiveSessionListSnapshot{ .sessions = &sessions }).renderText(alloc);
+    defer alloc.free(baseline_text);
+    const off_text = try (LiveSessionListSnapshot{ .sessions = &sessions, .intercom = &intercom, .show_intercom = false }).renderText(alloc);
+    defer alloc.free(off_text);
+    try std.testing.expectEqualStrings(baseline_text, off_text);
 }
 
 pub const SessionRecoverySnapshot = struct {
@@ -3816,6 +3888,56 @@ pub const SessionForkSnapshot = struct {
             ",\"history_turns\":{d},\"copied_agents\":{d},\"files_complete\":{}}}",
             .{ result.history_len, result.copied_agents, result.files_complete },
         );
+        return try out.toOwnedSlice();
+    }
+};
+
+/// Outcome of `fx session send` (async enqueue or `--wait` completion/timeout).
+pub const SessionSendSnapshot = struct {
+    status: []const u8,
+    message_id: []const u8,
+    target_id: []const u8,
+    reason: ?[]const u8 = null,
+    deduplicated: bool = false,
+
+    pub fn render(self: SessionSendSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: SessionSendSnapshot, alloc: Allocator) ![]u8 {
+        const safe = text_utils.terminalSafeTextLine;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.print("{f} {f} {f}", .{
+            safe(self.status),
+            safe(self.target_id),
+            safe(self.message_id),
+        });
+        if (self.reason) |reason| {
+            try out.writer.print(" ({f})", .{safe(reason)});
+        }
+        if (self.deduplicated) {
+            try out.writer.writeAll(" [deduplicated]");
+        }
+        try out.writer.writeByte('\n');
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: SessionSendSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer };
+        try j.obj(.{
+            .kind = strVal("session_send"),
+            .status = self.status,
+            .message_id = self.message_id,
+            .target_id = self.target_id,
+            .reason = omitStr(self.reason),
+            .deduplicated = trueOnly(self.deduplicated),
+        });
         return try out.toOwnedSlice();
     }
 };
@@ -3980,6 +4102,42 @@ test "fx sessions convert names each file it left out, in text and JSON" {
             "{\"id\":\"root\",\"member\":\"kid\",\"file\":\"tool-results/big.txt\",\"cause\":\"too_large\",\"reason\":\"it is 700 bytes, more than the 512 the new store keeps in one file\",\"bytes\":700,\"limit\":512}," ++
             "{\"id\":\"root\",\"member\":\"root\",\"file\":\"terminal/state/link\",\"cause\":\"not_regular\",\"reason\":\"it is not a file or folder\",\"bytes\":0,\"limit\":512}],\"kept\":[]}",
         json,
+    );
+}
+
+test "SessionSendSnapshot renders text and JSON without schema_version" {
+    const alloc = std.testing.allocator;
+    const queued: SessionSendSnapshot = .{
+        .status = "queued",
+        .message_id = "0123456789abcdef0123456789abcdef",
+        .target_id = "sess-1",
+    };
+    const queued_text = try queued.render(alloc, .text);
+    defer alloc.free(queued_text);
+    try std.testing.expectEqualStrings("queued sess-1 0123456789abcdef0123456789abcdef\n", queued_text);
+    const queued_json = try queued.render(alloc, .json);
+    defer alloc.free(queued_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"session_send\",\"status\":\"queued\",\"message_id\":\"0123456789abcdef0123456789abcdef\",\"target_id\":\"sess-1\"}",
+        queued_json,
+    );
+    try std.testing.expect(std.mem.find(u8, queued_json, "schema_version") == null);
+
+    const held_dup: SessionSendSnapshot = .{
+        .status = "held",
+        .message_id = "0123456789abcdef0123456789abcdef",
+        .target_id = "sess-1",
+        .reason = "timeout",
+        .deduplicated = true,
+    };
+    const held_text = try held_dup.render(alloc, .text);
+    defer alloc.free(held_text);
+    try std.testing.expectEqualStrings("held sess-1 0123456789abcdef0123456789abcdef (timeout) [deduplicated]\n", held_text);
+    const held_json = try held_dup.render(alloc, .json);
+    defer alloc.free(held_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"session_send\",\"status\":\"held\",\"message_id\":\"0123456789abcdef0123456789abcdef\",\"target_id\":\"sess-1\",\"reason\":\"timeout\",\"deduplicated\":true}",
+        held_json,
     );
 }
 
