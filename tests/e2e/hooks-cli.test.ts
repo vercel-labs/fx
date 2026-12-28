@@ -187,7 +187,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
       const running = world.fx(["hook", "add", "new", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
       const dir = dirname(world.ownFile);
       for (let spin = 0; spin < 5000; spin++) {
-        if (readdirSync(dir).some((name) => name.startsWith("hooks.json.tmp."))) break;
+        if (readdirSync(dir).some((name) => name.startsWith("hooks.json.tmp"))) break;
         await Bun.sleep(0);
       }
       const file = JSON.parse(readFileSync(world.ownFile, "utf8"));
@@ -709,6 +709,149 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
       }
     }
   }, 60_000);
+
+  test("project hook links outside the project are refused and change nothing", async () => {
+    const world = makeWorld();
+    const hookText = JSON.stringify({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/bin/true" }] } });
+    const outside = join(world.top, "outside");
+    mkdirSync(outside, { recursive: true });
+    const outsideFile = join(outside, "hooks.json");
+    writeFileSync(outsideFile, hookText);
+    symlinkSync(outsideFile, world.projectFile);
+    const before = readFileSync(outsideFile);
+    const added = await world.fx(["hook", "add", "escape", "PreToolUse", "--project", "--tool", "shell", "--", "/bin/true"]);
+    expect(added.code).not.toBe(0);
+    const addText = added.stdout + added.stderr;
+    expect(addText).toContain(".fx/hooks.json");
+    expect(addText.toLowerCase()).toContain("outside");
+    expect(addText.toLowerCase()).toContain("project");
+    expect(readFileSync(outsideFile).equals(before)).toBe(true);
+    expect(lstatSync(world.projectFile).isSymbolicLink()).toBe(true);
+    expect(readdirSync(outside)).toEqual(["hooks.json"]);
+
+    const removed = await world.fx(["hook", "remove", "keep"]);
+    expect(removed.code).not.toBe(0);
+    expect((removed.stdout + removed.stderr).toLowerCase()).toContain("outside");
+    expect(readFileSync(outsideFile).equals(before)).toBe(true);
+    expect(lstatSync(world.projectFile).isSymbolicLink()).toBe(true);
+    expect(readdirSync(outside)).toEqual(["hooks.json"]);
+
+    const project = join(world.top, "project");
+    mkdirSync(project);
+    const outsideFx = join(world.top, "outside-fx");
+    mkdirSync(outsideFx);
+    const linkedHooks = join(outsideFx, "hooks.json");
+    writeFileSync(linkedHooks, hookText);
+    symlinkSync(outsideFx, join(project, ".fx"));
+    const runProject = (args: string[]) => runFx(args, {
+      cwd: project,
+      env: { HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: 60_000,
+    });
+    const addedFolder = await runProject(["hook", "add", "escape", "PreToolUse", "--project", "--tool", "shell", "--", "/bin/true"]);
+    expect(addedFolder.code).not.toBe(0);
+    expect((addedFolder.stdout + addedFolder.stderr).toLowerCase()).toContain("outside");
+    expect(readFileSync(linkedHooks).equals(before)).toBe(true);
+    expect(readdirSync(outsideFx)).toEqual(["hooks.json"]);
+    const removedFolder = await runProject(["hook", "remove", "keep"]);
+    expect(removedFolder.code).not.toBe(0);
+    expect((removedFolder.stdout + removedFolder.stderr).toLowerCase()).toContain("outside");
+    expect(readFileSync(linkedHooks).equals(before)).toBe(true);
+    expect(readdirSync(outsideFx)).toEqual(["hooks.json"]);
+
+    const emptyProject = join(world.top, "empty-project");
+    mkdirSync(emptyProject);
+    const emptyFx = join(world.top, "empty-outside-fx");
+    mkdirSync(emptyFx);
+    symlinkSync(emptyFx, join(emptyProject, ".fx"));
+    const addedEmpty = await runFx(["hook", "add", "escape", "PreToolUse", "--project", "--tool", "shell", "--", "/bin/true"], {
+      cwd: emptyProject,
+      env: { HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: 60_000,
+    });
+    expect(addedEmpty.code).not.toBe(0);
+    expect((addedEmpty.stdout + addedEmpty.stderr).toLowerCase()).toContain("outside");
+    expect(readdirSync(emptyFx)).toEqual([]);
+
+    const insideFile = join(world.workspace, ".fx", "real-hooks.json");
+    writeFileSync(insideFile, hookText);
+    unlinkSync(world.projectFile);
+    symlinkSync("real-hooks.json", world.projectFile);
+    const insideAdd = await world.fx(["hook", "add", "inside", "PreToolUse", "--project", "--tool", "shell", "--", "/bin/true"]);
+    expect(insideAdd.code, insideAdd.stderr).toBe(0);
+    expect(lstatSync(world.projectFile).isSymbolicLink()).toBe(true);
+    let ids = JSON.parse(readFileSync(insideFile, "utf8")).hooks.PreToolUse.map((hook: { id: string }) => hook.id);
+    expect(ids).toEqual(["keep", "inside"]);
+    const insideRemove = await world.fx(["hook", "remove", "keep"]);
+    expect(insideRemove.code, insideRemove.stderr).toBe(0);
+    expect(lstatSync(world.projectFile).isSymbolicLink()).toBe(true);
+    ids = JSON.parse(readFileSync(insideFile, "utf8")).hooks.PreToolUse.map((hook: { id: string }) => hook.id);
+    expect(ids).toEqual(["inside"]);
+  }, 60_000);
+
+  test("a planted temp link is replaced and never followed", async () => {
+    const world = makeWorld();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/bin/true" }] } });
+    const victim = join(world.top, "victim");
+    writeFileSync(victim, "do not touch");
+    const tempPath = join(world.home, ".fx", "hooks.json.tmp");
+    symlinkSync(victim, tempPath);
+    const added = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    expect(added.code, added.stderr).toBe(0);
+    expect(readFileSync(victim, "utf8")).toBe("do not touch");
+    expect(existsSync(tempPath)).toBe(false);
+    expect(lstatSync(world.ownFile).isSymbolicLink()).toBe(false);
+    const ids = JSON.parse(readFileSync(world.ownFile, "utf8")).hooks.PreToolUse.map((hook: { id: string }) => hook.id);
+    expect(ids).toEqual(["keep", "added"]);
+  }, 60_000);
+
+  test("a planted temp folder stops add and changes nothing", async () => {
+    const world = makeWorld();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/bin/true" }] } });
+    const tempPath = join(world.home, ".fx", "hooks.json.tmp");
+    mkdirSync(tempPath);
+    const sentinel = join(tempPath, "sentinel");
+    writeFileSync(sentinel, "keep folder");
+    const before = readFileSync(world.ownFile);
+    const added = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    expect(added.code).not.toBe(0);
+    const text = added.stdout + added.stderr;
+    expect(text).toContain("hooks.json");
+    expect(text).not.toContain("PathAlreadyExists");
+    expect(readFileSync(world.ownFile).equals(before)).toBe(true);
+    expect(lstatSync(tempPath).isDirectory()).toBe(true);
+    expect(readFileSync(sentinel, "utf8")).toBe("keep folder");
+  }, 60_000);
+
+  test("20 random kill -9 runs leave at most one temp file and lose no hook", async () => {
+    const world = makeWorld();
+    const hooks = Array.from({ length: 140 }, (_, i) => ({ id: `keep-${i}`, tool: "shell", command: "/bin/true", args: ["x".repeat(3000)] }));
+    world.writeOwn({ hooks: { PreToolUse: hooks } });
+    const idsNow = () => JSON.parse(readFileSync(world.ownFile, "utf8")).hooks.PreToolUse.map((hook: { id: string }) => hook.id) as string[];
+    const temps = () => readdirSync(join(world.home, ".fx")).filter((name) => name.startsWith("hooks.json.tmp"));
+    let known = idsNow();
+    for (let round = 0; round < 20; round++) {
+      const child = nodeSpawn(FX_BIN, ["hook", "add", `add-${round}`, "PreToolUse", "--tool", "shell", "--", "/bin/true"], {
+        cwd: world.workspace,
+        env: plainEnv(fxChildEnv({ HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1" })),
+        stdio: ["ignore", "ignore", "ignore"],
+      });
+      const exited = childExited(child);
+      await Bun.sleep(round % 12);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exited;
+      expect(temps().length, `round ${round}`).toBeLessThanOrEqual(1);
+      const after = idsNow();
+      for (const id of known) expect(after, `round ${round}`).toContain(id);
+      known = after;
+    }
+    const added = await world.fx(["hook", "add", "final", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    expect(added.code, added.stderr).toBe(0);
+    expect(temps()).toEqual([]);
+    const after = idsNow();
+    for (const id of known) expect(after).toContain(id);
+    expect(after).toContain("final");
+  }, 120_000);
 
   test("20 rounds of add, remove, disable, and trust at once lose nothing", async () => {
     for (let round = 0; round < 20; round++) {

@@ -282,11 +282,12 @@ fn writeTempAndVerify(arena: Allocator, path: []const u8, display: []const u8, e
         else => return try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) }),
     }
     const permissions = existing_permissions orelse std.Io.File.Permissions.fromMode(0o600);
-    const temp_path = try std.fmt.allocPrint(arena, "{s}.tmp.{d}", .{ path, io_mod.milliTimestamp() });
+    const temp_path = try std.fmt.allocPrint(arena, "{s}.tmp", .{path});
+    std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
     var cleanup = true;
     defer if (cleanup) std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
     {
-        var file = std.Io.Dir.createFileAbsolute(io, temp_path, .{ .truncate = true, .permissions = permissions }) catch |err| {
+        var file = std.Io.Dir.createFileAbsolute(io, temp_path, .{ .truncate = false, .exclusive = true, .permissions = permissions }) catch |err| {
             return try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) });
         };
         defer file.close(io);
@@ -364,6 +365,37 @@ fn writablePath(arena: Allocator, path: []const u8, display: []const u8) Allocat
     return .{ .path = target };
 }
 
+fn canonicalWritePath(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+    if (io_mod.realpathAlloc(arena, path)) |resolved| return resolved else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+    var suffix: std.ArrayList([]const u8) = .empty;
+    var current = path;
+    while (true) {
+        const parent = std.Io.Dir.path.dirname(current) orelse return null;
+        try suffix.append(arena, std.Io.Dir.path.basename(current));
+        if (io_mod.realpathAlloc(arena, parent)) |resolved_parent| {
+            var out = resolved_parent;
+            var index = suffix.items.len;
+            while (index > 0) {
+                index -= 1;
+                out = try std.Io.Dir.path.join(arena, &.{ out, suffix.items[index] });
+            }
+            return out;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => current = parent,
+        }
+    }
+}
+
+fn projectTargetOutside(arena: Allocator, path: []const u8, workspace_root: []const u8) Allocator.Error!bool {
+    const target = (try canonicalWritePath(arena, path)) orelse return false;
+    const relative = try std.Io.Dir.path.relative(arena, workspace_root, null, workspace_root, target);
+    return std.mem.eql(u8, relative, "..") or std.mem.startsWith(u8, relative, "../");
+}
+
 pub fn add(arena: Allocator, home: []const u8, workspace_root: []const u8, req: AddRequest) Allocator.Error!Outcome(Added) {
     const ws = try realWorkspace(arena, workspace_root);
     if (!hooks_lib.file.validId(req.id)) return .{ .failed = try fail(arena, "InvalidHookId", "fx hook add: the id \"{s}\" has only letters, digits, \".\", \"_\", and \"-\".", .{req.id}) };
@@ -386,6 +418,9 @@ pub fn add(arena: Allocator, home: []const u8, workspace_root: []const u8, req: 
     }
     const path = if (req.project) try trust.projectFilePath(arena, ws) else try trust.ownFilePath(arena, home);
     const display = if (req.project) project_display else loader.ownDisplay();
+    if (req.project and try projectTargetOutside(arena, path, ws)) {
+        return .{ .failed = try fail(arena, "HookFileOutsideProject", "fx cannot write {s}: its real path is outside this project.", .{display}) };
+    }
     const write_path = switch (try writablePath(arena, path, display)) {
         .path => |resolved| resolved,
         .failed => |failure| return .{ .failed = failure },
@@ -487,6 +522,9 @@ pub fn remove(arena: Allocator, home: []const u8, workspace_root: []const u8, id
     };
     const path = row.file_path;
     const display = row.file;
+    if (row.source == .project and try projectTargetOutside(arena, path, ws)) {
+        return .{ .failed = try fail(arena, "HookFileOutsideProject", "fx cannot write {s}: its real path is outside this project.", .{display}) };
+    }
     const write_path = switch (try writablePath(arena, path, display)) {
         .path => |resolved| resolved,
         .failed => |failure| return .{ .failed = failure },
