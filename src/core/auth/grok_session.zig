@@ -12,12 +12,10 @@ const store = subscription_session.Store(.{
 
 pub const Session = store.Session;
 pub const Mutation = store.Mutation;
-pub const DeleteOutcome = subscription_session.DeleteOutcome;
 pub const presence = store.presence;
 pub const requireSignInStorage = store.requireSignInStorage;
 pub const refreshDeadlineMs = subscription_session.refreshDeadlineMs;
 pub const load = store.load;
-pub const saveNewSession = store.saveNewSession;
 pub const saveNewSessionGated = store.saveNewSessionGated;
 pub const beginExistingMutation = store.beginExistingMutation;
 

@@ -18,7 +18,7 @@
 //! was closed in 2020, and Codeberg has no open issue for it.
 //!
 //! The newest `capacity` notes are kept, process-wide and lock-protected.
-//! `diagnostics.resetSession` clears them. Imports only the standard library.
+//! `diagnostics.resetForTest` clears them. Imports only the standard library.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -170,6 +170,7 @@ pub fn count(io: std.Io) u64 {
 }
 
 pub fn reset(io: std.Io) void {
+    if (comptime !builtin.is_test) @compileError("reset is test-only");
     if (comptime !supported) return;
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);

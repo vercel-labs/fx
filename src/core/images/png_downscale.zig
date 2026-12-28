@@ -8,10 +8,7 @@ const png_signature = "\x89PNG\r\n\x1a\n";
 
 const ColorType = enum(u8) {
     gray = 0,
-    rgb = 2,
     palette = 3,
-    gray_alpha = 4,
-    rgba = 6,
 };
 
 fn writeChunk(writer: *std.Io.Writer, kind: *const [4]u8, data: []const u8) std.Io.Writer.Error!void {

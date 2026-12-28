@@ -41,7 +41,7 @@ pub const Folder = struct {
         return openAt(parent_fd, name);
     }
 
-    pub fn openAt(parent_fd: std.c.fd_t, name: [*:0]const u8) !Folder {
+    fn openAt(parent_fd: std.c.fd_t, name: [*:0]const u8) !Folder {
         const fd = std.c.openat(parent_fd, name, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c_uint, 0));
         if (fd < 0) return error.FolderUnavailable;
         return .{ .fd = fd };
@@ -131,7 +131,7 @@ fn factsOf(mode: anytype, nlink: anytype, uid: anytype, size: anytype) Facts {
 }
 
 /// The checks of one descriptor after `openat` succeeded. Pure.
-pub fn check(facts: Facts, effective_uid: u32, acl: Acl) LoadError!void {
+fn check(facts: Facts, effective_uid: u32, acl: Acl) LoadError!void {
     if (facts.kind != .regular) return error.GatewayEndpointKeyFileNotRegular;
     if (facts.nlink != 1) return error.GatewayEndpointKeyFileLinked;
     if (facts.uid != effective_uid) return error.GatewayEndpointKeyFileNotOwned;
