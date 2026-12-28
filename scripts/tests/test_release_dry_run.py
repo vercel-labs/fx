@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
+import pathlib
+import random
 import re
+import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -63,7 +70,7 @@ def release() -> str:
 def chmod_before_version(smoke: str) -> bool:
     """Whether the Intel smoke job makes the binary runnable before it first
     runs it: the first line that names each command and is not a comment, in
-    any form, so a second real use still counts (R7.4)."""
+    any form, so a second real use still counts (RULES M2)."""
     chmod = first_code_line(smoke, "chmod +x zig-out/bin/fx")
     version = first_code_line(smoke, "./zig-out/bin/fx --version")
     return chmod != -1 and version != -1 and chmod < version
@@ -329,7 +336,7 @@ class ReleaseParityTests(unittest.TestCase):
 
     def test_arm64_check_runs_releases_checks_before_signing(self) -> None:
         ours = workflow_job(dry_run(), "check-macos-arm64")
-        theirs = workflow_job(release(), "sign-macos")
+        theirs = workflow_job(release(), "sign-macos-arm64")
         self.assertTrue(has_line(ours, "needs: [select, build-macos-arm64, build-macos-arm64-fast]", "    "))
         for name in ("Require native arm64 host", "Download eligible candidate", "Restore executable mode", "Confirm release eligibility"):
             with self.subTest(name):
@@ -590,19 +597,23 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
                 "linux-x86_64": "${{ needs.build-linux-x86_64.outputs.artifact-id || needs.build-linux-x86_64-fast.outputs.artifact-id }}",
             },
         )
-        sign = self.jobs["sign-macos"]
+        sign_x64 = self.jobs["sign-macos-x86_64"]
+        self.assertEqual(sign_x64["needs"], ["check-version", "build-macos-x86_64"])
+        self.assertEqual(sign_x64["environment"], "apple-signing")
+        intel_download = next(s for s in sign_x64["steps"] if s.get("name") == "Download the unsigned Intel binary")
+        self.assertEqual(intel_download["with"]["name"], "unsigned-macos-x86_64")
+
+        sign_arm64 = self.jobs["sign-macos-arm64"]
         self.assertEqual(
-            sign["needs"],
-            ["check-version", "build-macos-arm64", "build-macos-arm64-fast", "build-macos-x86_64", "package-linux"],
+            sign_arm64["needs"],
+            ["check-version", "build-macos-arm64", "build-macos-arm64-fast"],
         )
-        self.assertEqual(sign["environment"], "apple-signing")
-        arm64_download = next(s for s in sign["steps"] if s.get("name") == "Download eligible candidate")
+        self.assertEqual(sign_arm64["environment"], "apple-signing")
+        arm64_download = next(s for s in sign_arm64["steps"] if s.get("name") == "Download eligible candidate")
         self.assertEqual(
             arm64_download["with"]["artifact-ids"],
             "${{ needs.build-macos-arm64.outputs.artifact-id || needs.build-macos-arm64-fast.outputs.artifact-id }}",
         )
-        intel_download = next(s for s in sign["steps"] if s.get("name") == "Download the unsigned Intel binary")
-        self.assertEqual(intel_download["with"]["name"], "unsigned-macos-x86_64")
         self.assertEqual(self.jobs["build-macos-x86_64"]["if"], "needs.check-version.outputs.needed == 'true'")
         self.assertEqual(self.jobs["release"]["environment"], "release")
 
@@ -632,6 +643,132 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(job=entry_job):
                 body = workflow_job(self.draft_text, entry_job)
                 self.assertIn("(needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true')", body)
+
+
+class ReleaseArtifactIsolationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.job = read_workflow(RELEASE_PATH.read_text(encoding="utf-8"))["jobs"]["release"]
+        self.steps = {step["name"]: step for step in self.job["steps"] if "name" in step}
+
+    def _run(self, script: str, cwd: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", "-c", script], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+    def test_download_and_github_release_use_runner_temp_archives(self) -> None:
+        self.assertIsNone(((self.job.get("defaults") or {}).get("run") or {}).get("working-directory"))
+        for name in ("Guard release archives before publishing", "Create GitHub Release", "Publish to CDN", "Create git tag", "Extract changelog entry"):
+            self.assertIsNone(self.steps[name].get("working-directory"), f"{name} must not set working-directory")
+        with self.subTest("Download artifacts"):
+            dl = self.steps["Download artifacts"]
+            self.assertTrue(dl["uses"].startswith("actions/download-artifact@"))
+            self.assertEqual((dl["with"]["pattern"], dl["with"]["merge-multiple"]), ("fx-*", "true"))
+            self.assertEqual(dl["with"].get("path"), "${{ runner.temp }}/archives")
+        with self.subTest("Create GitHub Release"):
+            gh = self.steps["Create GitHub Release"]["with"]
+            self.assertEqual(gh.get("working_directory"), "${{ runner.temp }}/archives")
+            self.assertEqual(gh.get("body_path"), "${{ runner.temp }}/release-notes.md")
+            self.assertEqual(gh["files"].split(), ["fx-*.tar.gz", "fx-*.tar.gz.sha256"])
+
+    def test_guard_release_archives_uses_runner_temp_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            tools, checkout, runner_temp = root / "tools", root / "checkout", root / "runner temp"
+            for folder in (tools, checkout, runner_temp / "archives", runner_temp / "manifests", runner_temp / "proofs"):
+                folder.mkdir(parents=True)
+            log, py_bin = root / "py.json", tools / "python3"
+            py_bin.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c "
+                '\'import json, os, pathlib, sys; pathlib.Path(os.environ["PY_LOG"]).write_text('
+                'json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}), encoding="utf-8")\' "$@"\n',
+                encoding="utf-8",
+            )
+            py_bin.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(runner_temp),
+                   "RELEASE_VERSION": "v1.2.3", "INTEL_SHA256": "a" * 64, "GITHUB_SHA": "b" * 40, "PGSO_MODE": "full", "PY_LOG": str(log)}
+            res = self._run(self.steps["Guard release archives before publishing"]["run"], checkout, env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            call = json.loads(log.read_text(encoding="utf-8"))
+            self.assertEqual(pathlib.Path(call["cwd"]).resolve(), checkout.resolve())
+            argv = call["argv"]
+            self.assertEqual(argv[:3], ["-m", "scripts.release_guard", "check-release"], argv)
+            archives = next((argv[i + 1] if a == "--archives-dir" else a.split("=", 1)[1]
+                             for i, a in enumerate(argv) if a == "--archives-dir" or a.startswith("--archives-dir=")), None)
+            self.assertIsNotNone(archives, argv)
+            self.assertTrue(os.path.isabs(archives), f"--archives-dir must be absolute, got {archives!r}")
+            self.assertEqual(pathlib.Path(archives).resolve(), (runner_temp / "archives").resolve())
+
+    def test_tag_and_changelog_stay_in_checkout(self) -> None:
+        for name in ("Create git tag", "Extract changelog entry"):
+            self.assertIsNone(self.steps[name].get("working-directory"))
+            self.assertNotIn("RUNNER_TEMP/archives", self.steps[name]["run"])
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            checkout, runner_temp = root / "checkout", root / "runner temp"
+            checkout.mkdir()
+            (runner_temp / "archives").mkdir(parents=True)
+            (checkout / "CHANGELOG.md").write_text("<!-- release:start -->\n## v1.2.3\n- Checkout note\n<!-- release:end -->\n", encoding="utf-8")
+            for decoy_dir in (runner_temp, runner_temp / "archives"):
+                (decoy_dir / "CHANGELOG.md").write_text("<!-- release:start -->\n## v1.2.3\n- Temp decoy\n<!-- release:end -->\n", encoding="utf-8")
+            res = self._run(self.steps["Extract changelog entry"]["run"], checkout, {**os.environ, "RUNNER_TEMP": str(runner_temp)})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual((runner_temp / "release-notes.md").read_text(encoding="utf-8"), "## v1.2.3\n- Checkout note\n")
+
+    def test_publish_to_cdn_reads_only_runner_temp_archives(self) -> None:
+        script = self.steps["Publish to CDN"]["run"]
+        fake_curl = (
+            "#!/usr/bin/env python3\nimport base64, json, os, pathlib, sys\na = sys.argv[1:]\n"
+            "url, data = a[a.index('-X') + 2], a[a.index('--data-binary') + 1]\nassert data.startswith('@'), data\n"
+            "with pathlib.Path(os.environ['UPLOAD_LOG']).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({'url': url, 'b64': base64.b64encode(pathlib.Path(data[1:]).read_bytes()).decode()}) + '\\n')\nprint('200', end='')\n"
+        )
+        rng = random.Random(20261227)
+        targets = ("fx-linux-x86_64.tar.gz", "fx-linux-aarch64.tar.gz", "fx-macos-arm64.tar.gz", "fx-macos-x86_64.tar.gz")
+        latest_url = "https://blob.vercel-storage.com/cli/latest.txt"
+        with tempfile.TemporaryDirectory() as temp:
+            base = pathlib.Path(temp)
+            tools = base / "tools"
+            tools.mkdir()
+            (tools / "curl").write_text(fake_curl, encoding="utf-8")
+            (tools / "curl").chmod(0o755)
+            for trial in range(5):
+                tag = f"{trial}-{rng.randrange(1000, 9999)}"
+                rt_name = rng.choice((f"runner temp {tag}", f"rt  two spaces {tag}", f"temp-{tag} dir"))
+                version = f"v{rng.randint(1, 9)}.{rng.randint(0, 20)}.{rng.randint(0, 20)}"
+                checkout, runner_temp = base / f"checkout {tag}", base / rt_name
+                archives = runner_temp / "archives"
+                checkout.mkdir(parents=True)
+                archives.mkdir(parents=True)
+                base_url = f"https://blob.vercel-storage.com/cli/{version}"
+                expected = {latest_url: version.encode("utf-8")}
+                for name in targets:
+                    real, decoy = rng.randbytes(rng.randint(24, 96)), rng.randbytes(rng.randint(24, 96))
+                    decoy = decoy + b"x" if decoy == real else decoy
+                    for folder, data in ((archives, real), (checkout, decoy)):
+                        digest = f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode("utf-8")
+                        (folder / name).write_bytes(data)
+                        (folder / f"{name}.sha256").write_bytes(digest)
+                        if folder is archives:
+                            expected[f"{base_url}/{name}"], expected[f"{base_url}/{name}.sha256"] = data, digest
+                (checkout / "fx-extra-decoy.tar.gz").write_bytes(rng.randbytes(32))
+                log = base / f"uploads-{trial}.jsonl"
+                env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(runner_temp),
+                       "VERSION": version, "BLOB_READ_WRITE_TOKEN": "token", "UPLOAD_LOG": str(log)}
+                with self.subTest(trial=trial, runner_temp=rt_name, version=version):
+                    res = self._run(script, checkout, env)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    uploads = {e["url"]: base64.b64decode(e["b64"]) for e in map(json.loads, log.read_text(encoding="utf-8").splitlines())}
+                    self.assertEqual(uploads, expected)
+                    self.assertEqual((runner_temp / "latest.txt").read_bytes(), version.encode("utf-8"))
+                    self.assertFalse((checkout / "latest.txt").exists())
+                if trial == 0:
+                    with self.subTest("empty runner temp archives"):
+                        for item in archives.iterdir():
+                            item.unlink()
+                        log.unlink(missing_ok=True)
+                        empty = self._run(script, checkout, env)
+                        rows = list(map(json.loads, log.read_text(encoding="utf-8").splitlines())) if log.exists() else []
+                        self.assertEqual([r["url"] for r in rows if r["url"].startswith(f"{base_url}/")], [])
+                        if empty.returncode == 0:
+                            self.assertEqual({r["url"] for r in rows}, {latest_url})
 
 
 class CiTests(unittest.TestCase):

@@ -20,6 +20,7 @@ const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
+const command_environment = @import("../execution/command_environment.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const workspace_diagnostics = @import("../workspace/diagnostics.zig");
@@ -92,6 +93,8 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const subagent_usage = @import("../subagent/usage_ledger.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
 const local_time = @import("../shared/local_time.zig");
 const ask_tool_call_json = @import("ask_tool_call_json.zig");
 const observation = @import("../agent/runtime/observation.zig");
@@ -180,7 +183,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
         // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
         if (closer.closeTaken()) return;
-        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9). A
+        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (RULES D7). A
         // cancel stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
         // which ends each by its own stop (`tests/tla/recovery/HeadlessClose.tla` CancelScope).
         hooks_host.killLiveGroups();
@@ -190,7 +193,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // stores and one write(2) (D108).
         turn_marks.request(ask_turn.load(.seq_cst));
         // A wait of the presentation for a terminal that does not read ends
-        // too, so the cancel ends fx ask at once (R2.5).
+        // too, so the cancel ends fx ask at once (RULES P2).
         ask_presentation.stopWaitingForTerminal();
     }
 
@@ -198,7 +201,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
     /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
     fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
-        // A close waits for no paste's end (R2.5); its queued rest is dropped.
+        // A close waits for no paste's end (RULES P2); its queued rest is dropped.
         // On the closer thread this is plain code, and the drop is traced.
         ask_presentation.dropOpenPasteAtClose(closer.onCloserThread());
         ask_presentation.giveBackTerminal();
@@ -331,7 +334,6 @@ pub const Config = struct {
     skill_root_policy: skill_contract.RootPolicy,
     ignored_list_entries: []const []const u8,
     max_list_entries: usize,
-    max_read_file_bytes: usize,
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
@@ -402,6 +404,7 @@ fn runAskChild(
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
         .hooks_trust_required = true,
+        .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
     }, turn, message, admission, cancel);
 }
 
@@ -708,7 +711,17 @@ const PermissionApprovalPromptResult = enum {
 const NotifyAttentionFn = *const fn (?*anyopaque) void;
 /// The terminal's approval prompt. Its last argument, when given, ends the
 /// prompt with `error.Cancelled`, its answer unread.
-const PermissionApprovalPromptFn = *const fn (?*anyopaque, ?*anyopaque, WriteFn, []const u8, ?*anyopaque, NotifyAttentionFn, ?PromptCancel) anyerror!PermissionApprovalPromptResult;
+const PermissionApprovalPromptFn = *const fn (
+    ?*anyopaque,
+    Allocator,
+    ?*anyopaque,
+    WriteFn,
+    permission_request.PermissionRequest,
+    ?*const diff_mod.FileReview,
+    ?*anyopaque,
+    NotifyAttentionFn,
+    ?PromptCancel,
+) anyerror!PermissionApprovalPromptResult;
 /// What ends an approval prompt before the person answers: the run's
 /// cancel, which Ctrl+C sets, and for a command's `fx mcp call` request
 /// also the request's own cancel, which the run's end sets.
@@ -807,6 +820,7 @@ const RunOptions = struct {
     /// Set to the index in `images` of the image that capture refused as
     /// too large, so the caller can name it.
     refused_image: ?*?usize = null,
+    untrusted_context: ?[]const u8 = null,
     deps: RunDeps,
 };
 
@@ -1068,6 +1082,7 @@ const AskContext = struct {
     /// kind or attempt changes, not on every one-second refresh.
     last_recovery_notice_kind: ?types.RouteRecoveryStatus.Kind = null,
     last_recovery_notice_attempt: usize = 0,
+    recovery_retry_budget_ms: u64 = recovery_policy.retryBudgetFromValue(null),
     retry_budget_exhausted: bool = false,
 
     fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
@@ -1196,7 +1211,7 @@ const AskContext = struct {
     /// Ends the work that runs beside the run and reads its state, the
     /// credential the run routes with included, and waits for it: the
     /// commands' `fx mcp call` requests and the subagents. The run's exit
-    /// calls it before it frees any of that state (R3.9).
+    /// calls it before it frees any of that state (RULES D7).
     fn endWorkBesideRun(self: *AskContext) void {
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
@@ -1469,7 +1484,6 @@ const AskContext = struct {
             .access_scope = self.workspace_access.scope(self.workspace_root),
             .ignored_list_entries = self.cfg.ignored_list_entries,
             .max_list_entries = self.cfg.max_list_entries,
-            .max_read_file_bytes = self.cfg.max_read_file_bytes,
             .max_read_file_lines = self.cfg.max_read_file_lines,
             .max_read_file_line_len = self.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.cfg.max_command_output_bytes,
@@ -1543,7 +1557,7 @@ const AskContext = struct {
     /// life: a check and a call built for each request from the run's state
     /// then. A check that needs a person asks on the terminal when this run
     /// may, as the run's own prompts do, and is refused as a direct call's is
-    /// when it may not (R5.2).
+    /// when it may not (RULES H2).
     fn mcpCallAgent(self: *AskContext) mcp_call_capability.AgentCapability {
         return .{ .context = @ptrCast(self), .id = self.mcpCallAgentId(), .open_fn = openMcpCall };
     }
@@ -1689,7 +1703,7 @@ const AskContext = struct {
     }
 
     /// Writes a line that names files of a v1 session folder, which is
-    /// outside text, as terminal-safe text (R4.6). A failed write drops it:
+    /// outside text, as terminal-safe text (RULES S8). A failed write drops it:
     /// stderr is the only place it could go.
     fn writeSafeLine(self: *AskContext, text: []const u8) void {
         const safe = text_utils.dupeTerminalSafeText(self.alloc, text) catch |err| {
@@ -1941,7 +1955,8 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
     defer interrupt_scope.restoreAndRedeliver();
 
     var problem: AskUsageProblem = .none;
-    var options = parseAskOptions(alloc, args, deps.stdin_source, &problem) catch |err| {
+    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
+    var options = parseAskOptions(alloc, args, deps.stdin_source, agent_is_fx, &problem) catch |err| {
         return handleParseAskError(alloc, args, cfg, deps, problem, err);
     };
     defer options.deinit(alloc);
@@ -1955,7 +1970,7 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
 /// Makes the session `id` last worked in this process's folder, before the
 /// run reads its settings, instructions, and tools from the folder, and says
 /// so on stderr. A folder that is gone leaves the run here with a warning
-/// (`resume_folder.zig`). No terminal can answer a question here (R5.2), so
+/// (`resume_folder.zig`). No terminal can answer a question here (RULES H2), so
 /// the run takes the default the terminal app offers: the session's folder.
 /// Returns the folder the run started in when the run moved away from it,
 /// so paths the person typed keep naming what they named there; the caller
@@ -2283,8 +2298,8 @@ fn reportAskImageRefusal(
     }
 }
 
-pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
-    const result = try runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .raw);
+pub fn runPrompt(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
+    const result = try runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .raw);
     defer result.deinit(alloc);
     if (result.output_reader_gone) return error.OutputReaderGone;
     if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
@@ -2292,8 +2307,8 @@ pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Ov
     return result.exit_code;
 }
 
-pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
-    return runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .json);
+pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
+    return runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .json);
 }
 
 /// Runs `prompt` with the run flags a caller parsed, such as `fx pr` or
@@ -2301,6 +2316,7 @@ pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_f
 fn runPromptWithRunFlags(
     alloc: Allocator,
     prompt: []const u8,
+    untrusted_context: ?[]const u8,
     agent: agent_run_flags.Overrides,
     cfg: Config,
     context_registry: context_contract.Registry,
@@ -2317,6 +2333,7 @@ fn runPromptWithRunFlags(
         .ultrafast_override = agent.ultrafast,
         .provider_order_override = agent.provider_order,
         .provider_strict_override = agent.provider_strict,
+        .untrusted_context = untrusted_context,
         .deps = .{
             .context_registry = context_registry,
             .tool_set = tool_set,
@@ -2583,6 +2600,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         options.deps.stderr_is_tty(options.deps.stderr_ctx),
     );
     ctx.command_timeout_ms = options.command_timeout_ms;
+    ctx.recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS"));
     ctx.model = startup.selected_model;
     ctx.provider = startup.provider;
     ctx.seed_provider = startup.seed_provider;
@@ -2721,6 +2739,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             error.TerminalTooLarge => return terminalTooLargeResult(alloc, options),
             else => |other| return other,
         };
+        presenter.?.setCollapseToolCalls(startup.collapse_tool_calls);
         presenter.?.command_rows = .{
             .registry = ctx.toolRegistry(),
             .workspace_root = ctx.workspace_root,
@@ -2805,6 +2824,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             credential.accountId(),
         );
     }
+    if (comptime !std_builtin.is_test) if (io_mod.homeDir()) |home| {
+        if (configureSavedCatalogCopy(&ctx, home, options.save_session)) startCatalogLoad(&ctx);
+    };
 
     // A team with Token Pass starts a new session on the Token Pass default
     // when nothing chose the model. The check refreshes the saved answer
@@ -2834,7 +2856,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
             );
-            // Overlap `/models` with `/credits` on cold startup (RULES.md R2.2).
+            // Overlap `/models` with `/credits` on cold startup (RULES.md P1).
             startCatalogLoad(&ctx);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
@@ -2936,11 +2958,17 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     if (startup.context_enabled) {
         try ctx.checkCancellation();
         var instructions: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = ctx.lifecycleContext() };
+        const read_rules: permissions.InstructionReadRules = .{
+            .mode = ctx.permission_mode,
+            .rules = ctx.permission_rules,
+            .workspace_root = startup.workspace_root,
+        };
         ctx.context_snapshot = try ctx.deps.context_registry.gatherDefaultSnapshot(alloc, .{
             .workspace_root = startup.workspace_root,
             .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
             .context_limits = ctx.context_limits,
             .instruction_filter = instructions.filter(),
+            .read_policy = read_rules.policy(),
         });
         try ctx.checkCancellation();
         for (ctx.context_snapshot.notices) |notice| try pushContextNotice(@ptrCast(&ctx), notice);
@@ -2990,6 +3018,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
         .context_snapshot = ctx.context_snapshot,
+        .untrusted_context = options.untrusted_context,
         .stale_shell_handles = ctx.session.takeStaleShellHandles(),
         // The loop reads the turn's settings from the job, as it does for
         // the terminal's and ACP's turns.
@@ -3006,6 +3035,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         startup.session_title_generation,
         owned_prompt,
         options.save_session and ctx.requested_resume == null,
+        if (token_pass_run) |*tp| tp else null,
     );
     scope.title_task = title_task;
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -3027,7 +3057,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .custom_tool_guidance = tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
         .cancel_flag = ctx.cancelFlag(),
-        .recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS")),
+        .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
@@ -3069,7 +3099,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 const refused = tree.refuseUnansweredApprovals();
                 if (refused == 0) {
                     // Nothing could be refused, so the next check would see the
-                    // same state at once: wait one poll first (RULES.md R3.8).
+                    // same state at once: wait one poll first (RULES.md D9).
                     debug_trace.eventf("mailbox", "approvals_refusal_empty", .{}, "reason=nothing_refused", .{});
                     if (ctx.cancelFlag().load(.seq_cst)) break;
                     _ = ctx.worker.waitForPostOrNudgeTimeout(subagent_tool_host.Runtime.cancel_poll);
@@ -3098,6 +3128,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.author = next.author;
         follow.delivery = .continuation;
         follow.images = &.{};
+        follow.untrusted_context = null;
         follow.authorized_image_catalog = image_catalog;
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
@@ -3214,6 +3245,7 @@ fn maybeStartAskTitleTask(
     setting_enabled: bool,
     prompt: []const u8,
     fresh_session: bool,
+    token_pass_run: ?*token_pass_check.Check,
 ) ?*session_title_generation.Task {
     // Unit tests share the real provider bundles; never spawn network side
     // calls from a test process. Wiring is covered by e2e mock servers.
@@ -3226,11 +3258,18 @@ fn maybeStartAskTitleTask(
     const provider_title_model = bundle.title_model orelse return null;
     // A Token Pass session of a team with Token Pass titles itself with a
     // Token Pass model the catalog marks, so the title waits for the catalog
-    // the turn would load anyway.
+    // unless a warm cached copy already lists `ctx.model` and Token Pass
+    // fallback does not need live catalog marks to decide its title model.
     const title_model = if (ctx.provider == .gateway) title: {
-        _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
-            debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
-        };
+        const needs_live_token_pass = if (token_pass_run) |tp| blk: {
+            tp.takeAnswer(ctx.alloc);
+            break :blk !tp.answered and !tp.has_pass and token_pass_team.snapshot().models.contains(ctx.model);
+        } else false;
+        if (!availableModelCapabilities(ctx, ctx.model).catalog_listed or needs_live_token_pass) {
+            _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
+                debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
+            };
+        }
         break :title token_pass_team.modelForSideCall(.title, ctx.model, provider_title_model);
     } else provider_title_model;
     const agent_stream = bundle.agent_stream orelse return null;
@@ -3248,6 +3287,10 @@ fn maybeStartAskTitleTask(
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
         .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
+        .reasoning = if (ctx.provider == .gateway)
+            session_title_generation.reasoningFor(ctx.provider, availableModelCapabilities(ctx, title_model))
+        else
+            null,
     }) catch return null;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -3638,6 +3681,12 @@ fn dupeModelCatalogAccess(ctx: *AskContext, alloc: Allocator) Allocator.Error!cr
     return gateway_provider.dupeCatalogAccess(alloc, ctx.model_catalog_access);
 }
 
+fn configureSavedCatalogCopy(ctx: *AskContext, home: []const u8, save_session: bool) bool {
+    if (save_session) ctx.capability_resolver.keepCopiesUnder(home);
+    const catalog = ctx.cfg.provider_set.select(ctx.provider).model_catalog orelse return false;
+    return ctx.capability_resolver.adoptSavedCatalog(ctx.alloc, home, catalog, ctx.cfg.gateway_models_path, ctx.model_catalog_access);
+}
+
 fn startCatalogLoad(ctx: *AskContext) void {
     if (comptime std_builtin.is_test) return;
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
@@ -3701,6 +3750,7 @@ fn flaggedModel(values: session_codec.RunValues) ?[]const u8 {
 fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?bool {
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return null;
+    if (availableModelCapabilities(ctx, model).catalog_listed) return true;
     // A cancelled or failed load leaves the pair that ran to stand.
     _ = resolveModelCapabilities(ctx, alloc, model) catch return null;
     const entries = ctx.capability_resolver.catalogEntries() orelse return null;
@@ -3729,6 +3779,8 @@ fn saveStartModel(alloc: Allocator, v2: *session_adapter.Session, model: []const
 /// owns the text.
 fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.ReasoningEffort) !?[]u8 {
     if (!model_capabilities.effortNeedsCatalog(effort)) return null;
+    const cached = availableModelCapabilities(ctx, ctx.model);
+    if (cached.catalog_listed and model_capabilities.reasoningEffortSupported(cached, effort)) return null;
     // A cancelled resolve ends the run before its first request anyway.
     const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
     // Only a catalog that answered names the model's levels; a provider with
@@ -3989,6 +4041,7 @@ fn finishCliPermissionOutcome(
     outcome: command_admission.PermissionOutcome,
 ) !command_admission.PermissionOutcome {
     if (outcome.decision != .permission_required) return outcome;
+    if (outcome.warning) |warning| try pushSystemNotice(@ptrCast(ctx), warning);
     const label = try tool_presentation.formatPlainAction(arena, .{
         .tool_registry = tool_ctx.tool_registry,
         .call = try tool_runtime.withMcpToolName(tool_ctx, arena, call),
@@ -4077,11 +4130,11 @@ fn requestCliPermission(
     alloc: Allocator,
     request: permission_request.PermissionRequest,
     _: ToolCall,
-    _: ?*const diff_mod.FileReview,
+    review: ?*const diff_mod.FileReview,
     _: ?[]const PermissionGrant,
 ) anyerror!permission_request.OwnedPermissionResponse {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    return cliPermissionResponse(alloc, try promptCliPermissionApproval(ctx, request.label, null));
+    return cliPermissionResponse(alloc, try promptCliPermissionApproval(ctx, request, review, null));
 }
 
 fn cliPermissionResponse(alloc: Allocator, result: PermissionApprovalPromptResult) anyerror!permission_request.OwnedPermissionResponse {
@@ -4105,17 +4158,18 @@ const BridgeAsker = struct {
         alloc: Allocator,
         request_value: permission_request.PermissionRequest,
         _: ToolCall,
-        _: ?*const diff_mod.FileReview,
+        review: ?*const diff_mod.FileReview,
         _: ?[]const PermissionGrant,
     ) anyerror!permission_request.OwnedPermissionResponse {
         const self: *BridgeAsker = @ptrCast(@alignCast(raw));
-        return cliPermissionResponse(alloc, try promptCliPermissionApproval(self.ctx, request_value.label, self.cancel));
+        return cliPermissionResponse(alloc, try promptCliPermissionApproval(self.ctx, request_value, review, self.cancel));
     }
 };
 
 fn promptCliPermissionApproval(
     ctx: *AskContext,
-    label: []const u8,
+    request: permission_request.PermissionRequest,
+    review: ?*const diff_mod.FileReview,
     cancel: ?*const std.atomic.Value(bool),
 ) !PermissionApprovalPromptResult {
     if (ctx.terminalHungUp()) return error.TerminalHungUp;
@@ -4147,9 +4201,11 @@ fn promptCliPermissionApproval(
     // after an answer line left open on stdout, as every stderr line does.
     return ctx.deps.permission_approval_prompt(
         ctx.deps.permission_approval_prompt_ctx,
+        ctx.alloc,
         ctx,
         writeAskStderr,
-        label,
+        request,
+        review,
         ctx,
         notifyAskPermissionAttention,
         ends,
@@ -4996,14 +5052,14 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .raw => try writeRawRestartNotice(ctx, text),
             .json, .stream_events => {
                 ctx.response_restart_pending = true;
-                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+                if (text.len > 0 and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
             .quiet => {
-                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+                if (text.len > 0 and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
-            .terminal, .terminal_no_color => try ctx.presenter.?.pushRestartNotice(text),
+            .terminal, .terminal_no_color => if (text.len > 0) try ctx.presenter.?.pushRestartNotice(text),
         },
         .assistant_source => |text| switch (ctx.output_mode) {
             .raw, .json, .stream_events => try pushRawAssistantText(ctx, text),
@@ -5638,9 +5694,35 @@ fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []c
     ctx.notice_log.record(ctx.alloc, topic, tone, text);
 }
 
+/// Writes `raw` to `write_fn` via `text_utils.terminalSafe` using a stack
+/// buffer so callers without an allocator stay allocation-free (RULES S8,
+/// RULES A8), preserving the exact error returned by `write_fn`.
+fn writeTerminalSafe(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8) !void {
+    if (text_utils.isTerminalSafe(raw)) return write_fn(ctx, raw);
+    var buf: [256]u8 = undefined;
+    var sink: WriteFnWriter = .{
+        .ctx = ctx,
+        .write_fn = write_fn,
+        .cancel = null,
+        .interface = .{ .vtable = &.{ .drain = WriteFnWriter.drain }, .buffer = &buf },
+    };
+    text_utils.terminalSafe(raw).format(&sink.interface) catch return sink.err orelse error.WriteFailed;
+    sink.interface.flush() catch return sink.err orelse error.WriteFailed;
+}
+
 fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
-    try ctx.writeStderr(text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var index: usize = 0;
+    while (lines.next()) |line| : (index += 1) {
+        if (index > 0) {
+            try ctx.writeStderr("\n");
+            // Indent continuation lines so an embedded newline cannot start a
+            // column-0 prompt line, while keeping refusal-detail `└ ` lines verbatim.
+            if (line.len > 0 and !std.mem.startsWith(u8, line, "└ ")) try ctx.writeStderr("  ");
+        }
+        try writeTerminalSafe(ctx, writeAskStderr, line);
+    }
     try ctx.writeStderr("\n");
 }
 
@@ -5881,7 +5963,7 @@ const command_status_min_interval_ms: i64 = 1000;
 /// terminal view shows it on the call's row, as the TUI does; plain text
 /// output shows it on stderr, at most once a second for each command;
 /// `--stream-events` emits a `command_status` event; `--json` and `--quiet`
-/// show nothing. A status that is not shown is traced (R3.8).
+/// show nothing. A status that is not shown is traced (RULES D9).
 fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const shown = switch (ctx.output_mode) {
@@ -6028,7 +6110,7 @@ fn askTerminalMcpQuestionAnswers(
     var keep = false;
     var drop_reason: []const u8 = "error";
     defer if (!keep) {
-        // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md R3.8).
+        // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md D9).
         if (answered > 0) debug_trace.logf("cli_ask", "dropped mcp question answers count={d} reason={s}", .{ answered, drop_reason });
         for (answers[0..answered]) |answer| alloc.free(answer);
         alloc.free(answers);
@@ -6126,7 +6208,7 @@ fn readAskMcpAnswers(
         if (!choice and rest_dropped > 0) {
             // A free-text answer is one line: the rest of the paste would
             // answer the next question or decision, so it is dropped, and
-            // the person is told (R3.8). Never its bytes in the trace.
+            // the person is told (RULES D9). Never its bytes in the trace.
             debug_trace.logf("cli_ask", "free-text answer took the first line of a paste: rest_bytes={d} dropped", .{rest_dropped});
             try ctx.writeStderr("Only the first line of the paste was used.\n");
         }
@@ -6142,7 +6224,7 @@ fn readAskMcpAnswers(
     return true;
 }
 
-/// Writes an MCP server's question text as the terminal shows it (R4.6),
+/// Writes an MCP server's question text as the terminal shows it (RULES S8),
 /// whatever the server's own checks left in it: `.one_line` shows a line
 /// break as its escape too.
 fn writeServerText(ctx: *AskContext, alloc: Allocator, raw: []const u8, shape: enum { lines, one_line }) !void {
@@ -6389,13 +6471,13 @@ const ask_flag_ids = cli_flags.idTable(AskFlag, builtin_commands.ask_options);
 
 fn parseOptionsWithStdin(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource) !AskOptions {
     var problem: AskUsageProblem = .none;
-    return parseAskOptions(alloc, args, stdin, &problem);
+    return parseAskOptions(alloc, args, stdin, false, &problem);
 }
 
 /// Parses `fx ask` arguments. On `error.InvalidAskArgs`, `problem` says why;
 /// its slices borrow from `args`. When a flag repeats or conflicts with
 /// another, the last one wins.
-fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource, problem: *AskUsageProblem) !AskOptions {
+fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource, agent_is_fx: bool, problem: *AskUsageProblem) !AskOptions {
     var opts: AskOptions = .{ .prompt = &.{} };
     errdefer opts.deinit(alloc);
 
@@ -6456,7 +6538,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             .resume_id => unreachable,
             .config => {
                 var override_problem: cli_config.OverrideProblem = .none;
-                const override = cli_config.parseOverride(value, &override_problem) catch {
+                const override = cli_config.parseOverride(value, agent_is_fx, &override_problem) catch {
                     problem.* = .{ .config = override_problem };
                     return error.InvalidAskArgs;
                 };
@@ -6962,9 +7044,11 @@ fn processQueuedPromptDefault(agent: *agent_runtime.Agent, deps: *const agent_ru
 
 fn promptRealPermissionApproval(
     _: ?*anyopaque,
+    alloc: Allocator,
     stderr_ctx: ?*anyopaque,
     write_stderr: WriteFn,
-    label: []const u8,
+    request: permission_request.PermissionRequest,
+    review: ?*const diff_mod.FileReview,
     attention_ctx: ?*anyopaque,
     notify_attention: NotifyAttentionFn,
     cancel: ?PromptCancel,
@@ -6975,7 +7059,7 @@ fn promptRealPermissionApproval(
     if (!stdin_tty) return .unavailable;
     // A command's request ends at its own cancel or the run's. The turn's
     // own prompt, with no cancel of its own, ends at fx ask's Ctrl+C, at once
-    // (R2.5): a blocking read would start again after the signal. It is also
+    // (RULES P2): a blocking read would start again after the signal. It is also
     // the way out of a paste whose end marker never comes.
     const stop: ?PromptCancel = cancel orelse if (ctrlCFlag()) |flag| PromptCancel{ .run = flag } else null;
     if (stop) |ends| if (ends.isSet()) return error.Cancelled;
@@ -6983,9 +7067,7 @@ fn promptRealPermissionApproval(
     // Only keys typed after the prompt showed approve: what waits now came
     // before it.
     const before = dropWaitingDecisionInput("before the approval prompt");
-    try write_stderr(stderr_ctx, "fx wants to run:\n  ");
-    try write_stderr(stderr_ctx, label);
-    try write_stderr(stderr_ctx, "\n\nApprove? [y/N] ");
+    try writeCliPermissionPrompt(alloc, stderr_ctx, write_stderr, &request, review, stop);
     if (before.tainted) {
         debug_trace.logf("cli_ask", "approval counts as no: input from a paste was still arriving", .{});
         try write_stderr(stderr_ctx, "\n" ++ tainted_decision_notice);
@@ -7007,6 +7089,168 @@ fn promptRealPermissionApproval(
     const answer = std.mem.trim(u8, line orelse "", " \t\r\n");
     if (answer.len == 1 and (answer[0] == 'y' or answer[0] == 'Y')) return .approve;
     return .deny;
+}
+
+const max_prompt_diff_rows: usize = 100;
+
+const WriteFnWriter = struct {
+    ctx: ?*anyopaque,
+    write_fn: WriteFn,
+    cancel: ?PromptCancel = null,
+    err: ?anyerror = null,
+    interface: std.Io.Writer,
+
+    noinline fn emit(self: *WriteFnWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        if (self.cancel) |s| if (s.isSet()) {
+            self.err = error.Cancelled;
+            return error.WriteFailed;
+        };
+        if (bytes.len == 0) return;
+        self.write_fn(self.ctx, bytes) catch |e| {
+            self.err = e;
+            return error.WriteFailed;
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *WriteFnWriter = @alignCast(@fieldParentPtr("interface", w));
+        const buffered = w.buffered();
+        w.end = 0;
+        try self.emit(buffered);
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            try self.emit(d);
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        if (last.len > 0) for (0..splat) |_| try self.emit(last);
+        return n + last.len * splat;
+    }
+};
+
+noinline fn writeSafeField(w: *std.Io.Writer, pre: []const u8, raw: []const u8, nl: bool) std.Io.Writer.Error!void {
+    try w.writeAll(pre);
+    try text_utils.terminalSafe(raw).format(w);
+    if (nl) try w.writeByte('\n');
+}
+
+noinline fn writeCount(w: *std.Io.Writer, pre: []const u8, n: usize, post: []const u8) std.Io.Writer.Error!void {
+    try w.writeAll(pre);
+    try w.printInt(n, 10, .lower, .{});
+    try w.writeAll(post);
+}
+
+noinline fn writeCliPermissionPrompt(
+    alloc: Allocator,
+    stderr_ctx: ?*anyopaque,
+    write_stderr: WriteFn,
+    request: *const permission_request.PermissionRequest,
+    review: ?*const diff_mod.FileReview,
+    cancel: ?PromptCancel,
+) !void {
+    var buf: [512]u8 = undefined;
+    var sink: WriteFnWriter = .{
+        .ctx = stderr_ctx,
+        .write_fn = write_stderr,
+        .cancel = cancel,
+        .interface = .{ .vtable = &.{ .drain = WriteFnWriter.drain }, .buffer = &buf },
+    };
+    formatCliPermissionPrompt(alloc, &sink.interface, request, review) catch |e| return sink.err orelse e;
+    sink.interface.flush() catch return sink.err orelse error.WriteFailed;
+}
+
+noinline fn formatCliPermissionPrompt(
+    alloc: Allocator,
+    w: *std.Io.Writer,
+    request: *const permission_request.PermissionRequest,
+    review: ?*const diff_mod.FileReview,
+) !void {
+    var mask_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mask_arena_state.deinit();
+    const mask_arena = mask_arena_state.allocator();
+
+    try w.writeAll("fx wants to run:\n");
+    const base_label = permission_request.labelWithoutRiskNote(request.label, request.risk_note);
+    if (request.file) |file| {
+        try writeSafeField(w, switch (file.kind) {
+            .write => "  write_file ",
+            .edit => "  edit_file ",
+        }, file.preview.path, false);
+        switch (file.intent) {
+            .equality_disclosure => try w.writeAll(" (reveals whether file matches)\n"),
+            .mutation => {
+                try writeCount(w, " (+", if (review) |r| r.additions else file.preview.additions, " -");
+                try writeCount(w, "", if (review) |r| r.deletions else file.preview.deletions, ")\n");
+            },
+        }
+        switch (file.scope) {
+            .workspace_files => try w.writeAll("  scope: workspace\n"),
+            .external_tree => |root| try writeSafeField(w, "  scope: outside workspace: ", root, true),
+        }
+        const vp = if (review) |r| try r.viewport(alloc, 0, max_prompt_diff_rows) else null;
+        defer if (vp) |v| v.deinit(alloc);
+        var rem: usize = diff_mod.max_encoded_preview_bytes;
+        var cut = false;
+        var shown_rows: usize = 0;
+        const total_rows = if (vp) |v| v.total_rows else file.preview.lines.len;
+        const line_count = if (vp) |v| v.lines.len else file.preview.lines.len;
+        for (0..line_count) |i| {
+            if (rem <= 5) break;
+            const row: diff_mod.ReviewLine = if (vp) |v|
+                v.lines[i]
+            else
+                .{ .op = file.preview.lines[i].op, .text = file.preview.lines[i].text };
+            var elision_buf: [48]u8 = undefined;
+            const body = if (row.op == .elision and row.elision_count > 0) blk: {
+                var fb = std.Io.Writer.fixed(&elision_buf);
+                writeCount(&fb, "... ", row.elision_count, " unchanged lines") catch break :blk "...";
+                break :blk fb.buffered();
+            } else try url_reader.maskForDisplay(mask_arena, row.text);
+            var enc = try text_utils.encodeTerminalSafe(alloc, body, @min(diff_mod.max_encoded_line_bytes, rem - 5));
+            defer enc.deinit(alloc);
+            const prefix: []const u8 = switch (row.op) {
+                .addition => "  + ",
+                .deletion => "  - ",
+                .context, .elision, .notice => "    ",
+            };
+            try w.writeAll(prefix);
+            try w.writeAll(enc.bytes);
+            try w.writeByte('\n');
+            rem -= 5 + enc.bytes.len;
+            shown_rows += 1;
+            if (enc.truncated) cut = true;
+        }
+        if (total_rows > shown_rows and (review != null or !file.preview.truncated)) {
+            try writeCount(w, "  ... (", total_rows - shown_rows, " more diff lines omitted)\n");
+        }
+        if (cut or (review == null and file.preview.truncated)) {
+            try w.writeAll("  ... (diff truncated)\n");
+        }
+    } else if (request.command) |command| {
+        if (!std.mem.startsWith(u8, base_label, "shell.run ") and !std.mem.eql(u8, base_label, command)) {
+            try writeSafeField(w, "  ", base_label, true);
+        }
+        var rest = command;
+        if (command_environment.hasApprovalEnvironmentLine(command)) {
+            const nl = std.mem.findScalar(u8, command, '\n').?;
+            var header: std.Io.Writer.Allocating = .init(alloc);
+            defer header.deinit();
+            command_environment.writeApprovalDisplay(&header.writer, command[0 .. nl + 1]) catch return error.OutOfMemory;
+            try writeSafeField(w, "  | ", std.mem.trimEnd(u8, header.written(), "\n"), true);
+            rest = command[nl + 1 ..];
+        }
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, rest, "\n"), '\n');
+        while (lines.next()) |line| try writeSafeField(w, "  | ", line, true);
+    } else try writeSafeField(w, "  ", base_label, true);
+    if (request.tool_arguments_preview) |args| if (args.len > 0) {
+        const redacted = try execution_memory.redactToolArgumentsJson(mask_arena, "", args);
+        try writeSafeField(w, "  args: ", redacted, true);
+        if (args.len >= permission_request.max_tool_arguments_preview_bytes - 8 and
+            std.mem.endsWith(u8, args, "...")) try w.writeAll("  ... (truncated)\n");
+    };
+    if (request.risk_note) |note| if (note.len > 0) try writeSafeField(w, "  risk: ", note, true);
+    if (request.explanation) |why| if (why.len > 0) try writeSafeField(w, "  reason: ", why, true);
+    try w.writeAll("\nApprove? [y/N] ");
 }
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
@@ -7193,20 +7437,20 @@ const TestPermissionPrompt = struct {
 
     fn prompt(
         raw_ctx: ?*anyopaque,
+        alloc: Allocator,
         stderr_ctx: ?*anyopaque,
         write_stderr: WriteFn,
-        label: []const u8,
+        request: permission_request.PermissionRequest,
+        review: ?*const diff_mod.FileReview,
         attention_ctx: ?*anyopaque,
         notify_attention: NotifyAttentionFn,
-        _: ?PromptCancel,
+        cancel: ?PromptCancel,
     ) !PermissionApprovalPromptResult {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
         self.calls += 1;
-        self.label = label;
+        self.label = request.label;
         if (self.result != .unavailable) {
-            try write_stderr(stderr_ctx, "fx wants to run:\n  ");
-            try write_stderr(stderr_ctx, label);
-            try write_stderr(stderr_ctx, "\n\nApprove? [y/N] ");
+            try writeCliPermissionPrompt(alloc, stderr_ctx, write_stderr, &request, review, cancel);
             notify_attention(attention_ctx);
         }
         return self.result;
@@ -7298,7 +7542,6 @@ fn testConfig() Config {
         .skill_root_policy = .{ .managed_root_source = .global_fx },
         .ignored_list_entries = &.{},
         .max_list_entries = 10,
-        .max_read_file_bytes = 1024,
         .max_read_file_lines = 100,
         .max_read_file_line_len = 200,
         .max_command_output_bytes = 4096,
@@ -7925,6 +8168,107 @@ test "a chosen effort stands on a provider with no catalog, which leaves the res
     try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
 }
 
+test "fx ask warm disk_copy honors --no-save and never falsely rejects unlisted effort or model" {
+    if (comptime std_builtin.target.os.tag == .windows or std_builtin.target.os.tag == .wasi or std_builtin.target.os.tag == .freestanding) return error.SkipZigTest;
+    const model_catalog_cache = @import("../model_catalog_cache/model_catalog_cache.zig");
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null);
+    const name = model_catalog_cache.fileName("ask-test-scope", .init(access));
+    const seed_bytes = "{\"version\":1,\"models\":[{\"id\":\"provider/warm\",\"model_type\":\"language\",\"has_reasoning\":true,\"reasoning_efforts\":[\"low\"],\"context_window\":128000}]}";
+    try model_catalog_cache.writeBytes(alloc, home, &name, seed_bytes);
+
+    const Fake = struct {
+        calls: usize = 0,
+        fail: bool = true,
+        efforts: []const []const u8 = &.{ "low", "high" },
+
+        fn scope(s_alloc: Allocator, _: []const u8, _: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+            return try s_alloc.dupe(u8, "ask-test-scope");
+        }
+        fn fetch(raw: ?*anyopaque, f_alloc: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            if (self.fail) return .{ .failure = .{ .category = .transport } };
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(f_alloc, &entries);
+            const id = try f_alloc.dupe(u8, "provider/warm");
+            errdefer f_alloc.free(id);
+            const model_type = try f_alloc.dupe(u8, "language");
+            errdefer f_alloc.free(model_type);
+            var list: std.ArrayList(types.ReasoningEffort) = .empty;
+            errdefer list.deinit(f_alloc);
+            for (self.efforts) |label| try list.append(f_alloc, types.ReasoningEffort.parse(label).?);
+            try entries.append(f_alloc, .{ .id = id, .model_type = model_type, .has_reasoning = true, .reasoning_efforts = list });
+            return .{ .catalog = entries };
+        }
+        fn provider(self: *@This()) model_catalog.Provider {
+            return .{ .context = self, .fetch_fn = fetch, .copy_scope_fn = scope };
+        }
+    };
+
+    var fake: Fake = .{};
+    var cfg = testConfig();
+    var bundle = test_builtin_gateway.provider_bundle;
+    bundle.capabilities.authoritative_model_catalog = true;
+    bundle.model_catalog = fake.provider();
+    cfg.provider_set = provider_set.gateway_only(bundle);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.model = "provider/warm";
+    ctx.model_catalog_access = access;
+
+    // --no-save adopts read-only and leaves copy_home null.
+    try std.testing.expect(configureSavedCatalogCopy(&ctx, home, false));
+    try std.testing.expect(ctx.capability_resolver.copy_home == null);
+    try std.testing.expect(!ctx.capability_resolver.answered());
+    // Cached effort and model fast-accept with zero live fetches.
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(&ctx, alloc, types.ReasoningEffort.literal("low")));
+    try std.testing.expectEqual(@as(?bool, true), catalogListsModel(&ctx, alloc, "provider/warm"));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    // Unlisted effort or model waits live; when live fails, disk_copy never rejects.
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(&ctx, alloc, types.ReasoningEffort.literal("high")));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expect(!ctx.capability_resolver.answered());
+    try std.testing.expectEqual(@as(?bool, null), catalogListsModel(&ctx, alloc, "provider/brand-new"));
+    const match = try resolveModelOverride(@ptrCast(&ctx), alloc, "provider/brand-new");
+    try std.testing.expect(match == .no_catalog);
+
+    // When live succeeds, new effort passes, unlisted effort rejects, and --no-save keeps disk untouched.
+    var live_ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer live_ctx.deinit();
+    live_ctx.model = "provider/warm";
+    live_ctx.model_catalog_access = access;
+    fake.fail = false;
+    try std.testing.expect(configureSavedCatalogCopy(&live_ctx, home, false));
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(&live_ctx, alloc, types.ReasoningEffort.literal("high")));
+    const rejected = (try chosenEffortRejection(&live_ctx, alloc, types.ReasoningEffort.literal("max"))).?;
+    defer alloc.free(rejected);
+    try std.testing.expectEqual(@as(?bool, false), catalogListsModel(&live_ctx, alloc, "provider/brand-new"));
+    var still_seed = (try model_catalog_cache.read(alloc, home, &name)).?;
+    defer model_catalog.freeModelCatalog(alloc, &still_seed);
+    try std.testing.expectEqual(@as(usize, 1), still_seed.items[0].reasoning_efforts.items.len);
+
+    // Saving enabled configures copy_home.
+    var save_ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer save_ctx.deinit();
+    save_ctx.model_catalog_access = access;
+    try std.testing.expect(configureSavedCatalogCopy(&save_ctx, home, true));
+    try std.testing.expectEqualStrings(home, save_ctx.capability_resolver.copy_home.?);
+}
+
 test "fx ask's report sink queues a report as its subagent's message" {
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
@@ -8360,7 +8704,7 @@ test "fx ask never hands a safety review a sign-in the reviewer's provider does 
     };
 
     // A ChatGPT token never goes to AI Gateway's reviewer, and the review
-    // is unavailable, which never approves (R4.2, R4.8).
+    // is unavailable, which never approves (RULES S1, RULES S3).
     ctx.provider = .gateway;
     ctx.api_key = "tok_test_chatgpt";
     ctx.credential_source = .chatgpt_subscription;
@@ -8975,9 +9319,9 @@ test "preflightAskImages draws a refused image path terminal-safe" {
 
 test "fx ask refuses an agent-run flag's value with the rule its global launch flag says" {
     var problem: AskUsageProblem = .none;
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, false, &problem));
     try std.testing.expectEqualStrings(agent_run_flags.valueRule(.provider_order).?, problem.invalid_value.rule.?);
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, false, &problem));
     try std.testing.expect(problem.invalid_value.rule == null);
 }
 
@@ -8985,13 +9329,13 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("--not-a-flag", problem.flag.unknown.flag);
 
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("--timeout", problem.invalid_value.flag);
 
@@ -9005,7 +9349,7 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
 test "parse options names a missing flag value and reports empty tty input as missing prompt" {
     for ([_][:0]const u8{ "--image", "--system", "--timeout" }) |flag| {
         var problem: AskUsageProblem = .none;
-        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, .tty, &problem));
+        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, .tty, false, &problem));
         try std.testing.expectEqualStrings(flag, problem.flag.missing_value);
     }
     try std.testing.expectError(error.MissingPrompt, parseOptionsWithStdin(std.testing.allocator, &.{}, .tty));
@@ -10152,11 +10496,52 @@ test "piped fx ask starts a permission prompt on its own line after an unended a
 
     const runtime_deps = agentRuntimeDeps(&ctx);
     try runtime_deps.push_text(runtime_deps.ctx, .{ .assistant_source = "I'll write hello.txt now." });
-    try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try promptCliPermissionApproval(&ctx, "file_mutation", null));
+    try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try promptCliPermissionApproval(&ctx, .{ .label = "file_mutation" }, null, null));
 
     try std.testing.expectEqual(@as(usize, 1), prompt.calls);
     try std.testing.expectEqualStrings("I'll write hello.txt now.", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("\nfx wants to run:\n  file_mutation\n\nApprove? [y/N] ", stderr_capture.bytes.items);
+}
+
+test "git config null byte prints explanation on CLI permission prompt" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var prompt = TestPermissionPrompt{ .result = .deny };
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+    deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const call: ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git diff\"}" };
+    var response = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+        .label = "git diff",
+        .command = "git diff",
+        .explanation = "Git config contains a null byte and cannot be verified automatically.",
+    }, call, null, null);
+    defer response.deinit();
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "null byte") != null);
+
+    // Non-interactive permission required emits the warning to stderr and JSON notices before failing.
+    stderr_capture.bytes.clearRetainingCapacity();
+    ctx.output_mode = .json;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const warning = "Git config contains a null byte and cannot be verified automatically.";
+    try std.testing.expectError(
+        error.NonInteractivePermissionRequired,
+        finishCliPermissionOutcome(&ctx, cliAdmissionContext(&ctx, &.{}, null), arena_state.allocator(), call, .ask, .{
+            .decision = .permission_required,
+            .warning = warning,
+        }),
+    );
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, warning) != null);
+    try std.testing.expectEqual(@as(usize, 1), ctx.notice_log.items.items.len);
+    try std.testing.expectEqualStrings(warning, ctx.notice_log.items.items[0].text);
 }
 
 test "a command's request whose cancel came while it waited for an earlier prompt shows no prompt" {
@@ -10174,7 +10559,7 @@ test "a command's request whose cancel came while it waited for an earlier promp
     ctx.output_mode = .raw;
 
     var cancel: std.atomic.Value(bool) = .init(true);
-    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, "fixture_echo", &cancel));
+    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, .{ .label = "fixture_echo" }, null, &cancel));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
@@ -10195,7 +10580,7 @@ test "a command's request whose run's Ctrl+C came while it waited for an earlier
 
     var cancel: std.atomic.Value(bool) = .init(false);
     ctx.cancelFlag().store(true, .release);
-    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, "fixture_echo", &cancel));
+    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, .{ .label = "fixture_echo" }, null, &cancel));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
@@ -10637,9 +11022,11 @@ test "fx ask terminal permission prompt propagates prompt hook errors" {
     const FailingPrompt = struct {
         fn prompt(
             _: ?*anyopaque,
+            _: Allocator,
             _: ?*anyopaque,
             _: WriteFn,
-            _: []const u8,
+            _: permission_request.PermissionRequest,
+            _: ?*const diff_mod.FileReview,
             _: ?*anyopaque,
             _: NotifyAttentionFn,
             _: ?PromptCancel,
@@ -10804,8 +11191,8 @@ test "fx ask auto mode uses automatic allow for external prepared file mutation"
     var review_turn = TestReviewTurn.init("Write hello to desktop-test.txt.", call);
     const accepted = try requestToolPermissionOutcomeWithRequest(&ctx, arena, call, review_turn.context(), .auto, &.{}, null, null, &.{}, null);
 
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
-    try std.testing.expectEqualStrings("", fake.root_text);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqualStrings("Write hello to desktop-test.txt.", fake.root_text);
     try std.testing.expectEqual(ToolPermissionDecision.once, accepted.decision);
     const authorization = switch (accepted.execution_authority orelse return error.TestExpectedEqual) {
         .file_mutation => |authorization| authorization,
@@ -11526,7 +11913,7 @@ test "fx ask --resume refuses a folder that is not a session folder in the profi
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("/Users/example/outside/session-789", problem.resume_folder);
 }
@@ -11535,9 +11922,29 @@ test "the removed --resume-id spelling fails with a hint" {
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("use --resume <id>", problem.flag.removed.replacement);
+}
+
+test "fx ask --config refuses authority keys for fx's own agent and allows them for a person" {
+    const alloc = std.testing.allocator;
+    var problem: AskUsageProblem = .none;
+    try std.testing.expectError(
+        error.InvalidAskArgs,
+        parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, true, &problem),
+    );
+    const message = try cli_config.formatOverrideProblem(alloc, problem.config);
+    defer alloc.free(message);
+    try std.testing.expect(std.mem.find(u8, message, "only a person can change this setting, not fx's own agent") != null);
+
+    var person = try parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, false, &problem);
+    defer person.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), person.settings_overrides.items.len);
+
+    var harmless = try parseAskOptions(alloc, &.{ "--config", "fast_mode=on", "hi" }, .tty, true, &problem);
+    defer harmless.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), harmless.settings_overrides.items.len);
 }
 
 test "parse options keeps the last resume target and rejects no-save resume" {
@@ -13952,6 +14359,7 @@ test "CLI final output joins completed turns and preserves prior answer on failu
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel_flag,
+        .recovery_retry_budget_ms = null,
     };
     const follow_job: worker_runtime.QueuedPrompt = .{
         .turn_id = 5,
@@ -14172,6 +14580,7 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel_flag,
+            .recovery_retry_budget_ms = null,
         };
 
         var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
@@ -15033,9 +15442,11 @@ test "a hang-up inside a permission approval prompt marks hang-up, stops present
     const HungPermission = struct {
         fn prompt(
             _: ?*anyopaque,
+            _: Allocator,
             _: ?*anyopaque,
             _: *const fn (?*anyopaque, []const u8) anyerror!void,
-            _: []const u8,
+            _: permission_request.PermissionRequest,
+            _: ?*const diff_mod.FileReview,
             _: ?*anyopaque,
             _: ?*const fn (?*anyopaque) void,
             _: ?PromptCancel,
@@ -15052,11 +15463,11 @@ test "a hang-up inside a permission approval prompt marks hang-up, stops present
     ctx.prompt_permissions = true;
     ctx.use_process_interrupt_flag = false;
 
-    try std.testing.expectError(error.TerminalHungUp, promptCliPermissionApproval(&ctx, "shell: echo hi", null));
+    try std.testing.expectError(error.TerminalHungUp, promptCliPermissionApproval(&ctx, .{ .label = "shell: echo hi" }, null, null));
     try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
     try std.testing.expect(ctx.cancelFlag().load(.seq_cst));
     // A second prompt sees the hang-up immediately without invoking the prompter.
-    try std.testing.expectError(error.TerminalHungUp, promptCliPermissionApproval(&ctx, "shell: echo two", null));
+    try std.testing.expectError(error.TerminalHungUp, promptCliPermissionApproval(&ctx, .{ .label = "shell: echo two" }, null, null));
 }
 
 /// Answers an MCP question from a script in place of stdin, then reports end of input.
@@ -16624,4 +17035,895 @@ test "restart notice: piped raw stdout collapses 3+ trailing newlines and whites
 
         try std.testing.expectEqualStrings("A001\n\n\n\n   indented\n\n\n", stdout_capture.bytes.items);
     }
+}
+
+test "AskContext defaults recovery_retry_budget_ms and runAskChild forwards it" {
+    const agent_stream = @import("../agent/stream_provider.zig");
+    const Stub = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+            return subagent_authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream.ModelRequest) anyerror!agent_stream.Result {
+            const calls: *usize = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (!request.delivery.beginDelivery()) return error.Cancelled;
+            calls.* += 1;
+            return .{ .failed = .{ .kind = .unavailable, .http_status = .service_unavailable, .retry_after_seconds = 1 } };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var calls: usize = 0;
+    var cfg = testConfig();
+    cfg.provider_set.gateway.agent_stream = .{ .context = &calls, .stream_fn = Stub.stream };
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var parent: subagent_child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), parent.home);
+    defer ctx.deinit();
+    try std.testing.expectEqual(@as(u64, 300_000), ctx.recovery_retry_budget_ms);
+    ctx.recovery_retry_budget_ms = 100;
+    ctx.credential_source = .host_managed;
+    const subagent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Stub.resolve }, .{});
+    defer subagent_host.deinit();
+    ctx.subagent_host = subagent_host;
+    defer ctx.subagent_host = null;
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "ask-budget-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try subagent_execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try subagent_domain.captureAdmission(alloc, .{ .parent_id = parent.parent.id(), .source_id = parent.parent.id(), .model = "model", .effort = .auto, .permission_mode = .yolo, .provider = .gateway });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    const message: subagent_domain.QueuedMessage = .{ .id = @constCast("m"), .source_id = @constCast("parent"), .content = @constCast("hi"), .created_at_ms = 0 };
+    try std.testing.expectError(error.ProviderFailed, runAskChild(&ctx, &turn, message, admission, &cancel));
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    try std.testing.expect(turn.failure_diagnostic != null);
+    try std.testing.expect(!ctx.retry_budget_exhausted);
+    try std.testing.expect(!ctx.failed);
+}
+
+test "streaming repetition breaker: empty assistant_restarted clears json preview without stray stderr newline" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    try ctx.writeStderr("open");
+    try pushText(&ctx, .assistant_started);
+    try pushText(&ctx, .{ .assistant_source = "DISCARD_ME" });
+    try pushText(&ctx, .{ .assistant_restarted = "" });
+    try pushText(&ctx, .assistant_started);
+    try std.testing.expectEqualStrings("", ctx.assistant_output.items);
+    try std.testing.expect(!ctx.has_model_output);
+    try std.testing.expectEqualStrings("open", stderr_capture.bytes.items);
+}
+
+test "ask-safe-labels: writeNoticeLine escapes control and bidi bytes" {
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn expectNoticeSafe(case_name: []const u8, body: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(body)) {
+                std.debug.print("case={s}: invalid UTF-8 in notice\n", .{case_name});
+                return error.UnsafeTerminalNotice;
+            }
+            var it = std.unicode.Utf8View.initUnchecked(body).iterator();
+            while (it.nextCodepoint()) |cp| {
+                const allowed_ws = cp == '\n' or cp == '\t';
+                if ((!allowed_ws and cp < 0x20) or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) {
+                    std.debug.print("case={s}: unsafe codepoint U+{x:0>4}\n", .{ case_name, cp });
+                    return error.UnsafeTerminalNotice;
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { name: []const u8, text: []const u8 }{
+        .{ .name = "esc", .text = "hello \x1b[31mred\x1b[0m" },
+        .{ .name = "bel", .text = "hello \x07bell" },
+        .{ .name = "cr", .text = "hello \roverwrite" },
+        .{ .name = "c1", .text = "hello \xc2\x9b2Jclear" },
+        .{ .name = "del", .text = "hello \x7fdel" },
+        .{ .name = "nul", .text = "hello \x00nul" },
+        .{ .name = "bidi", .text = "hello \u{202e}rtl" },
+        .{ .name = "invalid_utf8", .text = "hello \xffend" },
+        .{ .name = "multiline", .text = "hello\nsecond line" },
+    };
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, case.text);
+        const out = stderr_capture.bytes.items;
+        try std.testing.expect(std.mem.startsWith(u8, out, "[notice] "));
+        try std.testing.expect(std.mem.endsWith(u8, out, "\n"));
+        const body = out["[notice] ".len .. out.len - 1];
+        try std.testing.expect(std.mem.find(u8, body, "hello") != null);
+        Checker.expectNoticeSafe(case.name, body) catch {
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ask-safe-labels: promptRealPermissionApproval escapes control and bidi bytes" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Responder = struct {
+        master: std.posix.fd_t,
+        fn notify(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = std.c.write(self.master, "n\n", 2);
+        }
+    };
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn expectSingleLineSafe(case_name: []const u8, text: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(text)) {
+                std.debug.print("case={s}: invalid UTF-8 in prompt label\n", .{case_name});
+                return error.UnsafeTerminalPrompt;
+            }
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) {
+                    std.debug.print("case={s}: unsafe codepoint U+{x:0>4}\n", .{ case_name, cp });
+                    return error.UnsafeTerminalPrompt;
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const saved_stdin = std.c.dup(std.posix.STDIN_FILENO);
+    if (saved_stdin < 0) return error.StdinUnavailable;
+    defer {
+        _ = std.c.dup2(saved_stdin, std.posix.STDIN_FILENO);
+        _ = std.c.close(saved_stdin);
+    }
+    if (std.c.dup2(pty.slave, std.posix.STDIN_FILENO) < 0) return error.StdinUnavailable;
+
+    var responder = Responder{ .master = pty.master };
+    const prefix = "fx wants to run:\n  ";
+    const suffix = "\n\nApprove? [y/N] ";
+    const cases = [_]struct { name: []const u8, label: []const u8 }{
+        .{ .name = "esc", .label = "tool \x1b[31mred\x1b[0m" },
+        .{ .name = "bel", .label = "tool \x07bell" },
+        .{ .name = "cr", .label = "tool \roverwrite" },
+        .{ .name = "lf", .label = "tool \nApprove? [y/N]" },
+        .{ .name = "c1", .label = "tool \xc2\x9b2J" },
+        .{ .name = "del", .label = "tool \x7f" },
+        .{ .name = "nul", .label = "tool \x00nul" },
+        .{ .name = "bidi", .label = "tool \u{202e}rtl" },
+        .{ .name = "invalid_utf8", .label = "tool \xffend" },
+    };
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        const result = try promptRealPermissionApproval(
+            null,
+            alloc,
+            @ptrCast(&stderr_capture),
+            TestCapture.write,
+            .{ .label = case.label },
+            null,
+            @ptrCast(&responder),
+            Responder.notify,
+            null,
+        );
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, result);
+        const out = stderr_capture.bytes.items;
+        try std.testing.expect(std.mem.startsWith(u8, out, prefix));
+        try std.testing.expect(std.mem.endsWith(u8, out, suffix));
+        const rendered = out[prefix.len .. out.len - suffix.len];
+        Checker.expectSingleLineSafe(case.name, rendered) catch {
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ask-safe-labels: promptRealPermissionApproval and writeNoticeLine seeded fuzz" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Responder = struct {
+        master: std.posix.fd_t,
+        fn notify(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = std.c.write(self.master, "n\n", 2);
+        }
+    };
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn isSafe(text: []const u8, allow_nl_tab: bool) bool {
+            if (!std.unicode.utf8ValidateSlice(text)) return false;
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                const ws_ok = allow_nl_tab and (cp == '\n' or cp == '\t');
+                if ((!ws_ok and cp < 0x20) or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) return false;
+            }
+            return true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const saved_stdin = std.c.dup(std.posix.STDIN_FILENO);
+    if (saved_stdin < 0) return error.StdinUnavailable;
+    defer {
+        _ = std.c.dup2(saved_stdin, std.posix.STDIN_FILENO);
+        _ = std.c.close(saved_stdin);
+    }
+    if (std.c.dup2(pty.slave, std.posix.STDIN_FILENO) < 0) return error.StdinUnavailable;
+
+    var responder = Responder{ .master = pty.master };
+    const prefix = "fx wants to run:\n  ";
+    const suffix = "\n\nApprove? [y/N] ";
+    const fragments = [_][]const u8{
+        "item",
+        " ",
+        "\x00",
+        "\x07",
+        "\r",
+        "\n",
+        "\t",
+        "\x1b[31m",
+        "\x1b]2;x\x07",
+        "\x7f",
+        "\xc2\x9b2J",
+        "\u{061c}",
+        "\u{202e}",
+        "\u{2066}",
+        "\xff",
+    };
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rand = prng.random();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+
+    var prompt_failures: usize = 0;
+    var notice_failures: usize = 0;
+    for (0..64) |_| {
+        buf.clearRetainingCapacity();
+        const count = rand.uintAtMost(usize, 6);
+        for (0..count) |_| try buf.appendSlice(alloc, fragments[rand.uintLessThan(usize, fragments.len)]);
+
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, buf.items);
+        const notice_out = stderr_capture.bytes.items;
+        const notice_body = notice_out["[notice] ".len .. notice_out.len - 1];
+        if (!Checker.isSafe(notice_body, true)) notice_failures += 1;
+
+        var prompt_capture = TestCapture{};
+        defer prompt_capture.deinit(alloc);
+        const result = try promptRealPermissionApproval(
+            null,
+            alloc,
+            @ptrCast(&prompt_capture),
+            TestCapture.write,
+            .{ .label = buf.items },
+            null,
+            @ptrCast(&responder),
+            Responder.notify,
+            null,
+        );
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, result);
+        const prompt_out = prompt_capture.bytes.items;
+        const rendered = prompt_out[prefix.len .. prompt_out.len - suffix.len];
+        if (!Checker.isSafe(rendered, false)) prompt_failures += 1;
+    }
+    if (prompt_failures > 0 or notice_failures > 0) {
+        std.debug.print("seeded fuzz failures: prompt={d}/64 notice={d}/64\n", .{ prompt_failures, notice_failures });
+        return error.UnsafeTerminalOutput;
+    }
+}
+
+test "ask-safe-labels: writeNoticeLine indents continuation lines while preserving refusal prefix" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{
+            .input = "The provider refused the request to remote-model.\n└ invalid_api_key: refused",
+            .expected = "[notice] The provider refused the request to remote-model.\n└ invalid_api_key: refused\n",
+        },
+        .{
+            .input = "first line\nsecond line\n\n└ detail\x1b[31m\nthird\u{202e}line",
+            .expected = "[notice] first line\n  second line\n\n└ detail\\x1b[31m\n  third\\u{202e}line\n",
+        },
+        .{
+            .input = "warn ⚠ · ok",
+            .expected = "[notice] warn ⚠ · ok\n",
+        },
+    };
+    for (cases) |case| {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, case.input);
+        try std.testing.expectEqualStrings(case.expected, stderr_capture.bytes.items);
+    }
+}
+
+test "ask-safe-labels: writeTerminalSafe streams past buffer and preserves writer errors" {
+    const alloc = std.testing.allocator;
+    const Failer = struct {
+        calls_before_fail: usize,
+        calls: usize = 0,
+        fn write(raw_ctx: ?*anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (self.calls >= self.calls_before_fail) return error.TerminalHungUp;
+            self.calls += 1;
+        }
+    };
+    var fast_fail: Failer = .{ .calls_before_fail = 0 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&fast_fail), Failer.write, "plain"));
+
+    var flush_fail: Failer = .{ .calls_before_fail = 0 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&flush_fail), Failer.write, "bad\x1b[31m"));
+
+    const long_raw = text_utils.repeat("a\x1b", 200);
+    var drain_fail: Failer = .{ .calls_before_fail = 1 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&drain_fail), Failer.write, long_raw));
+
+    var capture = TestCapture{};
+    defer capture.deinit(alloc);
+    try writeTerminalSafe(@ptrCast(&capture), TestCapture.write, long_raw);
+    try std.testing.expectEqualStrings(text_utils.repeat("a\\x1b", 200), capture.bytes.items);
+}
+
+fn expectPromptLinesTerminalSafe(bytes: []const u8) !void {
+    try std.testing.expect(std.unicode.utf8ValidateSlice(bytes));
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |line| try std.testing.expect(text_utils.isTerminalSafe(line));
+}
+
+fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, haystack, pos, needle)) |idx| {
+        count += 1;
+        pos = idx + needle.len;
+    }
+    return count;
+}
+
+test "interactive CLI permission prompt renders full command over 32 KiB, file details, MCP args, explanation, and risk note" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var prompt = TestPermissionPrompt{ .result = .deny };
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+    deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    // 1. Long shell command (> 32 KiB), env header, multiline | framing, and deduplicated risk note.
+    const big_pad = try alloc.alloc(u8, 36 * 1024);
+    defer alloc.free(big_pad);
+    @memset(big_pad, 'x');
+    const full_cmd = try alloc.print("# shell.run profile=clean shell=/bin/sh\necho {s}\nrisk: ok\nApprove? [y/N] \necho CMD_TAIL_UNIT_901", .{big_pad});
+    defer alloc.free(full_cmd);
+    const shell_call: ToolCall = .{ .id = "u1", .name = "shell", .arguments_json = "{}" };
+    var r1 = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+        .label = "shell.run echo " ++ text_utils.repeat("x", 80) ++ "... (risk: modifies workspace state)",
+        .command = full_cmd,
+        .risk_note = "modifies workspace state",
+        .explanation = "Requires explicit confirmation.",
+    }, shell_call, null, null);
+    defer r1.deinit();
+    try expectPromptLinesTerminalSafe(stderr_capture.bytes.items);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "CMD_TAIL_UNIT_901") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  | # runs in a clean shell (/bin/sh)\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "profile=clean") == null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  | risk: ok\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  | Approve? [y/N] \n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  | echo CMD_TAIL_UNIT_901\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  risk: modifies workspace state\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(stderr_capture.bytes.items, "modifies workspace state"));
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(stderr_capture.bytes.items, "Requires explicit confirmation."));
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "[notice]") == null);
+
+    // 2. Non-shell.run label (monitor) stays visible with deduplicated risk note.
+    stderr_capture.bytes.clearRetainingCapacity();
+    var r_mon = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+        .label = "monitor.scheduled 5m echo hi (risk: repeats)",
+        .command = "# shell.run profile=user shell=/bin/zsh\necho hi",
+        .risk_note = "repeats",
+    }, shell_call, null, null);
+    defer r_mon.deinit();
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  monitor.scheduled 5m echo hi\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(stderr_capture.bytes.items, "repeats"));
+
+    // 3. File mutation with external scope, preview, and FileReview.
+    stderr_capture.bytes.clearRetainingCapacity();
+    var review = try diff_mod.FileReview.init(alloc, "old_line_unit\n", "new_line_unit\n");
+    defer review.deinit(alloc);
+    const preview_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .deletion, .old_line = 1, .text = "old_line_unit" },
+        .{ .op = .addition, .new_line = 1, .text = "new_line_unit" },
+    };
+    const file_call: ToolCall = .{ .id = "u2", .name = "edit_file", .arguments_json = "{}" };
+    var r2 = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .{ .external_tree = "/tmp/outside-unit" },
+            .preview = .{
+                .path = "/tmp/outside-unit/target.txt",
+                .path_basename_start = "/tmp/outside-unit/".len,
+                .lines = &preview_lines,
+                .additions = 1,
+                .deletions = 1,
+                .truncated = false,
+            },
+        },
+    }, file_call, &review, null);
+    defer r2.deinit();
+    try expectPromptLinesTerminalSafe(stderr_capture.bytes.items);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  edit_file /tmp/outside-unit/target.txt (+1 -1)\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  scope: outside workspace: /tmp/outside-unit\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  - old_line_unit\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  + new_line_unit\n") != null);
+
+    // 4. BridgeAsker renders MCP args, truncated args notice, explanation, and risk note.
+    stderr_capture.bytes.clearRetainingCapacity();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var asker: BridgeAsker = .{ .ctx = &ctx, .cancel = &cancel };
+    const big_args = try alloc.alloc(u8, permission_request.max_tool_arguments_preview_bytes + 50);
+    defer alloc.free(big_args);
+    @memset(big_args, 'a');
+    var enc_args = try text_utils.encodeTerminalSafe(alloc, big_args, permission_request.max_tool_arguments_preview_bytes);
+    defer enc_args.deinit(alloc);
+    const mcp_call: ToolCall = .{ .id = "u3", .name = "mcp_fixture_echo", .arguments_json = big_args };
+    var r3 = try BridgeAsker.request(@ptrCast(&asker), alloc, .{
+        .label = "mcp fixture.echo",
+        .tool_arguments_preview = enc_args.bytes,
+        .explanation = "Bridge call explanation 303",
+        .risk_note = "bridge risk 303",
+    }, mcp_call, null, null);
+    defer r3.deinit();
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  args: ") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  ... (truncated)\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  reason: Bridge call explanation 303\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  risk: bridge risk 303\n") != null);
+
+    // 5. Args truncation threshold around 9-byte escape boundary (4087 vs 4088/4089/4095/4096).
+    const max_args = permission_request.max_tool_arguments_preview_bytes;
+    const cases = [_]struct { len: usize, dots: bool, expect: bool }{
+        .{ .len = max_args - 9, .dots = true, .expect = false },
+        .{ .len = max_args - 8, .dots = true, .expect = true },
+        .{ .len = max_args - 7, .dots = true, .expect = true },
+        .{ .len = max_args - 1, .dots = true, .expect = true },
+        .{ .len = max_args, .dots = true, .expect = true },
+        .{ .len = max_args, .dots = false, .expect = false },
+    };
+    const scratch = try alloc.alloc(u8, max_args);
+    defer alloc.free(scratch);
+    for (cases) |c| {
+        @memset(scratch[0..c.len], 'a');
+        if (c.dots) @memcpy(scratch[c.len - 3 .. c.len], "...");
+        stderr_capture.bytes.clearRetainingCapacity();
+        const req: permission_request.PermissionRequest = .{
+            .label = "mcp fixture.echo",
+            .tool_arguments_preview = scratch[0..c.len],
+        };
+        try writeCliPermissionPrompt(alloc, @ptrCast(&stderr_capture), TestCapture.write, &req, null, null);
+        const saw = std.mem.find(u8, stderr_capture.bytes.items, "  ... (truncated)\n") != null;
+        try std.testing.expectEqual(c.expect, saw);
+    }
+
+    // Real 9-byte escape expansion (\u{e01ef}) stops at 454 * 9 + 3 = 4089 bytes.
+    const raw_tags = text_utils.repeat("\u{e01ef}", 500);
+    var enc_tags = try text_utils.encodeTerminalSafe(alloc, raw_tags, max_args);
+    defer enc_tags.deinit(alloc);
+    try std.testing.expect(enc_tags.truncated);
+    try std.testing.expectEqual(@as(usize, 4089), enc_tags.bytes.len);
+    stderr_capture.bytes.clearRetainingCapacity();
+    const tag_req: permission_request.PermissionRequest = .{
+        .label = "mcp fixture.echo",
+        .tool_arguments_preview = enc_tags.bytes,
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&stderr_capture), TestCapture.write, &tag_req, null, null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  ... (truncated)\n") != null);
+}
+
+test "interactive CLI permission prompt bounds file diffs, handles equality disclosure, null review, and elision" {
+    const alloc = std.testing.allocator;
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    // Equality disclosure + workspace scope + no-op preview with null review.
+    const noop_lines = [_]diff_mod.PreviewLine{.{ .op = .notice, .text = "No content changes" }};
+    const eq_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .equality_disclosure,
+            .scope = .workspace_files,
+            .preview = .{ .path = "note.txt", .lines = &noop_lines, .additions = 0, .deletions = 0, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &eq_req, null, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  write_file note.txt (reveals whether file matches)\n") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  scope: workspace\n") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "    No content changes\n") != null);
+
+    // Elision row with elision_count > 0 (review_context_lines = 5, so 16 middle lines elide 6).
+    cap.bytes.clearRetainingCapacity();
+    const mid_lines = text_utils.repeat("u\n", 16);
+    var elision_rev = try diff_mod.FileReview.init(alloc, "a\n" ++ mid_lines ++ "b\n", "A\n" ++ mid_lines ++ "B\n");
+    defer elision_rev.deinit(alloc);
+    const elision_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "e.txt", .lines = &noop_lines, .additions = 2, .deletions = 2, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &elision_req, &elision_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "    ... 6 unchanged lines\n") != null);
+
+    // Null review with truncated preview.
+    cap.bytes.clearRetainingCapacity();
+    const trunc_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "a.txt", .lines = &.{.{ .op = .addition, .new_line = 1, .text = "hi" }}, .additions = 9, .deletions = 0, .truncated = true },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &trunc_req, null, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  ... (diff truncated)\n") != null);
+
+    // Review > 100 rows (blank-line flood) caps at 100 and reports omitted count.
+    cap.bytes.clearRetainingCapacity();
+    const blanks = text_utils.repeat("\n", 150);
+    var blank_rev = try diff_mod.FileReview.init(alloc, "", blanks);
+    defer blank_rev.deinit(alloc);
+    const blank_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "b.txt", .lines = &noop_lines, .additions = 150, .deletions = 0, .truncated = true },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &blank_req, &blank_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  ... (50 more diff lines omitted)\n") != null);
+    try std.testing.expectEqual(@as(usize, 100), countOccurrences(cap.bytes.items, "  + \n"));
+
+    // 8 x 5 KiB lines exhausts 24 KiB budget cleanly with both omitted and diff truncated lines.
+    cap.bytes.clearRetainingCapacity();
+    const one_big = try alloc.alloc(u8, 5001);
+    defer alloc.free(one_big);
+    @memset(one_big[0..5000], 'z');
+    one_big[5000] = '\n';
+    const eight_big = try alloc.alloc(u8, one_big.len * 8);
+    defer alloc.free(eight_big);
+    for (0..8) |i| @memcpy(eight_big[i * one_big.len ..][0..one_big.len], one_big);
+    var big_rev = try diff_mod.FileReview.init(alloc, "", eight_big);
+    defer big_rev.deinit(alloc);
+    const big_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "c.txt", .lines = &noop_lines, .additions = 8, .deletions = 0, .truncated = true },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &big_req, &big_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "more diff lines omitted)\n") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  ... (diff truncated)\n") != null);
+    try std.testing.expect(cap.bytes.items.len <= diff_mod.max_encoded_preview_bytes + 256);
+
+    // Single oversized line emits generic diff truncated notice.
+    cap.bytes.clearRetainingCapacity();
+    var one_rev = try diff_mod.FileReview.init(alloc, "", one_big);
+    defer one_rev.deinit(alloc);
+    const one_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "d.txt", .lines = &noop_lines, .additions = 1, .deletions = 0, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &one_req, &one_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  ... (diff truncated)\n") != null);
+}
+
+test "interactive CLI permission prompt masks secrets in file diffs and tool previews before truncation" {
+    const alloc = std.testing.allocator;
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    const before =
+        "CONTEXT_SECRET=sk-proj-ContextSecretAlpha111222333\n" ++
+        "DATABASE_URL=postgres://admin:DeletedUrlPassBeta444@db.internal/app\n" ++
+        "Authorization: Bearer DeletedBearerGamma555666\n" ++
+        "keep_line\n";
+    const after =
+        "CONTEXT_SECRET=sk-proj-ContextSecretAlpha111222333\n" ++
+        "DATABASE_URL=postgres://admin:AddedUrlPassDelta777@db.internal/app\n" ++
+        "GITHUB_TOKEN=ghp_AddedGithubEpsilon888999000111222333444\n" ++
+        "keep_line\n";
+    var rev = try diff_mod.FileReview.init(alloc, before, after);
+    defer rev.deinit(alloc);
+
+    const fallback_lines = [_]diff_mod.PreviewLine{.{ .op = .notice, .text = "unused" }};
+    const file_req: permission_request.PermissionRequest = .{
+        .label = "edit_file .env",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = ".env", .lines = &fallback_lines, .additions = 2, .deletions = 2, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &file_req, &rev, null);
+    for ([_][]const u8{
+        "ContextSecretAlpha111222333",
+        "DeletedUrlPassBeta444",
+        "DeletedBearerGamma555666",
+        "AddedUrlPassDelta777",
+        "AddedGithubEpsilon888999",
+    }) |secret_val| {
+        try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "[redacted]") != null);
+
+    // Canonical FileReview must remain unmodified.
+    var vp = try rev.viewport(alloc, 0, 10);
+    defer vp.deinit(alloc);
+    var saw_canonical_deleted = false;
+    for (vp.lines) |line| {
+        if (std.mem.find(u8, line.text, "DeletedUrlPassBeta444") != null) saw_canonical_deleted = true;
+    }
+    try std.testing.expect(saw_canonical_deleted);
+
+    // Null review path (file.preview) + secret straddling max_encoded_line_bytes with multibyte prefix.
+    cap.bytes.clearRetainingCapacity();
+    const pad_len = diff_mod.max_encoded_line_bytes - 25;
+    const pad = try alloc.alloc(u8, pad_len);
+    defer alloc.free(pad);
+    @memset(pad, 'p');
+    const long_line = try alloc.print("\xc3\xa9\xf0\x9f\x94\xa5{s} sk-proj-LineCutSecretZeta9988776655", .{pad});
+    defer alloc.free(long_line);
+    const preview_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .deletion, .old_line = 1, .text = "password: \"PreviewDeletedPass123\"" },
+        .{ .op = .context, .old_line = 2, .new_line = 1, .text = long_line },
+    };
+    const preview_req: permission_request.PermissionRequest = .{
+        .label = "edit_file config.yml",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "config.yml", .lines = &preview_lines, .additions = 0, .deletions = 1, .truncated = false },
+        },
+        .tool_arguments_preview = "{\"password\":\"DirectPreviewPass888\",\"token\":\"ghp_DirectToken999000111222333444555666\"}",
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &preview_req, null, null);
+    for ([_][]const u8{
+        "PreviewDeletedPass123",
+        "LineCutSecretZeta",
+        "sk-proj-",
+        "DirectPreviewPass888",
+        "DirectToken999000",
+    }) |secret_val| {
+        try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
+    }
+}
+
+test "interactive CLI permission prompt encodes unsafe bytes across all fields and propagates WriteFn errors and cancel" {
+    const alloc = std.testing.allocator;
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    const dirty = "safe\x1b[31m\x07\x08\t\r\x00\x7f\u{0085}\u{009b}\u{202e}\u{2028}\u{2029}\xffend";
+    const dirty_req: permission_request.PermissionRequest = .{
+        .label = dirty,
+        .command = "# shell.run profile=clean shell=/tmp/" ++ dirty ++ "\n" ++ dirty,
+        .tool_arguments_preview = dirty,
+        .explanation = dirty,
+        .risk_note = dirty,
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &dirty_req, null, null);
+    try expectPromptLinesTerminalSafe(cap.bytes.items);
+
+    const HungWriter = struct {
+        fn write(_: ?*anyopaque, _: []const u8) anyerror!void {
+            return error.TerminalHungUp;
+        }
+    };
+    // Short prompt fails on flush(); long prompt fails mid-stream in drain().
+    const short_req: permission_request.PermissionRequest = .{ .label = "short" };
+    const long_req: permission_request.PermissionRequest = .{ .label = text_utils.repeat("x", 1024) };
+    try std.testing.expectError(error.TerminalHungUp, writeCliPermissionPrompt(alloc, null, HungWriter.write, &short_req, null, null));
+    try std.testing.expectError(error.TerminalHungUp, writeCliPermissionPrompt(alloc, null, HungWriter.write, &long_req, null, null));
+
+    // Mid-stream cancel stops across 512 B chunks with error.Cancelled.
+    const CancelWriter = struct {
+        flag: *std.atomic.Value(bool),
+        writes: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.writes += 1;
+            self.flag.store(true, .release);
+        }
+    };
+    var run_cancel: std.atomic.Value(bool) = .init(false);
+    var cw: CancelWriter = .{ .flag = &run_cancel };
+    const huge_req: permission_request.PermissionRequest = .{ .command = text_utils.repeat("line\n", 1024), .label = "shell.run huge" };
+    const stop: PromptCancel = .{ .run = &run_cancel };
+    try std.testing.expectError(error.Cancelled, writeCliPermissionPrompt(alloc, @ptrCast(&cw), CancelWriter.write, &huge_req, null, stop));
+    try std.testing.expectEqual(@as(usize, 1), cw.writes);
+}
+
+test "fixed-seed: interactive CLI permission prompt preserves tails and stays terminal-safe" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5f3759df);
+    const rand = prng.random();
+    const call: ToolCall = .{ .id = "c_fuzz", .name = "shell", .arguments_json = "{}" };
+    for (0..128) |i| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var prompt = TestPermissionPrompt{ .result = .deny };
+        var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+        deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+        deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+        var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+
+        var raw_mid: [200]u8 = undefined;
+        rand.bytes(&raw_mid);
+        var tail_buf: [32]u8 = undefined;
+        const tail = std.mem.print(&tail_buf, "TAIL_{d}_{x}", .{ i, rand.int(u32) }) catch unreachable;
+        const cmd = try alloc.print("# shell.run profile=clean shell=/bin/sh\n{s} {s}", .{ &raw_mid, tail });
+        defer alloc.free(cmd);
+
+        var resp = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+            .label = "shell.run truncated...",
+            .command = cmd,
+            .tool_arguments_preview = &raw_mid,
+            .explanation = &raw_mid,
+            .risk_note = &raw_mid,
+        }, call, null, null);
+        defer resp.deinit();
+
+        try expectPromptLinesTerminalSafe(stderr_capture.bytes.items);
+        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, tail) != null);
+    }
+}
+
+const cli_ask_permission_prompt_buffer_bytes = 512;
+
+fn fuzzCliAskPermissionPrompt(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var input: [cli_ask_permission_prompt_buffer_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    const data = input[0..len];
+    const mode: u2 = if (data.len > 0) @truncate(data[0]) else 0;
+    const rest = if (data.len > 1) data[1..] else "";
+    const mid = rest.len / 2;
+    const a = rest[0..mid];
+    const b = rest[mid..];
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    var req: permission_request.PermissionRequest = .{
+        .label = a,
+        .tool_arguments_preview = if ((mode & 1) == 0) b else null,
+        .risk_note = if (a.len > 4) a[0..4] else null,
+        .explanation = if (b.len > 4) b[0..4] else null,
+    };
+    const preview_line = [_]diff_mod.PreviewLine{.{ .op = .addition, .new_line = 1, .text = b }};
+    var rev: ?diff_mod.FileReview = null;
+    defer if (rev) |*r| r.deinit(alloc);
+    switch (mode) {
+        0 => {},
+        1 => req.command = rest,
+        2, 3 => {
+            req.file = .{
+                .kind = if (mode == 2) .write else .edit,
+                .intent = if (a.len > 0 and (a[0] & 1) != 0) .equality_disclosure else .mutation,
+                .scope = if (b.len > 0 and (b[0] & 1) != 0) .{ .external_tree = a } else .workspace_files,
+                .preview = .{ .path = a, .lines = &preview_line, .additions = 1, .deletions = 0, .truncated = mode == 3 },
+            };
+            if (mode == 2) rev = try diff_mod.FileReview.init(alloc, a, b);
+        },
+    }
+    const rev_ptr: ?*const diff_mod.FileReview = if (rev) |*r| r else null;
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &req, rev_ptr, null);
+    try std.testing.expect(std.mem.startsWith(u8, cap.bytes.items, "fx wants to run:\n"));
+    try std.testing.expect(std.mem.endsWith(u8, cap.bytes.items, "\nApprove? [y/N] "));
+    try expectPromptLinesTerminalSafe(cap.bytes.items);
+
+    if (mode == 2 or mode == 3) {
+        cap.bytes.clearRetainingCapacity();
+        const bounded_req: permission_request.PermissionRequest = .{
+            .label = "file_mutation",
+            .file = .{
+                .kind = if (mode == 2) .write else .edit,
+                .intent = .mutation,
+                .scope = .workspace_files,
+                .preview = .{ .path = "p", .lines = &preview_line, .additions = 1, .deletions = 0, .truncated = mode == 3 },
+            },
+        };
+        try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &bounded_req, rev_ptr, null);
+        try std.testing.expect(cap.bytes.items.len <= diff_mod.max_encoded_preview_bytes + 4096);
+    }
+}
+
+test "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bounded on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzCliAskPermissionPrompt, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x01# shell.run profile=clean shell=/bin/sh\necho \x1b[31mhi\nApprove? [y/N] ",
+            "\x02/tmp/\x1b/a.txt\nold\x00line\u{202e}",
+            "\x03workspace/b.txt\r\x07\xff",
+        }) ++ @import("fuzz_corpus").cli_ask_permission_prompt.*),
+    });
+}
+
+test "every saved input of the cli_ask_permission_prompt fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_ask_permission_prompt, cli_ask_permission_prompt_buffer_bytes);
 }

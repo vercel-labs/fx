@@ -356,7 +356,7 @@ pub fn cannotOpen(alloc: Allocator, response: transport.Response) bool {
     return reply.parseWiped(bool, alloc, response.body, namesCannotOpen) catch false;
 }
 
-/// The 400 body is not masked, so it is parsed on the wiped scratch arena (R4.8).
+/// The 400 body is not masked, so it is parsed on the wiped scratch arena (RULES S3).
 fn namesCannotOpen(scratch: Allocator, bytes: []const u8) reply.ParseError!bool {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const error_object = try reply.objectOf(object.get("error") orelse return false);
@@ -443,7 +443,7 @@ fn patchWithRecovery(ctx: *Context, session: *Session, wanted: u32) Error!Answer
 }
 
 /// The detail of a session that ended before the start request. The sandbox refusal and the exec
-/// refusal both print it, so it is defined once (R1.8).
+/// refusal both print it, so it is defined once (RULES A4).
 pub const session_ended_detail = "the session ended before the command started; run it again";
 /// The detail of a call that Vercel refused for its login (V13). The N11 line does not print it.
 pub const login_rejected_detail = "the login was rejected";
@@ -482,7 +482,7 @@ fn extendOnce(ctx: *Context, session: *Session) (stream.StreamError || Error)!u1
 
 /// The path of one call on a session: `/v2/sandboxes/sessions/{session}/{rest}?{query}teamId={team}`.
 /// `rest` is fixed text or built by `commandIdPath`, and `query` is empty or ends in `&`. Every
-/// session call builds its path here, so the shape is written once (R1.8).
+/// session call builds its path here, so the shape is written once (RULES A4).
 pub fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, rest: []const u8, query: []const u8) api.PathError![]u8 {
     const session = try api.pathSegment(alloc, session_id);
     defer alloc.free(session);
@@ -726,7 +726,7 @@ fn answerOf(ctx: *Context, step: []const u8, response: transport.Response) Error
 }
 
 pub fn refuseStatus(ctx: *Context, step: []const u8, response: transport.Response) Error {
-    // An answer can quote the token the request sent, so the token is masked before any of its text reaches the failure (R4.8).
+    // An answer can quote the token the request sent, so the token is masked before any of its text reaches the failure (RULES S3).
     const masked = try chat_completions_protocol.redact_error_detail(ctx.alloc, response.body, &.{transport.bearerToken(ctx.base, ctx.token)});
     const message = try errorMessage(ctx.alloc, masked);
     const names_vcpus = response.status == 400 and
@@ -2195,7 +2195,7 @@ test "a create that names vcpus in a 400 is refused with that detail, and nothin
     try std.testing.expect((try readVerified(arena, &state_dir, state_file, max_state_bytes)) == null);
 }
 
-test "a refusal that quotes the sent token keeps it out of the failure detail (R4.8)" {
+test "a refusal that quotes the sent token keeps it out of the failure detail (RULES S3)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3063,7 +3063,7 @@ test "a user name must be plain text, and an empty or odd one is refused (V4)" {
     try std.testing.expect(!validUser("x;rm"));
 }
 
-// --- Wiped reply parses (R4.8) ------------------------------------------------
+// --- Wiped reply parses (RULES S3) ------------------------------------------------
 // The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
 // decodes it does. These pin that the parse is wiped, in ReleaseFast, where a free does not
 // overwrite a block.
@@ -3073,7 +3073,7 @@ const quoted_escaped = "invalid token " ++ escaped_token;
 /// Quoted plain, so the reply's own bytes hold the token: these pin that each body and line buffer is freed wiped.
 const quoted_plain = "invalid token " ++ transport.test_token;
 
-test "create and resume answers that quote the token leave no decoded copy in the arena (V3, R4.8)" {
+test "create and resume answers that quote the token leave no decoded copy in the arena (V3, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3105,7 +3105,7 @@ test "create and resume answers that quote the token leave no decoded copy in th
     try scan.expectWiped();
 }
 
-test "create, resume and size answers that quote the token plain leave no copy in the arena (V3, R4.8)" {
+test "create, resume and size answers that quote the token plain leave no copy in the arena (V3, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3140,7 +3140,7 @@ test "create, resume and size answers that quote the token plain leave no copy i
     try scan.expectWiped();
 }
 
-test "a delete answer or refusal that quotes the token plain leaves no copy in the arena (I1, R4.8)" {
+test "a delete answer or refusal that quotes the token plain leaves no copy in the arena (I1, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3169,7 +3169,7 @@ test "a delete answer or refusal that quotes the token plain leaves no copy in t
     try scan.expectWiped();
 }
 
-test "a setup command's lines that quote the token leave no decoded copy in the arena (V4, R4.8)" {
+test "a setup command's lines that quote the token leave no decoded copy in the arena (V4, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3198,7 +3198,7 @@ test "a setup command's lines that quote the token leave no decoded copy in the 
     try scan.expectWiped();
 }
 
-test "a setup command's lines that quote the token plain leave no copy of the line in the arena (V4, R4.8)" {
+test "a setup command's lines that quote the token plain leave no copy of the line in the arena (V4, RULES S3)" {
     // Safe build modes overwrite every block `free` gives back, so the wipe of the line buffer
     // shows only in ReleaseFast and ReleaseSmall builds.
     const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -3228,7 +3228,7 @@ test "a setup command's lines that quote the token plain leave no copy of the li
     try scan.expectWiped();
 }
 
-test "a 400 push answer that quotes the token leaves no decoded copy in the arena (V5, R4.8)" {
+test "a 400 push answer that quotes the token leaves no decoded copy in the arena (V5, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
     var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
@@ -3241,7 +3241,7 @@ test "a 400 push answer that quotes the token leaves no decoded copy in the aren
     try scan.expectWiped();
 }
 
-test "a refusal whose message quotes the token leaves no decoded copy in the arena, and its detail is masked (N1, R4.8)" {
+test "a refusal whose message quotes the token leaves no decoded copy in the arena, and its detail is masked (N1, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3264,7 +3264,7 @@ test "a refusal whose message quotes the token leaves no decoded copy in the are
     try scan.expectWiped();
 }
 
-test "a setup command line with an unknown stream, or stderr data, that quotes the token leaves no copy in the arena (V4, R4.8)" {
+test "a setup command line with an unknown stream, or stderr data, that quotes the token leaves no copy in the arena (V4, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     inline for (.{ transport.test_token, escaped_token }) |token| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
@@ -3285,7 +3285,7 @@ test "a setup command line with an unknown stream, or stderr data, that quotes t
     }
 }
 
-test "a sandbox answer refused for a later session field leaves no copy of the session id in the arena, and names that field (V3, R4.8)" {
+test "a sandbox answer refused for a later session field leaves no copy of the session id in the arena, and names that field (V3, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     const Case = struct { tail: []const u8, field: []const u8, reason: reply.Problem.Reason };
     const cases = [_]Case{
@@ -3313,7 +3313,7 @@ test "a sandbox answer refused for a later session field leaves no copy of the s
     }
 }
 
-test "every field a sandbox answer, a command line or a refusal gives stays readable after its parse is wiped (R4.8)" {
+test "every field a sandbox answer, a command line or a refusal gives stays readable after its parse is wiped (RULES S3)" {
     // Each value is JSON-escaped, so the parse decodes it into its own memory: a result that
     // still pointed there would read as wiped bytes.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

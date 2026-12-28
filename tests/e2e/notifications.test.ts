@@ -807,7 +807,7 @@ test.skipIf(!tmuxAvailable())(
       // Only the person can answer the approval now.
       const announced = await waitForTraceText(trace, (value) => traceLines(value, "sound play kind=attention_required").length >= 1);
       expect(traceLines(announced, "sound play kind=attention_required")).toHaveLength(1);
-      expect(await session.capturePane()).toContain("waiting on 1 subagent");
+      expect(await session.capturePane()).toContain("Waiting on 1 subagent");
     }, {
       permissionMode: "auto",
       gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },

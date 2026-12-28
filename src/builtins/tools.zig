@@ -12,6 +12,7 @@ const tool_specs = @import("../core/tooling/tool_specs.zig");
 const types = @import("../core/shared/types.zig");
 const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
 const compactor = @import("../core/compactor/compactor.zig");
+const result_store = @import("../core/session/result_store.zig");
 const capability_retrieval = @import("../core/tooling/capability_retrieval.zig");
 const ask_user_question_impl = @import("../tools/agent/ask_user_question.zig");
 const question_answer = @import("../core/agent/question_answer.zig");
@@ -75,7 +76,7 @@ comptime {
 }
 
 const shell_base_description =
-    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. In zsh, quote globs meant for another program.";
+    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call.";
 const shell_file_tools_sentence =
     " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.";
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
@@ -106,7 +107,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
     .{ .name = "tty", .json_type = .boolean, .description = "For run: give the command a terminal, for interactive programs." },
-    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). A solo non-tty run with yield_time_ms > 0 waits at least 10000 ms (use 0 to return right away). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
@@ -781,7 +782,8 @@ const read_tool_result_properties = [_]model_tool_schema.Property{
     .{ .name = "handle", .json_type = .string, .description = "From a truncated result, or a saved ID such as T12." },
     .{ .name = "query", .json_type = .string, .description = "Text to find in the handle's output." },
     .{ .name = "start_byte", .json_type = .integer, .description = "1-based." },
-    .{ .name = "byte_count", .json_type = .integer },
+    // No maximum bound: decode clamps oversized values instead of rejecting.
+    .{ .name = "byte_count", .json_type = .integer, .description = std.fmt.comptimePrint("Bytes to read. Default {d}, max {d} (clamped for the response wrapper).", .{ result_store.read_default_bytes, result_store.read_max_bytes }) },
     .{
         .name = "search",
         .json_type = .array,
@@ -1003,9 +1005,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "80cea2b634cbee3a8b69c964ddd6a49547abd7728fbeaf5fb90eba8d51cbc620"
+            "3e32bedff5220f738fe81b0af1db8c28cc706dd27e9cd919bffbb7ecde05112b"
         else
-            "555aeaed82e48ebc510fbc16a4bcc51414ef3c9fcf57defadb88686698fe9c0b",
+            "d7049ab41b783459d05e3ef99a2cb27f2bb5c13eb87e81185943611cc1c6dcd4",
         &actual_hex,
     );
 }
@@ -1187,6 +1189,13 @@ test "shell advertises only run interact and stop" {
     }
     try std.testing.expect(registry.lookup("terminal") == null);
     try std.testing.expect(registry.lookup("shell") != null);
+}
+
+test "shell yield_time_ms schema documents the 10000 ms solo non-tty run floor" {
+    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, shell);
+    defer std.testing.allocator.free(schema_json);
+    try std.testing.expect(std.mem.find(u8, schema_json, "10000 ms") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "solo non-tty run") != null);
 }
 
 test "shell schema fields match the runtime action contract" {
@@ -1791,6 +1800,12 @@ test "built-in read_tool_result owns product metadata schema and callbacks" {
         "Without a handle: phrases to find in turns and tool calls saved by compaction. The first 6 are searched; the result names any others, to search in another call.",
         properties.get("search").?.object.get("description").?.string,
     );
+    const byte_count_prop = properties.get("byte_count").?.object;
+    try std.testing.expect(byte_count_prop.get("maximum") == null);
+    const byte_count_desc = byte_count_prop.get("description") orelse return error.TestExpectedByteCountDescription;
+    try std.testing.expect(std.mem.find(u8, byte_count_desc.string, "8192") != null);
+    try std.testing.expect(std.mem.find(u8, byte_count_desc.string, "65536") != null);
+    try std.testing.expect(std.mem.find(u8, byte_count_desc.string, "clamped") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_tool_result, read_tool_result.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_tool_result.activity_kind);
     try std.testing.expect(!read_tool_result.requires_approval);

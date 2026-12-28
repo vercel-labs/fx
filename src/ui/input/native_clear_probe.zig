@@ -3,18 +3,18 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 /// Minimum inter-frame output gap (ms) before an autonomous non-streaming paint
-/// frame triggers an external-clear probe (`RULES.md` R1.8, R2.1).
+/// frame triggers an external-clear probe (`RULES.md` A4, RULES H3).
 const min_paint_probe_gap_ms: i64 = 200;
 
 /// Maximum measured CPR round-trip time (ms) that qualifies a terminal as local
 /// for autonomous per-frame probes while streaming. Higher-RTT links (e.g. SSH)
 /// automatically stop autonomous streaming probes while keeping event and
-/// >=200 ms gap probes active (`RULES.md` R1.8, R2.1).
+/// >=200 ms gap probes active (`RULES.md` A4, RULES H3).
 const local_streaming_rtt_cap_ms: i64 = 25;
 
 /// Exponential backoff bounds (ms) for autonomous probes after a probe timeout.
 /// A transient or stop-spanning timeout backs off instead of disabling probing
-/// permanently (`RULES.md` R1.8, R2.1).
+/// permanently (`RULES.md` A4, RULES H3).
 const timeout_backoff_base_ms: i64 = 2_000;
 const timeout_backoff_cap_ms: i64 = 30_000;
 
@@ -43,7 +43,7 @@ const PendingProbe = struct {
 };
 
 /// Single-slot (FIFO 0 — no probe queue) non-blocking external-clear probe
-/// policy and state owner (`RULES.md` R1.8, R2.1, R3.7).
+/// policy and state owner (`RULES.md` A4, RULES H3, RULES D8).
 pub const Runtime = struct {
     pending: ?PendingProbe = null,
     probed_before_frame: bool = false,
@@ -57,6 +57,8 @@ pub const Runtime = struct {
     focus_in_stage: u8 = 0,
     is_disabled: bool = false,
     late_response_pending: bool = false,
+    job_control_suspended: bool = false,
+    suspend_drain_timed_out: bool = false,
 
     pub fn deinit(_: *Runtime, _: Allocator) void {}
 
@@ -82,6 +84,7 @@ pub const Runtime = struct {
     /// pre-frame probe.
     pub fn canQueue(self: Runtime) bool {
         return !self.is_disabled and
+            !self.job_control_suspended and
             !self.late_response_pending and
             self.pending == null and
             !self.probed_before_frame;
@@ -203,6 +206,8 @@ pub const Runtime = struct {
     /// discard guard so any unread pre-suspend CPR bytes never leak into input.
     pub fn suspendForJobControl(self: *Runtime) bool {
         const had_pending = self.pending != null;
+        self.job_control_suspended = true;
+        self.suspend_drain_timed_out = false;
         self.pending = null;
         self.probed_before_frame = false;
         self.event_probe_owed = false;
@@ -211,13 +216,28 @@ pub const Runtime = struct {
         return had_pending;
     }
 
+    /// Records that draining an in-flight probe during job-control suspend
+    /// timed out without a reply, so post-`fg` resume keeps exponential backoff
+    /// active instead of re-blocking every subsequent `Ctrl+Z` (`RULES.md` H3).
+    pub fn noteSuspendDrainTimeout(self: *Runtime, now_ms: i64) void {
+        self.noteTimeout(now_ms);
+        if (self.consecutive_timeouts < 2) self.consecutive_timeouts = 2;
+        self.suspend_drain_timed_out = true;
+    }
+
     /// Re-arms probing after job-control resume (`SIGCONT` / `fg`) by clearing
     /// any prior timeout backoff and marking a post-resume check owed once any
-    /// late-response discard window settles.
+    /// late-response discard window settles. When the pre-suspend drain itself
+    /// timed out on a silent terminal, preserve backoff across `fg`.
     pub fn resumeAfterJobControl(self: *Runtime) void {
+        self.job_control_suspended = false;
         self.pending = null;
         self.probed_before_frame = false;
         self.focus_in_stage = 0;
+        if (self.suspend_drain_timed_out) {
+            self.suspend_drain_timed_out = false;
+            return;
+        }
         self.backoff_until_ms = null;
         self.consecutive_timeouts = 0;
         self.noteEventOwed();
@@ -225,7 +245,7 @@ pub const Runtime = struct {
 
     /// Records a probe timeout by entering the late-response discard window and
     /// backing off autonomous probes exponentially instead of permanently
-    /// disabling native-clear detection (`RULES.md` R1.8, R2.1).
+    /// disabling native-clear detection (`RULES.md` A4, RULES H3).
     pub fn noteTimeout(self: *Runtime, now_ms: i64) void {
         self.pending = null;
         self.probed_before_frame = false;
@@ -255,7 +275,7 @@ pub const Runtime = struct {
 
     /// Single predicate for whether a native-clear probe CPR reply is still
     /// expected — either actively pending or inside the post-timeout /
-    /// post-suspend late-response discard window (`RULES.md` R1.8, R2.1).
+    /// post-suspend late-response discard window (`RULES.md` A4, RULES H3).
     pub fn expectsReply(self: Runtime) bool {
         return self.pending != null or self.late_response_pending;
     }

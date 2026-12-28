@@ -10,6 +10,7 @@ const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const tool_placement = @import("../config/tool_placement.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -26,7 +27,7 @@ fn permissionRank(mode: types.PermissionMode) u2 {
 }
 
 /// The mode a child that asks for `requested` runs in: never above `parent`, the mode of the session it works
-/// for, whoever wrote the profile that asks (`RULES.md` R4.3).
+/// for, whoever wrote the profile that asks (`RULES.md` S7).
 fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
     return if (permissionRank(requested) > permissionRank(parent)) parent else requested;
 }
@@ -451,16 +452,20 @@ pub const Resolver = struct {
 
     /// `currentMode`, but a turn the user typed (`user_mode`) stands in for
     /// the mode its work was sent under, as `resolveForUser` decides it. It
-    /// reads only the registry and the hosts' modes and keeps nothing in
-    /// `alloc`, so its hooks can ask it at every event.
+    /// reads only the registry and the hosts' modes and frees its own copies
+    /// in a short-lived arena before returning, so its hooks can ask it at
+    /// every event. The allocator argument is kept for callers and is unused.
     pub fn liveMode(
         self: *Resolver,
-        alloc: Allocator,
+        _: Allocator,
         child_id: []const u8,
         user_mode: ?types.PermissionMode,
     ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
+        var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+        defer scratch.deinit();
+        const alloc = scratch.allocator();
         const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
         const store = child_state.Store{ .children = self.children, .parent_id = self.root_id };
         var registry = store.load(alloc) catch |err| return switch (err) {
@@ -472,7 +477,7 @@ pub const Resolver = struct {
         // Without its parent's mode it keeps the one its work was sent
         // under, or ask with no work.
         const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
-        // A read for the screen and the tool checks: it traces nothing (`RULES.md` R1.8), so a frame that asks for
+        // A read for the screen and the tool checks: it traces nothing (`RULES.md` A4), so a frame that asks for
         // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
         return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
     }
@@ -786,7 +791,7 @@ fn hostGeneration(
     mcp_view: ?*const mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.host-authority.v5\x00");
+    hash.update("fx.subagent.host-authority.v6\x00");
     hashU64(&hash, tools.len);
     for (tools) |tool| hashString(&hash, tool);
     hashU64(&hash, integrations.len);
@@ -796,6 +801,7 @@ fn hostGeneration(
         hashString(&hash, rule.permission);
         hashString(&hash, rule.pattern);
         hashString(&hash, @tagName(rule.action));
+        hashU64(&hash, @intFromBool(rule.inherited));
     }
     hashU64(&hash, grants.len);
     for (grants) |grant| {
@@ -2593,6 +2599,17 @@ test "hostGeneration hashes every authority input, frames slices, and includes p
     var diff_rule_act = base_rules;
     diff_rule_act[0].action = .deny;
     try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_act }, &base_grants, base_state, &base_view));
+    var diff_rule_inherited = base_rules;
+    diff_rule_inherited[0].inherited = true;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_inherited }, &base_grants, base_state, &base_view));
+    var flat_pair = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast(".env"), .action = .deny },
+        .{ .permission = @constCast("edit"), .pattern = @constCast("*"), .action = .ask },
+    };
+    var split_pair = flat_pair;
+    split_pair[1].inherited = true;
+    try std.testing.expect(hostGeneration(&base_tools, &base_integrations, .{ .rules = &flat_pair }, &base_grants, base_state, &base_view) !=
+        hostGeneration(&base_tools, &base_integrations, .{ .rules = &split_pair }, &base_grants, base_state, &base_view));
 
     var diff_grant_tool = base_grants;
     diff_grant_tool[0].tool_name = @constCast("read_file");
@@ -2994,4 +3011,50 @@ test "authorityGeneration hashes every effective child authority field and track
         try decideToolAuthority(alloc, changed_id_live.view(), "/workspace", "mcp_srv_act", "", .none),
     );
     try std.testing.expect(grant_allow_live.generation != changed_id_live.generation);
+}
+
+fn finishLiveModeAllocator(saved: std.heap.SafeAllocator) void {
+    const leaks = std.testing.allocator_instance.deinit();
+    std.testing.allocator_instance = saved;
+    if (leaks != 0) std.debug.panic("liveMode test allocator leaked {d} allocation(s)", .{leaks});
+}
+
+test "liveMode returns its memory to the backing allocator while the caller's arena stays alive" {
+    var live_bytes = testing_allocator.LiveBytes{ .child = std.heap.page_allocator };
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = std.heap.SafeAllocator.init(live_bytes.allocator(), .{ .bucket_size_log2 = 8, .stack_trace_frames = 0 });
+    defer finishLiveModeAllocator(saved);
+
+    const alloc = std.testing.allocator;
+    var turn_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer turn_arena_state.deinit();
+    const turn_arena = turn_arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "work"), .permission_mode = .auto, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    for (0..12) |index| {
+        var id_buf: [32]u8 = undefined;
+        try registry.appendOneOff(alloc, try std.mem.print(&id_buf, "filler-child-{d}", .{index}), work);
+    }
+    try registry.appendOneOff(alloc, "worker-child", work);
+    try store.save(alloc, registry);
+
+    var host: LiveHost = .{ .parent_mode = .yolo };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+    defer cache.deinit();
+    var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
+
+    var warm_arena_state = std.heap.ArenaAllocator.init(alloc);
+    _ = try resolver.liveMode(warm_arena_state.allocator(), "worker-child", null);
+    warm_arena_state.deinit();
+    const before = live_bytes.live;
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.liveMode(turn_arena, "worker-child", null));
+    try std.testing.expectEqual(before, live_bytes.live);
+    try std.testing.expectEqual(@as(usize, 0), turn_arena_state.queryCapacity());
 }

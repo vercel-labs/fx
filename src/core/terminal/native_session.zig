@@ -286,6 +286,8 @@ const WorkTracker = struct {
     }
 };
 
+pub const PartialWrite = if (isSupported() and !@import("build_options").libfx_kernel) struct { written: u32 = 0, total: u32 = 0 } else struct {};
+
 pub fn isSupported() bool {
     return isSupportedForOs(builtin.target.os.tag);
 }
@@ -761,6 +763,7 @@ const UnsupportedRegistry = struct {
         self: *UnsupportedRegistry,
         request: contracts.ActionRequest,
         _: *const std.atomic.Value(bool),
+        _: *PartialWrite,
     ) Allocator.Error!contracts.OwnedResult {
         return contracts.OwnedResult.init(
             self.alloc,
@@ -979,12 +982,13 @@ const SupportedRegistry = struct {
         self: *SupportedRegistry,
         request: contracts.ActionRequest,
         cancelled: *const std.atomic.Value(bool),
+        partial_write: *PartialWrite,
     ) Allocator.Error!contracts.OwnedResult {
         return switch (request) {
             .start => |value| self.start(value, cancelled),
             .read => |value| self.read(value),
             .screen => |value| self.screen(value),
-            .write => |value| self.write(value, cancelled),
+            .write => |value| self.write(value, cancelled, partial_write),
             .wait => |value| self.wait(value, cancelled),
             .inspect => |value| self.inspect(value),
             .list => |value| self.list(value),
@@ -1273,10 +1277,11 @@ const SupportedRegistry = struct {
         self: *SupportedRegistry,
         request: contracts.WriteRequest,
         cancelled: *const std.atomic.Value(bool),
+        partial_write: *PartialWrite,
     ) Allocator.Error!contracts.OwnedResult {
         if (self.find(request.session_id)) |reference| {
             defer self.releaseReference(reference.index, reference.session);
-            return writeAction(reference.session, request, cancelled) catch |err| {
+            return writeAction(reference.session, request, cancelled, partial_write) catch |err| {
                 return self.actionError(.write, request.session_id, err);
             };
         }
@@ -3890,6 +3895,7 @@ fn writeAction(
     session: *Session,
     request: contracts.WriteRequest,
     cancelled: *const std.atomic.Value(bool),
+    partial_write: *PartialWrite,
 ) !contracts.OwnedResult {
     const zio = io_mod.getIo();
     session.write_mutex.lockUncancelable(zio);
@@ -3957,7 +3963,12 @@ fn writeAction(
     session.mutex.unlock(zio);
     if (!running or master_fd == null) return error.InvalidLifecycle;
 
-    try writeAllFd(master_fd.?, encoded.items, true);
+    if (comptime @hasField(PartialWrite, "total")) {
+        if (try writeNonblocking(zio, std.Io.File{ .handle = master_fd.?, .flags = .{ .nonblocking = true } }, encoded.items)) |partial| {
+            partial_write.* = partial;
+            return contracts.OwnedResult.init(session.alloc, .{ .failure = .{ .action = .write, .code = .cancelled, .session_id = request.session_id, .retryable = true } }) catch return error.OutOfMemory;
+        }
+    } else try writeAllFd(master_fd.?, encoded.items, true);
 
     session.mutex.lockUncancelable(zio);
     defer session.mutex.unlock(zio);
@@ -4574,6 +4585,16 @@ fn receiveSocketExact(
         if (incoming.data.len == 0) return error.EndOfStream;
         offset += incoming.data.len;
     }
+}
+
+fn writeNonblocking(io: std.Io, file: anytype, bytes: []const u8) !?PartialWrite {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = file.writeStreaming(io, &.{}, &.{bytes[written..]}, 1) catch |err| if (err == error.WouldBlock) break else return err;
+        if (n == 0) break;
+        written += n;
+    } else return null;
+    return .{ .written = @intCast(written), .total = @intCast(bytes.len) };
 }
 
 fn writeAllFd(
@@ -6542,11 +6563,12 @@ test "durable release and exit wait survive resident session removal" {
         .host_identity = "test-host",
     };
     var cancelled = std.atomic.Value(bool).init(false);
+    var partial: PartialWrite = .{};
     var released = try registry.write(.{
         .session_id = "terminal-durable-fallback",
         .lease = .release,
         .authority = authority,
-    }, &cancelled);
+    }, &cancelled, &partial);
     defer released.deinit(alloc);
     switch (released.view()) {
         .success => |success| switch (success) {
@@ -8008,4 +8030,165 @@ test "only an on value fails the next terminal cancellation open" {
     try std.testing.expect(!cancellationOpenFails(""));
     try std.testing.expect(!cancellationOpenFails("false"));
     try std.testing.expect(cancellationOpenFails("1"));
+}
+
+const pty_partial_write_outcome_buffer_bytes: usize = 512;
+
+fn checkPtyPartialWriteScript(bytes: []const u8) !void {
+    if (comptime !@hasField(PartialWrite, "total")) return;
+    if (bytes.len == 0) return;
+    const payload_len: usize = @min(@as(usize, bytes[0]), 256);
+    const steps = bytes[1..];
+    var payload: [256]u8 = undefined;
+    for (0..payload_len) |i| payload[i] = @intCast((i * 37 + 13) & 0xff);
+    var sink: [256]u8 = undefined;
+    const Scripted = struct {
+        steps: []const u8,
+        sink: []u8,
+        pos: usize = 0,
+        written: usize = 0,
+        calls: usize = 0,
+        pub fn writeStreaming(self: *@This(), _: std.Io, header: []const u8, data: []const []const u8, splat: usize) !usize {
+            try std.testing.expectEqual(@as(usize, 0), header.len);
+            try std.testing.expectEqual(@as(usize, 1), data.len);
+            try std.testing.expectEqual(@as(usize, 1), splat);
+            const chunk = data[0];
+            self.calls += 1;
+            const step = if (self.pos < self.steps.len) blk: {
+                const v = self.steps[self.pos];
+                self.pos += 1;
+                break :blk v;
+            } else 0xfc;
+            switch (step & 0b11) {
+                0, 1 => {
+                    const n = @min(chunk.len, @as(usize, (step >> 2) + 1));
+                    @memcpy(self.sink[self.written .. self.written + n], chunk[0..n]);
+                    self.written += n;
+                    return n;
+                },
+                2 => return error.WouldBlock,
+                3 => return if ((step & 0x80) != 0) 0 else error.BrokenPipe,
+                else => unreachable,
+            }
+        }
+    };
+    var writer: Scripted = .{ .steps = steps, .sink = sink[0..payload_len] };
+    const outcome = writeNonblocking(std.testing.io, &writer, payload[0..payload_len]) catch |err| {
+        try std.testing.expectEqual(error.BrokenPipe, err);
+        try std.testing.expect(writer.written < payload_len);
+        try std.testing.expectEqualSlices(u8, payload[0..writer.written], sink[0..writer.written]);
+        try std.testing.expect(writer.calls <= payload_len + 1);
+        return;
+    };
+    try std.testing.expect(writer.calls <= payload_len + 1);
+    if (outcome) |partial| {
+        try std.testing.expectEqual(@as(u32, @intCast(payload_len)), partial.total);
+        try std.testing.expectEqual(@as(u32, @intCast(writer.written)), partial.written);
+        try std.testing.expect(partial.written < partial.total);
+        try std.testing.expectEqualSlices(u8, payload[0..writer.written], sink[0..writer.written]);
+    } else {
+        try std.testing.expectEqual(payload_len, writer.written);
+        try std.testing.expectEqualSlices(u8, payload[0..payload_len], sink[0..payload_len]);
+    }
+}
+
+test "writeNonblocking reports exact partial writes without waiting and avoids busy refusal" {
+    if (comptime !@hasField(PartialWrite, "total")) return;
+    try std.testing.expect(!(contracts.StructuredError{ .action = .write, .code = .cancelled, .retryable = true }).isBusyRefusal());
+    // Empty write, immediate WouldBlock, mid-stream WouldBlock, zero-byte stop, multi-chunk complete, and error.
+    try checkPtyPartialWriteScript(&.{0});
+    try checkPtyPartialWriteScript(&.{ 32, 0x02 });
+    try checkPtyPartialWriteScript(&.{ 32, (9 << 2) | 0, 0x02 });
+    try checkPtyPartialWriteScript(&.{ 32, (4 << 2) | 1, 0x83 });
+    try checkPtyPartialWriteScript(&.{ 10, (2 << 2) | 0, (2 << 2) | 1, (9 << 2) | 0 });
+    try checkPtyPartialWriteScript(&.{ 16, (3 << 2) | 0, 0x03 });
+}
+
+test "writeNonblocking fixed-seed deterministic fuzz preserves exact prefix and bounds calls" {
+    if (comptime !@hasField(PartialWrite, "total")) return;
+    var prng = std.Random.DefaultPrng.init(0x5eedb721);
+    const rand = prng.random();
+    var buf: [pty_partial_write_outcome_buffer_bytes]u8 = undefined;
+    for (0..2000) |_| {
+        const len = rand.intRangeAtMost(usize, 1, buf.len);
+        rand.bytes(buf[0..len]);
+        try checkPtyPartialWriteScript(buf[0..len]);
+    }
+}
+
+test "writeNonblocking on a full raw PTY reports exact bytes drained and completes on retry" {
+    if (comptime !isSupported() or !@hasField(PartialWrite, "total")) return;
+    const pty = try openPty();
+    defer closeFd(pty.master);
+    defer closeFd(pty.slave);
+    var termios = try io_mod.tcgetattr(pty.slave);
+    termios.lflag.ICANON = false;
+    termios.lflag.ECHO = false;
+    termios.lflag.ISIG = false;
+    try io_mod.tcsetattr(pty.slave, .NOW, termios);
+    const flags_rc = std.posix.system.fcntl(pty.slave, std.posix.F.GETFL, @as(usize, 0));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(flags_rc));
+    const nonblock = @as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK");
+    _ = std.posix.system.fcntl(pty.slave, std.posix.F.SETFL, @as(usize, @intCast(flags_rc)) | nonblock);
+
+    const payload_len: usize = if (builtin.target.os.tag == .macos) 4096 else 96 * 1024;
+    const payload = try std.testing.allocator.alloc(u8, payload_len);
+    defer std.testing.allocator.free(payload);
+    for (payload, 0..) |*b, i| b.* = 'a' + @as(u8, @intCast(i % 26));
+    const received = try std.testing.allocator.alloc(u8, payload_len);
+    defer std.testing.allocator.free(received);
+
+    const master_file: std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = true } };
+    var sent: usize = 0;
+    var drained: usize = 0;
+    var saw_partial = false;
+    var attempts: usize = 0;
+    while (sent < payload_len and attempts < 512) : (attempts += 1) {
+        if (try writeNonblocking(std.testing.io, master_file, payload[sent..])) |partial| {
+            try std.testing.expectEqual(@as(u32, @intCast(payload_len - sent)), partial.total);
+            try std.testing.expect(partial.written < partial.total);
+            sent += partial.written;
+            saw_partial = true;
+            while (drained < sent) {
+                const n = try readAvailableFd(pty.slave, received[drained..sent], 100);
+                if (n == 0) break;
+                drained += n;
+            }
+            try std.testing.expectEqual(sent, drained);
+        } else {
+            sent = payload_len;
+        }
+    }
+    while (drained < payload_len) {
+        const n = try readAvailableFd(pty.slave, received[drained..], 100);
+        if (n == 0) break;
+        drained += n;
+    }
+    try std.testing.expect(saw_partial);
+    try std.testing.expectEqual(payload_len, sent);
+    try std.testing.expectEqual(payload_len, drained);
+    try std.testing.expectEqualSlices(u8, payload, received);
+}
+
+test "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input" {
+    try std.testing.fuzz({}, fuzzPtyPartialWriteOutcome, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x00",
+            "\x20\x02",
+            "\x20\x24\x02",
+            "\x20\x11\x83",
+        }) ++ @import("fuzz_corpus").pty_partial_write_outcome.*),
+    });
+}
+
+test "every saved input of the pty_partial_write_outcome fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(
+        @import("fuzz_corpus").pty_partial_write_outcome,
+        pty_partial_write_outcome_buffer_bytes,
+    );
+}
+
+fn fuzzPtyPartialWriteOutcome(_: void, smith: *std.testing.Smith) !void {
+    var buf: [pty_partial_write_outcome_buffer_bytes]u8 = undefined;
+    try checkPtyPartialWriteScript(buf[0..smith.slice(&buf)]);
 }

@@ -1,6 +1,6 @@
 //! The Codex and Grok client versions fx reports to ChatGPT and Grok. Each
 //! release pins them, so fx never asks npm or x.ai for them and the update
-//! check stays its only background connection (RULES.md R4.7).
+//! check stays its only background connection (RULES.md H7).
 //! `scripts/check-provider-versions.sh` stops a stable release whose pins are
 //! behind the providers' current releases.
 const update_target = @import("../upgrade/update_target.zig");

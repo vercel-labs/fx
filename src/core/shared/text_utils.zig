@@ -366,35 +366,41 @@ pub fn suffixTerminalSafeByWidth(
 
     var start: usize = 0;
     while (start < encoded.len and width > max_width) {
-        const token_len = terminalSafeEncodedTokenLen(encoded[start..]);
-        const token = encoded[start .. start + token_len];
-        width -|= display_width.visibleWidth(token);
-        start += token_len;
+        const token = terminalSafeEncodedToken(encoded[start..]);
+        width -|= token.width;
+        start += token.len;
     }
     // The marks of the last character the cut leaves out would join what the
     // caller draws before the kept end, so they stay out too.
     return encoded[display_width.zeroWidthMarksEnd(encoded, start)..];
 }
 
-pub fn prefixTerminalSafeByWidth(
+pub noinline fn prefixTerminalSafeByWidth(
     encoded: []const u8,
     max_width: usize,
 ) []const u8 {
+    if (max_width == 0) return "";
     var width: usize = 0;
     var end: usize = 0;
     while (end < encoded.len) {
-        const token_len = terminalSafeEncodedTokenLen(encoded[end..]);
-        const token_end = @min(encoded.len, end + token_len);
-        const token = encoded[end..token_end];
-        const token_width = display_width.visibleWidth(token);
-        if (width + token_width > max_width) break;
-        width += token_width;
-        end = token_end;
+        const token = terminalSafeEncodedToken(encoded[end..]);
+        if (width +| token.width > max_width) break;
+        width += token.width;
+        end += token.len;
     }
     return encoded[0..end];
 }
 
-fn terminalSafeEncodedTokenLen(encoded: []const u8) usize {
+noinline fn terminalSafeEncodedToken(encoded: []const u8) struct { len: usize, width: usize } {
+    if (terminalSafeEscapeLen(encoded)) |esc_len| {
+        const tail = display_width.displayUnitAt(encoded, esc_len - 1);
+        return .{ .len = (esc_len - 1) + tail.byte_len, .width = (esc_len - 1) + tail.cell_width };
+    }
+    const unit = display_width.displayUnitAt(encoded, 0);
+    return .{ .len = unit.byte_len, .width = unit.cell_width };
+}
+
+fn terminalSafeEscapeLen(encoded: []const u8) ?usize {
     if (encoded.len >= 4 and
         encoded[0] == '\\' and
         encoded[1] == 'x' and
@@ -419,10 +425,19 @@ fn terminalSafeEncodedTokenLen(encoded: []const u8) usize {
             saw_hex = true;
         }
     }
-    return @min(
-        encoded.len,
-        std.unicode.utf8ByteSequenceLength(encoded[0]) catch 1,
-    );
+    return null;
+}
+
+/// Snaps `index` in valid-UTF-8 `encoded` out of any UTF-8 sequence or terminal-safe escape.
+pub fn terminalSafeBoundary(encoded: []const u8, index: usize, dir: enum { backward, forward }) usize {
+    const pos = if (dir == .backward) utf8BackwardBoundary(encoded, index) else utf8ForwardBoundary(encoded, index);
+    var i = pos -| 11;
+    while (i < pos) : (i += 1) {
+        if (terminalSafeEscapeLen(encoded[i..])) |esc_len| {
+            if (i + esc_len > pos) return if (dir == .backward) i else i + esc_len;
+        }
+    }
+    return pos;
 }
 
 pub fn encodeTerminalSafe(
@@ -489,6 +504,257 @@ pub fn encodeTerminalSafeInline(
         try flattened.append(alloc, byte);
     }
     return encodeTerminalSafe(alloc, flattened.items, max_encoded_bytes);
+}
+
+/// Like `encodeTerminalSafe`, except raw `\n`, `\r`, and `\t` stay literal so
+/// multi-line tool output remains readable while NUL, other C0 controls, ESC,
+/// DEL, C1 controls, non-printing/BIDI code points, and invalid UTF-8 still
+/// become the exact escapes `terminalSafeToken` writes (RULES S8, RULES A7).
+/// Caller owns `EncodedText.bytes`.
+pub fn encodeTerminalSafePreservingWhitespace(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    max_encoded_bytes: usize,
+) error{OutOfMemory}!EncodedText {
+    const marker = "...";
+    const marker_len = @min(marker.len, max_encoded_bytes);
+    const content_limit = max_encoded_bytes - marker_len;
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(alloc);
+
+    var marker_boundary: usize = 0;
+    var truncated = false;
+    var index: usize = 0;
+    while (index < raw.len) {
+        var token_buf: [12]u8 = undefined;
+        const token: TerminalSafeToken = switch (raw[index]) {
+            '\n', '\r', '\t' => .{ .source_len = 1, .bytes = raw[index .. index + 1] },
+            else => terminalSafeToken(raw, index, &token_buf),
+        };
+        const next_len = std.math.add(usize, bytes.items.len, token.bytes.len) catch {
+            truncated = true;
+            break;
+        };
+        if (next_len > max_encoded_bytes) {
+            truncated = true;
+            break;
+        }
+        try bytes.appendSlice(alloc, token.bytes);
+        index += token.source_len;
+        if (next_len <= content_limit) marker_boundary = next_len;
+    }
+    if (truncated) {
+        bytes.items.len = marker_boundary;
+        try bytes.appendSlice(alloc, marker[0..marker_len]);
+    }
+    return .{
+        .bytes = try bytes.toOwnedSlice(alloc),
+        .truncated = truncated,
+    };
+}
+
+test "encodeTerminalSafePreservingWhitespace preserves CR LF TAB while matching encodeTerminalSafe on controls and invalid UTF-8" {
+    const alloc = std.testing.allocator;
+    const raw = "line1\n\tcol\r\n\x00\x01\x1b[31m\x7f\xc2\x9b\u{061c}\u{202e}\u{feff}\u{e0041}\u{e0100}\xff\xc3caf\xc3\xa9";
+    var encoded = try encodeTerminalSafePreservingWhitespace(alloc, raw, std.math.maxInt(usize));
+    defer encoded.deinit(alloc);
+    try std.testing.expect(!encoded.truncated);
+    try std.testing.expectEqualStrings(
+        "line1\n\tcol\r\n\\x00\\x01\\x1b[31m\\x7f\\u{009b}\\u{061c}\\u{202e}\\u{feff}\\u{e0041}\\u{e0100}\\xff\\xc3caf\xc3\xa9",
+        encoded.bytes,
+    );
+
+    const no_ws = "\x00\x07\x1b]0;title\x07\x7f\xc2\x85\u{200b}\u{202e}\u{2066}\xff\xfeok";
+    var a = try encodeTerminalSafePreservingWhitespace(alloc, no_ws, std.math.maxInt(usize));
+    defer a.deinit(alloc);
+    var b = try encodeTerminalSafe(alloc, no_ws, std.math.maxInt(usize));
+    defer b.deinit(alloc);
+    try std.testing.expectEqualStrings(b.bytes, a.bytes);
+
+    var tight = try encodeTerminalSafePreservingWhitespace(alloc, "a\n\x1bb", 6);
+    defer tight.deinit(alloc);
+    try std.testing.expectEqualStrings("a\n...", tight.bytes);
+    try std.testing.expect(tight.truncated);
+
+    var exact = try encodeTerminalSafePreservingWhitespace(alloc, "a\n\x1b", 6);
+    defer exact.deinit(alloc);
+    try std.testing.expectEqualStrings("a\n\\x1b", exact.bytes);
+    try std.testing.expect(!exact.truncated);
+}
+
+test "terminalSafeBoundary snaps out of UTF-8 sequences and terminal-safe escapes" {
+    for ([_]usize{ 0, 1, 5 }) |i| {
+        try std.testing.expectEqual(@as(usize, 0), terminalSafeBoundary("", i, .backward));
+        try std.testing.expectEqual(@as(usize, 0), terminalSafeBoundary("", i, .forward));
+    }
+    try std.testing.expectEqual(@as(usize, 3), terminalSafeBoundary("abc", 99, .backward));
+    try std.testing.expectEqual(@as(usize, 3), terminalSafeBoundary("abc", 99, .forward));
+
+    const utf8 = "a\u{00e9}\u{2603}\u{1f600}z";
+    const utf8_expected = [_][2]usize{
+        .{ 0, 0 },   .{ 1, 1 },  .{ 1, 3 },   .{ 3, 3 },
+        .{ 3, 6 },   .{ 3, 6 },  .{ 6, 6 },   .{ 6, 10 },
+        .{ 6, 10 },  .{ 6, 10 }, .{ 10, 10 }, .{ 11, 11 },
+        .{ 11, 11 },
+    };
+    for (utf8_expected, 0..) |pair, i| {
+        try std.testing.expectEqual(pair[0], terminalSafeBoundary(utf8, i, .backward));
+        try std.testing.expectEqual(pair[1], terminalSafeBoundary(utf8, i, .forward));
+    }
+
+    for ([_]struct { text: []const u8, start: usize, end: usize }{
+        .{ .text = "a\\x1bb", .start = 1, .end = 5 },
+        .{ .text = "a\\u{202e}b", .start = 1, .end = 9 },
+        .{ .text = "a\\u{10ffff}b", .start = 1, .end = 11 },
+        .{ .text = "a\\u{12345678}b", .start = 1, .end = 13 },
+    }) |case| {
+        for (0..case.text.len + 1) |i| {
+            const exp_b = if (case.start < i and i < case.end) case.start else i;
+            const exp_f = if (case.start < i and i < case.end) case.end else i;
+            try std.testing.expectEqual(exp_b, terminalSafeBoundary(case.text, i, .backward));
+            try std.testing.expectEqual(exp_f, terminalSafeBoundary(case.text, i, .forward));
+        }
+    }
+
+    const adj = "\\x00\\x1b\\u{009b}\\u{e0041}";
+    const adj_spans = [_][2]usize{ .{ 0, 4 }, .{ 4, 8 }, .{ 8, 16 }, .{ 16, 25 } };
+    for (adj_spans) |sp| {
+        try std.testing.expectEqual(sp[0], terminalSafeBoundary(adj, sp[0], .backward));
+        try std.testing.expectEqual(sp[0], terminalSafeBoundary(adj, sp[0], .forward));
+        for (sp[0] + 1..sp[1]) |i| {
+            try std.testing.expectEqual(sp[0], terminalSafeBoundary(adj, i, .backward));
+            try std.testing.expectEqual(sp[1], terminalSafeBoundary(adj, i, .forward));
+        }
+    }
+
+    const double_slash = "\\\\x1b";
+    try std.testing.expectEqual(@as(usize, 0), terminalSafeBoundary(double_slash, 0, .backward));
+    try std.testing.expectEqual(@as(usize, 1), terminalSafeBoundary(double_slash, 1, .backward));
+    try std.testing.expectEqual(@as(usize, 1), terminalSafeBoundary(double_slash, 1, .forward));
+    for (2..5) |i| {
+        try std.testing.expectEqual(@as(usize, 1), terminalSafeBoundary(double_slash, i, .backward));
+        try std.testing.expectEqual(@as(usize, 5), terminalSafeBoundary(double_slash, i, .forward));
+    }
+
+    for ([_][]const u8{ "\\xZZ", "\\x1", "\\u{}", "\\u{12g4}", "\\u1234", "\\n", "\\u{123456789}" }) |non_esc| {
+        for (0..non_esc.len + 1) |i| {
+            try std.testing.expectEqual(i, terminalSafeBoundary(non_esc, i, .backward));
+            try std.testing.expectEqual(i, terminalSafeBoundary(non_esc, i, .forward));
+        }
+    }
+}
+
+test "terminalSafeBoundary fixed-seed property: idempotent, monotonic, and never splits escapes or UTF-8" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x9e3779b1);
+    const rng = prng.random();
+    const parts = [_][]const u8{
+        "a",          "0",           "\\",            "x",              "u",
+        "{",          "}",           "f",             "\\x00",          "\\x1b",
+        "\\xff",      "\\xZZ",       "\\u{0}",        "\\u{009b}",      "\\u{202e}",
+        "\\u{e0041}", "\\u{10ffff}", "\\u{12345678}", "\\u{123456789}", "\\u{}",
+        "\n",         "\t",          "\u{00e9}",      "\u{2603}",       "\u{1f600}",
+    };
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    for (0..300) |_| {
+        buf.clearRetainingCapacity();
+        const count = rng.intRangeAtMost(usize, 0, 24);
+        for (0..count) |_| try buf.appendSlice(alloc, parts[rng.uintLessThan(usize, parts.len)]);
+        const s = buf.items;
+        var prev_b: usize = 0;
+        var prev_f: usize = 0;
+        for (0..s.len + 3) |i| {
+            const clamped = @min(i, s.len);
+            const b = terminalSafeBoundary(s, i, .backward);
+            const f = terminalSafeBoundary(s, i, .forward);
+            try std.testing.expect(b <= clamped and clamped <= f and f <= s.len);
+            if (i > 0) {
+                try std.testing.expect(b >= prev_b);
+                try std.testing.expect(f >= prev_f);
+            }
+            prev_b = b;
+            prev_f = f;
+            try std.testing.expectEqual(b, terminalSafeBoundary(s, b, .backward));
+            try std.testing.expectEqual(b, terminalSafeBoundary(s, b, .forward));
+            try std.testing.expectEqual(f, terminalSafeBoundary(s, f, .backward));
+            try std.testing.expectEqual(f, terminalSafeBoundary(s, f, .forward));
+            for ([_]usize{ b, f }) |pos| {
+                if (pos < s.len) try std.testing.expect((s[pos] & 0b1100_0000) != 0b1000_0000);
+                var k: usize = 0;
+                while (k < s.len) : (k += 1) {
+                    if (terminalSafeEscapeLen(s[k..])) |esc_len| {
+                        try std.testing.expect(!(k < pos and pos < k + esc_len));
+                    }
+                }
+            }
+        }
+    }
+}
+
+const terminal_safe_whitespace_fuzz_bytes = 600;
+
+test "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    try std.testing.fuzz({}, fuzzEncodeTerminalSafeWhitespace, .{
+        .corpus = &(fuzz_seed.slicesThen(.{
+            "",
+            "a\nb\tc\r\n\x00\x1b\xff",
+            "\xc2\x9b\u{202e}\u{e0041}\u{e0100}",
+        }, &.{
+            &.{.{ .int = 0 }},
+            &.{.{ .int = 5 }},
+            &.{.{ .int = terminal_safe_whitespace_fuzz_bytes * 2 }},
+        }) ++ @import("fuzz_corpus").encode_terminal_safe_whitespace.*),
+    });
+}
+
+test "every saved input of the encode_terminal_safe_whitespace fuzz target is a valid slice followed by a read bound" {
+    const fuzz_seed = @import("fuzz_seed");
+    const saved = @import("fuzz_corpus").encode_terminal_safe_whitespace;
+    try fuzz_seed.expectSavedSlicesWithin(saved, terminal_safe_whitespace_fuzz_bytes);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzEncodeTerminalSafeWhitespace, saved);
+}
+
+fn fuzzEncodeTerminalSafeWhitespace(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [terminal_safe_whitespace_fuzz_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input_buffer));
+    const raw = input_buffer[0..len];
+    const max_bytes: usize = @intCast(smith.valueRangeAtMost(u16, 0, terminal_safe_whitespace_fuzz_bytes * 2));
+
+    var encoded = try encodeTerminalSafePreservingWhitespace(std.testing.allocator, raw, max_bytes);
+    defer encoded.deinit(std.testing.allocator);
+
+    try std.testing.expect(encoded.bytes.len <= max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(encoded.bytes));
+    var index: usize = 0;
+    while (index < encoded.bytes.len) {
+        switch (encoded.bytes[index]) {
+            '\n', '\r', '\t' => {
+                index += 1;
+                continue;
+            },
+            else => {},
+        }
+        var token_buf: [12]u8 = undefined;
+        const token = terminalSafeToken(encoded.bytes, index, &token_buf);
+        try std.testing.expectEqual(token.source_len, token.bytes.len);
+        try std.testing.expect(std.mem.eql(u8, encoded.bytes[index .. index + token.source_len], token.bytes));
+        index += token.source_len;
+    }
+
+    if (std.mem.findAny(u8, raw, "\n\r\t") == null) {
+        var baseline = try encodeTerminalSafe(std.testing.allocator, raw, max_bytes);
+        defer baseline.deinit(std.testing.allocator);
+        try std.testing.expectEqual(baseline.truncated, encoded.truncated);
+        try std.testing.expectEqualStrings(baseline.bytes, encoded.bytes);
+    }
+
+    var twice = try encodeTerminalSafePreservingWhitespace(std.testing.allocator, encoded.bytes, max_bytes);
+    defer twice.deinit(std.testing.allocator);
+    try std.testing.expect(!twice.truncated);
+    try std.testing.expectEqualStrings(encoded.bytes, twice.bytes);
 }
 
 /// `raw` as a `{f}` format argument, written with the visible escapes
@@ -945,6 +1211,37 @@ pub fn clippedLabel(buf: []u8, text: []const u8, max_len: usize) []const u8 {
         return buf[0 .. keep + 3];
     }
     return buf[0..keep];
+}
+
+/// Encodes `raw` with `encodeTerminalSafe` to at most `max_bytes` bytes (scanning
+/// `O(@min(raw.len, max_bytes))`) and clips the result to at most `max_cols`
+/// display columns with "...", never splitting a terminal-safe escape or display
+/// unit. The caller owns the returned slice and must free it with `alloc`.
+pub noinline fn encodeTerminalSafeLabel(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    max_bytes: usize,
+    max_cols: usize,
+) error{OutOfMemory}![]u8 {
+    if (max_bytes == 0 or max_cols == 0) return alloc.dupe(u8, "");
+    var encoded = try encodeTerminalSafe(alloc, raw, max_bytes);
+    errdefer encoded.deinit(alloc);
+    if (display_width.visibleWidth(encoded.bytes) <= max_cols) return encoded.bytes;
+    const out = if (max_cols <= 3)
+        try alloc.dupe(u8, prefixTerminalSafeByWidth(encoded.bytes, max_cols))
+    else blk: {
+        const source = if (encoded.truncated and encoded.bytes.len >= 3 and std.mem.endsWith(u8, encoded.bytes, "..."))
+            encoded.bytes[0 .. encoded.bytes.len - 3]
+        else
+            encoded.bytes;
+        const prefix = prefixTerminalSafeByWidth(source, max_cols - 3);
+        break :blk if (prefix.len == 0 or display_width.visibleWidth(prefix) == 0)
+            try alloc.dupe(u8, prefixTerminalSafeByWidth(source, max_cols))
+        else
+            try std.mem.concat(alloc, u8, &.{ prefix, "..." });
+    };
+    encoded.deinit(alloc);
+    return out;
 }
 
 /// The bytes of the whole characters at the start of `text` that fit in
@@ -3882,7 +4179,7 @@ pub fn hostHoldsKey(host: []const u8) bool {
 /// key-bearing segment starting at byte 0 or immediately after a common
 /// delimiter (`.`, `-`, `_`, `:`, `/`, `=`, `?`, `&`, `,`, or whitespace).
 /// Reuses `hasSecretTokenCutShort` and `hostHoldsKey` so token shapes live in
-/// one place (R1.8, R4.8).
+/// one place (RULES A4, RULES S3).
 pub fn textHoldsDelimitedKey(value: []const u8) bool {
     if (value.len == 0) return false;
     if (hasSecretTokenCutShort(value)) return true;
@@ -3927,7 +4224,7 @@ fn copyRedacted(out: []u8) []const u8 {
 /// Sanitizes an edge/request ID header (such as `x-vercel-id`) for `/trace`
 /// using a strict printable-ASCII token allowlist (`[A-Za-z0-9:._-]`, at most
 /// 4096 bytes) and checking the full value for embedded secrets *before*
-/// truncating to `out.len` (R1.8, R4.8). Any whitespace, ASCII/C1 control
+/// truncating to `out.len` (RULES A4, RULES S3). Any whitespace, ASCII/C1 control
 /// byte, ANSI escape, non-ASCII byte (including `U+00A0` and `U+200B`),
 /// punctuation outside `:._-`, or secret-shaped value fails closed to
 /// `[redacted]`.
@@ -4045,7 +4342,7 @@ pub fn hasSecretTokenCutShort(text: []const u8) bool {
 /// own, with no key in front: an AWS access key ID, an API key with a known
 /// prefix, a Slack, GitHub, Vercel, or Google token, or a `Bearer ` token. It uses the
 /// matchers and prefix lists that `findSecretSpan` uses, so the token shapes
-/// live in one place (R1.8).
+/// live in one place (RULES A4).
 fn hasSecretToken(text: []const u8) bool {
     for (0..text.len) |start| {
         if (matchesAwsAccessKey(text, start) != null) return true;
@@ -4083,7 +4380,7 @@ const TokenShape = struct {
 };
 
 /// Every key and token `matchesInlineKey` finds by its start, the one list of
-/// them (R1.8). Each rule keeps ordinary words that share the start unmasked.
+/// them (RULES A4). Each rule keeps ordinary words that share the start unmasked.
 const inline_token_shapes = [_]TokenShape{
     .{ .prefix = "sk-", .body = .undotted, .min_bytes = 16 },
     .{ .prefix = "sk_live_", .body = .undotted, .min_bytes = 16 },
@@ -5706,7 +6003,7 @@ fn beforeQuoteEscape(text: []const u8, start: usize, end: usize) usize {
 }
 
 /// Whether `key`, the name before an `=`, names a secret value: the one key
-/// rule that `maskSecrets` and `url_reader` share (R1.8). Compared in any
+/// rule that `maskSecrets` and `url_reader` share (RULES A4). Compared in any
 /// case: the key is one of `secret_key_names`, or holds one of
 /// `secret_key_parts`.
 pub fn isSecretKey(key: []const u8) bool {
@@ -5960,7 +6257,7 @@ fn spelledCharEndingAt(text: []const u8, end: usize) ?SpelledChar {
     return null;
 }
 
-/// The most hex digits a braced spelling holds, as `terminalSafeEncodedTokenLen` reads one.
+/// The most hex digits a braced spelling holds, as `terminalSafeEscapeLen` reads one.
 const max_braced_hex_digits = 8;
 
 /// The character that `digits` stand for, or null when one is not a hex
@@ -6248,7 +6545,7 @@ test "maskSecrets masks a whole key of every shape that more token bytes follow"
     const arena = arena_state.allocator();
     const keys = [_][]const u8{
         "vck_" ++ repeat("Fk0", 18) ++ "ab",
-        "vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG",
+        "vca_" ++ repeat("Fk0_Fk1-", 7),
         "AIzaSyD-fake0fake1fake2fake3fake4fake56",
         "ya29.a0AfB_fakeAccessToken0123456789abcdefghijklmnop",
         "1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz",
@@ -6288,7 +6585,7 @@ test "maskSecrets masks Vercel and Google tokens in their real formats, and keep
         // A Vercel token is its start and 56 letters and digits; some
         // scanners also let its body hold `_` and `-`.
         .{ .input = "key vck_" ++ repeat("Ab3", 18) ++ "Xy ok", .masked = "key [redacted] ok" },
-        .{ .input = "key vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG ok", .masked = "key [redacted] ok" },
+        .{ .input = "key vca_" ++ repeat("Fk0_Fk1-", 7) ++ " ok", .masked = "key [redacted] ok" },
         // A Google API key is `AIza` and 35 bytes.
         .{ .input = "load AIzaSyD-fake0fake1fake2fake3fake4fake56 now", .masked = "load [redacted] now" },
         // A shorter run with a capital or a digit is part of a key, as a
@@ -9768,6 +10065,119 @@ test "prefixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {
         "😀/x",
         prefixTerminalSafeByWidth("😀/xyz", 4),
     );
+    try std.testing.expectEqualStrings("", prefixTerminalSafeByWidth("\u{0301}ab", 0));
+    try std.testing.expectEqualStrings("", prefixTerminalSafeByWidth("1\u{fe0f}\u{20e3}", 1));
+    try std.testing.expectEqualStrings("a", prefixTerminalSafeByWidth("a\u{2600}\u{fe0f}b", 2));
+}
+
+fn encodeTerminalSafeLabelForSweep(alloc: std.mem.Allocator, raw: []const u8, max_bytes: usize, max_cols: usize) !void {
+    const out = try encodeTerminalSafeLabel(alloc, raw, max_bytes, max_cols);
+    alloc.free(out);
+}
+
+const terminal_safe_label_fuzz_bytes = 600;
+
+test "encodeTerminalSafeLabel enforces byte, width, grapheme, escape, and OOM invariants" {
+    const alloc = std.testing.allocator;
+    const Case = struct { raw: []const u8, max_bytes: usize, max_cols: usize, want: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = "\u{0301}ab", .max_bytes = 4, .max_cols = 1, .want = "\u{0301}a" },
+        .{ .raw = repeat("\u{2764}\u{fe0f}", 9) ++ repeat("a", 110), .max_bytes = 160, .max_cols = 120, .want = repeat("\u{2764}\u{fe0f}", 9) ++ repeat("a", 99) ++ "..." },
+        .{ .raw = repeat("\u{2764}\u{fe0f}", 4), .max_bytes = 24, .max_cols = 7, .want = repeat("\u{2764}\u{fe0f}", 2) ++ "..." },
+        .{ .raw = "1\u{fe0f}\u{20e3}", .max_bytes = 10, .max_cols = 1, .want = "" },
+        .{ .raw = "\u{2600}\u{fe0f}", .max_bytes = 10, .max_cols = 1, .want = "" },
+        .{ .raw = "\u{2600}\u{fe0f}", .max_bytes = 10, .max_cols = 2, .want = "\u{2600}\u{fe0f}" },
+        .{ .raw = repeat("a", 116) ++ "\u{2600}\u{fe0f}xyz", .max_bytes = 160, .max_cols = 120, .want = repeat("a", 116) ++ "..." },
+        .{ .raw = "\u{1f1fa}\u{1f1f8}", .max_bytes = 16, .max_cols = 1, .want = "" },
+        .{ .raw = "\u{1f1fa}\u{1f1f8}", .max_bytes = 16, .max_cols = 2, .want = "\u{1f1fa}\u{1f1f8}" },
+        .{ .raw = "\u{0301}\u{754c}abc", .max_bytes = 20, .max_cols = 4, .want = "\u{0301}\u{754c}ab" },
+        .{ .raw = "\x11\u{fe0f}\u{20e3}", .max_bytes = 20, .max_cols = 4, .want = "" },
+        .{ .raw = repeat("a", 115) ++ "\x1b[31m", .max_bytes = 160, .max_cols = 120, .want = repeat("a", 115) ++ "..." },
+        .{ .raw = "a" ++ repeat("\u{0301}", 10_000), .max_bytes = 160, .max_cols = 120, .want = "a" ++ repeat("\u{0301}", 78) ++ "..." },
+        .{ .raw = repeat("\u{200b}", 10_000), .max_bytes = 160, .max_cols = 120, .want = repeat("\\u{200b}", 14) ++ "..." },
+        .{ .raw = repeat("\u{754c}", 61), .max_bytes = 160, .max_cols = 120, .want = repeat("\u{754c}", 52) ++ "..." },
+        .{ .raw = repeat("\u{1f600}", 61), .max_bytes = 160, .max_cols = 120, .want = repeat("\u{1f600}", 39) ++ "..." },
+    };
+    for (cases) |case| {
+        const out = try encodeTerminalSafeLabel(alloc, case.raw, case.max_bytes, case.max_cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+        try std.testing.expect(out.len <= case.max_bytes);
+        try std.testing.expect(display_width.visibleWidth(out) <= case.max_cols);
+        try std.testing.expect(isTerminalSafe(out));
+    }
+
+    for (0..4) |max_bytes| {
+        for (0..4) |max_cols| {
+            for ([_][]const u8{ "", "abcdef", "\u{0301}ab", "\x1b[31m", "\u{754c}\u{754c}" }) |raw| {
+                const out = try encodeTerminalSafeLabel(alloc, raw, max_bytes, max_cols);
+                defer alloc.free(out);
+                try std.testing.expect(out.len <= max_bytes);
+                try std.testing.expect(display_width.visibleWidth(out) <= max_cols);
+                try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+                try std.testing.expect(isTerminalSafe(out));
+                if (max_bytes == 0 or max_cols == 0) try std.testing.expectEqualStrings("", out);
+            }
+        }
+    }
+
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, encodeTerminalSafeLabelForSweep, .{ "short", 160, 120 });
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, encodeTerminalSafeLabelForSweep, .{ repeat("a", 200), 160, 120 });
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, encodeTerminalSafeLabelForSweep, .{ "abcdef", 10, 3 });
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, encodeTerminalSafeLabelForSweep, .{ "\u{0301}\u{754c}abc", 20, 4 });
+}
+
+test "terminal_safe_label: encodeTerminalSafeLabel stays bounded, valid UTF-8, terminal-safe, and idempotent on fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    try std.testing.fuzz({}, fuzzEncodeTerminalSafeLabel, .{
+        .corpus = &(fuzz_seed.slicesThen(.{
+            "",
+            "\u{0301}ab",
+            "\u{2764}\u{fe0f}\u{2764}\u{fe0f}\u{2764}\u{fe0f}\u{2764}\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "\x11\u{fe0f}\u{20e3}",
+            "\u{0301}\u{754c}abc",
+            "a\x1b[31m\xc2\x9b\u{202e}\u{200b}\xff",
+        }, &.{
+            &.{ .{ .int = 0 }, .{ .int = 0 } },
+            &.{ .{ .int = 4 }, .{ .int = 1 } },
+            &.{ .{ .int = 20 }, .{ .int = 4 } },
+            &.{ .{ .int = 160 }, .{ .int = 120 } },
+        }) ++ @import("fuzz_corpus").terminal_safe_label.*),
+    });
+}
+
+test "every saved input of the terminal_safe_label fuzz target is a valid slice followed by bounds" {
+    const fuzz_seed = @import("fuzz_seed");
+    const saved = @import("fuzz_corpus").terminal_safe_label;
+    try fuzz_seed.expectSavedSlicesWithin(saved, terminal_safe_label_fuzz_bytes);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzEncodeTerminalSafeLabel, saved);
+}
+
+fn fuzzEncodeTerminalSafeLabel(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [terminal_safe_label_fuzz_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input_buffer));
+    const raw = input_buffer[0..len];
+    const max_bytes: usize = @intCast(smith.valueRangeAtMost(u16, 0, terminal_safe_label_fuzz_bytes * 2));
+    const max_cols: usize = @intCast(smith.valueRangeAtMost(u16, 0, terminal_safe_label_fuzz_bytes * 2));
+
+    const out = try encodeTerminalSafeLabel(std.testing.allocator, raw, max_bytes, max_cols);
+    defer std.testing.allocator.free(out);
+
+    try std.testing.expect(out.len <= max_bytes);
+    try std.testing.expect(display_width.visibleWidth(out) <= max_cols);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    try std.testing.expect(isTerminalSafe(out));
+    if (std.mem.find(u8, raw, "...") == null) {
+        try std.testing.expect(!std.mem.endsWith(u8, out, "......"));
+    }
+    if (max_bytes > 0 and max_cols > 0 and isTerminalSafe(raw) and raw.len <= max_bytes and display_width.visibleWidth(raw) <= max_cols) {
+        try std.testing.expectEqualStrings(raw, out);
+    }
+
+    const twice = try encodeTerminalSafeLabel(std.testing.allocator, out, max_bytes, max_cols);
+    defer std.testing.allocator.free(twice);
+    try std.testing.expectEqualStrings(out, twice);
 }
 
 test "utf8PrefixByBytes keeps complete codepoints" {

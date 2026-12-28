@@ -83,4 +83,9 @@ CommitRebase rebase-mutant-flow-only AnchorEntriesExist
 CommitRebase rebase-mutant-no-order AnchorInOrder
 IncrementalTranscript simulate-ideal simulate $sim
 IncrementalTranscript simulate-nonideal simulate $sim
+ViewportRules shell-rules -
+ViewportRules mutant-ignores-queued ShownMatchesFull
+ViewportRules mutant-only-new-queued ShownMatchesFull
+ViewportRules mutant-note-first-diff ShownMatchesFull
+ViewportRules mutant-hidden-marks-count ShownMatchesFull
 EOT

@@ -3285,10 +3285,10 @@ fn processStatusRow(
     cols: u16,
 ) ![]u8 {
     const full = switch (presentation) {
-        .exit_code => |code| try alloc.print("│ exit code {d}", .{code}),
-        .signal => |signal| try alloc.print("│ signal {d}", .{signal}),
-        .timed_out => try alloc.dupe(u8, "│ timed out"),
-        .output_capture_failed => try alloc.dupe(u8, "│ output capture failed"),
+        .exit_code => |code| try alloc.print("│ Exit code {d}", .{code}),
+        .signal => |signal| try alloc.print("│ Signal {d}", .{signal}),
+        .timed_out => try alloc.dupe(u8, "│ Timed out"),
+        .output_capture_failed => try alloc.dupe(u8, "│ Output capture failed"),
     };
     defer alloc.free(full);
     return alloc.dupe(u8, display_width.prefixByWidthIgnoringAnsi(full, cols));
@@ -3328,7 +3328,7 @@ pub fn renderFullDetailCommandOutputRecord(
 }
 
 /// `renderFullDetailCommandOutputRecord` that polls `checkpoint` while it
-/// wraps, so a pending key stops a long record (R2.1).
+/// wraps, so a pending key stops a long record (RULES H3).
 pub fn renderFullDetailCommandOutputRecordInterruptible(
     alloc: Allocator,
     styles: Styles,
@@ -3352,7 +3352,7 @@ pub fn renderFullDetailCommandRowsInterruptible(
     first_row_has_word: bool,
 ) ![]u8 {
     // The record counts as work even when it is empty, which its wrap does
-    // not count, so thousands of empty lines still poll (R2.1).
+    // not count, so thousands of empty lines still poll (RULES H3).
     try build_checkpoint.tick(checkpoint);
     const wrapped = try assistant_wrap.wrapLiteralToolOutputFromRowInterruptible(alloc, text, cols, checkpoint, first_row_has_word);
     defer alloc.free(wrapped);
@@ -3742,7 +3742,7 @@ test "compact process row consumes payload budget before final hint" {
     try std.testing.expect(std.mem.find(u8, projection.bytes.items, "│ line-4") != null);
     try std.testing.expect(std.mem.find(u8, projection.bytes.items, "│ line-5") == null);
     const final = projection.bytesForEntry(6).?;
-    const status_index = std.mem.find(u8, final, "│ exit code 7") orelse
+    const status_index = std.mem.find(u8, final, "│ Exit code 7") orelse
         return error.TestExpectedStatus;
     const hint_index = std.mem.find(u8, final, "│ … 2 lines more") orelse
         return error.TestExpectedHint;
@@ -3755,8 +3755,8 @@ test "compact process row names timeout and output capture causes" {
         presentation: types.CommandProcessPresentation,
         expected: []const u8,
     }{
-        .{ .presentation = .timed_out, .expected = "│ timed out" },
-        .{ .presentation = .output_capture_failed, .expected = "│ output capture failed" },
+        .{ .presentation = .timed_out, .expected = "│ Timed out" },
+        .{ .presentation = .output_capture_failed, .expected = "│ Output capture failed" },
     };
     for (cases) |case| {
         const row = try processStatusRow(alloc, case.presentation, 80);

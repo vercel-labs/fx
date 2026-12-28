@@ -34,7 +34,7 @@ export type Family = {
   /** The block key of a part fx sends back, or null for any other part. */
   blockKey: (part: any) => string | null;
   /** A recorded compaction reply whose block carries `key`. */
-  compactionReply: (key: string) => string;
+  compactionReply: (key: string, content?: string) => string;
 };
 
 function frames(sse: string): any[] {
@@ -44,6 +44,7 @@ function frames(sse: string): any[] {
 const anthropicSse = readFileSync(join(FIXTURES, "anthropic-compaction.sse"), "utf8");
 const openaiSse = readFileSync(join(FIXTURES, "openai-compaction.sse"), "utf8");
 const anthropicSignature: string = frames(anthropicSse).find((frame) => frame.type === "text-start")!.providerMetadata.anthropic.signature;
+const anthropicText: string = frames(anthropicSse).find((frame) => frame.type === "text-delta")!.delta;
 const openaiBlock = frames(openaiSse).find((frame) => frame.kind === "openai.compaction")!.providerMetadata.openai;
 
 export const FAMILIES: Record<FamilyName, Family> = {
@@ -52,14 +53,17 @@ export const FAMILIES: Record<FamilyName, Family> = {
     model: "anthropic/claude-fable-5.2",
     signed: (signature) => ({ anthropic: { signature } }),
     blockKey: (part) => (part?.type === "text" && part?.providerOptions?.anthropic?.type === "compaction" ? part.providerOptions.anthropic.signature ?? null : null),
-    compactionReply: (key) => anthropicSse.split(anthropicSignature).join(key),
+    compactionReply: (key, content) => {
+      const signed = anthropicSse.split(anthropicSignature).join(key);
+      return content === undefined ? signed : signed.split(JSON.stringify(anthropicText)).join(JSON.stringify(content));
+    },
   },
   openai: {
     name: "openai",
     model: "openai/gpt-6.1-sol",
     signed: (signature) => ({ openai: { reasoningEncryptedContent: signature } }),
     blockKey: (part) => (part?.type === "custom" && part?.kind === "openai.compaction" ? part.providerOptions?.openai?.itemId ?? null : null),
-    compactionReply: (key) => openaiSse.split(openaiBlock.itemId).join(key).split(openaiBlock.encryptedContent).join(`sealed-${key}`),
+    compactionReply: (key, content) => openaiSse.split(openaiBlock.itemId).join(key).split(JSON.stringify(openaiBlock.encryptedContent)).join(JSON.stringify(content ?? `sealed-${key}`)),
   },
 };
 
@@ -177,7 +181,7 @@ function contextOverflow(): Response {
 }
 
 export type CompactionReply =
-  | { kind: "block" }
+  | { kind: "block"; content?: string }
   | { kind: "status"; status: number }
   | { kind: "no_block" }
   | { kind: "answer" }
@@ -349,7 +353,7 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
           // instructions that stay in front of it.
           blocks.set(key, { family: family.name, covers: canonical(family, body.prompt).slice(leadingSystem(body.prompt)) });
           request.block = key;
-          return new Response(family.compactionReply(key), { headers: { "content-type": "text/event-stream" } });
+          return new Response(family.compactionReply(key, answer.content), { headers: { "content-type": "text/event-stream" } });
         }
         case "status":
           return new Response(JSON.stringify({ error: { type: "overloaded_error", message: "Overloaded" } }), { status: answer.status, headers: { "content-type": "application/json" } });

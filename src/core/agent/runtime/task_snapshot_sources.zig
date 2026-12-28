@@ -64,7 +64,7 @@ pub const Feed = struct {
 };
 
 /// Traces a report the board refused as a host's mistake, by its kind and
-/// outcome only, never its text (R3.8, R4.8).
+/// outcome only, never its text (RULES D9, RULES S3).
 fn noted(what: []const u8, outcome: task_snapshot.Outcome) task_snapshot.Outcome {
     if (outcome == .foreign or outcome == .invalid) {
         debug_trace.logf("task_snapshot", "report refused what={s} outcome={t}", .{ what, outcome });

@@ -1404,7 +1404,7 @@ describe("modern MCP stdio compatibility", () => {
         const saved = JSON.parse(readFileSync(configPath, "utf8")).mcp.literal;
         expect({ command: saved.command, args: saved.args })
           .toEqual({ command: process.execPath, args: [LEGACY_FIXTURE, packageArg] });
-        expect(await tui.captureFullScrollback()).not.toContain("no matching files");
+        expect(await tui.captureFullScrollback()).not.toContain("No matching files");
         await tui.sendText("/mcp");
         await tui.waitForText(/literal +ready · 1 tool +profile/, 15_000);
         expect(gateway.requests).toHaveLength(0);
@@ -3778,19 +3778,32 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
   // so only those names say which tool it is.
   async function childCallStatus(root: FixtureRoot, surface: "fx ask" | "TUI"): Promise<string> {
     let status = "";
+    let statusPolls = 0;
+    const maxTuiStatusPolls = 50;
     const alias = aliasOf("my_srv", "echo");
     const activeGateway = startDynamicFakeGateway(async (body) => {
       // The parent's own history holds the child's task, so its turns are
       // told apart first.
       if (body.includes('"toolCallId":"main_stop"')) return fakeGatewayFinalText("STATUS_PARENT_DONE");
-      if (body.includes('"toolCallId":"main_status"')) {
-        status ||= toolResultText(body, "main_status");
+      if (statusPolls > 0 && body.includes(`"toolCallId":"main_status_${statusPolls}"`)) {
+        status = toolResultText(body, `main_status_${statusPolls}`);
+        // In the TUI, the child's worker sends tools/call before the main loop
+        // drains its earlier search events and child_call's authoritative_started
+        // event into host.noteChildCall, so an early status poll can still show
+        // the first call (searching) or the gap after it instead of the second
+        // (stalled) call.
+        const secondCallDrained = status.includes(", in ") && status.includes(", 2 tool calls");
+        if (surface === "TUI" && !secondCallDrained && statusPolls < maxTuiStatusPolls) {
+          statusPolls += 1;
+          return fakeGatewayToolCall(`main_status_${statusPolls}`, "subagent", { request: { action: "status" } });
+        }
         return fakeGatewayToolCall("main_stop", "subagent", { request: { action: "stop", agent: "worker" } });
       }
       if (body.includes('"toolCallId":"create_child"')) {
         // Status once the child's call reached the server, which never answers it.
         await waitForCondition(() => existsSync(root.wireLogPath) && readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/call"), 15_000);
-        return fakeGatewayToolCall("main_status", "subagent", { request: { action: "status" } });
+        statusPolls = 1;
+        return fakeGatewayToolCall("main_status_1", "subagent", { request: { action: "status" } });
       }
       if (body.includes('"toolCallId":"child_call"')) return fakeGatewayFinalText("STATUS_CHILD_DONE");
       if (body.includes('"toolCallId":"child_search"')) {

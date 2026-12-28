@@ -245,7 +245,7 @@ const fetch = async (_url, init = {}) => {
   if (prompt.includes("workspace abort")) return toolCall("workspace-abort", "hold-command");
   if (prompt.includes("workspace invalid boundaries")) {
     return shellToolCalls([
-      { id: "workspace-oversized", input: { action: "run", command: "x".repeat(65_537) } },
+      { id: "workspace-oversized", input: { action: "run", command: Array.from({ length: 257 }, (_, i) => `${i.toString(36).padStart(7, "0")}${"x".repeat(249)}`).join("").slice(0, 65_537) } },
       { id: "workspace-profile", input: { action: "run", command: "must-not-run", profile: "clean" } },
       { id: "workspace-durable", input: { action: "wait", session_id: "must-not-run" } },
       { id: "workspace-unknown", input: { action: "run", command: "must-not-run", unexpected: true } },

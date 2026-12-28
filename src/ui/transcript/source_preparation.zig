@@ -450,6 +450,7 @@ pub const TranscriptPreparationSource = struct {
     welcome_cut_line: ?usize,
     welcome_boundary: ?transcript_blocks.LeadingWelcomeBoundary,
     cols: u16,
+    collapse_tool_calls: bool = false,
     recorded_entries_authoritative: bool = false,
     cache_origin_untrimmed: bool = false,
     hard_line_starts: []usize = &.{},
@@ -589,6 +590,7 @@ pub const TranscriptPreparationSource = struct {
             .welcome_cut_line = self.welcome_cut_line,
             .welcome_boundary = self.welcome_boundary,
             .cols = self.cols,
+            .collapse_tool_calls = self.collapse_tool_calls,
             .recorded_entries_authoritative = self.recorded_entries_authoritative,
             .cache_origin_untrimmed = self.cache_origin_untrimmed,
             .hard_line_starts = hard_line_starts,
@@ -1198,9 +1200,12 @@ pub fn renderCompactTranscriptBytesFromResumedPrefix(
         .floors = floors,
         .covered = covered,
         .count = entries.len,
+        .kept = memo.ids.items.len,
         .boundary = boundary,
         .focus = null,
         .kept_focus = if (covered > 0) memo.focus else null,
+        .queued = queuedCalls(self),
+        .kept_queued = if (covered > 0) memo.queued else null,
         .appended_output_only = false,
     });
     const from = switch (plan) {
@@ -1441,6 +1446,7 @@ fn prepareFullTranscriptViewportSourceInterruptible(
         .welcome_cut_line = null,
         .welcome_boundary = null,
         .cols = self.layout.cols,
+        .collapse_tool_calls = collapseToolCalls(self),
     };
 }
 
@@ -1843,6 +1849,7 @@ fn prepareTranscriptSourceInternal(
         .welcome_cut_line = welcome_cut_line,
         .welcome_boundary = welcome_boundary,
         .cols = self.layout.cols,
+        .collapse_tool_calls = collapseToolCalls(self),
         .recorded_entries_authoritative = rendered_from_entries,
         .cache_origin_untrimmed = cache_origin_untrimmed,
         .finality = finality,
@@ -2297,6 +2304,7 @@ fn takeProjectionOmittingEntryFromMemo(
     const key = projectionKey(self);
     const covered = memo.covered(alloc, key, entries);
     const focus = entryIndex(entries, focused_entry_id);
+    const queued = queuedCalls(self);
     var floors = source.currentFloors();
     floors.merge(self.notebook.derived.currentFloors());
     floors.note(omitted_idx);
@@ -2304,9 +2312,12 @@ fn takeProjectionOmittingEntryFromMemo(
         .floors = floors,
         .covered = covered,
         .count = entries.len,
+        .kept = memo.ids.items.len,
         .boundary = frozen_prefix.boundary(entries),
         .focus = focus,
         .kept_focus = if (covered > 0) memo.focus else null,
+        .queued = queued,
+        .kept_queued = if (covered > 0) memo.queued else null,
         .appended_output_only = false,
     });
     const from = switch (plan) {
@@ -2347,7 +2358,9 @@ fn takeProjectionOmittingEntryFromMemo(
     applyOverrides(&suffix, start, memo.overrides.items, overrides_start);
     applyOverrides(&suffix, start, overrides.items, entries.len);
     var taken: TakenProjection = .{ .own = try memo.borrowBefore(alloc, start, &suffix) };
+    errdefer taken.deinit(alloc);
     std.mem.swap(std.ArrayList(derived.Override), &taken.own_overrides, &overrides);
+    if (projection_oracle) try checkProjectionAgainstFull(self, alloc, focused_entry_id, omitted_entry_id, taken.actions());
     return taken;
 }
 
@@ -2359,9 +2372,7 @@ fn takeProjection(
 ) !TakenProjection {
     var taken = try takeProjectionFromMemo(self, alloc, focused_entry_id, checkpoint);
     errdefer taken.deinit(alloc);
-    if (projection_oracle and taken.full_overrides == null) {
-        try checkProjectionAgainstFull(self, alloc, focused_entry_id, taken.actions());
-    }
+    if (projection_oracle and taken.full_overrides == null) try checkProjectionAgainstFull(self, alloc, focused_entry_id, null, taken.actions());
     return taken;
 }
 
@@ -2384,17 +2395,21 @@ fn takeProjectionFromMemo(
     const key = projectionKey(self);
     const covered = memo.covered(alloc, key, entries);
     const focus = entryIndex(entries, focused_entry_id);
+    const queued = queuedCalls(self);
     var floors = source.currentFloors();
     floors.merge(self.notebook.derived.currentFloors());
     const plan = derived.plan(.{
         .floors = floors,
         .covered = covered,
         .count = entries.len,
+        .kept = memo.ids.items.len,
         .boundary = frozen_prefix.boundary(entries),
         .focus = focus,
         .kept_focus = if (covered > 0) memo.focus else null,
+        .queued = queued,
+        .kept_queued = if (covered > 0) memo.queued else null,
         // A shadow never writes its source's memo, so it projects instead.
-        .appended_output_only = !shadow and covered <= entries.len and onlyCommandOutput(entries[covered..]),
+        .appended_output_only = !shadow and memo.ids.items.len <= entries.len and covered <= entries.len and onlyCommandOutput(entries[covered..]),
     });
     const from = switch (plan) {
         .reuse => return .{ .kept = memo },
@@ -2445,7 +2460,7 @@ fn takeProjectionFromMemo(
     // refresh (`derived.Memo.refreshOverridesFrom`).
     noteAppliedOverrides(&suffix, start, self.notebook.derived.memo.overrides.items, overrides_start);
     noteAppliedOverrides(&suffix, start, overrides.items, entries.len);
-    try self.notebook.derived.memo.replaceFrom(alloc, key, start, overrides_start, entries, &suffix, &overrides, focus);
+    try self.notebook.derived.memo.replaceFrom(alloc, key, start, overrides_start, entries, &suffix, &overrides, focus, queued);
     self.notebook.derived.settle();
     return .{ .kept = &self.notebook.derived.memo };
 }
@@ -2514,9 +2529,26 @@ pub fn liveToolRows(self: anytype) ?u16 {
     return @min(capacity, self.layout.content_bottom);
 }
 
+fn queuedCalls(self: anytype) ?derived.Queued {
+    const rows = liveToolRows(self) orelse return null;
+    const entries = self.notebook.entries.items;
+    var first: ?usize = null;
+    for (self.notebook.tool_details.items) |detail| {
+        if (!tool_group_projection.isPendingRequest(&detail)) continue;
+        const index = entryIndex(entries, detail.entry_id) orelse continue;
+        if (first == null or index < first.?) first = index;
+    }
+    return .{ .first = first orelse return null, .rows = rows };
+}
+
 fn projectionStyle(self: anytype) tool_group_projection.SummaryStyle {
+    const Shell = @TypeOf(self.*);
     return .{
         .live_rows = liveToolRows(self),
+        .running_stage = if (comptime @hasField(Shell, "collapsed_running_stage"))
+            if (collapseToolCalls(self)) self.collapsed_running_stage else .none
+        else
+            .none,
         .marker_style = user_message_card.promptMarkerStyle(),
         .text_style = ui_render.statusline_style,
         .reset_style = "\x1b[0m",
@@ -2530,7 +2562,9 @@ fn projectionKey(self: anytype) derived.Key {
     var hasher = std.hash.Wyhash.init(0);
     std.hash.autoHashStrat(&hasher, self.command_output_render.styles, .Deep);
     std.hash.autoHashStrat(&hasher, shared_theme.current(), .Deep);
-    std.hash.autoHashStrat(&hasher, projectionStyle(self), .Deep);
+    var key_style = projectionStyle(self);
+    key_style.live_rows = null;
+    std.hash.autoHashStrat(&hasher, key_style, .Deep);
     std.hash.autoHash(&hasher, user_message_card.stylesGeneration());
     for ([_][]const u8{ ui_render.reset_style, ui_render.diff_added_marker_style, ui_render.diff_removed_marker_style }) |style| {
         hasher.update(style);
@@ -2750,6 +2784,7 @@ fn checkProjectionAgainstFull(
     self: anytype,
     alloc: Allocator,
     focused_entry_id: ?u32,
+    omitted_entry_id: ?u32,
     actions: []const transcript_blocks.EntryRenderAction,
 ) !void {
     const builds = projection_builds_for_test;
@@ -2765,7 +2800,10 @@ fn checkProjectionAgainstFull(
     const oracle_alloc = oracleAllocator(alloc);
     var overrides = try buildCommandOutputOverrides(self, oracle_alloc);
     defer overrides.deinit(oracle_alloc);
-    var full = try buildCompactTranscriptProjection(self, oracle_alloc, &overrides, focused_entry_id);
+    var full = if (omitted_entry_id) |id|
+        try buildCompactTranscriptProjectionOmittingInterruptible(self, oracle_alloc, &overrides, focused_entry_id, id, null)
+    else
+        try buildCompactTranscriptProjection(self, oracle_alloc, &overrides, focused_entry_id);
     defer full.deinit(oracle_alloc);
     const expected = full.entry_actions.items;
     const first_difference = for (expected, 0..) |action, index| {

@@ -224,7 +224,7 @@ pub const NetworkCall = struct {
     }
 
     /// Keeps only the hostname portion of `value`, stripping any scheme,
-    /// userinfo credentials, path, query, fragment, or port (R4.8).
+    /// userinfo credentials, path, query, fragment, or port (RULES S3).
     pub fn setHost(self: *NetworkCall, value: []const u8) void {
         const clean = hostnameOnly(value);
         const safe = if (text_utils.textHoldsDelimitedKey(clean)) "[redacted]" else clean;
@@ -254,7 +254,7 @@ pub const NetworkCall = struct {
     /// Validates an `x-vercel-id` header against the strict printable-ASCII
     /// allowlist (`[A-Za-z0-9:._-]`) and checks the full value for embedded
     /// secrets *before* truncating to `max_x_vercel_id_len`, failing closed to
-    /// `[redacted]` (`text_utils.sanitizeHeaderForTrace`, R4.8).
+    /// `[redacted]` (`text_utils.sanitizeHeaderForTrace`, RULES S3).
     pub fn setXVercelId(self: *NetworkCall, value: []const u8) void {
         self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
     }

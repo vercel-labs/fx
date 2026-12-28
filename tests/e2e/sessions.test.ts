@@ -46,6 +46,7 @@ import {
   droppedPath,
   shellQuote,
   answeredToolRun,
+  nonRepeatingText,
   ProcessToolFailed,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
@@ -889,16 +890,15 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     expect(first.output).toBe("V2_FIRST_ANSWER");
     const id: string = first.session_id;
     expect(id.length).toBeGreaterThan(0);
-    // The first turn saves the toolbox menu it sent (D103), the rules its
-    // instructions hold (D93), and the runtime context it captured (D94)
-    // right after its user message, checkpoints recovery before the model
-    // call and clears it after the call completes, alongside the model call
-    // (D96).
+    // The first turn saves the rules its instructions hold (D93) and the
+    // runtime context it captured (D94) right after its user message (an empty
+    // catalog omits `item:toolbox_menu`, D103), checkpoints recovery before the
+    // model call and clears it after the call completes, alongside the model
+    // call (D96).
     expect(shape(logLines(fixture.home, id))).toEqual([
       "session_created",
       "turn_started",
       "item:user",
-      "item:toolbox_menu",
       "item:sent_rules",
       "item:runtime_context",
       "item:recovery",
@@ -930,7 +930,7 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     expect(kinds.filter((kind) => kind === "turn_committed").length).toBe(3);
     // The resumed turns send the saved copies and save none of their own.
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:runtime_context").length).toBe(1);
-    expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:toolbox_menu").length).toBe(1);
+    expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:toolbox_menu").length).toBe(0);
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:sent_rules").length).toBe(1);
     expectNoV1Sessions(fixture);
   } finally {
@@ -939,7 +939,7 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
   }
 }, TIMEOUT * 3);
 
-test("fx session fork refuses a session with lines of a newer format after its last turn, as fx ask --resume does, and leaves it as it was (R3.5)", async () => {
+test("fx session fork refuses a session with lines of a newer format after its last turn, as fx ask --resume does, and leaves it as it was (RULES H2)", async () => {
   const fixture = createFixture("fx-newer-fork-");
   const gateway = startFakeGateway([fakeGatewayFinalText("NEWER_FIRST_ANSWER")]);
   const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: env(fixture, gateway), timeoutMs: TIMEOUT });
@@ -1128,7 +1128,7 @@ test("a session whose subagent role cannot be checked is listed and never cached
   }
 }, TIMEOUT * 3);
 
-test("a listing with a held index lock answers within one wait (D107, R2.3)", async () => {
+test("a listing with a held index lock answers within one wait (D107, RULES D10)", async () => {
   const fixture = createFixture("fx-v2-index-lock-");
   const gateway = startFakeGateway([
     fakeGatewayFinalText("LOCK_ONE"),
@@ -1188,7 +1188,7 @@ test("a listing with a held index lock answers within one wait (D107, R2.3)", as
   }
 }, TIMEOUT * 3);
 
-test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals the index once it can write (D107, R3.1)", async () => {
+test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals the index once it can write (D107, RULES S6)", async () => {
   const fixture = createFixture("fx-v2-index-readonly-");
   const gateway = startFakeGateway([fakeGatewayFinalText("READONLY_ANSWER")]);
   const store = storeRoot(fixture.home);
@@ -1602,7 +1602,8 @@ test("a long command output is kept as one read-only blob, and the model pages i
     // blob's raw frames: the matching line comes back as the model sees it.
     const afterRead = gateway.requests.findLast((request: any) => request.body.includes("replay-read-1"))!.body;
     expect(afterRead).toContain("<command_output_query handle=");
-    expect(afterRead).toContain("150001\\\\x0a");
+    expect(afterRead).toContain("150001\\n\\n[/stdout]\\n");
+    expect(afterRead).not.toContain("150001\\\\x0a");
     expectWholeLog(fixture, id);
     expectNoV1Sessions(fixture);
   } finally {
@@ -1953,7 +1954,7 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
 
 test("a blob that went missing stops resume as damage, not as a missing session", async () => {
   const fixture = createFixture("fx-v2-lost-blob-");
-  const big = "LOST_BLOB_START " + "blob-body ".repeat(30_000) + "LOST_BLOB_END";
+  const big = "LOST_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 1, "blob-body ") + "LOST_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big)]);
   try {
     const created = await ask(fixture, gateway, ["Answer at great length."]);
@@ -3158,7 +3159,7 @@ test("a whole session with turn lines and no message lists at its created time (
   }
 }, TIMEOUT * 2);
 
-test("a session at the largest turn number refuses a new turn and never writes one fx cannot read (R3.1)", async () => {
+test("a session at the largest turn number refuses a new turn and never writes one fx cannot read (RULES S6)", async () => {
   const fixture = createFixture("fx-v2-turn-top-");
   const gateway = replyToLatest([["First ask.", "First answer."], ["Next ask.", "Next answer."]]);
   try {
@@ -6013,7 +6014,7 @@ test("fx ask: main's stop refuses a subagent's approval request, and nothing run
 test("fx ask: main's approve is refused when main's own review holds the action", async () => {
   const fixture = createFixture("fx-v2-subagent-approval-caution-");
   // The same subagent as the approve test, but main's own safety review holds
-  // the child's command, so approve must refuse it (RULES.md R4.2, R4.3).
+  // the child's command, so approve must refuse it (RULES.md S1, RULES S7).
   const profileDir = join(fixture.home, ".fx", "agents", "asker");
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
@@ -7714,9 +7715,10 @@ test("[dev-experiment:child_cooperation] fx session current reads the session a 
   }
 }, TIMEOUT * 3);
 
-test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
+test("in auto mode fx session current and fx session last both get a safety review", async () => {
   // With experimental.child_cooperation off, `current` is a session id like
-  // any other, so the read gets the review that `fx session last` gets.
+  // any other; in either state it is outside the direct read-only commands, so
+  // both calls go to automatic review.
   for (const experiment of process.env.FX_E2E_BUILD_CHANNEL === "dev" ? [true, false] : [false]) {
     const fixture = createFixture("fx-v2-current-auto-");
     if (experiment) enableChildCooperation(fixture);
@@ -7738,7 +7740,7 @@ test("in auto mode fx session current runs with no safety review, and fx session
       if (experiment) expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
       else expect(JSON.parse(read!).kind).not.toBe("session_detail");
       const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
-      expect({ experiment, reviewed: reviewed.some((body: string) => body.includes("fx session current")) }).toEqual({ experiment, reviewed: !experiment });
+      expect({ experiment, reviewed: reviewed.some((body: string) => body.includes("fx session current")) }).toEqual({ experiment, reviewed: true });
       expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
     } finally {
       gateway.stop();
@@ -8566,7 +8568,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
 
 test("doctor reports a session whose blob went missing, and recover copies the turns before it", async () => {
   const fixture = createFixture("fx-v2-lost-blob-recover-");
-  const big = "RECOVER_BLOB_START " + "blob-body ".repeat(30_000) + "RECOVER_BLOB_END";
+  const big = "RECOVER_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 2, "blob-body ") + "RECOVER_BLOB_END";
   const gateway = startFakeGateway([
     fakeGatewayFinalText("RECOVER_TURN_ONE"),
     fakeGatewayFinalText(big),
@@ -8612,7 +8614,7 @@ test("doctor reports a session whose blob went missing, and recover copies the t
 
 test("plain doctor only checks that each blob is there, --deep reads it, and the time limit is reported", async () => {
   const fixture = createFixture("fx-v2-doctor-deep-");
-  const big = "DEEP_BLOB_START " + "blob-body ".repeat(30_000) + "DEEP_BLOB_END";
+  const big = "DEEP_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 3, "blob-body ") + "DEEP_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big), fakeGatewayFinalText("DEEP_TURN_TWO")]);
   try {
     const id = JSON.parse((await ask(fixture, gateway, ["Deep question one."])).stdout).session_id;
@@ -8658,7 +8660,7 @@ test("plain doctor only checks that each blob is there, --deep reads it, and the
 
 test("fx ask keeps a piece over 256 KB as a blob, and resume sends it whole", async () => {
   const fixture = createFixture("fx-v2-blob-");
-  const big = "BLOB_PIECE_START " + "blob-body ".repeat(30_000) + "BLOB_PIECE_END";
+  const big = "BLOB_PIECE_START " + nonRepeatingText("blob-body ".length * 30_000, 4, "blob-body ") + "BLOB_PIECE_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big), fakeGatewayFinalText("AFTER_BLOB_RESUME")]);
   try {
     const created = await ask(fixture, gateway, ["Answer at great length."]);
@@ -9336,7 +9338,7 @@ test.skipIf(fileModesIgnored)("ACP refuses a damaged or read-only session and le
 
 test.skipIf(!tmuxAvailable())("the app and ACP refuse a session whose blob went missing as damaged, not missing", async () => {
   const fixture = createFixture("fx-v2-lost-blob-hosts-");
-  const big = "HOST_BLOB_START " + "blob-body ".repeat(30_000) + "HOST_BLOB_END";
+  const big = "HOST_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 5, "blob-body ") + "HOST_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big)]);
   let client: AcpRpc | undefined;
   try {
@@ -9866,7 +9868,7 @@ const GRID_SAYS: Record<"damaged" | "denied" | "busy" | "full", Record<GridHost,
 };
 
 /// A first reply over the blob limit, so every base session has a blob.
-const GRID_BIG = `GRID_BIG_START ${"grid-body ".repeat(30_000)}GRID_BIG_END`;
+const GRID_BIG = `GRID_BIG_START ${nonRepeatingText("grid-body ".length * 30_000, 6, "grid-body ")}GRID_BIG_END`;
 
 /// One saved home per exit and host, made once and copied into every case.
 /// The first turn is always `fx ask`'s; the app's `-c` continues only a

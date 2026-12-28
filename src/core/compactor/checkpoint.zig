@@ -555,7 +555,7 @@ pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Alloca
     if (turn.number > 0) try text.print(alloc, "Turn {d}\n", .{turn.number});
     for (turn.users, 0..) |user, index| {
         // Another agent's message that opened the turn is never shown as
-        // the user's, in payloads saved before this too (R3.5).
+        // the user's, in payloads saved before this too (RULES H2).
         if (index == 0) if (agentOpener(user)) |kind| {
             try appendLabel(alloc, text, kind, turn.number);
             try text.print(alloc, ", not the user's words:\n{s}\n\n", .{user});

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const collections = @import("../core/shared/collections.zig");
 const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
@@ -10,6 +11,7 @@ const model_capabilities = @import("../core/config/model_capabilities.zig");
 const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const types = @import("../core/shared/types.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 pub const ChatRole = types.ChatRole;
 pub const ChatMessage = types.ChatMessage;
@@ -390,32 +392,44 @@ fn buildGatewayRequestBodyValidated(
     try out.writer.writeAll("{\"prompt\":[");
     var i: usize = 0;
     if (options.single_system_message) i = try writeJoinedLeadingSystem(alloc, &out.writer, messages);
+    var wrote_prompt = i > 0;
     while (i < messages.len) {
         const message = messages[i];
         if (budget) |active| try active.check();
-        if (i > 0) try out.writer.writeByte(',');
         // Each turn decided its update once, from saved data, so every
         // request prints it the same way; a value the model does not list is
         // left out, as the turn-start decision leaves it out
         // (`model_capabilities.EffortUpdates.sends`).
         if (options.effort_updates) |*updates| if (message.effort_update) |*update| {
             if (updates.sends(update.*)) {
+                if (wrote_prompt) try out.writer.writeByte(',');
                 try writeEffortUpdate(&out.writer, update);
-                try out.writer.writeByte(',');
+                wrote_prompt = true;
             }
         };
         if (message.role == .assistant) if (message.provider_replay) |replay| {
             const results = tool_result_prefix(messages[i + 1 ..]);
-            try writeReplayMessages(std.heap.c_allocator, &out.writer, message, replay, results, &ids, budget);
-            i += 1 + results.len;
-            continue;
+            if (!options.tool_history_as_text or (message.tool_calls.len == 0 and results.len == 0)) {
+                const scratch = if (builtin.is_test) alloc else std.heap.c_allocator;
+                const text_openai = vercel_model_policy.openAITextMetadataForSend(replay.source.model, options);
+                try writeReplayMessages(scratch, &out.writer, message, replay, results, &ids, budget, text_openai, &wrote_prompt);
+                i += 1 + results.len;
+                continue;
+            }
         };
+        if (message.role == .assistant and (message.content == null or message.content.?.len == 0) and message.tool_calls.len == 0) {
+            if (message.replay_fallback) |text| if (text.len > 0) try writeReplayFallback(&out.writer, text, &wrote_prompt);
+            i += 1;
+            continue;
+        }
+        if (wrote_prompt) try out.writer.writeByte(',');
         if (message.role == .tool) {
             const results = tool_result_prefix(messages[i..]);
             if (options.tool_history_as_text)
                 try writeToolResultsAsText(alloc, &out.writer, results, budget)
             else
                 try write_tool_result_group(alloc, &out.writer, results, budget, &ids);
+            wrote_prompt = true;
             i += results.len;
             if (budget) |active| try active.check();
             continue;
@@ -444,6 +458,7 @@ fn buildGatewayRequestBodyValidated(
             // on provider defaults send none. A context note never carries one.
             if ((options.prompt_caching or options.explicit_prefix_caching) and !message.context_note) options.cache_markers else .none,
         );
+        wrote_prompt = true;
         if (budget) |active| try active.check();
         i += 1;
     }
@@ -462,10 +477,10 @@ fn buildGatewayRequestBodyValidated(
         try fmt_rt.print(&out.writer, ",\"maxOutputTokens\":{d}", .{sent});
     }
 
-    if (options.reasoning) |*reasoning| {
+    if (options.reasoning) |*reasoning| if (reasoning.gatewayValue()) |value| {
         try out.writer.writeAll(",\"reasoning\":");
-        try text_utils.writeJsonCompact(reasoning.label(), &out.writer);
-    }
+        try text_utils.writeJsonCompact(value, &out.writer);
+    };
     try writeProviderOptions(&out.writer, options);
 
     try out.writer.writeByte('}');
@@ -548,6 +563,7 @@ fn validatePendingToolReviewMessages(
 
 fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.ResolvedProviderOptions) !void {
     const routing = options.provider_order.len > 0;
+    const target = vercel_model_policy.gatewayProviderTarget(options);
     if (options.ultrafast and options.provider_strict and routing) {
         var allows_openai = false;
         for (options.provider_order) |provider| {
@@ -576,12 +592,12 @@ fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.Reso
             try writer.writeAll("\"caching\":\"auto\"");
             needs_comma = true;
         }
-        if (options.ultrafast) {
+        if (target == .only_openai) {
             if (needs_comma) try writer.writeByte(',');
             try writer.writeAll("\"only\":[\"openai\"]");
         } else if (routing) {
             if (needs_comma) try writer.writeByte(',');
-            try writer.writeAll(if (options.provider_strict) "\"only\":[" else "\"order\":[");
+            try writer.writeAll(if (target == .unrestricted) "\"order\":[" else "\"only\":[");
             for (options.provider_order, 0..) |slug, index| {
                 if (index > 0) try writer.writeByte(',');
                 try text_utils.writeJsonCompact(slug, writer);
@@ -1114,16 +1130,78 @@ fn writeToolCallPart(writer: *std.Io.Writer, call: ToolCall, metadata: ?std.json
     try text_utils.writeJsonCompact(call.name, writer);
     try writer.writeAll(",\"input\":");
     try writer.writeAll(call.arguments_json);
-    try writeReplayMetadata(writer, metadata);
+    try writeReplayMetadata(writer, metadata, .tool_call, .keep);
     try writer.writeByte('}');
 }
 
-fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value) !void {
+pub const ReplayPartKind = enum { text, reasoning, tool_call, custom };
+
+fn keepsMetadataField(kind: ReplayPartKind, text_openai: vercel_model_policy.OpenAITextMetadata, namespace: []const u8, key: []const u8) bool {
+    if (kind != .text or text_openai != .strip or !std.mem.eql(u8, namespace, "openai")) return true;
+    return !std.mem.eql(u8, key, "itemId") and !std.mem.eql(u8, key, "phase");
+}
+
+fn validateReplayMetadata(raw: std.json.Value) error{InvalidProviderState}!void {
+    if (raw != .object) return error.InvalidProviderState;
+    for (raw.object.values()) |options| if (options != .object) return error.InvalidProviderState;
+}
+
+pub fn hasReplayMetadata(raw: std.json.Value, kind: ReplayPartKind, text_openai: vercel_model_policy.OpenAITextMetadata) error{InvalidProviderState}!bool {
+    try validateReplayMetadata(raw);
+    var namespaces = raw.object.iterator();
+    while (namespaces.next()) |ns| {
+        if (std.mem.eql(u8, ns.key_ptr.*, "gateway")) continue;
+        for (ns.value_ptr.object.keys()) |key| if (keepsMetadataField(kind, text_openai, ns.key_ptr.*, key)) return true;
+    }
+    return false;
+}
+
+fn writeReplayMetadataValue(writer: *std.Io.Writer, raw: std.json.Value, kind: ReplayPartKind, text_openai: vercel_model_policy.OpenAITextMetadata) !bool {
+    if (!try hasReplayMetadata(raw, kind, text_openai)) return false;
+    try writer.writeByte('{');
+    var wrote_ns = false;
+    var namespaces = raw.object.iterator();
+    while (namespaces.next()) |ns| {
+        const ns_key = ns.key_ptr.*;
+        if (std.mem.eql(u8, ns_key, "gateway")) continue;
+        var wrote_field = false;
+        var fields = ns.value_ptr.object.iterator();
+        while (fields.next()) |field| {
+            if (!keepsMetadataField(kind, text_openai, ns_key, field.key_ptr.*)) continue;
+            if (!wrote_field) {
+                if (wrote_ns) try writer.writeByte(',');
+                try text_utils.writeJsonCompact(ns_key, writer);
+                try writer.writeAll(":{");
+                wrote_ns = true;
+                wrote_field = true;
+            } else try writer.writeByte(',');
+            try text_utils.writeJsonCompact(field.key_ptr.*, writer);
+            try writer.writeByte(':');
+            try text_utils.writeJsonCompact(field.value_ptr.*, writer);
+        }
+        if (wrote_field) try writer.writeByte('}');
+    }
+    try writer.writeByte('}');
+    return true;
+}
+
+/// Returns caller-owned compact JSON for kept metadata, or null when empty.
+pub fn sanitizeReplayMetadata(alloc: std.mem.Allocator, raw: std.json.Value, kind: ReplayPartKind, text_openai: vercel_model_policy.OpenAITextMetadata) !?[]u8 {
+    if (!try hasReplayMetadata(raw, kind, text_openai)) return null;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    _ = writeReplayMetadataValue(&out.writer, raw, kind, text_openai) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+    return try out.toOwnedSlice();
+}
+
+fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value, kind: ReplayPartKind, text_openai: vercel_model_policy.OpenAITextMetadata) !void {
     const value = metadata orelse return;
-    if (value != .object) return error.InvalidProviderState;
-    for (value.object.values()) |options| if (options != .object) return error.InvalidProviderState;
+    if (!try hasReplayMetadata(value, kind, text_openai)) return;
     try writer.writeAll(",\"providerOptions\":");
-    try text_utils.writeJsonCompact(value, writer);
+    _ = try writeReplayMetadataValue(writer, value, kind, text_openai);
 }
 
 /// Split at the last search, not the first text. The reply keeps any
@@ -1205,7 +1283,14 @@ pub fn selectReplayParts(
         if (kind != .string) return error.InvalidProviderState;
         // A custom part is a whole provider item, such as a compaction
         // block, and goes wherever its message goes.
-        const keep = if (std.mem.eql(u8, kind.string, "custom")) true else if (std.mem.eql(u8, kind.string, "text")) include_text else if (std.mem.eql(u8, kind.string, "reasoning")) include_reasoning else if (std.mem.eql(u8, kind.string, "tool-call")) blk: {
+        const keep = if (std.mem.eql(u8, kind.string, "custom")) blk: {
+            const metadata = part.object.get("providerOptions") orelse break :blk true;
+            if (!try hasReplayMetadata(metadata, .custom, .keep)) {
+                changed = true;
+                break :blk false;
+            }
+            break :blk true;
+        } else if (std.mem.eql(u8, kind.string, "text")) include_text else if (std.mem.eql(u8, kind.string, "reasoning")) include_reasoning else if (std.mem.eql(u8, kind.string, "tool-call")) blk: {
             const id = part.object.get("toolCallId") orelse return error.InvalidProviderState;
             if (id != .string) return error.InvalidProviderState;
             break :blk findToolCallIndex(calls, id.string) != null;
@@ -1252,7 +1337,7 @@ test "split provider completion retains metadata with each canonical assistant u
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "test" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"reason\"},{\"type\":\"tool-call\",\"toolCallId\":\"call\",\"providerOptions\":{\"vertex\":{\"thoughtSignature\":\"signed\"}}},{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"openai\":{\"itemId\":\"text\"}}}]" };
+    const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "openai/gpt-5.5" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"reason\"},{\"type\":\"tool-call\",\"toolCallId\":\"call\",\"providerOptions\":{\"vertex\":{\"thoughtSignature\":\"signed\"}}},{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"openai\":{\"itemId\":\"text\"}}}]" };
     const calls = [_]ToolCall{.{ .id = "call", .name = "search", .arguments_json = "{}", .provenance = .provider_executed }};
     const messages = [_]ChatMessage{
         .{ .role = .assistant, .tool_calls = &calls, .provider_replay = try selectReplayParts(alloc, replay, &calls, false, true) },
@@ -1372,6 +1457,7 @@ test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
         .corpus = &(@import("fuzz_seed").slices(.{
             "[{\"type\":\"text\",\"offset\":0,\"length\":12,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]",
             "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"type\":\"compaction\",\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]",
+            "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"gateway\":{\"generationId\":\"g\"},\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]",
             "[{\"type\":\"text\",\"offset\":4,\"length\":40,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"s\"}}}]",
             "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
             "[]",
@@ -1425,7 +1511,10 @@ fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
         const provider = options.object.get(provider_key) orelse continue;
         if (provider != .object) continue;
         const sent_id = provider.object.get(id_key) orelse continue;
-        if (sent_id == .string and std.mem.eql(u8, sent_id.string, id)) return;
+        if (sent_id == .string and std.mem.eql(u8, sent_id.string, id)) {
+            try std.testing.expect(options.object.get("gateway") == null);
+            return;
+        }
     }
     return error.TestUnexpectedResult;
 }
@@ -1574,6 +1663,8 @@ fn writeReplayMessages(
     results: []const ChatMessage,
     ids: *const tool_call_ids.Projection,
     budget: ?BuildBudget,
+    text_openai: vercel_model_policy.OpenAITextMetadata,
+    wrote_prompt: *bool,
 ) !void {
     if (replay.source.provider != .gateway) return error.InvalidProviderState;
     if (replay.parts_json.len > types.ProviderReplay.max_bytes) return error.ProviderStateTooLarge;
@@ -1595,9 +1686,21 @@ fn writeReplayMessages(
     }
     const content = message.content orelse "";
     var text_end: usize = 0;
+    var opened = false;
     var wrote_part = false;
+    var omitted_empty_custom = false;
     const assistant_start = "{\"role\":\"assistant\",\"content\":[";
-    try writer.writeAll(assistant_start);
+    const openPart = struct {
+        fn call(w: *std.Io.Writer, is_opened: *bool, has_part: *bool, has_prompt: *bool) !void {
+            if (!is_opened.*) {
+                if (has_prompt.*) try w.writeByte(',');
+                try w.writeAll(assistant_start);
+                is_opened.* = true;
+                has_prompt.* = true;
+            } else if (has_part.*) try w.writeByte(',');
+            has_part.* = true;
+        }
+    }.call;
     var batch: std.ArrayList(ChatMessage) = .empty;
     defer batch.deinit(alloc);
     var sent: usize = 0;
@@ -1607,6 +1710,16 @@ fn writeReplayMessages(
         if (part != .object) return error.InvalidProviderState;
         const kind = part.object.get("type") orelse return error.InvalidProviderState;
         if (kind != .string) return error.InvalidProviderState;
+        const metadata = part.object.get("providerOptions");
+        const custom_kind = if (std.mem.eql(u8, kind.string, "custom")) blk: {
+            const value = part.object.get("kind") orelse return error.InvalidProviderState;
+            if (value != .string or metadata == null) return error.InvalidProviderState;
+            if (!try hasReplayMetadata(metadata.?, .custom, text_openai)) {
+                omitted_empty_custom = true;
+                continue;
+            }
+            break :blk value.string;
+        } else null;
         const call_index = if (std.mem.eql(u8, kind.string, "tool-call")) blk: {
             const id = part.object.get("toolCallId") orelse return error.InvalidProviderState;
             if (id != .string) return error.InvalidProviderState;
@@ -1620,12 +1733,10 @@ fn writeReplayMessages(
             try write_tool_result_group(alloc, writer, batch.items, budget, ids);
             sent += batch.items.len;
             batch.clearRetainingCapacity();
-            try writer.writeByte(',');
-            try writer.writeAll(assistant_start);
+            opened = false;
             wrote_part = false;
         }
-        if (wrote_part) try writer.writeByte(',');
-        const metadata = part.object.get("providerOptions");
+        try openPart(writer, &opened, &wrote_part, wrote_prompt);
         if (std.mem.eql(u8, kind.string, "reasoning")) {
             const text_value = part.object.get("text") orelse return error.InvalidProviderState;
             if (text_value != .string) return error.InvalidProviderState;
@@ -1638,7 +1749,7 @@ fn writeReplayMessages(
             }
             try writer.writeAll("{\"type\":\"reasoning\",\"text\":");
             try text_utils.writeJsonCompact(text_value.string, writer);
-            try writeReplayMetadata(writer, metadata);
+            try writeReplayMetadata(writer, metadata, .reasoning, text_openai);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "text")) {
             const span = try replayTextSpan(part) orelse return error.InvalidProviderState;
@@ -1649,16 +1760,14 @@ fn writeReplayMessages(
             text_end = offset + length;
             try writer.writeAll("{\"type\":\"text\",\"text\":");
             try text_utils.writeJsonCompact(content[offset..text_end], writer);
-            try writeReplayMetadata(writer, metadata);
+            try writeReplayMetadata(writer, metadata, .text, text_openai);
             try writer.writeByte('}');
-        } else if (std.mem.eql(u8, kind.string, "custom")) {
+        } else if (custom_kind) |kind_name| {
             // A provider item with no text of its own, such as OpenAI's
             // compaction block, sent back as it came.
-            const custom_kind = part.object.get("kind") orelse return error.InvalidProviderState;
-            if (custom_kind != .string or metadata == null) return error.InvalidProviderState;
             try writer.writeAll("{\"type\":\"custom\",\"kind\":");
-            try text_utils.writeJsonCompact(custom_kind.string, writer);
-            try writeReplayMetadata(writer, metadata);
+            try text_utils.writeJsonCompact(kind_name, writer);
+            try writeReplayMetadata(writer, metadata, .custom, text_openai);
             try writer.writeByte('}');
         } else if (call_index) |index| {
             const entry = &entries[index];
@@ -1670,27 +1779,36 @@ fn writeReplayMessages(
                 try batch.append(alloc, (entry.result orelse return error.InvalidGatewayHistory).*);
             }
         } else return error.InvalidProviderState;
-        wrote_part = true;
     }
     if (text_end < content.len) {
-        if (wrote_part) try writer.writeByte(',');
+        try openPart(writer, &opened, &wrote_part, wrote_prompt);
         try writer.writeAll("{\"type\":\"text\",\"text\":");
         try text_utils.writeJsonCompact(content[text_end..], writer);
         try writer.writeByte('}');
-        wrote_part = true;
     }
     for (message.tool_calls, entries) |call, entry| {
         if (entry.seen) continue;
-        if (wrote_part) try writer.writeByte(',');
+        try openPart(writer, &opened, &wrote_part, wrote_prompt);
         try writeToolCallPart(writer, call, null, ids);
         if (sent != 0) try batch.append(alloc, (entry.result orelse return error.InvalidGatewayHistory).*);
-        wrote_part = true;
+    }
+    if (!opened) {
+        if (omitted_empty_custom) if (message.replay_fallback) |text| if (text.len > 0) try writeReplayFallback(writer, text, wrote_prompt);
+        return;
     }
     try writer.writeAll("]}");
     if (results.len != 0) {
         try writer.writeByte(',');
         try write_tool_result_group(alloc, writer, if (sent == 0) results else batch.items, budget, ids);
     }
+}
+
+fn writeReplayFallback(writer: *std.Io.Writer, text: []const u8, wrote_prompt: *bool) !void {
+    if (wrote_prompt.*) try writer.writeByte(',');
+    try writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
+    try text_utils.writeJsonCompact(text, writer);
+    try writer.writeAll("}]}");
+    wrote_prompt.* = true;
 }
 
 const ReplayTextSpan = struct { offset: usize, length: usize };
@@ -2170,7 +2288,7 @@ test "Gateway request replays separated messages as their own text" {
     const parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9,\"providerOptions\":{\"openai\":{\"itemId\":\"A\",\"phase\":\"commentary\"}}}," ++
         "{\"type\":\"text\",\"offset\":11,\"length\":5,\"providerOptions\":{\"openai\":{\"itemId\":\"B\",\"phase\":\"final_answer\"}}}]";
     const messages = [_]ChatMessage{.{ .role = .assistant, .content = "Checking.\n\nDone.", .provider_replay = .{
-        .source = .{ .provider = .gateway, .model = "test" },
+        .source = .{ .provider = .gateway, .model = "openai/gpt-5.5" },
         .parts_json = parts_json,
     } }};
     const body = try buildGatewayRequestBody(alloc, "[]", &messages);
@@ -2267,6 +2385,30 @@ test "buildGatewayRequestBodyWithOptions keeps Anthropic default silent and name
     defer named_parsed.deinit();
     try std.testing.expectEqualStrings("future-tier", named_parsed.value.object.get("reasoning").?.string);
     try std.testing.expect(named_parsed.value.object.get("providerOptions") == null);
+}
+
+test "buildGatewayRequestBodyWithOptions omits reasoning for auto and sends none verbatim" {
+    const alloc = std.testing.allocator;
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "question" },
+    };
+
+    const omitted = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{}, .auto);
+    defer alloc.free(omitted);
+    const auto_body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{
+        .reasoning = types.ReasoningEffort.auto,
+    }, .auto);
+    defer alloc.free(auto_body);
+    try std.testing.expectEqualStrings(omitted, auto_body);
+
+    const none_body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{
+        .reasoning = types.ReasoningEffort.literal("none"),
+    }, .auto);
+    defer alloc.free(none_body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, none_body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("none", parsed.value.object.get("reasoning").?.string);
+    try std.testing.expect(parsed.value.object.get("providerOptions") == null);
 }
 
 test "buildGatewayRequestBodyWithOptions sends max effort unchanged" {
@@ -3426,4 +3568,137 @@ test "eb03: ChatMessage.input_id leaves Vercel Gateway request body byte-identic
     defer alloc.free(body_with);
 
     try std.testing.expectEqualStrings(body_without, body_with);
+}
+
+test "gateway replay send filters openai text metadata, gateway wrappers, empty custom parts, and tool history" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const Routing = model_capabilities.GatewayRouting;
+    const text_parts = "[{\"type\":\"text\",\"offset\":0,\"length\":2,\"providerOptions\":{\"gateway\":{\"generationId\":\"g\"},\"openai\":{\"itemId\":\"t1\",\"phase\":\"final_answer\"}}}]";
+    const send = struct {
+        fn run(a: std.mem.Allocator, model: []const u8, parts: []const u8, content: []const u8, opts: model_capabilities.ResolvedProviderOptions) ![]u8 {
+            const msgs = [_]ChatMessage{.{ .role = .assistant, .content = content, .provider_replay = .{ .source = .{ .provider = .gateway, .model = model }, .parts_json = parts } }};
+            return buildGatewayRequestBodyWithOptions(a, "[]", &msgs, opts, .auto);
+        }
+    }.run;
+
+    for ([_][]const u8{ "zai/glm-5.3", "openai/gpt-oss-120b", "azure/gpt-6.1-sol", "openrouter/openai/gpt-6-luna", "vercel/auto", "vmc/team", "router/coding", "test" }) |model| {
+        const body = try send(alloc, model, text_parts, "hi", .{});
+        try std.testing.expect(std.mem.find(u8, body, "providerOptions") == null);
+    }
+    const kept = try send(alloc, "openai/gpt-5.5", text_parts, "hi", .{});
+    try std.testing.expect(std.mem.find(u8, kept, "\"final_answer\"") != null and std.mem.find(u8, kept, "\"gateway\"") == null);
+    for ([_][]const []const u8{ &.{"azure"}, &.{ "openai", "bedrock" }, &.{ "openai", "openai" } }) |order| {
+        const body = try send(alloc, "openai/gpt-5.5", text_parts, "hi", Routing.on(.gateway, order, true).apply(.{}, .agent));
+        try std.testing.expect(std.mem.find(u8, body, "\"final_answer\"") == null);
+    }
+    const alias_strict = try send(alloc, "router/coding", text_parts, "hi", Routing.on(.gateway, &.{"openai"}, true).apply(.{}, .agent));
+    try std.testing.expect(std.mem.find(u8, alias_strict, "\"final_answer\"") != null);
+    const alias_order = try send(alloc, "router/coding", text_parts, "hi", Routing.on(.gateway, &.{"openai"}, false).apply(.{}, .agent));
+    try std.testing.expect(std.mem.find(u8, alias_order, "\"final_answer\"") == null);
+    const alias_fast = try send(alloc, "router/coding", text_parts, "hi", .{ .ultrafast = true });
+    try std.testing.expect(std.mem.find(u8, alias_fast, "\"final_answer\"") != null);
+    const oss_fast = try send(alloc, "openai/gpt-oss-120b", text_parts, "hi", .{ .ultrafast = true });
+    try std.testing.expect(std.mem.find(u8, oss_fast, "\"final_answer\"") == null);
+
+    const sibling = try send(alloc, "zai/glm-5.3", "[{\"type\":\"text\",\"offset\":0,\"length\":2,\"providerOptions\":{\"openai\":{\"itemId\":\"t1\",\"extra\":1},\"anthropic\":{\"signature\":\"s\"}}}]", "hi", .{});
+    try std.testing.expect(std.mem.find(u8, sibling, "\"itemId\"") == null and std.mem.find(u8, sibling, "\"extra\":1") != null and std.mem.find(u8, sibling, "\"signature\":\"s\"") != null);
+
+    const non_text = "[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"gateway\":{\"id\":\"g\"},\"openai\":{\"itemId\":\"r1\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"gateway\":{\"id\":\"g\"},\"openai\":{\"itemId\":\"c1\",\"encryptedContent\":\"e\"}}},{\"type\":\"text\",\"offset\":0,\"length\":2,\"providerOptions\":{}}]";
+    const kept_non_text = try send(alloc, "zai/glm-5.3", non_text, "hi", .{});
+    try std.testing.expect(std.mem.find(u8, kept_non_text, "\"gateway\"") == null and std.mem.find(u8, kept_non_text, "\"providerOptions\":{}") == null);
+    try std.testing.expect(std.mem.find(u8, kept_non_text, "\"r1\"") != null and std.mem.find(u8, kept_non_text, "\"c1\"") != null);
+
+    try std.testing.expectError(error.InvalidProviderState, send(alloc, "openai/gpt-5.5", "[{\"type\":\"text\",\"offset\":0,\"length\":2,\"providerOptions\":{\"gateway\":\"x\"}}]", "hi", .{}));
+    try std.testing.expectError(error.InvalidProviderState, send(alloc, "openai/gpt-5.5", "[{\"type\":\"custom\",\"kind\":\"openai.compaction\"}]", "", .{}));
+
+    const empty_custom = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"gateway\":{\"id\":\"g\"}}}]" };
+    try std.testing.expect(try selectReplayParts(alloc, empty_custom, &.{}, true, false) == null);
+
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{effort("low")};
+    var effort_opts: model_capabilities.ResolvedProviderOptions = .{ .effort_updates = .{ .listed = .fromSlice(&listed) } };
+    effort_opts.reasoning = effort("high");
+    const dropped_msgs = [_]ChatMessage{
+        .{ .role = .assistant, .content = "", .provider_replay = empty_custom, .effort_update = effort("low") },
+        .{ .role = .assistant, .content = "", .provider_replay = empty_custom, .replay_fallback = "fallback summary" },
+        .{ .role = .user, .content = "next" },
+    };
+    const dropped_body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &dropped_msgs, effort_opts, .auto);
+    const prompt = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, dropped_body, .{})).object.get("prompt").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), prompt.len);
+    try std.testing.expectEqualStrings("system", prompt[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("user", prompt[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("fallback summary", prompt[1].object.get("content").?.array.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("next", prompt[2].object.get("content").?.array.items[0].object.get("text").?.string);
+    const trailing_empty = [_]ChatMessage{
+        .{ .role = .assistant, .content = "", .provider_replay = empty_custom, .effort_update = effort("low") },
+        .{ .role = .assistant, .content = "", .provider_replay = try selectReplayParts(alloc, empty_custom, &.{}, false, true) },
+        .{ .role = .assistant, .content = "", .provider_replay = null, .replay_fallback = "projected fallback" },
+    };
+    const trailing_body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &trailing_empty, effort_opts, .auto);
+    const trailing_prompt = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, trailing_body, .{})).object.get("prompt").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), trailing_prompt.len);
+    try std.testing.expectEqualStrings("projected fallback", trailing_prompt[1].object.get("content").?.array.items[0].object.get("text").?.string);
+
+    const calls = [_]ToolCall{.{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }};
+    const tool_msgs = [_]ChatMessage{
+        .{ .role = .assistant, .content = "", .provider_replay = .{ .source = .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp\",\"encryptedContent\":\"x\"}}}]" } },
+        .{ .role = .assistant, .content = "Check.", .tool_calls = &calls, .provider_replay = .{ .source = .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":6},{\"type\":\"tool-call\",\"toolCallId\":\"c1\"}]" } },
+        .{ .role = .tool, .tool_call_id = "c1", .tool_name = "read_file", .content = "ok" },
+    };
+    const flat = try buildGatewayRequestBodyWithOptions(alloc, "[]", &tool_msgs, .{ .tool_history_as_text = true }, .none);
+    try std.testing.expect(std.mem.find(u8, flat, "\"tool-call\"") == null and std.mem.find(u8, flat, "\"role\":\"tool\"") == null);
+    try std.testing.expect(std.mem.find(u8, flat, "openai.compaction") != null and std.mem.find(u8, flat, "[called read_file") != null);
+}
+
+const gateway_replay_metadata_buffer_bytes = 2048;
+
+test "gateway replay metadata filters or refuses fuzzed JSON" {
+    try std.testing.fuzz({}, fuzzGatewayReplayMetadata, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{}",
+            "{\"gateway\":{\"generationId\":\"g\"}}",
+            "{\"gateway\":\"x\"}",
+            "{\"openai\":{\"itemId\":\"a\",\"phase\":\"final_answer\",\"extra\":1}}",
+            "{\"openai\":{\"itemId\":\"a\"},\"anthropic\":{\"signature\":\"s\"}}",
+            "{\"openai\":{}}",
+            "\xff{",
+        }) ++ @import("fuzz_corpus").gateway_replay_metadata.*),
+    });
+}
+
+test "every saved input of the gateway_replay_metadata fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gateway_replay_metadata, gateway_replay_metadata_buffer_bytes);
+}
+
+fn fuzzGatewayReplayMetadata(_: void, smith: *std.testing.Smith) anyerror!void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buffer: [gateway_replay_metadata_buffer_bytes]u8 = undefined;
+    const raw_bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw_bytes, .{}) catch return;
+    for (std.meta.tags(ReplayPartKind)) |kind| {
+        for (std.meta.tags(vercel_model_policy.OpenAITextMetadata)) |policy| {
+            const has = hasReplayMetadata(parsed, kind, policy);
+            var out: std.Io.Writer.Allocating = .init(arena);
+            const wrote = writeReplayMetadataValue(&out.writer, parsed, kind, policy);
+            if (has) |expected| {
+                try std.testing.expectEqual(expected, try wrote);
+                if (!expected) {
+                    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+                    continue;
+                }
+                const reparsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, out.written(), .{});
+                try std.testing.expect(reparsed == .object and reparsed.object.count() > 0);
+                try std.testing.expect(reparsed.object.get("gateway") == null);
+                for (reparsed.object.values()) |ns| try std.testing.expect(ns == .object and ns.object.count() > 0);
+                if (kind == .text and policy == .strip) if (reparsed.object.get("openai")) |openai| {
+                    try std.testing.expect(openai.object.get("itemId") == null and openai.object.get("phase") == null);
+                };
+            } else |err| try std.testing.expectError(err, wrote);
+        }
+    }
 }

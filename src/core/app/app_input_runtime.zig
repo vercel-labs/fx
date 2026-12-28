@@ -362,9 +362,9 @@ pub fn Runtime(comptime App: type) type {
         /// The notice for a clipboard read that failed. A failed read is not an empty clipboard.
         fn clipboardReadFailureBody(err: anyerror) []const u8 {
             return switch (err) {
-                error.ReadTimedOut => "couldn't read the clipboard: it took too long",
-                error.ReadTooLarge => "clipboard text is larger than fx can paste",
-                else => "couldn't read the clipboard text",
+                error.ReadTimedOut => "Couldn't read the clipboard: it took too long",
+                error.ReadTooLarge => "Clipboard text is larger than fx can paste",
+                else => "Couldn't read the clipboard text",
             };
         }
 
@@ -378,8 +378,8 @@ pub fn Runtime(comptime App: type) type {
 
             fn notice(self: ClipboardTextMiss) types.SemanticNotice {
                 return switch (self) {
-                    .no_image_or_text => .{ .topic = "images", .tone = .neutral, .body = "no image or text found on clipboard" },
-                    .search_takes_text => .{ .topic = "input", .tone = .neutral, .body = "the search takes only text, and the clipboard holds no text" },
+                    .no_image_or_text => .{ .topic = "images", .tone = .neutral, .body = "No image or text found on clipboard" },
+                    .search_takes_text => .{ .topic = "input", .tone = .neutral, .body = "The search takes only text, and the clipboard holds no text" },
                 };
             }
         };
@@ -410,7 +410,7 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     },
                     .busy => {
-                        try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" });
+                        try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "Already reading clipboard" });
                         return;
                     },
                     .unsupported => {},
@@ -434,7 +434,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Ctrl+V reads the clipboard, which may hold the key a key entry
         /// takes or saves, so the rule for late composer writes decides
-        /// before any read (`RULES.md` R4.8;
+        /// before any read (`RULES.md` S3;
         /// `tests/tla/clipboard_read/ClipboardRead.tla` NoTextReadUnderKeyEntry).
         /// No key field opened since the press, so only an entry that holds
         /// the composer now refuses it: the inline field's line while its key
@@ -972,7 +972,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Counts the bytes the decoder dropped with no event in the late
-        /// rest of a stalled paste, so its trace and notice hold them (R3.8).
+        /// rest of a stalled paste, so its trace and notice hold them (RULES D9).
         fn noteDiscardedLatePasteBytes(app: *App, ingress: input_action.TerminalInputIngress) void {
             switch (ingress.discarded) {
                 .none => {},
@@ -1026,7 +1026,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// fx's exit ends a drop that still goes on and traces how many
-        /// bytes it dropped, never what they were (R3.8). Nothing draws after
+        /// bytes it dropped, never what they were (RULES D9). Nothing draws after
         /// the exit, so it shows no notice. Native exit never reaches
         /// `input.Runtime.deinit`, which traces the same for other hosts.
         pub fn endLatePasteForExit(app: *App) void {
@@ -1222,7 +1222,7 @@ pub fn Runtime(comptime App: type) type {
             return switch (action) {
                 // Bracketed-paste framing, no-op ignore, and fail-safe cancel
                 // (`.escape` / Kitty `Ctrl+C`) stay allowed on decision and
-                // auth surfaces (`RULES.md` R4.1, R3.8): a lone `ESC` held by
+                // auth surfaces (`RULES.md` S1, RULES D9): a lone `ESC` held by
                 // an in-flight cursor probe or fence and released on timeout
                 // cancels/denies rather than being swallowed, while any later
                 // CPR tail (`[6;1R`) is absorbed by `LateMarker.origin_untrusted`
@@ -1347,7 +1347,7 @@ pub fn Runtime(comptime App: type) type {
                             // control string (`BEL`/`CAN`/`SUB`), or bare C1 on
                             // a decision surface latches the sticky dropped-input
                             // guard so a following Enter cannot affirm an
-                            // unchanged default selection (`RULES.md` R4.1, R3.8).
+                            // unchanged default selection (`RULES.md` S1, RULES D9).
                             // Cleared ONLY on explicit trusted arrow navigation
                             // or surface closure, never on DA1 completion.
                             app.terminal_input_runtime.decision_dropped_input_guard = true;
@@ -1383,7 +1383,7 @@ pub fn Runtime(comptime App: type) type {
                         {
                             // Only arm the bounded exact-grammar composer drain
                             // when a cursor probe or CPR fence reply is actually
-                            // outstanding (`RULES.md` R3.8, R4.1).
+                            // outstanding (`RULES.md` D9, RULES S1).
                             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
                             if (monitor.cprFencePending() or
                                 app.terminal_input_runtime.terminal_cursor_probe.interceptsInput())
@@ -1444,7 +1444,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether a focused decision or auth surface is currently active so
         /// `cursor_probe` fails closed and never passes interleaved bytes
-        /// around an unfinished probe candidate (`RULES.md` R1.8, R4.1).
+        /// around an unfinished probe candidate (`RULES.md` A4, RULES S1).
         pub fn decisionOrAuthSurfaceActiveForCursorProbe(app: *App) bool {
             const screen_agent = agents.screenAgentOf(app);
             if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) return true;
@@ -1456,7 +1456,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Latches the sticky dropped-input guard when a split CPR reply
         /// completes across a read delivery boundary while a decision or auth
-        /// surface is focused (`RULES.md` R4.1, R3.8), so an interleaved Deny
+        /// surface is focused (`RULES.md` S1, RULES D9), so an interleaved Deny
         /// digit swallowed into the split CPR can never let a following Enter
         /// approve the default choice.
         pub fn latchDecisionGuardForHeldCpr(app: *App) void {
@@ -1472,7 +1472,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Protocol-bound CPR drain fence on a focused decision or auth
-        /// surface (`RULES.md` R4.1). True whenever earlier cursor probes could
+        /// surface (`RULES.md` S1). True whenever earlier cursor probes could
         /// still have unread replies in flight: the surface's DA1 fence frame
         /// has not yet committed, the DA1 reply has not yet reached the target
         /// ledger position, the DA1 ledger is unknown, or a cursor probe is
@@ -1487,7 +1487,7 @@ pub fn Runtime(comptime App: type) type {
             // WASI (`fx-term.wasm`) never emits a DA1 fence (`pendingPasteEventsTransition`
             // returns `.none`), so holding a DA1 CPR fence there would permanently
             // block permission/question digits and Esc; WASI relies on per-byte
-            // `from_reply_hold` + `orphan_csi` (`RULES.md` R1.8, R4.1).
+            // `from_reply_hold` + `orphan_csi` (`RULES.md` A4, RULES S1).
             if (comptime builtin.target.os.tag == .wasi) return false;
             if (!orphanControlStringSurfaceActive(app, agent)) return false;
             const rt = &app.terminal_input_runtime;
@@ -1507,7 +1507,7 @@ pub fn Runtime(comptime App: type) type {
         /// 2. An fx control-string query (OSC 11 / clipboard / image) is in flight.
         /// Once the DA1 fence reply arrives (or under tmux / permanently disabled
         /// 5522 with no outstanding fx query), new legacy `Alt+]`/`Alt+P`/etc.
-        /// behave identically to `main` (R1.8, R4.1).
+        /// behave identically to `main` (RULES A4, RULES S1).
         fn strictControlStringWindowActive(app: *App, agent: *AppAgent) bool {
             return strictControlStringWindowActiveWithTmux(app, agent, io_mod.getenv("TMUX"));
         }
@@ -1530,21 +1530,28 @@ pub fn Runtime(comptime App: type) type {
         /// `theme_monitor` or `clipboard_protocol.Reader` abandoned an
         /// unterminated control-string candidate (idle timeout,
         /// `escape_inside_reply`, `broken_reply`, or `escape_inside_packet`)
-        /// while a decision or auth surface is visible (R1.8, R4.1).
+        /// while a decision or auth surface is visible (RULES A4, RULES S1).
         pub fn adoptAbandonedControlString(app: *App, now: i64) void {
-            // Preserve unterminated control-string and private-CSI provenance
-            // across composer-to-decision transitions (`RULES.md` R4.1): never
-            // consume the handoff while no decision/auth surface is visible.
-            if (!decisionOrAuthSurfaceVisible(app)) return;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+            const has_pending = monitor.dropped_decision_fence_csi or
+                (monitor.abandoned_control_string != null and !monitor.hasPendingInput()) or
+                reader.abandoned_osc or
+                monitor.abandoned_private_csi or
+                monitor.abandoned_private_csi_from_cursor_probe or
+                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.hasEndedWithoutFinal();
+            if (!has_pending) return;
+            // Preserve unterminated control-string and private-CSI provenance
+            // across composer-to-decision transitions (`RULES.md` S1): never
+            // consume the handoff while no decision/auth surface is visible.
+            if (!decisionOrAuthSurfaceVisible(app)) return;
             if (monitor.takeDroppedDecisionFenceCsi()) {
                 noteReplyHoldPrefixReleased(app, 1);
             }
             const monitor_abandoned = monitor.takeAbandonedControlString();
             const clipboard_abandoned = reader.takeAbandonedOsc();
             const csi_abandoned = monitor.takeAbandonedPrivateCsi() or
-                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.ended_without_final;
+                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.hasEndedWithoutFinal();
             if (monitor_abandoned == null and !clipboard_abandoned and !csi_abandoned) return;
             if (monitor_abandoned != null or clipboard_abandoned) {
                 const allow_bel = if (monitor_abandoned) |kind| kind == .osc else true;
@@ -1572,7 +1579,7 @@ pub fn Runtime(comptime App: type) type {
         /// whenever any reply-hold stage releases a disproved/held prefix
         /// (`held_prefix_len > 0`) while a decision/auth surface is focused,
         /// permanently latch `decision_dropped_input_guard` BEFORE the fresh
-        /// disproving byte (such as `Enter`) routes (`RULES.md` R3.8, R4.1).
+        /// disproving byte (such as `Enter`) routes (`RULES.md` D9, RULES S1).
         pub fn noteReplyHoldPrefixReleased(app: *App, held_prefix_len: u8) void {
             if (held_prefix_len == 0) return;
             if (!decisionSurfaceFocusedForThemeMonitor(app)) return;
@@ -1585,7 +1592,7 @@ pub fn Runtime(comptime App: type) type {
         /// OSC 11 hold, dribble rejoin, or post-cap tail filter while a
         /// decision or auth surface is focused, latching the affirmative
         /// decision guard and showing the recovery hint so a following Enter
-        /// cannot affirm an unchanged default selection (`RULES.md` R3.8, R4.1).
+        /// cannot affirm an unchanged default selection (`RULES.md` D9, RULES S1).
         pub fn noteThemeMonitorHeldDecisionInput(app: *App) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             const clean_completed = monitor.takeOsc11CleanReplyCompleted();
@@ -1610,6 +1617,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn pollThemeMonitor(app: *App, now: i64) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.expectPrivateCursorReply(app.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
             if (monitor.due(now) and terminalInputWaiting(app)) return;
             monitor.poll(now);
             noteThemeMonitorHeldDecisionInput(app);
@@ -1618,7 +1626,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Reconciles DEC mode 5522 desired suppression state and orphan
         /// control-string ownership with decision/auth surface visibility
-        /// (R1.8, R4.1). The actual `?5522l` / `?5522h` wire bytes commit
+        /// (RULES A4, RULES S1). The actual `?5522l` / `?5522h` wire bytes commit
         /// atomically with the frame via `terminal_diff.composeWireFrame`.
         pub fn syncDecisionPasteEvents(app: *App) void {
             syncDecisionPasteEventsWithTmux(app, io_mod.getenv("TMUX"));
@@ -1638,7 +1646,7 @@ pub fn Runtime(comptime App: type) type {
                     io_mod.milliTimestamp();
                 // Adopt any unterminated control string abandoned while the
                 // composer had focus before the decision surface receives input
-                // (`RULES.md` R4.1).
+                // (`RULES.md` S1).
                 adoptAbandonedControlString(app, now_ms);
                 if (strictControlStringWindowActiveWithTmux(app, agent, tmux)) {
                     if (rt.terminal_theme_monitor.takeInFlightControlStringIntroducer()) |is_osc| {
@@ -1649,7 +1657,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             } else {
                 // Closing the decision/auth surface ends any active fence and
-                // orphan discard so normal composer typing resumes cleanly (R4.1, R3.8).
+                // orphan discard so normal composer typing resumes cleanly (RULES S1, RULES D9).
                 // Preserve any still-unterminated orphan CSI or control-string
                 // provenance back onto `theme_monitor` before clearing the
                 // decoder's surface-scoped orphan state so a later approval
@@ -1659,6 +1667,10 @@ pub fn Runtime(comptime App: type) type {
                 {
                     rt.terminal_theme_monitor.abandoned_private_csi = true;
                     rt.terminal_action_decoder.orphan_csi.ended_without_final = false;
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
+                } else if (rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe) {
+                    rt.terminal_theme_monitor.abandoned_private_csi_from_cursor_probe = true;
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
                 }
                 if (rt.terminal_action_decoder.orphan_control_string.active) {
                     rt.terminal_theme_monitor.noteAbandonedControlString("\x1b]11;");
@@ -2018,7 +2030,7 @@ pub fn Runtime(comptime App: type) type {
             try status_note.showOn(app, .{
                 .topic = "clipboard",
                 .tone = if (err == error.JobBusy) .neutral else .@"error",
-                .body = if (err == error.JobBusy) "already copying to clipboard" else composer_clipboard.failedNote(kind),
+                .body = if (err == error.JobBusy) "Already copying to clipboard" else composer_clipboard.failedNote(kind),
             });
         }
 
@@ -2287,7 +2299,7 @@ pub fn Runtime(comptime App: type) type {
             if (finished.requester != asked or !paste_rt.composerBorrowedAsQuery(app)) {
                 debug_trace.logf("input", "event=clipboard_text_dropped reason=search_closed outcome={s}", .{@tagName(finished.outcome)});
                 if (finished.outcome == .text) {
-                    try status_note.showOn(app, .{ .topic = "input", .tone = .neutral, .body = "the search closed before the clipboard text came, so it was not pasted" });
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .neutral, .body = "The search closed before the clipboard text came, so it was not pasted" });
                 }
                 return;
             }
@@ -2419,8 +2431,9 @@ pub fn Runtime(comptime App: type) type {
             const byte = raw.byte;
             const max_input_len = input_limits.composer_bytes;
             // Fire the max-level cue only when the slash menu becomes visible.
+            const origin = agents.screenTokenOf(app);
             const slash_menu_was_visible = slashMenuVisibleForCue(app, agent);
-            defer announceSlashMenuOpened(app, agent, slash_menu_was_visible);
+            defer if (agents.screenAgentIfSame(app, origin)) |current| announceSlashMenuOpened(app, current, slash_menu_was_visible);
             if (try routeActivePasteByte(app, byte)) return;
 
             // The Enter beside the keystroke that answered a card must not
@@ -2439,7 +2452,7 @@ pub fn Runtime(comptime App: type) type {
 
             // Replayed bytes from an unclosed or malformed control string
             // (`OSC`/`DCS`/`APC`/`PM`/`SOS`) must never affirm an auth picker
-            // or any decision/confirmation prompt (R4.1, R3.8); cancel-direction
+            // or any decision/confirmation prompt (RULES S1, RULES D9); cancel-direction
             // `Ctrl+C` (`0x03`, after `dropLatePasteEvent` already filtered
             // stalled paste bytes) stays fail-safe.
             if (raw.from_control_string_replay and byte != 0x03) {
@@ -2513,7 +2526,7 @@ pub fn Runtime(comptime App: type) type {
             // Every byte left is the composer's. Ctrl+L only redraws. A
             // prompt or the folder question keeps the bytes it lets through,
             // such as Ctrl+C, from a key field behind it, in the order
-            // `routeComposerShortcutAction` keeps for shortcuts (R1.8).
+            // `routeComposerShortcutAction` keeps for shortcuts (RULES A4).
             const redraws = if (raw.composer_shortcut) |shortcut| shortcut == .redraw else false;
             if (!redraws and !prompt_holds_keys and !pickerRowAsks(agent) and
                 try dropKeyOverKeyField(app, "byte", keyFieldNoteForByte(byte))) return;
@@ -2542,7 +2555,7 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 // Ctrl+D closed the fork menu on top, and goes no further:
                 // the menu under it would close too, or fx exit and drop the
-                // draft the menu set aside (R3.8).
+                // draft the menu set aside (RULES D9).
                 if (byte == ctrl_d_byte and covers_menu) return;
             }
             try handleComposerByte(
@@ -2924,7 +2937,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether a decision or auth surface (approval, question, wait card,
         /// or auth/team picker, including their amend/freeform fields) owns
         /// input, so an unclosed control-string introducer enters orphan
-        /// discard instead of flushing as an Alt key (R4.1).
+        /// discard instead of flushing as an Alt key (RULES S1).
         fn orphanControlStringSurfaceActive(app: *App, agent: *AppAgent) bool {
             if (agentsMenuActive(app)) return false;
             if (comptime runtime_profile.allows(App, .native_auth)) {
@@ -2940,7 +2953,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether any decision, approval, question, or confirmation surface
         /// currently owns raw bytes, so replayed control-string bytes must be
-        /// dropped rather than answering it (R4.1).
+        /// dropped rather than answering it (RULES S1).
         fn decisionSurfaceActiveForReplayGuard(app: *App, agent: *AppAgent) bool {
             if (agentsMenuActive(app)) return false;
             if (agent.question_prompt.isActive()) return true;
@@ -2959,7 +2972,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether any surface where raw Enter or single-key input commits or
         /// mutates state currently owns input, so a split bracketed-paste
-        /// start marker never quiet-expires into raw typing (R4.1).
+        /// start marker never quiet-expires into raw typing (RULES S1).
         /// Covers decision/auth surfaces, inline `/provider` and `/model`
         /// column pickers, `/settings` (including its Model row / inline model
         /// list), `/model`, `/effort`, `/help`, `/resume` (`/sessions`),
@@ -3040,7 +3053,7 @@ pub fn Runtime(comptime App: type) type {
                         },
                         .cancel => _ = try answerWaitCard(app, .cancel),
                         // The card keeps the keys, as a lent question does, and
-                        // says what it dropped (R3.8; the trace carries no text).
+                        // says what it dropped (RULES D9; the trace carries no text).
                         .ignore => debug_trace.logf("input", "wait card dropped key reason=card_holds_keys", .{}),
                         // Ctrl+O, Ctrl+X and the rest keep their own
                         // meanings while the card shows.
@@ -3388,25 +3401,31 @@ pub fn Runtime(comptime App: type) type {
                     if (try submitAuthPickerSelection(app, agent)) return;
                     // A `$` skill list.
                     if (try submitSkillsMenuSelection(app, max_input_len)) return;
-                    if (try submitSlashPickerSelection(app, agent)) return;
+                    const has_collapsed_paste = paste_blocks.hasRegisteredBlock(
+                        app.input_runtime.edit_state.input.items,
+                        app.input_runtime.entities.pasted_blocks.items,
+                    );
+                    if (!has_collapsed_paste and try submitSlashPickerSelection(app, agent)) return;
                     if (comptime runtime_profile.allows(App, .durable_sessions)) {
                         if (try submitForkMenuSelection(app, agent, null, max_input_len)) return;
                     }
-                    if (app.input_runtime.picker.rawCopyPickerQuery(&app.input_runtime.edit_state)) |query| {
-                        const picker = &app.input_runtime.picker;
-                        const picker_open = completion_rt.hasCopyQuery(app);
-                        // A typed name, or a row moved to in the open picker, names a target of
-                        // the picker's replies. A bare /copy after a dismissed picker names none,
-                        // and neither do spaces after it, as the router trims them.
-                        const names_target = std.mem.trim(u8, query.query, " \t").len > 0 or (picker_open and picker.draft.copy_completion_moved);
-                        if (names_target and completion_rt.copyPickerStale(app, agent)) {
-                            debug_trace.logf("input", "copy submit refused reason=replies_changed", .{});
-                            picker.revealStaleCopyPicker(&app.input_runtime.edit_state);
-                            app.shell.render_requests.request(.footer);
-                            return;
-                        }
-                        if (picker_open and names_target) {
-                            _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
+                    if (!has_collapsed_paste) {
+                        if (app.input_runtime.picker.rawCopyPickerQuery(&app.input_runtime.edit_state)) |query| {
+                            const picker = &app.input_runtime.picker;
+                            const picker_open = completion_rt.hasCopyQuery(app);
+                            // A typed name, or a row moved to in the open picker, names a target of
+                            // the picker's replies. A bare /copy after a dismissed picker names none,
+                            // and neither do spaces after it, as the router trims them.
+                            const names_target = std.mem.trim(u8, query.query, " \t").len > 0 or (picker_open and picker.draft.copy_completion_moved);
+                            if (names_target and completion_rt.copyPickerStale(app, agent)) {
+                                debug_trace.logf("input", "copy submit refused reason=replies_changed", .{});
+                                picker.revealStaleCopyPicker(&app.input_runtime.edit_state);
+                                app.shell.render_requests.request(.footer);
+                                return;
+                            }
+                            if (picker_open and names_target) {
+                                _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
+                            }
                         }
                     }
                     if (try completion_rt.submitFilePickerOnEnter(app, agent, max_input_len)) |result| {
@@ -3420,15 +3439,17 @@ pub fn Runtime(comptime App: type) type {
                         try openModelBrowseCatalog(app);
                         return;
                     }
-                    if (try provider_picker_rt.submit(app)) return;
-                    if (completion_rt.hasModelQuery(app)) {
-                        if (try completion_rt.submitModelPicker(app, agent)) return;
+                    if (!has_collapsed_paste) {
+                        if (try provider_picker_rt.submit(app)) return;
+                        if (completion_rt.hasModelQuery(app)) {
+                            if (try completion_rt.submitModelPicker(app, agent)) return;
+                        }
+                        if (try submitExplicitModelSelection(
+                            app,
+                            agent,
+                            parseExplicitModelSelection(app.input_runtime.edit_state.input.items),
+                        )) return;
                     }
-                    if (try submitExplicitModelSelection(
-                        app,
-                        agent,
-                        parseExplicitModelSelection(app.input_runtime.edit_state.input.items),
-                    )) return;
                     // A Ctrl+P flow's or a card's borrowed composer holds only
                     // a picker query. Submitting it as a prompt or command
                     // would act on the stashed draft's pending images.
@@ -3692,7 +3713,7 @@ pub fn Runtime(comptime App: type) type {
         /// one the sign-in picker or `/fork`'s question covers, or a key
         /// field's line holds it, the composer shows no draft of the
         /// person's, and the staged images belong to the draft set aside
-        /// (R3.8).
+        /// (RULES D9).
         fn composerShowsDraft(app: *App, agent: *AppAgent) bool {
             if (paste_rt.composerBorrowedAsQuery(app) or provider_picker_rt.keyFieldTakesKeys(app)) return false;
             return app.input_runtime.edit_state.input.items.len > 0 or
@@ -4236,7 +4257,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The name a trace gives a key that a question drops: a control
         /// key by its name, and typed text only as `text`, never its byte
-        /// (R3.8).
+        /// (RULES D9).
         fn droppedKeyKind(byte: u8) []const u8 {
             return switch (byte) {
                 ctrl_v_byte => "ctrl_v",
@@ -4294,7 +4315,7 @@ pub fn Runtime(comptime App: type) type {
         /// note again (`status_note.showOn`), so it stays on screen while the
         /// person keeps typing; a newer note takes the older one's place. The
         /// trace names the kind of key, never the key, which may be part of
-        /// the secret (R4.8). `note` says what went nowhere: typing, or a
+        /// the secret (RULES S3). `note` says what went nowhere: typing, or a
         /// paste for Ctrl+V.
         fn dropKeyOverKeyField(app: *App, kind: []const u8, note: []const u8) !bool {
             if (!provider_picker_rt.keyFieldTakesKeys(app)) return false;
@@ -5095,7 +5116,7 @@ pub fn Runtime(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "help",
                     .tone = .warning,
-                    .body = "nothing ran: help keeps your draft; run a command from help with an empty composer",
+                    .body = "Nothing ran: help keeps your draft; run a command from help with an empty composer",
                 });
                 app.shell.render_requests.request(.footer);
                 return true;
@@ -5373,7 +5394,7 @@ pub fn Runtime(comptime App: type) type {
         /// The menus follow an edit, a paste, or history browsing only when
         /// it changed the composer's text since `revision`: one that changed
         /// nothing, such as a dropped paste, leaves an open menu's selection
-        /// and view as they are (R1.8).
+        /// and view as they are (RULES A4).
         pub fn syncCatalogMenusIfTextChanged(app: *App, agent: *AppAgent, revision: u64) void {
             if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
         }
@@ -5771,7 +5792,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether `action` is no key at all: a mouse report or a paste
         /// marker. It ends no armed double press, in the agent list or
-        /// outside it, so both read this one list (R1.8).
+        /// outside it, so both read this one list (RULES A4).
         fn notAKey(action: input_action.Action) bool {
             return switch (action) {
                 .mouse_wheel, .mouse_pointer, .paste_start, .paste_end => true,
@@ -5932,6 +5953,15 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                     return;
                 }
+                // A request waiting on a timed retry countdown ends on one Esc
+                // so the user can stop a repeating or failing retry immediately.
+                if (recoveryWaitsForRetry(app)) {
+                    try interrupt_rt.cancelActiveOperation(app, agent, .{ .key = .esc });
+                    _ = disarmEscapeClear(app);
+                    _ = disarmEscapeInterrupt(app, "recovery_waiting");
+                    app.shell.render_requests.request(.footer);
+                    return;
+                }
                 // Interrupting active work requires a confirming second Esc
                 // within the gesture window. The first press only arms.
                 const first_esc_ms = app.input_runtime.gestures.escapeInterruptArmedAt();
@@ -6002,6 +6032,12 @@ pub fn Runtime(comptime App: type) type {
         fn recoveryWaitsForUser(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForUser();
+        }
+
+        /// Whether the status row shows a timed retry countdown for a failed model request.
+        fn recoveryWaitsForRetry(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().waitsForRetry();
         }
 
         fn recoveryTakesContinue(app: *App) bool {
@@ -6663,6 +6699,19 @@ const ComposerCopyFake = struct {
     }
 };
 
+const RoutingFakeAgent = struct {
+    screen_id: u64 = 0,
+    pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+    effort: types.ReasoningEffort = .auto,
+    total_input_tokens: u64 = 0,
+    approval_prompt: approval_prompt.ApprovalPrompt = .{},
+    question_prompt: question_prompt.QuestionPrompt = .{},
+    wait_card_prompt: wait_card.WaitCardPrompt = .{},
+    session_persistence: app_session_runtime.Persistence = .{},
+    worker: RoutingWorker = .{},
+    stream: types.StreamState = .{},
+};
+
 const RoutingFakeApp = struct {
     pub const input_byte_limit: usize = 4096;
 
@@ -6689,17 +6738,14 @@ const RoutingFakeApp = struct {
             draft: ?composer_stash.State = null,
         } = .{},
     } = .{},
-    main_agent: struct {
-        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
-        effort: types.ReasoningEffort = .auto,
-        total_input_tokens: u64 = 0,
-        approval_prompt: approval_prompt.ApprovalPrompt = .{},
-        question_prompt: question_prompt.QuestionPrompt = .{},
-        wait_card_prompt: wait_card.WaitCardPrompt = .{},
-        session_persistence: app_session_runtime.Persistence = .{},
-        worker: RoutingWorker = .{},
-        stream: types.StreamState = .{},
-    } = .{},
+    main_agent: RoutingFakeAgent = .{},
+    active_agent: ?*RoutingFakeAgent = null,
+    next_screen_id: u64 = 1,
+    slash_registry: command_specs.SlashRegistry = routing_test_slash_registry,
+    sound_max_enabled: bool = false,
+    sound_count: usize = 0,
+    on_command: ?*const fn (*RoutingFakeApp, []const u8) anyerror!void = null,
+    on_command_ctx: ?*anyopaque = null,
     next_image_id_counter: usize = 1,
     selected_model: std.ArrayList(u8) = .empty,
     workspace_root: []const u8 = "",
@@ -6794,8 +6840,8 @@ const RoutingFakeApp = struct {
     /// The clipboard the composer's Cmd+C and Cmd+X copy to (`clipboard`).
     composer_copy: ComposerCopyFake = .{},
 
-    pub fn slashRegistry(_: *const RoutingFakeApp) command_specs.SlashRegistry {
-        return routing_test_slash_registry;
+    pub fn slashRegistry(self: *const RoutingFakeApp) command_specs.SlashRegistry {
+        return self.slash_registry;
     }
 
     pub fn closeAgentsMenu(self: *RoutingFakeApp) void {
@@ -6873,15 +6919,15 @@ const RoutingFakeApp = struct {
         self.composer_clipboard.deinit();
         self.clipboard_read.deinit(self.alloc);
         self.auth.deinit(self.alloc);
-        self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_agent.approval_prompt.deinit(self.alloc);
+        self.main_agent.question_prompt.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
         self.subagents.deinit(self.alloc);
         self.shell.deinit(self.alloc);
-        self.agent().pending_images.deinit(self.alloc);
+        self.main_agent.pending_images.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
-        self.agent().session_persistence.deinit(self.alloc);
+        self.main_agent.session_persistence.deinit(self.alloc);
         // A picker listing still running went to the handed-off tasks with
         // the store it lists through; both end with the test.
         session_persistence.awaitHandedOffTasks(null);
@@ -7212,6 +7258,7 @@ const RoutingFakeApp = struct {
         self.last_command = try self.alloc.dupe(u8, command);
         self.input_len_at_command = self.input_runtime.edit_state.input.items.len;
         self.pasted_block_count_at_command = self.input_runtime.entities.pasted_blocks.items.len;
+        if (self.on_command) |cb| try cb(self, command);
     }
 
     pub fn persistRuntimePreferences(
@@ -7238,15 +7285,23 @@ const RoutingFakeApp = struct {
         self.last_preference_permission_mode = mode;
     }
 
-    pub fn clearPendingImages(self: *RoutingFakeApp, _: anytype) void {
+    pub fn soundMaxEnabled(self: *const RoutingFakeApp) bool {
+        return self.sound_max_enabled;
+    }
+
+    pub fn playSlashMenuSound(self: *RoutingFakeApp) void {
+        self.sound_count += 1;
+    }
+
+    pub fn clearPendingImages(self: *RoutingFakeApp, target: *RoutingFakeAgent) void {
         self.input_runtime.entities.image_tokens.clearRetainingCapacity();
-        image_attachments.discardImageSnapshots(self.alloc, self.agent().pending_images.items);
-        for (self.agent().pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
-        self.agent().pending_images.clearRetainingCapacity();
+        image_attachments.discardImageSnapshots(self.alloc, target.pending_images.items);
+        for (target.pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
+        target.pending_images.clearRetainingCapacity();
     }
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-        return &self.main_agent;
+        return self.active_agent orelse &self.main_agent;
     }
 };
 
@@ -10654,7 +10709,7 @@ test "app_input_runtime ctrl+v in a menu search with no clipboard text says the 
         try std.testing.expect(app.model_cache.menu.active);
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-        try std.testing.expectEqualStrings("the search takes only text, and the clipboard holds no text", app.notice_body.items);
+        try std.testing.expectEqualStrings("The search takes only text, and the clipboard holds no text", app.notice_body.items);
         try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     }
 }
@@ -14906,7 +14961,7 @@ test "a Cmd+X while a Cmd+C copy runs waits for it, then copies and cuts, and a 
     try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
     try pressComposerShortcut(&app, .copy_selection);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-    try std.testing.expectEqualStrings("already copying to clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("Already copying to clipboard", app.notice_body.items);
 
     hold.set(io);
     // The copy lands, and the cut that waited for it starts.
@@ -16015,7 +16070,7 @@ test "Ctrl+C and Ctrl+D on the session picker's busy row close the picker as on 
     }
 }
 
-test "the busy row, the folder question, and /fork's question trace the kind of a key they drop, never its byte (R3.8)" {
+test "the busy row, the folder question, and /fork's question trace the kind of a key they drop, never its byte (RULES D9)" {
     const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -16091,7 +16146,7 @@ test "the busy row, the folder question, and /fork's question trace the kind of 
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "busy row ignored key=text"));
 }
 
-test "session picker enter with no selection traces reason and notifies while loading (R3.8)" {
+test "session picker enter with no selection traces reason and notifies while loading (RULES D9)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16114,7 +16169,7 @@ test "session picker enter with no selection traces reason and notifies while lo
         try feedRoutingBytes(&app, "\r");
         try std.testing.expect(picker.active);
         try std.testing.expect(picker.enter_while_loading);
-        // Derived from picker state, not a fixed status-note timer (R3.8).
+        // Derived from picker state, not a fixed status-note timer (RULES D9).
         try std.testing.expectEqual(notes_before, app.notice_write_count);
         // Esc clears the picker and its loading-enter state immediately.
         try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
@@ -17301,7 +17356,7 @@ test "a clipboard read that finishes while the model catalog borrows the compose
     try std.testing.expect(!app.model_cache.menu.active);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-    try std.testing.expectEqualStrings("no image found on clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("No image found on clipboard", app.notice_body.items);
     try std.testing.expect(app.clipboard_read.phase == .idle);
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
 }
@@ -17402,7 +17457,7 @@ fn deliverRoutingClipboardRead(app: *RoutingFakeApp, ok_meta: []const u8, mime_b
 }
 
 /// The input and clipboard trace of one test, in a temp folder, so a test
-/// can show that a secret never reached it (`RULES.md` R4.8).
+/// can show that a secret never reached it (`RULES.md` S3).
 const RoutingSecretTrace = struct {
     tmp: std.testing.TmpDir,
     path: []u8,
@@ -17837,9 +17892,9 @@ test "a clipboard read that writes nothing and ends while a key field is open sa
         notice: []const u8,
     };
     const cases = [_]Case{
-        .{ .load = noClipboardImage, .notice = "no image found on clipboard" },
-        .{ .load = timedOutClipboardRead, .notice = "clipboard read timed out" },
-        .{ .load = failedClipboardRead, .notice = "failed to paste clipboard image: AccessDenied" },
+        .{ .load = noClipboardImage, .notice = "No image found on clipboard" },
+        .{ .load = timedOutClipboardRead, .notice = "Clipboard read timed out" },
+        .{ .load = failedClipboardRead, .notice = "Failed to paste clipboard image: AccessDenied" },
     };
     for (std.enums.values(TestKeyEntry)) |entry| {
         for (cases) |case| {
@@ -18053,11 +18108,11 @@ test "app_input_runtime /paste with no clipboard image shows the notice and read
     app.clipboard_text = "never pasted";
 
     try image_commands.Commands(RoutingFakeApp).attachClipboard(&app);
-    try std.testing.expectEqualStrings("reading clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("Reading clipboard", app.notice_body.items);
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
-    try std.testing.expectEqualStrings("no image found on clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("No image found on clipboard", app.notice_body.items);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
@@ -18226,10 +18281,10 @@ test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borr
     try collectRoutingClipboardRead(&app);
 
     // Only the clipboard text is read, and a clipboard with no text says
-    // so without claiming it holds no image (R3.8).
+    // so without claiming it holds no image (RULES D9).
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-    try std.testing.expectEqualStrings("the search takes only text, and the clipboard holds no text", app.notice_body.items);
+    try std.testing.expectEqualStrings("The search takes only text, and the clipboard holds no text", app.notice_body.items);
     try std.testing.expectEqualStrings("/model " ++ routing_staged_model ++ " ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(picker_state.ModelPickerStage.effort, modelPickerStageForTest(&app));
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
@@ -19142,7 +19197,7 @@ fn openFullTranscriptForTest(app: *RoutingFakeApp, sink: std.Io.File) !void {
 }
 
 /// The status note for each key that a hidden key field drops.
-const hidden_key_field_typing_notice = "typing not added while a sign-in field is open";
+const hidden_key_field_typing_notice = "Typing not added while a sign-in field is open";
 
 /// What a key or a paste that the full transcript keeps from `entry` does
 /// to the composer, which held `line`: it adds `text`, unless the entry's
@@ -19623,7 +19678,7 @@ test "app_input_runtime a device sign-in drops any paste with the same notice, w
         try feedRoutingBytes(&app, text);
         try feedRoutingBytes(&app, "\x1b[201~");
 
-        try std.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+        try std.testing.expectEqualStrings("This prompt doesn't take pasted text", app.notice_body.items);
         try std.testing.expect(app.auth.signInEntryActive());
         try std.testing.expect(!app.input_runtime.paste.active());
     }
@@ -19662,7 +19717,7 @@ test "app_input_runtime a stalled paste over a device sign-in gets the notice th
     try passStalledPaste(&app);
 
     try std.testing.expect(!app.input_runtime.paste.active());
-    try std.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+    try std.testing.expectEqualStrings("This prompt doesn't take pasted text", app.notice_body.items);
     try std.testing.expect(app.auth.signInEntryActive());
 }
 
@@ -20684,13 +20739,13 @@ test "app_input_runtime empty composer paste checks the clipboard for an image" 
     try feedRoutingBytes(&app, "\x1b[200~\x1b[201~");
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("reading clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("Reading clipboard", app.notice_body.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_image_reads);
     try std.testing.expectEqual(notices_before + 2, app.notice_write_count);
-    try std.testing.expectEqualStrings("no image found on clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("No image found on clipboard", app.notice_body.items);
     debug_trace.shutdown();
 
     const trace = try readTraceFileForTest(alloc, trace_path);
@@ -21241,9 +21296,9 @@ test "app_input_runtime ctrl+v reports a failed clipboard read, not an empty cli
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     const cases = [_]struct { err: host.ClipboardError, body: []const u8 }{
-        .{ .err = error.ReadTimedOut, .body = "couldn't read the clipboard: it took too long" },
-        .{ .err = error.ReadTooLarge, .body = "clipboard text is larger than fx can paste" },
-        .{ .err = error.ReadFailed, .body = "couldn't read the clipboard text" },
+        .{ .err = error.ReadTimedOut, .body = "Couldn't read the clipboard: it took too long" },
+        .{ .err = error.ReadTooLarge, .body = "Clipboard text is larger than fx can paste" },
+        .{ .err = error.ReadFailed, .body = "Couldn't read the clipboard text" },
     };
     for (cases) |case| {
         app.clipboard_text_error = case.err;
@@ -22714,6 +22769,51 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
     }
 }
 
+test "a single Escape cancels a timed retry countdown immediately without cancelling safety review or active retries" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { status: types.RouteRecoveryStatus, cancels_on_first: bool }{
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .failure = .dropped, .text = types.testRecoveryText("The model repeated itself · retrying in 4s (try 2)") }, .cancels_on_first = true },
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .safety_review = true, .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)") }, .cancels_on_first = false },
+        .{ .status = .{ .kind = .retrying, .attempt = 2, .failure = .dropped, .own_resend = true, .text = types.testRecoveryText("The model repeated itself · retrying (try 2)") }, .cancels_on_first = false },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(case.status);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try std.testing.expectEqual(case.cancels_on_first, app.agent().worker.cancel_requested);
+        if (!case.cancels_on_first) {
+            try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 101);
+            try std.testing.expect(app.agent().worker.cancel_requested);
+        }
+    }
+}
+
+test "two quick Escapes during a retry wait cancel the turn without clearing the composer draft" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |second_still_active| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(.{
+            .kind = .waiting,
+            .attempt = 1,
+            .failure = .dropped,
+            .text = types.testRecoveryText("The model repeated itself · in 4s (try 2)"),
+        });
+        try app.input_runtime.textReplacementState().replace(alloc, "keep this draft");
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), second_still_active, 101);
+        try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
+    }
+}
+
 test "automatic compaction cancellation is silent only while compaction is active" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |settled| {
@@ -23557,7 +23657,7 @@ test "a bracketed paste over a compact command menu changes no draft and closes 
         try std.testing.expect(routingCompactMenuOpen(&app, menu));
         try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
         try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-        try std.testing.expectEqualStrings("paste not added while a menu is open; paste again", app.notice_body.items);
+        try std.testing.expectEqualStrings("Paste not added while a menu is open; paste again", app.notice_body.items);
 
         // Ctrl+V is a key the menu drops, so it reads no clipboard either.
         app.clipboard_text = "CLIPBOARD_BEHIND_MENU";
@@ -26295,7 +26395,7 @@ test "app_input_runtime a second Enter holds the newer prompt behind the first a
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
-    // The composer clears and Up history has the prompt at once; the worker gets it after the first (R3.8).
+    // The composer clears and Up history has the prompt at once; the worker gets it after the first (RULES D9).
     try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
@@ -26322,7 +26422,7 @@ test "app_input_runtime a second Enter holds the newer prompt behind the first a
     try std.testing.expect(app.agent().worker.held);
 }
 
-test "app_input_runtime a credential command after images or in a paste keeps waiting while a prompt waits to start" {
+test "app_input_runtime a credential command after images keeps waiting while a collapsed paste holds as a prompt" {
     const alloc = std.testing.allocator;
     const after_image = "[Image #1] /model claude";
     const paste = "[Pasted text #7, 1 line]";
@@ -26349,12 +26449,20 @@ test "app_input_runtime a credential command after images or in a paste keeps wa
         }
         try Runtime(FakeSubmitApp).submit(&app, 100);
 
-        // As `/model claude` typed alone: it stays in the composer and nothing checks a credential yet.
-        try std.testing.expectEqualStrings(input, app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
         try std.testing.expect(app.last_command == null);
-        try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
         try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
+        if (input.ptr == after_image.ptr) {
+            // As `/model claude` typed alone: it stays in the composer and nothing checks a credential yet.
+            try std.testing.expectEqualStrings(input, app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+        } else {
+            // A collapsed paste never supplies a slash command name, so it holds behind as a normal prompt.
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
+            try std.testing.expectEqualStrings("/model claude", app.agent().submission.held.items[0].prompt);
+        }
     }
 }
 
@@ -26467,7 +26575,7 @@ test "app_input_runtime a session command between images is refused on a subagen
     try std.testing.expect(!snapshotExists(dropped));
 }
 
-test "app_input_runtime a pasted session command refused on a subagent's screen leaves no pasted block behind" {
+test "app_input_runtime a collapsed paste starting with a session command submits as a prompt on a subagent's screen" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
     defer app.deinit();
@@ -26475,19 +26583,223 @@ test "app_input_runtime a pasted session command refused on a subagent's screen 
     try app.input_runtime.edit_state.input.appendSlice(alloc, placeholder);
     app.input_runtime.edit_state.cursor = placeholder.len;
     const filler: [1200]u8 = @splat('x');
+    const expected = try std.mem.concat(alloc, u8, &.{ "/clear ", &filler });
+    defer alloc.free(expected);
     try app.input_runtime.entities.pasted_blocks.append(alloc, .{
         .id = 7,
-        .text = try std.mem.concat(alloc, u8, &.{ "/clear ", &filler }),
+        .text = try alloc.dupe(u8, expected),
         .line_count = 1,
         .span = .{ .raw_start = 0, .raw_end = placeholder.len },
     });
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
     try std.testing.expect(app.last_command == null);
-    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
-    try std.testing.expectEqualStrings("/clear works on main's screen. Press \u{2193} and pick main to go back.", app.notice_body.items);
+    try std.testing.expectEqual(@as(usize, 1), app.queue_accept_count);
+    try std.testing.expectEqual(@as(usize, 1), app.opened_turn_works);
+    try std.testing.expectEqualStrings(expected, app.last_prompt.?);
+}
+
+test "app_input_runtime collapsed paste slash command refusal keeps composer intact and never routes" {
+    const alloc = std.testing.allocator;
+    const placeholder = "[Pasted text #1, 1 line]";
+    const expected_notice = "Slash commands can't include a collapsed paste.";
+
+    // Typed known command + collapsed paste (including during compaction_pending, streaming, and subagent screen).
+    const refuse_cases = [_]struct {
+        prefix: []const u8,
+        with_image: bool = false,
+        compaction_pending: bool = false,
+        stream_active: bool = false,
+        subagent: bool = false,
+    }{
+        .{ .prefix = "/help " },
+        .{ .prefix = "/workspace add " },
+        .{ .prefix = "\n/help " },
+        .{ .prefix = "[Image #1] /help ", .with_image = true },
+        .{ .prefix = "/help ", .compaction_pending = true },
+        .{ .prefix = "/clear ", .stream_active = true },
+        .{ .prefix = "/clear ", .subagent = true },
+    };
+    for (refuse_cases) |case| {
+        var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = case.subagent };
+        defer app.deinit();
+        app.agent().submission.compaction_pending = case.compaction_pending;
+        app.agent().stream.active = case.stream_active;
+        const raw = try std.mem.concat(alloc, u8, &.{ case.prefix, placeholder });
+        defer alloc.free(raw);
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        if (case.with_image) {
+            try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+            try appendImageTokenForPlaceholderAt(&app, 1, 0);
+        }
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "hidden-argument"),
+            .line_count = 1,
+            .span = .{ .raw_start = case.prefix.len, .raw_end = raw.len },
+        });
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expect(app.last_prompt == null);
+        try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
+        try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+        try std.testing.expectEqualStrings("input", app.notice_topic.items);
+        try std.testing.expectEqual(types.NoticeTone.@"error", app.notice_tone);
+        try std.testing.expectEqualStrings(expected_notice, app.notice_body.items);
+        try std.testing.expectEqualStrings(raw, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+        if (case.with_image) {
+            try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+        }
+    }
+
+    // Typed known command + collapsed paste while a prompt is pending also refuses without holding.
+    {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        app.agent().worker.hold_available = true;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "pending first");
+        app.input_runtime.edit_state.cursor = "pending first".len;
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        const raw = "/help " ++ placeholder;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "hidden-argument"),
+            .line_count = 1,
+            .span = .{ .raw_start = "/help ".len, .raw_end = raw.len },
+        });
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+        try std.testing.expectEqualStrings(expected_notice, app.notice_body.items);
+        try std.testing.expectEqualStrings(raw, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+    }
+
+    // Collapsed paste supplying a slash command, adjacent suffix, or unknown path submits as a prompt.
+    const prompt_cases = [_]struct {
+        prefix: []const u8,
+        payload: []const u8,
+        expected: []const u8,
+    }{
+        .{ .prefix = "", .payload = "/help", .expected = "/help" },
+        .{ .prefix = "   ", .payload = "/clear", .expected = "   /clear" },
+        .{ .prefix = "/he", .payload = "lp", .expected = "/help" },
+        .{ .prefix = "/help", .payload = " extra", .expected = "/help extra" },
+        .{ .prefix = "/path/to/file ", .payload = "body", .expected = "/path/to/file body" },
+    };
+    for (prompt_cases) |case| {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        const raw = try std.mem.concat(alloc, u8, &.{ case.prefix, placeholder });
+        defer alloc.free(raw);
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, case.payload),
+            .line_count = 1,
+            .span = .{ .raw_start = case.prefix.len, .raw_end = raw.len },
+        });
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+        try std.testing.expectEqualStrings(case.expected, app.last_prompt.?);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+    }
+
+    // Whitespace-only collapsed paste alone clears cleanly without sending a prompt or command.
+    {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        const two_line = "[Pasted text #1, 2 lines]";
+        try app.input_runtime.edit_state.input.appendSlice(alloc, two_line);
+        app.input_runtime.edit_state.cursor = two_line.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "   \n\t  "),
+            .line_count = 2,
+            .span = .{ .raw_start = 0, .raw_end = two_line.len },
+        });
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expect(app.last_prompt == null);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
+
+    // Literal lookalike without a registered block still executes as a normal slash command.
+    {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        const raw = "/help " ++ placeholder;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expectEqualStrings(raw, app.last_command.?);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+    }
+}
+
+test "app_input_runtime Enter on /model or partial slash with collapsed paste bypasses inline slash shortcuts" {
+    const alloc = std.testing.allocator;
+    const placeholder = "[Pasted text #1, 1 line]";
+
+    // `/model ` + collapsed paste must not hit submitExplicitModelSelection's usage error.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const raw = "/model " ++ placeholder;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "acme/thinker high"),
+            .line_count = 1,
+            .span = .{ .raw_start = "/model ".len, .raw_end = raw.len },
+        });
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+        try std.testing.expectEqualStrings("Slash commands can't include a collapsed paste.", app.notice_body.items);
+        try std.testing.expectEqualStrings(raw, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+    }
+
+    // Partial slash prefix glued to a collapsed paste submits as a prompt rather than completing.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const raw = "/he" ++ placeholder;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "lp"),
+            .line_count = 1,
+            .span = .{ .raw_start = "/he".len, .raw_end = raw.len },
+        });
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+        try std.testing.expectEqualStrings("/help", app.submitted_prompt[0..app.submitted_prompt_len]);
+    }
 }
 
 test "app_input_runtime a command between images keeps only the image before it" {
@@ -30717,6 +31029,33 @@ test "a split paste start marker paused past paste_stall_ms neither approves an 
     }
 }
 
+test "a split paste rest after Esc on the composer pastes as text and never submits" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(RoutingFakeApp);
+    const decoder = &app.terminal_input_runtime.terminal_action_decoder;
+
+    try rt.handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try passRoutingEscapeTimeout(&app);
+    decoder.late_marker.until_ms -= 7_000;
+
+    try feedRoutingBytes(&app, "[");
+    decoder.late_marker.until_ms -= 40;
+    try rt.flushPendingEscape(&app, app.agent(), 30);
+    try std.testing.expectEqualStrings("[", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "2");
+    decoder.late_marker.until_ms -= 40;
+    try rt.flushPendingEscape(&app, app.agent(), 30);
+    try std.testing.expectEqualStrings("[2", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "00~hello\rworld\x1b[201~");
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expect(std.mem.endsWith(u8, app.input_runtime.edit_state.input.items, "hello\nworld"));
+}
+
 test "pasteMarkerNoIdleTimeoutActive covers all raw-Enter commit surfaces and excludes plain composer" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -31547,6 +31886,7 @@ fn feedThroughThemeMonitorAt(app: *RoutingFakeApp, bytes: []const u8, now_ms: i6
     defer app.test_clock_ms = prev_clock;
     const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
     for (bytes) |byte| {
+        monitor.expectPrivateCursorReply(app.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
         Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
         const decision_focused = Runtime(RoutingFakeApp).decisionSurfaceFocusedForThemeMonitor(app);
         switch (monitor.feedWithSurface(byte, now_ms, decision_focused)) {
@@ -32816,6 +33156,217 @@ test "property: 10000 seeds of interleaved split terminal replies, user keys, an
                     },
                 }
             }
+        }
+    }
+}
+
+test "expected single-read DECXCPR on approval allows first key while unsolicited or split latches guard" {
+    const alloc = std.testing.allocator;
+
+    // 1. Expected single-read DECXCPR pair leaves no guard and allows immediate Once '1'.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        app.terminal_input_runtime.decision_cpr_fence_committed = true;
+        try app.terminal_input_runtime.terminal_cursor_probe.begin(.private, 200);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;1R\x1b[?3;2R", 50);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+        try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+        try feedThroughThemeMonitorAt(&app, "1", 60);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .once), app.agent().worker.submitted_permission);
+    }
+
+    // 2. Unsolicited DECXCPR pair while idle latches guard and Enter never approves.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;1R\x1b[?3;2R\r", 50);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+
+    // 3. Split expected DECXCPR across a read gap on a focused approval still latches guard before Enter.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try app.terminal_input_runtime.terminal_cursor_probe.begin(.private, 200);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;", 50);
+        try feedThroughThemeMonitorAt(&app, "1R\x1b[?3;2R\r", 70);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+}
+
+fn freeRoutingImages(alloc: std.mem.Allocator, list: *std.ArrayList(types.ImageAttachment)) void {
+    for (list.items) |image| types.freeImageAttachment(alloc, image);
+    list.clearRetainingCapacity();
+}
+
+const CueCloseHook = struct {
+    const Kind = enum { zeroed, aba, heap_free, close_main };
+    const specs = [_]command_specs.SlashSpec{
+        .{ .kind = .close_instance, .command = "/close", .help_entry = "/close", .completion_description = "close instance", .presentation_category = .general },
+        .{ .kind = .model, .command = "/model", .help_entry = "/model", .completion_description = "choose a model", .presentation_category = .model },
+        .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show help", .presentation_category = .general },
+    };
+    const registry = command_specs.SlashRegistry.fromSpecs(specs[0..]);
+
+    kind: Kind,
+    survivor: ?*RoutingFakeAgent = null,
+    survivor_draft: []const u8 = "/model",
+    child_owned: ?*RoutingFakeAgent = null,
+    command_count: usize = 0,
+
+    fn onCommand(self: *RoutingFakeApp, _: []const u8) !void {
+        const hook: *CueCloseHook = @ptrCast(@alignCast(self.on_command_ctx.?));
+        hook.command_count += 1;
+        switch (hook.kind) {
+            .zeroed, .aba => {
+                const child = self.active_agent.?;
+                freeRoutingImages(self.alloc, &child.pending_images);
+                child.pending_images.deinit(self.alloc);
+                @memset(std.mem.asBytes(child), 0);
+                if (hook.kind == .aba) {
+                    child.* = .{ .screen_id = self.next_screen_id };
+                    self.next_screen_id += 1;
+                } else {
+                    self.active_agent = null;
+                }
+            },
+            .heap_free => {
+                const child = self.active_agent.?;
+                freeRoutingImages(self.alloc, &child.pending_images);
+                child.pending_images.deinit(self.alloc);
+                self.alloc.destroy(child);
+                self.active_agent = null;
+                hook.child_owned = null;
+            },
+            .close_main => {
+                freeRoutingImages(self.alloc, &self.main_agent.pending_images);
+                self.active_agent = hook.survivor.?;
+            },
+        }
+        self.input_runtime.inputResetState().clearCurrent(self.alloc);
+        try self.input_runtime.edit_state.input.appendSlice(self.alloc, hook.survivor_draft);
+        self.input_runtime.edit_state.cursor = hook.survivor_draft.len;
+    }
+
+    fn run(alloc: std.mem.Allocator, kind: Kind, with_image: bool, origin_streaming: bool, survivor_streaming: bool, draft: []const u8) !void {
+        var app = try RoutingFakeApp.init(alloc);
+        const slot = try alloc.create(RoutingFakeAgent);
+        slot.* = .{ .screen_id = app.next_screen_id };
+        app.next_screen_id += 1;
+        var hook: CueCloseHook = .{ .kind = kind, .survivor = slot, .survivor_draft = draft, .child_owned = slot };
+        defer {
+            app.active_agent = null;
+            freeRoutingImages(alloc, &app.main_agent.pending_images);
+            if (hook.child_owned) |child| {
+                freeRoutingImages(alloc, &child.pending_images);
+                child.pending_images.deinit(alloc);
+                alloc.destroy(child);
+            }
+            app.deinit();
+        }
+        app.slash_registry = registry;
+        app.sound_max_enabled = true;
+        app.on_command = onCommand;
+        app.on_command_ctx = &hook;
+        const old_addr = @intFromPtr(slot);
+        if (kind == .close_main) {
+            app.main_agent.stream.active = origin_streaming;
+            slot.stream.active = survivor_streaming;
+        } else {
+            app.main_agent.stream.active = survivor_streaming;
+            slot.stream.active = origin_streaming;
+            app.active_agent = slot;
+        }
+        if (with_image) {
+            const path = try alloc.dupe(u8, "/tmp/c.png");
+            errdefer alloc.free(path);
+            const media = try alloc.dupe(u8, "image/png");
+            errdefer alloc.free(media);
+            try app.agent().pending_images.append(alloc, .{ .id = 1, .path = path, .media_type = media });
+            try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1] /close");
+            try app.input_runtime.entities.image_tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len } });
+        } else {
+            try app.input_runtime.edit_state.input.appendSlice(alloc, "/close");
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
+        }
+        app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+        _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(&app, .{ .event = .{ .raw = .{ .byte = '\r' } } }, .{}, 100);
+        try std.testing.expectEqual(@as(usize, 1), hook.command_count);
+        if (kind == .aba) {
+            try std.testing.expectEqual(old_addr, @intFromPtr(app.agent()));
+            try std.testing.expectEqual(@as(u64, 2), app.agent().screen_id);
+        }
+        try std.testing.expectEqual(@as(usize, 0), app.sound_count);
+    }
+};
+
+test "stale screen agent slash menu cue skips freed read and sound after child close" {
+    const alloc = std.testing.allocator;
+    const Case = struct { kind: CueCloseHook.Kind, with_image: bool, survivor_streaming: bool, draft: []const u8 };
+    for ([_]Case{
+        .{ .kind = .zeroed, .with_image = false, .survivor_streaming = true, .draft = "/model" },
+        .{ .kind = .zeroed, .with_image = false, .survivor_streaming = false, .draft = "/help" },
+        .{ .kind = .aba, .with_image = false, .survivor_streaming = false, .draft = "/model" },
+        .{ .kind = .zeroed, .with_image = true, .survivor_streaming = true, .draft = "/model" },
+        .{ .kind = .aba, .with_image = true, .survivor_streaming = false, .draft = "/help" },
+        .{ .kind = .close_main, .with_image = true, .survivor_streaming = true, .draft = "/model" },
+    }) |c| try CueCloseHook.run(alloc, c.kind, c.with_image, true, c.survivor_streaming, c.draft);
+
+    // Control: typing '/' on the same screen opens the slash menu and fires the cue.
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.slash_registry = CueCloseHook.registry;
+    app.sound_max_enabled = true;
+    _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(&app, .{ .event = .{ .raw = .{ .byte = '/' } } }, .{}, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.sound_count);
+}
+
+test "stale screen agent slash menu cue skips heap-freed child on close" {
+    try CueCloseHook.run(std.testing.allocator, .heap_free, true, true, true, "/model");
+    try CueCloseHook.run(std.testing.allocator, .heap_free, false, true, false, "/help");
+}
+
+test "stale screen agent slash menu cue matches model across fixed-seed fuzz" {
+    const alloc = std.testing.allocator;
+    const kinds = [_]CueCloseHook.Kind{ .zeroed, .aba, .close_main };
+    const drafts = [_][]const u8{ "/model", "/help", "" };
+    var prng = std.Random.DefaultPrng.init(0x7398_c0e1);
+    const rng = prng.random();
+    for (0..64) |_| {
+        if (rng.uintLessThan(u8, 4) == 0) {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            app.slash_registry = CueCloseHook.registry;
+            app.sound_max_enabled = true;
+            const byte: u8 = if (rng.boolean()) '/' else 'a';
+            _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(&app, .{ .event = .{ .raw = .{ .byte = byte } } }, .{}, 100);
+            try std.testing.expectEqual(@as(usize, if (byte == '/') 1 else 0), app.sound_count);
+        } else {
+            try CueCloseHook.run(alloc, kinds[rng.uintLessThan(usize, kinds.len)], rng.boolean(), rng.boolean(), rng.boolean(), drafts[rng.uintLessThan(usize, drafts.len)]);
         }
     }
 }

@@ -22,7 +22,6 @@ const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
-const json_decode = @import("../../core/shared/json_decode.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const terminal_identity = @import("../../core/terminal/identity.zig");
 const terminal_action_executor = @import("../../core/terminal/action_executor.zig");
@@ -405,13 +404,11 @@ fn actionFieldProblems(
 
 /// A run whose command line was written as its action, such as
 /// `{"action":"cd src && make"}`, as DeepSeek V4.1 Flash sends. Only text
-/// that cannot be an action name moves: one bare word may be a misspelled
-/// action, so it stays refused (`tests/tla/shell_command/ShellContract.tla`
-/// Exactness).
+/// that cannot be an action name, leaked markup, or a known-action prefix
+/// moves (`tests/tla/shell_command/ShellContract.tla` Exactness).
 fn repairCommandInAction(_: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
     const action = object.get("action") orelse return null;
-    if (action != .string or std.meta.stringToEnum(Action, action.string) != null) return null;
-    if (!readsAsCommandLine(action.string)) return null;
+    if (classifyAction(action) != .command_line) return null;
     for ([_][]const u8{ "command", "session_id", "chars", "force" }) |name| {
         const value = object.get(name) orelse continue;
         if (tool_repair.isAbsentPlaceholder(value) or tool_args.isEmptyArgumentValue(value)) continue;
@@ -423,13 +420,80 @@ fn repairCommandInAction(_: ?*const anyopaque, arena: Allocator, object: *std.js
     return "action";
 }
 
-fn readsAsCommandLine(text: []const u8) bool {
+const action_preview_max_bytes: usize = 32;
+
+const leaked_action_markup_tokens = [_][]const u8{
+    "<arg_key>",            "</arg_key>",        "<arg_value>",   "</arg_value>",
+    "\u{ff5c}DSML\u{ff5c}", "<|DSML|",           "<parameter",    "</parameter>",
+    "</invoke>",            "</function_calls>", "<tool_call>",   "</tool_call>",
+    "<minimax:tool_call>",  "<|im_end|>",        "<|endoftext|>",
+};
+
+const ActionClassification = union(enum) {
+    valid: Action,
+    non_string: []const u8,
+    empty,
+    too_long,
+    nul_byte,
+    leaked_markup: []const u8,
+    known_prefix: Action,
+    bare_word,
+    command_line,
+};
+
+fn classifyAction(value: std.json.Value) ActionClassification {
+    const text = switch (value) {
+        .string => |s| s,
+        .null => return .{ .non_string = "null" },
+        .bool => return .{ .non_string = "boolean" },
+        .integer, .float, .number_string => return .{ .non_string = "number" },
+        .array => return .{ .non_string = "array" },
+        .object => return .{ .non_string = "object" },
+    };
+    if (std.meta.stringToEnum(Action, text)) |action| return .{ .valid = action };
     const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
-    if (trimmed.len == 0 or trimmed.len > terminal_contracts.max_command_bytes) return false;
-    for (trimmed) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return true;
+    if (trimmed.len == 0) return .empty;
+    if (trimmed.len > terminal_contracts.max_command_bytes) return .too_long;
+    if (std.mem.findScalar(u8, trimmed, 0) != null) return .nul_byte;
+    for (leaked_action_markup_tokens) |token| {
+        if (std.mem.find(u8, trimmed, token) != null) return .{ .leaked_markup = token };
     }
-    return false;
+    for (std.enums.values(Action)) |action| {
+        const name = @tagName(action);
+        if (!std.ascii.startsWithIgnoreCase(trimmed, name) or trimmed.len <= name.len) continue;
+        const rest = trimmed[name.len..];
+        if (rest[0] == '<' or rest[0] == '>' or rest[0] == '"') return .{ .known_prefix = action };
+        const after_ws = std.mem.trimStart(u8, rest, &std.ascii.whitespace);
+        if (after_ws.len < rest.len and std.mem.startsWith(u8, after_ws, "\">")) return .{ .known_prefix = action };
+    }
+    for (trimmed) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return .command_line;
+    }
+    return .bare_word;
+}
+
+fn invalidActionProblem(arena: Allocator, value: std.json.Value, classification: ActionClassification) Allocator.Error![]const u8 {
+    return switch (classification) {
+        .valid => unreachable, // Caller extracts `.valid` before formatting a rejection.
+        .non_string => |kind| try arena.print("action must be a string (run, interact, or stop), not {s}.", .{kind}),
+        .empty => "action must not be empty; use run, interact, or stop, and put the shell command in command.",
+        .too_long => try arena.print("action exceeds {d} bytes; use run, interact, or stop, and put the shell command in command.", .{terminal_contracts.max_command_bytes}),
+        .nul_byte, .leaked_markup, .known_prefix, .bare_word, .command_line => blk: {
+            var preview_buf: [action_preview_max_bytes]u8 = undefined;
+            const preview = if (value == .string) preview: {
+                const trimmed = std.mem.trim(u8, value.string, &std.ascii.whitespace);
+                const masked = try text_utils.maskToolSecrets(arena, trimmed);
+                break :preview text_utils.writeTerminalSafePrefix(&preview_buf, masked);
+            } else "";
+            break :blk switch (classification) {
+                .nul_byte => try arena.print("action \"{s}\" contains a NUL byte; use run, interact, or stop, and put the shell command in command.", .{preview}),
+                .leaked_markup => |token| try arena.print("action \"{s}\" contains leaked tool-call markup ({s}); put the shell command in command.", .{ preview, token }),
+                .known_prefix => |prefix| try arena.print("action \"{s}\" starts with {s} followed by unexpected punctuation; use {s} and put the shell command in command.", .{ preview, @tagName(prefix), @tagName(prefix) }),
+                .bare_word, .command_line => try arena.print("action \"{s}\" is not run, interact, or stop; put the shell command in command.", .{preview}),
+                else => unreachable,
+            };
+        },
+    };
 }
 
 fn decodeInputFor(
@@ -474,10 +538,7 @@ fn decodeInputFor(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    var input = json_decode.parseFromValueLeaky(Input, arena, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+    var input = parseStrictValue(Input, raw) catch return null;
     input.yield_time_ms = if (raw.object.get("yield_time_ms") == null)
         defaultYieldTime(action)
     else
@@ -493,6 +554,52 @@ fn decodeInputFor(
     return .{
         .ptr = owned,
         .deinit_fn = inputDeinit,
+    };
+}
+
+/// Decodes `value` into `T` using strict JSON types: strings only from JSON
+/// strings, enums only from advertised tag names, booleans only from JSON
+/// booleans, and integers only from JSON integer tokens. Rejects unknown or
+/// missing required struct fields. Borrows string slices from `value`.
+fn parseStrictValue(comptime T: type, value: std.json.Value) error{InvalidValue}!T {
+    return switch (@typeInfo(T)) {
+        .bool => if (value == .bool) value.bool else error.InvalidValue,
+        .int => switch (value) {
+            .integer => |n| std.math.cast(T, n) orelse error.InvalidValue,
+            .number_string => |s| blk: {
+                if (s.len == 0) return error.InvalidValue;
+                for (s) |c| if (!std.ascii.isDigit(c)) return error.InvalidValue;
+                break :blk std.math.cast(T, std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidValue) orelse error.InvalidValue;
+            },
+            else => error.InvalidValue,
+        },
+        .optional => |info| if (value == .null) null else try parseStrictValue(info.child, value),
+        .@"enum" => switch (value) {
+            .string => |s| std.meta.stringToEnum(T, s) orelse error.InvalidValue,
+            else => error.InvalidValue,
+        },
+        .pointer => |info| blk: {
+            comptime std.debug.assert(info.size == .slice and info.child == u8);
+            break :blk if (value == .string) value.string else error.InvalidValue;
+        },
+        .@"struct" => |info| blk: {
+            if (value != .object) return error.InvalidValue;
+            var out: T = undefined;
+            var seen: usize = 0;
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
+                if (value.object.get(name)) |field_value| {
+                    @field(out, name) = try parseStrictValue(FieldType, field_value);
+                    seen += 1;
+                } else if (attrs.defaultValue(FieldType)) |default| {
+                    @field(out, name) = default;
+                } else {
+                    return error.InvalidValue;
+                }
+            }
+            if (seen != value.object.count()) return error.InvalidValue;
+            break :blk out;
+        },
+        else => comptime unreachable,
     };
 }
 
@@ -608,11 +715,14 @@ fn requestCorrectionFor(
     elideKnownNullFields(&object);
     const action_value = object.get("action");
     const action: Action = if (action_value) |value| blk: {
-        if (value == .string) {
-            if (std.meta.stringToEnum(Action, value.string)) |action| break :blk action;
+        const classification = classifyAction(value);
+        switch (classification) {
+            .valid => |action| break :blk action,
+            else => {
+                try problems.append(arena, try invalidActionProblem(arena, value, classification));
+                return correction_json(alloc, problems.items, null);
+            },
         }
-        try problems.append(arena, "action must be run, interact, or stop; put the shell command in command.");
-        return correction_json(alloc, problems.items, null);
     } else blk: {
         try problems.append(arena, "action is required.");
         const command = object.get("command") orelse return correction_json(alloc, problems.items, null);
@@ -675,7 +785,7 @@ fn requestCorrectionFor(
                     }
                 }
             }
-            if (json_decode.parseFromValueLeaky(field_type, arena, value, .{})) |_| {
+            if (parseStrictValue(field_type, value)) |_| {
                 if (comptime T == ShellInput) {
                     var shell: std.json.ObjectMap = .empty;
                     inline for (@typeInfo(ShellInput).@"struct".field_names) |member_name| {
@@ -685,18 +795,15 @@ fn requestCorrectionFor(
                     }
                     value = .{ .object = shell };
                 }
-            } else |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
+            } else |_| {
                 if (!type_reported) try problems.append(arena, field_name ++ " must be " ++ expected ++ ".");
                 repairable = false;
             }
             try canonical.put(arena, field_name, value);
         }
     }
-    var candidate = json_decode.parseFromValueLeaky(Input, arena, .{ .object = canonical }, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return correction_json(alloc, problems.items, null),
-    };
+    var candidate = parseStrictValue(Input, .{ .object = canonical }) catch
+        return correction_json(alloc, problems.items, null);
     candidate.yield_time_ms = boundedYieldTime(candidate.action, candidate.yield_time_ms);
     if (argument_problem(candidate)) |problem| {
         // The field check may have named the same missing field already.
@@ -747,6 +854,8 @@ fn argument_problem(input: Input) ?[]const u8 {
         .run => {
             const command = input.command orelse return "command is required for run.";
             if (command.len == 0 or command.len > terminal_contracts.max_command_bytes) return "command must contain 1-65536 bytes.";
+            inline for (.{ .{ command, "command" }, .{ input.cwd orelse "", "cwd" }, .{ if (input.shell) |s| s.path else "", "shell.path" } }) |f|
+                if (std.mem.findScalar(u8, f[0], 0) != null) return f[1] ++ " must not contain a NUL byte.";
             if (input.timeout_ms == 0) return "timeout_ms must be at least 1; choose the intended deadline.";
             if (input.profile != null and input.shell != null) return "Choose either profile or shell.";
             if (!input.tty and input.shell != null) return "shell applies only with tty=true; remove shell for an ordinary command, or set tty=true for an interactive terminal.";
@@ -777,6 +886,7 @@ fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
 }
 
 fn elideKnownNullFields(object: *std.json.ObjectMap) void {
+    comptime std.debug.assert(std.mem.eql(u8, public_field_names[0], "action"));
     for (public_field_names[1..]) |field_name| {
         const value = object.get(field_name) orelse continue;
         if (value == .null or
@@ -886,7 +996,7 @@ fn validateRun(
     input: Input,
 ) tool_dispatch.DispatchError!?[]u8 {
     if (argument_problem(input)) |problem| return try ctx.allocator.dupe(u8, problem);
-    _ = resolveCwd(arena, ctx, input.cwd) catch |err| {
+    _ = resolveCwd(arena, ctx, input.cwd, false) catch |err| {
         return try ctx.allocator.print(
             "shell run cwd is invalid: {s}",
             .{@errorName(err)},
@@ -943,7 +1053,7 @@ fn callRun(
     var request_arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(request_arena_state);
     const request_arena = request_arena_state.allocator();
-    const cwd = resolveCwd(request_arena, ctx, input.cwd) catch |err| {
+    const cwd = resolveCwd(request_arena, ctx, input.cwd, true) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = try ctx.allocator.print(
             "shell run cwd is invalid: {s}",
@@ -1972,6 +2082,7 @@ fn callStop(
 
 const ParsedTerminalExecution = struct {
     result: terminal_contracts.OwnedResult,
+    partial_write: terminal_action_executor.PartialWrite = .{},
 
     fn deinit(self: *ParsedTerminalExecution, alloc: Allocator) void {
         self.result.deinit(alloc);
@@ -2152,7 +2263,7 @@ fn callTtyRun(
     const owner = ctx.session_child_capability orelse return unavailable(ctx);
     const durable_session_id = ctx.terminal_owner_session_id orelse return unavailable(ctx);
     const command = input.command orelse return unavailable(ctx);
-    const cwd = resolveCwd(ctx.allocator, ctx, input.cwd) catch |err| {
+    const cwd = resolveCwd(ctx.allocator, ctx, input.cwd, true) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
@@ -2360,7 +2471,11 @@ fn callTtyInteract(
         } }) catch |err| return runtimeFailure(ctx, err);
         defer used.deinit(ctx.allocator);
         accepted_bytes = switch (used.result.view()) {
-            .failure => return cloneTerminalFailure(ctx, used.result.view()),
+            .failure => if ((comptime @hasField(terminal_action_executor.PartialWrite, "total")) and used.partial_write.total > 0) {
+                var buf: [160]u8 = undefined;
+                const msg = std.mem.print(&buf, "PTY input buffer full; wrote {d} of {d} bytes. Send the remaining bytes.", .{ used.partial_write.written, used.partial_write.total }) catch unreachable;
+                return .{ .failure = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .@"error" = .{ .tool = "shell", .code = "Cancelled", .session_id = session_id, .message = msg, .retryable = true } }, .{}) };
+            } else return cloneTerminalFailure(ctx, used.result.view()),
             .success => |success| switch (success) {
                 .write => |value| value.accepted_bytes,
                 else => return runtimeFailure(ctx, error.InvalidTerminalResult),
@@ -2551,12 +2666,14 @@ fn executeTerminal(
     ctx: tool_dispatch.DispatchContext,
     request: terminal_contracts.ActionRequest,
 ) !ParsedTerminalExecution {
+    var partial_write: terminal_action_executor.PartialWrite = .{};
     return .{ .result = try terminal_action_executor.execute(.{
         .alloc = ctx.allocator,
         .lifecycle_allocator = ctx.lifecycle_allocator,
         .runtime = ctx.terminal_client orelse return error.TerminalUnavailable,
         .cancel_flag = ctx.cancel_flag,
-    }, request) };
+        .partial_write = if (comptime @hasField(terminal_action_executor.PartialWrite, "total")) &partial_write else {},
+    }, request), .partial_write = partial_write };
 }
 
 fn executeAuthorizedTerminal(
@@ -3183,7 +3300,7 @@ fn formatSnapshotWithLimitTracked(
     accepted_bytes: ?u32,
     max_bytes: usize,
 ) !FormattedSnapshot {
-    const inline_max_bytes = tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external);
+    const inline_max_bytes = tool_result_limits.effectiveInlineCap(max_bytes, .shell);
     if (try formatModelSafeSnapshotRaw(
         alloc,
         snapshot,
@@ -3201,37 +3318,46 @@ fn formatSnapshotWithLimitTracked(
         alloc.free(full.body);
     }
 
+    const has_handle = snapshot.output_file != null;
+    const preview_max_bytes = if (has_handle)
+        tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external)
+    else
+        inline_max_bytes;
     var minimum: usize = 0;
-    var maximum: usize = @min(snapshot.output_delta.len, inline_max_bytes);
+    var maximum: usize = preview_max_bytes;
     var best: ?[]u8 = null;
     errdefer if (best) |value| alloc.free(value);
     while (minimum <= maximum) {
         const content_budget = minimum + (maximum - minimum) / 2;
-        const marker = "\n... bytes omitted; use full_output_handle for exact output ...\n";
-        var projected_writer: std.Io.Writer.Allocating = .init(alloc);
-        defer projected_writer.deinit();
-        try text_utils.writeHeadTailBounded(
-            &projected_writer.writer,
-            snapshot.output_delta,
-            content_budget,
-            marker,
-            .up,
-        );
-        const projected = try projected_writer.toOwnedSlice();
-        defer alloc.free(projected);
-        const candidate = (try formatModelSafeSnapshotRaw(
+        var marker_buf: [truncation_marker_max_bytes]u8 = undefined;
+        var marker_len = formatTruncationMarker(&marker_buf, 0, has_handle).len;
+        var split: HeadTailSplit = undefined;
+        var marker: []const u8 = &.{};
+        for (0..3) |_| {
+            split = splitOutputForBudget(snapshot, content_budget -| marker_len);
+            marker = formatTruncationMarker(&marker_buf, split.omitted_bytes, has_handle);
+            if (marker.len == marker_len) break;
+            marker_len = marker.len;
+        }
+        if (split.omitted_bytes == 0 and snapshot.output_gap == null) {
+            if (content_budget == 0) break;
+            maximum = content_budget - 1;
+            continue;
+        }
+        const candidate = (try formatModelSafeSplitSnapshotRaw(
             alloc,
             snapshot,
             accepted_bytes,
-            projected,
-            true,
-            inline_max_bytes,
+            split.head,
+            marker,
+            split.tail,
+            preview_max_bytes,
         )) orelse {
             if (content_budget == 0) break;
             maximum = content_budget - 1;
             continue;
         };
-        if (candidate.body.len <= inline_max_bytes) {
+        if (candidate.body.len <= preview_max_bytes) {
             if (best) |value| alloc.free(value);
             best = candidate.body;
             minimum = content_budget + 1;
@@ -3242,16 +3368,109 @@ fn formatSnapshotWithLimitTracked(
         }
     }
     if (best) |value| return .{ .body = value, .inexact = true };
+    const truncated = snapshot.output_truncated or snapshot.output_delta.len > 0;
     return .{
         .body = try formatSnapshotRaw(
             alloc,
             snapshot,
             accepted_bytes,
             "",
-            true,
+            truncated,
             false,
         ),
-        .inexact = true,
+        .inexact = truncated or snapshot.output_incomplete,
+    };
+}
+
+const truncation_marker_max_bytes = 96;
+
+const HeadTailSplit = struct {
+    head: []const u8,
+    tail: []const u8,
+    omitted_bytes: u64,
+};
+
+fn formatTruncationMarker(buf: *[truncation_marker_max_bytes]u8, omitted_bytes: u64, has_handle: bool) []const u8 {
+    const with_handle = " bytes omitted; use full_output_handle for exact output ...\n";
+    const without_handle = " bytes omitted ...\n";
+    comptime std.debug.assert(truncation_marker_max_bytes >= "\n... ".len + 20 + with_handle.len);
+    const suffix = if (has_handle) with_handle else without_handle;
+    return std.mem.print(buf, "\n... {d}{s}", .{ omitted_bytes, suffix }) catch "";
+}
+
+fn splitOutputForBudget(snapshot: managed_execution.Snapshot, retained_bytes: usize) HeadTailSplit {
+    const delta = snapshot.output_delta;
+    if (snapshot.output_gap) |gap| {
+        const gap_head_len = @min(gap.head_len, delta.len);
+        const gap_tail_start = @min(@max(gap.tail_start, gap_head_len), delta.len);
+        const raw_head = delta[0..gap_head_len];
+        const raw_tail = delta[gap_tail_start..];
+        const head_bytes = (retained_bytes +| 1) / 2;
+        const tail_bytes = retained_bytes -| head_bytes;
+        const head_end = text_utils.utf8BackwardBoundary(raw_head, @min(head_bytes, raw_head.len));
+        const tail_drop = text_utils.utf8ForwardBoundary(raw_tail, raw_tail.len -| tail_bytes);
+        const tail_start = gap_tail_start + tail_drop;
+        return .{
+            .head = raw_head[0..head_end],
+            .tail = delta[tail_start..],
+            .omitted_bytes = @as(u64, gap_head_len - head_end) +| gap.omitted_bytes +| @as(u64, tail_start - gap_tail_start),
+        };
+    }
+    if (retained_bytes >= delta.len) {
+        return .{ .head = delta, .tail = &.{}, .omitted_bytes = 0 };
+    }
+    const head_bytes = (retained_bytes +| 1) / 2;
+    const tail_bytes = retained_bytes - head_bytes;
+    const head_end = text_utils.utf8BackwardBoundary(delta, head_bytes);
+    const tail_start = text_utils.utf8ForwardBoundary(delta, delta.len - tail_bytes);
+    return .{
+        .head = delta[0..head_end],
+        .tail = delta[tail_start..],
+        .omitted_bytes = @as(u64, tail_start -| head_end),
+    };
+}
+
+fn formatModelSafeSplitSnapshotRaw(
+    alloc: Allocator,
+    snapshot: managed_execution.Snapshot,
+    accepted_bytes: ?u32,
+    head: []const u8,
+    marker: []const u8,
+    tail: []const u8,
+    max_encoded_bytes: usize,
+) !?ModelSafeSnapshot {
+    if (marker.len > max_encoded_bytes) return null;
+    const needs_escape = !text_utils.isModelSafeText(head) or !text_utils.isModelSafeText(tail);
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(alloc);
+    if (!needs_escape) {
+        const head_and_marker = std.math.add(usize, head.len, marker.len) catch return null;
+        const total = std.math.add(usize, head_and_marker, tail.len) catch return null;
+        if (total > max_encoded_bytes) return null;
+        try combined.ensureTotalCapacity(alloc, total);
+        combined.appendSliceAssumeCapacity(head);
+        combined.appendSliceAssumeCapacity(marker);
+        combined.appendSliceAssumeCapacity(tail);
+        return .{
+            .body = try formatSnapshotRaw(alloc, snapshot, accepted_bytes, combined.items, true, false),
+            .escaped = false,
+        };
+    }
+    const slice_budget = max_encoded_bytes - marker.len;
+    var encoded_head = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, head, slice_budget);
+    defer encoded_head.deinit(alloc);
+    if (encoded_head.truncated) return null;
+    const tail_budget = slice_budget -| encoded_head.bytes.len;
+    var encoded_tail = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, tail, tail_budget);
+    defer encoded_tail.deinit(alloc);
+    if (encoded_tail.truncated) return null;
+    try combined.ensureTotalCapacity(alloc, encoded_head.bytes.len + marker.len + encoded_tail.bytes.len);
+    combined.appendSliceAssumeCapacity(encoded_head.bytes);
+    combined.appendSliceAssumeCapacity(marker);
+    combined.appendSliceAssumeCapacity(encoded_tail.bytes);
+    return .{
+        .body = try formatSnapshotRaw(alloc, snapshot, accepted_bytes, combined.items, true, true),
+        .escaped = true,
     };
 }
 
@@ -3276,7 +3495,7 @@ fn formatModelSafeSnapshotRaw(
             .escaped = false,
         };
     }
-    var encoded = try text_utils.encodeTerminalSafe(
+    var encoded = try text_utils.encodeTerminalSafePreservingWhitespace(
         alloc,
         output_delta,
         max_encoded_bytes,
@@ -3571,17 +3790,33 @@ fn resolveCwd(
     arena: Allocator,
     ctx: tool_dispatch.DispatchContext,
     requested: ?[]const u8,
+    check_primary: bool,
 ) ![]const u8 {
     const primary = workspace_access.AccessScope.primaryDirectoryOf(ctx.access_scope, ctx.workspace_root);
-    const value = requested orelse return arena.dupe(u8, primary);
-    if (std.mem.eql(u8, value, ".")) {
-        return arena.dupe(u8, primary);
+    const is_primary = requested == null or std.mem.eql(u8, requested.?, ".");
+    const resolved = if (is_primary)
+        try arena.dupe(u8, primary)
+    else
+        try pathing.resolveWorkspaceOrExternalPath(arena, primary, requested.?);
+    errdefer arena.free(resolved);
+    if (check_primary or !is_primary) try ensureEnterableDirectory(resolved);
+    return resolved;
+}
+
+/// Confirms `path` is a directory a child process can enter (`chdir` needs
+/// search permission, not read permission, while Linux `openDir` uses `O_PATH`).
+fn ensureEnterableDirectory(path: []const u8) !void {
+    if (comptime host_target.is_wasm) return;
+    if (!std.Io.Dir.path.isAbsolute(path)) return;
+    const io = io_mod.getIo();
+    if (comptime builtin.target.os.tag == .windows) {
+        var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+        dir.close(io);
+        return;
     }
-    return pathing.resolveWorkspaceOrExternalPath(
-        arena,
-        primary,
-        value,
-    );
+    const stat = try io_mod.statFileWithIo(io, std.Io.Dir.cwd(), path, .{});
+    if (stat.kind != .directory) return error.NotDir;
+    try std.Io.Dir.accessAbsolute(io, path, .{ .execute = true });
 }
 
 fn commandEnvironment(
@@ -4386,6 +4621,146 @@ test "shell intake runs a command line DeepSeek wrote as the action, and only th
     try expectShellRepair("{\"action\":\"cd src && make\",\"command\":\"make\"}", null);
 }
 
+test "shell action repair rejects leaked markup, bad prefixes, NUL, and oversize values while preserving valid repairs" {
+    const tokens = [_][]const u8{
+        "<arg_key>",         "</arg_key>",    "<arg_value>",  "</arg_value>",
+        "｜DSML｜",
+        "<|DSML|",           "<parameter",    "</parameter>", "</invoke>",
+        "</function_calls>", "<tool_call>",   "</tool_call>", "<minimax:tool_call>",
+        "<|im_end|>",        "<|endoftext|>",
+    };
+    const alloc = std.testing.allocator;
+    for (tokens) |tok| {
+        const js = try alloc.print("{{\"action\":\"echo '{s}'\"}}", .{tok});
+        defer alloc.free(js);
+        try expectShellRepair(js, null);
+    }
+    const bad = [_][]const u8{
+        "run>out",      "RUN<in",         "run\"x",      "interact<in",   "stop>x",     "STOP\"x",
+        "run \">",      "run\t\">",       "run\n\">\n",  "run\r\">",      "run\x0b\">", "run\x0c\">",
+        "  RUN  \">  ", "interact\t\">x", "stop\x0b\">", "echo hi\x00ok", "",           "  \t\n ",
+        "runn",         "RUN",            "run-tests",   "pwd",           " run ",
+    };
+    for (bad) |action| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"action\":");
+        try text_utils.writeJsonCompact(action, &out.writer);
+        try out.writer.writeByte('}');
+        try expectShellRepair(out.written(), null);
+    }
+    try expectShellRepair("{\"action\":\"run>out\",\"command\":\"echo ok\"}", null);
+    try expectShellRepair("{\"action\":\"echo ok\",\"command\":\"echo ok\"}", null);
+    try expectShellRepair("{\"action\":\"echo ok\",\"chars\":\"x\"}", null);
+    try expectShellRepair("{\"action\":\"echo ok\",\"force\":true}", null);
+    try expectShellRepair("{\"action\":\"run\",\"command\":\"echo '<arg_key>'\"}", "{\"action\":\"run\",\"command\":\"echo '<arg_key>'\"}");
+    try expectShellRepair("{\"action\":\"run\",\"command\":\"run>out\"}", "{\"action\":\"run\",\"command\":\"run>out\"}");
+    const good = [_][]const u8{
+        "cd src && make", "ls -la",        "cat < in.txt", "./script.sh",   "run --help",
+        "run_tests.sh",   "run=1 echo ok", "run; echo ok", "<in.txt wc -l", "  echo hi  ",
+    };
+    for (good) |action| {
+        const in_js = try alloc.print("{{\"action\":\"{s}\"}}", .{action});
+        defer alloc.free(in_js);
+        const exp_js = try alloc.print("{{\"action\":\"run\",\"command\":\"{s}\"}}", .{action});
+        defer alloc.free(exp_js);
+        try expectShellRepair(in_js, exp_js);
+    }
+    try expectShellRepair("{\"action\":\"echo ok\",\"session_id\":\"none\",\"chars\":\"\",\"force\":false}", "{\"action\":\"run\",\"chars\":\"\",\"force\":false,\"command\":\"echo ok\"}");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const over = try arena.alloc(u8, terminal_contracts.max_command_bytes + 1);
+    @memset(over, 'a');
+    over[1] = ' ';
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(arena, "action", .{ .string = over });
+    try std.testing.expect((try repairCommandInAction(null, arena, &obj)) == null);
+    try std.testing.expectEqual(ActionClassification.too_long, classifyAction(.{ .string = over }));
+    try std.testing.expect(std.mem.find(u8, try invalidActionProblem(arena, .{ .string = over }, .too_long), "65536") != null);
+    try obj.put(arena, "action", .{ .string = over[0..terminal_contracts.max_command_bytes] });
+    try std.testing.expectEqualStrings("action", (try repairCommandInAction(null, arena, &obj)).?);
+}
+
+fn actionProblemFor(alloc: Allocator, args_json: []const u8) ![]u8 {
+    const corr = try request_correction(alloc, args_json, true);
+    defer alloc.free(corr);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, corr, .{});
+    defer parsed.deinit();
+    const err = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_shell_request", err.get("code").?.string);
+    try std.testing.expect(!err.get("executed").?.bool);
+    try std.testing.expect(err.get("retry_with") == null);
+    try std.testing.expect((try tool_result_errors.inspectTerminalActionFieldCorrection(corr)) != null);
+    const problem = err.get("problems").?.array.items[0].string;
+    try std.testing.expect(text_utils.isTerminalSafe(problem));
+    return try alloc.dupe(u8, problem);
+}
+
+test "shell action correction names the invalid action problem across all five formats" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":7}"), "number") != null);
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":true}"), "boolean") != null);
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":{}}"), "object") != null);
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":[]}"), "array") != null);
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":null}"), "null") != null);
+    const p_empty = try actionProblemFor(a, "{\"action\":\"\"}");
+    try std.testing.expect(std.mem.find(u8, p_empty, "empty") != null);
+    try std.testing.expectEqualStrings(p_empty, try actionProblemFor(a, "{\"action\":\" \\t\\n\"}"));
+    const p_order = try actionProblemFor(a, "{\"action\":\"" ++ text_utils.repeat("a", 32) ++ "</arg_value><arg_key>\"}");
+    try std.testing.expect(std.mem.find(u8, p_order, "<arg_key>") != null and std.mem.find(u8, p_order, "</arg_value>") == null);
+    const p_u2 = try actionProblemFor(a, "{\"action\":\"" ++ text_utils.repeat("\xc3\xa9", 20) ++ "<arg_key>\"}");
+    try std.testing.expect(std.mem.find(u8, p_u2, text_utils.repeat("\xc3\xa9", 16)) != null and std.mem.find(u8, p_u2, text_utils.repeat("\xc3\xa9", 17)) == null);
+    const p_u3 = try actionProblemFor(a, "{\"action\":\"a" ++ text_utils.repeat("\xe4\xb8\xad", 15) ++ "<arg_key>\"}");
+    try std.testing.expect(std.mem.find(u8, p_u3, text_utils.repeat("\xe4\xb8\xad", 10)) != null and std.mem.find(u8, p_u3, text_utils.repeat("\xe4\xb8\xad", 11)) == null);
+    const p_ansi = try actionProblemFor(a, "{\"action\":\"echo \\u001b[31mred <arg_key>\"}");
+    try std.testing.expect(std.mem.findScalar(u8, p_ansi, 0x1b) == null and std.mem.find(u8, p_ansi, "<arg_key>") != null);
+    const p_ia = try actionProblemFor(a, "{\"action\":\"interact<arg_key>a\"}");
+    const p_ib = try actionProblemFor(a, "{\"action\":\"interact<arg_key>b\"}");
+    const p_sb = try actionProblemFor(a, "{\"action\":\"stop<arg_key>b\"}");
+    try std.testing.expect(!std.mem.eql(u8, p_ia, p_ib) and !std.mem.eql(u8, p_ib, p_sb) and !std.mem.eql(u8, p_ia, p_sb));
+    const p_gt = try actionProblemFor(a, "{\"action\":\"run>out\"}");
+    const p_qt = try actionProblemFor(a, "{\"action\":\"run\\\"x\"}");
+    const p_runn = try actionProblemFor(a, "{\"action\":\"runn\"}");
+    try std.testing.expect(!std.mem.eql(u8, p_gt, p_qt) and std.mem.find(u8, p_gt, "run>out") != null and std.mem.find(u8, p_qt, "run\"x") != null);
+    try std.testing.expect(!std.mem.eql(u8, p_gt, try std.mem.replaceOwned(u8, a, p_runn, "runn", "run>out")));
+    try std.testing.expect(std.mem.find(u8, p_runn, "runn") != null and !std.mem.eql(u8, p_runn, p_empty));
+    const p_nul = try actionProblemFor(a, "{\"action\":\"echo\\u0000hi\"}");
+    try std.testing.expect(std.mem.findScalar(u8, p_nul, 0) == null and std.mem.find(u8, p_nul, "NUL") != null);
+    const p_cmd = try actionProblemFor(a, "{\"action\":\"cd src && make\",\"session_id\":\"s1\"}");
+    try std.testing.expect(std.mem.find(u8, p_cmd, "cd src && make") != null);
+}
+
+test "invalid shell action preview masks secrets before truncating" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const pat_body = text_utils.repeat("A", 36);
+    const pat = "ghp_" ++ pat_body;
+
+    // A full GitHub PAT as `action` must be masked before the 32-byte preview
+    // cut, so no truncated token prefix survives into diagnostic reports.
+    const p_bare = try actionProblemFor(a, "{\"action\":\"" ++ pat ++ "\"}");
+    try std.testing.expect(std.mem.find(u8, p_bare, "AAAAAA") == null);
+    try std.testing.expect(std.mem.find(u8, p_bare, "ghp_") == null);
+
+    // Same across leaked markup, known prefix, NUL byte, and Bearer tokens.
+    const p_markup = try actionProblemFor(a, "{\"action\":\"" ++ pat ++ "<arg_key>\"}");
+    try std.testing.expect(std.mem.find(u8, p_markup, "AAAAAA") == null);
+    try std.testing.expect(std.mem.find(u8, p_markup, "<arg_key>") != null);
+
+    const p_prefix = try actionProblemFor(a, "{\"action\":\"run>" ++ pat ++ "\"}");
+    try std.testing.expect(std.mem.find(u8, p_prefix, "AAAAAA") == null);
+
+    const p_nul = try actionProblemFor(a, "{\"action\":\"" ++ pat ++ "\\u0000x\"}");
+    try std.testing.expect(std.mem.find(u8, p_nul, "AAAAAA") == null);
+
+    const p_bearer = try actionProblemFor(a, "{\"action\":\"Bearer " ++ text_utils.repeat("B", 32) ++ "\"}");
+    try std.testing.expect(std.mem.find(u8, p_bearer, "BBBBBB") == null);
+}
+
 test "shell intake drops a placeholder for a field the action does not take" {
     // DeepSeek fills every advertised field; "none" means no session.
     try expectShellRepair(
@@ -4469,6 +4844,421 @@ test "shell request correction suggests only unambiguous repairs without executi
             }
         } else {
             try std.testing.expect(detail.get("retry_with") == null);
+        }
+    }
+}
+
+fn isAsciiDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| {
+        if (byte < '0' or byte > '9') return false;
+    }
+    return true;
+}
+
+fn expectDecodedMatchesStrictJson(arena: Allocator, raw_json: []const u8, decoded: Input) !void {
+    var raw = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json, .{
+        .allocate = .alloc_always,
+        .parse_numbers = false,
+    });
+    if (raw != .object) return error.TestUnexpectedResult;
+    const raw_action = raw.object.get("action") orelse return error.TestUnexpectedResult;
+    if (raw_action != .string) return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(@tagName(decoded.action), raw_action.string);
+    elideKnownNullFields(&raw.object);
+    elideEmptyFieldsOutsideAction(&raw.object, decoded.action);
+    var login_buf: [4096]u8 = undefined;
+    elideLoginShellOnPlainRun(&raw.object, decoded.action, shell_resolver.configuredLoginShellInto(&login_buf));
+    try normalizeCompositeArgument(arena, &raw, "shell");
+
+    var it = raw.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const value = entry.value_ptr.*;
+        if (std.mem.eql(u8, key, "action")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(@tagName(decoded.action), value.string);
+        } else if (std.mem.eql(u8, key, "command")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(decoded.command orelse return error.TestUnexpectedResult, value.string);
+        } else if (std.mem.eql(u8, key, "cwd")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(decoded.cwd orelse return error.TestUnexpectedResult, value.string);
+        } else if (std.mem.eql(u8, key, "session_id")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(decoded.session_id orelse return error.TestUnexpectedResult, value.string);
+        } else if (std.mem.eql(u8, key, "chars")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(decoded.chars orelse return error.TestUnexpectedResult, value.string);
+        } else if (std.mem.eql(u8, key, "profile")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            const parsed_profile = std.meta.stringToEnum(command_environment.Profile, value.string) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.profile orelse return error.TestUnexpectedResult, parsed_profile);
+        } else if (std.mem.eql(u8, key, "tty")) {
+            if (value != .bool) return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.tty, value.bool);
+        } else if (std.mem.eql(u8, key, "reload")) {
+            if (value != .bool) return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.reload, value.bool);
+        } else if (std.mem.eql(u8, key, "force")) {
+            if (value != .bool) return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.force, value.bool);
+        } else if (std.mem.eql(u8, key, "yield_time_ms")) {
+            if (value != .number_string or !isAsciiDigits(value.number_string)) return error.TestUnexpectedResult;
+            const parsed_wait = std.fmt.parseInt(u32, value.number_string, 10) catch return error.TestUnexpectedResult;
+            try std.testing.expectEqual(boundedYieldTime(decoded.action, parsed_wait), decoded.yield_time_ms);
+        } else if (std.mem.eql(u8, key, "timeout_ms")) {
+            if (value != .number_string or !isAsciiDigits(value.number_string)) return error.TestUnexpectedResult;
+            const parsed_timeout = std.fmt.parseInt(u64, value.number_string, 10) catch return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.timeout_ms orelse return error.TestUnexpectedResult, parsed_timeout);
+        } else if (std.mem.eql(u8, key, "shell")) {
+            if (value != .object) return error.TestUnexpectedResult;
+            const sh = decoded.shell orelse return error.TestUnexpectedResult;
+            var sh_it = value.object.iterator();
+            while (sh_it.next()) |sh_entry| {
+                const sk = sh_entry.key_ptr.*;
+                if (!std.mem.eql(u8, sk, "kind") and !std.mem.eql(u8, sk, "path") and !std.mem.eql(u8, sk, "clean_start")) {
+                    return error.TestUnexpectedResult;
+                }
+            }
+            const kind_val = value.object.get("kind") orelse return error.TestUnexpectedResult;
+            if (kind_val != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(@tagName(sh.kind), kind_val.string);
+            const path_val = value.object.get("path") orelse return error.TestUnexpectedResult;
+            if (path_val != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(sh.path, path_val.string);
+            if (value.object.get("clean_start")) |cs_val| {
+                if (cs_val != .bool) return error.TestUnexpectedResult;
+                try std.testing.expectEqual(sh.clean_start, cs_val.bool);
+            } else {
+                try std.testing.expect(!sh.clean_start);
+            }
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expectEqual(decoded.command != null, raw.object.get("command") != null);
+    try std.testing.expectEqual(decoded.cwd != null, raw.object.get("cwd") != null);
+    try std.testing.expectEqual(decoded.session_id != null, raw.object.get("session_id") != null);
+    try std.testing.expectEqual(decoded.chars != null, raw.object.get("chars") != null);
+    try std.testing.expectEqual(decoded.profile != null, raw.object.get("profile") != null);
+    try std.testing.expectEqual(decoded.timeout_ms != null, raw.object.get("timeout_ms") != null);
+    try std.testing.expectEqual(decoded.shell != null, raw.object.get("shell") != null);
+    if (raw.object.get("tty") == null) try std.testing.expect(!decoded.tty);
+    if (raw.object.get("reload") == null) try std.testing.expect(!decoded.reload);
+    if (raw.object.get("force") == null) try std.testing.expect(!decoded.force);
+    if (raw.object.get("yield_time_ms") == null) {
+        try std.testing.expectEqual(defaultYieldTime(decoded.action), decoded.yield_time_ms);
+    }
+}
+
+test "shell strict argument type validation rejects non-conforming JSON field values" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc };
+
+    const RejectCase = struct {
+        input: []const u8,
+        problem: []const u8,
+        retry: ?[]const u8 = null,
+    };
+    const cases = [_]RejectCase{
+        .{ .input = "{\"action\":\"run\",\"command\":[112,119,100]}", .problem = "command must be a string." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":[115,117,98]}", .problem = "cwd must be a string." },
+        .{ .input = "{\"action\":\"interact\",\"session_id\":[115,49]}", .problem = "session_id must be a string." },
+        .{ .input = "{\"action\":\"stop\",\"session_id\":[115,49]}", .problem = "session_id must be a string." },
+        .{ .input = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":[104,105]}", .problem = "chars must be a string." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":[47,111,112,116]}}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"profile\":0}", .problem = "profile must be an advertised value." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"profile\":1}", .problem = "profile must be an advertised value." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"0\"}", .problem = "profile must be an advertised value." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"1\"}", .problem = "profile must be an advertised value." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":0,\"path\":\"/opt/example/bin/sh\"}}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"0\",\"path\":\"/opt/example/bin/sh\"}}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":\"{\\\"kind\\\":0,\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":10.0}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":1e3}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":\"1000\"}", .problem = "yield_time_ms must be an integer.", .retry = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":1000}" },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":4294967296}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":-1}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":-0}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":5000.0}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":1e4}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":\"5000\"}", .problem = "timeout_ms must be an integer.", .retry = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":5000}" },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":18446744073709551616}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":-1}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":-0}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":\"true\"}", .problem = "tty must be a boolean." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":1}", .problem = "tty must be a boolean." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"reload\":\"true\"}", .problem = "reload must be a boolean." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"reload\":1}", .problem = "reload must be a boolean." },
+        .{ .input = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"force\":\"true\"}", .problem = "force must be a boolean." },
+        .{ .input = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"force\":1}", .problem = "force must be a boolean." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\",\"extra\":1}}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\",\"clean_start\":null}}", .problem = "shell must be an object matching its schema." },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("case failed: {s}\n", .{case.input});
+        const decoded = try decode(ctx, case.input);
+        const failure = switch (decoded) {
+            .failure => |text| text,
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestUnexpectedResult;
+            },
+        };
+        defer alloc.free(failure);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, failure, .{});
+        defer parsed.deinit();
+        const detail = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("invalid_shell_request", detail.get("code").?.string);
+        try std.testing.expect(!detail.get("executed").?.bool);
+        var saw_problem = false;
+        for (detail.get("problems").?.array.items) |item| {
+            if (item == .string and std.mem.eql(u8, item.string, case.problem)) {
+                saw_problem = true;
+                break;
+            }
+        }
+        try std.testing.expect(saw_problem);
+        if (case.retry) |expected_retry| {
+            const retry_val = detail.get("retry_with") orelse return error.TestUnexpectedResult;
+            const retry_json = try std.json.Stringify.valueAlloc(alloc, retry_val, .{});
+            defer alloc.free(retry_json);
+            try std.testing.expectEqualStrings(expected_retry, retry_json);
+            const redecoded = try decode(ctx, retry_json);
+            switch (redecoded) {
+                .input => |input| input.deinit(alloc),
+                .failure => |text| {
+                    alloc.free(text);
+                    return error.TestUnexpectedResult;
+                },
+            }
+        } else {
+            try std.testing.expect(detail.get("retry_with") == null);
+        }
+    }
+
+    if (comptime has_runner) {
+        var policy: sandbox_runner.Policy = undefined;
+        const runner_ctx: tool_dispatch.DispatchContext = .{
+            .allocator = alloc,
+            .scratch_allocator = alloc,
+            .sandbox_policy = &policy,
+        };
+        for ([_][]const u8{
+            "{\"action\":\"run\",\"command\":\"true\",\"runner\":0}",
+            "{\"action\":\"run\",\"command\":\"true\",\"runner\":[108,111,99,97,108]}",
+        }) |bad_runner| {
+            const text = try decodeFailureText(alloc, runner_ctx, bad_runner);
+            defer alloc.free(text);
+            try std.testing.expectEqualStrings("runner must be \"local\" or \"remote\"", text);
+        }
+    }
+}
+
+test "shell strict argument type validation accepts valid boundary controls" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc };
+
+    const max_timeout = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":18446744073709551615}");
+    defer max_timeout.deinit(alloc);
+    try std.testing.expectEqual(std.math.maxInt(u64), max_timeout.as(OwnedInput).value.timeout_ms.?);
+
+    const placeholders = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"cwd\":null,\"profile\":\"null\",\"timeout_ms\":null,\"session_id\":\"null\"}");
+    defer placeholders.deinit(alloc);
+    try std.testing.expect(placeholders.as(OwnedInput).value.cwd == null);
+    try std.testing.expect(placeholders.as(OwnedInput).value.profile == null);
+    try std.testing.expect(placeholders.as(OwnedInput).value.timeout_ms == null);
+
+    const string_shell = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"}");
+    defer string_shell.deinit(alloc);
+    const sh = string_shell.as(OwnedInput).value.shell orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ShellKind.executable, sh.kind);
+    try std.testing.expectEqualStrings("/opt/example/bin/sh", sh.path);
+
+    const clean_prof = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"clean\"}");
+    defer clean_prof.deinit(alloc);
+    try std.testing.expectEqual(command_environment.Profile.clean, clean_prof.as(OwnedInput).value.profile.?);
+
+    const user_prof = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"user\"}");
+    defer user_prof.deinit(alloc);
+    try std.testing.expectEqual(command_environment.Profile.user, user_prof.as(OwnedInput).value.profile.?);
+}
+
+test "shell callRun rejects mismatched authority fingerprint without running command" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const marker_path = try arena.print("{s}/marker", .{root});
+    const command = try arena.print("touch {s}", .{marker_path});
+    const base_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = root,
+    };
+    const clean_env = try commandEnvironment(arena, base_ctx, .clean);
+    const user_env = try commandEnvironment(arena, base_ctx, .user);
+
+    const admitted_ctx: command_admission.CommandContext = .{
+        .command = command,
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .environment = clean_env,
+    };
+    const wrong_env_ctx: command_admission.CommandContext = .{
+        .command = command,
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .environment = user_env,
+    };
+
+    const Case = struct {
+        authority: command_admission.CommandExecutionAuthority,
+        cwd: ?[]const u8,
+        expected_code: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .authority = .{ .shell_allowed = .{ .fingerprint = .init(admitted_ctx), .source = .yolo } },
+            .cwd = "sub",
+            .expected_code = "CommandAuthorityContextMismatch",
+        },
+        .{
+            .authority = .{ .shell_allowed = .{ .fingerprint = .init(wrong_env_ctx), .source = .yolo } },
+            .cwd = null,
+            .expected_code = "CommandAuthorityContextMismatch",
+        },
+        .{
+            .authority = .{ .direct_only = .init(admitted_ctx) },
+            .cwd = "sub",
+            .expected_code = "CommandAdmissionChanged",
+        },
+        .{
+            .authority = .{ .direct_only = .init(wrong_env_ctx) },
+            .cwd = null,
+            .expected_code = "CommandAdmissionChanged",
+        },
+    };
+
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    for (cases) |case| {
+        var result = try callRun(.{
+            .allocator = alloc,
+            .scratch_allocator = alloc,
+            .workspace_root = root,
+            .managed_executions = &runtime,
+            .execution_authority = .{ .run_command = case.authority },
+            .max_command_output_bytes = 4096,
+        }, .{
+            .action = .run,
+            .command = command,
+            .cwd = case.cwd,
+            .profile = .clean,
+            .yield_time_ms = 5_000,
+        }, null);
+        defer result.deinit(alloc);
+        switch (result) {
+            .failure => |text| try std.testing.expect(std.mem.find(u8, text, case.expected_code) != null),
+            .success, .rich => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "marker", .{}));
+    }
+}
+
+test "shell strict argument type validation holds on seeded random JSON payloads" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc };
+    var prng = std.Random.DefaultPrng.init(0x7368656c6c3031);
+    const rand = prng.random();
+
+    const actions = [_][]const u8{ "\"run\"", "\"interact\"", "\"stop\"", "0", "null", "[114,117,110]" };
+    const strings = [_][]const u8{ "\"pwd\"", "\"sub\"", "\"null\"", "null", "[112,119,100]", "[]", "42" };
+    const profiles = [_][]const u8{ "\"clean\"", "\"user\"", "\"null\"", "null", "0", "1", "\"0\"", "\"1\"" };
+    const waits = [_][]const u8{ "0", "10", "1000", "10.0", "10.5", "1e3", "\"1000\"", "4294967296", "-1", "-0", "null" };
+    const timeouts = [_][]const u8{ "1", "5000", "18446744073709551615", "5000.0", "1e4", "\"5000\"", "18446744073709551616", "-1", "-0", "null" };
+    const bools = [_][]const u8{ "true", "false", "\"true\"", "1", "null" };
+    const shells = [_][]const u8{
+        "{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\"}",
+        "\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"",
+        "{\"kind\":0,\"path\":\"/opt/example/bin/sh\"}",
+        "{\"kind\":\"0\",\"path\":\"/opt/example/bin/sh\"}",
+        "{\"kind\":\"executable\",\"path\":[47,111,112,116]}",
+        "{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\",\"clean_start\":null}",
+        "{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\",\"extra\":1}",
+        "null",
+    };
+
+    const pick = struct {
+        fn one(r: std.Random, list: []const []const u8) []const u8 {
+            return list[r.uintLessThan(usize, list.len)];
+        }
+    }.one;
+
+    for (0..320) |_| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var buf: std.Io.Writer.Allocating = .init(arena);
+        try buf.writer.writeByte('{');
+        try buf.writer.print("\"action\":{s}", .{pick(rand, &actions)});
+        if (rand.boolean()) try buf.writer.print(",\"command\":{s}", .{pick(rand, &strings)});
+        if (rand.boolean()) try buf.writer.print(",\"cwd\":{s}", .{pick(rand, &strings)});
+        if (rand.boolean()) try buf.writer.print(",\"profile\":{s}", .{pick(rand, &profiles)});
+        if (rand.boolean()) try buf.writer.print(",\"yield_time_ms\":{s}", .{pick(rand, &waits)});
+        if (rand.boolean()) try buf.writer.print(",\"timeout_ms\":{s}", .{pick(rand, &timeouts)});
+        if (rand.boolean()) try buf.writer.print(",\"tty\":{s}", .{pick(rand, &bools)});
+        if (rand.boolean()) try buf.writer.print(",\"reload\":{s}", .{pick(rand, &bools)});
+        if (rand.boolean()) try buf.writer.print(",\"session_id\":{s}", .{pick(rand, &strings)});
+        if (rand.boolean()) try buf.writer.print(",\"chars\":{s}", .{pick(rand, &strings)});
+        if (rand.boolean()) try buf.writer.print(",\"force\":{s}", .{pick(rand, &bools)});
+        if (rand.uintLessThan(u8, 4) == 0) try buf.writer.print(",\"shell\":{s}", .{pick(rand, &shells)});
+        if (rand.uintLessThan(u8, 5) == 0) try buf.writer.writeAll(",\"extra\":1");
+        try buf.writer.writeByte('}');
+
+        const payload = buf.written();
+        errdefer std.debug.print("seed payload failed: {s}\n", .{payload});
+        if (try decodeInputFor(alloc, payload, false)) |decoded| {
+            defer decoded.deinit(alloc);
+            try expectDecodedMatchesStrictJson(arena, payload, decoded.as(OwnedInput).value);
+        } else {
+            const res = try decode(ctx, payload);
+            const failure = switch (res) {
+                .failure => |text| text,
+                .input => |input| {
+                    input.deinit(alloc);
+                    return error.TestUnexpectedResult;
+                },
+            };
+            defer alloc.free(failure);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(failure));
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, failure, .{});
+            const detail = parsed.object.get("error").?.object;
+            try std.testing.expectEqualStrings("invalid_shell_request", detail.get("code").?.string);
+            try std.testing.expect(!detail.get("executed").?.bool);
+            if (detail.get("retry_with")) |retry_val| {
+                const retry_json = try std.json.Stringify.valueAlloc(arena, retry_val, .{});
+                const redecoded = try decode(ctx, retry_json);
+                switch (redecoded) {
+                    .input => |input| input.deinit(alloc),
+                    .failure => |text| {
+                        alloc.free(text);
+                        return error.TestUnexpectedResult;
+                    },
+                }
+            }
         }
     }
 }
@@ -5527,7 +6317,7 @@ test "shell snapshot keeps bounded head tail and control metadata" {
     }, null);
     defer alloc.free(body);
 
-    try std.testing.expect(body.len <= 16 * 1024);
+    try std.testing.expect(body.len > 12 * 1024 and body.len <= 16 * 1024);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const object = parsed.value.object;
@@ -5540,6 +6330,242 @@ test "shell snapshot keeps bounded head tail and control metadata" {
     try std.testing.expect(std.mem.find(u8, projected, "HEAD_SENTINEL") != null);
     try std.testing.expect(std.mem.find(u8, projected, "TAIL_SENTINEL") != null);
     try std.testing.expect(std.mem.find(u8, projected, "bytes omitted") != null);
+}
+
+test "shell snapshot keeps 48 KiB output inline and truncates over 64 KiB with handle" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+
+    // 48 KiB completed output fits inside the 64 KiB inline cap without truncation.
+    const output_48k = "HEAD_48K\n" ++ text_utils.repeat("a", 48 * 1024) ++ "\nTAIL_48K";
+    const inline_body = try formatSnapshot(alloc, testReplaySnapshot(completed, output_48k, false, false, test_replay_handle), null);
+    defer alloc.free(inline_body);
+    try std.testing.expect(inline_body.len > 48 * 1024 and inline_body.len <= 64 * 1024);
+    var inline_parsed = try std.json.parseFromSlice(std.json.Value, alloc, inline_body, .{});
+    defer inline_parsed.deinit();
+    const inline_obj = inline_parsed.value.object;
+    try std.testing.expect(inline_obj.get("output_truncated") == null);
+    try std.testing.expect(inline_obj.get("full_output_handle") == null);
+    try std.testing.expectEqualStrings(output_48k, inline_obj.get("output_delta").?.string);
+
+    // 40 KiB running snapshot also stays inline without truncation.
+    const output_40k = "RUN_HEAD\n" ++ text_utils.repeat("r", 40 * 1024) ++ "\nRUN_TAIL";
+    const running_body = try formatSnapshot(alloc, testReplaySnapshot(.running, output_40k, false, false, null), null);
+    defer alloc.free(running_body);
+    try std.testing.expect(running_body.len <= 64 * 1024);
+    var running_parsed = try std.json.parseFromSlice(std.json.Value, alloc, running_body, .{});
+    defer running_parsed.deinit();
+    try std.testing.expect(running_parsed.value.object.get("output_truncated") == null);
+    try std.testing.expectEqualStrings(output_40k, running_parsed.value.object.get("output_delta").?.string);
+
+    // 50 KiB raw output whose JSON-escaped form exceeds 64 KiB truncates to a 16 KiB preview with handle.
+    const escaped_over = "ESC_HEAD\n" ++ text_utils.repeat("a", 30 * 1024) ++ text_utils.repeat("\n", 20 * 1024) ++ "ESC_TAIL";
+    const escaped_body = try formatSnapshot(alloc, testReplaySnapshot(completed, escaped_over, false, false, test_replay_handle), null);
+    defer alloc.free(escaped_body);
+    try std.testing.expect(escaped_body.len > 12 * 1024 and escaped_body.len <= 16 * 1024);
+    var escaped_parsed = try std.json.parseFromSlice(std.json.Value, alloc, escaped_body, .{});
+    defer escaped_parsed.deinit();
+    const escaped_obj = escaped_parsed.value.object;
+    try std.testing.expect(escaped_obj.get("output_truncated").?.bool);
+    try std.testing.expectEqualStrings(test_replay_handle, escaped_obj.get("full_output_handle").?.string);
+    const escaped_delta = escaped_obj.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, escaped_delta, "ESC_HEAD") != null);
+    try std.testing.expect(std.mem.find(u8, escaped_delta, "ESC_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, escaped_delta, "bytes omitted") != null);
+}
+
+test "shell snapshot exact 64 KiB boundary and 70 KiB without replay handle" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+    const states = [_]managed_execution.SnapshotState{ .running, completed };
+
+    // 70 KiB with no replay handle truncates into the 64 KiB cap (not 16 KiB) and omits handle wording.
+    const output_70k = "NH_HEAD\n" ++ text_utils.repeat("n", 70 * 1024) ++ "\nNH_TAIL";
+    for (states) |state| {
+        const res = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(state, output_70k, false, false, null), null, 64 * 1024);
+        defer alloc.free(res.body);
+        try std.testing.expect(res.inexact);
+        try std.testing.expect(res.body.len > 60 * 1024 and res.body.len <= 64 * 1024);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, res.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expect(obj.get("output_truncated").?.bool);
+        try std.testing.expect(obj.get("full_output_handle") == null);
+        const delta = obj.get("output_delta").?.string;
+        try std.testing.expect(std.mem.find(u8, delta, "bytes omitted") != null);
+        try std.testing.expect(std.mem.find(u8, delta, "use full_output_handle") == null);
+    }
+
+    // Exact 64 KiB serialized JSON stays inline; 64 KiB + 1 drops to 16 KiB with handle or 64 KiB without.
+    const empty_body = try formatSnapshotRaw(alloc, testReplaySnapshot(completed, "", false, false, test_replay_handle), null, "", false, false);
+    defer alloc.free(empty_body);
+    const exact_payload_len = 64 * 1024 - empty_body.len;
+    const exact_buf = try alloc.alloc(u8, exact_payload_len + 1);
+    defer alloc.free(exact_buf);
+    @memset(exact_buf, 'a');
+
+    const fit = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, exact_buf[0..exact_payload_len], false, false, test_replay_handle), null, 64 * 1024);
+    defer alloc.free(fit.body);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), fit.body.len);
+    try std.testing.expect(!fit.inexact);
+    var fit_parsed = try std.json.parseFromSlice(std.json.Value, alloc, fit.body, .{});
+    defer fit_parsed.deinit();
+    try std.testing.expect(fit_parsed.value.object.get("output_truncated") == null);
+    try std.testing.expect(fit_parsed.value.object.get("full_output_handle") == null);
+
+    const over_with_handle = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, exact_buf, false, false, test_replay_handle), null, 64 * 1024);
+    defer alloc.free(over_with_handle.body);
+    try std.testing.expect(over_with_handle.inexact);
+    try std.testing.expect(over_with_handle.body.len > 12 * 1024 and over_with_handle.body.len <= 16 * 1024);
+    var owh_parsed = try std.json.parseFromSlice(std.json.Value, alloc, over_with_handle.body, .{});
+    defer owh_parsed.deinit();
+    try std.testing.expect(owh_parsed.value.object.get("output_truncated").?.bool);
+    try std.testing.expectEqualStrings(test_replay_handle, owh_parsed.value.object.get("full_output_handle").?.string);
+
+    const over_no_handle = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, exact_buf, false, false, null), null, 64 * 1024);
+    defer alloc.free(over_no_handle.body);
+    try std.testing.expect(over_no_handle.inexact);
+    try std.testing.expect(over_no_handle.body.len > 60 * 1024 and over_no_handle.body.len <= 64 * 1024);
+    var onh_parsed = try std.json.parseFromSlice(std.json.Value, alloc, over_no_handle.body, .{});
+    defer onh_parsed.deinit();
+    try std.testing.expect(onh_parsed.value.object.get("output_truncated").?.bool);
+    try std.testing.expect(onh_parsed.value.object.get("full_output_handle") == null);
+
+    // 32 KiB escaped (NUL/invalid UTF-8) stays inline with handle; ANSI SGR stays model-safe without handle.
+    const esc_32k = text_utils.repeat("e", 32 * 1024) ++ "\x00\xff";
+    const esc_res = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, esc_32k, false, false, test_replay_handle), null, 64 * 1024);
+    defer alloc.free(esc_res.body);
+    try std.testing.expect(esc_res.inexact and esc_res.body.len <= 64 * 1024);
+    var esc_parsed = try std.json.parseFromSlice(std.json.Value, alloc, esc_res.body, .{});
+    defer esc_parsed.deinit();
+    try std.testing.expect(esc_parsed.value.object.get("output_truncated") == null);
+    try std.testing.expect(esc_parsed.value.object.get("output_terminal_safe").?.bool);
+    try std.testing.expectEqualStrings(test_replay_handle, esc_parsed.value.object.get("full_output_handle").?.string);
+
+    const ansi_32k = "\x1b[1m" ++ text_utils.repeat("s", 32 * 1024) ++ "\x1b[0m";
+    const ansi_res = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, ansi_32k, false, false, test_replay_handle), null, 64 * 1024);
+    defer alloc.free(ansi_res.body);
+    try std.testing.expect(!ansi_res.inexact and ansi_res.body.len <= 64 * 1024);
+    var ansi_parsed = try std.json.parseFromSlice(std.json.Value, alloc, ansi_res.body, .{});
+    defer ansi_parsed.deinit();
+    try std.testing.expect(ansi_parsed.value.object.get("output_terminal_safe") == null);
+    try std.testing.expect(ansi_parsed.value.object.get("full_output_handle") == null);
+}
+
+test "shell snapshot formatSnapshotWithLimitTracked invariants across seeded inputs" {
+    const alloc = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x7709_0002);
+    const rand = prng.random();
+    const key_caps = [_]usize{ 0, 10, 128, 1024, 8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024 };
+    const utf8_chunks = [_][]const u8{ "\xc3\xa9", "\xe2\x98\x83", "\xf0\x9f\x98\x80", "a" };
+    const esc_bytes = "a\"b\\c\nd\re\tf";
+    const hostile_bytes = [_]u8{ 0x00, 0xff, 0x1b, 'x', 'y', '\n' };
+    var payload_buf = try alloc.alloc(u8, 80 * 1024);
+    defer alloc.free(payload_buf);
+
+    for (0..256) |_| {
+        const max_bytes: usize = if (rand.intRangeAtMost(u8, 0, 9) < 6)
+            key_caps[rand.intRangeLessThan(usize, 0, key_caps.len)]
+        else
+            rand.intRangeAtMost(usize, 0, 128 * 1024);
+
+        const len: usize = switch (rand.intRangeAtMost(u8, 0, 3)) {
+            0 => rand.intRangeAtMost(usize, 0, 64),
+            1 => rand.intRangeAtMost(usize, 16 * 1024 - 512, 16 * 1024 + 512),
+            2 => rand.intRangeAtMost(usize, 64 * 1024 - 512, 64 * 1024 + 512),
+            else => rand.intRangeAtMost(usize, 0, payload_buf.len),
+        };
+        const byte_class = rand.intRangeAtMost(u8, 0, 3);
+        var pos: usize = 0;
+        switch (byte_class) {
+            0 => while (pos < len) : (pos += 1) {
+                payload_buf[pos] = 'a' + rand.intRangeLessThan(u8, 0, 26);
+            },
+            1 => while (pos < len) : (pos += 1) {
+                payload_buf[pos] = esc_bytes[rand.intRangeLessThan(usize, 0, esc_bytes.len)];
+            },
+            2 => while (pos < len) {
+                const chunk = utf8_chunks[rand.intRangeLessThan(usize, 0, utf8_chunks.len)];
+                if (pos + chunk.len <= len) {
+                    @memcpy(payload_buf[pos .. pos + chunk.len], chunk);
+                    pos += chunk.len;
+                } else {
+                    payload_buf[pos] = 'u';
+                    pos += 1;
+                }
+            },
+            else => while (pos < len) : (pos += 1) {
+                payload_buf[pos] = hostile_bytes[rand.intRangeLessThan(usize, 0, hostile_bytes.len)];
+            },
+        }
+
+        const has_handle = rand.boolean();
+        const is_running = rand.boolean();
+        const in_truncated = rand.boolean();
+        const in_incomplete = rand.boolean();
+        const in_prior_truncated = rand.boolean();
+        const accepted_bytes: ?u32 = if (rand.boolean()) 42 else null;
+        const state: managed_execution.SnapshotState = if (is_running) .running else .{ .completed = .{ .exit_code = 0 } };
+        var snap = testReplaySnapshot(
+            state,
+            payload_buf[0..len],
+            in_truncated,
+            in_incomplete,
+            if (has_handle) test_replay_handle else null,
+        );
+        snap.prior_output_truncated = in_prior_truncated;
+        if (len >= 16 and in_truncated and rand.boolean()) {
+            const head_len = rand.intRangeAtMost(usize, 0, len / 2);
+            const tail_start = rand.intRangeAtMost(usize, head_len, len);
+            snap.output_gap = .{
+                .head_len = head_len,
+                .tail_start = tail_start,
+                .tail_starts_line = rand.boolean(),
+                .omitted_bytes = 100,
+            };
+        }
+
+        const res = try formatSnapshotWithLimitTracked(alloc, snap, accepted_bytes, max_bytes);
+        defer alloc.free(res.body);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(res.body));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, res.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const delta_str = obj.get("output_delta").?.string;
+        try std.testing.expect(std.unicode.utf8ValidateSlice(delta_str));
+        const res_truncated = if (obj.get("output_truncated")) |v| v.bool else false;
+        const res_escaped = if (obj.get("output_terminal_safe")) |v| v.bool else false;
+        const res_handle = obj.get("full_output_handle");
+
+        const inline_cap = tool_result_limits.effectiveInlineCap(max_bytes, .shell);
+        const preview_cap = if (has_handle)
+            tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external)
+        else
+            inline_cap;
+
+        const expect_handle = has_handle and (res_truncated or in_incomplete or res_escaped or in_prior_truncated);
+        try std.testing.expectEqual(expect_handle, res_handle != null);
+
+        if (!res_truncated) {
+            try std.testing.expectEqual(res_escaped or in_truncated or in_incomplete, res.inexact);
+            if (len > 0) try std.testing.expect(res.body.len <= inline_cap);
+        } else {
+            try std.testing.expect(res.inexact);
+            if (delta_str.len > 0) {
+                if (!in_truncated) {
+                    try std.testing.expect(res.body.len <= preview_cap);
+                } else {
+                    try std.testing.expect(res.body.len <= inline_cap);
+                }
+            } else {
+                const empty_trunc = try formatSnapshotRaw(alloc, snap, accepted_bytes, "", true, true);
+                defer alloc.free(empty_trunc);
+                if (len > 0 and !in_truncated and snap.output_gap == null) {
+                    try std.testing.expect(preview_cap < empty_trunc.len + truncation_marker_max_bytes + 64);
+                }
+            }
+        }
+    }
 }
 
 test "shell snapshot projects hostile bytes as readable terminal-safe text" {
@@ -5737,7 +6763,8 @@ test "ended captured shell emits full_output_handle after JSON-truncated running
     });
     defer started.deinit(alloc);
     try progress.ready.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } });
-    var started_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &started, .run);
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .max_tool_result_bytes = 16 * 1024 };
+    var started_res = try finishPrepared(ctx, &runtime, &started, .run);
     defer started_res.deinit(alloc);
     try std.testing.expect(started_res == .success);
 
@@ -5749,7 +6776,7 @@ test "ended captured shell emits full_output_handle after JSON-truncated running
 
     var mid = try runtime.wait(alloc, execution_id, 0, null);
     defer mid.deinit(alloc);
-    var mid_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &mid, .command);
+    var mid_res = try finishPrepared(ctx, &runtime, &mid, .command);
     defer mid_res.deinit(alloc);
     try std.testing.expect(mid_res == .success);
     var mid_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mid_res.success, .{});
@@ -5766,7 +6793,7 @@ test "ended captured shell emits full_output_handle after JSON-truncated running
 
     var done = try runtime.wait(alloc, execution_id, 5_000, null);
     defer done.deinit(alloc);
-    var done_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &done, .command);
+    var done_res = try finishPrepared(ctx, &runtime, &done, .command);
     defer done_res.deinit(alloc);
     try std.testing.expect(done_res == .success);
     var done_parsed = try std.json.parseFromSlice(std.json.Value, alloc, done_res.success, .{});
@@ -6033,6 +7060,156 @@ test "a shell result clipped only by the result limit keeps its handle" {
     try std.testing.expect(std.mem.find(u8, object.get("output_delta").?.string, "use full_output_handle") != null);
 }
 
+fn parseOmittedMarker(delta: []const u8) !struct { head: []const u8, marker: []const u8, tail: []const u8, count: u64 } {
+    const tag = " bytes omitted";
+    const tag_pos = std.mem.find(u8, delta, tag) orelse return error.TestExpectedEqual;
+    const line_start = std.mem.findScalarLast(u8, delta[0..tag_pos], '\n') orelse return error.TestExpectedEqual;
+    const line_end_rel = std.mem.findScalar(u8, delta[tag_pos..], '\n') orelse return error.TestExpectedEqual;
+    const line_end = tag_pos + line_end_rel;
+    const prefix = "\n... ";
+    try std.testing.expect(std.mem.startsWith(u8, delta[line_start..], prefix));
+    if (tag_pos <= line_start + prefix.len) return error.TestExpectedEqual;
+    const count_slice = delta[line_start + prefix.len .. tag_pos];
+    const count = try std.fmt.parseInt(u64, count_slice, 10);
+    return .{
+        .head = delta[0..line_start],
+        .marker = delta[line_start + 1 .. line_end],
+        .tail = delta[line_end + 1 ..],
+        .count = count,
+    };
+}
+
+test "truncated shell snapshot without output_file omits the full_output_handle hint" {
+    const alloc = std.testing.allocator;
+    const output = "HEAD\n" ++ text_utils.repeat("r", 4 * 1024) ++ "\nTAIL";
+    const body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(.running, output, false, false, null), null, 1024);
+    defer alloc.free(body);
+    try std.testing.expect(body.len <= 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("full_output_handle") == null);
+    try std.testing.expect(obj.get("output_truncated").?.bool);
+    const delta = obj.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, delta, "use full_output_handle") == null);
+    try std.testing.expect(std.mem.find(u8, delta, "full_output_handle") == null);
+    const parts = try parseOmittedMarker(delta);
+    try std.testing.expectEqual(@as(u64, output.len), parts.head.len + parts.count + parts.tail.len);
+    try std.testing.expect(std.mem.startsWith(u8, output, parts.head));
+    try std.testing.expect(std.mem.endsWith(u8, output, parts.tail));
+
+    // Tiny budget fallback with an empty delta must not flip output_truncated true.
+    const empty_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(.{ .completed = .{ .exit_code = 0 } }, "", false, false, null), null, 16);
+    defer alloc.free(empty_body);
+    var empty_parsed = try std.json.parseFromSlice(std.json.Value, alloc, empty_body, .{});
+    defer empty_parsed.deinit();
+    try std.testing.expect(empty_parsed.value.object.get("output_truncated") == null);
+}
+
+test "truncated shell snapshot reports exact omitted byte counts across digit boundary and output_gap" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+
+    // Sweep limits around the 99 -> 100 omitted-byte digit-width transition.
+    // Mark prior_output_truncated so the exact envelope already carries full_output_handle,
+    // allowing omitted counts below 100 before the untruncated payload fits.
+    const small = text_utils.repeat("a", 500);
+    for ([_]?[]const u8{ test_replay_handle, null }) |maybe_handle| {
+        var saw_two_digit = false;
+        var saw_three_digit = false;
+        var small_snap = testReplaySnapshot(completed, small, false, false, maybe_handle);
+        small_snap.prior_output_truncated = true;
+        for (450..650) |limit| {
+            const body = try formatSnapshotWithLimit(alloc, small_snap, null, limit);
+            defer alloc.free(body);
+            try std.testing.expect(body.len <= limit);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            if (obj.get("output_truncated")) |flag| {
+                try std.testing.expectEqual(true, flag.bool);
+                const parts = try parseOmittedMarker(obj.get("output_delta").?.string);
+                try std.testing.expect(parts.count > 0);
+                try std.testing.expectEqual(@as(u64, small.len), parts.head.len + parts.count + parts.tail.len);
+                const has_hint = std.mem.find(u8, parts.marker, "use full_output_handle") != null;
+                try std.testing.expectEqual(maybe_handle != null, has_hint);
+                if (parts.count < 100) saw_two_digit = true;
+                if (parts.count >= 100) saw_three_digit = true;
+            }
+        }
+        try std.testing.expectEqual(true, saw_two_digit);
+        try std.testing.expectEqual(true, saw_three_digit);
+    }
+
+    // UTF-8 multi-byte boundaries keep exact byte counts.
+    const utf8 = text_utils.repeat("h\xc3\xa9llo\n", 400);
+    const utf8_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, utf8, false, false, test_replay_handle), null, 1024);
+    defer alloc.free(utf8_body);
+    var utf8_parsed = try std.json.parseFromSlice(std.json.Value, alloc, utf8_body, .{});
+    defer utf8_parsed.deinit();
+    const utf8_parts = try parseOmittedMarker(utf8_parsed.value.object.get("output_delta").?.string);
+    try std.testing.expectEqual(@as(u64, utf8.len), utf8_parts.head.len + utf8_parts.count + utf8_parts.tail.len);
+    try std.testing.expect(std.mem.startsWith(u8, utf8, utf8_parts.head));
+    try std.testing.expect(std.mem.endsWith(u8, utf8, utf8_parts.tail));
+
+    // Pre-truncated snapshot with output_gap reports combined omitted bytes and drops the inner marker.
+    const kept_head = "HEAD_" ++ text_utils.repeat("a", 32 * 1024 - 5);
+    const kept_tail = text_utils.repeat("a", 32 * 1024 - 5) ++ "_TAIL";
+    const gap_omitted: u64 = 14_464;
+    const inner = "\n[... 14464 bytes truncated ...]\n";
+    const delta = try std.mem.concat(alloc, u8, &.{ kept_head, inner, kept_tail });
+    defer alloc.free(delta);
+    var snap = testReplaySnapshot(completed, delta, true, false, test_replay_handle);
+    snap.output_gap = .{
+        .head_len = kept_head.len,
+        .tail_start = kept_head.len + inner.len,
+        .tail_starts_line = false,
+        .omitted_bytes = gap_omitted,
+    };
+    const gap_body = try formatSnapshotWithLimit(alloc, snap, null, 64 * 1024);
+    defer alloc.free(gap_body);
+    var gap_parsed = try std.json.parseFromSlice(std.json.Value, alloc, gap_body, .{});
+    defer gap_parsed.deinit();
+    const gap_delta = gap_parsed.value.object.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, gap_delta, "bytes truncated") == null);
+    const gap_parts = try parseOmittedMarker(gap_delta);
+    const expected_total: u64 = kept_head.len + gap_omitted + kept_tail.len;
+    try std.testing.expectEqual(expected_total, gap_parts.head.len + gap_parts.count + gap_parts.tail.len);
+}
+
+test "truncated shell snapshot preserves CR LF TAB and marker newlines while escaping head and tail hazards" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+    const head_raw = "H1\r\nH2\t\x1b[31mRED\x1b[0m\x00AFTER\n";
+    const tail_raw = "\nT1\t\x1b[32mGRN\x1b[0m\xc2\x9b\u{202e}\xffTAIL\r\n";
+    const raw = head_raw ++ text_utils.repeat("m", 4 * 1024) ++ tail_raw;
+    const body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, raw, false, false, test_replay_handle), null, 1024);
+    defer alloc.free(body);
+    try std.testing.expect(body.len <= 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("output_terminal_safe").?.bool);
+    const delta = obj.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, delta, "\\x0a") == null);
+    try std.testing.expect(std.mem.find(u8, delta, "\\x0d") == null);
+    try std.testing.expect(std.mem.find(u8, delta, "\\x09") == null);
+    try std.testing.expect(std.mem.startsWith(u8, delta, "H1\r\nH2\t\\x1b[31mRED\\x1b[0m\\x00AFTER\n"));
+    try std.testing.expect(std.mem.endsWith(u8, delta, "\nT1\t\\x1b[32mGRN\\x1b[0m\\u{009b}\\u{202e}\\xffTAIL\r\n"));
+    const parts = try parseOmittedMarker(delta);
+    try std.testing.expect(std.mem.find(u8, parts.marker, "use full_output_handle") != null);
+
+    // When only head contains NUL, tail's raw ESC is still escaped because output_terminal_safe is true.
+    const one_side = "A\x00B\n" ++ text_utils.repeat("z", 4 * 1024) ++ "\n\x1b[32mOK\n";
+    const one_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, one_side, false, false, test_replay_handle), null, 1024);
+    defer alloc.free(one_body);
+    var one_parsed = try std.json.parseFromSlice(std.json.Value, alloc, one_body, .{});
+    defer one_parsed.deinit();
+    const one_delta = one_parsed.value.object.get("output_delta").?.string;
+    try std.testing.expect(std.mem.findScalar(u8, one_delta, 0x1b) == null);
+    try std.testing.expect(std.mem.endsWith(u8, one_delta, "\n\\x1b[32mOK\n"));
+}
+
 test "running shell snapshot leaves continuation intent to the caller" {
     const alloc = std.testing.allocator;
     const body = try formatSnapshot(alloc, .{
@@ -6102,7 +7279,7 @@ test "registered shell empty observation waits through one managed execution" {
     );
     const command_ctx = command_admission.CommandContext{
         .command = "sleep 2; printf done",
-        .resolved_cwd = "/tmp",
+        .resolved_cwd = try resolveCwd(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, "/tmp", false),
         .target_os = @import("builtin").target.os.tag,
         .environment = environment,
     };
@@ -6247,7 +7424,7 @@ test "a shell run that goes on in the background keeps only its result in the tu
     const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
         .fingerprint = .init(.{
             .command = command,
-            .resolved_cwd = "/tmp",
+            .resolved_cwd = try resolveCwd(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, "/tmp", false),
             .target_os = builtin.target.os.tag,
             .environment = environment,
         }),
@@ -6359,10 +7536,11 @@ const SteeringCancelTest = struct {
         arguments: []const u8,
         turn_id: u64,
     ) !Started {
+        const resolved_cwd = try resolveCwd(self.environment_arena.allocator(), .{ .allocator = self.alloc, .workspace_root = "/tmp" }, "/tmp", false);
         const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
             .fingerprint = .init(.{
                 .command = command,
-                .resolved_cwd = "/tmp",
+                .resolved_cwd = resolved_cwd,
                 .target_os = @import("builtin").target.os.tag,
                 .environment = self.environment,
             }),
@@ -8116,4 +9294,596 @@ test "captured shell run exports the chat and the agent of its call, not the ses
     }, null);
     defer without_session.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, without_session.success, "ids=unset/unset") != null);
+}
+
+const shell_action_repair_buffer_bytes: usize = 512;
+
+fn fuzzShellActionRepair(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [shell_action_repair_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const raw_corr = try request_correction(arena, raw, false);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(raw_corr));
+    if (!std.unicode.utf8ValidateSlice(raw)) return;
+    var encoded: std.Io.Writer.Allocating = .init(arena);
+    try encoded.writer.writeAll("{\"action\":");
+    try text_utils.writeJsonCompact(raw, &encoded.writer);
+    try encoded.writer.writeByte('}');
+    var parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, encoded.written(), .{});
+    const cls = classifyAction(.{ .string = raw });
+    const repaired = try repairCommandInAction(null, arena, &parsed.object) != null;
+    try std.testing.expectEqual(cls == .command_line, repaired);
+    if (cls == .valid) return;
+    if (repaired) {
+        try std.testing.expectEqualStrings("run", parsed.object.get("action").?.string);
+        try std.testing.expectEqualStrings(raw, parsed.object.get("command").?.string);
+        try std.testing.expect(std.mem.findScalar(u8, raw, 0) == null);
+    }
+    const corr = try request_correction(arena, encoded.written(), false);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(corr) and corr.len <= 1024);
+    const err = (try std.json.parseFromSliceLeaky(std.json.Value, arena, corr, .{})).object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_shell_request", err.get("code").?.string);
+    try std.testing.expect(!err.get("executed").?.bool and err.get("retry_with") == null);
+    const problems = err.get("problems").?.array.items;
+    try std.testing.expect(problems.len == 1 and text_utils.isTerminalSafe(problems[0].string));
+}
+
+test "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzShellActionRepair, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",                                  "run",                    "runn",        "run>out", "run\n\">", "interact<arg_key>a",
+            "echo \xef\xbd\x9cDSML\xef\xbd\x9c", "echo \x1b[31m<arg_key>", "echo \x00ok", "ls -la",
+        }) ++ @import("fuzz_corpus").shell_action_repair.*),
+    });
+}
+
+const ShellCwdFixture = struct {
+    tmp: std.testing.TmpDir,
+    workspace: []u8,
+    locked_000: []u8,
+    locked_444: []u8,
+    exec_only: []u8,
+    enforce_modes: bool,
+
+    fn init(alloc: Allocator) !ShellCwdFixture {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "valid");
+        try tmp.dir.createDirPath(io, "exec_only");
+        try tmp.dir.createDirPath(io, "locked_000");
+        try tmp.dir.createDirPath(io, "locked_444");
+        var plain = try tmp.dir.createFile(io, "plain", .{});
+        plain.close(io);
+        try tmp.dir.symLink(io, "valid", "link_dir", .{ .is_directory = true });
+        try tmp.dir.symLink(io, "plain", "link_file", .{});
+        try tmp.dir.symLink(io, "absent", "link_dangling", .{});
+        try tmp.dir.symLink(io, "loop", "loop", .{});
+
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(workspace);
+        const locked_000 = try std.Io.Dir.path.join(alloc, &.{ workspace, "locked_000" });
+        errdefer alloc.free(locked_000);
+        const locked_444 = try std.Io.Dir.path.join(alloc, &.{ workspace, "locked_444" });
+        errdefer alloc.free(locked_444);
+        const exec_only = try std.Io.Dir.path.join(alloc, &.{ workspace, "exec_only" });
+        errdefer alloc.free(exec_only);
+
+        var enforce_modes = false;
+        if (comptime builtin.target.os.tag != .windows and !host_target.is_wasm) {
+            try std.Io.Dir.cwd().setFilePermissions(io, locked_000, std.Io.File.Permissions.fromMode(0o000), .{});
+            errdefer restoreFixtureDirMode(locked_000);
+            try std.Io.Dir.cwd().setFilePermissions(io, locked_444, std.Io.File.Permissions.fromMode(0o444), .{});
+            errdefer restoreFixtureDirMode(locked_444);
+            try std.Io.Dir.cwd().setFilePermissions(io, exec_only, std.Io.File.Permissions.fromMode(0o111), .{});
+            errdefer restoreFixtureDirMode(exec_only);
+            enforce_modes = if (std.Io.Dir.accessAbsolute(io, locked_000, .{ .execute = true })) |_| false else |_| true;
+        }
+        return .{
+            .tmp = tmp,
+            .workspace = workspace,
+            .locked_000 = locked_000,
+            .locked_444 = locked_444,
+            .exec_only = exec_only,
+            .enforce_modes = enforce_modes,
+        };
+    }
+
+    fn deinit(self: *ShellCwdFixture, alloc: Allocator) void {
+        if (comptime builtin.target.os.tag != .windows and !host_target.is_wasm) {
+            restoreFixtureDirMode(self.locked_000);
+            restoreFixtureDirMode(self.locked_444);
+            restoreFixtureDirMode(self.exec_only);
+        }
+        alloc.free(self.exec_only);
+        alloc.free(self.locked_444);
+        alloc.free(self.locked_000);
+        alloc.free(self.workspace);
+        self.tmp.cleanup();
+    }
+};
+
+fn restoreFixtureDirMode(path: []const u8) void {
+    std.Io.Dir.cwd().setFilePermissions(
+        std.testing.io,
+        path,
+        std.Io.File.Permissions.fromMode(0o755),
+        .{},
+    ) catch {
+        // Best-effort cleanup so `tmp.cleanup()` can remove the fixture directory during deinit.
+    };
+}
+
+fn checkCwdClassification(
+    workspace: []const u8,
+    enforce_modes: bool,
+    cwd: ?[]const u8,
+    tty: bool,
+    check_primary: bool,
+) !void {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = workspace,
+        .captured_command_host = .workspace_clean,
+    };
+    const resolved_err: ?anyerror = if (resolveCwd(arena, ctx, cwd, check_primary)) |_| null else |err| err;
+    const refusal = try validateRun(ctx, arena, .{
+        .action = .run,
+        .command = "pwd",
+        .cwd = cwd,
+        .tty = tty,
+    });
+    defer if (refusal) |text| alloc.free(text);
+
+    if (resolved_err) |err| {
+        const expected = try arena.print("shell run cwd is invalid: {s}", .{@errorName(err)});
+        try std.testing.expectEqualStrings(expected, refusal orelse return error.TestExpectedEqual);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), refusal);
+    }
+
+    const name = cwd orelse return;
+    if (std.mem.eql(u8, name, "valid") or std.mem.eql(u8, name, "link_dir") or std.mem.eql(u8, name, "exec_only") or std.mem.eql(u8, name, ".")) {
+        try std.testing.expectEqual(@as(?anyerror, null), resolved_err);
+    } else if (std.mem.eql(u8, name, "plain") or std.mem.eql(u8, name, "link_file") or std.mem.eql(u8, name, "plain/child")) {
+        try std.testing.expectEqual(@as(?anyerror, error.NotDir), resolved_err);
+    } else if (std.mem.eql(u8, name, "missing") or std.mem.eql(u8, name, "link_dangling")) {
+        try std.testing.expectEqual(@as(?anyerror, error.FileNotFound), resolved_err);
+    } else if (std.mem.eql(u8, name, "loop")) {
+        try std.testing.expectEqual(@as(?anyerror, error.SymLinkLoop), resolved_err);
+    } else if (enforce_modes and (std.mem.eql(u8, name, "locked_000") or std.mem.eql(u8, name, "locked_444"))) {
+        const err = resolved_err orelse return error.TestExpectedEqual;
+        try std.testing.expect(err == error.AccessDenied or err == error.PermissionDenied);
+    }
+}
+
+test "resolveCwd and validateRun reject non-directory and unsearchable cwd paths for non-TTY and TTY" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try ShellCwdFixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    const names = [_]?[]const u8{
+        null,
+        ".",
+        "valid",
+        "link_dir",
+        "exec_only",
+        "plain",
+        "link_file",
+        "plain/child",
+        "missing",
+        "link_dangling",
+        "loop",
+        "locked_000",
+        "locked_444",
+    };
+    for (names) |name| {
+        for ([_]bool{ false, true }) |tty| {
+            for ([_]bool{ false, true }) |check_primary| {
+                try checkCwdClassification(fixture.workspace, fixture.enforce_modes, name, tty, check_primary);
+            }
+        }
+    }
+
+    // Synthetic missing workspace_root remains accepted in validateRun when cwd is omitted or ".",
+    // while check_primary = true catches missing/non-directory/unsearchable roots without leaking.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const missing_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = "/nonexistent-fx-synthetic-workspace",
+        .captured_command_host = .workspace_clean,
+    };
+    try std.testing.expectEqual(@as(?[]u8, null), try validateRun(missing_ctx, arena_state.allocator(), .{ .action = .run, .command = "pwd" }));
+    try std.testing.expectEqual(@as(?[]u8, null), try validateRun(missing_ctx, arena_state.allocator(), .{ .action = .run, .command = "pwd", .cwd = "." }));
+    try std.testing.expectError(error.FileNotFound, resolveCwd(alloc, missing_ctx, null, true));
+    try std.testing.expectError(error.FileNotFound, resolveCwd(alloc, missing_ctx, ".", true));
+
+    const plain_root = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "plain" });
+    defer alloc.free(plain_root);
+    try std.testing.expectError(error.NotDir, resolveCwd(alloc, .{ .allocator = alloc, .workspace_root = plain_root }, null, true));
+
+    if (fixture.enforce_modes) {
+        try std.testing.expectError(error.AccessDenied, resolveCwd(alloc, .{ .allocator = alloc, .workspace_root = fixture.locked_000 }, null, true));
+        try std.testing.expectError(error.AccessDenied, resolveCwd(alloc, .{ .allocator = alloc, .workspace_root = fixture.locked_444 }, ".", true));
+    }
+}
+
+test "fixed-seed PRNG checks resolveCwd and validateRun consistency" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try ShellCwdFixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    const names = [_]?[]const u8{
+        null,
+        ".",
+        "valid",
+        "link_dir",
+        "exec_only",
+        "plain",
+        "link_file",
+        "plain/child",
+        "missing",
+        "link_dangling",
+        "loop",
+        "locked_000",
+        "locked_444",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eedb722);
+    const rng = prng.random();
+    for (0..256) |_| {
+        const cwd = names[rng.uintLessThan(usize, names.len)];
+        try checkCwdClassification(fixture.workspace, fixture.enforce_modes, cwd, rng.boolean(), rng.boolean());
+    }
+}
+
+const shell_validate_cwd_buffer_bytes: usize = 256;
+
+const ShellCwdFuzzContext = struct {
+    workspace: []const u8,
+    enforce_modes: bool,
+};
+
+fn fuzzShellValidateCwd(ctx: ShellCwdFuzzContext, smith: *std.testing.Smith) !void {
+    var buf: [shell_validate_cwd_buffer_bytes]u8 = undefined;
+    const bytes = buf[0..smith.slice(&buf)];
+    const known = [_]?[]const u8{
+        null,
+        ".",
+        "valid",
+        "link_dir",
+        "exec_only",
+        "plain",
+        "link_file",
+        "plain/child",
+        "missing",
+        "link_dangling",
+        "loop",
+        "locked_000",
+        "locked_444",
+    };
+    if (bytes.len == 0 or (bytes[0] & 1) == 0) {
+        for (bytes[0..@min(bytes.len, 16)]) |b| {
+            const cwd = known[b % known.len];
+            try checkCwdClassification(ctx.workspace, ctx.enforce_modes, cwd, (b & 16) != 0, (b & 32) != 0);
+        }
+        return;
+    }
+
+    // Build a bounded relative path without ".." so fuzzing never leaves `ctx.workspace`.
+    const alphabet = "validplnm04_/";
+    var rel_buf: [64]u8 = undefined;
+    const raw = bytes[1..];
+    const len = @min(raw.len, rel_buf.len);
+    for (raw[0..len], 0..) |b, i| {
+        const ch = alphabet[b % alphabet.len];
+        rel_buf[i] = if (i == 0 and ch == '/') 'a' else ch;
+    }
+    const cwd: ?[]const u8 = if (len == 0) null else rel_buf[0..len];
+    try checkCwdClassification(ctx.workspace, ctx.enforce_modes, cwd, (bytes[0] & 2) != 0, (bytes[0] & 4) != 0);
+}
+
+test "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var fixture = try ShellCwdFixture.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    try std.testing.fuzz(
+        ShellCwdFuzzContext{ .workspace = fixture.workspace, .enforce_modes = fixture.enforce_modes },
+        fuzzShellValidateCwd,
+        .{
+            .corpus = &(@import("fuzz_seed").slices(.{
+                "",
+                "\x00\x05\x06\x0b\x0c",
+                "\x12\x24\x09\x0a\x02",
+                "\x01plain/child",
+            }) ++ @import("fuzz_corpus").shell_validate_cwd.*),
+        },
+    );
+}
+
+test "every saved input of the shell_validate_cwd fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(
+        @import("fuzz_corpus").shell_validate_cwd,
+        shell_validate_cwd_buffer_bytes,
+    );
+}
+
+const shell_decode_buffer_bytes: usize = 512;
+
+fn fuzzShellDecode(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [shell_decode_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc };
+    const result = try decode(ctx, raw);
+    switch (result) {
+        .input => |decoded| {
+            defer decoded.deinit(alloc);
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const input = decoded.as(OwnedInput).value;
+            try expectDecodedMatchesStrictJson(arena_state.allocator(), raw, input);
+            if (input.action == .run) {
+                if (input.command) |cmd| try std.testing.expect(std.mem.findScalar(u8, cmd, 0) == null);
+                if (input.cwd) |cwd| try std.testing.expect(std.mem.findScalar(u8, cwd, 0) == null);
+                if (input.shell) |sh| try std.testing.expect(std.mem.findScalar(u8, sh.path, 0) == null);
+            }
+        },
+        .failure => |failure| {
+            defer alloc.free(failure);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(failure));
+        },
+    }
+}
+
+test "shell_decode: shell argument decode enforces strict JSON types on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzShellDecode, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{",
+            "[]",
+            "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"sub\",\"profile\":\"clean\",\"yield_time_ms\":10000}",
+            "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":18446744073709551615}",
+            "{\"action\":\"run\",\"command\":\"true\",\"cwd\":[115,117,98]}",
+            "{\"action\":\"run\",\"command\":[112,119,100]}",
+            "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":[104,105,10]}",
+            "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"a\\u0000b\"}",
+            "{\"action\":\"interact\",\"session_id\":[115,104,101,108,108,45,49]}",
+            "{\"action\":\"stop\",\"session_id\":[115,49],\"force\":true}",
+            "{\"action\":\"run\",\"command\":\"echo a\\u0000b\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"sub\\u0000extra\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/sh\\u0000extra\"}}",
+            "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":[47,111,112,116]}}",
+            "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":0,\"path\":\"/opt/example/bin/sh\"}}",
+            "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"profile\":0}",
+            "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"0\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":10.0}",
+            "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":\"1000\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":1e4}",
+            "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":-0}",
+        }) ++ @import("fuzz_corpus").shell_decode.*),
+    });
+}
+
+test "every saved input of the shell_decode fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(
+        @import("fuzz_corpus").shell_decode,
+        shell_decode_buffer_bytes,
+    );
+}
+
+fn expectInvalidNulDecode(
+    alloc: Allocator,
+    ctx: tool_dispatch.DispatchContext,
+    payload: []const u8,
+    expected_problem: ?[]const u8,
+) !void {
+    errdefer std.debug.print("expected decode refusal for payload len={d}\n", .{payload.len});
+    const decoded = try decode(ctx, payload);
+    const failure = switch (decoded) {
+        .failure => |text| text,
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestExpectedError;
+        },
+    };
+    defer alloc.free(failure);
+    try std.testing.expect(std.mem.findScalar(u8, failure, 0) == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, failure, .{});
+    defer parsed.deinit();
+    const detail = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_shell_request", detail.get("code").?.string);
+    try std.testing.expect(!detail.get("executed").?.bool);
+    try std.testing.expect(detail.get("retry_with") == null);
+    const problems = detail.get("problems").?.array.items;
+    try std.testing.expect(problems.len > 0);
+    var saw_expected = expected_problem == null;
+    for (problems) |item| {
+        try std.testing.expect(item == .string);
+        try std.testing.expect(std.mem.findScalar(u8, item.string, 0) == null);
+        if (expected_problem) |want| {
+            if (std.mem.eql(u8, item.string, want)) saw_expected = true;
+        }
+    }
+    try std.testing.expect(saw_expected);
+}
+
+test "embedded NUL: decode and validate reject NUL in run fields and allow interact chars" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc, .workspace_root = "/tmp" };
+
+    const Case = struct {
+        payload: []const u8,
+        problem: ?[]const u8,
+    };
+    const reject_cases = [_]Case{
+        .{ .payload = "{\"action\":\"run\",\"command\":\"\\u0000echo a\"}", .problem = "command must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"echo a\\u0000echo b\"}", .problem = "command must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"echo a\\u0000\"}", .problem = "command must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"\\u0000\"}", .problem = "command must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"\\u0000sub\"}", .problem = "cwd must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"sub\\u0000extra\"}", .problem = "cwd must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"sub\\u0000\"}", .problem = "cwd must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"\\u0000\"}", .problem = "cwd must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"\\u0000/bin/sh\"}}", .problem = "shell.path must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/sh\\u0000extra\"}}", .problem = "shell.path must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/sh\\u0000\"}}", .problem = "shell.path must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"\\u0000\"}}", .problem = "shell.path must not contain a NUL byte." },
+        // Stringified JSON shell is normalized in decodeInputFor and rejected as non-object in requestCorrectionFor.
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/bin/sh\\\\u0000extra\\\"}\"}", .problem = null },
+    };
+    for (reject_cases) |case| {
+        try expectInvalidNulDecode(alloc, ctx, case.payload, case.problem);
+    }
+
+    // Validate rejects NUL-bearing Input directly as well.
+    var val_arena = std.heap.ArenaAllocator.init(alloc);
+    defer val_arena.deinit();
+    const val_cases = [_]struct { input: Input, problem: []const u8 }{
+        .{ .input = .{ .action = .run, .command = "echo a\x00b" }, .problem = "command must not contain a NUL byte." },
+        .{ .input = .{ .action = .run, .command = "true", .cwd = "sub\x00extra" }, .problem = "cwd must not contain a NUL byte." },
+        .{ .input = .{ .action = .run, .command = "true", .tty = true, .shell = .{ .kind = .executable, .path = "/bin/sh\x00extra" } }, .problem = "shell.path must not contain a NUL byte." },
+    };
+    for (val_cases) |case| {
+        const refusal = try validateRun(ctx, val_arena.allocator(), case.input) orelse return error.TestExpectedError;
+        defer alloc.free(refusal);
+        try std.testing.expectEqualStrings(case.problem, refusal);
+    }
+
+    // Command larger than 16 KiB with embedded NUL is still rejected.
+    var big_cmd = try alloc.alloc(u8, 17 * 1024);
+    defer alloc.free(big_cmd);
+    @memset(big_cmd, 'a');
+    big_cmd[8192] = 0;
+    const big_payload = try std.json.Stringify.valueAlloc(alloc, .{
+        .action = "run",
+        .command = big_cmd,
+    }, .{});
+    defer alloc.free(big_payload);
+    try expectInvalidNulDecode(alloc, ctx, big_payload, null);
+
+    // interact.chars permits embedded NUL bytes and preserves them verbatim.
+    for ([_]struct { payload: []const u8, expected: []const u8 }{
+        .{ .payload = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"a\\u0000b\"}", .expected = "a\x00b" },
+        .{ .payload = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"\\u0000\"}", .expected = "\x00" },
+    }) |case| {
+        const decoded = try decodeOrFail(ctx, case.payload);
+        defer decoded.deinit(alloc);
+        try std.testing.expectEqualStrings(case.expected, decoded.as(OwnedInput).value.chars.?);
+        const refusal = try validate(ctx, decoded);
+        if (refusal) |text| {
+            alloc.free(text);
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Valid run fields without NUL remain accepted.
+    for ([_][]const u8{
+        "{\"action\":\"run\",\"command\":\"printf OK\"}",
+        "{\"action\":\"run\",\"command\":\"printf OK\",\"cwd\":\"/tmp\"}",
+        "{\"action\":\"run\",\"command\":\"printf OK\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\"}}",
+        "{\"action\":\"run\",\"command\":\"printf OK\",\"tty\":true,\"shell\":\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"}",
+    }) |valid_payload| {
+        const decoded = try decodeOrFail(ctx, valid_payload);
+        decoded.deinit(alloc);
+    }
+}
+
+fn fillRandomField(
+    rng: std.Random,
+    buf: []u8,
+    prefix: []const u8,
+    inject_nul: bool,
+) []const u8 {
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_/- ";
+    @memcpy(buf[0..prefix.len], prefix);
+    const extra = 1 + rng.uintLessThan(usize, 20);
+    const total = prefix.len + extra;
+    for (prefix.len..total) |i| {
+        buf[i] = alphabet[rng.uintLessThan(usize, alphabet.len)];
+    }
+    if (inject_nul) {
+        const count = 1 + rng.uintLessThan(usize, 3);
+        for (0..count) |_| {
+            buf[rng.uintLessThan(usize, total)] = 0;
+        }
+    }
+    return buf[0..total];
+}
+
+test "embedded NUL: fixed-seed randomized shell decode invariant" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc };
+    var prng = std.Random.DefaultPrng.init(0x4e55_4c01);
+    const rng = prng.random();
+
+    var cmd_buf: [64]u8 = undefined;
+    var cwd_buf: [64]u8 = undefined;
+    var shell_buf: [64]u8 = undefined;
+    var chars_buf: [64]u8 = undefined;
+
+    for (0..1024) |iter| {
+        errdefer std.debug.print("randomized shell decode iteration {d} failed\n", .{iter});
+        const has_cwd = rng.boolean();
+        const has_shell = rng.boolean();
+        const nul_cmd = rng.boolean();
+        const nul_cwd = has_cwd and rng.boolean();
+        const nul_shell = has_shell and rng.boolean();
+        const any_nul = nul_cmd or nul_cwd or nul_shell;
+
+        const cmd = fillRandomField(rng, &cmd_buf, "cmd_", nul_cmd);
+        const cwd: ?[]const u8 = if (has_cwd) fillRandomField(rng, &cwd_buf, "dir_", nul_cwd) else null;
+        const shell_path: ?[]const u8 = if (has_shell) fillRandomField(rng, &shell_buf, "/bin/", nul_shell) else null;
+        const shell_val: ?ShellInput = if (shell_path) |path| .{ .kind = .executable, .path = path } else null;
+
+        const payload = try std.json.Stringify.valueAlloc(alloc, .{
+            .action = "run",
+            .command = cmd,
+            .cwd = cwd,
+            .tty = has_shell or rng.boolean(),
+            .shell = shell_val,
+        }, .{ .emit_null_optional_fields = false });
+        defer alloc.free(payload);
+
+        if (any_nul) {
+            try expectInvalidNulDecode(alloc, ctx, payload, null);
+        } else {
+            const decoded = try decodeOrFail(ctx, payload);
+            defer decoded.deinit(alloc);
+            const val = decoded.as(OwnedInput).value;
+            try std.testing.expectEqualStrings(cmd, val.command.?);
+            if (cwd) |want_cwd| {
+                try std.testing.expectEqualStrings(want_cwd, val.cwd.?);
+            } else {
+                try std.testing.expect(val.cwd == null);
+            }
+            if (shell_path) |want_path| {
+                try std.testing.expectEqualStrings(want_path, val.shell.?.path);
+            } else {
+                try std.testing.expect(val.shell == null);
+            }
+        }
+
+        const chars = fillRandomField(rng, &chars_buf, "k_", rng.boolean());
+        const interact_payload = try std.json.Stringify.valueAlloc(alloc, .{
+            .action = "interact",
+            .session_id = "shell-1",
+            .chars = chars,
+        }, .{});
+        defer alloc.free(interact_payload);
+        const interact_decoded = try decodeOrFail(ctx, interact_payload);
+        defer interact_decoded.deinit(alloc);
+        try std.testing.expectEqualStrings(chars, interact_decoded.as(OwnedInput).value.chars.?);
+    }
 }

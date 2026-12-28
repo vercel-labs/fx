@@ -54,10 +54,10 @@ pub const Config = struct {
     /// flag. Without it, such a request ends the turn.
     recovery_continue_flag: ?*std.atomic.Value(bool) = null,
     /// Optional retry budget in milliseconds from a request's first failure.
-    /// Only `fx ask` sets this; null retries transient failures without a cap.
-    recovery_retry_budget_ms: ?u64 = null,
+    /// `fx ask` and its subagents set this; null retries transient failures without a cap.
+    recovery_retry_budget_ms: ?u64,
     /// Call-scoped output flag set when the turn ended because
-    /// `recovery_retry_budget_ms` ran out. Only `fx ask` sets this.
+    /// `recovery_retry_budget_ms` ran out. Only `fx ask`'s parent turn sets this.
     recovery_retry_budget_exhausted: ?*bool = null,
     /// Set by the same host when the sign-in it opened for a request that
     /// waits for one closes without a new login, so the request tries the
@@ -88,6 +88,10 @@ pub const Config = struct {
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
     origin: TurnOrigin = .root,
+    /// True for a hosted subagent turn even when `origin` is `.root` (such as
+    /// a user-started or child-woken turn), so uncertain tool reconciliation
+    /// fails the turn instead of pausing it.
+    fail_uncertain_tool_review: bool = false,
     /// Root-user evidence inherited by a subagent turn. Unused for root turns.
     root_user_intent_context: []const u8 = "",
     /// Exact ordered root-user authority inherited by a child. The child task
@@ -126,7 +130,7 @@ pub const Config = struct {
 };
 
 // The turn's settings have one owner, the job's `AgentTurnSettings`
-// (RULES.md R1.8): `Config`, the tool context and a tool call's request hold
+// (RULES.md A4): `Config`, the tool context and a tool call's request hold
 // none of them, so neither the loop nor a tool can read a second copy. A tool
 // call brings the job's own (`ToolExecutionRequest.agent_settings`), and the
 // tool context keeps them whole, in `agent_settings`.
@@ -158,6 +162,7 @@ test "a request's provider options keep what its model takes and add the provide
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .provider_capabilities = .{ .gateway_prompt_caching = false },
     };
     const options = config.requestProviderOptions(.{ .fast = true, .parallel_tool_calls = false, .prompt_caching = true }, .on(.gateway, &order, true));
