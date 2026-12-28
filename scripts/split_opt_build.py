@@ -1,0 +1,1156 @@
+#!/usr/bin/env python3
+"""Additive profile-free Hot -O3 / Cold -Oz (or -Os) ReleaseSafe build driver.
+
+Emits unoptimized ReleaseSafe LLVM bitcode via `zig build pgso-ir` (or reuses
+an existing `.bc` with `--reuse-bc`), annotates defined functions in-place via
+LLVM's C API (`nooutline` for hot functions, `minsize` + `cold` or `optsize`
+for cold functions, unmarked for std-neutral helpers and skipped/already-cold
+functions), optimizes with `opt -passes=default<O3>,mergefunc,constmerge`,
+compiles with `llc -filetype=obj -O=3`, and links/strips/signs the output.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from collections.abc import Iterable, Sequence
+import ctypes as C
+import dataclasses
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import types
+from typing import Any
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if __package__ in (None, "") and str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import child_process, zig_verbose
+from scripts.zig_imports import show_error
+from scripts.pgso.ir_cold_pre_minsize import (
+    ATTR_INDEX_FUNCTION,
+    _load_libllvm,
+    _load_module,
+    _value_name,
+)
+from scripts.pgso.model import PgsoError
+from scripts.pgso.pipeline import parse_compiler_runtime, unoptimized_bitcode_argv
+
+OPTIMIZE_MODE = "ReleaseSafe"
+ARTIFACTS: tuple[str, ...] = (
+    "fx",
+    "file_index",
+    "grep",
+    "ui_activity",
+    "approval_review",
+)
+ARTIFACT_BINARIES: dict[str, str] = {
+    "fx": "fx",
+    "file_index": "file-index-bench",
+    "grep": "grep-bench",
+    "ui_activity": "ui-activity-progress-bench",
+    "approval_review": "approval-review-bench",
+}
+UPDATE_CHANNELS: tuple[str, ...] = ("stable", "dev")
+COLD_MODES: tuple[str, ...] = ("oz", "os")
+OPT_PASSES = "default<O3>,mergefunc,constmerge"
+AARCH64_OUTLINER_FLAGS: tuple[str, ...] = (
+    "-enable-machine-outliner",
+    "-machine-outliner-reruns=1",
+    "-homogeneous-prolog-epilog",
+)
+DEFAULT_TARGET = "aarch64-macos"
+DEFAULT_MIN_MACOS = "15.0.0"
+MACOS_STACK_SIZE_HEX = "1000000"  # 16 MiB, matching Zig's LC_MAIN stacksize
+MACOS_SIGN_PAGE_SIZE = "16384"
+HOMEBREW_LLVM_BIN = pathlib.Path("/opt/homebrew/opt/llvm@22/bin")
+DEFAULT_HOT_PREFIXES = SCRIPT_DIR / "split_opt_hot_prefixes.txt"
+DEFAULT_STD_NEUTRAL = SCRIPT_DIR / "split_opt_std_neutral.txt"
+BITCODE_MAGIC = b"BC\xc0\xde"
+
+CLASS_SKIP = "skip"
+CLASS_HOT = "hot"
+CLASS_STD_NEUTRAL = "std_neutral"
+CLASS_ALREADY_COLD = "already_cold"
+CLASS_COLD = "cold"
+
+
+class SplitOptError(RuntimeError):
+    """Raised when a split-opt build step or configuration check fails."""
+
+
+@dataclasses.dataclass(frozen=True)
+class RuleSet:
+    """Compiled prefix/exact include and exclude rules.
+
+    Precedence (highest first): !exact: > exact: > !<prefix> > <prefix>.
+    """
+
+    exact_includes: frozenset[str] = frozenset()
+    prefix_includes: tuple[str, ...] = ()
+    exact_excludes: frozenset[str] = frozenset()
+    prefix_excludes: tuple[str, ...] = ()
+    include_rules: tuple[str, ...] = ()
+
+
+def parse_rules(lines: Iterable[str], *, source: str = "<rules>") -> RuleSet:
+    """Parse prefix/exact rules, ignoring blank lines and `#` comments."""
+    exact_inc: set[str] = set()
+    prefix_inc: list[str] = []
+    prefix_inc_seen: set[str] = set()
+    exact_exc: set[str] = set()
+    prefix_exc: list[str] = []
+    prefix_exc_seen: set[str] = set()
+    include_rules: list[str] = []
+    include_rules_seen: set[str] = set()
+
+    for lineno, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        body = line[1:] if negated else line
+        if not body:
+            raise ValueError(f"{source}:{lineno}: empty negation rule {line!r}")
+        if body.startswith("exact:"):
+            target = body[6:]
+            if not target:
+                raise ValueError(f"{source}:{lineno}: empty exact rule {line!r}")
+            if negated:
+                exact_exc.add(target)
+            else:
+                exact_inc.add(target)
+                canonical = f"exact:{target}"
+                if canonical not in include_rules_seen:
+                    include_rules_seen.add(canonical)
+                    include_rules.append(canonical)
+        else:
+            if negated:
+                if body not in prefix_exc_seen:
+                    prefix_exc_seen.add(body)
+                    prefix_exc.append(body)
+            else:
+                if body not in prefix_inc_seen:
+                    prefix_inc_seen.add(body)
+                    prefix_inc.append(body)
+                if body not in include_rules_seen:
+                    include_rules_seen.add(body)
+                    include_rules.append(body)
+
+    return RuleSet(
+        exact_includes=frozenset(exact_inc),
+        prefix_includes=tuple(prefix_inc),
+        exact_excludes=frozenset(exact_exc),
+        prefix_excludes=tuple(prefix_exc),
+        include_rules=tuple(include_rules),
+    )
+
+
+def load_rules(path: pathlib.Path | str) -> RuleSet:
+    """Load a rule file (`hot_prefixes` or `std_neutral`) from disk."""
+    rule_path = pathlib.Path(path)
+    text = rule_path.read_text(encoding="utf-8")
+    return parse_rules(text.splitlines(), source=str(rule_path))
+
+
+def match_rules(name: str, rules: RuleSet) -> str | None:
+    """Return the matched include rule for `name`, or None if excluded/unmatched.
+
+    Precedence:
+    1. `!exact:<name>` excludes (even if `exact:<name>` is also present).
+    2. `exact:<name>` includes (overriding wildcard `!<prefix>`).
+    3. `!<prefix>` excludes (overriding wildcard `<prefix>`).
+    4. `<prefix>` includes.
+    """
+    if name in rules.exact_excludes:
+        return None
+    if name in rules.exact_includes:
+        return f"exact:{name}"
+    for prefix in rules.prefix_excludes:
+        if name == prefix or name.startswith(prefix):
+            return None
+    for prefix in rules.prefix_includes:
+        if name == prefix or name.startswith(prefix):
+            return prefix
+    return None
+
+
+def classify_function(
+    name: str,
+    hot_rules: RuleSet,
+    std_rules: RuleSet,
+    *,
+    is_declaration: bool = False,
+    has_cold: bool = False,
+    has_alwaysinline: bool = False,
+    has_optnone: bool = False,
+    has_naked: bool = False,
+    has_noinline: bool = False,
+) -> str:
+    """Classify one LLVM function into skip/already_cold/hot/std_neutral/cold.
+
+    Hot-matched `noinline` functions (without `cold`) return `CLASS_HOT` so
+    they still receive `nooutline` while preserving `noinline` and avoiding
+    `minsize`/`cold`; all other `noinline` functions remain `CLASS_SKIP`.
+    """
+    if (
+        is_declaration
+        or name.startswith("llvm.")
+        or has_alwaysinline
+        or has_optnone
+        or has_naked
+    ):
+        return CLASS_SKIP
+    if has_noinline:
+        if not has_cold and match_rules(name, hot_rules) is not None:
+            return CLASS_HOT
+        return CLASS_SKIP
+    if has_cold:
+        return CLASS_ALREADY_COLD
+    if match_rules(name, hot_rules) is not None:
+        return CLASS_HOT
+    if match_rules(name, std_rules) is not None:
+        return CLASS_STD_NEUTRAL
+    return CLASS_COLD
+
+
+def is_aarch64_target(target: str) -> bool:
+    return target.split("-", 1)[0] == "aarch64"
+
+
+def is_macos_target(target: str) -> bool:
+    parts = target.split("-")
+    return len(parts) >= 2 and parts[1] == "macos"
+
+
+def is_linux_target(target: str) -> bool:
+    parts = target.split("-")
+    return len(parts) >= 2 and parts[1] == "linux"
+
+
+def resolve_triple_and_cpu(target: str, module_triple: str = "") -> tuple[str, str]:
+    """Return `(mtriple, mcpu)` for `llc`, preferring the bitcode's own triple."""
+    arch = target.split("-", 1)[0]
+    if is_macos_target(target):
+        cpu = "apple-m1" if arch == "aarch64" else "core2"
+        if module_triple and ("apple-macosx" in module_triple or "apple-darwin" in module_triple):
+            triple = module_triple[:-8] if module_triple.endswith("-unknown") else module_triple
+        else:
+            triple = f"{arch}-apple-macosx{DEFAULT_MIN_MACOS}"
+        return triple, cpu
+    if is_linux_target(target):
+        cpu = "generic" if arch == "aarch64" else "x86-64"
+        if module_triple and "linux" in module_triple:
+            triple = module_triple
+        else:
+            abi = "gnu" if target.endswith("-gnu") else "musl"
+            triple = f"{arch}-unknown-linux-{abi}"
+        return triple, cpu
+    raise SplitOptError(f"unsupported target: {target}")
+
+
+def min_macos_from_triple(triple: str) -> str:
+    match = re.search(r"macosx(\d+\.\d+(?:\.\d+)?)", triple)
+    return match.group(1) if match is not None else DEFAULT_MIN_MACOS
+
+
+def build_pgso_ir_argv(
+    zig: str | pathlib.Path,
+    *,
+    artifact: str,
+    target: str,
+    update_channel: str,
+    ir_prefix: pathlib.Path,
+    ir_cache: pathlib.Path,
+) -> list[str]:
+    return [
+        str(zig),
+        "build",
+        "pgso-ir",
+        f"-Dpgso-artifact={artifact}",
+        f"-Dtarget={target}",
+        f"-Doptimize={OPTIMIZE_MODE}",
+        f"-Dupdate-channel={update_channel}",
+        "--prefix",
+        str(ir_prefix),
+        "--cache-dir",
+        str(ir_cache),
+        "--verbose",
+    ]
+
+
+def build_opt_argv(
+    opt: str | pathlib.Path,
+    in_bc: pathlib.Path,
+    out_bc: pathlib.Path,
+) -> list[str]:
+    return [str(opt), f"-passes={OPT_PASSES}", str(in_bc), "-o", str(out_bc)]
+
+
+def build_llc_argv(
+    llc: str | pathlib.Path,
+    opt_bc: pathlib.Path,
+    obj_path: pathlib.Path,
+    *,
+    triple: str,
+    cpu: str,
+    target: str,
+    cold_machine_outliner: bool = False,
+) -> list[str]:
+    argv = [
+        str(llc),
+        "-filetype=obj",
+        "-O=3",
+        f"-mtriple={triple}",
+        f"-mcpu={cpu}",
+    ]
+    if cold_machine_outliner:
+        if not is_aarch64_target(target):
+            raise SplitOptError(
+                f"--cold-machine-outliner is only supported on aarch64 targets (got {target})"
+            )
+        argv.extend(AARCH64_OUTLINER_FLAGS)
+    if is_linux_target(target):
+        argv.extend(("-function-sections", "-data-sections"))
+    argv.extend((str(opt_bc), "-o", str(obj_path)))
+    return argv
+
+
+def _load_extended_libllvm(libllvm_path: pathlib.Path | str) -> C.CDLL:
+    lib = _load_libllvm(str(libllvm_path))
+    lib.LLVMCreateStringAttribute.argtypes = [
+        C.c_void_p,
+        C.c_char_p,
+        C.c_uint,
+        C.c_char_p,
+        C.c_uint,
+    ]
+    lib.LLVMCreateStringAttribute.restype = C.c_void_p
+    lib.LLVMGetTarget.argtypes = [C.c_void_p]
+    lib.LLVMGetTarget.restype = C.c_char_p
+    return lib
+
+
+def annotate_bitcode(
+    in_bc: pathlib.Path,
+    out_bc: pathlib.Path | None,
+    hot_rules: RuleSet,
+    std_rules: RuleSet,
+    *,
+    libllvm_path: pathlib.Path | str,
+    cold_mode: str = "oz",
+) -> dict[str, Any]:
+    """Classify and optionally annotate every defined function in `in_bc`.
+
+    Existing `noinline`, `cold`, `alwaysinline`, `optnone`, and `naked`
+    attributes are preserved. Functions that already bear `cold` never receive
+    `nooutline`; when not hot-matched they receive `minsize` (`oz`) or
+    `optsize` (`os`) alongside their existing `cold` attribute.
+    """
+    if cold_mode not in COLD_MODES:
+        raise SplitOptError(f"unsupported cold mode: {cold_mode}")
+    lib = _load_extended_libllvm(libllvm_path)
+    ctx, mod = _load_module(lib, in_bc)
+    try:
+        raw_triple = lib.LLVMGetTarget(mod)
+        module_triple = raw_triple.decode("utf-8", "replace") if raw_triple else ""
+
+        k_min = lib.LLVMGetEnumAttributeKindForName(b"minsize", 7)
+        k_opt = lib.LLVMGetEnumAttributeKindForName(b"optsize", 7)
+        k_cold = lib.LLVMGetEnumAttributeKindForName(b"cold", 4)
+        k_noinline = lib.LLVMGetEnumAttributeKindForName(b"noinline", 8)
+        k_alwaysinline = lib.LLVMGetEnumAttributeKindForName(b"alwaysinline", 12)
+        k_optnone = lib.LLVMGetEnumAttributeKindForName(b"optnone", 7)
+        k_naked = lib.LLVMGetEnumAttributeKindForName(b"naked", 5)
+        if not all((k_min, k_opt, k_cold, k_noinline, k_alwaysinline, k_optnone, k_naked)):
+            raise SplitOptError("libLLVM failed to resolve a required enum attribute kind")
+
+        write = out_bc is not None
+        a_min = lib.LLVMCreateEnumAttribute(ctx, k_min, 0) if write else None
+        a_opt = lib.LLVMCreateEnumAttribute(ctx, k_opt, 0) if write else None
+        a_cold = lib.LLVMCreateEnumAttribute(ctx, k_cold, 0) if write else None
+        a_noout = (
+            lib.LLVMCreateStringAttribute(ctx, b"nooutline", 9, b"", 0) if write else None
+        )
+
+        counts: Counter[str] = Counter()
+        hot_hits: Counter[str] = Counter()
+        std_hits: Counter[str] = Counter()
+
+        fn = lib.LLVMGetFirstFunction(mod)
+        while fn:
+            if not lib.LLVMIsDeclaration(fn):
+                counts["total_defined"] += 1
+                name = _value_name(lib, fn)
+                has_cold = bool(lib.LLVMGetEnumAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, k_cold))
+                has_noinline = bool(
+                    lib.LLVMGetEnumAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, k_noinline)
+                )
+                has_alwaysinline = bool(
+                    lib.LLVMGetEnumAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, k_alwaysinline)
+                )
+                has_optnone = bool(
+                    lib.LLVMGetEnumAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, k_optnone)
+                )
+                has_naked = bool(lib.LLVMGetEnumAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, k_naked))
+
+                bucket = classify_function(
+                    name,
+                    hot_rules,
+                    std_rules,
+                    has_cold=has_cold,
+                    has_alwaysinline=has_alwaysinline,
+                    has_optnone=has_optnone,
+                    has_naked=has_naked,
+                    has_noinline=has_noinline,
+                )
+                if bucket == CLASS_SKIP:
+                    counts["skipped"] += 1
+                    counts["untouched"] += 1
+                    if has_noinline:
+                        counts["skipped_noinline"] += 1
+                    else:
+                        counts["skipped_special"] += 1
+                elif bucket == CLASS_ALREADY_COLD:
+                    counts["already_cold"] += 1
+                    if match_rules(name, hot_rules) is not None:
+                        counts["hot_already_cold"] += 1
+                        counts["untouched"] += 1
+                    elif cold_mode == "oz":
+                        if write:
+                            lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_min)
+                        counts["tagged_minsize_already_cold"] += 1
+                    else:
+                        if write:
+                            lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_opt)
+                        counts["tagged_optsize_already_cold"] += 1
+                elif bucket == CLASS_HOT:
+                    counts["hot"] += 1
+                    if has_noinline:
+                        counts["hot_noinline"] += 1
+                    matched = match_rules(name, hot_rules)
+                    if matched is not None:
+                        hot_hits[matched] += 1
+                    if write:
+                        lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_noout)
+                    counts["tagged_nooutline"] += 1
+                elif bucket == CLASS_STD_NEUTRAL:
+                    counts["std_neutral"] += 1
+                    matched = match_rules(name, std_rules)
+                    if matched is not None:
+                        std_hits[matched] += 1
+                    counts["untouched"] += 1
+                else:
+                    counts["cold"] += 1
+                    if cold_mode == "oz":
+                        if write:
+                            lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_min)
+                            lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_cold)
+                        counts["tagged_minsize_cold"] += 1
+                    else:
+                        if write:
+                            lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_opt)
+                        counts["tagged_optsize"] += 1
+            fn = lib.LLVMGetNextFunction(fn)
+
+        if out_bc is not None:
+            out_bc.parent.mkdir(parents=True, exist_ok=True)
+            rc = lib.LLVMWriteBitcodeToFile(mod, str(out_bc).encode("utf-8"))
+            if rc != 0:
+                raise SplitOptError(f"LLVMWriteBitcodeToFile failed for {out_bc}")
+    finally:
+        lib.LLVMDisposeModule(mod)
+        lib.LLVMContextDispose(ctx)
+
+    total = counts["total_defined"]
+    pct = (lambda n: round(100.0 * n / total, 2)) if total else (lambda _n: 0.0)
+    return {
+        "module_triple": module_triple,
+        "total_defined": total,
+        "hot": counts["hot"],
+        "hot_pct": pct(counts["hot"]),
+        "std_neutral": counts["std_neutral"],
+        "std_neutral_pct": pct(counts["std_neutral"]),
+        "cold": counts["cold"],
+        "cold_pct": pct(counts["cold"]),
+        "already_cold": counts["already_cold"],
+        "hot_already_cold": counts["hot_already_cold"],
+        "hot_noinline": counts["hot_noinline"],
+        "skipped": counts["skipped"],
+        "skipped_noinline": counts["skipped_noinline"],
+        "skipped_special": counts["skipped_special"],
+        "tagged_nooutline": counts["tagged_nooutline"],
+        "tagged_minsize_cold": counts["tagged_minsize_cold"],
+        "tagged_minsize_already_cold": counts["tagged_minsize_already_cold"],
+        "tagged_optsize": counts["tagged_optsize"],
+        "tagged_optsize_already_cold": counts["tagged_optsize_already_cold"],
+        "untouched": counts["untouched"],
+        "hot_prefix_hits": {rule: hot_hits.get(rule, 0) for rule in hot_rules.include_rules},
+        "std_prefix_hits": {rule: std_hits.get(rule, 0) for rule in std_rules.include_rules},
+    }
+
+
+PROGRAM = "split_opt_build"
+STEP_TIMEOUT_SECONDS = 1800.0
+QUERY_TIMEOUT_SECONDS = 60.0
+
+
+def _run_timed(
+    label: str,
+    cmd: Sequence[str],
+    *,
+    cwd: pathlib.Path,
+    env: dict[str, str] | None = None,
+    timeout_s: float = STEP_TIMEOUT_SECONDS,
+) -> tuple[subprocess.CompletedProcess[str], float]:
+    cmd_list = [str(part) for part in cmd]
+    print(f"[{label}] {' '.join(shlex.quote(c) for c in cmd_list)}", flush=True)
+    t0 = time.perf_counter()
+    try:
+        res = child_process.run(
+            cmd_list,
+            timeout_s=timeout_s,
+            cwd=cwd,
+            env=env,
+            text=True,
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired as error:
+        raise SplitOptError(f"{label}: timed out after {timeout_s:g}s") from error
+    except OSError as error:
+        raise SplitOptError(f"{label}: failed to execute {cmd_list[0]}: {error}") from error
+    dt = round(time.perf_counter() - t0, 4)
+    print(f"[{label}] rc={res.returncode} wall={dt:.3f}s", flush=True)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()[:2000]
+        raise SplitOptError(f"{label} failed with exit code {res.returncode}:\n{detail}")
+    return res, dt
+
+
+def _capture_stdout(label: str, cmd: Sequence[str]) -> str:
+    try:
+        res = child_process.run(
+            [str(c) for c in cmd],
+            timeout_s=QUERY_TIMEOUT_SECONDS,
+            text=True,
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired as error:
+        raise SplitOptError(
+            f"could not query {label}: timed out after {QUERY_TIMEOUT_SECONDS:g}s"
+        ) from error
+    except OSError as error:
+        raise SplitOptError(f"could not query {label}: {error}") from error
+    if res.returncode != 0:
+        detail = (res.stderr or "").strip()
+        raise SplitOptError(
+            f"could not query {label}: exit code {res.returncode}"
+            + (f": {detail}" if detail else "")
+        )
+    return (res.stdout or "").strip()
+
+
+def resolve_llvm_bin(llvm_bin: str | None) -> pathlib.Path:
+    if llvm_bin is not None:
+        root = pathlib.Path(llvm_bin).expanduser().resolve()
+        if not root.is_dir():
+            raise SplitOptError(f"LLVM bin directory does not exist: {root}")
+        return root
+    if HOMEBREW_LLVM_BIN.is_dir():
+        return HOMEBREW_LLVM_BIN
+    found = shutil.which("opt")
+    if found is None:
+        raise SplitOptError("could not locate 'opt' on PATH; pass --llvm-bin")
+    return pathlib.Path(found).parent
+
+
+def resolve_llvm_tool(llvm_bin: pathlib.Path, name: str) -> pathlib.Path:
+    candidate = llvm_bin / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    raise SplitOptError(f"missing executable {name} under {llvm_bin}")
+
+
+def resolve_libllvm(llvm_bin: pathlib.Path, opt_path: pathlib.Path) -> pathlib.Path:
+    names = ("libLLVM.dylib",) if sys.platform == "darwin" else ("libLLVM.so", "libLLVM-22.so")
+    lib_dirs: list[pathlib.Path] = []
+    for candidate_dir in (llvm_bin.parent / "lib", opt_path.resolve().parent.parent / "lib"):
+        if candidate_dir not in lib_dirs:
+            lib_dirs.append(candidate_dir)
+    llvm_config = llvm_bin / "llvm-config"
+    if llvm_config.is_file() and os.access(llvm_config, os.X_OK):
+        try:
+            configured = pathlib.Path(_capture_stdout("llvm-config --libdir", (llvm_config, "--libdir")))
+            if configured not in lib_dirs:
+                lib_dirs.append(configured)
+        except SplitOptError:
+            pass
+    for lib_dir in lib_dirs:
+        for name in names:
+            candidate = lib_dir / name
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+    raise SplitOptError(
+        f"could not find any of {', '.join(names)} under {', '.join(str(d) for d in lib_dirs)}"
+    )
+
+
+def _resolve_tool(name: str) -> pathlib.Path:
+    found = shutil.which(name)
+    if found is None:
+        raise SplitOptError(f"missing executable on PATH: {name}")
+    return pathlib.Path(found)
+
+
+def _emit_unoptimized_bitcode(
+    zig: pathlib.Path,
+    *,
+    artifact: str,
+    target: str,
+    update_channel: str,
+    work_dir: pathlib.Path,
+    out_bc: pathlib.Path,
+    repo_root: pathlib.Path,
+) -> tuple[dict[str, float], dict[str, list[str]]]:
+    ir_prefix = work_dir / "ir-prefix"
+    ir_cache = work_dir / "ir-cache"
+    env = zig_verbose.without_color(os.environ)
+
+    pgso_ir_cmd = build_pgso_ir_argv(
+        zig,
+        artifact=artifact,
+        target=target,
+        update_channel=update_channel,
+        ir_prefix=ir_prefix,
+        ir_cache=ir_cache,
+    )
+    build_res, pgso_ir_s = _run_timed("pgso-ir", pgso_ir_cmd, cwd=repo_root, env=env)
+    try:
+        emit_cmd = list(
+            unoptimized_bitcode_argv(build_res.stdout + "\n" + build_res.stderr, out_bc)
+        )
+    except PgsoError as error:
+        raise SplitOptError(str(error)) from error
+
+    if out_bc.exists():
+        out_bc.unlink()
+    _, emit_bc_s = _run_timed("emit-bc", emit_cmd, cwd=repo_root, env=env)
+    if not out_bc.is_file() or out_bc.stat().st_size == 0:
+        raise SplitOptError(f"emitted bitcode is missing or empty: {out_bc}")
+    with out_bc.open("rb") as handle:
+        magic = handle.read(4)
+    if magic != BITCODE_MAGIC:
+        raise SplitOptError(f"unexpected bitcode magic {magic!r} in {out_bc}")
+
+    return (
+        {"pgso_ir": pgso_ir_s, "emit_bc": emit_bc_s},
+        {"pgso_ir": pgso_ir_cmd, "emit_bc": emit_cmd},
+    )
+
+
+def _discover_compiler_rt(
+    zig: pathlib.Path,
+    target: str,
+    work_dir: pathlib.Path,
+) -> tuple[pathlib.Path, float]:
+    t0 = time.perf_counter()
+    probe_c = work_dir / "runtime-probe.c"
+    probe_o = work_dir / "runtime-probe.o"
+    probe_bin = work_dir / "runtime-probe"
+    try:
+        probe_c.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        _run_timed(
+            "probe-rt-compile",
+            (
+                str(zig),
+                "cc",
+                "-c",
+                "-target",
+                target,
+                "-O2",
+                "-fno-unwind-tables",
+                str(probe_c),
+                "-o",
+                str(probe_o),
+            ),
+            cwd=work_dir,
+        )
+        link_tail = (
+            "-target",
+            target,
+            "-O2",
+            "-fno-unwind-tables",
+            "-Wl,-dead_strip",
+            "-s",
+            str(probe_o),
+            "-o",
+            str(probe_bin),
+            "-lc",
+        )
+        probe_res, _ = _run_timed(
+            "probe-rt-link",
+            (str(zig), "cc", "-###", *link_tail),
+            cwd=work_dir,
+        )
+        try:
+            runtime = parse_compiler_runtime(
+                probe_res.stdout + "\n" + probe_res.stderr,
+                cwd=work_dir,
+            )
+        except PgsoError as error:
+            raise SplitOptError(str(error)) from error
+        if not runtime.is_file() or runtime.stat().st_size == 0:
+            _run_timed("probe-rt-build", (str(zig), "cc", *link_tail), cwd=work_dir)
+        if not runtime.is_file() or runtime.stat().st_size == 0:
+            raise SplitOptError(f"compiler runtime archive is missing or empty: {runtime}")
+        return runtime, round(time.perf_counter() - t0, 4)
+    finally:
+        for path in (probe_c, probe_o, probe_bin):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def build_macos_ld_argv(
+    apple_ld: str | pathlib.Path,
+    *,
+    arch: str,
+    min_macos: str,
+    sdk_ver: str,
+    sdk: str | pathlib.Path,
+    map_path: pathlib.Path,
+    obj_path: pathlib.Path,
+    compiler_rt: pathlib.Path,
+    output_path: pathlib.Path,
+) -> list[str]:
+    """Build Apple `ld` argv with `-lSystem` before `compiler_rt`.
+
+    Passing `-lSystem` before `libcompiler_rt.a` ensures `_memcpy`, `_memmove`,
+    and `_memset` resolve to `libSystem`'s SIMD `_platform_*` implementations
+    rather than Zig's generic `compiler_rt` archive definitions.
+    """
+    return [
+        str(apple_ld),
+        "-arch",
+        arch,
+        "-platform_version",
+        "macos",
+        min_macos,
+        sdk_ver,
+        "-stack_size",
+        MACOS_STACK_SIZE_HEX,
+        "-syslibroot",
+        str(sdk),
+        "-dead_strip",
+        "-e",
+        "_main",
+        "-deduplicate",
+        "-no_function_starts",
+        "-no_compact_unwind",
+        "-no_adhoc_codesign",
+        "-map",
+        str(map_path),
+        str(obj_path),
+        "-lSystem",
+        str(compiler_rt),
+        "-o",
+        str(output_path),
+    ]
+
+
+def _link_macos(
+    zig: pathlib.Path,
+    *,
+    artifact: str,
+    target: str,
+    triple: str,
+    obj_path: pathlib.Path,
+    output_path: pathlib.Path,
+    work_dir: pathlib.Path,
+) -> tuple[dict[str, float], dict[str, list[str]], dict[str, int], pathlib.Path]:
+    if sys.platform != "darwin":
+        raise SplitOptError(
+            f"linking {target} requires a macOS host (pass --skip-link to stop after llc)"
+        )
+    xcrun = _resolve_tool("xcrun")
+    strip = _resolve_tool("strip")
+    codesign = _resolve_tool("codesign")
+    apple_ld = _capture_stdout("Apple linker path", (xcrun, "--find", "ld"))
+    sdk = _capture_stdout("macOS SDK path", (xcrun, "--sdk", "macosx", "--show-sdk-path"))
+    sdk_ver = _capture_stdout("macOS SDK version", (xcrun, "--sdk", "macosx", "--show-sdk-version"))
+    min_macos = min_macos_from_triple(triple)
+    arch = "arm64" if is_aarch64_target(target) else target.split("-", 1)[0]
+
+    compiler_rt, probe_s = _discover_compiler_rt(zig, target, work_dir)
+    map_path = work_dir / f"{artifact}.link.map"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    ld_cmd = build_macos_ld_argv(
+        apple_ld,
+        arch=arch,
+        min_macos=min_macos,
+        sdk_ver=sdk_ver,
+        sdk=sdk,
+        map_path=map_path,
+        obj_path=obj_path,
+        compiler_rt=compiler_rt,
+        output_path=output_path,
+    )
+    _, ld_s = _run_timed("ld", ld_cmd, cwd=work_dir)
+    pre_strip_size = output_path.stat().st_size
+
+    strip_cmd = [str(strip), "-S", "-x", str(output_path)]
+    _, strip_s = _run_timed("strip", strip_cmd, cwd=work_dir)
+
+    codesign_cmd = [
+        str(codesign),
+        "--force",
+        "--sign",
+        "-",
+        "--options",
+        "linker-signed",
+        "--pagesize",
+        MACOS_SIGN_PAGE_SIZE,
+        str(output_path),
+    ]
+    _, codesign_s = _run_timed("codesign", codesign_cmd, cwd=work_dir)
+
+    return (
+        {
+            "probe_compiler_rt": probe_s,
+            "ld": ld_s,
+            "strip": strip_s,
+            "codesign": codesign_s,
+        },
+        {"ld": ld_cmd, "strip": strip_cmd, "codesign": codesign_cmd},
+        {"pre_strip_binary": pre_strip_size},
+        map_path,
+    )
+
+
+def _link_linux(
+    zig: pathlib.Path,
+    *,
+    target: str,
+    obj_path: pathlib.Path,
+    output_path: pathlib.Path,
+    work_dir: pathlib.Path,
+) -> float:
+    if not sys.platform.startswith("linux"):
+        raise SplitOptError(
+            f"linking {target} requires a Linux host (pass --skip-link to stop after llc)"
+        )
+    from scripts.pgso import linux as pgso_linux
+
+    logs_dir = work_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    # Use a non-"fx" selector so `link_candidate_binary` takes its profile-free
+    # `zig cc -O2 -Wl,--gc-sections -s` path rather than `_link_ordered_candidate`
+    # (which requires a merged PGO profile, startup order file, and control-link.json).
+    toolchain = types.SimpleNamespace(zig=zig, target=target)
+    paths = types.SimpleNamespace(
+        selector="split_opt",
+        profile_use_object=obj_path,
+        candidate_binary=output_path,
+        root=work_dir,
+        logs=logs_dir,
+    )
+    t0 = time.perf_counter()
+    try:
+        pgso_linux.link_candidate_binary(toolchain, paths)  # type: ignore[arg-type]
+    except PgsoError as error:
+        raise SplitOptError(str(error)) from error
+    return round(time.perf_counter() - t0, 4)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="split_opt_build.py",
+        description="Build an fx artifact with profile-free Hot -O3 / Cold -Oz (or -Os) ReleaseSafe optimization.",
+    )
+    parser.add_argument(
+        "--artifact",
+        choices=ARTIFACTS,
+        default="fx",
+        help="Artifact to build (default: fx).",
+    )
+    parser.add_argument(
+        "--target",
+        default=DEFAULT_TARGET,
+        help=f"Zig target triple (default: {DEFAULT_TARGET}).",
+    )
+    parser.add_argument(
+        "--update-channel",
+        choices=UPDATE_CHANNELS,
+        default="stable",
+        help="Update channel passed to zig build pgso-ir (default: stable).",
+    )
+    parser.add_argument(
+        "--output",
+        type=pathlib.Path,
+        default=None,
+        help="Output binary path (default: <work-dir>/<artifact-binary>).",
+    )
+    parser.add_argument(
+        "--work-dir",
+        type=pathlib.Path,
+        default=None,
+        help="Working directory for intermediate files and summary.json.",
+    )
+    parser.add_argument(
+        "--cold-mode",
+        choices=COLD_MODES,
+        default="oz",
+        help="Cold function attribute mode: oz (minsize+cold) or os (optsize).",
+    )
+    parser.add_argument(
+        "--cold-machine-outliner",
+        action="store_true",
+        help="Enable LLVM AArch64 machine outliner and homogeneous prolog/epilog flags (aarch64 targets only).",
+    )
+    parser.add_argument(
+        "--hot-prefixes",
+        type=pathlib.Path,
+        default=DEFAULT_HOT_PREFIXES,
+        help=f"Hot prefix/exact rule file (default: {DEFAULT_HOT_PREFIXES}).",
+    )
+    parser.add_argument(
+        "--std-neutral",
+        type=pathlib.Path,
+        default=DEFAULT_STD_NEUTRAL,
+        help=f"Std-neutral prefix rule file (default: {DEFAULT_STD_NEUTRAL}).",
+    )
+    parser.add_argument(
+        "--reuse-bc",
+        type=pathlib.Path,
+        default=None,
+        help="Reuse an existing unoptimized ReleaseSafe LLVM bitcode file instead of running zig build pgso-ir.",
+    )
+    parser.add_argument(
+        "--skip-link",
+        action="store_true",
+        help="Stop after compiling the object file with llc.",
+    )
+    parser.add_argument(
+        "--keep-obj",
+        type=pathlib.Path,
+        default=None,
+        help="Copy the compiled object file to this path (e.g. for check_forbidden_symbols.py).",
+    )
+    parser.add_argument(
+        "--llvm-bin",
+        default=None,
+        help=f"Directory containing LLVM tools (default: {HOMEBREW_LLVM_BIN} if present, else PATH).",
+    )
+    parser.add_argument(
+        "--zig",
+        default="zig",
+        help="Path or name of the zig executable (default: zig).",
+    )
+    return parser
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not (is_macos_target(args.target) or is_linux_target(args.target)):
+        parser.error(f"unsupported target {args.target!r}: expected <arch>-macos or <arch>-linux")
+    if args.cold_machine_outliner and not is_aarch64_target(args.target):
+        parser.error(
+            f"--cold-machine-outliner is only supported on aarch64 targets (got {args.target})"
+        )
+    return args
+
+
+def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) -> dict[str, Any]:
+    total_t0 = time.perf_counter()
+    work_dir = (
+        args.work_dir.expanduser().resolve()
+        if args.work_dir is not None
+        else pathlib.Path(tempfile.mkdtemp(prefix=f"fx-split-opt-{args.artifact}-")).resolve()
+    )
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    output_path: pathlib.Path | None = None
+    if not args.skip_link:
+        output_path = (
+            args.output.expanduser().resolve()
+            if args.output is not None
+            else work_dir / ARTIFACT_BINARIES[args.artifact]
+        )
+
+    hot_rules = load_rules(args.hot_prefixes)
+    std_rules = load_rules(args.std_neutral)
+
+    llvm_bin = resolve_llvm_bin(args.llvm_bin)
+    opt_path = resolve_llvm_tool(llvm_bin, "opt")
+    llc_path = resolve_llvm_tool(llvm_bin, "llc")
+    libllvm_path = resolve_libllvm(llvm_bin, opt_path)
+
+    needs_zig = args.reuse_bc is None or not args.skip_link
+    zig_path = _resolve_tool(args.zig) if needs_zig else pathlib.Path(args.zig)
+
+    timings: dict[str, float] = {}
+    commands: dict[str, list[str]] = {}
+    sizes: dict[str, int] = {}
+
+    if args.reuse_bc is not None:
+        in_bc = args.reuse_bc.expanduser().resolve()
+        if not in_bc.is_file() or in_bc.stat().st_size == 0:
+            raise SplitOptError(f"--reuse-bc file is missing or empty: {in_bc}")
+    else:
+        in_bc = work_dir / f"{args.artifact}.unopt.bc"
+        emit_timings, emit_commands = _emit_unoptimized_bitcode(
+            zig_path,
+            artifact=args.artifact,
+            target=args.target,
+            update_channel=args.update_channel,
+            work_dir=work_dir,
+            out_bc=in_bc,
+            repo_root=repo_root,
+        )
+        timings.update(emit_timings)
+        commands.update(emit_commands)
+    sizes["input_bc"] = in_bc.stat().st_size
+
+    annotated_bc = work_dir / f"{args.artifact}.annotated.bc"
+    ann_t0 = time.perf_counter()
+    annotation = annotate_bitcode(
+        in_bc,
+        annotated_bc,
+        hot_rules,
+        std_rules,
+        libllvm_path=libllvm_path,
+        cold_mode=args.cold_mode,
+    )
+    timings["annotate"] = round(time.perf_counter() - ann_t0, 4)
+    sizes["annotated_bc"] = annotated_bc.stat().st_size
+    print(
+        f"[annotate] total={annotation['total_defined']} hot={annotation['hot']} "
+        f"std_neutral={annotation['std_neutral']} cold={annotation['cold']} "
+        f"already_cold={annotation['already_cold']} skipped={annotation['skipped']} "
+        f"wall={timings['annotate']:.3f}s",
+        flush=True,
+    )
+
+    triple, cpu = resolve_triple_and_cpu(args.target, str(annotation.get("module_triple", "")))
+
+    opt_bc = work_dir / f"{args.artifact}.opt.bc"
+    opt_cmd = build_opt_argv(opt_path, annotated_bc, opt_bc)
+    _, timings["opt"] = _run_timed("opt", opt_cmd, cwd=work_dir)
+    commands["opt"] = opt_cmd
+    sizes["opt_bc"] = opt_bc.stat().st_size
+
+    obj_path = work_dir / f"{args.artifact}.o"
+    llc_cmd = build_llc_argv(
+        llc_path,
+        opt_bc,
+        obj_path,
+        triple=triple,
+        cpu=cpu,
+        target=args.target,
+        cold_machine_outliner=args.cold_machine_outliner,
+    )
+    _, timings["llc"] = _run_timed("llc", llc_cmd, cwd=work_dir)
+    commands["llc"] = llc_cmd
+    sizes["object"] = obj_path.stat().st_size
+
+    kept_obj: pathlib.Path | None = None
+    if args.keep_obj is not None:
+        kept_obj = args.keep_obj.expanduser().resolve()
+        kept_obj.parent.mkdir(parents=True, exist_ok=True)
+        if kept_obj != obj_path.resolve():
+            shutil.copy2(obj_path, kept_obj)
+
+    link_map: pathlib.Path | None = None
+    if output_path is not None:
+        if is_macos_target(args.target):
+            link_timings, link_cmds, link_sizes, link_map = _link_macos(
+                zig_path,
+                artifact=args.artifact,
+                target=args.target,
+                triple=triple,
+                obj_path=obj_path,
+                output_path=output_path,
+                work_dir=work_dir,
+            )
+            timings.update(link_timings)
+            commands.update(link_cmds)
+            sizes.update(link_sizes)
+        else:
+            timings["link"] = _link_linux(
+                zig_path,
+                target=args.target,
+                obj_path=obj_path,
+                output_path=output_path,
+                work_dir=work_dir,
+            )
+        sizes["output_binary"] = output_path.stat().st_size
+
+    timings["total"] = round(time.perf_counter() - total_t0, 4)
+
+    summary: dict[str, Any] = {
+        "artifact": args.artifact,
+        "target": args.target,
+        "triple": triple,
+        "cpu": cpu,
+        "update_channel": args.update_channel,
+        "optimize": OPTIMIZE_MODE,
+        "cold_mode": args.cold_mode,
+        "cold_machine_outliner": args.cold_machine_outliner,
+        "skip_link": args.skip_link,
+        "work_dir": str(work_dir),
+        "inputs": {
+            "hot_prefixes": str(args.hot_prefixes),
+            "std_neutral": str(args.std_neutral),
+            "reuse_bc": str(args.reuse_bc) if args.reuse_bc is not None else None,
+            "input_bc": str(in_bc),
+        },
+        "outputs": {
+            "annotated_bc": str(annotated_bc),
+            "opt_bc": str(opt_bc),
+            "object": str(obj_path),
+            "kept_object": str(kept_obj) if kept_obj is not None else None,
+            "binary": str(output_path) if output_path is not None else None,
+            "link_map": str(link_map) if link_map is not None else None,
+        },
+        "sizes_bytes": sizes,
+        "timings_s": timings,
+        "annotation": annotation,
+        "commands": commands,
+    }
+    summary_path = work_dir / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        summary = run_build(args)
+    except (SplitOptError, OSError, ValueError) as error:
+        show_error(PROGRAM, error)
+        return 1
+    out_size = summary["sizes_bytes"].get("output_binary")
+    size_note = f" output={out_size:,} B" if out_size is not None else " (skip-link)"
+    print(
+        f"done: artifact={summary['artifact']} target={summary['target']}{size_note} "
+        f"total={summary['timings_s']['total']:.3f}s summary={summary['work_dir']}/summary.json",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
