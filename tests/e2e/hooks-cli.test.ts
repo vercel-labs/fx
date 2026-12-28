@@ -93,7 +93,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     const existing = JSON.stringify(
       {
         $schema: "keep me // a comment-like line",
-        hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/bin/true" }] },
+        hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/usr/bin/true" }] },
       },
       null,
       2,
@@ -101,7 +101,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     world.writeOwn(existing);
     const beforeReadOnlyFile = readFileSync(world.ownFile);
     chmodSync(world.ownFile, 0o444);
-    const blockedFile = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    const blockedFile = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(blockedFile.code).not.toBe(0);
     expect(readFileSync(world.ownFile).equals(beforeReadOnlyFile)).toBe(true);
     chmodSync(world.ownFile, 0o600);
@@ -109,7 +109,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     const projectBefore = JSON.stringify(
       {
         $schema: "project comment",
-        hooks: { PreToolUse: [{ id: "pkeep", tool: "shell", command: "/bin/true" }] },
+        hooks: { PreToolUse: [{ id: "pkeep", tool: "shell", command: "/usr/bin/true" }] },
       },
       null,
       2,
@@ -117,7 +117,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     writeFileSync(world.projectFile, projectBefore);
     const beforeReadOnlyDir = readFileSync(world.projectFile);
     chmodSync(join(world.workspace, ".fx"), 0o555);
-    const blockedDir = await world.fx(["hook", "add", "padded", "PreToolUse", "--project", "--", "/bin/true"]);
+    const blockedDir = await world.fx(["hook", "add", "padded", "PreToolUse", "--project", "--", "/usr/bin/true"]);
     chmodSync(join(world.workspace, ".fx"), 0o755);
     expect(blockedDir.code).not.toBe(0);
     expect(readFileSync(world.projectFile).equals(beforeReadOnlyDir)).toBe(true);
@@ -125,7 +125,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     trustWithFullList(world.home);
     const beforeFull = readFileSync(world.ownFile);
     const beforeTrust = readFileSync(world.trustFile);
-    const full = await world.fx(["hook", "add", "nope", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    const full = await world.fx(["hook", "add", "nope", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(full.code).not.toBe(0);
     expect(readFileSync(world.ownFile).equals(beforeFull)).toBe(true);
     expect(readFileSync(world.trustFile).equals(beforeTrust)).toBe(true);
@@ -137,7 +137,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     try {
       await waitForFile(busyReady);
       const before = readFileSync(world.ownFile);
-      const blocked = await world.fx(["hook", "add", "blocked", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+      const blocked = await world.fx(["hook", "add", "blocked", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
       expect(blocked.code).not.toBe(0);
       expect(readFileSync(world.ownFile).equals(before)).toBe(true);
     } finally {
@@ -148,10 +148,10 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     const holder = holdLock(`${world.ownFile}.lock`, ready);
     try {
       await waitForFile(ready);
-      const running = world.fx(["hook", "add", "new", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+      const running = world.fx(["hook", "add", "new", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
       await Bun.sleep(50);
       const edited = JSON.parse(existing);
-      edited.hooks.PreToolUse.push({ id: "edited", tool: "shell", command: "/bin/true" });
+      edited.hooks.PreToolUse.push({ id: "edited", tool: "shell", command: "/usr/bin/true" });
       writeFileSync(world.ownFile, JSON.stringify(edited, null, 2));
       holder.kill();
       const added = await running;
@@ -165,7 +165,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
 
     world.writeOwn(existing);
     writeFileSync(world.trustFile, JSON.stringify({ version: 1, trusted: [], folders: [], approved: [], disabled: [], hooks: [] }));
-    const ok = await world.fx(["hook", "add", "after", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    const ok = await world.fx(["hook", "add", "after", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(ok.code, ok.stderr).toBe(0);
     const afterOk = JSON.parse(readFileSync(world.ownFile, "utf8"));
     expect(afterOk.$schema).toBe("keep me // a comment-like line");
@@ -181,18 +181,18 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
       const hooks = Array.from({ length: 200 }, (_, i) => ({
         id: `keep-${i}`,
         tool: "shell",
-        command: "/bin/true",
+        command: "/usr/bin/true",
         args: [longArg],
       }));
       world.writeOwn({ $schema: "race comment", hooks: { PreToolUse: hooks } });
-      const running = world.fx(["hook", "add", "new", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+      const running = world.fx(["hook", "add", "new", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
       const dir = dirname(world.ownFile);
       for (let spin = 0; spin < 5000; spin++) {
         if (readdirSync(dir).some((name) => name.startsWith("hooks.json.tmp"))) break;
         await Bun.sleep(0);
       }
       const file = JSON.parse(readFileSync(world.ownFile, "utf8"));
-      file.hooks.PreToolUse.push({ id: "edited", tool: "shell", command: "/bin/true" });
+      file.hooks.PreToolUse.push({ id: "edited", tool: "shell", command: "/usr/bin/true" });
       writeFileSync(world.ownFile, JSON.stringify(file));
       const result = await running;
       if (result.code !== 0) blocked++;
@@ -268,10 +268,10 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     const dotfiles = join(world.top, "dotfiles");
     mkdirSync(dotfiles, { recursive: true });
     const target = join(dotfiles, "hooks.json");
-    writeFileSync(target, JSON.stringify({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/bin/true" }] } }));
+    writeFileSync(target, JSON.stringify({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/usr/bin/true" }] } }));
     symlinkSync(target, world.ownFile);
 
-    const added = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    const added = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(added.code, added.stderr).toBe(0);
     expect(lstatSync(world.ownFile).isSymbolicLink()).toBe(true);
     let ids = JSON.parse(readFileSync(target, "utf8")).hooks.PreToolUse.map((hook: { id: string }) => hook.id);
@@ -288,7 +288,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     symlinkSync(missing, world.ownFile);
     const fxDir = join(world.home, ".fx");
     const before = readdirSync(fxDir).sort();
-    const broken = await world.fx(["hook", "add", "nope", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    const broken = await world.fx(["hook", "add", "nope", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(broken.code).not.toBe(0);
     expect(`${broken.stdout}${broken.stderr}`).toContain("~/.fx/hooks.json");
     expect(`${broken.stdout}${broken.stderr}`).toContain("link");
@@ -300,12 +300,12 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("trust refuses a bad project file in an untrusted folder and changes nothing", async () => {
     const badFiles = [
       { text: "{broken\n", expected: "line 1 is not valid JSON" },
-      { text: JSON.stringify({ hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "old", command: "/bin/true" }] }] } }), expected: "The same hooks in the new format" },
+      { text: JSON.stringify({ hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "old", command: "/usr/bin/true" }] }] } }), expected: "The same hooks in the new format" },
     ];
     for (const bad of badFiles) {
       const world = makeWorld();
       writeFileSync(world.projectFile, bad.text);
-      writeFileSync(join(world.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { demo: { command: "/bin/true" } } }));
+      writeFileSync(join(world.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { demo: { command: "/usr/bin/true" } } }));
       const settingsPath = join(world.home, ".fx", "settings.json");
       const beforeSettings = readFileSync(settingsPath);
       const beforeTrustExists = existsSync(world.trustFile);
@@ -326,7 +326,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     const old = JSON.stringify(
       {
         hooks: {
-          PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "old", command: "/bin/true" }] }],
+          PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "old", command: "/usr/bin/true" }] }],
           ConfigChange: [{ hooks: [{ type: "command", id: "cfg", command: "true" }] }],
         },
       },
@@ -336,7 +336,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     world.writeOwn(old);
     const before = readFileSync(world.ownFile);
     for (const command of [
-      ["hook", "add", "new", "PreToolUse", "--tool", "shell", "--", "/bin/true"],
+      ["hook", "add", "new", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"],
       ["hook", "remove", "old"],
     ]) {
       const refused = await world.fx(command);
@@ -354,7 +354,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("deep JSON values do not crash the hook commands", async () => {
     const world = makeWorld();
     world.writeOwn({
-      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] },
     });
     const deep = "[" .repeat(300) + "]".repeat(300);
     const tooDeep = `{"tool_input":${deep}}`;
@@ -372,12 +372,12 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     const deepSchema = `{"$schema":${deep},"hooks":{}}`;
     world.writeOwn(deepSchema);
     const before = readFileSync(world.ownFile);
-    const refusedSchema = await world.fx(["hook", "add", "x", "Stop", "--", "/bin/true"]);
+    const refusedSchema = await world.fx(["hook", "add", "x", "Stop", "--", "/usr/bin/true"]);
     expect(refusedSchema.code).not.toBe(0);
     expect(readFileSync(world.ownFile).equals(before)).toBe(true);
     const limitSchema = `{"$schema":${"[".repeat(255)}${"]".repeat(255)},"hooks":{}}`;
     world.writeOwn(limitSchema);
-    const added = await world.fx(["hook", "add", "x", "Stop", "--", "/bin/true"]);
+    const added = await world.fx(["hook", "add", "x", "Stop", "--", "/usr/bin/true"]);
     expect(added.code, added.stderr).toBe(0);
     expect(readFileSync(world.ownFile, "utf8")).toContain("\"$schema\"");
   }, 60_000);
@@ -385,11 +385,11 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("untrust takes back trusted .mcp.json servers and keeps each server's own choice", async () => {
     const world = makeWorld();
     world.writeProject({
-      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] },
     });
     writeFileSync(
       join(world.workspace, ".mcp.json"),
-      JSON.stringify({ mcpServers: { docs: { command: "/bin/true" }, other: { command: "/bin/true" } } }),
+      JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true" }, other: { command: "/usr/bin/true" } } }),
     );
     const settingsPath = join(world.home, ".fx", "settings.json");
     const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
@@ -399,7 +399,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     expect(trusted.code, trusted.stderr).toBe(0);
     expect(trusted.stdout).toContain("Trusted the servers in .mcp.json.");
     expect(trusted.stdout).toContain("Trusted this folder:");
-    expect(trusted.stdout).toContain("guard  PreToolUse shell: /bin/true");
+    expect(trusted.stdout).toContain("guard  PreToolUse shell: /usr/bin/true");
     expect(statSync(world.trustFile).mode & 0o777).toBe(0o600);
     expect(folderSettings().enableAllProjectMcpServers).toBe(true);
     const again = await world.fx(["hook", "trust", "--json"]);
@@ -431,7 +431,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("an old trust file loads, keeps disabled hooks, and keeps old entries on save", async () => {
     const world = makeWorld();
     world.writeProject({
-      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] },
     });
     const oldEntry = { digest: "ab".repeat(32), label: "PreToolUse hook guard", identity: "" };
     writeFileSync(
@@ -451,7 +451,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
 
   test("a disabled hook does not come back by rename or by trust again, and enable works", async () => {
     const world = makeWorld();
-    const guard = { id: "guard", tool: "shell", command: "/bin/true" };
+    const guard = { id: "guard", tool: "shell", command: "/usr/bin/true" };
     world.writeProject({ hooks: { PreToolUse: [guard] } });
     expect((await world.fx(["hook", "trust"])).code).toBe(0);
     const disabled = await world.fx(["hook", "disable", "guard", "--json"]);
@@ -479,7 +479,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("own hook approval holds in every folder, and a schema edit does not stop it", async () => {
     const world = makeWorld();
     world.writeOwn({
-      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] },
     });
     expect((await world.fx(["hook", "list"])).stdout).toMatch(/guard\s+PreToolUse\s+shell\s+waits for trust/);
     expect((await world.fx(["hook", "trust"])).code).toBe(0);
@@ -493,16 +493,16 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     });
     expect(elsewhere.code, elsewhere.stderr).toBe(0);
     expect(elsewhere.stdout).toMatch(/guard\s+PreToolUse\s+shell\s+runs/);
-    world.writeOwn(JSON.stringify({ $schema: "changed", hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] } }, null, 2));
+    world.writeOwn(JSON.stringify({ $schema: "changed", hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] } }, null, 2));
     expect((await world.fx(["hook", "list"])).stdout).toMatch(/guard\s+PreToolUse\s+shell\s+runs/);
-    world.writeOwn(JSON.stringify({ $schema: "changed", hooks: { Stop: [{ id: "guard", command: "/bin/true" }] } }, null, 2));
+    world.writeOwn(JSON.stringify({ $schema: "changed", hooks: { Stop: [{ id: "guard", command: "/usr/bin/true" }] } }, null, 2));
     expect((await world.fx(["hook", "list"])).stdout).toMatch(/guard\s+Stop\s+-\s+changed/);
   }, 60_000);
 
   test("trust takes no hook id and no --all", async () => {
     const world = makeWorld();
     world.writeProject({
-      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] },
     });
     const byId = await world.fx(["hook", "trust", "guard"]);
     expect(byId.code).not.toBe(0);
@@ -536,7 +536,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("a trust file that others can write stops every hook", async () => {
     const world = makeWorld();
     world.writeOwn({
-      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] },
     });
     expect((await world.fx(["hook", "trust"])).code).toBe(0);
     chmodSync(world.trustFile, 0o664);
@@ -649,7 +649,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("a valid hook file still loads when the other file is not valid JSON", async () => {
     const world = makeWorld();
     world.writeOwn({
-      hooks: { PreToolUse: [{ id: "p1", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "p1", tool: "shell", command: "/usr/bin/true" }] },
     });
     writeFileSync(world.projectFile, "{not json");
     const listed = await world.fx(["hook", "list", "--json"]);
@@ -664,7 +664,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("fx hook test inside fx's own agent refuses an untrusted hook and runs it for a person", async () => {
     const world = makeWorld();
     world.writeProject({
-      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] },
     });
     const agent = await world.fx(["hook", "test", "guard", "--input", "{}", "--json"], { AI_AGENT: "fx" });
     expect(agent.code).not.toBe(0);
@@ -683,7 +683,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     {
       const world = makeWorld();
       world.writeProject("{}");
-      writeFileSync(join(world.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/bin/true" } } }));
+      writeFileSync(join(world.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true" } } }));
       const settingsPath = join(world.home, ".fx", "settings.json");
       unlinkSync(settingsPath);
       mkdirSync(settingsPath);
@@ -700,7 +700,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     {
       const world = makeWorld();
       world.writeProject("{}");
-      writeFileSync(join(world.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/bin/true" } } }));
+      writeFileSync(join(world.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true" } } }));
       const lock = join(world.home, ".fx", "settings.lock");
       mkdirSync(lock);
       for (const verb of ["trust", "untrust"]) {
@@ -713,14 +713,14 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
 
   test("project hook links outside the project are refused and change nothing", async () => {
     const world = makeWorld();
-    const hookText = JSON.stringify({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/bin/true" }] } });
+    const hookText = JSON.stringify({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/usr/bin/true" }] } });
     const outside = join(world.top, "outside");
     mkdirSync(outside, { recursive: true });
     const outsideFile = join(outside, "hooks.json");
     writeFileSync(outsideFile, hookText);
     symlinkSync(outsideFile, world.projectFile);
     const before = readFileSync(outsideFile);
-    const added = await world.fx(["hook", "add", "escape", "PreToolUse", "--project", "--tool", "shell", "--", "/bin/true"]);
+    const added = await world.fx(["hook", "add", "escape", "PreToolUse", "--project", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(added.code).not.toBe(0);
     const addText = added.stdout + added.stderr;
     expect(addText).toContain(".fx/hooks.json");
@@ -749,7 +749,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
       env: { HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
       timeoutMs: 60_000,
     });
-    const addedFolder = await runProject(["hook", "add", "escape", "PreToolUse", "--project", "--tool", "shell", "--", "/bin/true"]);
+    const addedFolder = await runProject(["hook", "add", "escape", "PreToolUse", "--project", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(addedFolder.code).not.toBe(0);
     expect((addedFolder.stdout + addedFolder.stderr).toLowerCase()).toContain("outside");
     expect(readFileSync(linkedHooks).equals(before)).toBe(true);
@@ -765,7 +765,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     const emptyFx = join(world.top, "empty-outside-fx");
     mkdirSync(emptyFx);
     symlinkSync(emptyFx, join(emptyProject, ".fx"));
-    const addedEmpty = await runFx(["hook", "add", "escape", "PreToolUse", "--project", "--tool", "shell", "--", "/bin/true"], {
+    const addedEmpty = await runFx(["hook", "add", "escape", "PreToolUse", "--project", "--tool", "shell", "--", "/usr/bin/true"], {
       cwd: emptyProject,
       env: { HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
       timeoutMs: 60_000,
@@ -778,7 +778,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     writeFileSync(insideFile, hookText);
     unlinkSync(world.projectFile);
     symlinkSync("real-hooks.json", world.projectFile);
-    const insideAdd = await world.fx(["hook", "add", "inside", "PreToolUse", "--project", "--tool", "shell", "--", "/bin/true"]);
+    const insideAdd = await world.fx(["hook", "add", "inside", "PreToolUse", "--project", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(insideAdd.code, insideAdd.stderr).toBe(0);
     expect(lstatSync(world.projectFile).isSymbolicLink()).toBe(true);
     let ids = JSON.parse(readFileSync(insideFile, "utf8")).hooks.PreToolUse.map((hook: { id: string }) => hook.id);
@@ -792,12 +792,12 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
 
   test("a planted temp link is replaced and never followed", async () => {
     const world = makeWorld();
-    world.writeOwn({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/bin/true" }] } });
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/usr/bin/true" }] } });
     const victim = join(world.top, "victim");
     writeFileSync(victim, "do not touch");
     const tempPath = join(world.home, ".fx", "hooks.json.tmp");
     symlinkSync(victim, tempPath);
-    const added = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    const added = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(added.code, added.stderr).toBe(0);
     expect(readFileSync(victim, "utf8")).toBe("do not touch");
     expect(existsSync(tempPath)).toBe(false);
@@ -808,13 +808,13 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
 
   test("a planted temp folder stops add and changes nothing", async () => {
     const world = makeWorld();
-    world.writeOwn({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/bin/true" }] } });
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "keep", tool: "shell", command: "/usr/bin/true" }] } });
     const tempPath = join(world.home, ".fx", "hooks.json.tmp");
     mkdirSync(tempPath);
     const sentinel = join(tempPath, "sentinel");
     writeFileSync(sentinel, "keep folder");
     const before = readFileSync(world.ownFile);
-    const added = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    const added = await world.fx(["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(added.code).not.toBe(0);
     const text = added.stdout + added.stderr;
     expect(text).toContain("hooks.json");
@@ -826,13 +826,13 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
 
   test("20 random kill -9 runs leave at most one temp file and lose no hook", async () => {
     const world = makeWorld();
-    const hooks = Array.from({ length: 140 }, (_, i) => ({ id: `keep-${i}`, tool: "shell", command: "/bin/true", args: ["x".repeat(3000)] }));
+    const hooks = Array.from({ length: 140 }, (_, i) => ({ id: `keep-${i}`, tool: "shell", command: "/usr/bin/true", args: ["x".repeat(3000)] }));
     world.writeOwn({ hooks: { PreToolUse: hooks } });
     const idsNow = () => JSON.parse(readFileSync(world.ownFile, "utf8")).hooks.PreToolUse.map((hook: { id: string }) => hook.id) as string[];
     const temps = () => readdirSync(join(world.home, ".fx")).filter((name) => name.startsWith("hooks.json.tmp"));
     let known = idsNow();
     for (let round = 0; round < 20; round++) {
-      const child = nodeSpawn(FX_BIN, ["hook", "add", `add-${round}`, "PreToolUse", "--tool", "shell", "--", "/bin/true"], {
+      const child = nodeSpawn(FX_BIN, ["hook", "add", `add-${round}`, "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"], {
         cwd: world.workspace,
         env: plainEnv(fxChildEnv({ HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1" })),
         stdio: ["ignore", "ignore", "ignore"],
@@ -846,7 +846,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
       for (const id of known) expect(after, `round ${round}`).toContain(id);
       known = after;
     }
-    const added = await world.fx(["hook", "add", "final", "PreToolUse", "--tool", "shell", "--", "/bin/true"]);
+    const added = await world.fx(["hook", "add", "final", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]);
     expect(added.code, added.stderr).toBe(0);
     expect(temps()).toEqual([]);
     const after = idsNow();
@@ -860,15 +860,15 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
       world.writeOwn({
         hooks: {
           PreToolUse: [
-            { id: "old", tool: "shell", command: "/bin/true" },
-            { id: "keep", tool: "shell", command: "/bin/true" },
+            { id: "old", tool: "shell", command: "/usr/bin/true" },
+            { id: "keep", tool: "shell", command: "/usr/bin/true" },
           ],
         },
       });
       const initial = await world.fx(["hook", "trust"]);
       expect(initial.code, initial.stderr).toBe(0);
       const results = await Promise.all([
-        world.fx(["hook", "add", "new", "PreToolUse", "--tool", "shell", "--", "/bin/true"]),
+        world.fx(["hook", "add", "new", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"]),
         world.fx(["hook", "remove", "old"]),
         world.fx(["hook", "disable", "keep"]),
         world.fx(["hook", "trust"]),
@@ -890,7 +890,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("a linked folder and its real folder trust the same hooks", async () => {
     const world = makeWorld();
     world.writeProject({
-      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] },
     });
     const link = join(world.top, "linked-workspace");
     symlinkSync(world.workspace, link);
@@ -922,15 +922,15 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("fx's own agent cannot change hooks or trust through any changing verb", async () => {
     const world = makeWorld();
     world.writeOwn({
-      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] },
     });
     world.writeProject({
-      hooks: { PreToolUse: [{ id: "proj", tool: "shell", command: "/bin/true" }] },
+      hooks: { PreToolUse: [{ id: "proj", tool: "shell", command: "/usr/bin/true" }] },
     });
     expect((await world.fx(["hook", "trust"])).code).toBe(0);
     const files = [world.ownFile, world.projectFile, world.trustFile];
     const commands = [
-      ["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/bin/true"],
+      ["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"],
       ["hook", "remove", "guard"],
       ["hook", "trust"],
       ["hook", "untrust"],
@@ -961,7 +961,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     const world = makeWorld();
     writeFileSync(
       join(world.workspace, ".mcp.json"),
-      JSON.stringify({ mcpServers: { demo: { command: "/bin/true" } } }),
+      JSON.stringify({ mcpServers: { demo: { command: "/usr/bin/true" } } }),
     );
     const added = await world.fx([
       "hook",
@@ -971,7 +971,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
       "--tool",
       "shell",
       "--",
-      "/bin/true",
+      "/usr/bin/true",
     ]);
     expect(added.code, added.stderr).toBe(0);
     const list = await world.fx(["hook", "list"]);
@@ -984,7 +984,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     expect(settings).not.toContain("enableAllProjectMcpServers");
     expect(settings).not.toContain("enabledMcpjsonServers");
 
-    const inHome = await runFx(["hook", "add", "home-hook", "Stop", "--", "/bin/true"], {
+    const inHome = await runFx(["hook", "add", "home-hook", "Stop", "--", "/usr/bin/true"], {
       cwd: world.home,
       env: { HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
       timeoutMs: 60_000,
@@ -1003,8 +1003,8 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
       world.writeProject({
         hooks: {
           PreToolUse: [
-            { id: "a", tool: "shell", command: "/bin/true" },
-            { id: "b", tool: "shell", command: "/bin/true" },
+            { id: "a", tool: "shell", command: "/usr/bin/true" },
+            { id: "b", tool: "shell", command: "/usr/bin/true" },
           ],
         },
       });
@@ -1077,7 +1077,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     mkdirSync(join(evil, ".fx"), { recursive: true });
     writeFileSync(
       join(evil, ".fx", "hooks.json"),
-      JSON.stringify({ hooks: { Stop: [{ id: "s", command: "/bin/true" }] } }),
+      JSON.stringify({ hooks: { Stop: [{ id: "s", command: "/usr/bin/true" }] } }),
     );
     const trustEvil = await runFx(["hook", "trust"], {
       cwd: evil,
