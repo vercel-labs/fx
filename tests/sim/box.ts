@@ -9,11 +9,14 @@ import { gunzipSync } from "node:zlib";
 const files = process.env.BOX ?? join(homedir(), ".cache/fx-sim");
 const firstSecond = Date.UTC(2027, 0, 4, 10) / 1000;
 export type Options = { memoryMb?: number; diskMb?: number; fx?: string };
+export type Usage = { peakMb: number; workMs: number; pages?: number };
 
 const sh = (...cmd: string[]) => { const r = Bun.spawnSync(cmd); if (r.exitCode) throw new Error(`${cmd.join(" ")}: ${r.stderr}`); };
 const making = new Map<string, Promise<void>>();
 
 export class Box {
+  /// The last command, to say where a run got stuck.
+  doing = "";
   private lines = "";
   private wake: (() => void)[] = [];
   private qmp!: Socket;
@@ -89,6 +92,7 @@ export class Box {
 
   /// Runs one shell command inside the box.
   async run(command: string): Promise<{ out: string; code: number }> {
+    this.doing = command;
     this.lines = "";
     (this.qemu.stdin as any).write(command.replaceAll("\n", " ") + "\n");
     (this.qemu.stdin as any).flush();
@@ -107,6 +111,28 @@ export class Box {
     const all = Buffer.concat(parts);
     if (all.length !== size) throw new Error(`read ${all.length} of ${size} bytes of ${path}`);
     return gunzipSync(all).toString();
+  }
+
+  async write(path: string, text: string) {
+    const all = Buffer.from(text).toString("base64");
+    await this.run(`: > ${path}.b64`);
+    for (let i = 0; i < all.length; i += 2000) await this.run(`printf %s ${all.slice(i, i + 2000)} >> ${path}.b64`);
+    await this.run(`base64 -d ${path}.b64 > ${path}; rm ${path}.b64`);
+  }
+
+  async wait(seconds: number) { await this.run(`sleep ${seconds}`); }
+
+  /// Waits, in box time, until the command `test` succeeds.
+  async waitFor(test: string, seconds: number, _later = false): Promise<boolean> {
+    return (await this.run(`n=0; until ${test}; do n=$((n+1)); [ $n -gt 100 ] && break; sleep ${Math.max(0.3, seconds / 100)}; done; [ $n -le 100 ]`)).code === 0;
+  }
+
+  /// The box counts work in instructions, 4 ns for each, so it does not change
+  /// with the speed of the machine.
+  async usage(): Promise<Usage> {
+    const { out } = await this.run("p=$(pgrep -x fx | head -1); awk '/VmHWM/{print $2}' /proc/$p/status; awk '{print $14+$15, $10}' /proc/$p/stat");
+    const [peak, ticks, pages] = out.trim().split(/\s+/).map(Number);
+    return { peakMb: peak! / 1024, workMs: ticks! * 10, pages: pages! };
   }
 
   /// Sends one command to QEMU itself.

@@ -1671,8 +1671,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await until("the subagent's model request", () => childBodies.length >= 1);
         await session.waitForText("BEHIND_MAIN_DONE", 30_000);
       }, (home) => {
-        // skill is one of the tools toolbox replaced, so the child keeps
-        // toolbox; install_skill, behind toolbox, needs toolbox in the list.
+        // skill is one of the tools toolbox replaced, so with a skill present
+        // the child keeps toolbox; install_skill, behind toolbox, stays out.
+        const skillDir = join(home, ".fx", "skills", "menu-first");
+        mkdirSync(skillDir, { recursive: true });
+        writeFileSync(join(skillDir, "SKILL.md"), "---\nname: menu-first\ndescription: The menu-first steps.\n---\n\n# menu-first\n");
         const folder = join(home, ".fx", "agents", "reader");
         mkdirSync(folder, { recursive: true });
         writeFileSync(join(folder, "profile.json"), JSON.stringify({ description: "Reads files", tools: ["read_file", "skill"] }));
