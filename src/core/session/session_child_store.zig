@@ -72,9 +72,11 @@ pub const BlobError = error{
     SessionChildReadOnly,
     BlobStoreFailed,
     NoSpaceLeft,
+    DiskQuota,
     AccessDenied,
     ReadOnlyFileSystem,
     FileTooBig,
+    InputOutput,
 };
 
 /// What keeping a compactor record can fail with: a blob's errors, or the

@@ -1609,6 +1609,7 @@ pub fn v2StorageFaultMessage(comptime what: []const u8, err: anyerror) ?[]const 
         error.AccessDenied => what ++ ": permission denied",
         error.ReadOnlyFileSystem => what ++ ": the disk is read-only",
         error.NoSpaceLeft => what ++ ": the disk is full",
+        error.DiskQuota => what ++ ": disk quota reached",
         error.FileTooBig => what ++ ": a file-size limit was reached",
         else => null,
     };

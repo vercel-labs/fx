@@ -917,6 +917,7 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "AccessDenied", "permission denied" },
         .{ "ReadOnlyFileSystem", "the disk is read-only" },
         .{ "NoSpaceLeft", "the disk is full" },
+        .{ "DiskQuota", "disk quota reached" },
         .{ "FileTooBig", "a file-size limit was reached" },
         .{ "InputOutput", "a disk read or write failed" },
         // A compaction's save that may have reached the log
@@ -954,6 +955,12 @@ test "knownErrorText gives fx's phrase for an error name and null for a name it 
     try std.testing.expect(knownErrorText("a provider's own message") == null);
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("o auth request failed", plainErrorText("OAuthRequestFailed", &buf));
+}
+
+test "knownErrorText maps DiskQuota to disk quota reached" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("disk quota reached", plainErrorText("DiskQuota", &buf));
+    try std.testing.expectEqualStrings("disk quota reached", knownErrorText("DiskQuota").?);
 }
 
 /// A Zig error name, as `@errorName` gives it: one ASCII word that starts

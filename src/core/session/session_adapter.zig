@@ -722,7 +722,7 @@ pub fn commandError(err: anyerror) CommandError {
         error.DurablePathUnsafe, error.SessionPathUnsafe, error.PrivateStatePermissionsUnsupported => error.DurablePathUnsafe,
         error.HomeNotSet => error.HomeNotSet,
         error.OutOfMemory => error.OutOfMemory,
-        error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig => blk: {
+        error.Io, error.NoSpaceLeft, error.DiskQuota, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig => blk: {
             debug_trace.logf("session", "event=sessions_v2_command_failed kind=store err={t}", .{err});
             break :blk error.SessionStoreUnavailable;
         },
@@ -2173,10 +2173,12 @@ const BlobHost = struct {
             error.TooLarge => error.BlobTooLarge,
             error.SessionClosed => error.BlobStoreClosed,
             error.NoSpaceLeft => error.NoSpaceLeft,
+            error.DiskQuota => error.DiskQuota,
             error.AccessDenied => error.AccessDenied,
             error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
             error.FileTooBig => error.FileTooBig,
-            error.InvalidArgument, error.InvalidTransition, error.Io => error.BlobStoreFailed,
+            error.Io => error.InputOutput,
+            error.InvalidArgument, error.InvalidTransition => error.BlobStoreFailed,
         };
     }
 
@@ -2246,6 +2248,7 @@ const BlobHost = struct {
             error.InvalidArgument, error.NotFound => error.BlobNotFound,
             error.Corrupt => error.BlobDamaged,
             error.NoSpaceLeft => error.NoSpaceLeft,
+            error.DiskQuota => error.DiskQuota,
             error.AccessDenied => error.AccessDenied,
             error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
             error.FileTooBig => error.FileTooBig,
@@ -8172,7 +8175,7 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
         var conversion: Conversion = .{ .store = store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp(), .notice = store.notice };
         defer conversion.deinit();
         const outcome = conversion.family(id, 0) catch |err| switch (err) {
-            error.OutOfMemory, error.NoSpaceLeft, error.ReadOnlyFileSystem => return err,
+            error.OutOfMemory, error.NoSpaceLeft, error.DiskQuota, error.ReadOnlyFileSystem => return err,
             error.SessionNotFound => continue,
             error.SessionBusy => {
                 try report.skip(alloc, id, "SessionBusy", null);
@@ -8316,7 +8319,7 @@ fn convertedReason(alloc: Allocator, source: ?V1Source) ![]u8 {
     return alloc.dupe(u8, "fx converted it already, so anything an older fx added since stays only in this folder");
 }
 
-const ConversionStorageError = error{ NoSpaceLeft, AccessDenied, ReadOnlyFileSystem, FileTooBig, SessionStoreUnavailable };
+const ConversionStorageError = error{ NoSpaceLeft, DiskQuota, AccessDenied, ReadOnlyFileSystem, FileTooBig, SessionStoreUnavailable };
 
 /// A v2 store step of a conversion that failed: its storage cause when it
 /// has one (D29), else `SessionStoreUnavailable`.
@@ -8324,6 +8327,7 @@ fn conversionStorageFailed(comptime step: []const u8, err: anyerror) ConversionS
     debug_trace.logf("convert", "action=StoreFailed step=" ++ step ++ " err={s}", .{@errorName(err)});
     return switch (err) {
         error.NoSpaceLeft => error.NoSpaceLeft,
+        error.DiskQuota => error.DiskQuota,
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,
         error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
         error.FileTooBig => error.FileTooBig,
@@ -12581,12 +12585,25 @@ test "streamed pieces are written once, and the commit adds only the rest" {
 }
 
 test "any I/O fault may have left a write in the log" {
-    inline for (.{ error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.SessionPersistenceUncertain }) |err| {
+    inline for (.{ error.Io, error.NoSpaceLeft, error.DiskQuota, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.SessionPersistenceUncertain }) |err| {
         try testing.expect(writeMayHaveLanded(err));
     }
     try testing.expect(!writeMayHaveLanded(error.Busy));
     try testing.expect(!writeMayHaveLanded(error.InvalidTransition));
     try testing.expect(!writeMayHaveLanded(error.OutOfMemory));
+}
+
+test "BlobHost.storeFailed preserves Io as InputOutput" {
+    var manager_life: ManagerLife = undefined;
+    var host: BlobHost = .{
+        .alloc = testing.allocator,
+        .manager_life = &manager_life,
+        .id = @constCast("test-session"),
+        .session = null,
+    };
+    try testing.expectEqualStrings("BlobStoreFailed", @errorName(host.storeFailed(error.InvalidArgument)));
+    try testing.expectEqualStrings("BlobStoreFailed", @errorName(host.storeFailed(error.InvalidTransition)));
+    try testing.expectEqualStrings("InputOutput", @errorName(host.storeFailed(error.Io)));
 }
 
 test "a turn someone other than the user opened keeps its author across a resume" {

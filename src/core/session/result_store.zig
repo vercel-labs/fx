@@ -981,7 +981,17 @@ fn compactorStoreError(operation: []const u8, name: []const u8, err: anyerror) c
         error.SessionPersistenceUncertain => error.SessionPersistenceUncertain,
         else => {
             compactor.traceLog(true, "record store {s} failed name={s} err={s}", .{ operation, name, @errorName(err) });
-            return error.StoreFailed;
+            return switch (err) {
+                error.NoSpaceLeft => error.NoSpaceLeft,
+                error.DiskQuota => error.DiskQuota,
+                error.AccessDenied => error.AccessDenied,
+                error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
+                error.FileTooBig => error.FileTooBig,
+                error.InputOutput => error.InputOutput,
+                error.BlobStoreClosed => error.BlobStoreClosed,
+                error.BlobTooLarge => error.TooLarge,
+                else => error.StoreFailed,
+            };
         },
     };
 }
@@ -1177,6 +1187,117 @@ test "a v2 session's compactor records are blobs, replaced and listed by name (D
     defer read_only.deinit();
     try std.testing.expectEqualStrings("T1 shell", try compactorStore(&read_only).read(arena, "compacted-T1.txt", 8));
     try std.testing.expectError(error.StoreFailed, compactorStore(&read_only).write(alloc, "compacted-T2.txt", "x"));
+}
+
+test "compactorStore preserves concrete write error causes" {
+    const Blobs = session_child_store.Blobs;
+    const BlobError = session_child_store.BlobError;
+    const RecordError = session_child_store.RecordError;
+    const FakeBlobs = struct {
+        fail: RecordError = error.BlobStoreFailed,
+        refs: usize = 0,
+
+        fn from(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn put(_: *anyopaque, _: []const u8) BlobError!Blobs.Hash {
+            return error.BlobStoreFailed;
+        }
+        fn putFile(_: *anyopaque, _: std.Io.File, _: u64) BlobError!Blobs.Hash {
+            return error.BlobStoreFailed;
+        }
+        fn putRecord(ctx: *anyopaque, _: []const u8, _: []const u8) RecordError!void {
+            return from(ctx).fail;
+        }
+        fn recordNames(_: *anyopaque, _: Allocator) BlobError![]const []const u8 {
+            return error.BlobStoreFailed;
+        }
+        fn resolve(_: *anyopaque, _: session_child_store.ManagedChildKind, _: []const u8) BlobError!Blobs.Hash {
+            return error.BlobStoreFailed;
+        }
+        fn get(_: *anyopaque, _: Allocator, _: []const u8, _: usize) BlobError![]u8 {
+            return error.BlobStoreFailed;
+        }
+        fn path(_: *anyopaque, _: Allocator, _: []const u8) BlobError![]u8 {
+            return error.BlobStoreFailed;
+        }
+        fn retain(ctx: *anyopaque) void {
+            from(ctx).refs += 1;
+        }
+        fn release(ctx: *anyopaque) void {
+            from(ctx).refs -= 1;
+        }
+
+        const vtable: Blobs.VTable = .{
+            .put = put,
+            .put_file = putFile,
+            .put_record = putRecord,
+            .record_names = recordNames,
+            .resolve = resolve,
+            .get = get,
+            .path = path,
+            .retain = retain,
+            .release = release,
+        };
+
+        fn recordError(comptime target: []const u8) ?RecordError {
+            inline for (comptime @typeInfo(RecordError).error_set.error_names.?) |name| {
+                if (comptime std.mem.eql(u8, name, target)) return @field(RecordError, name);
+            }
+            return null;
+        }
+
+        fn expectWriteError(self: *@This(), alloc: Allocator, store: compactor.Store, injected: RecordError, expected: []const u8) !void {
+            self.fail = injected;
+            if (store.write(alloc, "compacted-T1.txt", "x")) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| {
+                try std.testing.expectEqualStrings(expected, @errorName(err));
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var fake: FakeBlobs = .{};
+    {
+        var capability = try session_child_store.SessionChildCapability.initBlobs(
+            alloc,
+            .{ .ctx = &fake, .vtable = &FakeBlobs.vtable },
+            "",
+            .writable,
+        );
+        defer capability.deinit();
+        const store = compactorStore(&capability);
+
+        // Invalid names and read-only copies stay collapsed to StoreFailed.
+        fake.fail = error.NoSpaceLeft;
+        try std.testing.expectError(error.StoreFailed, store.write(alloc, "../escape.txt", "x"));
+        var read_only = try capability.cloneReadOnly(alloc);
+        defer read_only.deinit();
+        try std.testing.expectError(error.StoreFailed, compactorStore(&read_only).write(alloc, "compacted-T1.txt", "x"));
+        try fake.expectWriteError(alloc, store, error.SessionChildReadOnly, "StoreFailed");
+
+        // Concrete write causes pass through; errors not yet in RecordError fail
+        // at runtime until RecordError is widened, then exercise propagation.
+        const cases = .{
+            .{ "NoSpaceLeft", "NoSpaceLeft" },
+            .{ "AccessDenied", "AccessDenied" },
+            .{ "ReadOnlyFileSystem", "ReadOnlyFileSystem" },
+            .{ "FileTooBig", "FileTooBig" },
+            .{ "BlobTooLarge", "TooLarge" },
+            .{ "BlobStoreClosed", "BlobStoreClosed" },
+            .{ "DiskQuota", "DiskQuota" },
+            .{ "InputOutput", "InputOutput" },
+        };
+        inline for (cases) |case| {
+            if (comptime FakeBlobs.recordError(case[0])) |injected| {
+                try fake.expectWriteError(alloc, store, injected, case[1]);
+            } else {
+                try std.testing.expectEqualStrings(case[0], "missing from RecordError");
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.refs);
 }
 
 test "saved preparation externalizes small results" {
