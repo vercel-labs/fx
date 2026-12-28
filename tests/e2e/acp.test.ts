@@ -20649,18 +20649,24 @@ describe("acp: model-independent", () => {
     );
   }
 
-  test(
-    "content filter that blocks every resend ends the prompt as refused and leaves the server usable",
-    async () => {
+  test.each([
+    ["no explanation", undefined, false],
+    ["provider explanation", "The provider declined this example request.", false],
+    ["earlier error only", undefined, true],
+  ] as const)(
+    "content filter that blocks every resend ends the prompt as refused and leaves the server usable (%s)",
+    async (_name, explanation, earlierError) => {
       const root = createIsolatedRoot("fx-acp-content-filter-refused-");
       // fx resends a blocked reply three times; the fourth block ends the
       // prompt as refused and asks the user to change the request.
       const gateway = startFakeGateway(
         Array.from({ length: 4 }, () =>
           fakeGatewaySse([
+            ...(earlierError ? [{ type: "error", error: "Earlier fixture error." }] : []),
             {
               type: "finish",
-              finishReason: { unified: "content-filter", raw: "content_filter" },
+              finishReason: { unified: "content-filter", raw: explanation ? "refusal" : "content_filter" },
+              ...(explanation && { providerMetadata: { anthropic: { stopDetails: { type: "refusal", explanation } } } }),
             },
           ])
         ),
@@ -20692,7 +20698,8 @@ describe("acp: model-independent", () => {
             message.params?.update?.sessionUpdate === "agent_message_chunk"
           )
           .map((message) => message.params.update.content.text);
-        expect(texts).toContain("Blocked by the content filter. Change your request and send it again.");
+        if (explanation) expect(texts.join("\n")).toContain(explanation);
+        else expect(texts).toContain("Blocked by the content filter. Change your request and send it again.");
         expect(gateway.requests).toHaveLength(4);
 
         client.send({ jsonrpc: "2.0", id: 98, method: "session/list", params: {} });

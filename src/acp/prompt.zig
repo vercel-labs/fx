@@ -611,9 +611,9 @@ const AcpContext = struct {
     /// so the text after it starts a new paragraph.
     after_notice: bool = false,
     stop_reason: acp_types.StopReason = .end_turn,
-    /// The request ended on fx's content-filter status: the filter blocked
-    /// the reply and every resend of it.
-    content_filter_blocked: bool = false,
+    /// Set when the request ends on a content-filter status. The diagnostic
+    /// owns the bounded, terminal-safe text from that status.
+    content_filter_diagnostic: ?types.ModelFailureDiagnostic = null,
     /// finalizeTurn saw fx keep this failed turn in its history. A stop after
     /// that, such as a content-filter block, keeps end_turn instead of refusal
     /// (`applyRefusalStopReason`).
@@ -891,7 +891,9 @@ const AcpContext = struct {
     /// stopped; only the stop reason differs.
     fn refuseAfterContentFilter(self: *AcpContext) void {
         self.applyRefusalStopReason();
-        self.sendOwnText(self.operationalMessageId(), content_filter_refusal_text) catch |err| {
+        const detail = if (self.content_filter_diagnostic) |*diagnostic| diagnostic.view() else "";
+        const text = if (detail.len == 0) content_filter_refusal_text else detail;
+        self.sendOwnText(self.operationalMessageId(), text) catch |err| {
             debug_trace.logf("acp", "content filter refusal text not sent err={s}", .{@errorName(err)});
         };
     }
@@ -3477,7 +3479,7 @@ fn endPrompt(
             commitCancelledJournalTurn(alloc, state.alloc, session, prompt_input) catch |commit_err| {
                 debug_trace.logf("session", "event=libfx_journal_interrupted_commit_failed err={s}", .{@errorName(commit_err)});
             };
-        } else if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
+        } else if (refusesAfterContentFilter(err, ctx.content_filter_diagnostic != null, state.cfg.minimalKernel())) {
             // The turn ends as a failed one does, but the client gets a
             // refusal it can show instead of an error. A turn fx kept ends
             // with end_turn, so ACP keeps it in the next prompt.
@@ -6173,7 +6175,7 @@ fn runReportTurns(
                 dropRefusedV2Turn(state, session, ctx.stop_reason);
                 return null;
             }
-            if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
+            if (refusesAfterContentFilter(err, ctx.content_filter_diagnostic != null, state.cfg.minimalKernel())) {
                 ctx.refuseAfterContentFilter();
                 dropRefusedV2Turn(state, session, ctx.stop_reason);
                 return null;
@@ -6466,7 +6468,9 @@ fn pushRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    if (status.kind == .content_filter) ctx.content_filter_blocked = true;
+    if (status.kind == .content_filter) {
+        ctx.content_filter_diagnostic = if (status.has_refusal_explanation) status.diagnostic orelse .{} else .{};
+    }
     try ctx.sendModelRecoveryStatus(status);
 }
 

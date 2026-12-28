@@ -40,6 +40,7 @@ const served_model = @import("../core/config/served_model.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
+const vercel_failure_diagnostics = @import("vercel_failure_diagnostics.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
@@ -6135,10 +6136,11 @@ fn deinitGatewayCompletion(alloc: std.mem.Allocator, completion: *types.ModelCom
     completion.* = .{};
 }
 
-/// The failure detail that a stream's error events name.
+/// The failure detail named by an error or a refused finish.
 const FailureDetail = struct {
     /// Owned, at most `provider_failure_detail_max_bytes`.
     text: ?[]u8 = null,
+    from_refusal_explanation: bool = false,
     /// The key the request sent. The detail masks it before the trim and the
     /// cut, so a cut that splits it shows none of its bytes (RULES.md S3).
     key: ?[]const u8 = null,
@@ -6800,6 +6802,11 @@ fn parseSseFinishEvent(
     const finish_reason = try parseSseFinishReason(root);
     if (finish_reason == .provider_error) {
         try captureProviderFailureDetail(alloc, provider_failure_detail, root);
+    } else if (finish_reason == .content_filter) {
+        if (vercel_failure_diagnostics.anthropicRefusalExplanation(root)) |text| {
+            try replaceProviderFailureDetail(alloc, provider_failure_detail, text);
+            provider_failure_detail.from_refusal_explanation = true;
+        }
     }
     const usage = parseSseUsage(root);
     return .{
@@ -7888,6 +7895,7 @@ fn consumeSseStreamBounded(
     else
         streamFailureCause(error_event_class, finish_reason_holder, finish_timeout);
     completion.provider_failure_detail = scope.provider_failure_detail.text;
+    completion.has_refusal_explanation = scope.provider_failure_detail.from_refusal_explanation;
     scope.provider_failure_detail.text = null;
     completion.generation_id = scope.generation_id;
     scope.generation_id = null;
@@ -8522,6 +8530,7 @@ fn fuzzGatewayErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
         "data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":{f}}}}}\n\n",
         "data: {{\"type\":\"error\",\"error\":{f}}}\n\n",
         "data: {{\"type\":\"error\",\"error\":{{\"message\":{f}}}}}\n\n",
+        "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"content-filter\"}},\"providerMetadata\":{{\"anthropic\":{{\"stopDetails\":{{\"explanation\":{f}}}}}}}}}\n\n",
     };
     const wire = switch (smith.index(shapes.len)) {
         inline 0...shapes.len - 1 => |shape| try arena.print(shapes[shape], .{std.json.fmt(text, .{})}),
@@ -8565,6 +8574,8 @@ test "a Gateway error event shows no piece of the held key, wherever the key fal
         fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 25 }, .{ .int = 0 }, .{ .int = 7 } }),
         // Spaces before the key, which the detail trims.
         fuzz_seed.encode(&.{ .{ .bytes = &@as([40]u8, @splat(0xc0)) }, .{ .int = 2 }, .{ .int = 40 }, .{ .int = 40 }, .{ .int = 1 }, .{ .int = 1 } }),
+        // A refusal explanation quotes the key across the display limit.
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 4 }, .{ .int = 3 }, .{ .int = 7 } }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzGatewayErrorShowsNoKeyPiece, &seeds);
     try std.testing.fuzz({}, fuzzGatewayErrorShowsNoKeyPiece, .{
@@ -9227,6 +9238,28 @@ test "consumeSseStream lets a content filter or a classified code outrank a name
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
+    }
+}
+
+test "consumeSseStream keeps only a refused finish's optional human explanation" {
+    const cases = [_]struct { reason: []const u8, metadata: []const u8, previous: []const u8 = "", explanation: ?[]const u8 = null }{
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  Example declined.  \"}}}", .previous = "data: {\"type\":\"error\",\"error\":\"earlier error\"}\n\n", .explanation = "Example declined." },
+        .{ .reason = "content-filter", .metadata = "{\"other\":{\"stopDetails\":{\"explanation\":\"not from Anthropic\"}}}" },
+        .{ .reason = "stop", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"not an error\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  \"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":42}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":null}}" },
+        .{ .reason = "content-filter", .metadata = "[]" },
+    };
+    for (cases) |case| {
+        const wire = try std.testing.allocator.print("{s}data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"{s}\"}},\"providerMetadata\":{s}}}\n\n", .{ case.previous, case.reason, case.metadata });
+        defer std.testing.allocator.free(wire);
+        var completion = try testStreamOutcome(wire);
+        defer deinitGatewayCompletion(std.testing.allocator, &completion);
+        try std.testing.expectEqualStrings(case.reason, completion.finish_reason.?.label());
+        try std.testing.expectEqual(case.explanation != null, completion.has_refusal_explanation);
+        try std.testing.expectEqualStrings(case.explanation orelse "", completion.provider_failure_detail orelse "");
+        try std.testing.expect(completion.content == null);
     }
 }
 

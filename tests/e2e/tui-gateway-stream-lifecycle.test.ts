@@ -5826,6 +5826,23 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     TIMEOUT,
   );
 
+  test("the terminal shows the provider's explanation while waiting on a refused turn", async () => {
+    const explanation = "This example was declined by the provider.";
+    const { queuedGateway } = await launchRouteRecoveryTui(
+      "fx-tui-refusal-explanation-",
+      Array.from({ length: 4 }, () => () => fakeGatewaySse([{
+        type: "finish",
+        finishReason: { unified: "content-filter", raw: "refusal" },
+        providerMetadata: { anthropic: { stopDetails: { type: "refusal", explanation } } },
+      }])),
+    );
+    await session!.sendText("Test the refusal message.");
+    await session!.waitForPane((pane) => pane.includes("rephrase") && pane.includes(explanation), TIMEOUT);
+    expect(queuedGateway.requests).toHaveLength(4);
+    await session!.sendKeys("Escape");
+    await session!.waitForComposer(TIMEOUT);
+  }, TIMEOUT);
+
   test(
     "a provider's refusal ends the turn on its whole message and a working link, naming the model",
     async () => {

@@ -11064,6 +11064,7 @@ fn pushTerminalProviderFailureStatus(
             .kind = .content_filter,
             .attempt = request.attempt(),
             .diagnostic = diagnostic,
+            .has_refusal_explanation = completion.has_refusal_explanation,
         });
         return;
     }
@@ -18506,7 +18507,14 @@ fn processQueuedPromptLoop(
                     // that can ask waits for them below; on one that cannot,
                     // the turn ends on the content-filter error further
                     // down, as it did before the resends.
-                    if (content_filtered and !resend_now and !request_recovery.canAskUser()) break :retry;
+                    if (content_filtered and !resend_now) {
+                        if (!request_recovery.canAskUser()) break :retry;
+                        if (attempt_completion.has_refusal_explanation) {
+                            deps.pushWarningNotice(diagnostic.view()) catch |err| {
+                                debug_trace.logf("agent", "refusal explanation not shown err={s}", .{@errorName(err)});
+                            };
+                        }
+                    }
                     // The text the failed attempt wrote, until steering that
                     // joins the wait takes it into the turn.
                     var unjoined_partial = partial_assistant;

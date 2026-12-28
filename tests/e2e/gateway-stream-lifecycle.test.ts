@@ -19283,6 +19283,44 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test.each(["text", "json"])("a refused turn shows Anthropic's explanation without turning it into an answer (%s)", async (mode) => {
+    const root = createFixtureRoot("content-filter-explanation");
+    const tracePath = join(root.root, "trace.log");
+    const explanation = "The provider declined this example request.";
+    const key = "fake-ui-explanation-key";
+    const gateway = startGateway(() => fakeGatewaySse([{
+      type: "finish",
+      finishReason: { unified: "content-filter", raw: "refusal" },
+      providerMetadata: { anthropic: { stopDetails: { type: "refusal", explanation: `${explanation} ${key}\x1b[31m` } } },
+    }]));
+    try {
+      const result = await runFx(["ask", ...(mode === "json" ? ["--json"] : []), "--no-save", "Test the refusal message."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, tracePath), AI_GATEWAY_API_KEY: key },
+        timeoutMs: 15_000,
+      });
+      expect(result.code).toBe(1);
+      if (mode === "json") {
+        const json = parseAskJson(result.stdout);
+        expect(json.error).toBe("ModelError");
+        expect(json.final_output).toBe("");
+        expect(json.recovery?.cause).toBe("content_filter");
+        expect(json.recovery?.message).toContain(explanation);
+        expect(json.recovery?.message).not.toContain("\x1b");
+      } else {
+        expect(result.stderr).toContain(explanation);
+        expect(result.stderr).not.toContain("\x1b");
+        expect(result.stdout).not.toContain(explanation);
+      }
+      expect(result.stdout + result.stderr + readFileSync(tracePath, "utf8")).not.toContain(key);
+      expect(gateway.requestCount()).toBe(4);
+      for (const request of gateway.requests) expect(request.body).not.toContain(explanation);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("content filter blocks twice, then the resend's answer finishes the turn", async () => {
     const root = createFixtureRoot("content-filter-recovered");
     const tracePath = join(root.root, "trace.log");

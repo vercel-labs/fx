@@ -49,6 +49,14 @@ pub fn providerRejectedRequestSize(alloc: Allocator, err_body: []const u8) bool 
     return false;
 }
 
+/// The display text, if any, borrowed from an Anthropic refusal's finish event.
+pub fn anthropicRefusalExplanation(root: std.json.Value) ?[]const u8 {
+    const details = objectPath(root, &.{ "providerMetadata", "anthropic", "stopDetails" }) orelse return null;
+    const text = details.object.get("explanation") orelse return null;
+    if (text != .string or std.mem.trim(u8, text.string, " \t\r\n").len == 0) return null;
+    return text.string;
+}
+
 fn objectPath(root: std.json.Value, keys: []const []const u8) ?std.json.Value {
     var value = root;
     for (keys) |key| {

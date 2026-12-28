@@ -1021,6 +1021,8 @@ pub const RouteRecoveryStatus = struct {
     failure: ?recovery.Failure.Kind = null,
     cause: ?ModelRecoveryCause = null,
     diagnostic: ?ModelFailureDiagnostic = null,
+    /// A terminal content-filter diagnostic the provider supplied for display.
+    has_refusal_explanation: bool = false,
     /// Set with `retrying` for a send the module made on its own after a
     /// failure (`recovery.nextAutomaticTry`). Not reported.
     own_resend: bool = false,
@@ -3613,6 +3615,8 @@ pub const ModelCompletion = struct {
     /// The provider's own words for the failure, at most
     /// `provider_failure_detail_max_bytes`.
     provider_failure_detail: ?[]const u8 = null,
+    /// The detail is the provider's user-facing refusal explanation, not an earlier error.
+    has_refusal_explanation: bool = false,
     /// Provider-owned opaque response items for the next stateless request in this turn.
     provider_state_json: ?[]const u8 = null,
     finish_reason: ?ProviderFinishReason = null,
