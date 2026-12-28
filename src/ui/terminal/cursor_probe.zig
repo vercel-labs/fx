@@ -219,6 +219,10 @@ pub const Parser = struct {
         return self.mode != .idle;
     }
 
+    pub fn isWaiting(self: *const Parser) bool {
+        return self.mode == .waiting or self.mode == .waiting_for_paste_end;
+    }
+
     /// Whether this parser is actively waiting for or discarding a late private
     /// DECXCPR (`CSI ? row ; col R`) reply (`RULES.md` S1).
     pub fn expectsPrivateResponse(self: *const Parser) bool {

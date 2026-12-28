@@ -4864,7 +4864,7 @@ const App = struct {
             if (had_pending) {
                 _ = self.terminal_input_runtime.terminal_cursor_probe.expire(now_ms);
             } else {
-                self.terminal_input_runtime.terminal_cursor_probe.cancel();
+                self.cancelSharedCursorProbe();
             }
             if (err != error.WouldBlock) {
                 self.terminal_input_runtime.native_clear_probe.disable(had_pending);
@@ -4908,12 +4908,16 @@ const App = struct {
         self.issueNativeClearProbe(.alt_full_transcript, .alt_exit, false);
     }
 
-    pub fn prepareApiKeyInputBoundary(self: *App) void {
-        if (self.terminal_input_runtime.native_clear_probe.active()) {
-            self.terminal_input_runtime.native_clear_probe.settle();
-        }
-
+    fn cancelSharedCursorProbe(self: *App) void {
+        const nc = &self.terminal_input_runtime.native_clear_probe;
+        if (nc.active()) nc.settle();
+        nc.finishLateResponse();
         self.terminal_input_runtime.terminal_cursor_probe.cancel();
+        shell_runtime.cancelResizeCursorProbe(&self.shell);
+    }
+
+    pub fn prepareApiKeyInputBoundary(self: *App) void {
+        self.cancelSharedCursorProbe();
         var discarded: usize = 0;
         while (self.terminal_input_runtime.terminal_cursor_probe.takeDeferredByte()) |byte| {
             _ = byte;
@@ -5097,6 +5101,10 @@ const App = struct {
 
     fn collectNativeClearProbeFacts(self: *App) !void {
         const now_ms = io_mod.milliTimestamp();
+        const nc = &self.terminal_input_runtime.native_clear_probe;
+        const probe = &self.terminal_input_runtime.terminal_cursor_probe;
+        if (nc.active() and !probe.isWaiting()) nc.settle();
+        if (nc.awaitingLateResponse() and !probe.interceptsInput()) nc.finishLateResponse();
         switch (InputAppRuntime.pollCursorProbe(self, now_ms)) {
             .none => {},
             .probe_timed_out => {
@@ -5391,7 +5399,12 @@ const App = struct {
             self.terminal_input_runtime.native_clear_probe.awaitingLateResponse())
         {
             try self.collectNativeClearProbeFacts();
-        } else {
+        }
+        const nc_expects_reply = self.terminal_input_runtime.native_clear_probe.expectsReply();
+        if (!nc_expects_reply and shell_runtime.supports_resize_signal and InputAppRuntime.terminalPasteActive(self)) {
+            // Defer live resize geometry during bracketed paste so cursor measurement runs once paste ends.
+            _ = shell_runtime.admitResizeSignal(&self.shell, &resize_interlock, io_mod.milliTimestamp(), resize_debounce_ms, "facts");
+        } else if (!nc_expects_reply) {
             shell_runtime.collectResizeFacts(
                 self.terminal,
                 &self.shell,
@@ -5400,7 +5413,7 @@ const App = struct {
                 &resize_interlock,
                 footer_rows,
                 resize_debounce_ms,
-                !InputAppRuntime.terminalPasteActive(self) and !self.auth.apiKeyEntryActive(),
+                !self.auth.apiKeyEntryActive(),
             ) catch |err| {
                 // A size fx cannot read or draw before the first frame keeps
                 // the launch layout; after it, `handleInvalidResize` holds frames.
@@ -34941,4 +34954,168 @@ test "randomized profile narrowing, MCP host reloads, and instance closes never 
     const final_lease = app.mcp.leaseHost() orelse return error.TestUnexpectedResult;
     defer final_lease.deinit();
     try expectValidFullMcpBuiltins(final_lease.host.catalog.builtins, &.{});
+}
+
+test "prepareApiKeyInputBoundary clears awaiting resize and native clear late window and returns poll timeout to idle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ root, ".fx" });
+    defer alloc.free(fx_home);
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("FX_HOME", fx_home);
+    try env.put("FX_AUTO_UPGRADE", "0");
+    try env.put("FX_SOUND", "0");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app_state = nativeClearProbeExitTestApp(alloc, sink);
+    defer app_state.deinit();
+    defer loop_wake.disarm();
+    const app = &app_state;
+    const nc = &app.terminal_input_runtime.native_clear_probe;
+    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+    const now = io_mod.milliTimestamp();
+    const future = io_mod.addMillis(now, 10_000);
+
+    // 1. Awaiting resize observation + active probe cleared by prepareApiKeyInputBoundary.
+    app.shell.pending_resize_observation = .{
+        .layout = app.shell.layout,
+        .apply_after_ms = now,
+        .expected_row = 12,
+        .result = .awaiting,
+        .phase = .live,
+    };
+    try probe.begin(.private, future);
+    try std.testing.expect(shell_runtime.resizeBlocksFrameCommit(&app.shell));
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, loop_timeout.active_ms));
+    app.prepareApiKeyInputBoundary();
+    try std.testing.expect(!probe.interceptsInput());
+    try std.testing.expect(!shell_runtime.resizeBlocksFrameCommit(&app.shell));
+    try std.testing.expect(app.shell.pending_resize_observation.?.result == .unavailable);
+
+    // 2. Native-clear late window + themeWritesHeld cleared by prepareApiKeyInputBoundary.
+    nc.begin(.{ .expected_row = 12, .target = .primary, .entry_floor_id = 0, .sent_at_ms = now });
+    try probe.begin(.ansi_tagged, future);
+    nc.noteTimeout(io_mod.addMillis(now, 400));
+    _ = probe.expire(now);
+    try std.testing.expect(nc.awaitingLateResponse());
+    try std.testing.expect(App.RenderAppRuntime.themeWritesHeld(app));
+    app.prepareApiKeyInputBoundary();
+    try std.testing.expect(!nc.active());
+    try std.testing.expect(!nc.awaitingLateResponse());
+    try std.testing.expect(!nc.expectsReply());
+    try std.testing.expect(!App.RenderAppRuntime.themeWritesHeld(app));
+    try std.testing.expect(!probe.interceptsInput());
+
+    // 3. collectNativeClearProbeFacts reconciles orphaned active and late flags against idle/non-waiting probe.
+    nc.begin(.{ .expected_row = 12, .target = .primary, .entry_floor_id = 0, .sent_at_ms = now });
+    try app.collectNativeClearProbeFacts();
+    try std.testing.expect(!nc.active());
+    nc.begin(.{ .expected_row = 12, .target = .primary, .entry_floor_id = 0, .sent_at_ms = now });
+    try probe.begin(.ansi_tagged, future);
+    nc.noteTimeout(io_mod.addMillis(now, 400));
+    _ = probe.expire(now);
+    probe.cancel();
+    try std.testing.expect(nc.awaitingLateResponse());
+    try app.collectNativeClearProbeFacts();
+    try std.testing.expect(!nc.awaitingLateResponse());
+    try std.testing.expect(!App.RenderAppRuntime.themeWritesHeld(app));
+
+    // 4. loopCollectFacts runs collectResizeFacts in the same tick once late response clears.
+    nc.begin(.{ .expected_row = 12, .target = .primary, .entry_floor_id = 0, .sent_at_ms = now });
+    nc.noteTimeout(io_mod.addMillis(now, 400));
+    try std.testing.expect(nc.awaitingLateResponse());
+    try std.testing.expect(!probe.interceptsInput());
+    app.shell.pending_resize_observation = .{
+        .layout = app.shell.layout,
+        .apply_after_ms = now,
+        .expected_row = 12,
+        .result = .awaiting,
+        .phase = .live,
+    };
+    try App.loopCollectFacts(app);
+    try std.testing.expect(!nc.expectsReply());
+    try std.testing.expect(app.shell.pending_resize_observation.?.result == .unavailable);
+
+    // 5. After settled reset commit, loopPollTimeoutMs returns strict idle_ms (250 ms) open and closed.
+    app.shell.pending_resize_observation = .{
+        .layout = app.shell.layout,
+        .apply_after_ms = now,
+        .expected_row = null,
+        .result = .unavailable,
+        .phase = .reset_queued,
+    };
+    app.shell.render_requests.completeResizeGeometry(false);
+    shell_runtime.acknowledgeResizeFrameCommit(&app.shell, .reset);
+    app.shell.render_requests.clearReason(.footer);
+    app.shell.render_requests.clearReason(.resize);
+    app.auth.openApiKeyPickerInline(alloc);
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(app, loop_timeout.active_ms));
+    app.auth.cancelInlineApiKeyEntry(alloc);
+    try std.testing.expect(!app.auth.apiKeyEntryActive());
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(app, loop_timeout.active_ms));
+
+    // 6. provider_picker_runtime.openGoogleApiKeyPrompt calls prepareApiKeyInputBoundary.
+    nc.begin(.{ .expected_row = 12, .target = .primary, .entry_floor_id = 0, .sent_at_ms = now });
+    try probe.begin(.ansi_tagged, future);
+    nc.noteTimeout(io_mod.addMillis(now, 400));
+    _ = probe.expire(now);
+    try @import("core/app/provider_picker_runtime.zig").Runtime(App).openGoogleApiKeyPrompt(app);
+    try std.testing.expect(!nc.expectsReply());
+    try std.testing.expect(!probe.interceptsInput());
+    try std.testing.expect(!App.RenderAppRuntime.themeWritesHeld(app));
+
+    // 7. Fixed-seed state-machine sweep over shared cursor probe + native_clear_probe + awaiting resize.
+    var prng = std.Random.DefaultPrng.init(70102026);
+    const rng = prng.random();
+    for (0..200) |_| {
+        const t = io_mod.milliTimestamp();
+        const tf = io_mod.addMillis(t, 10_000);
+        switch (rng.uintLessThan(u8, 8)) {
+            0 => if (probe.canBegin() and !nc.expectsReply()) {
+                nc.begin(.{ .expected_row = 12, .target = .primary, .entry_floor_id = 0, .sent_at_ms = t });
+                try probe.begin(.ansi_tagged, tf);
+            },
+            1 => if (nc.active()) {
+                nc.noteTimeout(t);
+                _ = probe.expire(t);
+            },
+            2 => probe.cancel(),
+            3 => {
+                if (probe.canBegin()) try probe.begin(.private, tf);
+                app.shell.pending_resize_observation = .{
+                    .layout = app.shell.layout,
+                    .apply_after_ms = t,
+                    .expected_row = 12,
+                    .result = .awaiting,
+                    .phase = .live,
+                };
+            },
+            4 => shell_runtime.suspendResizeCursorProbeForPaste(probe),
+            5 => shell_runtime.resumeResizeCursorProbeAfterPaste(probe, t),
+            6 => {
+                app.prepareApiKeyInputBoundary();
+                try std.testing.expect(!nc.expectsReply());
+                try std.testing.expect(!probe.interceptsInput());
+                try std.testing.expect(!shell_runtime.resizeBlocksFrameCommit(&app.shell));
+                try std.testing.expect(!App.RenderAppRuntime.themeWritesHeld(app));
+            },
+            7 => {
+                if (nc.expectsReply()) try app.collectNativeClearProbeFacts();
+                const waiting = probe.mode == .waiting or probe.mode == .waiting_for_paste_end;
+                if (nc.active()) try std.testing.expect(waiting);
+                if (nc.awaitingLateResponse()) try std.testing.expect(probe.interceptsInput());
+            },
+            else => unreachable,
+        }
+    }
 }

@@ -1326,7 +1326,7 @@ describe("api key entry stays responsive on resize", () => {
   }
 
   async function withApiKeyPty<T>(
-    opts: { withApiKey: boolean; traceScopes?: string; geminiValidateOk?: boolean; cols?: number; rows?: number },
+    opts: { withApiKey: boolean; traceScopes?: string; geminiValidateOk?: boolean; cols?: number; rows?: number; plainGatewayEnv?: boolean },
     run: (pty: ApiKeyPty) => Promise<T>,
   ): Promise<T> {
     const home = createIsolatedTestHome();
@@ -1380,7 +1380,16 @@ describe("api key entry stays responsive on resize", () => {
       HOME: home,
       FX_HOME: fxHome,
       TERM: "xterm-256color",
-      ...fakeGatewayEnv(gateway),
+      ...(opts.plainGatewayEnv
+        ? {
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+          }
+        : fakeGatewayEnv(gateway)),
       ...(geminiServer ? { FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}` } : {}),
       ...(opts.withApiKey ? { AI_GATEWAY_API_KEY: "test-api-key" } : {}),
       ...(tracePath ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: opts.traceScopes } : {}),
@@ -1649,14 +1658,27 @@ describe("api key entry stays responsive on resize", () => {
     }, timeoutMs);
   }
 
-  async function waitForResizePainted(pty: ApiKeyPty, cols: number, rows: number, timeoutMs: number): Promise<boolean> {
+  async function waitForResizePainted(
+    pty: ApiKeyPty,
+    cols: number,
+    rows: number,
+    timeoutMs: number,
+    expectProbe = true,
+  ): Promise<boolean> {
     const mark = pty.mark();
     const probesBefore = pty.cursorProbeCount();
     pty.resize(cols, rows);
-    return pty.waitForFlag(
-      () => pty.cursorProbeCount() >= probesBefore + 2 && hasFrame(pty.rawFrom(mark)),
-      timeoutMs,
-    );
+    const ruleRe = expectProbe ? null : new RegExp(`(?<!─)─{${cols}}(?!─)`);
+    return pty.waitForFlag(() => {
+      const raw = pty.rawFrom(mark);
+      if (!hasFrame(raw)) return false;
+      if (expectProbe) return pty.cursorProbeCount() >= probesBefore + 2;
+      const expanded = raw.slice(0, raw.lastIndexOf(FRAME_END)).replace(
+        /([\s\S])\x1b\[(\d*)b/g,
+        (_, ch: string, n: string) => ch.repeat(1 + Math.max(1, Number(n || "1"))),
+      );
+      return pty.cursorProbeCount() === probesBefore && ruleRe!.test(withoutEscapes(expanded));
+    }, timeoutMs);
   }
 
   function assertExitClean(exit: Awaited<ReturnType<ApiKeyPty["quitAndAssertClean"]>>): void {
@@ -1766,7 +1788,7 @@ describe("api key entry stays responsive on resize", () => {
         pty.write("/login google api-key\r");
         await waitForApiKeyPrompt(pty, openMark);
 
-        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS);
+        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS, false);
 
         const typeMark = pty.mark();
         pty.write("abc");
@@ -1839,7 +1861,7 @@ describe("api key entry stays responsive on resize", () => {
         pty.write("\r");
         await waitForApiKeyPrompt(pty, openMark, "onboarding api key prompt");
 
-        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS);
+        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS, false);
 
         const typeMark = pty.mark();
         pty.write("abc");
@@ -2320,7 +2342,7 @@ describe("api key entry stays responsive on resize", () => {
       pty.write(keyPrefix);
       await pty.waitFor(() => hasFrame(pty.rawFrom(prefixMark), "•".repeat(keyPrefix.length)), "initial masked dots");
 
-      const resizePainted = resizeWhileOpen ? await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS) : true;
+      const resizePainted = resizeWhileOpen ? await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS, false) : true;
 
       const suffixMark = pty.mark();
       pty.write(keySuffix);
@@ -2431,7 +2453,7 @@ describe("api key entry stays responsive on resize", () => {
         pty.write("/login google api-key\r");
         await waitForApiKeyPrompt(pty, openMark, "unauthenticated /login google api-key prompt", false);
 
-        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS);
+        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS, false);
 
         const typeMark = pty.mark();
         pty.write(probeToken);
@@ -2493,5 +2515,124 @@ describe("api key entry stays responsive on resize", () => {
       });
     },
     TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "fixed-seed fuzz (seed=70102026) of resizes, api key entry, masking, Esc, and Ctrl+O stays responsive",
+    async () => {
+      let state = 70102026 >>> 0;
+      const next = (limit: number) => {
+        state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+        return Math.floor((state / 2 ** 32) * limit);
+      };
+      const sizes: ReadonlyArray<readonly [number, number]> = [
+        [84, 24],
+        [96, 28],
+        [104, 30],
+        [112, 32],
+        [120, 36],
+      ];
+      for (const mode of ["inline", "onboarding"] as const) {
+        const steps = mode === "inline" ? 10 : 8;
+        await withApiKeyPty(
+          { withApiKey: mode === "inline", plainGatewayEnv: true, traceScopes: "resize,native_clear,input" },
+          async (pty) => {
+            let view: "composer" | "picker" | "key" = mode === "inline" ? "composer" : "picker";
+            let sizeIdx = 4;
+            let typedLen = 0;
+            let sawOpenResize = false;
+            const secrets: string[] = [];
+            if (mode === "inline") {
+              await pty.waitFor(() => hasFrame(pty.rawFrom(), "Run /help for commands"), "fuzz initial composer");
+            } else {
+              await waitForOnboardingPicker(pty, 0, "fuzz initial onboarding picker");
+            }
+            pty.markCpuBaseline();
+
+            for (let step = 0; step < steps; step += 1) {
+              const forceOpen = !sawOpenResize && step === 1 && view !== "key";
+              const forceResize = !sawOpenResize && step === 2 && view === "key";
+              const op = forceOpen ? 1 : forceResize ? 0 : next(4);
+              const tag = `mode=${mode} step=${step} view=${view} op=${op} trace=${pty.tracePath}`;
+              if (op === 0) {
+                sizeIdx = (sizeIdx + 1 + next(sizes.length - 1)) % sizes.length;
+                const [c, r] = sizes[sizeIdx]!;
+                const ok = await waitForResizePainted(pty, c, r, FOLLOWUP_TIMEOUT_MS, view !== "key");
+                expect(ok, `resize ${c}x${r} failed (${tag})`).toBe(true);
+                if (view === "key") sawOpenResize = true;
+              } else if (op === 1) {
+                if (view === "composer") {
+                  const m = pty.mark();
+                  pty.write("\x15/login google api-key\r");
+                  await waitForApiKeyPrompt(pty, m, `open inline key (${tag})`, false);
+                  view = "key";
+                  typedLen = 0;
+                } else if (view === "picker") {
+                  await selectOnboardingGeminiKey(pty);
+                  const m = pty.mark();
+                  pty.write("\r");
+                  await waitForApiKeyPrompt(pty, m, `open onboarding key (${tag})`);
+                  view = "key";
+                  typedLen = 0;
+                } else {
+                  const m = pty.mark();
+                  pty.write("\x1b");
+                  if (mode === "onboarding") {
+                    await waitForOnboardingPicker(pty, m, `esc to picker (${tag})`);
+                    view = "picker";
+                  } else {
+                    await pty.waitFor(() => hasFrame(pty.rawFrom(m)), `esc to composer (${tag})`, FOLLOWUP_TIMEOUT_MS);
+                    view = "composer";
+                  }
+                  typedLen = 0;
+                }
+              } else if (op === 2 && view === "key") {
+                const tok = `skf${mode[0]}${step}x`;
+                secrets.push(tok);
+                typedLen += tok.length;
+                const m = pty.mark();
+                pty.write(tok);
+                await pty.waitFor(
+                  () => hasFrame(pty.rawFrom(m), "•".repeat(typedLen)),
+                  `masked dots len=${typedLen} (${tag})`,
+                  FOLLOWUP_TIMEOUT_MS,
+                );
+              } else if (op === 3 && view === "composer") {
+                const openM = pty.mark();
+                pty.write("\x0f");
+                await pty.waitFor(() => hasFrame(pty.rawFrom(openM), "esc close"), `open Ctrl+O (${tag})`, FOLLOWUP_TIMEOUT_MS);
+                const closeM = pty.mark();
+                pty.write("\x0f");
+                await pty.waitFor(() => hasFrame(pty.rawFrom(closeM)), `close Ctrl+O (${tag})`, FOLLOWUP_TIMEOUT_MS);
+              }
+            }
+
+            if (view === "key") {
+              const m = pty.mark();
+              pty.write("\x1b");
+              if (mode === "onboarding") {
+                await waitForOnboardingPicker(pty, m, "fuzz cleanup picker");
+                view = "picker";
+              } else {
+                await pty.waitFor(() => hasFrame(pty.rawFrom(m)), "fuzz cleanup composer", FOLLOWUP_TIMEOUT_MS);
+                view = "composer";
+              }
+            }
+            if (view === "picker") {
+              const m = pty.mark();
+              pty.write("\x1b");
+              await pty.waitFor(() => hasFrame(pty.rawFrom(m), "run /login"), "fuzz dismiss picker", FOLLOWUP_TIMEOUT_MS);
+            }
+
+            const allVisible = pty.visibleFrom(0);
+            for (const tok of secrets) {
+              expect(allVisible, `plaintext leak of ${tok} (${pty.tracePath})`).not.toContain(tok);
+            }
+            assertExitClean(await pty.quitAndAssertClean());
+          },
+        );
+      }
+    },
+    30_000,
   );
 });

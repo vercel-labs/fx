@@ -1747,6 +1747,12 @@
       "iterations": 300000
     },
     {
+      "name": "resize_probe_lifecycle",
+      "module": "fx",
+      "test": "resize probe lifecycle never orphans awaiting observation or stalls resize_dirty on fuzzed steps",
+      "iterations": 50000
+    },
+    {
       "name": "collapsed_paste_slash_command",
       "module": "fx",
       "test": "collapsed paste submit never routes expanded text as a slash command on fuzzed inputs",
