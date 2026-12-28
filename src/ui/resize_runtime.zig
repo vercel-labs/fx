@@ -232,7 +232,10 @@ pub fn collectResizeFacts(
             "facts",
         );
 
-        if (resizeObservationAwaiting(shell.pending_resize_observation)) return;
+        if (resizeObservationAwaiting(shell.pending_resize_observation)) {
+            if (probe.isWaiting()) return;
+            finishPendingResizeProbe(shell, null);
+        }
 
         if (shell.render_requests.resize_dirty) {
             if (queuedObservationMatchesDeadline(shell)) {
@@ -249,16 +252,14 @@ pub fn collectResizeFacts(
                 );
                 return;
             }
-            // Position replies are indistinguishable from pasted bytes, so
-            // leave live geometry pending until bracketed paste releases input
-            // ownership and the shared parser can begin.
-            if (!cursor_probe_allowed or !probe.canBegin()) return;
+            if (cursor_probe_allowed and !probe.canBegin()) return;
             try observeDirtyResize(
                 terminal,
                 shell,
                 metrics,
                 probe,
                 footer_rows,
+                cursor_probe_allowed,
                 now,
             );
             return;
@@ -437,6 +438,7 @@ fn observeDirtyResize(
     metrics: *Metrics,
     probe: *cursor_probe.Parser,
     footer_rows: u16,
+    cursor_probe_allowed: bool,
     now_ms: i64,
 ) !void {
     const next_layout = readTerminalLayout(terminal, shell, footer_rows) catch |err| {
@@ -503,6 +505,7 @@ fn observeDirtyResize(
         probe,
         next_layout,
         phase,
+        cursor_probe_allowed,
         now_ms,
     );
     if (queued_reset) return;
@@ -517,12 +520,13 @@ fn prepareResizeObservation(
     probe: *cursor_probe.Parser,
     next_layout: Layout,
     phase: ResizeObservationPhase,
+    cursor_probe_allowed: bool,
     now_ms: i64,
 ) !void {
     if (phase == .live) shell.resize_history_row_delta = null;
     const expected_row = expectedResizeCursorRow(shell, next_layout);
     var result: ResizeObservationResult = .unavailable;
-    if (expected_row != null and next_layout.cols >= cursor_probe.confirmation_tag_column and probe.canBegin()) {
+    if (cursor_probe_allowed and expected_row != null and next_layout.cols >= cursor_probe.confirmation_tag_column and probe.canBegin()) {
         const protocol = resizeCursorProbeProtocol();
         const deadline_ms = addMillis(now_ms, cursor_probe.response_idle_timeout_ms);
         try probe.begin(protocol, deadline_ms);
@@ -599,13 +603,13 @@ fn settlePendingResize(
             .reset_queued
         else
             .live;
-        if (!cursor_probe_allowed) return;
         try prepareResizeObservation(
             terminal,
             shell,
             probe,
             next_layout,
             phase,
+            cursor_probe_allowed,
             now_ms,
         );
         if (phase == .reset_queued) return;
@@ -637,6 +641,10 @@ pub fn completeResizeCursorProbe(
     position: CursorPosition,
 ) void {
     finishPendingResizeProbe(shell, position);
+}
+
+pub fn cancelResizeCursorProbe(shell: *TranscriptRuntime) void {
+    if (resizeObservationAwaiting(shell.pending_resize_observation)) finishPendingResizeProbe(shell, null);
 }
 
 pub fn suspendResizeCursorProbeForPaste(probe: *cursor_probe.Parser) void {
@@ -2073,4 +2081,259 @@ test "invalid resize before committed frame preserves startup error path" {
     try std.testing.expectError(error.UnableToReadTerminalSize, handleInvalidResize(&shell, error.UnableToReadTerminalSize));
     try std.testing.expect(!shell.terminal_dimensions_invalid);
     try std.testing.expect(shell.render_requests.pendingInvalidations().isEmpty());
+}
+
+const CountingResizeTerminal = struct {
+    layout: Layout,
+    requests: *usize,
+
+    fn queryLayout(self: CountingResizeTerminal, _: u16) !Layout {
+        return self.layout;
+    }
+
+    fn requestResizeCursorPosition(self: CountingResizeTerminal, _: cursor_probe.Protocol) !void {
+        self.requests.* += 1;
+    }
+};
+
+fn makeResizeTestLayout(cols: u16, rows: u16) Layout {
+    return .{
+        .rows = rows,
+        .cols = cols,
+        .content_bottom = rows - 4,
+        .divider_top_row = rows - 3,
+        .input_row = rows - 2,
+        .divider_bottom_row = rows - 1,
+        .hint_row = rows,
+    };
+}
+
+test "resize with cursor probe disallowed or busy applies unavailable geometry with zero probes" {
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{
+        .layout = launchTestLayout(),
+        .owned_top_row = 1,
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+    var requests: usize = 0;
+
+    // 1. Live resize while cursor_probe_allowed == false (e.g. API-key entry open).
+    const second = makeResizeTestLayout(100, 30);
+    interlock.noteResizeSignal();
+    try collectResizeFacts(CountingResizeTerminal{ .layout = second, .requests = &requests }, &shell, &metrics, &probe, &interlock, 4, 0, false);
+    try std.testing.expectEqual(@as(usize, 0), requests);
+    try std.testing.expectEqual(second, shell.layout);
+    try std.testing.expect(!shell.render_requests.resize_dirty);
+    try std.testing.expectEqual(ResizeObservationResult.unavailable, shell.pending_resize_observation.?.result);
+    try std.testing.expect(!probe.interceptsInput());
+
+    // 2. Settle-time size change while cursor_probe_allowed == false.
+    const third = makeResizeTestLayout(90, 28);
+    try collectResizeFacts(CountingResizeTerminal{ .layout = third, .requests = &requests }, &shell, &metrics, &probe, &interlock, 4, 0, false);
+    try std.testing.expectEqual(@as(usize, 0), requests);
+    try std.testing.expectEqual(third, shell.layout);
+    try std.testing.expect(!shell.render_requests.resize_dirty);
+    try std.testing.expectEqual(ResizeObservationResult.unavailable, shell.pending_resize_observation.?.result);
+
+    // 3. Live resize while shared parser cannot begin (.discarding_late):
+    // when cursor_probe_allowed == true, wait for the bounded late window (so
+    // stopped-terminal resize probes still emit cursor_measure_* once idle);
+    // when cursor_probe_allowed == false, apply immediately with zero probes.
+    const now = io_mod.milliTimestamp();
+    try probe.begin(.private, io_mod.addMillis(now, 100));
+    _ = probe.expire(now);
+    try std.testing.expect(!probe.canBegin());
+    const fourth = makeResizeTestLayout(110, 32);
+    interlock.noteResizeSignal();
+    try collectResizeFacts(CountingResizeTerminal{ .layout = fourth, .requests = &requests }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try std.testing.expectEqual(@as(usize, 0), requests);
+    try std.testing.expect(shell.render_requests.resize_dirty);
+    try collectResizeFacts(CountingResizeTerminal{ .layout = fourth, .requests = &requests }, &shell, &metrics, &probe, &interlock, 4, 0, false);
+    try std.testing.expectEqual(@as(usize, 0), requests);
+    try std.testing.expectEqual(fourth, shell.layout);
+    try std.testing.expect(!shell.render_requests.resize_dirty);
+    try std.testing.expectEqual(ResizeObservationResult.unavailable, shell.pending_resize_observation.?.result);
+}
+
+test "resize awaiting observation stays paused for paste and heals on idle or discarding late probe" {
+    const alloc = std.testing.allocator;
+    const next_layout = makeResizeTestLayout(100, 30);
+    var shell = TranscriptRuntime{
+        .layout = next_layout,
+        .owned_top_row = 1,
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+    var requests: usize = 0;
+    const terminal = CountingResizeTerminal{ .layout = next_layout, .requests = &requests };
+    const now = io_mod.milliTimestamp();
+    const future = io_mod.addMillis(now, 10_000);
+    shell.render_requests.resize_apply_after_ms = future;
+    shell.pending_resize_observation = .{
+        .layout = next_layout,
+        .apply_after_ms = future,
+        .expected_row = 13,
+        .result = .awaiting,
+        .phase = .live,
+    };
+
+    // Paused for bracketed paste: must stay .awaiting.
+    try probe.begin(.private, future);
+    suspendResizeCursorProbeForPaste(&probe);
+    try collectResizeFacts(terminal, &shell, &metrics, &probe, &interlock, 4, 80, false);
+    try std.testing.expect(resizeObservationAwaiting(shell.pending_resize_observation));
+
+    // Raw cancel leaves probe .idle: collectResizeFacts heals .awaiting -> .unavailable.
+    probe.cancel();
+    try collectResizeFacts(terminal, &shell, &metrics, &probe, &interlock, 4, 80, true);
+    try std.testing.expect(!resizeObservationAwaiting(shell.pending_resize_observation));
+    try std.testing.expectEqual(ResizeObservationResult.unavailable, shell.pending_resize_observation.?.result);
+
+    // Probe in .discarding_late (not waiting): collectResizeFacts also heals .awaiting -> .unavailable.
+    shell.pending_resize_observation.?.result = .awaiting;
+    try probe.begin(.private, future);
+    _ = probe.expire(now);
+    probe.deadline_ms = future;
+    try collectResizeFacts(terminal, &shell, &metrics, &probe, &interlock, 4, 80, true);
+    try std.testing.expect(!resizeObservationAwaiting(shell.pending_resize_observation));
+    try std.testing.expectEqual(ResizeObservationResult.unavailable, shell.pending_resize_observation.?.result);
+    try std.testing.expectEqual(@as(usize, 0), requests);
+}
+
+const resize_probe_lifecycle_input_bytes = 256;
+
+fn fuzzResizeProbeLifecycle(_: void, smith: *std.testing.Smith) !void {
+    if (comptime !supports_resize_signal) return;
+    var input: [resize_probe_lifecycle_input_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    const alloc = std.testing.allocator;
+    const sizes = [_][2]u16{
+        .{ 120, 24 },
+        .{ 100, 30 },
+        .{ 90, 28 },
+        .{ 80, 20 },
+        .{ 110, 32 },
+        .{ 60, 16 },
+    };
+    var shell = TranscriptRuntime{
+        .layout = makeResizeTestLayout(sizes[0][0], sizes[0][1]),
+        .owned_top_row = 1,
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+    var requests: usize = 0;
+    var terminal = CountingResizeTerminal{ .layout = shell.layout, .requests = &requests };
+    var api_key_open = false;
+    var paste_active = false;
+    var size_idx: usize = 0;
+
+    for (input[0..len]) |b| {
+        const now = io_mod.milliTimestamp();
+        switch (b & 7) {
+            0 => {
+                size_idx = (size_idx + 1 + ((b >> 3) % (sizes.len - 1))) % sizes.len;
+                terminal.layout = makeResizeTestLayout(sizes[size_idx][0], sizes[size_idx][1]);
+                interlock.noteResizeSignal();
+            },
+            1 => {
+                api_key_open = !api_key_open;
+                if (api_key_open) probe.cancel();
+            },
+            2 => {
+                paste_active = !paste_active;
+                if (paste_active) {
+                    suspendResizeCursorProbeForPaste(&probe);
+                } else {
+                    resumeResizeCursorProbeAfterPaste(&probe, now);
+                }
+            },
+            3 => {
+                if (probe.canBegin()) {
+                    try probe.begin(.ansi_tagged, io_mod.addMillis(now, 400));
+                } else {
+                    probe.cancel();
+                }
+            },
+            4 => {
+                if ((b & 8) != 0) {
+                    _ = probe.expire(now);
+                } else {
+                    _ = probe.poll(io_mod.addMillis(now, 10_000));
+                }
+            },
+            5 => {
+                if (probe.mode == .waiting) {
+                    completeResizeCursorProbe(&shell, .{ .row = 2, .col = 1 });
+                    probe.cancel();
+                }
+            },
+            6 => {
+                const commit = pendingFrameCommit(&shell, shell.render_requests.hasReason(.resize));
+                if (commit == .reset) shell.terminal_reset_pending = false;
+                acknowledgeFrameCommit(&shell, commit);
+            },
+            7 => {
+                const allowed = !paste_active and !api_key_open;
+                const can_begin_before = probe.canBegin();
+                const req_before = requests;
+                try collectResizeFacts(terminal, &shell, &metrics, &probe, &interlock, 4, 0, allowed);
+                if (!allowed or !can_begin_before) {
+                    try std.testing.expectEqual(req_before, requests);
+                }
+                const waiting = probe.mode == .waiting or probe.mode == .waiting_for_paste_end;
+                if (!waiting) {
+                    try std.testing.expect(!resizeObservationAwaiting(shell.pending_resize_observation));
+                }
+                if (!resizeObservationAwaiting(shell.pending_resize_observation) and !settledResetQueued(&shell) and !(allowed and !probe.canBegin())) {
+                    try std.testing.expect(!shell.render_requests.resize_dirty);
+                }
+            },
+            else => unreachable,
+        }
+    }
+    // Final drain: close paste, expire waiting/late probes, commit reset, and confirm no stuck latch.
+    if (paste_active) {
+        paste_active = false;
+        resumeResizeCursorProbeAfterPaste(&probe, io_mod.milliTimestamp());
+    }
+    if (!probe.canBegin()) probe.cancel();
+    for (0..4) |_| {
+        try collectResizeFacts(terminal, &shell, &metrics, &probe, &interlock, 4, 0, !api_key_open);
+        const commit = pendingFrameCommit(&shell, shell.render_requests.hasReason(.resize));
+        if (commit == .reset) shell.terminal_reset_pending = false;
+        acknowledgeFrameCommit(&shell, commit);
+        if (probe.mode == .waiting) probe.cancel();
+    }
+    try std.testing.expect(!resizeObservationAwaiting(shell.pending_resize_observation));
+    try std.testing.expect(!shell.render_requests.resize_dirty);
+}
+
+test "resize probe lifecycle never orphans awaiting observation or stalls resize_dirty on fuzzed steps" {
+    try std.testing.fuzz({}, fuzzResizeProbeLifecycle, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            // Open API key, resize, collect facts (must not stall resize_dirty or emit probes).
+            "\x01\x00\x07",
+            // Resize, collect facts (arms probe), cancel probe (open API key), collect facts (must heal .awaiting).
+            "\x00\x07\x01\x07",
+            // External probe begins, expires to .discarding_late, resize, collect facts, toggle paste.
+            "\x03\x0c\x00\x07\x02\x00\x07\x02\x07",
+        }) ++ @import("fuzz_corpus").resize_probe_lifecycle.*),
+    });
+}
+
+test "every saved input of the resize_probe_lifecycle fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").resize_probe_lifecycle, resize_probe_lifecycle_input_bytes);
 }

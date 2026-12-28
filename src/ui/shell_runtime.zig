@@ -963,6 +963,10 @@ pub fn completeResizeCursorProbe(
     resize_runtime.completeResizeCursorProbe(shell, position);
 }
 
+pub fn cancelResizeCursorProbe(shell: *TranscriptRuntime) void {
+    resize_runtime.cancelResizeCursorProbe(shell);
+}
+
 pub fn suspendResizeCursorProbeForPaste(probe: *cursor_probe.Parser) void {
     return resize_runtime.suspendResizeCursorProbeForPaste(probe);
 }

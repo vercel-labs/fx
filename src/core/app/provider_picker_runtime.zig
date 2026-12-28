@@ -623,6 +623,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !supported(App)) return;
             // First: opening the field closes the menus that set a draft
             // aside (`auth.picker_opening`), and so would give this one back.
+            if (comptime @hasDecl(App, "prepareApiKeyInputBoundary")) app.prepareApiKeyInputBoundary();
             app.auth.openGoogleApiKeyPickerInline(app.alloc);
             // Before anything that can fail, so an error as the prompt opens
             // closes the key field (`closeKeyColumn`).
@@ -792,6 +793,7 @@ pub fn Runtime(comptime App: type) type {
                 // First: opening the field closes the surfaces that hold the
                 // composer, with any key column open before (`auth.picker_opening`),
                 // which would take this column's line too.
+                if (comptime @hasDecl(App, "prepareApiKeyInputBoundary")) app.prepareApiKeyInputBoundary();
                 switch (target) {
                     .gateway => app.auth.openApiKeyPickerInline(app.alloc),
                     .google => app.auth.openGoogleApiKeyPickerInline(app.alloc),
@@ -1234,6 +1236,7 @@ const ColumnTestApp = struct {
     provider_selection: provider_runtime.Runtime,
     auth: TestAuth = .{},
     main_agent: TestAgent = .{},
+    boundary_prepared: usize = 0,
     shell: struct {
         render_requests: struct {
             pub fn request(_: *@This(), _: enum { footer }) void {}
@@ -1246,6 +1249,10 @@ const ColumnTestApp = struct {
 
     pub fn agent(self: *ColumnTestApp) *TestAgent {
         return &self.main_agent;
+    }
+
+    pub fn prepareApiKeyInputBoundary(self: *ColumnTestApp) void {
+        self.boundary_prepared += 1;
     }
 
     const TestAuth = struct {
@@ -2936,4 +2943,21 @@ fn planSelectedForTest(app: *ColumnTestApp, query: ?Query) bool {
     _ = rt.columnOptions(app, shown, &column);
     const picked = rt.selectedIndex(app, shown, &column) orelse return false;
     return provider_picker_catalog.parseMethod(column.labels[picked]) == .plan;
+}
+
+test "opening inline api key stage prepares the api key input boundary" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    try rt.openKeyStageForProvider(&app, "/provider ", .gateway, .key_source, .gateway);
+    try std.testing.expectEqual(@as(usize, 0), app.boundary_prepared);
+
+    try rt.openKeyStageForProvider(&app, "/provider ", .gateway, .api_key, .gateway);
+    try std.testing.expectEqual(@as(usize, 1), app.boundary_prepared);
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+
+    try rt.openKeyStageForProvider(&app, "/provider ", .google, .api_key, .google);
+    try std.testing.expectEqual(@as(usize, 2), app.boundary_prepared);
 }
