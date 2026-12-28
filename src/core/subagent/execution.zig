@@ -43,7 +43,7 @@ pub const unshown_approval_feedback = "fx could not show this request, so it was
 /// The permission mode child `child_id`'s tool calls are decided in now, as
 /// `resolveLiveToolActionFor` resolves it, so its hooks report the mode its
 /// actions run under. Keeps nothing in `alloc`.
-fn livePermissionModeFor(
+pub fn livePermissionModeFor(
     resolver: *authority_mod.Resolver,
     child_id: []const u8,
     user_mode: ?types.PermissionMode,
@@ -81,7 +81,7 @@ fn liveSnapshot(
 /// whichever runs its turn: a name outside them, such as `subagent`, is
 /// unavailable.
 /// `user_mode` decides a turn no work of main's started (`Resolver.resolveForUser`).
-fn resolveLiveToolActionFor(
+pub fn resolveLiveToolActionFor(
     resolver: *authority_mod.Resolver,
     child_id: []const u8,
     user_mode: ?types.PermissionMode,
