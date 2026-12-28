@@ -38,8 +38,6 @@ const max_inputs = 2;
 const max_requests = 4;
 const Route = enum { key, plan };
 
-const LabError = error{ LabFailed, OutOfMemory };
-
 /// One request the server read, with the input its message names.
 const Request = struct {
     input: u64,
@@ -455,7 +453,7 @@ fn mainModel() []const u8 {
     return "gemini-4-hydrogen";
 }
 
-const model_ids = [_][2][]const u8{ .{ "main", "gemini-4-hydrogen" }, .{ "lite", "gemini-3.5-flash-lite" }, .{ "flash", "gemini-3.8-flash" } };
+const model_ids = [_][2][]const u8{ .{ "main", "gemini-4-hydrogen" }, .{ "helium", "gemini-helium" }, .{ "lite", "gemini-3.5-flash-lite" }, .{ "flash", "gemini-3.8-flash" } };
 
 /// The model's name for a model id the lab sends.
 fn modelName(id: []const u8) []const u8 {
@@ -573,7 +571,7 @@ fn run(lab: *Lab, in: *std.Io.Reader, out: *std.Io.Writer) !void {
 
 /// The static name for a model or effort word.
 fn keep(entry: Entry) !Entry {
-    const words = [_][]const u8{ "main", "lite", "flash", "lowest", "minimal", "low", "high", "auto" };
+    const words = [_][]const u8{ "main", "helium", "lite", "flash", "lowest", "minimal", "low", "high", "auto" };
     var kept: Entry = undefined;
     inline for (.{ "model", "effort" }) |field| {
         @field(kept, field) = for (words) |word| {

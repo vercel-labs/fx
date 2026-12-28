@@ -94,7 +94,7 @@ pub const Summary = struct {
 
     /// Loads the summary, or an empty one when the folder has none. A file that cannot be read or parsed fails
     /// with `error.UnreadableSummary`: its counts are unknown, so they must not be guessed. A file from a newer
-    /// format fails with `error.SummaryFormatNewer`, and no caller rewrites it (RULES.md R3.5).
+    /// format fails with `error.SummaryFormatNewer`, and no caller rewrites it (RULES.md H2).
     pub fn load(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) !Summary {
         const bytes = segment.readFileBounded(gpa, dir, io, file_name, max_read_bytes) catch |err| switch (err) {
             error.FileNotFound => return .{},
@@ -223,7 +223,7 @@ fn removeEmptyDir(dir: std.Io.Dir, io: std.Io) !bool {
 
 /// A summary without a version has no format to read it by, so a missing version is unreadable. The version is read as
 /// a JSON value, so a whole positive number of any width is seen as a number: one above this build's version is newer,
-/// however large, and `Summary.load` refuses it without a rewrite (RULES.md R3.5). A negative number, a fraction, or a
+/// however large, and `Summary.load` refuses it without a rewrite (RULES.md H2). A negative number, a fraction, or a
 /// string is unreadable.
 const Probe = struct {
     version: ?std.json.Value = null,
@@ -420,8 +420,8 @@ test "a summary the folder cannot open for a permission reason fails with that e
     defer file.close(testing.io);
     try file.setPermissions(testing.io, .fromMode(0));
     // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
-    const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, file_name);
-    if (!refused) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     try testing.expectError(error.AccessDenied, Summary.load(testing.allocator, tmp.dir, testing.io));
 }
 

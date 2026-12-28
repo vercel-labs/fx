@@ -4,7 +4,7 @@
 //! the first frame (`app_lifecycle.finishLaunchViewport`), so the terminal
 //! answers while fx does that work. fx waits until
 //! `cursor_reply_deadline_ms` after the query, or until the terminal answers
-//! the theme probe's later query first (`noteFence`); only then does fx place
+//! the theme probe's later query first (`noteFenceInEventLoop`); only then does fx place
 //! its first row without the answer.
 //!
 //! The query asks twice, at columns 1 and 2 (`cursor_probe.queryBytes`), so
@@ -15,7 +15,7 @@
 //! the time, so this module reads no clock and does no I/O.
 //!
 //! The held bytes keep where each delivery ended, so the input loop's paste
-//! guard reads them as it reads the terminal (`RULES.md` R3.8). Only a read
+//! guard reads them as it reads the terminal (`RULES.md` D9). Only a read
 //! ends a delivery, never a byte fx parsed: a delivery ends where the
 //! terminal had no byte ready (`endDelivery`), and at the last held byte, so
 //! a key typed after the launch is never part of a held paste's delivery. An
@@ -40,17 +40,20 @@ const std = @import("std");
 const cursor_probe = @import("cursor_probe.zig");
 const owed_replies = @import("owed_replies.zig");
 
-pub const Position = cursor_probe.Position;
+const Position = cursor_probe.Position;
 
-/// How long fx waits for the answer, counted from the query.
+/// How long fx listens for the launch cursor answer, counted from the query.
 pub const cursor_reply_deadline_ms: i64 = 1000;
+/// How long an unfinished lone-ESC candidate waits in the event loop before
+/// flushing as ordinary input (matches `theme_monitor.response_idle_timeout_ms`).
+const candidate_idle_timeout_ms: i64 = 75;
 
 /// The most bytes held while fx waits. A full hold ends the wait, and the
 /// bytes after it stay queued in the terminal, in order.
 const held_capacity = 4096;
 /// The most bytes one byte fed to the parser can release.
 const max_release = @typeInfo(@FieldType(cursor_probe.ForwardBytes, "storage")).array.len;
-/// The most bytes another launch reader hands over (`feedBytes`): as many as
+/// The most bytes another launch reader hands over (`feed`): as many as
 /// always fit, whatever the parser holds. Theme detection, the one that does,
 /// reads this much at most.
 pub const max_handed_bytes = held_capacity - 2 * max_release;
@@ -103,19 +106,74 @@ pub const LaunchCursor = struct {
     /// after a paste's end marker until the delivery that the hold left open
     /// is over.
     owed: owed_replies.Owed = .{},
+    /// When an unfinished ESC candidate in the event loop flushes as input so
+    /// a lone Escape key never waits out `cursor_reply_deadline_ms`.
+    candidate_deadline_ms: i64 = 0,
+    /// Whether `launch_cursor_unknown` was already traced for `miss`.
+    miss_traced: bool = false,
+    /// Deadline for an unanswered launch CPR query (even after an out-of-order
+    /// DA1 fence cleared `waiting()`) so active paste strips at most that 1 late
+    /// launch CPR within the launch deadline (`RULES.md` A4, RULES D9).
+    late_cpr_deadline_ms: i64 = 0,
+
+    /// Clears the previous query outcome so the same `LaunchCursor` can ask
+    /// again (such as after a job-control resume), keeping any unread held
+    /// bytes and their delivery boundaries in order (RULES D9).
+    pub fn prepareRequery(self: *LaunchCursor) void {
+        const remaining = self.held_len - self.held_taken;
+        var next_delivery_ends: std.bit_set.Static(held_capacity) = .empty;
+        if (remaining > 0) {
+            @memmove(self.held[0..remaining], self.held[self.held_taken..self.held_len]);
+            var i: u16 = 0;
+            while (i < remaining) : (i += 1) {
+                if (self.delivery_ends.isSet(self.held_taken + i)) {
+                    next_delivery_ends.set(i);
+                }
+            }
+        }
+        self.probe = .{};
+        self.asked = false;
+        self.position = null;
+        self.miss = null;
+        self.late_cpr_deadline_ms = 0;
+        self.held_len = remaining;
+        self.held_taken = 0;
+        self.delivery_ends = next_delivery_ends;
+        self.taken_ends_delivery = false;
+        if (remaining == 0) self.continues_in_terminal = false;
+        self.owed.end();
+    }
 
     /// The query went out at `now_ms`; the wait ends
     /// `cursor_reply_deadline_ms` later.
     pub fn noteAsked(self: *LaunchCursor, now_ms: i64) void {
         // A parser that has not begun can always begin.
-        self.probe.begin(.ansi_tagged, std.math.add(i64, now_ms, cursor_reply_deadline_ms) catch std.math.maxInt(i64)) catch unreachable;
+        const deadline_ms = std.math.add(i64, now_ms, cursor_reply_deadline_ms) catch std.math.maxInt(i64);
+        self.probe.begin(.ansi_tagged, deadline_ms) catch unreachable;
         self.asked = true;
+        self.late_cpr_deadline_ms = deadline_ms;
     }
 
     /// The host has no rows of its own above fx, such as a JavaScript host's
     /// fresh terminal, so fx starts at the top without asking.
     pub fn noteFreshSurface(self: *LaunchCursor) void {
         self.position = .{ .row = 1, .col = 1 };
+        self.late_cpr_deadline_ms = 0;
+    }
+
+    /// Whether the single launch CPR query is still unanswered and within its
+    /// launch response deadline (`RULES.md` A4, RULES D9).
+    pub fn hasOutstandingLateCpr(self: *const LaunchCursor, now_ms: i64) bool {
+        return self.asked and
+            self.position == null and
+            self.late_cpr_deadline_ms != 0 and
+            now_ms < self.late_cpr_deadline_ms;
+    }
+
+    /// Records that a late out-of-order launch CPR pair arriving mid-paste was
+    /// consumed so subsequent pasted CPR bytes remain untouched.
+    pub fn noteLateCprConsumed(self: *LaunchCursor) void {
+        self.late_cpr_deadline_ms = 0;
     }
 
     /// Whether fx still waits for the answer.
@@ -144,19 +202,13 @@ pub const LaunchCursor = struct {
             .forward => |bytes| self.hold(bytes.slice()),
             .position => |position| {
                 self.position = position;
+                self.late_cpr_deadline_ms = 0;
                 self.moveDeliveryEndsOffAnswer();
             },
             // Only a parser that gave up reports a late answer, and fx stops
             // feeding it once it gives up.
             .late_response => unreachable,
         }
-    }
-
-    /// Bytes another launch reader took from the terminal and does not own,
-    /// in the order they came: at most `max_handed_bytes`, which always fit.
-    pub fn feedBytes(self: *LaunchCursor, bytes: []const u8) void {
-        std.debug.assert(bytes.len + max_release <= held_capacity - self.held_len);
-        for (bytes) |byte| self.feed(byte);
     }
 
     /// The terminal had no byte ready after the bytes fed so far, so they end
@@ -192,13 +244,6 @@ pub const LaunchCursor = struct {
     /// held byte is in, so the input loop goes on with it.
     pub fn continuesInTerminal(self: *LaunchCursor) void {
         self.continues_in_terminal = true;
-    }
-
-    /// The theme probe's fence came, after every byte before it was fed: an
-    /// answer that has not come by then never will, so the wait ends now
-    /// (`tests/tla/flow_ledger/FlowLedger.tla` `WaitEndsAtFence`).
-    pub fn noteFence(self: *LaunchCursor) void {
-        if (self.waiting()) self.giveUp(.fence_first);
     }
 
     /// Stops waiting without the answer. Bytes that might have begun it are
@@ -241,6 +286,118 @@ pub const LaunchCursor = struct {
         return self.taken_ends_delivery;
     }
 
+    pub fn noteDeliveryEnd(self: *LaunchCursor) void {
+        self.probe.noteDeliveryEnd();
+    }
+
+    /// Feeds one event-loop byte after the first frame (or during Pass 1) while
+    /// listening asynchronously for a late launch cursor answer (`RULES.md` H3).
+    pub fn feedEventLoop(self: *LaunchCursor, byte: u8, now_ms: i64) cursor_probe.FeedResult {
+        if (!self.waiting()) {
+            var forwarded = cursor_probe.ForwardBytes{};
+            forwarded.storage[0] = byte;
+            forwarded.len = 1;
+            return .{ .forward = forwarded };
+        }
+        switch (self.probe.feed(byte)) {
+            .pending => {
+                self.candidate_deadline_ms = std.math.add(i64, now_ms, self.candidateIdleTimeoutMs()) catch std.math.maxInt(i64);
+                return .pending;
+            },
+            .forward => |bytes| {
+                self.candidate_deadline_ms = if (self.probe.candidate_len > 0 or self.probe.pending_response_len > 0)
+                    std.math.add(i64, now_ms, self.candidateIdleTimeoutMs()) catch std.math.maxInt(i64)
+                else
+                    0;
+                return .{ .forward = bytes };
+            },
+            .position => |position| {
+                self.position = position;
+                self.late_cpr_deadline_ms = 0;
+                self.candidate_deadline_ms = 0;
+                return .{ .position = position };
+            },
+            // `LaunchCursor` never enters `discarding_late`.
+            .late_response => unreachable,
+        }
+    }
+
+    fn candidateIdleTimeoutMs(self: *const LaunchCursor) i64 {
+        // Flush a lone 0x1b quickly as a real Esc key; hold multi-byte CPR
+        // prefixes (`ESC [ digits [; digits]`) and first-half pairs up to the
+        // non-blocking probe timeout so split launch replies never leak.
+        if (self.probe.candidate_len == 1 and self.probe.pending_response_len == 0) {
+            return candidate_idle_timeout_ms;
+        }
+        return cursor_probe.native_clear_idle_timeout_ms;
+    }
+
+    /// Whether the event-loop listener holds an unfinished candidate or
+    /// deferred byte that needs a short wake deadline.
+    pub fn hasPendingCandidate(self: *const LaunchCursor) bool {
+        return self.probe.hasPendingInput();
+    }
+
+    /// Advances the event-loop listener's candidate idle timeout and overall
+    /// launch deadline. Returns the `Miss` when the wait ends without an answer.
+    pub fn pollEventLoop(self: *LaunchCursor, now_ms: i64) ?Miss {
+        if (!self.waiting()) return null;
+        if (now_ms >= self.probe.deadline_ms) {
+            self.giveUpEventLoop(.no_answer);
+            return .no_answer;
+        }
+        if (self.probe.candidate_len > 0 or self.probe.pending_response_len > 0) {
+            if (self.candidate_deadline_ms == 0) {
+                // Bytes arrived during `finishLaunchViewport`'s non-blocking
+                // drain before the event loop began; start their idle window
+                // now instead of flushing them on pass 1.
+                self.candidate_deadline_ms = std.math.add(i64, now_ms, self.candidateIdleTimeoutMs()) catch std.math.maxInt(i64);
+                return null;
+            }
+            if (now_ms >= self.candidate_deadline_ms) {
+                self.probe.flushPendingCandidate();
+                self.candidate_deadline_ms = 0;
+            }
+        }
+        return null;
+    }
+
+    /// The theme monitor saw the DA1 fence in the event loop: any launch cursor
+    /// answer would have arrived before it, so the listener ends now.
+    pub fn noteFenceInEventLoop(self: *LaunchCursor) bool {
+        if (!self.waiting()) return false;
+        self.giveUpEventLoop(.fence_first);
+        return true;
+    }
+
+    /// Next byte flushed from an unfinished event-loop candidate or expired
+    /// wait, dispatched past `LaunchCursor` to avoid re-entering it.
+    pub fn takeDeferredEventLoopByte(self: *LaunchCursor) ?u8 {
+        return self.probe.takeDeferredByte();
+    }
+
+    pub fn consumeDeferredEventLoopDispatch(self: *LaunchCursor) bool {
+        return self.probe.consumeDeferredInputDispatch();
+    }
+
+    /// Returns `miss` once so `launch_cursor_unknown` is traced exactly once.
+    pub fn takeMissToTrace(self: *LaunchCursor) ?Miss {
+        const miss = self.miss orelse return null;
+        if (self.miss_traced) return null;
+        self.miss_traced = true;
+        return miss;
+    }
+
+    fn giveUpEventLoop(self: *LaunchCursor, miss: Miss) void {
+        if (self.position != null or self.miss != null) return;
+        self.miss = miss;
+        self.candidate_deadline_ms = 0;
+        if (!self.asked) return;
+        // Leaves any partial candidate bytes in `self.probe.deferred` for
+        // `takeDeferredEventLoopByte`.
+        self.probe.cancel();
+    }
+
     fn hold(self: *LaunchCursor, bytes: []const u8) void {
         std.debug.assert(bytes.len <= held_capacity - self.held_len);
         @memcpy(self.held[self.held_len..][0..bytes.len], bytes);
@@ -253,6 +410,37 @@ pub const LaunchCursor = struct {
 const testing = std.testing;
 const answer_row_3 = "\x1b[3;1R\x1b[3;2R";
 
+test "prepareRequery clears prior answer while keeping unread held bytes and delivery ends" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(100);
+    feedAll(&launch, "a" ++ answer_row_3);
+    launch.endDelivery();
+    feedAll(&launch, "bc");
+    launch.endDelivery();
+    try testing.expectEqual(@as(?Position, .{ .row = 3, .col = 1 }), launch.position);
+    try testing.expectEqual(@as(?u8, 'a'), launch.takeHeldByte());
+    try testing.expect(launch.takeDeliveryEnd());
+
+    launch.prepareRequery();
+    try testing.expect(!launch.asked);
+    try testing.expectEqual(@as(?Position, null), launch.position);
+    try testing.expectEqual(@as(?Miss, null), launch.miss);
+    try testing.expectEqualStrings("bc", launch.heldBytes());
+
+    launch.noteAsked(200);
+    feedAll(&launch, "\x1b[12;1R\x1b[12;2Rd");
+    launch.endDelivery();
+    try testing.expectEqual(@as(?Position, .{ .row = 12, .col = 1 }), launch.position);
+    try testing.expectEqualStrings("bcd", launch.heldBytes());
+    try testing.expectEqual(@as(?u8, 'b'), launch.takeHeldByte());
+    try testing.expect(!launch.takeDeliveryEnd());
+    try testing.expectEqual(@as(?u8, 'c'), launch.takeHeldByte());
+    try testing.expect(launch.takeDeliveryEnd());
+    try testing.expectEqual(@as(?u8, 'd'), launch.takeHeldByte());
+    try testing.expect(launch.takeDeliveryEnd());
+    try testing.expectEqual(@as(?u8, null), launch.takeHeldByte());
+}
+
 fn feedAll(launch: *LaunchCursor, bytes: []const u8) void {
     for (bytes) |byte| launch.feed(byte);
 }
@@ -261,7 +449,7 @@ test "the theme probe's fence ends a wait the answer did not end, and keeps the 
     var launch: LaunchCursor = .{};
     launch.noteAsked(10_000);
     feedAll(&launch, "ab");
-    launch.noteFence();
+    if (launch.waiting()) launch.giveUp(.fence_first);
     try testing.expect(!launch.waiting());
     try testing.expectEqual(Miss.fence_first, launch.miss.?);
     try testing.expectEqualStrings("ab", launch.heldBytes());
@@ -270,7 +458,7 @@ test "the theme probe's fence ends a wait the answer did not end, and keeps the 
     var answered: LaunchCursor = .{};
     answered.noteAsked(10_000);
     feedAll(&answered, answer_row_3);
-    answered.noteFence();
+    if (answered.waiting()) answered.giveUp(.fence_first);
     try testing.expectEqual(@as(u16, 3), answered.position.?.row);
     try testing.expect(answered.miss == null);
 }
@@ -485,4 +673,106 @@ test "a fresh surface starts at the top without asking" {
     launch.noteFreshSurface();
     try testing.expectEqual(Position{ .row = 1, .col = 1 }, launch.position.?);
     try testing.expect(!launch.waiting());
+}
+
+test "event-loop launch cursor listener forwards keys, flushes lone Escape promptly, and accepts a late answer" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(1_000);
+
+    // Ordinary key forwards immediately without waiting.
+    const key = launch.feedEventLoop('a', 1_010);
+    try testing.expectEqualStrings("a", key.forward.slice());
+    try testing.expect(launch.waiting());
+
+    // Lone Escape flushes after candidate_idle_timeout_ms while keeping the listener alive.
+    try testing.expect(launch.feedEventLoop(0x1b, 1_020) == .pending);
+    try testing.expect(launch.hasPendingCandidate());
+    try testing.expectEqual(@as(?Miss, null), launch.pollEventLoop(1_020 + candidate_idle_timeout_ms));
+    try testing.expect(launch.waiting());
+    try testing.expectEqual(@as(?u8, 0x1b), launch.takeDeferredEventLoopByte());
+    try testing.expect(launch.consumeDeferredEventLoopDispatch());
+    try testing.expectEqual(@as(?u8, null), launch.takeDeferredEventLoopByte());
+
+    // A late tagged CPR still lands before cursor_reply_deadline_ms.
+    var got: ?Position = null;
+    for (answer_row_3) |byte| {
+        switch (launch.feedEventLoop(byte, 1_600)) {
+            .position => |pos| got = pos,
+            .pending => {},
+            .forward, .late_response => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqual(Position{ .row = 3, .col = 1 }, got.?);
+    try testing.expect(!launch.waiting());
+}
+
+test "event-loop launch cursor listener stops at fence or deadline and defers partial candidate bytes" {
+    var fenced: LaunchCursor = .{};
+    fenced.noteAsked(2_000);
+    try testing.expect(fenced.feedEventLoop(0x1b, 2_010) == .pending);
+    try testing.expect(fenced.noteFenceInEventLoop());
+    try testing.expectEqual(Miss.fence_first, fenced.takeMissToTrace().?);
+    try testing.expectEqual(@as(?Miss, null), fenced.takeMissToTrace());
+    try testing.expectEqual(@as(?u8, 0x1b), fenced.takeDeferredEventLoopByte());
+    try testing.expect(fenced.consumeDeferredEventLoopDispatch());
+
+    var timed_out: LaunchCursor = .{};
+    timed_out.noteAsked(3_000);
+    try testing.expect(timed_out.feedEventLoop(0x1b, 3_990) == .pending);
+    try testing.expectEqual(Miss.no_answer, timed_out.pollEventLoop(3_000 + cursor_reply_deadline_ms).?);
+    try testing.expect(!timed_out.waiting());
+    try testing.expectEqual(@as(?u8, 0x1b), timed_out.takeDeferredEventLoopByte());
+    try testing.expect(timed_out.consumeDeferredEventLoopDispatch());
+}
+
+test "split launch cursor reply straddling launch drain and event loop completes without flushing first half" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(1_000);
+    // First half of the tagged CPR arrives during finishLaunchViewport's non-blocking drain.
+    feedAll(&launch, "\x1b[6;1R");
+    try testing.expect(launch.waiting());
+
+    // Event loop pass 1 runs 9 ms later: must NOT flush the pending first half.
+    try testing.expectEqual(@as(?Miss, null), launch.pollEventLoop(1_009));
+    try testing.expectEqual(@as(?u8, null), launch.takeDeferredEventLoopByte());
+
+    // Second half arrives 20 ms later in the event loop and completes the launch cursor position.
+    var got: ?Position = null;
+    for ("\x1b[6;2R") |byte| {
+        switch (launch.feedEventLoop(byte, 1_029)) {
+            .position => |pos| got = pos,
+            .pending => {},
+            .forward, .late_response => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqual(Position{ .row = 6, .col = 1 }, got.?);
+    try testing.expect(!launch.waiting());
+}
+
+test "split launch cursor reply across reads with 120 ms gaps stays held without leaking" {
+    for ([_]usize{ 2, 3, 4, 5 }) |chunk_size| {
+        var launch: LaunchCursor = .{};
+        launch.noteAsked(1_000);
+        const wire = "\x1b[6;1R\x1b[6;2R";
+        var now: i64 = 1_010;
+        var pos: ?Position = null;
+        var offset: usize = 0;
+        while (offset < wire.len) : (offset += chunk_size) {
+            const end = @min(wire.len, offset + chunk_size);
+            for (wire[offset..end]) |byte| {
+                switch (launch.feedEventLoop(byte, now)) {
+                    .pending => {},
+                    .position => |p| pos = p,
+                    .forward, .late_response => return error.TestUnexpectedResult,
+                }
+            }
+            if (end < wire.len) {
+                now += 120;
+                try testing.expectEqual(@as(?Miss, null), launch.pollEventLoop(now));
+                try testing.expectEqual(@as(?u8, null), launch.takeDeferredEventLoopByte());
+            }
+        }
+        try testing.expectEqual(Position{ .row = 6, .col = 1 }, pos.?);
+        try testing.expect(!launch.waiting());
+    }
 }

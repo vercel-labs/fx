@@ -348,7 +348,7 @@ test "decodeScalarAlloc reverses writeScalar" {
         defer alloc.free(encoded);
         const decoded = try decodeScalarAlloc(alloc, encoded);
         defer alloc.free(decoded);
-        // The inputs hold control bytes, which `expectEqualStrings` would print raw (R4.6).
+        // The inputs hold control bytes, which `expectEqualStrings` would print raw (RULES S8).
         try @import("fuzz_seed").expectEqualEscaped(input, decoded);
     }
 }

@@ -58,10 +58,12 @@ test "prepared window always covers one complete visible viewport" {
 
 const FullDiffSnapshot = struct {
     marker_id: u32,
-    content: []u8,
+    content: ?[]u8,
+    lifecycle_id: ?types.ToolLifecycleId = null,
 
     fn deinit(self: FullDiffSnapshot, alloc: Allocator) void {
-        alloc.free(self.content);
+        if (self.content) |content| alloc.free(content);
+        if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
     }
 };
 
@@ -69,6 +71,8 @@ pub const Source = struct {
     request: full_transcript_page.Request,
     range: full_transcript_page.SourceRange,
     entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+    tail: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+    tail_last_line: transcript_blocks.LastLine = .live,
     details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
     command_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
     full_diffs: std.ArrayList(FullDiffSnapshot) = .empty,
@@ -81,6 +85,8 @@ pub const Source = struct {
     pub fn deinit(self: *Source, alloc: Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(alloc);
         self.entries.deinit(alloc);
+        for (self.tail.items) |*entry| entry.deinit(alloc);
+        self.tail.deinit(alloc);
         for (self.details.items) |*detail| detail.deinit(alloc);
         self.details.deinit(alloc);
         for (self.command_blocks.items) |*block| block.deinit(alloc);
@@ -102,6 +108,7 @@ pub const Source = struct {
             .context = self,
             .full_for_marker = fullDiffForMarker,
             .has_full_for_lifecycle = hasFullDiffForLifecycle,
+            .lifecycle_for_marker = lifecycleForMarker,
         };
     }
 
@@ -109,13 +116,21 @@ pub const Source = struct {
         self: *Source,
         alloc: Allocator,
         marker_id: u32,
-        content: []const u8,
+        content: ?[]const u8,
+        lifecycle_id: ?types.ToolLifecycleId,
     ) !void {
-        const owned_content = try alloc.dupe(u8, content);
-        errdefer alloc.free(owned_content);
+        const owned_content: ?[]u8 = if (content) |bytes| try alloc.dupe(u8, bytes) else null;
+        errdefer if (owned_content) |bytes| alloc.free(bytes);
+        const owned_lifecycle: ?types.ToolLifecycleId = if (lifecycle_id) |id| .{
+            .turn_id = id.turn_id,
+            .step_id = id.step_id,
+            .call_id = try alloc.dupe(u8, id.call_id),
+        } else null;
+        errdefer if (owned_lifecycle) |id| alloc.free(@constCast(id.call_id));
         try self.full_diffs.append(alloc, .{
             .marker_id = marker_id,
             .content = owned_content,
+            .lifecycle_id = owned_lifecycle,
         });
     }
 
@@ -141,6 +156,14 @@ pub const Source = struct {
         return null;
     }
 
+    fn lifecycleForMarker(raw: *anyopaque, marker_id: u32) ?types.ToolLifecycleId {
+        const self: *Source = @ptrCast(@alignCast(raw));
+        for (self.full_diffs.items) |diff| {
+            if (diff.marker_id == marker_id) return diff.lifecycle_id;
+        }
+        return null;
+    }
+
     fn hasFullDiffForLifecycle(
         raw: *anyopaque,
         lifecycle_id: types.ToolLifecycleId,
@@ -152,6 +175,26 @@ pub const Source = struct {
         return false;
     }
 };
+
+test "worker source full diff resolver preserves marker lifecycles" {
+    const alloc = std.testing.allocator;
+    var source = Source{
+        .request = .{ .content_revision = 1, .cols = 80, .anchor = .tail },
+        .range = .{ .start = 0, .end = 0 },
+        .styles = .{},
+    };
+    defer source.deinit(alloc);
+    const lifecycle: types.ToolLifecycleId = .{ .turn_id = 5, .step_id = 2, .call_id = "edit-1" };
+    try source.appendFullDiff(alloc, 42, "  │ 1 + hi\n", lifecycle);
+    try source.appendFullDiffLifecycle(alloc, lifecycle);
+
+    const resolver = source.fullDiffResolver() orelse return error.TestExpectedResolver;
+    try std.testing.expectEqualStrings("  │ 1 + hi\n", resolver.full_for_marker(resolver.context, 42).?);
+    try std.testing.expect(resolver.has_full_for_lifecycle(resolver.context, lifecycle));
+    const resolved_lifecycle = resolver.lifecycleForMarker(42) orelse return error.TestExpectedLifecycle;
+    try std.testing.expect(resolved_lifecycle.eql(lifecycle));
+    try std.testing.expect(resolver.lifecycleForMarker(99) == null);
+}
 
 pub const InstalledSource = struct {
     request: full_transcript_page.Request,
@@ -242,12 +285,12 @@ pub const Task = struct {
         // One checkpoint for the whole build, from the projection on: a
         // close, a resize, or a newer page stops the build at its next
         // checkpoint, also in the wrap of a retained command block of up to
-        // 1 MiB, so neither Task.deinit nor the next page waits for it (R2.1).
+        // 1 MiB, so neither Task.deinit nor the next page waits for it (RULES H3).
         var checkpoint = build_checkpoint.BuildCheckpoint.init(
             self,
             Task.cancelled,
         );
-        var projection = full_transcript_screen.buildProjectionWithDiffResolverInterruptible(
+        var projection = full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(
             alloc,
             self.source.entries.items,
             self.source.details.items,
@@ -256,6 +299,10 @@ pub const Task = struct {
             self.source.request.cols,
             null,
             self.source.fullDiffResolver(),
+            .{
+                .entries = self.source.tail.items,
+                .last_line = self.source.tail_last_line,
+            },
             &checkpoint,
         ) catch |err| {
             self.failure = err;
@@ -341,6 +388,8 @@ pub fn cloneCommandBlockForPageSnapshot(
         .retention_overflow = source.retention_overflow,
         .tail_trimmed = source.tail_trimmed,
         .overflow_line_index = source.overflow_line_index,
+        .override_relevance = source.override_relevance,
+        .entry_id_order = source.entry_id_order,
     };
     errdefer clone.deinit(alloc);
     try clone.lines.ensureTotalCapacity(alloc, source.lines.items.len);
@@ -354,7 +403,6 @@ pub fn cloneCommandBlockForPageSnapshot(
             .visible = line.visible,
         });
     }
-    try clone.pruned_ranges.appendSlice(alloc, source.pruned_ranges.items);
     return clone;
 }
 
@@ -399,59 +447,40 @@ test "installed projection retains saved output and fallback after source dispos
         .bytes = @constCast("Read fixture.txt\n"),
         .class = .tool_status,
     } }};
-    var projection = try full_transcript_screen.buildProjection(
-        alloc,
-        &entries,
-        task.source.details.items,
-        &.{},
-        .{},
-        80,
-        null,
-    );
+    var projection = try full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(alloc, &entries, task.source.details.items, &.{}, .{}, 80, null, null, .{}, null);
     var installed = task.takeInstalledSource();
     defer installed.deinit(alloc);
     defer projection.deinit(alloc);
     task.source.deinit(alloc);
     source_owned = false;
 
-    const rendered = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
-        alloc,
-        &projection,
-        &installed.capability.?,
-        80,
-        20,
-        0,
-        null,
-    );
+    const rendered = try full_transcript_screen.renderProjectionViewportSourceBoundedInterruptible(alloc, &projection, &installed.capability.?, 80, 20, 0, std.math.maxInt(usize), null);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "SAVED_HEAD") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "SAVED_TAIL") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "Full saved result unavailable.") == null);
 
     // A newly built view must still have a readable preview if the file disappears.
-    try result_store.deleteManaged(&installed.capability.?, installed.details.items[0].result_handle.?);
-    var missing = try full_transcript_screen.buildProjection(
-        alloc,
-        &entries,
-        installed.details.items,
-        &.{},
-        .{},
-        80,
-        null,
-    );
+    try installed.capability.?.delete(.tool_results, installed.details.items[0].result_handle.?);
+    var missing = try full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(alloc, &entries, installed.details.items, &.{}, .{}, 80, null, null, .{}, null);
     defer missing.deinit(alloc);
-    const fallback = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
-        alloc,
-        &missing,
-        &installed.capability.?,
-        80,
-        20,
-        0,
-        null,
-    );
+    const fallback = try full_transcript_screen.renderProjectionViewportSourceBoundedInterruptible(alloc, &missing, &installed.capability.?, 80, 20, 0, std.math.maxInt(usize), null);
     defer alloc.free(fallback);
     try std.testing.expect(std.mem.find(u8, fallback, "retained preview") != null);
     try std.testing.expect(std.mem.find(u8, fallback, "Full saved result unavailable.") != null);
+}
+
+fn takeCompletedTask(comptime T: type, slot: *?*T) ?*T {
+    const task = slot.* orelse return null;
+    if (!task.done.load(.acquire)) return null;
+    slot.* = null;
+    if (task.future) |*future| {
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+        future.await(io_mod.getIo());
+        finished_wait.end();
+        task.future = null;
+    }
+    return task;
 }
 
 pub const Load = struct {
@@ -477,16 +506,7 @@ pub const Load = struct {
     }
 
     pub fn takeCompleted(self: *Load) ?*Task {
-        const task = self.task orelse return null;
-        if (!task.done.load(.acquire)) return null;
-        self.task = null;
-        if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
-            future.await(io_mod.getIo());
-            finished_wait.end();
-            task.future = null;
-        }
-        return task;
+        return takeCompletedTask(Task, &self.task);
     }
 
     pub fn hasRequest(self: *const Load, request: full_transcript_page.Request) bool {
@@ -507,7 +527,7 @@ pub const Load = struct {
     }
 
     /// Starts a build. A test asks for its stop at once with `stopped`, so the
-    /// build ends at its first checkpoint however fast the machine is (R7.3).
+    /// build ends at its first checkpoint however fast the machine is (RULES V6).
     fn start(self: *Load, source: Source, stopped: bool) !void {
         const task = try std.heap.c_allocator.create(Task);
         task.* = .{ .source = source, .cancel_requested = .init(stopped) };
@@ -517,7 +537,7 @@ pub const Load = struct {
             return;
         }
         // An Io task reuses a worker of the process Io instead of starting a
-        // thread for each page build (R3.9).
+        // thread for each page build (RULES D7).
         task.future = io_mod.getIo().concurrent(Task.run, .{task}) catch |err| {
             task.source.deinit(std.heap.c_allocator);
             std.heap.c_allocator.destroy(task);
@@ -676,16 +696,7 @@ pub const WindowLoad = struct {
     }
 
     pub fn takeCompleted(self: *WindowLoad) ?*WindowTask {
-        const task = self.task orelse return null;
-        if (!task.done.load(.acquire)) return null;
-        self.task = null;
-        if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
-            future.await(io_mod.getIo());
-            finished_wait.end();
-            task.future = null;
-        }
-        return task;
+        return takeCompletedTask(WindowTask, &self.task);
     }
 };
 
@@ -793,7 +804,7 @@ test "a window build asked to stop ends at its next checkpoint with no window" {
     const alloc = std.heap.c_allocator;
     var source = try longSourceForTest(4_000);
     defer source.deinit(alloc);
-    var projection = try full_transcript_screen.buildProjection(alloc, source.entries.items, &.{}, &.{}, .{}, 80, null);
+    var projection = try full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(alloc, source.entries.items, &.{}, &.{}, .{}, 80, null, null, .{}, null);
     defer projection.deinit(alloc);
 
     var load: WindowLoad = .{};

@@ -105,7 +105,13 @@ async function runScenario(name) {
   const automatic = name === "auto-cancel-headers";
   const seedTurns = automatic ? 1 : 3;
   const seedRule = "Always keep the history markers.";
-  const seedReply = (turn) => `${turn === 1 ? head : `HOST_HISTORY_MIDDLE_${turn}`}\n${"history alpha beta gamma delta sample line\n".repeat(automatic ? 18_000 : 1_800)}HOST_SEED_DONE_${turn}${turn === seedTurns ? `\n${tail}` : ""}`;
+  const seedLine = "history alpha beta gamma delta sample line\n";
+  const seedLineCount = automatic ? 18_000 : 1_800;
+  const seedBody = (turn) => Array.from({ length: Math.ceil(seedLineCount / 5) }, (_, i) => {
+    const count = Math.min(5, seedLineCount - i * 5);
+    return `${seedLine.repeat(count)}${(turn * 10_000 + i).toString(36).padStart(6, "0")}\n`;
+  }).join("").slice(0, seedLine.length * seedLineCount - 1) + "\n";
+  const seedReply = (turn) => `${turn === 1 ? head : `HOST_HISTORY_MIDDLE_${turn}`}\n${seedBody(turn)}HOST_SEED_DONE_${turn}${turn === seedTurns ? `\n${tail}` : ""}`;
   const activity = /Compacting \d+% \((?:\d+h)?(?:\d+m)?\d+s\)/;
   const forbidden = /Compacting|compaction|Context compacted|No context to compact|HOST_INTERNAL_HANDOFF_268a/i;
   // Ctrl+O gives each compaction's model call its own line, as for every call;
@@ -278,9 +284,9 @@ async function runScenario(name) {
     await start(["--resume", sessionId]);
     // A known context window bounds the turns kept unchanged, so older turns compact.
     active.runtime.write("/model\r");
-    await waitFor(() => grid(active.terminal).includes("128K context") && /^models\s/m.test(grid(active.terminal)), "model capabilities loaded");
+    await waitFor(() => grid(active.terminal).includes("128K context") && /^Models\s/m.test(grid(active.terminal)), "model capabilities loaded");
     active.runtime.write("\x1b");
-    await waitFor(() => !/^models\s/m.test(grid(active.terminal)) && emptyComposer(grid(active.terminal)), "model catalog closed");
+    await waitFor(() => !/^Models\s/m.test(grid(active.terminal)) && emptyComposer(grid(active.terminal)), "model catalog closed");
     const beforeCommits = commits;
     const beforeBytes = [...records.values()][0].bytes.slice();
     const cancelledPrompt = "Cancel this automatic summary before headers.";

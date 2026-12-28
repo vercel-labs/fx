@@ -20,7 +20,7 @@ const current_schema_version: u32 = 2;
 /// Hard cap for one session's monitor snapshot (2 MiB): fits all 16 max-valid
 /// entries even under worst-case 6x JSON control-character escaping across
 /// 4 KiB command/prompt, 32 KiB `start_args_json`, 1 KiB `until`, and 4 KiB
-/// `workspace_root` with zero silent truncation (RULES.md R3.7).
+/// `workspace_root` with zero silent truncation (RULES.md D8).
 pub const max_file_bytes: usize = 2 * 1024 * 1024;
 const max_fuzz_input_bytes: usize = 96 * 1024;
 pub const max_entries: usize = 16;
@@ -39,7 +39,7 @@ const max_start_args_bytes: usize = 32 * 1024;
 pub const max_command_bytes: usize = max_text_bytes;
 
 /// The longest reminder prompt a monitor may start with.
-pub const max_prompt_bytes: usize = max_text_bytes;
+const max_prompt_bytes: usize = max_text_bytes;
 
 pub const EntryKind = enum {
     stream,
@@ -102,12 +102,9 @@ pub const Entry = struct {
 /// Monitors read back from a record. Strings live in `arena`.
 pub const Loaded = struct {
     arena: std.heap.ArenaAllocator,
-    schema_version: u32 = 1,
     format: Format = .legacy,
-    session_id: ?[]const u8 = null,
     next_id: u64 = 1,
     entries: []Entry,
-    skipped_entries: usize = 0,
 
     pub fn deinit(self: *Loaded) void {
         self.arena.deinit();
@@ -115,7 +112,7 @@ pub const Loaded = struct {
 };
 
 /// Result of loading a session's monitor record. Distinguishes missing files
-/// from damaged, oversized, wrong-session, and newer-version files (R3.5).
+/// from damaged, oversized, wrong-session, and newer-version files (RULES H2).
 const LoadStatus = union(enum) {
     missing,
     loaded: Loaded,
@@ -138,7 +135,7 @@ pub const PauseKind = enum {
     uncertain,
 };
 
-/// Pure pre-admission recovery plan for one saved entry (R1.5: no I/O, no
+/// Pure pre-admission recovery plan for one saved entry (RULES A2: no I/O, no
 /// clock, no allocation).
 const PreAdmissionPlan = union(enum) {
     needs_admission,
@@ -147,7 +144,7 @@ const PreAdmissionPlan = union(enum) {
     skip_invalid,
 };
 
-/// Pure pre-admission recovery check (R1.5). `approved` says whether fx's
+/// Pure pre-admission recovery check (RULES A2). `approved` says whether fx's
 /// approvals cover this exact entry; without one it never starts. Overdue
 /// schedules and reminders proceed to `.needs_admission` so normal polling
 /// performs one coalesced check after current authority is verified.
@@ -265,7 +262,7 @@ fn parseHexU64(raw: []const u8) ?u64 {
 
 /// Verifies that `args_json` is a reminder start call matching `entry`'s
 /// cadence and prompt (with no command), so tampered snapshot data cannot
-/// evade a saved-session permission rule (R4.2, R4.4).
+/// evade a saved-session permission rule (RULES S1, RULES S2).
 fn startArgsMatchesReminder(alloc: Allocator, args_json: []const u8, entry: Entry) bool {
     const expected_every = entry.every orelse return false;
     const expected_prompt = entry.prompt orelse return false;
@@ -371,7 +368,7 @@ const max_approvals_bytes: usize = 4096;
 /// SHA-256 digest of every field a start call names and of where it runs
 /// (workspace, placement, profile). A changed field, another session, or a
 /// moved monitor gives another digest, so an approval covers only the exact
-/// monitor fx started (R4.2).
+/// monitor fx started (RULES S1).
 fn approvalDigest(session_id: []const u8, entry: Entry) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     const kind: []const u8 = if (entry.kind) |k| @tagName(k) else "";
@@ -475,17 +472,6 @@ fn decodeApprovals(alloc: Allocator, bytes: []const u8, session_id: []const u8) 
     return approvals;
 }
 
-/// Removes the session's record and approvals. Files already gone are fine.
-pub fn clear(alloc: Allocator, home: []const u8, session_id: []const u8) void {
-    const path = recordPath(alloc, home, session_id) catch return;
-    defer alloc.free(path);
-    const approvals_path = approvalsPath(alloc, home, session_id) catch return;
-    defer alloc.free(approvals_path);
-    for ([_][]const u8{ approvals_path, path }) |file| {
-        remove(file) catch |err| debug_trace.logf("monitor", "event=record_clear_failed err={s}", .{@errorName(err)});
-    }
-}
-
 fn remove(path: []const u8) !void {
     std.Io.Dir.cwd().deleteFile(io_mod.getIo(), path) catch |err| switch (err) {
         error.FileNotFound => {},
@@ -521,27 +507,9 @@ pub fn loadStatus(alloc: Allocator, home: []const u8, session_id: []const u8) Lo
     return status;
 }
 
-/// The monitors the session's record holds, or null when it cannot be read.
-/// A current-format snapshot may hold no monitors; an older record with none
-/// is null.
-pub fn load(alloc: Allocator, home: []const u8, session_id: []const u8) ?Loaded {
-    return switch (loadStatus(alloc, home, session_id)) {
-        .loaded => |loaded| loaded,
-        else => null,
-    };
-}
-
-/// The legacy-compatible record text (without `schema_version` / `session_id`).
-/// Caller owns the result.
-fn encode(alloc: Allocator, next_id: u64, entries: []const Entry) ![]u8 {
-    return encodeSnapshot(alloc, null, next_id, entries);
-}
-
-/// Encodes either a v2 session-owned snapshot (when `session_id != null`) or
-/// an unversioned legacy record (when `session_id == null`). For v2 snapshots,
-/// never silently truncates any field: returns `error.RecordTooLarge` if any
-/// field, entry count, or total byte count exceeds its bound (R3.7).
-/// Caller owns the result.
+/// Encodes a v2 session-owned snapshot. Never silently truncates any field:
+/// returns `error.RecordTooLarge` if any field, entry count, or total byte
+/// count exceeds its bound (RULES D8). Caller owns the result.
 noinline fn writeField(json: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Writer.Error!void {
     try json.objectField(name);
     try json.write(value);
@@ -553,13 +521,6 @@ noinline fn writeNonEmptyStrField(json: *std.json.Stringify, name: []const u8, v
     return writeField(json, name, s);
 }
 
-noinline fn writeCappedOptStrField(json: *std.json.Stringify, name: []const u8, value: ?[]const u8, is_v2: bool, limit: usize) std.Io.Writer.Error!void {
-    const raw = value orelse return;
-    const out = if (is_v2) raw else cappedTo(raw, limit);
-    if (out.len == 0) return;
-    return writeField(json, name, out);
-}
-
 fn writeRecord(json: *std.json.Stringify, record: anytype) std.Io.Writer.Error!void {
     try json.beginObject();
     inline for (@typeInfo(@TypeOf(record)).@"struct".field_names) |name| {
@@ -568,46 +529,38 @@ fn writeRecord(json: *std.json.Stringify, record: anytype) std.Io.Writer.Error!v
     try json.endObject();
 }
 
-pub fn encodeSnapshot(alloc: Allocator, session_id: ?[]const u8, next_id: u64, entries: []const Entry) ![]u8 {
-    const is_v2 = session_id != null;
-    if (session_id) |sid| {
-        if (!isValidSessionId(sid)) return error.InvalidSessionId;
-    }
-    if (is_v2 and entries.len > max_entries) return error.RecordTooLarge;
+fn encodeSnapshot(alloc: Allocator, session_id: []const u8, next_id: u64, entries: []const Entry) ![]u8 {
+    if (!isValidSessionId(session_id)) return error.InvalidSessionId;
+    if (entries.len > max_entries) return error.RecordTooLarge;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
     try json.beginObject();
-    if (session_id) |sid| {
-        try writeField(&json, "schema_version", current_schema_version);
-        try writeField(&json, "session_id", sid);
-    }
+    try writeField(&json, "schema_version", current_schema_version);
+    try writeField(&json, "session_id", session_id);
     var min_next: u64 = @max(next_id, 1);
-    const bounded = entries[0..@min(entries.len, max_entries)];
-    for (bounded) |entry| {
+    for (entries) |entry| {
         if (parseMonitorNumber(entry.id)) |number| min_next = @max(min_next, number +| 1);
     }
     try writeField(&json, "next_id", min_next);
     try json.objectField("monitors");
     try json.beginArray();
-    for (bounded) |entry| {
-        if (is_v2) {
-            if (entry.id.len > max_id_bytes or
-                entry.label.len > max_text_bytes or
-                entry.command.len > max_command_bytes or
-                byteCount(entry.until) > regex.max_pattern_bytes or
-                byteCount(entry.every) > max_every_bytes or
-                byteCount(entry.prompt) > max_prompt_bytes or
-                byteCount(entry.workspace_root) > max_path_bytes or
-                byteCount(entry.placement_profile) > max_profile_bytes or
-                byteCount(entry.pause_reason) > max_pause_reason_bytes or
-                byteCount(entry.start_args_json) > max_start_args_bytes)
-            {
-                return error.RecordTooLarge;
-            }
+    for (entries) |entry| {
+        if (entry.id.len > max_id_bytes or
+            entry.label.len > max_text_bytes or
+            entry.command.len > max_command_bytes or
+            byteCount(entry.until) > regex.max_pattern_bytes or
+            byteCount(entry.every) > max_every_bytes or
+            byteCount(entry.prompt) > max_prompt_bytes or
+            byteCount(entry.workspace_root) > max_path_bytes or
+            byteCount(entry.placement_profile) > max_profile_bytes or
+            byteCount(entry.pause_reason) > max_pause_reason_bytes or
+            byteCount(entry.start_args_json) > max_start_args_bytes)
+        {
+            return error.RecordTooLarge;
         }
-        try writeEntry(&json, entry, is_v2);
+        try writeEntry(&json, entry);
     }
     try json.endArray();
     try json.endObject();
@@ -615,25 +568,24 @@ pub fn encodeSnapshot(alloc: Allocator, session_id: ?[]const u8, next_id: u64, e
     return out.toOwnedSlice();
 }
 
-fn writeEntry(json: *std.json.Stringify, entry: Entry, is_v2: bool) std.Io.Writer.Error!void {
+fn writeEntry(json: *std.json.Stringify, entry: Entry) std.Io.Writer.Error!void {
     try json.beginObject();
-    const id_out = if (is_v2) entry.id else cappedTo(entry.id, max_id_bytes);
-    if (id_out.len > 0) try writeField(json, "id", id_out);
+    if (entry.id.len > 0) try writeField(json, "id", entry.id);
 
     const inferred_kind: EntryKind = entry.kind orelse if (entry.command.len > 0)
         (if (entry.every != null) .scheduled_command else .stream)
     else
         .reminder;
-    if (is_v2 or entry.kind != null) try writeField(json, "kind", @tagName(inferred_kind));
-    try writeField(json, "label", if (is_v2) entry.label else capped(entry.label));
-    if (entry.command.len > 0) try writeField(json, "command", if (is_v2) entry.command else capped(entry.command));
-    try writeCappedOptStrField(json, "until", entry.until, is_v2, regex.max_pattern_bytes);
-    try writeCappedOptStrField(json, "every", entry.every, is_v2, max_every_bytes);
-    try writeCappedOptStrField(json, "prompt", entry.prompt, is_v2, max_text_bytes);
+    try writeField(json, "kind", @tagName(inferred_kind));
+    try writeField(json, "label", entry.label);
+    if (entry.command.len > 0) try writeField(json, "command", entry.command);
+    try writeNonEmptyStrField(json, "until", entry.until);
+    try writeNonEmptyStrField(json, "every", entry.every);
+    try writeNonEmptyStrField(json, "prompt", entry.prompt);
     if (entry.started_at_ms > 0) try writeField(json, "started_at_ms", entry.started_at_ms);
     if (entry.next_run_ms) |next_run| if (next_run > 0) try writeField(json, "next_run_ms", next_run);
-    if (is_v2 or entry.events_emitted > 0) try writeField(json, "events_emitted", entry.events_emitted);
-    if (is_v2 and inferred_kind == .scheduled_command) try writeField(json, "first_run_done", entry.first_run_done);
+    try writeField(json, "events_emitted", entry.events_emitted);
+    if (inferred_kind == .scheduled_command) try writeField(json, "first_run_done", entry.first_run_done);
     if (entry.baseline) |base| {
         var hash_buf: [16]u8 = undefined;
         try json.objectField("baseline");
@@ -654,19 +606,17 @@ fn writeEntry(json: *std.json.Stringify, entry: Entry, is_v2: bool) std.Io.Write
             try writeField(json, "start_args_json", raw_args);
         }
     }
-    if (is_v2 or entry.paused) try writeField(json, "paused", entry.paused);
+    try writeField(json, "paused", entry.paused);
     try writeNonEmptyStrField(json, "pause_reason", entry.pause_reason);
-    if (is_v2) {
-        try json.objectField("details");
-        try writeRecord(json, entry.details);
-    }
+    try json.objectField("details");
+    try writeRecord(json, entry.details);
     try json.endObject();
 }
 
 /// Decodes `bytes` into a typed `LoadStatus`. When `expected_session_id` is
 /// given, a v2 snapshot whose `session_id` differs returns `.session_mismatch`.
 /// V2 snapshots are validated strictly with no silent truncation; older
-/// unversioned records stay readable as `.legacy` (R3.5).
+/// unversioned records stay readable as `.legacy` (RULES H2).
 fn decodeStatus(alloc: Allocator, bytes: []const u8, expected_session_id: ?[]const u8) LoadStatus {
     var loaded: Loaded = .{ .arena = .init(alloc), .entries = &.{} };
     var unsupported_version: i64 = 0;
@@ -691,7 +641,6 @@ fn decodeInto(
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return error.Malformed;
     if (root != .object) return error.Malformed;
 
-    var schema_version: u32 = 1;
     var format: Format = .legacy;
     if (root.object.get("schema_version")) |ver_val| {
         if (ver_val != .integer or ver_val.integer <= 0) return error.Malformed;
@@ -699,19 +648,16 @@ fn decodeInto(
             unsupported_version.* = ver_val.integer;
             return error.UnsupportedVersion;
         }
-        schema_version = @intCast(ver_val.integer);
-        format = if (schema_version == current_schema_version) .snapshot else .legacy;
+        format = if (ver_val.integer == current_schema_version) .snapshot else .legacy;
     }
     const strict = format == .snapshot;
 
-    var parsed_session_id: ?[]const u8 = null;
     if (strict) {
         const sid_val = root.object.get("session_id") orelse return error.Malformed;
         if (sid_val != .string or !isValidSessionId(sid_val.string)) return error.Malformed;
         if (expected_session_id) |expected| {
             if (!std.mem.eql(u8, sid_val.string, expected)) return error.SessionMismatch;
         }
-        parsed_session_id = sid_val.string;
     }
 
     var next_id: u64 = @intCast((try readEntryMinInt(root.object, "next_id", 1, strict)) orelse 1);
@@ -720,13 +666,9 @@ fn decodeInto(
     if (strict and list.array.items.len > max_entries) return error.Malformed;
 
     var entries: std.ArrayList(Entry) = .empty;
-    var skipped: usize = 0;
     for (list.array.items) |item| {
         if (entries.items.len >= max_entries) break;
-        const entry = (try decodeEntry(arena, item, strict, &next_id)) orelse {
-            skipped += 1;
-            continue;
-        };
+        const entry = (try decodeEntry(arena, item, strict, &next_id)) orelse continue;
         try entries.append(arena, entry);
     }
     // A snapshot with no monitors is valid: earlier builds wrote one when
@@ -734,12 +676,9 @@ fn decodeInto(
     // nothing, keeps `next_id`, and leaves the record writable.
     if (entries.items.len == 0 and !(strict and list.array.items.len == 0)) return error.Malformed;
 
-    loaded.schema_version = schema_version;
     loaded.format = format;
-    loaded.session_id = parsed_session_id;
     loaded.next_id = next_id;
     loaded.entries = entries.items;
-    loaded.skipped_entries = skipped;
 }
 
 fn decodeEntry(arena: Allocator, item: std.json.Value, strict: bool, next_id: *u64) error{ Malformed, OutOfMemory }!?Entry {
@@ -904,23 +843,6 @@ fn parseBaseline(bval: std.json.Value) ?Baseline {
     return .{ .output_hash = parseHexU64(hval.string) orelse return null, .exit_code = cval.integer };
 }
 
-/// The monitors `bytes` holds, or null when it is not a record. A
-/// current-format snapshot may hold no monitors; an older record with none
-/// is null. An entry without a command is skipped. Older records without
-/// `next_id`, `id`, or `until` (or with `shell-N` ids) stay readable (R3.5).
-fn decode(alloc: Allocator, bytes: []const u8) ?Loaded {
-    return switch (decodeStatus(alloc, bytes, null)) {
-        .loaded => |loaded| loaded,
-        else => null,
-    };
-}
-
-/// `text` cut to the cap on a character boundary, so a cut never splits a
-/// UTF-8 sequence.
-fn capped(text: []const u8) []const u8 {
-    return cappedTo(text, max_text_bytes);
-}
-
 fn cappedTo(text: []const u8, limit: usize) []const u8 {
     return text[0..text_utils.utf8BackwardBoundary(text, @min(text.len, limit))];
 }
@@ -928,7 +850,10 @@ fn cappedTo(text: []const u8, limit: usize) []const u8 {
 test "a record an fx that named monitors after their label saved still reads back as an older record" {
     const alloc = std.testing.allocator;
     const text = "{\"monitors\":[{\"id\":\"fx-main-ci\",\"label\":\"fx main CI\",\"command\":\"gh pr checks 9 --watch\"},{\"id\":\"1-415-867-5309-call-back\",\"label\":\"+1 415 867 5309 call back\",\"every\":\"1d\",\"prompt\":\"+1 415 867 5309 call back\",\"next_run_ms\":5}]}";
-    var loaded = decode(alloc, text).?;
+    var loaded = switch (decodeStatus(alloc, text, null)) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer loaded.deinit();
     try std.testing.expectEqual(Format.legacy, loaded.format);
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
@@ -938,12 +863,15 @@ test "a record an fx that named monitors after their label saved still reads bac
 }
 
 test "a record reads back what was saved" {
-    const text = try encode(std.testing.allocator, 4, &.{
+    const text = try encodeSnapshot(std.testing.allocator, "sess_test", 4, &.{
         .{ .id = "mon-1", .label = "ci", .command = "gh pr checks 9 --watch", .until = "merged" },
         .{ .id = "mon-2", .label = "log \"a\"", .command = "tail -f build.log" },
     });
     defer std.testing.allocator.free(text);
-    var loaded = decode(std.testing.allocator, text).?;
+    var loaded = switch (decodeStatus(std.testing.allocator, text, "sess_test")) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer loaded.deinit();
     try std.testing.expectEqual(@as(u64, 4), loaded.next_id);
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
@@ -958,18 +886,24 @@ test "a record reads back what was saved" {
 
 test "a saved record keeps next_id, mon-N ids, and until, and reads old shell-N records" {
     const alloc = std.testing.allocator;
-    const text = try encode(alloc, 1, &.{
+    const text = try encodeSnapshot(alloc, "sess_test", 1, &.{
         .{ .id = "mon-3", .label = "PR 123", .command = "gh pr checks 123 --watch", .until = "merged" },
     });
     defer alloc.free(text);
-    var loaded = decode(alloc, text).?;
+    var loaded = switch (decodeStatus(alloc, text, "sess_test")) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer loaded.deinit();
     try std.testing.expectEqual(@as(u64, 4), loaded.next_id);
     try std.testing.expectEqualStrings("mon-3", loaded.entries[0].id);
     try std.testing.expectEqualStrings("merged", loaded.entries[0].until.?);
 
     const legacy = "{\"monitors\":[{\"id\":\"shell-2\",\"label\":\"ci\",\"command\":\"tail -f log\"}]}";
-    var old = decode(alloc, legacy).?;
+    var old = switch (decodeStatus(alloc, legacy, null)) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer old.deinit();
     try std.testing.expectEqual(@as(u64, 1), old.next_id);
     try std.testing.expectEqualStrings("shell-2", old.entries[0].id);
@@ -978,7 +912,10 @@ test "a saved record keeps next_id, mon-N ids, and until, and reads old shell-N 
     try std.testing.expectEqualStrings("tail -f log", old.entries[0].command);
 
     const oldest = "{\"monitors\":[{\"label\":\"ci\",\"command\":\"tail -f log\"}]}";
-    var oldest_loaded = decode(alloc, oldest).?;
+    var oldest_loaded = switch (decodeStatus(alloc, oldest, null)) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer oldest_loaded.deinit();
     try std.testing.expectEqual(@as(u64, 1), oldest_loaded.next_id);
     try std.testing.expectEqualStrings("", oldest_loaded.entries[0].id);
@@ -999,19 +936,16 @@ test "a text cut at the cap never splits a character" {
     const alloc = std.testing.allocator;
     // Byte 4096 falls inside the two bytes of "é".
     const long = text_utils.repeat("a", max_text_bytes - 1) ++ "\u{e9}b";
-    const text = try encode(alloc, 1, &.{.{ .label = long, .command = long }});
-    defer alloc.free(text);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
-    var loaded = decode(alloc, text).?;
-    defer loaded.deinit();
-    try std.testing.expectEqualStrings(long[0 .. max_text_bytes - 1], loaded.entries[0].command);
-    try std.testing.expectEqualStrings(long[0 .. max_text_bytes - 1], loaded.entries[0].label);
+    try std.testing.expectError(error.RecordTooLarge, encodeSnapshot(alloc, "sess_test", 1, &.{.{ .id = "mon-1", .label = long, .command = long }}));
 
-    // A record written by hand with a longer command is cut the same way.
+    // A legacy record written by hand with a longer command is cut on a UTF-8 boundary.
     var record: std.ArrayList(u8) = .empty;
     defer record.deinit(alloc);
     try record.print(alloc, "{{\"monitors\":[{{\"command\":\"{s}\"}}]}}", .{long});
-    var read = decode(alloc, record.items).?;
+    var read = switch (decodeStatus(alloc, record.items, null)) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer read.deinit();
     try std.testing.expect(std.unicode.utf8ValidateSlice(read.entries[0].command));
     try std.testing.expectEqual(max_text_bytes - 1, read.entries[0].command.len);
@@ -1040,7 +974,7 @@ test "a snapshot whose monitors all ended loads empty, keeps next_id, and is not
 
 test "a damaged record means no monitors" {
     for ([_][]const u8{ "", "not json", "[]", "{}", "{\"monitors\":3}", "{\"monitors\":[]}", "{\"monitors\":[{\"label\":\"x\"}]}", "{\"monitors\":[7,null]}" }) |bytes| {
-        try std.testing.expect(decode(std.testing.allocator, bytes) == null);
+        try std.testing.expect(decodeStatus(std.testing.allocator, bytes, null) != .loaded);
     }
 }
 
@@ -1050,7 +984,10 @@ test "a record keeps at most the cap and skips an entry with no command" {
     try text.appendSlice(std.testing.allocator, "{\"monitors\":[{\"label\":\"none\"}");
     for (0..40) |index| try text.print(std.testing.allocator, ",{{\"label\":\"m{d}\",\"command\":\"true\"}}", .{index});
     try text.appendSlice(std.testing.allocator, "]}");
-    var loaded = decode(std.testing.allocator, text.items).?;
+    var loaded = switch (decodeStatus(std.testing.allocator, text.items, null)) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer loaded.deinit();
     try std.testing.expectEqual(max_entries, loaded.entries.len);
     try std.testing.expectEqualStrings("m0", loaded.entries[0].label);
@@ -1073,16 +1010,19 @@ test "a saved record is loaded, then cleared when the monitors end" {
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
     try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true", .until = "ok" }}, &.{false});
-    var loaded = load(alloc, home, "abc123").?;
+    var loaded = switch (loadStatus(alloc, home, "abc123")) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer loaded.deinit();
     try std.testing.expectEqual(@as(u64, 3), loaded.next_id);
     try std.testing.expectEqualStrings("mon-2", loaded.entries[0].id);
     try std.testing.expectEqualStrings("ok", loaded.entries[0].until.?);
-    try std.testing.expect(load(alloc, home, "other") == null);
+    try std.testing.expect(loadStatus(alloc, home, "other") == .missing);
     try save(alloc, home, "abc123", 3, &.{}, &.{});
-    try std.testing.expect(load(alloc, home, "abc123") == null);
+    try std.testing.expect(loadStatus(alloc, home, "abc123") == .missing);
     // Clearing what is gone is fine.
-    clear(alloc, home, "abc123");
+    try save(alloc, home, "abc123", 3, &.{}, &.{});
 }
 
 test "an approval covers only the exact monitor fx approved, in its own session, workspace, and placement" {
@@ -1163,12 +1103,15 @@ test "a record of exactly max_file_bytes is loaded, and one byte more is not" {
     @memset(text[saved.len..], ' ');
 
     try io_mod.writeFileAtomic(alloc, path, text[0..max_file_bytes]);
-    var loaded = load(alloc, home, "abc123") orelse return error.TestUnexpectedResult;
+    var loaded = switch (loadStatus(alloc, home, "abc123")) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer loaded.deinit();
     try std.testing.expectEqualStrings("mon-2", loaded.entries[0].id);
 
     try io_mod.writeFileAtomic(alloc, path, text);
-    try std.testing.expect(load(alloc, home, "abc123") == null);
+    try std.testing.expect(loadStatus(alloc, home, "abc123") != .loaded);
 }
 
 test "a monitor record reads on fuzzed bytes and what it saves reads back" {
@@ -1197,23 +1140,30 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     const buffer = try alloc.alloc(u8, max_fuzz_input_bytes);
     defer alloc.free(buffer);
     const bytes = buffer[0..@intCast(smith.slice(buffer))];
-    var loaded = decode(alloc, bytes) orelse return;
+    var loaded = switch (decodeStatus(alloc, bytes, null)) {
+        .loaded => |l| l,
+        else => return,
+    };
     defer loaded.deinit();
     try std.testing.expect(loaded.entries.len <= max_entries);
     // Only a current-format snapshot may hold no monitors; an older record
     // with none is not a record.
     if (loaded.entries.len == 0) try std.testing.expectEqual(Format.snapshot, loaded.format);
     try std.testing.expect(loaded.next_id >= 1);
-    const text = encodeSnapshot(alloc, loaded.session_id, loaded.next_id, loaded.entries) catch |err| switch (err) {
+    // Legacy records are decode-only in production (never re-encoded).
+    if (loaded.format != .snapshot) return;
+    const text = encodeSnapshot(alloc, "fuzz_session", loaded.next_id, loaded.entries) catch |err| switch (err) {
         error.RecordTooLarge => return,
         else => return err,
     };
     defer alloc.free(text);
     try std.testing.expect(text.len < max_file_bytes);
-    var again = decode(alloc, text).?;
+    var again = switch (decodeStatus(alloc, text, "fuzz_session")) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer again.deinit();
-    try std.testing.expectEqual(loaded.format, again.format);
-    try std.testing.expectEqual(loaded.schema_version, again.schema_version);
+    try std.testing.expectEqual(Format.snapshot, again.format);
     try std.testing.expectEqual(loaded.next_id, again.next_id);
     try std.testing.expectEqual(loaded.entries.len, again.entries.len);
     for (loaded.entries, again.entries) |first, second| {
@@ -1253,12 +1203,15 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "scheduled command and reminder records round-trip and stay compatible with legacy records" {
     const alloc = std.testing.allocator;
-    const text = try encode(alloc, 7, &.{
+    const text = try encodeSnapshot(alloc, "sess_test", 7, &.{
         .{ .id = "mon-2", .label = "health", .command = "curl -fs https://example.com/health", .every = "5m", .next_run_ms = 1_765_400_000_000 },
         .{ .id = "mon-3", .label = "triage", .prompt = "Triage today's CVEs", .every = "1d", .next_run_ms = 1_765_486_400_000 },
     });
     defer alloc.free(text);
-    var loaded = decode(alloc, text).?;
+    var loaded = switch (decodeStatus(alloc, text, "sess_test")) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer loaded.deinit();
     try std.testing.expectEqual(@as(u64, 7), loaded.next_id);
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
@@ -1268,8 +1221,11 @@ test "scheduled command and reminder records round-trip and stay compatible with
     try std.testing.expectEqualStrings("1d", loaded.entries[1].every.?);
     try std.testing.expectEqualStrings("", loaded.entries[1].command);
 
-    // Old pre-schedule shell-N record stays readable (RULES.md R3.5).
-    var old = decode(alloc, "{\"monitors\":[{\"id\":\"shell-2\",\"label\":\"ci\",\"command\":\"gh pr checks 1 --watch\"}]}").?;
+    // Old pre-schedule shell-N record stays readable (RULES.md H2).
+    var old = switch (decodeStatus(alloc, "{\"monitors\":[{\"id\":\"shell-2\",\"label\":\"ci\",\"command\":\"gh pr checks 1 --watch\"}]}", null)) {
+        .loaded => |l| l,
+        else => return error.TestUnexpectedResult,
+    };
     defer old.deinit();
     try std.testing.expectEqual(@as(usize, 1), old.entries.len);
     try std.testing.expectEqualStrings("shell-2", old.entries[0].id);
@@ -1322,9 +1278,7 @@ test "v2 snapshot encodes all recovery fields losslessly and validates session o
         .loaded => |loaded_val| {
             var loaded = loaded_val;
             defer loaded.deinit();
-            try std.testing.expectEqual(@as(u32, current_schema_version), loaded.schema_version);
             try std.testing.expectEqual(Format.snapshot, loaded.format);
-            try std.testing.expectEqualStrings("sess_alpha", loaded.session_id.?);
             try std.testing.expectEqual(@as(u64, 4), loaded.next_id);
             try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
             const sched = loaded.entries[0];
@@ -1351,7 +1305,7 @@ test "v2 snapshot encodes all recovery fields losslessly and validates session o
 
     // Wrong session owner is rejected cleanly.
     try std.testing.expectEqual(LoadStatus.session_mismatch, decodeStatus(alloc, text, "sess_other"));
-    // Newer unknown schema version is distinguished from malformed data (R3.5).
+    // Newer unknown schema version is distinguished from malformed data (RULES H2).
     const newer = "{\"schema_version\":99,\"session_id\":\"sess_alpha\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"reminder\",\"label\":\"x\",\"every\":\"1d\",\"prompt\":\"y\"}]}";
     switch (decodeStatus(alloc, newer, "sess_alpha")) {
         .unsupported_version => |ver| try std.testing.expectEqual(@as(i64, 99), ver),

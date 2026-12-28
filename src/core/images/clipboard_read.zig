@@ -103,7 +103,7 @@ pub const Target = enum { composer, search };
 
 /// What Ctrl+V's text read checks in its task right before it reads, so no
 /// read of the clipboard, which may hold a key, starts once a secret entry
-/// opened since the press (`RULES.md` R4.8; `ClipboardRead.tla`
+/// opened since the press (`RULES.md` S3; `ClipboardRead.tla`
 /// NoTextReadAfterSecretEntryOpened). `opened` counts the secret entries
 /// that have opened, which the loop bumps the moment one opens
 /// (`auth_runtime.Runtime.secretEntriesCounter`); `at_press` is its value

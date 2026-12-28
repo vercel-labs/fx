@@ -19,7 +19,6 @@ const types = @import("session_store_types.zig");
 
 const classifyAuthority = authority.classifyAuthority;
 const entryExistsRelative = authority.entryExistsRelative;
-const eventLogSize = authority.eventLogSize;
 const loadClassifiedAuthorityMarker = authority.loadClassifiedAuthorityMarker;
 const manifestSchemaVersion = authority.manifestSchemaVersion;
 const openSessionFile = authority.openSessionFile;
@@ -29,20 +28,15 @@ const CandidateStorage = types.CandidateStorage;
 const DiscoveryCause = types.DiscoveryCause;
 const ProjectionState = types.ProjectionState;
 const SessionSummary = types.SessionSummary;
-const StorageFormat = types.StorageFormat;
 const automatic_legacy_max_bytes = types.automatic_legacy_max_bytes;
 
 pub const DiscoveryMode = enum {
     read_only_list,
-    global_read_only_last,
-    workspace_writable_last,
 };
 
 const DiscoveryOutcome = enum {
-    selected,
     retained,
     excluded,
-    skipped,
 };
 
 pub const ReadOnlyCandidate = struct {
@@ -50,6 +44,9 @@ pub const ReadOnlyCandidate = struct {
     storage: CandidateStorage,
     projection_state: ProjectionState,
     subagent_child: ?bool = null,
+    /// Post-stat of `events.jsonl` observed while classifying this candidate,
+    /// used by the catalog cache to detect concurrent in-place appends.
+    observed_event_log_stat: ?std.Io.File.Stat = null,
 
     pub fn deinit(self: *ReadOnlyCandidate, alloc: Allocator) void {
         self.summary.deinit(alloc);
@@ -218,6 +215,7 @@ fn classifyConversationCandidate(
         .storage = .conversation,
         .projection_state = .current,
         .subagent_child = metadata.subagent_child,
+        .observed_event_log_stat = event_stat,
     };
 }
 
@@ -257,10 +255,17 @@ fn classifySchemaV3Candidate(
     {
         return error.InvalidSessionFormat;
     }
-    const event_log_size = try eventLogSize(session_dir, "events.jsonl");
+    const event_log_stat = session_dir.dir.statFile(io_mod.getIo(), "events.jsonl", .{
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.InvalidSessionFormat,
+        error.SymLinkLoop, error.NotDir => return error.SessionPathUnsafe,
+        else => return err,
+    };
+    if (event_log_stat.kind != .file or event_log_stat.nlink != 1) return error.SessionPathUnsafe;
     const projection_state: ProjectionState = if (session_projection.isManifestStale(
         manifest,
-        event_log_size,
+        event_log_stat.size,
     )) .stale else .current;
     try requireAuthorityFenceAbsent(alloc, session_dir, session_id);
 
@@ -285,7 +290,6 @@ fn classifySchemaV3Candidate(
             .origin_workspace_root = origin_workspace_root,
             .title = display.title,
             .preview = display.preview,
-            .display_metadata_present = display.present,
             .created_at_ms = manifest.created_at_ms,
             .updated_at_ms = manifest.updated_at_ms,
             .conversation_language = manifest.conversation_language,
@@ -293,6 +297,7 @@ fn classifySchemaV3Candidate(
         },
         .storage = .schema_v3,
         .projection_state = projection_state,
+        .observed_event_log_stat = event_log_stat,
     };
 }
 
@@ -341,7 +346,6 @@ pub fn recoverSchemaV3Candidate(
                 .id = id,
                 .title = display.title,
                 .preview = display.preview,
-                .display_metadata_present = display.present,
                 .created_at_ms = 0,
                 .updated_at_ms = 0,
                 .conversation_language = .default(),
@@ -388,6 +392,9 @@ fn replayCommittedLog(
     if (cancelled) |stop| {
         if (stop.load(.acquire)) return error.Cancelled;
     }
+    const event_stat = session_dir.dir.statFile(io_mod.getIo(), "events.jsonl", .{
+        .follow_symlinks = false,
+    }) catch null;
     var replay = migration.loadSchemaV3ReadOnly(alloc, session_dir, candidate.summary.id) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -415,6 +422,11 @@ fn replayCommittedLog(
     summary.history_len = state.history.len;
     candidate.projection_state = .replayed;
     candidate.subagent_child = state.subagent_child;
+    if (event_stat) |stat| {
+        if (stat.kind == .file and stat.nlink == 1) {
+            candidate.observed_event_log_stat = stat;
+        }
+    }
     return true;
 }
 
@@ -577,7 +589,6 @@ pub fn summaryFromState(
         .origin_workspace_root = origin_workspace_root,
         .title = display.title,
         .preview = display.preview,
-        .display_metadata_present = display.present,
         .created_at_ms = state.created_at_ms,
         .updated_at_ms = state.updated_at_ms,
         .conversation_language = state.conversation_language,
@@ -594,16 +605,6 @@ fn candidateStorageForLegacy(
     };
 }
 
-/// Maps a legacy schema version to its public `StorageFormat` tag.
-pub fn storageFormatForLegacy(
-    schema: session_json.LegacySchemaVersion,
-) StorageFormat {
-    return switch (schema) {
-        .v1 => .legacy_v1,
-        .v2 => .legacy_v2,
-    };
-}
-
 /// Emits one structured discovery trace line. Pure logging; never fails.
 fn logDiscovery(
     mode: DiscoveryMode,
@@ -614,7 +615,6 @@ fn logDiscovery(
     outcome: DiscoveryOutcome,
     err: ?anyerror,
 ) void {
-    if (err == null and outcome != .selected) return;
     debug_trace.logf(
         "core",
         "session discovery mode={s} cause={s} storage_format={s} projection_state={s} validated_candidate_id={s} outcome={s} error={s}",

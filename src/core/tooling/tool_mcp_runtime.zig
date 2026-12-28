@@ -12,12 +12,18 @@ const toolbox = @import("toolbox.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
 const mcp_tool_names = @import("../mcp/tool_names.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Whether the tool alias `name` names is one `Access` may use. A list it
-/// reads stops when the cancel flag is set, and the tool counts as missing.
-pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) bool;
+/// Whether an advertised dynamic MCP tool is usable under `Access`: present and
+/// allowed (`.available`), omitted by loaded catalogs (`.absent`), or blocked
+/// by lookup failure, access limits, held state, or a missing catalog (`.unavailable`).
+pub const ToolAvailability = enum { available, absent, unavailable };
+
+/// Whether the tool alias `name` names is one `Access` may use. A list it reads
+/// stops when the cancel flag is set, returning `error.Cancelled`.
+pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) LookupError!ToolAvailability;
 /// The server and tool's own name behind alias `name`, for the lines that
 /// name it in words; null when no loaded list has it. Lives in the allocator.
 pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
@@ -49,6 +55,12 @@ pub const unavailable_search_output = "{\"tools\":[],\"count\":0,\"state\":\"una
 /// Why a subagent's lookup of an MCP tool, server or search finds nothing after
 /// the session's servers changed under it, in the words every such answer ends with.
 pub const servers_changed_reason = "the session's MCP servers changed after it began. Work that starts later sees the current servers.";
+
+/// What a subagent hears for an MCP tool its view of the session's servers no
+/// longer holds: the cause, not that the tool is missing. Owned by `arena`.
+pub fn staleViewRefusalTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return model_context_encoding.formatModelAndDisplay(arena, "{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), servers_changed_reason });
+}
 /// Checks a call's arguments for the tool alias `name` names; a list it
 /// reads stops when the cancel flag is set, with `error.Cancelled`.
 pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access, ?*std.atomic.Value(bool)) anyerror!ValidationResult;
@@ -58,7 +70,7 @@ pub const SearchToolsFn = *const fn (*anyopaque, Allocator, SearchRequest, types
 pub const ToolSchemaFn = *const fn (*anyopaque, Allocator, []const u8, types.PermissionRuleSet, context_limits.Values, Access, ?*std.atomic.Value(bool)) anyerror!?ToolSchemaResult;
 
 pub const Progress = mcp_contract.Progress;
-pub const ProgressSink = mcp_contract.ProgressSink;
+const ProgressSink = mcp_contract.ProgressSink;
 
 /// The MCP servers an agent may use, by name: an instance's profile.
 const ServerFilter = struct {
@@ -106,13 +118,11 @@ pub const ResultView = enum {
 pub const CallOptions = struct {
     observer: ?*observation.Observer = null,
     call_id: ?[]const u8 = null,
-    mcp_observation: ?*observation.McpCall = null,
     expected_binding: ?Binding = null,
     expected_runtime_generation: ?u64 = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     progress: ?ProgressSink = null,
     input_responder: ?InputResponder = null,
-    continuation: ?Continuation = null,
     access: Access = .unrestricted,
     /// The model, unless the caller is `fx mcp call`'s bridge, which names `.as_sent`.
     view: ResultView = .model,
@@ -124,8 +134,6 @@ pub const InputRequired = struct {
     requests: []const mrtr.RawRequest = &.{},
     /// `{key: request, ...}` as text, read when `requests` is empty.
     input_requests_json: []const u8,
-    request_state_json: ?[]const u8 = null,
-    legacy_retry_without_responses: bool = false,
     legacy_url_phase: LegacyUrlPhase = .consent,
     legacy_url_completion_signal: ?*const LegacyUrlCompletionSignal = null,
 };
@@ -201,15 +209,6 @@ pub const InputResponder = struct {
     }
 };
 
-const InputCompletion = struct {
-    responder: InputResponder,
-    origin: InputOrigin,
-
-    pub fn finish(self: InputCompletion, alloc: Allocator, outcome: ContinuationTerminal) void {
-        self.responder.finish(alloc, self.origin, outcome);
-    }
-};
-
 pub const LegacyUrlCompletion = struct {
     server_name: []const u8,
     elicitation_id: []const u8,
@@ -268,11 +267,6 @@ pub const LegacyUrlAcceptTransition = union(enum) {
 pub const ContinuationTerminal = enum {
     completed,
     abandoned,
-};
-
-pub const Continuation = struct {
-    input_responses_json: []const u8,
-    request_state_json: ?[]const u8 = null,
 };
 
 pub const CallStatus = enum {
@@ -472,12 +466,44 @@ pub fn isAdvertisedDynamicToolName(
     return false;
 }
 
-pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
-    if (input.is_registered_tool) return false;
-    if (!isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, name)) return false;
-    const context = input.runtime.context orelse return false;
-    const has_tool = input.runtime.has_tool orelse return false;
+pub fn dynamicToolAvailability(input: AvailabilityInput, name: []const u8) LookupError!ToolAvailability {
+    if (input.is_registered_tool) return .absent;
+    if (!isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, name)) return .absent;
+    const context = input.runtime.context orelse return .unavailable;
+    const has_tool = input.runtime.has_tool orelse return .unavailable;
     return has_tool(context, name, input.runtime.access, input.runtime.cancel);
+}
+
+/// What a call of an advertised MCP tool says when the tool is gone or its
+/// catalog cannot supply it: visible model text naming the tool, and a
+/// human-readable display line without the raw alias or toolbox wrapper.
+pub noinline fn unavailableOutputTexts(
+    alloc: Allocator,
+    name: []const u8,
+    mcp_tool: ?types.McpToolName,
+) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    const model = blk: {
+        const encoded = model_context_encoding.scalarAlloc(alloc, name) catch return error.OutOfMemory;
+        defer alloc.free(encoded);
+        break :blk try fmt_rt.allocPrint(
+            alloc,
+            "{s} is no longer available. Use toolbox search to find current tools.",
+            .{encoded},
+        );
+    };
+    errdefer alloc.free(model);
+    const display = if (types.isMcpToolName(name) or mcp_tool != null) blk: {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const shown = try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "");
+        break :blk try fmt_rt.allocPrint(alloc, "{s} is no longer available.", .{shown});
+    } else blk: {
+        const safe = try alloc.print("{f}", .{text_utils.terminalSafe(name)});
+        defer alloc.free(safe);
+        break :blk try fmt_rt.allocPrint(alloc, "{s} is no longer available.", .{safe});
+    };
+    display[0] = std.ascii.toUpper(display[0]);
+    return .{ .model = model, .display = display };
 }
 
 /// The result of a direct call of an MCP tool the request didn't send, even

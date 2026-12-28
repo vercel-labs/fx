@@ -1,7 +1,7 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
 
-pub const StreamState = types.StreamState;
+const StreamState = types.StreamState;
 const compaction_activity = @import("compaction_activity.zig");
 const turn_clock = @import("turn_clock.zig");
 const ActivityProjection = @import("activity_runtime.zig").ActivityProjection;
@@ -61,7 +61,7 @@ pub fn compactionDoneNotice(buf: []u8, op: compaction_activity.Operation) ?[]con
 /// app and over ACP.
 pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
     if (feedback.stopped_by_hook) return "";
-    if (feedback.scheduled) return "Context will be compacted before your next message.";
+    if (feedback.declined) return "Compaction cancelled.";
     if (feedback.publication == .uncertain)
         return "Compaction could not confirm saved context. Reopen the session before retrying.";
     if (feedback.publication == .committed)
@@ -71,6 +71,9 @@ pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u
             switch (err) {
                 error.CompactionAuthenticationRejected, error.ContextCompactionUnavailable => return "Compaction was not started. Check authentication and try /compact again.",
                 error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
+                // The summary request never reached the provider, so no other
+                // model was asked either (`compactor/model.zig` summarizeWith).
+                error.SummaryUnreachable => return "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again.",
                 else => {},
             }
         }
@@ -100,6 +103,11 @@ test "compaction feedback distinguishes authentication and capacity from other s
         "Compaction was not started. Try /compact again.",
         compactionFeedbackLabel(compaction_activity.failure(error.OutOfMemory, .preparation, false)),
     );
+    try std.testing.expectEqualStrings(
+        "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again.",
+        compactionFeedbackLabel(compaction_activity.failure(error.SummaryUnreachable, .summary, false)),
+    );
+    try std.testing.expectEqualStrings("Compaction failed. Try /compact again.", compactionFeedbackLabel(compaction_activity.failure(error.ModelFailed, .summary, false)));
     // The compactor refuses a credential its provider does not take, which
     // another try cannot change (`compactor.compact`).
     try std.testing.expectEqualStrings(
@@ -114,6 +122,10 @@ test "a compaction stopped by a PreCompact hook has no label, and a plain no-op 
     // The compactor found no turns to compact (`compactor.compact`), the same
     // as a compaction that chose none.
     try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(compaction_activity.failure(error.NothingToCompact, .summary, false)));
+}
+
+test "a /compact the person answered No to says it was cancelled, with no try-again" {
+    try std.testing.expectEqualStrings("Compaction cancelled.", compactionFeedbackLabel(.{ .outcome = .no_op, .declined = true }));
 }
 
 const ActivityPart = struct {
@@ -143,9 +155,17 @@ fn streamStatusVerb(stream: StreamState) []const u8 {
 /// writes, or calls again, so a burst of calls never flips Running, Working,
 /// Running (`tests/tla/activity_row/ActivityRow.tla` NoWorkingInBurst).
 pub fn shownTurnPhase(shown: types.TurnPhase, next: types.TurnPhase) types.TurnPhase {
-    const shows_running = shown == .running or shown == .waiting_for_subagent;
-    if (next == .working and shows_running) return shown;
+    if (next == .working and shown == .running) return shown;
     return next;
+}
+
+/// Phase shown on the blinking activity row. When `collapse_tool_calls` is on
+/// and every tool in the burst has settled (`active_tools == 0`), a held
+/// `.running` phase renders as `.thinking` so it does not contradict the
+/// completed `● Ran …` header while waiting on the next model response.
+pub fn displayTurnPhase(phase: types.TurnPhase, collapse_tool_calls: bool, active_tools: usize) types.TurnPhase {
+    if (collapse_tool_calls and phase == .running and active_tools == 0) return .thinking;
+    return phase;
 }
 
 pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
@@ -153,14 +173,43 @@ pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
         .working => "• Working",
         .thinking => "• Thinking",
         .generating => "• Generating",
-        .running, .waiting_for_subagent => "• Running",
+        .running => "• Running",
     };
+}
+
+pub fn formatHeldBlockLabel(buf: []u8, held: types.HeldBlockProgress) []const u8 {
+    var out: std.Io.Writer = .fixed(buf);
+    switch (held.kind) {
+        .code => {
+            if (held.lines == 0) {
+                out.writeAll("• Writing code") catch return "• Writing code";
+            } else if (held.lines == 1) {
+                out.writeAll("• Writing code… 1 line") catch return "• Writing code";
+            } else {
+                out.print("• Writing code… {d} lines", .{held.lines}) catch return "• Writing code";
+            }
+        },
+        .table => {
+            if (held.lines == 0) {
+                out.writeAll("• Writing table") catch return "• Writing table";
+            } else if (held.lines == 1) {
+                out.writeAll("• Writing table… 1 row") catch return "• Writing table";
+            } else {
+                out.print("• Writing table… {d} rows", .{held.lines}) catch return "• Writing table";
+            }
+        },
+    }
+    return out.buffered();
 }
 
 pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
     if (stream.last_activity_kind != null) return null;
     var out: std.Io.Writer = .fixed(buf);
-    const marked_phase = markedTurnPhaseLabel(stream.phase);
+    var held_buf: [64]u8 = undefined;
+    const marked_phase = if (stream.phase == .generating and stream.held_block != null)
+        formatHeldBlockLabel(&held_buf, stream.held_block.?)
+    else
+        markedTurnPhaseLabel(stream.phase);
     out.writeAll(marked_phase) catch return marked_phase;
     appendTurnElapsedSuffix(&out, stream, now_ms) catch return out.buffered();
     appendTurnTokenSuffix(&out, stream) catch return out.buffered();
@@ -191,6 +240,9 @@ pub fn nextBeatMs(clock: turn_clock.Marks, now_ms: i64) ?i64 {
     const edges_passed = @divFloor(now_ms - clock.started_ms, activity_blink_half_period_ms);
     return clock.started_ms + (edges_passed + 1) * activity_blink_half_period_ms;
 }
+
+/// Prefix of the idle activity row for running subagents and active monitors.
+pub const wait_status_prefix = "• Waiting on ";
 
 pub const activity_blink_half_period_ms: i64 = 500;
 /// One displayed second of an activity clock spans exactly one on/off blink
@@ -470,20 +522,6 @@ test "compaction terminal feedback is static scoped and publication honest" {
     try std.testing.expect(compactionProjection(&buf, state.snapshot, 11_500) == .none);
 }
 
-test "subagent wait label preserves turn time and token accounting" {
-    var buf: [128]u8 = undefined;
-    const stream: StreamState = .{
-        .active = true,
-        .phase = .waiting_for_subagent,
-        .turn_started_ms = 1_000,
-        .token_progress = .{ .input_tokens = 32, .output_tokens = 253 },
-    };
-    try std.testing.expectEqualStrings("• Running (30s) (↑32 ↓253)", buildTurnLabel(&buf, stream, 31_000).?);
-    var resumed = stream;
-    resumed.phase = .generating;
-    try std.testing.expectEqualStrings("• Generating (31s) (↑32 ↓253)", buildTurnLabel(&buf, resumed, 32_000).?);
-}
-
 test "a turn whose model has not reasoned, written, or called a tool says Working" {
     var buf: [32]u8 = undefined;
     const label = buildTurnLabel(&buf, .{ .active = true }, 0);
@@ -496,7 +534,6 @@ test "each turn phase has its word" {
         .{ .thinking, "• Thinking" },
         .{ .generating, "• Generating" },
         .{ .running, "• Running" },
-        .{ .waiting_for_subagent, "• Running" },
     };
     var buf: [32]u8 = undefined;
     for (cases) |case| {
@@ -762,9 +799,41 @@ test "token progress suffix abbreviates values without exactness markers" {
     try std.testing.expectEqualStrings(" (↑50k ↓1.2k)", out.buffered());
 }
 
+test "buildTurnLabel shows held code and table progress during generation" {
+    var buf: [128]u8 = undefined;
+    const base_stream = StreamState{
+        .active = true,
+        .phase = .generating,
+        .turn_started_ms = 1_000,
+        .token_progress = .{ .input_tokens = 12, .output_tokens = 80 },
+    };
+
+    var s = base_stream;
+    s.held_block = .{ .kind = .code, .lines = 0 };
+    try std.testing.expectEqualStrings("• Writing code (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .code, .lines = 1 };
+    try std.testing.expectEqualStrings("• Writing code… 1 line (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .code, .lines = 42 };
+    try std.testing.expectEqualStrings("• Writing code… 42 lines (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .table, .lines = 0 };
+    try std.testing.expectEqualStrings("• Writing table (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .table, .lines = 1 };
+    try std.testing.expectEqualStrings("• Writing table… 1 row (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .table, .lines = 12 };
+    try std.testing.expectEqualStrings("• Writing table… 12 rows (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    // Non-generating phases keep their own phase label.
+    s.phase = .thinking;
+    try std.testing.expectEqualStrings("• Thinking (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+}
+
 test "a step after tools keeps the row's Running until its model shows what it does" {
     try std.testing.expectEqual(types.TurnPhase.running, shownTurnPhase(.running, .working));
-    try std.testing.expectEqual(types.TurnPhase.waiting_for_subagent, shownTurnPhase(.waiting_for_subagent, .working));
     try std.testing.expectEqual(types.TurnPhase.thinking, shownTurnPhase(.running, .thinking));
     try std.testing.expectEqual(types.TurnPhase.generating, shownTurnPhase(.running, .generating));
     try std.testing.expectEqual(types.TurnPhase.running, shownTurnPhase(.working, .running));

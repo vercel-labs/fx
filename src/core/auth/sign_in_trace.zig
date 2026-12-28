@@ -8,8 +8,12 @@
 //! second ring keeps only the newest failed events, so a failure stays in the
 //! report however many successful events come after it.
 const std = @import("std");
+const builtin = @import("builtin");
+const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+
+const enabled = debug_trace.local_diagnostics_enabled;
 
 pub const ring_capacity = 32;
 /// Failed events kept apart from the window, so later events never push them
@@ -59,46 +63,40 @@ pub const Event = struct {
     }
 };
 
-fn Ring(comptime capacity: usize) type {
+pub fn Ring(comptime Item: type, comptime capacity: usize) type {
     return struct {
         const Self = @This();
 
-        events: [capacity]Event = std.mem.zeroes([capacity]Event),
+        events: [capacity]Item = std.mem.zeroes([capacity]Item),
         head: usize = 0,
         stored: usize = 0,
         total: u64 = 0,
 
         /// Stores `event` as the newest, numbered by this ring's count.
-        fn append(self: *Self, event: Event) void {
+        pub fn append(self: *Self, event: Item) void {
             self.keep(event);
             self.events[(self.head + capacity - 1) % capacity].sequence = self.total;
         }
 
         /// Stores `event` as the newest with the sequence number it carries.
-        fn keep(self: *Self, event: Event) void {
+        pub fn keep(self: *Self, event: Item) void {
             self.total +|= 1;
             self.events[self.head] = event;
             self.head = (self.head + 1) % capacity;
             self.stored = @min(self.stored + 1, capacity);
         }
 
-        fn newest(self: *const Self) ?*const Event {
+        pub fn newest(self: *const Self) ?*const Item {
             if (self.stored == 0) return null;
             return &self.events[(self.head + capacity - 1) % capacity];
         }
 
-        fn snapshot(self: *const Self, out: []Event) usize {
+        pub fn snapshot(self: *const Self, out: []Item) usize {
             const count = @min(self.stored, out.len);
             for (out[0..count], 0..) |*event, index| {
                 event.* = self.events[(self.head + capacity - count + index) % capacity];
             }
             return count;
-        }
-
-        fn clear(self: *Self) void {
-            self.head = 0;
-            self.stored = 0;
-            self.total = 0;
         }
     };
 }
@@ -120,12 +118,13 @@ pub fn recordPromptWaitsForSignIn(agent: anytype, turn_id: u64) void {
 
 var mutex: std.Io.Mutex = .init;
 // Zero-initialized storage stays in .bss; unused slots are never read.
-var ring: Ring(ring_capacity) = std.mem.zeroes(Ring(ring_capacity));
-var failures: Ring(failure_ring_capacity) = std.mem.zeroes(Ring(failure_ring_capacity));
+var ring: Ring(Event, ring_capacity) = std.mem.zeroes(Ring(Event, ring_capacity));
+var failures: Ring(Event, failure_ring_capacity) = std.mem.zeroes(Ring(Event, failure_ring_capacity));
 
 /// Records one sign-in event. Any thread may call it: a prompt's refresh runs
 /// on its own thread and a request's on the worker's.
 pub fn record(kind: Kind, failed: bool, comptime fmt: []const u8, args: anytype) void {
+    if (comptime !enabled) return;
     var event: Event = .{
         .timestamp_ms = io_mod.milliTimestamp(),
         .failed = failed,
@@ -154,6 +153,7 @@ fn keepDetail(event: *Event, written: usize) void {
 
 /// Copies the newest events into `out`, oldest first.
 pub fn snapshot(out: []Event) usize {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -161,8 +161,9 @@ pub fn snapshot(out: []Event) usize {
 }
 
 /// Copies the newest kept failed events into `out`, oldest first. Later
-/// events never remove them; only newer failures and `reset` do.
+/// events never remove them; only newer failures and `resetForTest` do.
 pub fn snapshotFailures(out: []Event) usize {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -171,6 +172,7 @@ pub fn snapshotFailures(out: []Event) usize {
 
 /// Events recorded this session, including any the window no longer holds.
 pub fn total() u64 {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -180,23 +182,30 @@ pub fn total() u64 {
 /// Failed events recorded this session, including any the failure ring no
 /// longer holds.
 pub fn failureCount() u64 {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     return failures.total;
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
+    if (comptime !enabled) return;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    ring.clear();
-    failures.clear();
+    ring.head = 0;
+    ring.stored = 0;
+    ring.total = 0;
+    failures.head = 0;
+    failures.stored = 0;
+    failures.total = 0;
 }
 
 test "sign-in events keep the newest window and every recent failure" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     record(.refresh, true, "outcome=failed err={s}", .{"Timeout"});
     for (0..ring_capacity) |index| record(.lock_wait, false, "outcome=taken waited_ms={d}", .{index});
 
@@ -216,8 +225,8 @@ test "sign-in events keep the newest window and every recent failure" {
 }
 
 test "sign-in failures past the kept ring replace the oldest, and all are counted" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     for (0..failure_ring_capacity + 2) |index| record(.issuer, true, "outcome=failed n={d}", .{index});
 
     var kept: [failure_ring_capacity]Event = undefined;
@@ -237,8 +246,8 @@ test "a screen name says which view the prompt is on" {
 }
 
 test "sign-in events from several threads at once are all counted, in order" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     const writers = 4;
     const per_writer = 250;
     const Worker = struct {
@@ -299,8 +308,8 @@ test "sign-in events from several threads at once are all counted, in order" {
 }
 
 test "sign-in events cut a long detail on a character boundary" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     const long: [max_detail_bytes + 10]u8 = @splat('x');
     record(.issuer, true, "{s}", .{long});
     var events: [1]Event = undefined;
@@ -308,7 +317,7 @@ test "sign-in events cut a long detail on a character boundary" {
     try std.testing.expect(events[0].truncated);
     try std.testing.expectEqual(@as(u16, max_detail_bytes), events[0].detail_len);
 
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshot(&events));
     try std.testing.expectEqual(@as(u64, 0), failureCount());
 }

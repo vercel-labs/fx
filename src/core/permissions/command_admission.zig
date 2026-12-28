@@ -117,14 +117,13 @@ pub const ShellAuthorizationSource = enum {
     session_grant,
     interactive_once,
     interactive_always,
-    auto_mode,
     auto_classifier,
     yolo,
     js_host,
     /// A user's PreToolUse hook approved the call.
     hook,
     /// A saved monitor restarts on reopen or Resume. The approval its start
-    /// got covers the monitor until it ends (R4.2).
+    /// got covers the monitor until it ends (RULES S1).
     monitor_start,
 };
 
@@ -175,6 +174,7 @@ pub const no_human_approval: HumanApprovalProvenance = .{ .kind = .none, .shell_
 pub const PermissionOutcome = struct {
     decision: types.ToolPermissionDecision = .policy_denied,
     execution_authority: ?ToolExecutionAuthority = null,
+    expected_read_identity: ?*const file_mutation_contract.FileIdentity = null,
     human_approval: HumanApprovalProvenance = no_human_approval,
     denial_reason: ?types.ToolPermissionDenialReason = null,
     requirement: ?PermissionRequirement = null,
@@ -185,13 +185,16 @@ pub const PermissionOutcome = struct {
     auto_review_result: ?auto_classifier.Result = null,
     auto_review_failure: ?auto_classifier.InvalidReason = null,
     /// For an unavailable review: why no decision came, in words for the
-    /// person a prompt asks. Owned by the allocator passed to the permission
-    /// request.
+    /// person a prompt asks. For `review_evidence_incomplete`: optional
+    /// actionable advice returned to the model (never prompts a person).
+    /// Owned by the allocator passed to the permission request.
     review_explanation: ?[]const u8 = null,
     /// The permission name admission judged an MCP tool's call by
     /// (`tool_admission.withMcpPermission`), so a grant the answer keeps
     /// names the same tool. Borrowed from the permission request's allocator.
     mcp_permission: ?types.McpPermission = null,
+    /// Static user-visible warning emitted once when this outcome resolves.
+    warning: ?[]const u8 = null,
 };
 
 pub const PermissionRequirement = enum {
@@ -204,37 +207,33 @@ const DefaultApproval = union(enum) {
     approval_required: command_effect.ApprovalReason,
 };
 
-/// Out of memory is returned: a plan read as a planning failure loses the
-/// plan's reason, such as `unsafe_git`, and an automatic routine command could
-/// then be approved without it.
-pub fn defaultForRunCommand(
-    alloc: std.mem.Allocator,
-    command_ctx: CommandContext,
-    permission_mode: types.PermissionMode,
-) std.mem.Allocator.Error!DefaultApproval {
+/// Out of memory is returned: treating it as a planning failure drops the
+/// plan's refusal reason, such as `unsafe_git`. When `allow_user_git` is true,
+/// local `.user` `.auto` git-only plans are also admitted without shell approval.
+pub fn defaultForRunCommandWithUserGit(alloc: std.mem.Allocator, command_ctx: CommandContext, permission_mode: types.PermissionMode, allow_user_git: bool, checked_cwd: ?*bool) std.mem.Allocator.Error!DefaultApproval {
+    const user_git_only = command_ctx.environment == .user and allow_user_git and permission_mode == .auto and command_ctx.placement == .local;
     const requires_shell_authority = command_ctx.execution_mode == .tty or
         command_ctx.monitor_kind == .scheduled or
         switch (command_ctx.environment) {
-            .user => true,
+            .user => !user_git_only,
             .clean => permission_mode != .auto,
             .legacy, .workspace_clean => false,
         };
     if (requires_shell_authority) {
         return .{ .approval_required = .dynamic_shell };
     }
-    var admission = try command_effect.plan(
-        alloc,
-        command_ctx.command,
-        command_ctx.resolved_cwd,
-        false,
-        command_ctx.target_os,
-    );
+    var admission = try command_effect.planWithCheckedGit(alloc, command_ctx.command, command_ctx.resolved_cwd, checked_cwd, command_ctx.target_os);
     defer admission.deinit(alloc);
 
     return switch (admission) {
-        .direct_read_only => .{ .direct_only = .init(command_ctx) },
+        .direct_read_only => |direct| if (user_git_only and !allStagesGitReadOnly(direct)) .{ .approval_required = .dynamic_shell } else .{ .direct_only = .init(command_ctx) },
         .approval_required => |reason| .{ .approval_required = reason },
     };
+}
+
+fn allStagesGitReadOnly(direct: command_effect.DirectReadOnlyPlan) bool {
+    for (direct.stages) |stage| if (stage.environment_profile != .git_read_only) return false;
+    return direct.stages.len > 0;
 }
 
 test "normalized default emits direct-only only for a direct plan" {
@@ -243,7 +242,7 @@ test "normalized default emits direct-only only for a direct plan" {
         .resolved_cwd = "/workspace",
         .target_os = .macos,
     };
-    const direct = try defaultForRunCommand(std.testing.allocator, direct_ctx, .ask);
+    const direct = try defaultForRunCommandWithUserGit(std.testing.allocator, direct_ctx, .ask, false, null);
     switch (direct) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(direct_ctx)),
         .approval_required => return error.TestExpectedDirectOnly,
@@ -256,7 +255,7 @@ test "normalized default emits direct-only only for a direct plan" {
     };
     try std.testing.expectEqual(
         command_effect.ApprovalReason.filesystem_write,
-        (try defaultForRunCommand(std.testing.allocator, write_ctx, .ask)).approval_required,
+        (try defaultForRunCommandWithUserGit(std.testing.allocator, write_ctx, .ask, false, null)).approval_required,
     );
 }
 
@@ -270,7 +269,7 @@ test "explicit user environment always requires shell authority" {
     for ([_]types.PermissionMode{ .auto, .ask }) |permission_mode| {
         try std.testing.expectEqual(
             command_effect.ApprovalReason.dynamic_shell,
-            (try defaultForRunCommand(std.testing.allocator, user_ctx, permission_mode)).approval_required,
+            (try defaultForRunCommandWithUserGit(std.testing.allocator, user_ctx, permission_mode, false, null)).approval_required,
         );
     }
 }
@@ -282,20 +281,20 @@ test "explicit clean environment is direct only in automatic mode" {
         .target_os = .macos,
         .environment = .{ .clean = "/bin/zsh" },
     };
-    const automatic = try defaultForRunCommand(std.testing.allocator, clean_ctx, .auto);
+    const automatic = try defaultForRunCommandWithUserGit(std.testing.allocator, clean_ctx, .auto, false, null);
     switch (automatic) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(clean_ctx)),
         .approval_required => return error.TestExpectedDirectOnly,
     }
     try std.testing.expectEqual(
         command_effect.ApprovalReason.dynamic_shell,
-        (try defaultForRunCommand(std.testing.allocator, clean_ctx, .ask)).approval_required,
+        (try defaultForRunCommandWithUserGit(std.testing.allocator, clean_ctx, .ask, false, null)).approval_required,
     );
     var write_ctx = clean_ctx;
     write_ctx.command = "touch created.txt";
     try std.testing.expectEqual(
         command_effect.ApprovalReason.filesystem_write,
-        (try defaultForRunCommand(std.testing.allocator, write_ctx, .auto)).approval_required,
+        (try defaultForRunCommandWithUserGit(std.testing.allocator, write_ctx, .auto, false, null)).approval_required,
     );
 }
 
@@ -306,7 +305,7 @@ fn checkCleanPlanAllocationFailures(alloc: std.mem.Allocator) !void {
         .target_os = .macos,
         .environment = .{ .clean = "/bin/zsh" },
     };
-    switch (try defaultForRunCommand(alloc, clean_ctx, .auto)) {
+    switch (try defaultForRunCommandWithUserGit(alloc, clean_ctx, .auto, false, null)) {
         .direct_only => {},
         .approval_required => return error.TestExpectedDirectOnly,
     }
@@ -341,4 +340,26 @@ test "admission fingerprint binds the placement" {
     try std.testing.expect(!media_fingerprint.matches(open));
     try std.testing.expect(!AdmissionFingerprint.init(isolated).matches(media));
     try std.testing.expect(AdmissionFingerprint.init(isolated).matches(named_default));
+}
+
+test "harden auto git routing: user profile default allows only local auto git-only plans when gated" {
+    var user_pwd: CommandContext = .{
+        .command = "pwd",
+        .resolved_cwd = "/workspace",
+        .target_os = .macos,
+        .environment = .{ .user = "/bin/zsh" },
+    };
+    var checked = true;
+    try std.testing.expectEqual(
+        command_effect.ApprovalReason.dynamic_shell,
+        (try defaultForRunCommandWithUserGit(std.testing.allocator, user_pwd, .auto, true, &checked)).approval_required,
+    );
+    try std.testing.expect(!checked);
+
+    user_pwd.command = "git status";
+    user_pwd.placement = .remote;
+    try std.testing.expectEqual(
+        command_effect.ApprovalReason.dynamic_shell,
+        (try defaultForRunCommandWithUserGit(std.testing.allocator, user_pwd, .auto, true, &checked)).approval_required,
+    );
 }

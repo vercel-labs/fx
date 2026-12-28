@@ -219,7 +219,7 @@ pub const LateRest = struct {
 
     /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
     /// hold is never quiet, in any block: a quiet gap never tells that its
-    /// paste ended. A cancel key keeps it live (R2.1).
+    /// paste ended. A cancel key keeps it live (RULES H3).
     /// Nor is a drop after its late end marker: it ends with that marker's
     /// delivery, once the decoder ends the sequence the delivery cut
     /// (`sequenceTimeoutMs`), which may be a kept Esc, not a dropped byte.
@@ -560,12 +560,6 @@ pub const State = struct {
         self.end_match_len = 0;
         self.end_candidate_buffer_len = 0;
         self.end_candidate_overflow_bytes = 0;
-    }
-
-    /// Stops retaining payload bytes while preserving end-marker detection.
-    fn continueDiscarding(self: *State) void {
-        self.owner = .decision_prompt;
-        self.decision_bytes = 0;
     }
 
     /// Clears a capture after its bytes have been handled successfully.
@@ -950,23 +944,6 @@ test "composer overflow survives an ignored suffix" {
     try std.testing.expectEqual(BoundaryState.end_candidate, state.boundary);
     try std.testing.expect(state.overflow_bytes > 0);
     try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 1 } }, state.settleDeliveryEpoch());
-}
-
-test "discarding remainder preserves buffered bytes and end-marker progress" {
-    var state: State = .{};
-    defer state.deinit(std.testing.allocator);
-    state.begin(.composer, std.math.maxInt(usize));
-
-    try state.consumeByte(std.testing.allocator, 'x');
-    try state.consumeByte(std.testing.allocator, 0x1b);
-    state.continueDiscarding();
-    for (paste_end_marker[1..]) |byte| {
-        try state.consumeByte(std.testing.allocator, byte);
-    }
-
-    try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 0 } }, state.settleDeliveryEpoch());
-    try std.testing.expectEqualStrings("x", state.buffer.items);
-    try std.testing.expectEqual(@as(usize, 0), state.decision_bytes);
 }
 
 test "begin handling makes framing inactive and retains captured bytes" {

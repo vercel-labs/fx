@@ -5,8 +5,10 @@ pub const max_live_entries: usize = 64;
 pub const max_tombstones: usize = 32;
 pub const default_yield_time_ms: u32 = 30_000;
 pub const max_yield_time_ms: u32 = 30_000;
+pub const min_captured_run_yield_time_ms: u32 = 10_000;
 pub const default_wait_ceiling_ms: u32 = 5_000;
 pub const max_wait_ceiling_ms: u32 = 300_000;
+pub const min_captured_interact_yield_time_ms: u32 = 30_000;
 
 pub const Backend = enum {
     captured,
@@ -16,12 +18,6 @@ pub const Backend = enum {
 pub const Persistence = enum {
     process,
     session,
-};
-
-pub const TerminalState = enum {
-    completed,
-    stopped,
-    lost,
 };
 
 pub const State = union(enum) {
@@ -40,12 +36,11 @@ pub const State = union(enum) {
     }
 };
 
-pub const Event = union(enum) {
+const Event = union(enum) {
     child_started,
     stop_requested,
     process_terminated: command_contract.CommandStatus,
     output_drained,
-    backend_lost,
 };
 
 pub const CompletionBarrier = struct {
@@ -57,7 +52,7 @@ pub const CompletionBarrier = struct {
         switch (event) {
             .process_terminated => |status| next.status = status,
             .output_drained => next.output_drained = true,
-            .child_started, .stop_requested, .backend_lost => {},
+            .child_started, .stop_requested => {},
         }
         return next;
     }
@@ -68,7 +63,7 @@ pub const CompletionBarrier = struct {
     }
 };
 
-pub const Transition = struct {
+const Transition = struct {
     state: State,
     barrier: CompletionBarrier,
 };
@@ -104,14 +99,13 @@ pub fn transition(
                 .stopping => .stopping,
                 .completed, .stopped, .lost => unreachable,
             },
-            .backend_lost => .lost,
             .process_terminated, .output_drained => state,
         },
         .barrier = next_barrier,
     };
 }
 
-pub const Admission = enum {
+const Admission = enum {
     admit,
     capacity_exhausted,
 };
@@ -120,41 +114,12 @@ pub fn decideAdmission(live_count: usize) Admission {
     return if (live_count < max_live_entries) .admit else .capacity_exhausted;
 }
 
-const Presentation = enum {
-    observe_initially,
-    return_running,
-};
-
-fn initialPresentation(yield_time_ms: u32) Presentation {
-    return if (yield_time_ms == 0) .return_running else .observe_initially;
-}
-
-const CancellationPoint = enum {
-    before_spawn,
-    after_spawn_before_publication,
-    published_wait,
-};
-
-const CancellationDecision = enum {
-    no_process_effect,
-    stop_and_join_unpublished,
-    detach_waiter,
-};
-
-fn cancellationDecision(point: CancellationPoint) CancellationDecision {
-    return switch (point) {
-        .before_spawn => .no_process_effect,
-        .after_spawn_before_publication => .stop_and_join_unpublished,
-        .published_wait => .detach_waiter,
-    };
-}
-
 const OutputRange = struct {
     start: u64,
     end: u64,
 };
 
-pub const Reservation = struct {
+const Reservation = struct {
     waiter_id: u64,
     range: OutputRange,
 };
@@ -197,37 +162,6 @@ pub const DeliveryState = struct {
     }
 };
 
-const Tombstone = struct {
-    terminal_state: TerminalState,
-    status: ?command_contract.CommandStatus,
-    delivered_output_end: u64,
-};
-
-fn toTombstone(
-    state: State,
-    delivery: DeliveryState,
-) error{ NotTerminal, DeliveryPending }!Tombstone {
-    if (delivery.reservation != null) return error.DeliveryPending;
-    return switch (state) {
-        .completed => |status| .{
-            .terminal_state = .completed,
-            .status = status,
-            .delivered_output_end = delivery.committed,
-        },
-        .stopped => |status| .{
-            .terminal_state = .stopped,
-            .status = status,
-            .delivered_output_end = delivery.committed,
-        },
-        .lost => .{
-            .terminal_state = .lost,
-            .status = null,
-            .delivered_output_end = delivery.committed,
-        },
-        .starting, .running, .stopping => error.NotTerminal,
-    };
-}
-
 test "completion requires process status and output drain in either order" {
     const status = command_contract.CommandStatus{ .exit_code = 0 };
     var first = transition(.running, .{}, .{ .process_terminated = status });
@@ -254,7 +188,7 @@ test "stop is idempotent and terminal states absorb later effects" {
     try std.testing.expect(!current.state.isTerminal());
     current = transition(current.state, current.barrier, .output_drained);
     try std.testing.expect(current.state.isTerminal());
-    const absorbed = transition(current.state, current.barrier, .backend_lost);
+    const absorbed = transition(current.state, current.barrier, .child_started);
     try std.testing.expectEqual(current.state, absorbed.state);
 }
 
@@ -262,8 +196,6 @@ test "capacity and zero yield decisions happen before effects" {
     try std.testing.expectEqual(@as(usize, 64), max_live_entries);
     try std.testing.expectEqual(Admission.admit, decideAdmission(max_live_entries - 1));
     try std.testing.expectEqual(Admission.capacity_exhausted, decideAdmission(max_live_entries));
-    try std.testing.expectEqual(Presentation.return_running, initialPresentation(0));
-    try std.testing.expectEqual(Presentation.observe_initially, initialPresentation(1));
 }
 
 test "managed execution defaults preserve ordinary and interactive observation windows" {
@@ -281,38 +213,4 @@ test "delivery reservation prevents duplicate output and cancellation does not c
     try std.testing.expectEqual(OutputRange{ .start = 3, .end = 9 }, replayed.reservation.?.range);
     const committed = try replayed.commit(12);
     try std.testing.expectEqual(@as(u64, 9), committed.committed);
-}
-
-test "cancellation distinguishes unpublished work from observation" {
-    try std.testing.expectEqual(
-        CancellationDecision.no_process_effect,
-        cancellationDecision(.before_spawn),
-    );
-    try std.testing.expectEqual(
-        CancellationDecision.stop_and_join_unpublished,
-        cancellationDecision(.after_spawn_before_publication),
-    );
-    try std.testing.expectEqual(
-        CancellationDecision.detach_waiter,
-        cancellationDecision(.published_wait),
-    );
-}
-
-test "tombstones contain terminal facts without authority" {
-    const tombstone = try toTombstone(
-        .{ .completed = .{ .exit_code = 0 } },
-        .{ .committed = 17 },
-    );
-    try std.testing.expectEqual(TerminalState.completed, tombstone.terminal_state);
-    try std.testing.expectEqual(@as(u64, 17), tombstone.delivered_output_end);
-    try std.testing.expectError(
-        error.DeliveryPending,
-        toTombstone(
-            .{ .completed = .{ .exit_code = 0 } },
-            .{ .reservation = .{
-                .waiter_id = 1,
-                .range = .{ .start = 0, .end = 1 },
-            } },
-        ),
-    );
 }

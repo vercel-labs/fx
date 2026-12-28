@@ -11,7 +11,17 @@ pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[
 const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
 const tmux_interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[?2004h\x1b[?7l";
 const bracketed_paste_enable_sequence = "\x1b[?2004h";
+pub const paste_events_enable_sequence = "\x1b[?5522h";
 pub const paste_events_disable_sequence = "\x1b[?5522l";
+const paste_events_mode_query_sequence = "\x1b[?5522$p";
+pub const paste_events_disable_with_fence_sequence =
+    paste_events_disable_sequence ++ paste_events_mode_query_sequence ++ theme_response_fence_query;
+
+/// Frame-attached DEC mode 5522 / DA1 decision-fence transition so paste-event
+/// suppression and the CPR drain fence commit atomically with the frame that
+/// shows or hides a decision/auth surface (`disable`/`fence_only` before
+/// painted cells; `enable` after painted cells, RULES A4, RULES S1).
+pub const PasteEventsTransition = enum { none, disable, enable, fence_only };
 const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";
 pub const theme_notification_disable_sequence = "\x1b[?2031l";
@@ -34,7 +44,10 @@ pub fn themeColorsResetSequence(foreground: bool, background: bool) []const u8 {
     if (background) return background_reset_sequence;
     return "";
 }
+const alternate_screen_enter_sequence = "\x1b[?1049h";
 pub const alternate_screen_leave_sequence = "\x1b[?1049l";
+const kitty_keyboard_push_sequence = "\x1b[>1u";
+const kitty_keyboard_pop_sequence = "\x1b[<u";
 
 /// Sets the terminal's default text color with OSC 10, or returns it to the
 /// terminal's own with OSC 110 when `rgb` is null.
@@ -51,22 +64,41 @@ pub fn writeBackground(writer: *std.Io.Writer, rgb: ?shared_theme.Rgb) std.Io.Wr
 }
 pub const alternate_mouse_tracking_leave_sequence = "\x1b[?1000l\x1b[?1006l";
 
-pub fn alternateScreenLeaveSequence(mouse_tracking_active: bool) []const u8 {
+pub fn alternateScreenEnterSequence(kitty_keyboard_active: bool) []const u8 {
+    return if (kitty_keyboard_active)
+        alternate_screen_enter_sequence ++ kitty_keyboard_push_sequence
+    else
+        alternate_screen_enter_sequence;
+}
+
+pub fn alternateScreenLeaveSequence(
+    mouse_tracking_active: bool,
+    kitty_keyboard_active: bool,
+) []const u8 {
     return if (mouse_tracking_active)
-        alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence
+        if (kitty_keyboard_active)
+            alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence
+        else
+            alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence
+    else if (kitty_keyboard_active)
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence
     else
         alternate_screen_leave_sequence;
 }
 
-pub fn alternateScreenFrameRestoreSequence(mouse_tracking_active: bool) []const u8 {
+pub fn alternateScreenFrameRestoreSequence(
+    mouse_tracking_active: bool,
+    kitty_keyboard_active: bool,
+) []const u8 {
     return if (mouse_tracking_active)
-        alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
+        if (kitty_keyboard_active)
+            alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
+        else
+            alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
+    else if (kitty_keyboard_active)
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
     else
         alternate_screen_leave_sequence ++ "\x1b[?25l";
-}
-
-fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
-    return interactiveModeEnableSequenceWithPasteEvents(tmux, true);
 }
 
 pub fn interactiveModeEnableSequenceWithPasteEvents(tmux: ?[]const u8, paste_events_enabled: bool) []const u8 {
@@ -99,37 +131,36 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
 pub const too_large_message = "fx needs a smaller terminal: " ++ contracts.grid_limits_text ++ ".\n";
 
 pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
-    if (rows <= footer_rows) return error.TerminalTooSmall;
+    if (rows == 0 or cols == 0) return error.UnableToReadTerminalSize;
     // Each grid fx builds has the terminal's size. The frame's layout and its
     // loops also reach one past the last row or column: at 65,535 rows a
-    // launch overflows first in `frame_layout.rectFromTopHeight`. The 5-row
-    // minimum and the cell limit keep the TUI's columns far below the side
-    // limit; `fx ask` has no row minimum, so at 1 to 4 rows only that limit
-    // refuses 65,535 columns.
+    // launch overflows first in `frame_layout.rectFromTopHeight`. Both the TUI
+    // and `fx ask` start at any height down to 1 row, so at 1 to 4 rows the
+    // side limit is what refuses 65,535 columns.
     if (!contracts.gridSizeFits(cols, rows)) return error.TerminalTooLarge;
 
-    const content_bottom = rows - footer_rows;
+    // Below `footer_rows + 1` rows the layout still gives the frame solver a
+    // valid 1-based geometry; the solver draws only what fits (composer first)
+    // and restores the full view when the terminal grows.
+    const content_bottom = if (rows > footer_rows) rows - footer_rows else 1;
     // The footer's rows sit where a 4-row footer has them, but never above
-    // the footer's top row, and with no footer they are the last row. `fx
-    // ask` has no footer and no row minimum, so at 1 or 2 rows a row 3 above
-    // the last would be above row 1. The side limit keeps `rows + 1` in a
-    // `u16`.
-    const footer_top = @min(content_bottom + 1, rows);
+    // the footer's top row, and with no footer they are the last row. At 1 to
+    // 3 rows a row 3 above the last would be above row 1. The side limit keeps
+    // `rows + 1` in a `u16`.
+    const footer_top = if (rows > footer_rows) @min(content_bottom + 1, rows) else 1;
     return .{
         .rows = rows,
         .cols = cols,
         .content_bottom = content_bottom,
         .divider_top_row = @max(rows -| 3, footer_top),
         .input_row = @max(rows -| 2, footer_top),
-        .divider_bottom_row = @max(rows -| 1, footer_top),
-        .hint_row = rows,
     };
 }
 
 /// A size fx cannot read or draw. A live resize to one keeps the last layout
 /// and holds frames until a size fits (`resize_runtime.handleInvalidResize`).
 pub fn isInvalidLayoutError(err: anyerror) bool {
-    return err == error.UnableToReadTerminalSize or err == error.TerminalTooSmall or err == error.TerminalTooLarge;
+    return err == error.UnableToReadTerminalSize or err == error.TerminalTooLarge;
 }
 
 pub fn moveCursorSequence(buf: []u8, row: u16, col: u16) ![]const u8 {
@@ -155,9 +186,21 @@ test "layoutFromSize derives shared native and WASM terminal geometry" {
     try std.testing.expectEqual(@as(u16, 20), layout.content_bottom);
     try std.testing.expectEqual(@as(u16, 21), layout.divider_top_row);
     try std.testing.expectEqual(@as(u16, 22), layout.input_row);
-    try std.testing.expectEqual(@as(u16, 23), layout.divider_bottom_row);
-    try std.testing.expectEqual(@as(u16, 24), layout.hint_row);
-    try std.testing.expectError(error.TerminalTooSmall, layoutFromSize(4, 80, 4));
+}
+
+test "layoutFromSize accepts 1 to 4 row heights for the TUI footer and keeps rows in bounds" {
+    for ([_]u16{ 1, 2, 3, 4 }) |rows| {
+        for ([_]u16{ 1, 2, 80 }) |cols| {
+            const layout = try layoutFromSize(rows, cols, 4);
+            try std.testing.expectEqual(rows, layout.rows);
+            try std.testing.expectEqual(cols, layout.cols);
+            try std.testing.expectEqual(@as(u16, 1), layout.content_bottom);
+            try std.testing.expect(layout.divider_top_row >= 1 and layout.divider_top_row <= rows);
+            try std.testing.expect(layout.input_row >= 1 and layout.input_row <= rows);
+        }
+    }
+    try std.testing.expectError(error.UnableToReadTerminalSize, layoutFromSize(0, 80, 4));
+    try std.testing.expectError(error.UnableToReadTerminalSize, layoutFromSize(4, 0, 4));
 }
 
 test "layoutFromSize refuses a size fx's grids cannot hold, and takes the largest that fits" {
@@ -193,8 +236,6 @@ test "layoutFromSize keeps the footer's rows inside a terminal of 1 to 3 rows" {
             try std.testing.expectEqual(rows, layout.content_bottom);
             try std.testing.expectEqual(rows, layout.divider_top_row);
             try std.testing.expectEqual(rows, layout.input_row);
-            try std.testing.expectEqual(rows, layout.divider_bottom_row);
-            try std.testing.expectEqual(rows, layout.hint_row);
         }
     }
     // A footer of fewer than 4 rows holds all of its rows.
@@ -202,23 +243,36 @@ test "layoutFromSize keeps the footer's rows inside a terminal of 1 to 3 rows" {
     try std.testing.expectEqual(@as(u16, 1), one.content_bottom);
     try std.testing.expectEqual(@as(u16, 2), one.divider_top_row);
     try std.testing.expectEqual(@as(u16, 2), one.input_row);
-    try std.testing.expectEqual(@as(u16, 2), one.divider_bottom_row);
     const two = try layoutFromSize(5, 80, 2);
     try std.testing.expectEqual(@as(u16, 3), two.content_bottom);
     try std.testing.expectEqual(@as(u16, 4), two.divider_top_row);
     try std.testing.expectEqual(@as(u16, 4), two.input_row);
-    try std.testing.expectEqual(@as(u16, 4), two.divider_bottom_row);
-    try std.testing.expectEqual(@as(u16, 5), two.hint_row);
 }
 
-test "alternate screen leave sequence includes active mouse modes exactly once" {
+test "alternate screen enter and leave sequences manage mouse and kitty keyboard modes" {
+    try std.testing.expectEqualStrings(
+        alternate_screen_enter_sequence,
+        alternateScreenEnterSequence(false),
+    );
+    try std.testing.expectEqualStrings(
+        alternate_screen_enter_sequence ++ kitty_keyboard_push_sequence,
+        alternateScreenEnterSequence(true),
+    );
     try std.testing.expectEqualStrings(
         alternate_screen_leave_sequence,
-        alternateScreenLeaveSequence(false),
+        alternateScreenLeaveSequence(false, false),
+    );
+    try std.testing.expectEqualStrings(
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence,
+        alternateScreenLeaveSequence(false, true),
     );
     try std.testing.expectEqualStrings(
         alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence,
-        alternateScreenLeaveSequence(true),
+        alternateScreenLeaveSequence(true, false),
+    );
+    try std.testing.expectEqualStrings(
+        alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence,
+        alternateScreenLeaveSequence(true, true),
     );
 }
 
@@ -252,27 +306,35 @@ test "foreground sets the terminal's default text color or returns it" {
 test "alternate screen frame restore leaves the cursor hidden for repaint" {
     try std.testing.expectEqualStrings(
         alternate_screen_leave_sequence ++ "\x1b[?25l",
-        alternateScreenFrameRestoreSequence(false),
+        alternateScreenFrameRestoreSequence(false, false),
+    );
+    try std.testing.expectEqualStrings(
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l",
+        alternateScreenFrameRestoreSequence(false, true),
     );
     try std.testing.expectEqualStrings(
         alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l",
-        alternateScreenFrameRestoreSequence(true),
+        alternateScreenFrameRestoreSequence(true, false),
+    );
+    try std.testing.expectEqualStrings(
+        alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l",
+        alternateScreenFrameRestoreSequence(true, true),
     );
 }
 
 test "interactive mode preserves direct terminal keyboard protocols" {
     try std.testing.expectEqualStrings(
         interactive_mode_enable_sequence,
-        interactiveModeEnableSequence(null),
+        interactiveModeEnableSequenceWithPasteEvents(null, true),
     );
-    try std.testing.expect(std.mem.find(u8, interactiveModeEnableSequence(null), "\x1b[?5522h") != null);
+    try std.testing.expect(std.mem.find(u8, interactiveModeEnableSequenceWithPasteEvents(null, true), "\x1b[?5522h") != null);
     try std.testing.expect(
         std.mem.find(u8, interactiveModeEnableSequenceWithPasteEvents(null, false), "\x1b[?5522h") == null,
     );
 }
 
 test "interactive mode leaves kitty keyboard negotiation to tmux" {
-    const sequence = interactiveModeEnableSequence("");
+    const sequence = interactiveModeEnableSequenceWithPasteEvents("", true);
 
     try std.testing.expectEqualStrings(
         "\x1b[>4;2m\x1b[?2004h\x1b[?7l",
@@ -293,7 +355,7 @@ test "bracketed paste re-arm includes paste events only outside tmux when enable
 
 test "interactive mode leaves native terminal scrollback enabled" {
     for ([_]?[]const u8{ null, "" }) |tmux| {
-        const sequence = interactiveModeEnableSequence(tmux);
+        const sequence = interactiveModeEnableSequenceWithPasteEvents(tmux, true);
         try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?1000h") == null);
         try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?1002h") == null);
         try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?1006h") == null);

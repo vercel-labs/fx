@@ -3,6 +3,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const helpers = @import("upgrade_helpers.zig");
 const update_target = @import("update_target.zig");
 
@@ -127,7 +128,7 @@ pub const RestartWait = enum {
     releasing,
 };
 
-const restart_wait_label = "restart pending · ctrl+g to cancel";
+const restart_wait_label = "Restart pending · ctrl+g to cancel";
 
 pub const AutoUpgrade = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.idle)),
@@ -275,16 +276,16 @@ pub const AutoUpgrade = struct {
 
     pub fn statusLabel(self: *AutoUpgrade, buf: []u8) []const u8 {
         if (self.restart == .waiting) return restart_wait_label;
-        if (self.restart == .when_idle) return "update ready · restarts when idle · ctrl+g to cancel";
+        if (self.restart == .when_idle) return "Update ready · restarts when idle · ctrl+g to cancel";
         const state = self.getState();
         switch (state) {
             .downloading => {
                 var ver_buf: [32]u8 = undefined;
                 const ver = self.getLatestVersion(&ver_buf);
-                return fmt_rt.bufPrint(buf, "updating to {s}...", .{ver}) catch "";
+                return fmt_rt.bufPrint(buf, "Updating to {s}...", .{ver}) catch "";
             },
-            .ready => return "update ready: ctrl+g to reload",
-            .failed => return "update failed",
+            .ready => return "Update ready: ctrl+g to reload",
+            .failed => return "Update failed",
             else => return "",
         }
     }
@@ -360,7 +361,13 @@ pub const AutoUpgrade = struct {
     ) void {
         const cdn_base = helpers.resolveCdnBase();
         if (helpers.cancelRequested(&self.should_stop)) return;
-        var target = helpers.fetchTarget(alloc, self.selected_channel, cdn_base, self.transferControl()) catch return;
+        // Run steady-state update checks in a short-lived owned subprocess while
+        // the current binary is still on disk, so DNS/TLS/keychain pages are
+        // reclaimed by the OS on exit instead of growing idle RSS (`RULES.md` D7, RULES A7).
+        var target = (if (!staged.installed and !@import("builtin").is_test)
+            helpers.fetchTargetInSubprocess(alloc, self.selected_channel, self.transferControl())
+        else
+            helpers.fetchTarget(alloc, self.selected_channel, cdn_base, self.transferControl())) catch return;
         defer target.deinit(alloc);
 
         if (!target.shouldInstall(staged.baseline(current))) return;
@@ -390,7 +397,7 @@ pub const AutoUpgrade = struct {
     }
 
     /// Whether a failed install is worth showing: a cancel the person made ends
-    /// the update without a failure to show (RULES.md R2.4).
+    /// the update without a failure to show (RULES.md D6).
     fn failureToShow(err: anyerror) bool {
         return err != error.Cancelled;
     }
@@ -531,19 +538,19 @@ test "download sweep removes only stale upgrade directories" {
 
 test "process-exit stop waits out an install already under way" {
     var au = AutoUpgrade{};
-    var install_started = std.atomic.Value(bool).init(false);
+    var install_started: std.Io.Event = .unset;
     var install_done = std.atomic.Value(bool).init(false);
     const installer = try std.Thread.spawn(.{}, struct {
-        fn run(self: *AutoUpgrade, started: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) void {
+        fn run(self: *AutoUpgrade, started: *std.Io.Event, done: *std.atomic.Value(bool)) void {
             self.install_mutex.lockUncancelable(io_mod.getIo());
-            started.store(true, .release);
+            started.set(io_mod.getIo());
             io_mod.sleep(50 * std.time.ns_per_ms);
             done.store(true, .release);
             self.install_mutex.unlock(io_mod.getIo());
         }
     }.run, .{ &au, &install_started, &install_done });
     defer installer.join();
-    while (!install_started.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+    try std.testing.expect(testing_event.setInTime(&install_started));
     au.stopForProcessExit();
     try std.testing.expect(install_done.load(.acquire));
 }
@@ -660,19 +667,19 @@ test "stop joins a finished upgrade thread" {
 
 test "stop detaches instead of blocking on a stuck upgrade thread" {
     var au = AutoUpgrade{};
-    var blocker = std.atomic.Value(bool).init(false);
+    var blocker: std.Io.Event = .unset;
     const t = try std.Thread.spawn(.{}, struct {
-        fn run(block: *std.atomic.Value(bool)) void {
+        fn run(block: *std.Io.Event) void {
             // Never reports stopped; simulates a thread wedged in a network
             // read. The blocker keeps it alive until the test process moves on.
-            while (!block.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+            block.waitUncancelable(io_mod.getIo());
         }
     }.run, .{&blocker});
     au.thread = t;
     const started_ms = io_mod.milliTimestamp();
     au.stop();
     const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    blocker.store(true, .release);
+    blocker.set(io_mod.getIo());
     t.join();
     try std.testing.expect(elapsed_ms >= stop_join_budget_ms);
     try std.testing.expect(elapsed_ms < stop_join_budget_ms * 4);
@@ -700,7 +707,7 @@ test "statusLabel downloading shows ellipsis" {
     au.setState(.downloading);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("updating to 0.3.0...", label);
+    try std.testing.expectEqualStrings("Updating to 0.3.0...", label);
 }
 
 test "statusLabel ready explains ctrl+g reload" {
@@ -708,7 +715,7 @@ test "statusLabel ready explains ctrl+g reload" {
     au.setState(.ready);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("update ready: ctrl+g to reload", label);
+    try std.testing.expectEqualStrings("Update ready: ctrl+g to reload", label);
 }
 
 test "setLatestVersion stores normalized version" {
@@ -763,9 +770,9 @@ test "a waiting restart says how to cancel it" {
     var au = AutoUpgrade{};
     var buf: [64]u8 = undefined;
     au.restart = .waiting;
-    try std.testing.expectEqualStrings("restart pending · ctrl+g to cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("Restart pending · ctrl+g to cancel", au.statusLabel(&buf));
     au.restart = .none;
-    try std.testing.expect(!std.mem.eql(u8, "restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
+    try std.testing.expect(!std.mem.eql(u8, "Restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
 }
 
 test "statusLabel waiting returns empty" {
@@ -781,7 +788,7 @@ test "a restart a prompt put off until idle says so, and an exit before it drops
     var buf: [64]u8 = undefined;
     try au.requestRelaunch("/tmp/fx-upgraded");
     au.restart = .when_idle;
-    try std.testing.expectEqualStrings("update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("Update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
     try std.testing.expect(au.takeRelaunchRequest() == null);
 }
 
@@ -804,7 +811,7 @@ test "statusLabel failed shows update failed" {
     au.setState(.failed);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("update failed", label);
+    try std.testing.expectEqualStrings("Update failed", label);
 }
 
 test "footer statuses for downloading, ready and failed all say update" {
@@ -814,7 +821,7 @@ test "footer statuses for downloading, ready and failed all say update" {
     for ([_]State{ .downloading, .ready, .failed }) |state| {
         au.setState(state);
         const label = au.statusLabel(&buf);
-        try std.testing.expect(std.mem.find(u8, label, "updat") != null);
+        try std.testing.expect(std.mem.find(u8, label, "Updat") != null);
     }
 }
 

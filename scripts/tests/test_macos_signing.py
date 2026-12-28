@@ -42,7 +42,7 @@ PGSO_LINUX_WORKFLOW_PATH = (
 PGSO_LINUX_X86_64_WORKFLOW_PATH = (
     REPO_ROOT / ".github" / "workflows" / "pgso-linux-x86_64.yml"
 )
-DEV_RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
+DEV_RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dev.yml"
 PGSO_SETUP_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
 SIGNING_IDENTITY = "Developer ID Application: Vercel, Inc (JW6Y669B67)"
 TEST_CDHASH = "0123456789abcdef0123456789abcdef01234567"
@@ -1008,9 +1008,10 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         dev_release = DEV_RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
 
         self.assertIn("build-macos-x86_64:", release)
-        self.assertIn("sign-macos:", release)
-        # One job holds the signing secrets, so one approval signs both.
-        self.assertEqual(1, release.count("environment: apple-signing"))
+        self.assertIn("sign-macos-x86_64:", release)
+        self.assertIn("sign-macos-arm64:", release)
+        # Only the two parallel macOS signing jobs hold the signing secrets.
+        self.assertEqual(2, release.count("environment: apple-signing"))
         intel_build = workflow_job(release, "build-macos-x86_64")
         self.assertNotIn("environment:", intel_build)
         self.assertNotIn("secrets.APPLE_", intel_build)
@@ -1022,20 +1023,34 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"',
             release,
         )
-        arm64_caller = workflow_job(release, "hosted-macos-arm64")
+        arm64_caller = workflow_job(release, "build-macos-arm64")
         assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
         self.assertNotIn("package_release", arm64_caller)
-        sign_release = workflow_job(release, "sign-macos")
-        self.assertTrue(has_line(sign_release, "needs: [check-version, build-macos-arm64, build-macos-x86_64, package-linux]"))
-        self.assertTrue(has_line(sign_release, "environment: apple-signing"))
+        sign_x64 = workflow_job(release, "sign-macos-x86_64")
+        sign_arm64 = workflow_job(release, "sign-macos-arm64")
+        self.assertTrue(has_line(sign_x64, "needs: [check-version, build-macos-x86_64]"))
+        self.assertTrue(has_line(sign_x64, "environment: apple-signing"))
         self.assertIn(
             'scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"',
-            sign_release,
+            sign_x64,
         )
+        self.assertTrue(
+            has_line(
+                sign_arm64,
+                "needs: [check-version, build-macos-arm64, build-macos-arm64-fast]",
+            )
+        )
+        self.assertTrue(has_line(sign_arm64, "environment: apple-signing"))
+        sign_release = sign_arm64
         self.assertIn(
-            "needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]",
+            "needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release]",
             release,
         )
+        for fast_job in ("build-linux-aarch64-fast", "build-linux-x86_64-fast", "build-macos-arm64-fast"):
+            fast_body = workflow_job(release, fast_job)
+            self.assertNotIn("environment:", fast_body)
+            for secret_name in SECRET_NAMES:
+                self.assertNotIn(secret_name, fast_body)
         workflow_call = trigger_blocks(pgso)["workflow_call"]
         aggregate = workflow_job(pgso, "aggregate")
         self.assertIn(
@@ -1050,12 +1065,13 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
             sign_release,
         )
-        for order in SIGN_RELEASE_ORDERS:
-            self.assertTrue(in_code_order(sign_release, order), order)
+        self.assertTrue(in_code_order(sign_arm64, SIGN_RELEASE_ORDERS[0]), SIGN_RELEASE_ORDERS[0])
+        self.assertTrue(in_code_order(sign_x64, SIGN_RELEASE_ORDERS[1]), SIGN_RELEASE_ORDERS[1])
         for secret_name in SECRET_NAMES:
             secret_reference = f"${{{{ secrets.{secret_name} }}}}"
             self.assertIn(secret_reference, release)
-            self.assertIn(secret_reference, sign_release)
+            self.assertIn(secret_reference, sign_arm64)
+            self.assertIn(secret_reference, sign_x64)
             self.assertNotIn(secret_name, workflow_call)
             self.assertNotIn(secret_name, aggregate)
             self.assertNotIn(secret_name, pgso)
@@ -1072,9 +1088,39 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         action = REPO_ROOT / ".github" / "actions" / "setup-pgso"
         self.assertEqual(action / "action.yml", local_uses_file(action))
 
-    def test_pgso_release_chain_pins_every_external_action(self) -> None:
+    @staticmethod
+    def _parse_uses_value(line: str) -> str | None:
+        """Return the scalar value of a YAML `uses:` line, ignoring comments, or None."""
+        match = re.match(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]+(.*)$", line)
+        if match is None:
+            return None
+        raw = match.group(1).strip()
+        if not raw or raw.startswith("#"):
+            return None
+        if raw[0] in ("'", '"'):
+            end = raw.find(raw[0], 1)
+            if end == -1:
+                return raw
+            after = raw[end + 1 :]
+            if after and re.match(r"[ \t]+#", after) is None:
+                return raw
+            return raw[1:end]
+        return re.split(r"[ \t]+#", raw, maxsplit=1)[0].rstrip()
+
+    @classmethod
+    def _collect_workflow_uses(
+        cls,
+        entry_path: pathlib.Path,
+        root: pathlib.Path = REPO_ROOT,
+    ) -> tuple[set[pathlib.Path], list[str], list[tuple[pathlib.Path, int, str, str]]]:
+        """Walk local `./` workflows and actions reachable from `entry_path`.
+
+        Returns `(checked, mutable_references, external_references)`, reporting
+        every external `uses:` entry not pinned to a 40-lowercase-hex commit SHA.
+        """
         mutable_references: list[str] = []
-        pending = [RELEASE_WORKFLOW_PATH]
+        external_references: list[tuple[pathlib.Path, int, str, str]] = []
+        pending = [entry_path]
         checked: set[pathlib.Path] = set()
         while pending:
             path = pending.pop()
@@ -1085,17 +1131,23 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                 path.read_text(encoding="utf-8").splitlines(),
                 start=1,
             ):
-                local = re.search(r"uses:\s+\./(\S+)", line)
-                if local:
-                    target = REPO_ROOT / local.group(1)
-                    pending.append(local_uses_file(target))
+                value = cls._parse_uses_value(line)
+                if value is None:
                     continue
-                match = re.search(r"uses:\s+([^\s@]+)@([^\s#]+)", line)
-                if match and not re.fullmatch(r"[0-9a-f]{40}", match.group(2)):
+                if value.startswith("./") and re.fullmatch(r"\./\S+", value):
+                    pending.append(local_uses_file(root / value[2:]))
+                    continue
+                action, sep, ref = value.partition("@")
+                if sep:
+                    external_references.append((path, line_number, action, ref))
+                if re.fullmatch(r"[^\s@'\"#]+@[0-9a-f]{40}", value) is None:
                     mutable_references.append(
-                        f"{path.relative_to(REPO_ROOT)}:{line_number}: {line.strip()}"
+                        f"{path.relative_to(root)}:{line_number}: {line.strip()}"
                     )
+        return checked, mutable_references, external_references
 
+    def test_pgso_release_chain_pins_every_external_action(self) -> None:
+        checked, mutable_references, _ = self._collect_workflow_uses(RELEASE_WORKFLOW_PATH)
         for path in (
             PGSO_WORKFLOW_PATH,
             PGSO_LINUX_WORKFLOW_PATH,
@@ -1104,6 +1156,122 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(path, checked)
         self.assertEqual([], mutable_references)
+
+    def test_publish_libfx_chain_pins_every_external_action(self) -> None:
+        checked, mutable_references, external_references = self._collect_workflow_uses(
+            PUBLISH_LIBFX_WORKFLOW_PATH
+        )
+        for action_name in ("setup-zig", "setup-llvm", "save-zig-cache"):
+            self.assertIn(
+                REPO_ROOT / ".github" / "actions" / action_name / "action.yml",
+                checked,
+            )
+        self.assertEqual([], mutable_references)
+
+        publish_bun_refs = {
+            ref
+            for path, _, action, ref in external_references
+            if path == PUBLISH_LIBFX_WORKFLOW_PATH and action == "oven-sh/setup-bun"
+        }
+        _, _, pgso_external_references = self._collect_workflow_uses(PGSO_SETUP_ACTION_PATH)
+        pgso_bun_refs = {
+            ref for _, _, action, ref in pgso_external_references if action == "oven-sh/setup-bun"
+        }
+        self.assertEqual(1, len(pgso_bun_refs))
+        pgso_bun_sha = next(iter(pgso_bun_refs))
+        self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{40}", pgso_bun_sha))
+        self.assertEqual({pgso_bun_sha}, publish_bun_refs)
+
+    def test_workflow_uses_pin_checker_accepts_only_40_hex_shas(self) -> None:
+        import random
+
+        rng = random.Random(20261227)
+        lower_hex = "0123456789abcdef"
+        upper_hex = "ABCDEF"
+        non_hex = "ghijklmnopqrstuvwxyz"
+        prefixes = ("    ", "      - ", "        ", "      -   ")
+        comments = ("", " # v2", "   # pinned", "\t# note")
+
+        def rand_hex(length: int) -> str:
+            return "".join(rng.choice(lower_hex) for _ in range(length))
+
+        def rand_action() -> str:
+            parts = rng.choice((2, 2, 3))
+            names = [f"seg{rng.randrange(1000)}" for _ in range(parts)]
+            return "/".join(names)
+
+        def wrap(text: str) -> str:
+            quote = rng.choice(("", "'", '"'))
+            return f"{quote}{text}{quote}" if quote else text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            workflow = root / ".github" / "workflows" / "ci.yml"
+            local_action = root / ".github" / "actions" / "helper" / "action.yml"
+            local_workflow = root / ".github" / "workflows" / "sub.yaml"
+            workflow.parent.mkdir(parents=True)
+            local_action.parent.mkdir(parents=True)
+
+            for trial in range(50):
+                local_action_pinned = (trial % 2) == 0
+                local_ref = rand_hex(40) if local_action_pinned else f"v{rng.randint(1, 9)}"
+                local_action_line = f"      - uses: {wrap(f'{rand_action()}@{local_ref}')}"
+                local_action.write_text(f"{local_action_line}\n", encoding="utf-8")
+                local_workflow.write_text(
+                    f"        uses: {rand_action()}@{rand_hex(40)} # ok\n"
+                    f"        # uses: {rand_action()}@v1\n",
+                    encoding="utf-8",
+                )
+
+                lines: list[str] = [
+                    f"        uses: {wrap('./.github/actions/helper')}{rng.choice(comments)}",
+                    f"    uses: ./.github/workflows/sub.yaml{rng.choice(comments)}",
+                ]
+                expected_mutable: list[str] = []
+                if not local_action_pinned:
+                    expected_mutable.append(
+                        f".github/actions/helper/action.yml:1: {local_action_line.strip()}"
+                    )
+
+                # Valid pinned references and ignored comment lines.
+                for _ in range(4):
+                    valid_value = f"{rand_action()}@{rand_hex(40)}"
+                    lines.append(
+                        f"{rng.choice(prefixes)}uses: {wrap(valid_value)}{rng.choice(comments)}"
+                    )
+                    lines.append(f"        # uses: {wrap(f'{rand_action()}@v{rng.randint(1, 9)}')}")
+
+                # Invalid references of every class must be reported.
+                sha = rand_hex(40)
+                pos = rng.randrange(40)
+                upper_sha = sha[:pos] + rng.choice(upper_hex) + sha[pos + 1 :]
+                bad_char_sha = sha[:pos] + rng.choice(non_hex) + sha[pos + 1 :]
+                invalid_raws = [
+                    wrap(f"{rand_action()}@v{rng.randint(1, 9)}"),
+                    wrap(f"{rand_action()}@main"),
+                    wrap(f"{rand_action()}@{rand_hex(rng.choice((7, 39)))}"),
+                    wrap(f"{rand_action()}@{rand_hex(rng.choice((41, 64)))}"),
+                    wrap(f"{rand_action()}@{upper_sha}"),
+                    wrap(f"{rand_action()}@{bad_char_sha}"),
+                    f"{rand_action()}@{sha} extra",
+                    f"{rand_action()}@{sha}#nospace",
+                    f'"{rand_action()}@{sha}" extra',
+                    f"'{rand_action()}@{sha}'#nospace",
+                    f'"{rand_action()}@{sha}',
+                    f"'{rand_action()}@{sha}\"",
+                    wrap(rand_action()),
+                    wrap(f"{rand_action()}@"),
+                    wrap(f"{rand_action()}@{sha}@{sha}"),
+                ]
+                for raw in invalid_raws:
+                    line = f"{rng.choice(prefixes)}uses: {raw}"
+                    lines.append(line)
+                    expected_mutable.append(f".github/workflows/ci.yml:{len(lines)}: {line.strip()}")
+
+                workflow.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                checked, mutable, _ = self._collect_workflow_uses(workflow, root=root)
+                self.assertEqual({workflow, local_action, local_workflow}, checked)
+                self.assertEqual(sorted(expected_mutable), sorted(mutable))
 
 
 class LinuxReleaseWorkflowTests(unittest.TestCase):
@@ -1118,7 +1286,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
 
         for job, workflow_path in (
             ("build-linux-aarch64", PGSO_LINUX_WORKFLOW_PATH),
-            ("hosted-linux-x86_64", PGSO_LINUX_X86_64_WORKFLOW_PATH),
+            ("build-linux-x86_64", PGSO_LINUX_X86_64_WORKFLOW_PATH),
         ):
             with self.subTest(job=job):
                 caller = self.release_job(job)
@@ -1135,7 +1303,10 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 )
 
         package = self.release_job("package-linux")
-        self.assertIn("needs: [check-version, build-linux-aarch64, build-linux-x86_64]", package)
+        self.assertIn(
+            "needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-linux-aarch64-fast, build-linux-x86_64-fast]",
+            package,
+        )
         self.assertIn("runs-on: ${{ matrix.runner }}", package)
         for name, runner, arch, build in (
             ("linux-aarch64", "ubuntu-24.04-arm", "aarch64", "build-linux-aarch64"),
@@ -1146,7 +1317,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                     f"          - name: {name}\n"
                     f"            runner: {runner}\n"
                     f"            arch: {arch}\n"
-                    f"            artifact-id: ${{{{ needs.{build}.outputs.artifact-id }}}}\n",
+                    f"            artifact-id: ${{{{ needs.{build}.outputs.artifact-id || needs.{build}-fast.outputs.artifact-id }}}}\n",
                     package,
                 )
         self.assertIn('test "$(uname -m)" = "$ARCH"', package)
@@ -1170,9 +1341,10 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
                 logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
                 self.assertTrue(has_line(logs, "if: always()"))
-                self.assertIn("path: ${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
+                self.assertIn("${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
+                self.assertIn("${{ runner.temp }}/fx-pgso-unit-tests/manifest.json\n", logs)
                 self.assertNotIn("id: upload", logs)
-                self.assertIn("needs: [unit-tests, candidate, behavior, measure]", aggregate)
+                self.assertIn("needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]", aggregate)
 
     def test_release_rejects_a_candidate_that_is_not_the_qualified_binary(self) -> None:
         package = self.release_job("package-linux")
@@ -1211,7 +1383,8 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         self.build = workflow_job(self.release, "build-macos-x86_64")
-        self.sign = workflow_job(self.release, "sign-macos")
+        self.sign = workflow_job(self.release, "sign-macos-x86_64")
+        self.sign_arm64 = workflow_job(self.release, "sign-macos-arm64")
         self.verify = workflow_job(self.release, "verify-macos-x86_64")
 
     def test_builds_on_linux_with_the_release_flags(self) -> None:
@@ -1272,10 +1445,10 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
 
     def test_the_signed_archive_runs_on_an_intel_mac_before_release(self) -> None:
         self.assertTrue(has_line(self.verify, "runs-on: macos-15-intel", "    "))
-        self.assertTrue(has_line(self.verify, "needs: [check-version, sign-macos]", "    "))
+        self.assertTrue(has_line(self.verify, "needs: [check-version, sign-macos-x86_64]", "    "))
         self.assertTrue(has_line(
             self.verify,
-            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.sign-macos.result != 'skipped' }}",
+            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.sign-macos-x86_64.result == 'success' }}",
             "    ",
         ))
         self.assertIn('run: test "$(uname -m)" = x86_64', self.verify)
@@ -1288,7 +1461,34 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(verify, f"{binary} help"))
         download = workflow_step(self.verify, "      - name: Download the Intel release artifact\n")
         self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
-        self.assertIn("    needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]\n", self.release)
+        self.assertIn("    needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release]\n", self.release)
+
+    def test_the_notarized_arm64_candidate_is_verified_on_every_release(self) -> None:
+        sign_arm64 = workflow_job(self.release, "sign-macos-arm64")
+        verify_cand = workflow_step(sign_arm64, "      - name: Verify notarized arm64 candidate\n")
+        # Candidate notarization verification runs on every release, not only validate_only.
+        self.assertNotIn("if:", verify_cand)
+        self.assertNotIn("continue-on-error", verify_cand)
+        self.assertTrue(has_line(verify_cand, 'binary="$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'))
+        self.assertTrue(has_line(verify_cand, 'codesign --verify --strict --check-notarization -R=notarized "$binary"'))
+        self.assertTrue(has_line(verify_cand, '"$binary" --version'))
+        self.assertTrue(has_line(verify_cand, '"$binary" help'))
+        self.assertTrue(
+            in_code_order(
+                sign_arm64,
+                (
+                    "      - name: Sign and notarize stable release candidate\n",
+                    "      - name: Verify notarized arm64 candidate\n",
+                    "      - name: Package stable release candidate\n",
+                ),
+            )
+        )
+        verify_ctrl = workflow_step(sign_arm64, "      - name: Verify notarized arm64 signing control\n")
+        self.assertTrue(
+            has_line(verify_ctrl, "if: github.event_name == 'workflow_dispatch' && inputs.validate_only", "        ")
+        )
+        self.assertTrue(has_line(verify_ctrl, 'binary="$RUNNER_TEMP/fx-signing-control/fx"'))
+        self.assertTrue(has_line(verify_ctrl, 'codesign --verify --strict --check-notarization -R=notarized "$binary"'))
 
     def test_the_unpack_step_refuses_an_archive_that_is_not_the_one_named(self) -> None:
         unpack = workflow_step(self.verify, "      - name: Unpack the archive it names\n")
@@ -1341,16 +1541,15 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
                 self.assertNotIn("if:", step)
                 self.assertNotIn("continue-on-error", step)
 
-    def test_the_intel_archive_is_signed_before_the_arm64_candidate_is_read(self) -> None:
-        # A Release run whose arm64 candidate did not qualify, as v0.0.20's
-        # did, still signs, uploads, and verifies the Intel archive for a
-        # release published by hand with sign-macos-arm64-from-run.yml.
+    def test_the_intel_archive_is_signed_in_parallel_without_waiting_on_arm64(self) -> None:
+        # Intel signs, uploads, and verifies independently of the arm64 PGSO
+        # build, so it finishes in parallel and remains available even if arm64
+        # fails to qualify.
+        self.assertTrue(has_line(self.sign, "needs: [check-version, build-macos-x86_64]", "    "))
         self.assertTrue(has_line(
             self.sign,
             "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && "
-            "needs.build-macos-x86_64.result == 'success' && (needs.check-version.outputs.external == 'false' || "
-            "(needs.check-version.outputs.external == 'true' && github.run_attempt == '1' && "
-            "needs.build-macos-arm64.result == 'success' && needs.package-linux.result == 'success')) }}",
+            "needs.build-macos-x86_64.result == 'success' }}",
             "    ",
         ))
         order = [
@@ -1359,17 +1558,16 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
             "      - name: Sign and notarize the Intel binary\n",
             "      - name: Package the Intel release binary\n",
             "      - name: Upload the Intel release artifact\n",
-            "      - name: Stop when the arm64 candidate did not qualify\n",
+        ]
+        positions = [step_index(self.sign, name) for name in order]
+        self.assertEqual(sorted(positions), positions)
+        arm64_order = [
             "      - name: Download eligible candidate\n",
             "      - name: Confirm release eligibility\n",
             "      - name: Sign and notarize stable release candidate\n",
         ]
-        positions = [step_index(self.sign, name) for name in order]
-        self.assertEqual(sorted(positions), positions)
-        stop = workflow_step(self.sign, "      - name: Stop when the arm64 candidate did not qualify\n")
-        self.assertTrue(has_line(stop, "if: needs.build-macos-arm64.result != 'success'"))
-        self.assertTrue(has_line(stop, "exit 1"))
-        self.assertNotIn("continue-on-error", stop)
+        arm64_positions = [step_index(self.sign_arm64, name) for name in arm64_order]
+        self.assertEqual(sorted(arm64_positions), arm64_positions)
 
     def test_the_intel_archive_is_packaged_as_before(self) -> None:
         package = workflow_step(self.sign, "      - name: Package the Intel release binary\n")
@@ -1414,7 +1612,7 @@ def signs_only_after_hash(job: str) -> bool:
     """Whether the job signs only after its hash check: the signing step's
     whole `run:` line comes after the hash step, and no other line before the
     hash step names the signing script, in any form, such as a second sign
-    step in a `run: |` block. A comment line is not a use (R7.4)."""
+    step in a `run: |` block. A comment line is not a use (RULES M2)."""
     hash_at = step_index(job, SIGN_FROM_RUN_HASH_STEP)
     return hash_at < sign_from_run_signs(job) and first_code_line(job, "sign-and-notarize-macos.sh", 0, hash_at) == -1
 GOOD_RUN_FIELDS = (
@@ -1467,7 +1665,7 @@ def in_code_order(job: str, marks: tuple[str, ...]) -> bool:
     whole name line (`      - name: ...\n`) is read with step_start, and
     any other mark at the first line that names it and is not a comment, in
     any form, so a comment left where a command was cannot stand in for it,
-    and a second real use of it still counts (R7.4). A missing mark of
+    and a second real use of it still counts (RULES M2). A missing mark of
     either kind is False."""
     positions = []
     for mark in marks:
@@ -1506,8 +1704,8 @@ class RawReadDecoyTests(unittest.TestCase):
         for workflow, job, name_line in (
             (release, "check-version", "      - name: Check if release needed\n"),
             (release, "package-linux", "      - name: Confirm the candidate is the qualified binary\n"),
-            (release, "sign-macos", "      - name: Confirm the Intel binary is the one the build made\n"),
-            (release, "sign-macos", "      - name: Sign and notarize stable release candidate\n"),
+            (release, "sign-macos-x86_64", "      - name: Confirm the Intel binary is the one the build made\n"),
+            (release, "sign-macos-arm64", "      - name: Sign and notarize stable release candidate\n"),
             (publish, "publish", LIBFX_PUBLISH_STEP_NAME),
             (sign_from_run, "sign-macos-arm64", SIGN_FROM_RUN_GUARD_STEP),
             (sign_from_run, "sign-macos-arm64", SIGN_FROM_RUN_HASH_STEP),
@@ -1536,11 +1734,12 @@ class RawReadDecoyTests(unittest.TestCase):
 
     def test_a_comment_left_where_a_command_was_is_not_the_command(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
-        sign_release = workflow_job(release, "sign-macos")
+        sign_arm64 = workflow_job(release, "sign-macos-arm64")
+        sign_x64 = workflow_job(release, "sign-macos-x86_64")
         package = workflow_job(release, "package-linux")
         for job, order, mark in (
-            (sign_release, SIGN_RELEASE_ORDERS[0], SIGN_RELEASE_ORDERS[0][0]),
-            (sign_release, SIGN_RELEASE_ORDERS[1], SIGN_RELEASE_ORDERS[1][1]),
+            (sign_arm64, SIGN_RELEASE_ORDERS[0], SIGN_RELEASE_ORDERS[0][0]),
+            (sign_x64, SIGN_RELEASE_ORDERS[1], SIGN_RELEASE_ORDERS[1][1]),
             (package, PACKAGE_LINUX_ORDER, PACKAGE_LINUX_ORDER[0]),
         ):
             with self.subTest(mark=mark):
@@ -1560,7 +1759,15 @@ class ReleaseWorkflowStructureTests(unittest.TestCase):
         "needs.check-version.outputs.publish == 'true'"
         " && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)"
     )
-    RELEASE_NEEDS = ["check-version", "package-linux", "build-macos-arm64", "sign-macos", "verify-macos-x86_64"]
+    RELEASE_NEEDS = [
+        "check-version",
+        "build-macos-x86_64",
+        "package-linux",
+        "sign-macos-x86_64",
+        "sign-macos-arm64",
+        "verify-macos-x86_64",
+        "verify-release",
+    ]
 
     def setUp(self) -> None:
         self.workflow = read_workflow(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -1607,7 +1814,7 @@ class ReleaseWorkflowStructureTests(unittest.TestCase):
 class SignFromRunWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
-        self.release_job = workflow_job(release, "sign-macos")
+        self.release_job = workflow_job(release, "sign-macos-arm64")
         self.workflow = SIGN_FROM_RUN_WORKFLOW_PATH.read_text(encoding="utf-8")
         self.job = workflow_job(self.workflow, "sign-macos-arm64")
 
@@ -1806,6 +2013,39 @@ class SignFromRunWorkflowTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertFalse(line.startswith('"${binary_path}"'), line)
                 self.assertFalse(line.startswith("${binary_path}"), line)
+
+    def test_mac_signing_refuses_changed_bytes_or_wrong_architecture(self) -> None:
+        jobs = read_workflow(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))["jobs"]
+        steps = jobs["sign-macos-arm64"]["steps"]
+        names = [step.get("name") for step in steps]
+        index = names.index("Verify the arm64 bytes before signing")
+        self.assertLess(names.index("Download eligible candidate"), index)
+        self.assertLess(index, names.index("Sign and notarize stable release candidate"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            directory = root / "fx-pgso-aggregate"
+            binary = directory / "candidate/fx"
+            binary.parent.mkdir(parents=True)
+            expected = hashlib.sha256(b"verified").hexdigest()
+            manifest = {"evidence": {"artifacts": {"candidate": {"sha256": expected}}}}
+            (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            tool = root / "xcrun"
+            tool.write_text('#!/bin/sh\ntest "$1" = lipo && test "$2" = -archs && echo "$ARCH"\n', encoding="utf-8")
+            tool.chmod(0o700)
+            for content, arch, valid in (
+                (b"verified", "arm64", True),
+                (b"changed", "arm64", False),
+                (b"verified", "x86_64", False),
+            ):
+                with self.subTest(content=content, arch=arch):
+                    binary.write_bytes(content)
+                    env = dict(RUNNER_TEMP=tmp, ARCH=arch, PATH=tmp + os.pathsep + os.environ["PATH"])
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", steps[index]["run"]],
+                        env=env,
+                        capture_output=True,
+                    )
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
 
 
 if __name__ == "__main__":

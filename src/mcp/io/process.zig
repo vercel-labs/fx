@@ -1315,17 +1315,8 @@ test "a stop signals the server's whole process group, so its children stop too"
     try p.stop();
     try expectState(&p, .stopped);
     try testing.expect(p.conn.term_sent);
-    for (0..100) |_| {
-        std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => {
-                child_alive = false;
-                return;
-            },
-            else => return err,
-        };
-        try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);
-    }
-    return error.ChildStillRunning;
+    try waitProcessGone(child);
+    child_alive = false;
 }
 
 test "the helper hears each server group that starts and each one that is reaped, in order" {
@@ -1399,12 +1390,16 @@ test "deinit kills the server's whole process group, so its children stop too" {
     deinited = true;
     var child_alive = true;
     defer if (child_alive) std.posix.kill(child, .KILL) catch {};
+    try waitProcessGone(child);
+    child_alive = false;
+}
+
+/// Waits until process `child` is gone (signal 0 returns `ProcessNotFound`).
+/// Kept sleep: polling an unrelated grandchild's exit has no waitable event.
+fn waitProcessGone(child: std.posix.pid_t) !void {
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => {
-                child_alive = false;
-                return;
-            },
+            error.ProcessNotFound => return,
             else => return err,
         };
         try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);

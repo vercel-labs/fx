@@ -67,7 +67,6 @@ const e2e_client_secret_env = "FX_TEST_GOOGLE_CLIENT_SECRET";
 
 const SignInOptions = struct {
     force_consent: bool = false,
-    login_hint: ?[]const u8 = null,
 };
 
 pub const RefreshMode = union(enum) {
@@ -92,7 +91,6 @@ pub const Access = struct {
 const DisconnectResult = struct {
     local_deleted: bool,
     remote_revoked: bool,
-    refresh_token_found: bool,
     retry_kept: bool = false,
 };
 
@@ -724,7 +722,7 @@ fn appendFormFields(writer: *std.Io.Writer, fields: []const [2][]const u8) !void
 /// A form body that holds the authorization code, the code verifier, the
 /// client secret, or a token. It grows as it is written, so it is written
 /// through `secret.Wiping`: each block the growth gives back is wiped first
-/// (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
+/// (RULES S3, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
 const SecretFormBody = struct {
     alloc: Allocator,
     bytes: []u8,
@@ -831,7 +829,7 @@ fn parseCodeExchangeResponse(
     dpop_nonce: ?[]u8,
     now_s: i64,
 ) !CodeExchangeResult {
-    // The parse holds the tokens, so every block it gives back is wiped (R4.8).
+    // The parse holds the tokens, so every block it gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
@@ -855,7 +853,9 @@ fn parseCodeExchangeResponse(
     var claims = try validateIdTokenClaims(alloc, id_token.string, expected_client_id, expected_nonce, now_s);
     errdefer claims.deinit(alloc);
 
-    const access_token = try dupeRequiredString(alloc, obj, "access_token");
+    const access_token_val = obj.get("access_token") orelse return error.InvalidGoogleOAuthResponse;
+    if (access_token_val != .string or !oauth.isValidBearerToken(access_token_val.string)) return error.InvalidGoogleOAuthResponse;
+    const access_token = try alloc.dupe(u8, access_token_val.string);
     errdefer secret.zeroAndFree(alloc, access_token);
     const refresh_token = dupeRequiredString(alloc, obj, "refresh_token") catch
         return error.GoogleRefreshTokenMissing;
@@ -1187,7 +1187,7 @@ fn optionalPositiveInt(obj: std.json.ObjectMap, key: []const u8) !?i64 {
 }
 
 fn parseRefreshResponse(alloc: Allocator, bytes: []const u8) !RefreshResponseData {
-    // The parse holds the tokens, so every block it gives back is wiped (R4.8).
+    // The parse holds the tokens, so every block it gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
@@ -1197,7 +1197,9 @@ fn parseRefreshResponse(alloc: Allocator, bytes: []const u8) !RefreshResponseDat
 
     try validateBearerTokenType(obj, false);
 
-    const access_token = try dupeRequiredString(alloc, obj, "access_token");
+    const access_token_val = obj.get("access_token") orelse return error.InvalidGoogleOAuthResponse;
+    if (access_token_val != .string or !oauth.isValidBearerToken(access_token_val.string)) return error.InvalidGoogleOAuthResponse;
+    const access_token = try alloc.dupe(u8, access_token_val.string);
     errdefer secret.zeroAndFree(alloc, access_token);
 
     const refresh_token = if (obj.get("refresh_token")) |val| blk: {
@@ -1328,13 +1330,11 @@ pub fn disconnectAccount(
     if (!local.local_deleted) return .{
         .local_deleted = false,
         .remote_revoked = false,
-        .refresh_token_found = false,
     };
 
     const token = local.refresh_token orelse return .{
         .local_deleted = true,
         .remote_revoked = false,
-        .refresh_token_found = false,
     };
 
     var retry_kept = false;
@@ -1351,7 +1351,6 @@ pub fn disconnectAccount(
     return .{
         .local_deleted = true,
         .remote_revoked = remote_revoked,
-        .refresh_token_found = true,
         .retry_kept = retry_kept,
     };
 }
@@ -1409,7 +1408,7 @@ fn effectiveHttpStatus(resp: oauth_transport.Response) u16 {
 
 fn parseErrorCodeAlloc(alloc: Allocator, body: []const u8) ?[]u8 {
     // A refused reply can quote the token it refused, so every block the
-    // parse gives back is wiped (R4.8).
+    // parse gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return null;
     defer parsed.deinit();
@@ -1496,9 +1495,6 @@ fn buildBrowserAuthorizationUrl(
     }
     if (options.force_consent) {
         try form.append(&out.writer, "prompt", "consent");
-        if (options.login_hint) |hint| {
-            try form.append(&out.writer, "login_hint", hint);
-        }
     }
     return out.toOwnedSlice();
 }
@@ -1879,7 +1875,8 @@ fn saveTestAccount(alloc: Allocator, sub: []const u8, access_token: []const u8, 
     const encoded_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
     defer secret.zeroAndFree(alloc, encoded_key);
 
-    var mutation = try google_session.beginMutation(alloc);
+    const never_cancel: std.atomic.Value(bool) = .init(false);
+    var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
     defer mutation.deinit(alloc);
     var record = if (mutation.record) |*existing| try existing.clone(alloc) else google_session.Record{};
     defer record.deinit(alloc);
@@ -1971,7 +1968,6 @@ test "Google authorize URL includes required PKCE, state, and nonce fields and o
     try testing.expect(std.mem.find(u8, first_url, "state=state-xyz") != null);
     try testing.expect(std.mem.find(u8, first_url, "nonce=nonce-999") != null);
     try testing.expect(std.mem.find(u8, first_url, "prompt=") == null);
-    try testing.expect(std.mem.find(u8, first_url, "login_hint=") == null);
 
     const retry_url = try buildBrowserAuthorizationUrl(
         alloc,
@@ -1990,7 +1986,7 @@ test "Google authorize URL includes required PKCE, state, and nonce fields and o
     try testing.expectEqualStrings("consent", retry_prompt);
 }
 
-test "Google consent retry authorization URL separates prompt=consent, nonce, and login_hint query params" {
+test "Google consent retry authorization URL separates prompt=consent and nonce query params" {
     const alloc = testing.allocator;
     const retry_url = try buildBrowserAuthorizationUrl(
         alloc,
@@ -2000,7 +1996,7 @@ test "Google consent retry authorization URL separates prompt=consent, nonce, an
         "challenge-abc",
         "state-xyz",
         "nonce-999",
-        .{ .force_consent = true, .login_hint = "user@example.com" },
+        .{ .force_consent = true },
     );
     defer alloc.free(retry_url);
 
@@ -2014,10 +2010,6 @@ test "Google consent retry authorization URL separates prompt=consent, nonce, an
     const prompt = try oauth.queryValueAlloc(alloc, query, "prompt");
     defer alloc.free(prompt);
     try testing.expectEqualStrings("consent", prompt);
-
-    const login_hint = try oauth.queryValueAlloc(alloc, query, "login_hint");
-    defer alloc.free(login_hint);
-    try testing.expectEqualStrings("user@example.com", login_hint);
 }
 
 test "Google callback rejects state mismatch and cancels neutrally on access_denied while keeping saved accounts" {
@@ -2128,7 +2120,8 @@ test "cancel while saveSignIn waits on google-auth.lock leaves no saved login" {
 
     // Another fx holds google-auth.lock, so the sign-in's save waits for it.
     // It lets go before `runtime.deinit` awaits the worker on every way out.
-    var other_fx = try google_session.beginMutation(alloc);
+    const never_cancel: std.atomic.Value(bool) = .init(false);
+    var other_fx = try google_session.beginCancellableMutation(alloc, &never_cancel);
     var other_fx_holds = true;
     defer if (other_fx_holds) other_fx.deinit(alloc);
     var save_waits: std.Io.Event = .unset;
@@ -2806,7 +2799,8 @@ test "a load that holds no account yet uses, and refreshes when due, only the ac
     };
     for (cases) |case| {
         {
-            var mutation = try google_session.beginMutation(alloc);
+            const never_cancel: std.atomic.Value(bool) = .init(false);
+            var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
             defer mutation.deinit(alloc);
             var record = google_session.Record{};
             defer record.deinit(alloc);
@@ -3145,6 +3139,209 @@ test "with no Google account active a load refreshes no account: a held account 
     try testing.expect((try loadAccess(alloc, transport.provider(), .stored, null)) == null);
     try testing.expectEqual(@as(usize, 0), transport.calls);
     try testing.expect(!(try sourceExists(alloc)));
+}
+
+test "savedWithoutActive skips keychain load when presence is missing and still loads when present or unavailable" {
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var fake: google_session.FakeGoogleKeychain = .{ .alloc = alloc };
+    defer fake.deinit();
+    fake.install();
+    defer google_session.FakeGoogleKeychain.uninstall();
+
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+
+    // Active account: presence is `.present`, load runs and reports false.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    const calls_active = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expectEqual(calls_active + 1, fake.load_calls);
+
+    // Inactive saved account after signing out the active one: load runs and reports true.
+    try testing.expect(try signOutOnDevice(alloc, null));
+    const calls_inactive = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+    try testing.expect(savedWithoutActive(alloc));
+    try testing.expectEqual(calls_inactive + 1, fake.load_calls);
+
+    // Unavailable presence must still fall through to load rather than skipping it.
+    fake.load_err = error.KeychainReadFailed;
+    const calls_unavailable = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, google_session.presence());
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expectEqual(calls_unavailable + 1, fake.load_calls);
+
+    // Removing the last saved account returns presence to `.missing` and stops loading again
+    // even when the profile directory already exists.
+    fake.load_err = null;
+    try testing.expect(try signOutOnDevice(alloc, "sub-A"));
+    const calls_empty = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expectEqual(calls_empty, fake.load_calls);
+}
+
+test "sourceExists skips keychain load when presence is missing and still loads when present or unavailable" {
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var fake: google_session.FakeGoogleKeychain = .{ .alloc = alloc };
+    defer fake.deinit();
+    fake.install();
+    defer google_session.FakeGoogleKeychain.uninstall();
+
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(!(try sourceExists(alloc)));
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+
+    // Active account: presence is `.present`, load runs and reports true.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    const calls_active = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+    try testing.expect(try sourceExists(alloc));
+    try testing.expectEqual(calls_active + 1, fake.load_calls);
+
+    // Inactive saved account after signing out the active one: load runs and reports false.
+    try testing.expect(try signOutOnDevice(alloc, null));
+    const calls_inactive = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+    try testing.expect(!(try sourceExists(alloc)));
+    try testing.expectEqual(calls_inactive + 1, fake.load_calls);
+
+    // Unavailable presence must still fall through to load and surface its error.
+    fake.load_err = error.KeychainReadFailed;
+    const calls_unavailable = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, google_session.presence());
+    try testing.expectError(error.KeychainReadFailed, sourceExists(alloc));
+    try testing.expectEqual(calls_unavailable + 1, fake.load_calls);
+
+    // Removing the last saved account returns presence to `.missing` and stops loading again.
+    fake.load_err = null;
+    try testing.expect(try signOutOnDevice(alloc, "sub-A"));
+    const calls_empty = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(!(try sourceExists(alloc)));
+    try testing.expectEqual(calls_empty, fake.load_calls);
+}
+
+test "activeEmailInto, loadAccess, signOutOnDevice, and disconnectLocally skip missing keychain load" {
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var fake: google_session.FakeGoogleKeychain = .{ .alloc = alloc };
+    defer fake.deinit();
+    fake.install();
+    defer google_session.FakeGoogleKeychain.uninstall();
+
+    var transport = ErrorTransport(error.ConnectionRefused){};
+    var email_buf: [128]u8 = undefined;
+
+    // Missing presence: none of the entry points invoke Keychain load or create `.fx`.
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(activeEmailInto(alloc, &email_buf) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .stored, null)) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .if_needed, null)) == null);
+    try testing.expect(!(try signOutOnDevice(alloc, null)));
+    const missing_local = try disconnectLocally(alloc, null);
+    try testing.expect(!missing_local.local_deleted);
+    try testing.expect(missing_local.refresh_token == null);
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+    if (home.tmp.dir.openDir(testing.io, ".fx", .{})) |opened| {
+        var dir = opened;
+        dir.close(testing.io);
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.FileNotFound, err);
+    }
+
+    // Present: each entry point invokes Keychain load.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+
+    var calls = fake.load_calls;
+    try testing.expectEqualStrings("user@example.com", activeEmailInto(alloc, &email_buf).?);
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    {
+        var access = (try loadAccess(alloc, transport.provider(), .stored, null)) orelse return error.TestExpectedAccess;
+        defer access.deinit(alloc);
+        try testing.expectEqualStrings("ya29.B", access.access_token);
+    }
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    {
+        var access = (try loadAccess(alloc, transport.provider(), .if_needed, null)) orelse return error.TestExpectedAccess;
+        defer access.deinit(alloc);
+        try testing.expectEqualStrings("ya29.B", access.access_token);
+    }
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expect(!(try signOutOnDevice(alloc, "sub-missing")));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    // Unavailable: each entry point still falls through to Keychain load, and fallible ones propagate errors.
+    fake.load_err = error.KeychainReadFailed;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, google_session.presence());
+
+    calls = fake.load_calls;
+    try testing.expect(activeEmailInto(alloc, &email_buf) == null);
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expectError(error.KeychainReadFailed, loadAccess(alloc, transport.provider(), .stored, null));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expectError(error.KeychainReadFailed, loadAccess(alloc, transport.provider(), .if_needed, null));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expectError(error.KeychainReadFailed, signOutOnDevice(alloc, null));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expectError(error.KeychainReadFailed, disconnectLocally(alloc, null));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    // Remove both accounts and confirm missing presence skips Keychain load again.
+    fake.load_err = null;
+    calls = fake.load_calls;
+    try testing.expect(try signOutOnDevice(alloc, null));
+    try testing.expect(fake.load_calls > calls);
+
+    calls = fake.load_calls;
+    const local = try disconnectLocally(alloc, "sub-A");
+    defer if (local.refresh_token) |rt| {
+        if (local.kept != null) pending_revocation.forget(alloc, .google, rt);
+        secret.zeroAndFree(alloc, rt);
+    };
+    try testing.expect(local.local_deleted);
+    try testing.expect(fake.load_calls > calls);
+
+    const calls_empty = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(activeEmailInto(alloc, &email_buf) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .stored, null)) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .if_needed, null)) == null);
+    try testing.expect(!(try signOutOnDevice(alloc, null)));
+    const empty_local = try disconnectLocally(alloc, null);
+    try testing.expect(!empty_local.local_deleted);
+    try testing.expect(empty_local.refresh_token == null);
+    try testing.expectEqual(calls_empty, fake.load_calls);
+    try testing.expectEqual(@as(usize, 0), transport.calls);
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {
@@ -3561,4 +3758,14 @@ test "writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
     const stdout_at = try StdoutAt.point(pty.slave);
     defer stdout_at.restore();
     try testing.expectError(error.TerminalHungUp, writeStdout("hello\n"));
+}
+
+test "Google OAuth refresh rejects CRLF and whitespace-only access tokens" {
+    for ([_][]const u8{
+        "{\"access_token\":\"ya29.ok\\r\\nEvil: 1\"}",
+        "{\"access_token\":\"   \"}",
+        "{\"access_token\":\"ya29.ok\\nEvil: 1\"}",
+    }) |body| {
+        try testing.expectError(error.InvalidGoogleOAuthResponse, parseRefreshResponse(testing.allocator, body));
+    }
 }

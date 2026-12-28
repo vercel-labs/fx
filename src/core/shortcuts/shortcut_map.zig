@@ -13,12 +13,12 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
 /// The one chord type. Config reads and writes chords only through shortcuts.zig.
-pub const Chord = key_chord.Chord;
+const Chord = key_chord.Chord;
 
 /// A key fx keeps for itself, with the reason, from the chord module's table.
-pub const Reserved = key_chord.Reserved;
+const Reserved = key_chord.Reserved;
 
-pub const max_model_bytes: usize = durable_model.max_bytes;
+const max_model_bytes: usize = durable_model.max_bytes;
 
 /// Longest chord text a shortcut key may hold, in bytes. This map owns the
 /// limit; the settings store reads it from here.
@@ -43,7 +43,6 @@ pub const ParseError = error{
     UnknownChord,
     DuplicateChord,
     InvalidAction,
-    UnknownAction,
     UnknownField,
     MissingField,
     InvalidProvider,
@@ -117,7 +116,7 @@ pub const max_reason_bytes: usize = 256;
 
 /// Says whether a fx command line may be bound to a key. The caller supplies the
 /// rule: the command router and its registry live outside this folder.
-pub const CommandRule = *const fn (command: []const u8) bool;
+const CommandRule = *const fn (command: []const u8) bool;
 
 /// Where a rejected `shortcuts` value went wrong. Slices borrow from the
 /// parsed JSON, so a caller copies them before that JSON is freed. `reserved`

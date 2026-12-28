@@ -1,4 +1,4 @@
-"""Checks that .github/workflows/ci.yml runs every command that
+"""Checks that .github/workflows/pr.yml runs every command that
 scripts/ci_check_inventory.json pins, once, in a job its required checks need,
 on the same events, and that each kind of silent drop is caught."""
 
@@ -40,7 +40,7 @@ def insert_step(text: str, job: str, step: str) -> str:
 
 
 def replace_once(text: str, old: str, new: str) -> str:
-    """`text` with its one `old` replaced, so a plant whose pattern ci.yml
+    """`text` with its one `old` replaced, so a plant whose pattern pr.yml
     no longer has fails instead of planting nothing."""
     if text.count(old) != 1:
         raise AssertionError(f"{text.count(old)} matches for {old!r}")
@@ -69,12 +69,18 @@ class InventoryTests(unittest.TestCase):
         self.assertGreater(runs, 100)
         self.assertEqual(runs, len(pinned()["steps"]))
 
-    def test_only_the_live_acp_suite_and_informational_steps_are_outside_every_required_check(self) -> None:
+    def test_only_informational_steps_are_outside_every_required_check(self) -> None:
         outside = [step for step in pinned()["steps"] if not step["required_by"]]
-        self.assertEqual({"e2e_acp_live"}, {step["job"] for step in outside if step["job"] != "sdk-package-guards"})
-        # A step that may fail without failing its job checks nothing.
-        informational = [(step["job"], step["step"]) for step in outside if step["job"] != "e2e_acp_live"]
-        self.assertEqual([("sdk-package-guards", "Report code size per area")], informational)
+        informational = [(step["job"], step["step"]) for step in outside]
+        self.assertEqual(
+            [
+                ("sdk-package-guards", "Report code size per area"),
+                ("binary-size", "Estimate the PGSO size"),
+                ("binary-size", "Attribute Linux size growth"),
+                ("tsan", "Run the unit tests"),
+            ],
+            informational,
+        )
 
     def test_a_step_that_may_continue_on_error_counts_for_no_required_check(self) -> None:
         for step in pinned()["steps"]:
@@ -93,65 +99,74 @@ class PlantedBugTests(unittest.TestCase):
 
     def test_a_deleted_step_is_caught(self) -> None:
         broken, _ = cut_step(workflow(), "Model-check request recovery")
-        self.assert_caught(broken, "checks-recovery-model: Model-check request recovery no longer runs")
+        self.assert_caught(broken, "tla-recovery-model: Model-check request recovery no longer runs")
 
     def test_a_step_moved_to_a_job_no_required_check_needs_is_caught(self) -> None:
         text, step = cut_step(workflow(), "Check CLI shape")
-        broken = insert_step(text, "e2e_acp_live", step)
-        self.assert_caught(broken, "checks: Check CLI shape changed its job, job_if, required_by, now e2e_acp_live: Check CLI shape required by []")
+        unneeded = "\n  unneeded:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n"
+        broken = insert_step(text + unneeded, "unneeded", step)
+        self.assert_caught(broken, "static: Check CLI shape changed its job, job_if, required_by, now unneeded: Check CLI shape required by []")
 
     def test_an_if_that_skips_a_step_on_push_is_caught(self) -> None:
         broken = add_step_line(workflow(), "Check fx for deprecated Zig declarations", "        if: ${{ github.event_name != 'push' }}\n")
-        self.assert_caught(broken, "checks: Check fx for deprecated Zig declarations changed its if")
+        self.assert_caught(broken, "deprecated: Check fx for deprecated Zig declarations changed its if")
 
     def test_an_if_on_the_job_is_caught(self) -> None:
-        broken = replace_once(workflow(), "  checks:\n    name: Checks and script tests\n", "  checks:\n    name: Checks and script tests\n    if: ${{ github.event_name != 'push' }}\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its job_if")
+        broken = replace_once(
+            workflow(),
+            "  static:\n    name: Static checks\n    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'\n",
+            "  static:\n    name: Static checks\n    if: ${{ github.event_name != 'push' }}\n",
+        )
+        self.assert_caught(broken, "static: Check CLI shape changed its job_if")
 
-    def test_a_job_dropped_from_build_and_test_is_caught(self) -> None:
-        broken = replace_once(replace_once(workflow(), " checks-models,", ""), "length == 24 and", "length == 23 and")
-        self.assert_caught(broken, "checks-models: Walk the compaction row's number along its model changed its required_by")
+    def test_a_job_dropped_from_ci_is_caught(self) -> None:
+        broken = replace_once(workflow(), "      - tla-compaction-progress\n", "")
+        self.assert_caught(broken, "tla-compaction-progress: Walk the compaction row's number along its model changed its required_by")
 
     def test_a_weakened_command_is_caught(self) -> None:
         line = "        run: python3 -m scripts.check_cli_shape\n"
         broken = replace_once(workflow(), line, line.rstrip("\n") + " || true\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its run")
+        self.assert_caught(broken, "static: Check CLI shape changed its run")
 
     def test_a_step_that_runs_twice_is_caught(self) -> None:
         text = workflow()
         _, step = cut_step(text, "Check CLI shape")
-        broken = insert_step(text, "checks", step)
-        self.assert_caught(broken, "checks: Check CLI shape is listed 1 times and runs 2 times, not once")
+        broken = insert_step(text, "static", step)
+        self.assert_caught(broken, "static: Check CLI shape is listed 1 times and runs 2 times, not once")
 
     def test_a_dropped_event_is_caught(self) -> None:
         broken = replace_once(workflow(), "\n  merge_group:\n", "\n")
-        self.assert_caught(broken, "ci.yml runs on ['pull_request', 'push', 'workflow_call', 'workflow_dispatch']")
+        self.assert_caught(broken, "runs on ['pull_request', 'push']")
 
     def test_continue_on_error_on_a_step_is_caught(self) -> None:
         broken = add_step_line(workflow(), "Check CLI shape", "        continue-on-error: true\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its continue_on_error, required_by, now checks: Check CLI shape required by []")
+        self.assert_caught(broken, "static: Check CLI shape changed its continue_on_error, required_by, now static: Check CLI shape required by []")
 
     def test_continue_on_error_on_a_job_is_caught(self) -> None:
-        broken = replace_once(workflow(), "  checks:\n    name: Checks and script tests\n", "  checks:\n    name: Checks and script tests\n    continue-on-error: true\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its job_continue_on_error, required_by, now checks: Check CLI shape required by []")
+        broken = replace_once(workflow(), "  static:\n    name: Static checks\n", "  static:\n    name: Static checks\n    continue-on-error: true\n")
+        self.assert_caught(broken, "static: Check CLI shape changed its job_continue_on_error, required_by, now static: Check CLI shape required by []")
 
     def test_continue_on_error_as_an_expression_is_caught(self) -> None:
         broken = add_step_line(workflow(), "Check CLI shape", "        continue-on-error: ${{ github.event_name == 'push' }}\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its continue_on_error, required_by")
+        self.assert_caught(broken, "static: Check CLI shape changed its continue_on_error, required_by")
 
     def test_a_changed_working_directory_is_caught(self) -> None:
-        broken = replace_once(workflow(), "      - name: Run deterministic E2E shard\n        working-directory: tests/e2e\n", "      - name: Run deterministic E2E shard\n        working-directory: tests/e2e/fixtures\n")
-        self.assert_caught(broken, "Run deterministic E2E shard changed its working_directory")
+        broken = replace_once(
+            workflow(),
+            "      - name: Run the chosen E2E files\n        working-directory: tests/e2e\n",
+            "      - name: Run the chosen E2E files\n        working-directory: tests/e2e/fixtures\n",
+        )
+        self.assert_caught(broken, "Run the chosen E2E files changed its working_directory")
 
     def test_a_changed_shell_is_caught(self) -> None:
         broken = add_step_line(workflow(), "Check CLI shape", "        shell: bash +e {0}\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its shell")
+        self.assert_caught(broken, "static: Check CLI shape changed its shell")
 
     def test_a_quoted_if_is_caught(self) -> None:
         broken = add_step_line(workflow(), "Check CLI shape", "        'if': ${{ github.event_name != 'push' }}\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its if")
+        self.assert_caught(broken, "static: Check CLI shape changed its if")
         broken = add_step_line(workflow(), "Check CLI shape", '        "if": false\n')
-        self.assert_caught(broken, "checks: Check CLI shape changed its if")
+        self.assert_caught(broken, "static: Check CLI shape changed its if")
 
     def test_a_listed_step_with_no_job_is_caught(self) -> None:
         listed = pinned()
@@ -227,9 +242,9 @@ class ReadingTests(unittest.TestCase):
 
     def test_a_job_counts_for_each_required_check_that_reaches_it(self) -> None:
         covered = inventory.required_by(workflow())
-        self.assertEqual(["Build & Test", "E2E (deterministic)"], covered["build"])
-        self.assertEqual(["E2E (deterministic)"], covered["e2e_mode"])
-        self.assertEqual(["Shellcheck"], covered["lint-scripts"])
+        self.assertEqual(["CI"], covered["build"])
+        self.assertEqual(["CI"], covered["e2e"])
+        self.assertEqual(["CI"], covered["shellcheck"])
 
 
 if __name__ == "__main__":

@@ -75,17 +75,14 @@ pub const McpHttpHeaderEnv = struct {
 
 pub const McpAuthConfig = struct {
     resource: ?[]u8 = null,
-    issuer: ?[]u8 = null,
     client_id: ?[]u8 = null,
     client_secret_env: ?[]u8 = null,
     client_metadata_url: ?[]u8 = null,
     scopes: [][]u8 = &.{},
-    scopes_configured: bool = false,
     callback_port: ?u16 = null,
 
     pub fn deinit(self: *McpAuthConfig, alloc: Allocator) void {
         if (self.resource) |value| alloc.free(value);
-        if (self.issuer) |value| alloc.free(value);
         if (self.client_id) |value| alloc.free(value);
         if (self.client_secret_env) |value| alloc.free(value);
         if (self.client_metadata_url) |value| alloc.free(value);
@@ -111,7 +108,6 @@ pub const ConfigSource = enum {
     profile,
     acp,
     workspace,
-    mod,
 };
 
 pub const ConfigScope = enum {
@@ -122,7 +118,7 @@ pub const ConfigScope = enum {
 
 pub fn sourceAllowsScope(source: ConfigSource, scope: ConfigScope) bool {
     return switch (source) {
-        .profile, .mod => scope == .profile,
+        .profile => scope == .profile,
         .acp => scope == .acp_session,
         .workspace => scope == .workspace,
     };
@@ -140,7 +136,7 @@ pub fn sourceAllowsWorkspaceAdmission(
 ) bool {
     return switch (source) {
         .workspace => admission != null,
-        .profile, .acp, .mod => admission == null,
+        .profile, .acp => admission == null,
     };
 }
 
@@ -161,7 +157,6 @@ pub const McpServerConfig = struct {
     name: []const u8,
     source: ConfigSource = .profile,
     scope: ConfigScope = .profile,
-    mod_name: ?[]const u8 = null,
     required: bool = false,
     /// Advertise this server's tool schemas on every model turn instead of
     /// offering them through toolbox.
@@ -192,23 +187,8 @@ pub const McpServerConfig = struct {
     operation_timeout_ms: u32 = default_operation_timeout_ms,
     restart_limit: u8 = default_restart_limit,
 
-    pub fn stdioCommand(self: *const McpServerConfig) error{McpInvalidServerConfig}![]const u8 {
-        if (self.transport != .stdio) return error.McpInvalidServerConfig;
-        const command = self.command orelse return error.McpInvalidServerConfig;
-        if (command.len == 0) return error.McpInvalidServerConfig;
-        return command;
-    }
-
-    pub fn remoteUrl(self: *const McpServerConfig) error{McpInvalidServerConfig}![]const u8 {
-        if (self.transport == .stdio) return error.McpInvalidServerConfig;
-        const url = self.url orelse return error.McpInvalidServerConfig;
-        if (url.len == 0) return error.McpInvalidServerConfig;
-        return url;
-    }
-
     pub fn deinit(self: *McpServerConfig, alloc: Allocator) void {
         alloc.free(self.name);
-        if (self.mod_name) |mod_name| alloc.free(mod_name);
         if (self.command) |command| alloc.free(command);
         freeOwnedStrings(alloc, self.args);
         if (self.cwd) |cwd| alloc.free(cwd);
@@ -222,30 +202,6 @@ pub const McpServerConfig = struct {
         self.* = undefined;
     }
 };
-
-test "MCP server configuration exposes only the active transport target" {
-    const stdio: McpServerConfig = .{ .name = "stdio", .command = "node" };
-    try std.testing.expectEqualStrings("node", try stdio.stdioCommand());
-    try std.testing.expectError(error.McpInvalidServerConfig, stdio.remoteUrl());
-
-    const remote: McpServerConfig = .{
-        .name = "remote",
-        .transport = .http,
-        .url = "https://example.test/mcp",
-    };
-    try std.testing.expectEqualStrings("https://example.test/mcp", try remote.remoteUrl());
-    try std.testing.expectError(error.McpInvalidServerConfig, remote.stdioCommand());
-
-    const missing_stdio: McpServerConfig = .{ .name = "missing" };
-    try std.testing.expectError(error.McpInvalidServerConfig, missing_stdio.stdioCommand());
-
-    const empty_remote: McpServerConfig = .{
-        .name = "empty",
-        .transport = .sse,
-        .url = "",
-    };
-    try std.testing.expectError(error.McpInvalidServerConfig, empty_remote.remoteUrl());
-}
 
 test "profile config warning owns a bounded key inline" {
     const warning = ProfileConfigWarning.init(
@@ -266,7 +222,6 @@ test "MCP server configuration deinit owns present empty targets" {
     const alloc = std.testing.allocator;
     var config: McpServerConfig = .{
         .name = try alloc.dupe(u8, "empty-owned-targets"),
-        .mod_name = try alloc.dupe(u8, "alpha"),
         .command = try alloc.dupe(u8, ""),
         .url = try alloc.dupe(u8, ""),
     };
@@ -274,10 +229,10 @@ test "MCP server configuration deinit owns present empty targets" {
 }
 
 test "MCP configuration sources admit only their product scope" {
-    for ([_]ConfigSource{ .profile, .acp, .workspace, .mod }) |source| {
+    for ([_]ConfigSource{ .profile, .acp, .workspace }) |source| {
         for ([_]ConfigScope{ .profile, .acp_session, .workspace }) |scope| {
             const expected = switch (source) {
-                .profile, .mod => scope == .profile,
+                .profile => scope == .profile,
                 .acp => scope == .acp_session,
                 .workspace => scope == .workspace,
             };
@@ -287,7 +242,7 @@ test "MCP configuration sources admit only their product scope" {
 }
 
 test "workspace admission is present exactly for workspace source" {
-    for ([_]ConfigSource{ .profile, .acp, .workspace, .mod }) |source| {
+    for ([_]ConfigSource{ .profile, .acp, .workspace }) |source| {
         for ([_]?WorkspaceAdmission{ null, .pending, .approved, .rejected }) |admission| {
             const expected = if (source == .workspace) admission != null else admission == null;
             try std.testing.expectEqual(
@@ -314,7 +269,7 @@ pub fn freeHttpHeaderEnv(alloc: Allocator, headers: []const McpHttpHeaderEnv) vo
 }
 
 /// Frees `vars`. A value can be a credential written in the config, such as
-/// an API key, so each goes back wiped (`RULES.md` R4.8).
+/// an API key, so each goes back wiped (`RULES.md` S3).
 pub fn freeEnvVars(alloc: Allocator, vars: []const McpEnvVar) void {
     if (vars.len == 0) return;
     for (vars) |entry| {
@@ -325,7 +280,7 @@ pub fn freeEnvVars(alloc: Allocator, vars: []const McpEnvVar) void {
 }
 
 /// Frees `headers`. A value can be a credential written in the config, such
-/// as a bearer token, so each goes back wiped (`RULES.md` R4.8).
+/// as a bearer token, so each goes back wiped (`RULES.md` S3).
 pub fn freeHttpHeaders(alloc: Allocator, headers: []const McpHttpHeader) void {
     if (headers.len == 0) return;
     for (headers) |header| {

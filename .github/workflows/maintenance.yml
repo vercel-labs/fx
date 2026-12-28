@@ -1,0 +1,112 @@
+name: Maintenance
+
+# Scheduled Zig cache maintenance on main. Every job runs only when the
+# repository variable FX_NEW_CI is 'true'.
+#
+# - Hourly at :41 UTC: deletes main's Zig cache entries from older build.zig /
+#   build.zig.zon hashes once no job has read them for 6 hours, keeping main's
+#   current hash untouched (scripts/delete_stale_caches.py).
+# - Daily at 03:47 UTC: warms main's macOS build Zig cache when main has no
+#   entry for the current Zig version and build files, then deletes its older
+#   entries.
+on:
+  schedule:
+    # Hourly at :41 UTC.
+    - cron: "41 * * * *"
+    # Daily at 03:47 UTC, when macOS runners wait least.
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Maintenance task to run
+        type: choice
+        default: all
+        options:
+          - all
+          - prune
+          - macos-cache
+
+permissions:
+  contents: read
+
+# Each schedule gets its own group, so hourly cache pruning never waits on the
+# daily macOS cache run, and two runs of the same task do not overlap.
+concurrency:
+  group: maintenance-${{ github.event_name == 'schedule' && github.event.schedule || format('dispatch-{0}', inputs.task) }}
+  cancel-in-progress: false
+
+jobs:
+  # Hourly Zig cache prune job.
+  prune:
+    name: Delete Zig cache entries of old build files
+    if: >-
+      vars.FX_NEW_CI == 'true' &&
+      github.ref == 'refs/heads/main' && (
+        (github.event_name == 'schedule' && github.event.schedule == '41 * * * *') ||
+        (github.event_name == 'workflow_dispatch' && (inputs.task == 'all' || inputs.task == 'prune'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # BUILD_HASH is the hash that ends setup-zig's keys, computed the same
+      # way from main's files, so main's current entries are kept.
+      - name: Delete old-hash entries no job read for 6 hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_HASH: ${{ hashFiles('build.zig', 'build.zig.zon') }}
+        run: |
+          python3 -m scripts.delete_stale_caches \
+            --prefix zig-v1- \
+            --keep-suffix="-$BUILD_HASH" \
+            --hash-keys \
+            --max-age-hours 6
+
+  # Daily macOS build cache warm-up job.
+  macos-build:
+    name: Save the macOS build cache
+    if: >-
+      vars.FX_NEW_CI == 'true' &&
+      github.ref == 'refs/heads/main' && (
+        (github.event_name == 'schedule' && github.event.schedule == '47 3 * * *') ||
+        (github.event_name == 'workflow_dispatch' && (inputs.task == 'all' || inputs.task == 'macos-cache'))
+      )
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      actions: write
+      contents: read
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: macos-build-ReleaseSafe-baseline
+
+      - name: Build
+        if: steps.zig.outputs.cache-hit != 'true'
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+
+      - name: Save Zig cache
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+      - name: Delete older entries
+        if: ${{ !cancelled() && steps.zig.outputs.cache-hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.zig.outputs.cache-key }}
+        run: scripts/delete-older-caches.sh "$KEY"

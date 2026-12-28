@@ -209,7 +209,6 @@ const Scanner = struct {
     good_end: u64,
     /// Seq of the last good line; 0 before the first.
     last_seq: u64 = 0,
-    good_lines: u64 = 0,
     /// The newest version this reader understands; a test sets an older
     /// one to read as an older fx does.
     known_version: u32 = schema.version,
@@ -242,7 +241,6 @@ const Scanner = struct {
         };
         sc.next_seq = header.seq + 1;
         sc.last_seq = header.seq;
-        sc.good_lines += 1;
         sc.good_end = offset + bytes.len;
         return true;
     }
@@ -907,7 +905,7 @@ fn tailVerdict(bytes: []const u8, known: u32) Verdict {
     return sc.finish(0);
 }
 
-test "a raised line in the tail stops a reader of the first version, two first-version lines after it let it read on, and this one reads it all (R3.5)" {
+test "a raised line in the tail stops a reader of the first version, two first-version lines after it let it read on, and this one reads it all (RULES H2)" {
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(testing.allocator);
     try validLog(&bytes, 2);
@@ -1011,7 +1009,7 @@ fn appendItems(log: *Log, count: u64) !void {
     try log.append(batch.items, count, .keep_reserve);
 }
 
-test "append refuses a line past the largest seq a reader accepts, and does not crash (R3.1)" {
+test "append refuses a line past the largest seq a reader accepts, and does not crash (RULES S6)" {
     var t = TestLog.init(1);
     defer t.deinit();
     const s = t.storageFor();
@@ -1072,7 +1070,7 @@ fn frameSized(out: *std.ArrayList(u8), seq: u64, len: usize) !void {
 }
 
 test "on a full disk, a log refuses a batch that would reach into its reserve before the batch touches the file, and a lone cancel mark lands there, once (D117)" {
-    if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+    if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
     var t = TestLog.init(1);
     defer t.deinit();
     const s = t.storageFor();
@@ -1138,7 +1136,7 @@ test "a file system that turns the reserve down for a reason other than space ge
 }
 
 test "a log gives back its reserve when the session is done with it, and keeps its lines (D117)" {
-    if (!storage.reserve_supported) return error.SkipZigTest;
+    if (!storage.reserve_supported_for_test) return error.SkipZigTest;
     var t = TestLog.init(1);
     defer t.deinit();
     const s = t.storageFor();
@@ -1155,7 +1153,7 @@ test "a log gives back its reserve when the session is done with it, and keeps i
 }
 
 test "a cut back frees the reserve with the torn bytes, and the next append holds it again (D117)" {
-    if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+    if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
     var t = TestLog.init(1);
     defer t.deinit();
     const s = t.storageFor();

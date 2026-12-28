@@ -280,32 +280,42 @@ test "a silent connection, like a browser's spare one, doesn't hold up the retur
     const Browser = struct {
         page: [4096]u8 = undefined,
         reply: []const u8 = "",
-        fn spare(port: u16) void {
+        connected: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        spare_closed: std.atomic.Value(bool) = .init(false),
+        fn spare(b: *@This(), port: u16) void {
+            defer b.spare_closed.store(true, .release);
+            defer b.connected.set(testing.io);
             const address = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch return;
             const stream = address.connect(testing.io, .{ .mode = .stream }) catch return;
             defer stream.close(testing.io);
-            std.Io.sleep(testing.io, .fromMilliseconds(2000), .awake) catch {};
+            b.connected.set(testing.io);
+            // Hold the spare socket open until the test finishes accepting the
+            // callback (or the fallback cap elapses on failure).
+            b.release.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {};
         }
         fn run(b: *@This(), port: u16) void {
-            std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
+            // Wait until the spare connection is queued in the listener before
+            // sending the real callback, so the listener sees it first.
+            b.connected.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch return;
             b.reply = get(port, "/callback?code=c1&state=s1", &b.page) catch "";
         }
     };
     var browser: Browser = .{};
-    const started_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    const spare = try std.Thread.spawn(.{}, Browser.spare, .{listener.port});
+    const spare = try std.Thread.spawn(.{}, Browser.spare, .{ &browser, listener.port });
     defer spare.join();
+    defer browser.release.set(testing.io);
     const thread = try std.Thread.spawn(.{}, Browser.run, .{ &browser, listener.port });
-    const url = listener.accept(testing.io, testing.allocator) catch |err| {
-        thread.join();
-        return err;
-    };
-    const took_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds() - started_ms;
-    thread.join();
-    testing.allocator.free(url);
-    try testing.expect(std.mem.startsWith(u8, browser.reply, "HTTP/1.1 200 OK"));
+    var thread_joined = false;
+    defer if (!thread_joined) thread.join();
+    const url = try listener.accept(testing.io, testing.allocator);
+    defer testing.allocator.free(url);
     // Taken while the spare connection is still open, not after it closes.
-    try testing.expect(took_ms < 1000);
+    try testing.expect(!browser.spare_closed.load(.acquire));
+    browser.release.set(testing.io);
+    thread.join();
+    thread_joined = true;
+    try testing.expect(std.mem.startsWith(u8, browser.reply, "HTTP/1.1 200 OK"));
 }
 
 test "a localhost listener, as for Slack's app, says localhost in the redirect and in the address it hands on" {

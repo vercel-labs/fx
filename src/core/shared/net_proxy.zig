@@ -38,14 +38,14 @@ const max_proxy_url_bytes = 2048;
 const max_no_proxy_bytes = 4096;
 
 /// One proxy, held in fixed buffers so its slices stay valid for the process.
-pub const Route = struct {
+const Route = struct {
     proxy: std.http.Client.Proxy = undefined,
     host_buf: [HostName.max_len]u8 = undefined,
     authorization_buf: [std.http.Client.basic_authorization.max_value_len]u8 = undefined,
     set: bool = false,
 };
 
-pub const Settings = struct {
+const Settings = struct {
     http: Route = .{},
     https: Route = .{},
     no_proxy_buf: [max_no_proxy_bytes]u8 = undefined,
@@ -53,7 +53,7 @@ pub const Settings = struct {
     loaded: bool = false,
 };
 
-pub const Lookup = *const fn (name: []const u8) ?[]const u8;
+const Lookup = *const fn (name: []const u8) ?[]const u8;
 
 /// The lowercase name wins over the uppercase one, as curl does. A specific
 /// variable wins over `all_proxy`, and an empty value is unset.
@@ -162,7 +162,7 @@ fn wholeEntriesLen(list: []const u8, limit: usize) usize {
 }
 
 /// Reads the proxy variables into `settings`. Pure apart from `lookup`.
-pub fn loadFrom(target: *Settings, lookup: Lookup) void {
+fn loadFrom(target: *Settings, lookup: Lookup) void {
     loadRoute(&target.http, lookup, &http_names);
     loadRoute(&target.https, lookup, &https_names);
     target.no_proxy_len = 0;
@@ -213,7 +213,7 @@ var settings_lock: std.Io.Mutex = .init;
 var settings: Settings = .{};
 
 /// The process settings, read from the environment on first use.
-pub fn current() *Settings {
+fn current() *Settings {
     const io = io_mod.getIo();
     settings_lock.lockUncancelable(io);
     defer settings_lock.unlock(io);
@@ -268,7 +268,7 @@ fn ipv4Loopback(host: []const u8) bool {
 
 /// `localhost`, `127.0.0.0/8`, and `::1`. These go direct with or without
 /// `NO_PROXY`.
-pub fn isLoopback(host: []const u8) bool {
+fn isLoopback(host: []const u8) bool {
     return std.ascii.eqlIgnoreCase(host, "localhost") or
         std.mem.eql(u8, host, "::1") or
         ipv4Loopback(host);
@@ -278,7 +278,7 @@ pub fn isLoopback(host: []const u8) bool {
 /// the host is loopback. An entry matches the host exactly or as a domain
 /// suffix, with or without a leading dot. `*` matches every host. Ports and
 /// CIDR ranges are not supported, so such an entry matches nothing.
-pub fn bypasses(no_proxy: ?[]const u8, host_text: []const u8) bool {
+fn bypasses(no_proxy: ?[]const u8, host_text: []const u8) bool {
     const host = std.mem.trim(u8, host_text, "[]");
     if (isLoopback(host)) return true;
     const list = no_proxy orelse return false;
@@ -331,8 +331,46 @@ const TunnelError = error{
     ProxyConnectFailed,
 };
 
-pub const OpenError = std.http.Client.RequestError || TunnelError;
-pub const ConnectError = std.http.Client.ConnectError || TunnelError;
+pub const OpenError = std.http.Client.RequestError || TunnelError || error{InvalidHttpHeader};
+const ConnectError = std.http.Client.ConnectError || TunnelError;
+
+fn isHeaderNameChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
+}
+
+fn isHeaderNameSendable(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (!isHeaderNameChar(c)) return false;
+    }
+    return true;
+}
+
+fn isHeaderValueSendable(value: []const u8) bool {
+    for (value) |c| {
+        if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Reports whether every header in `options` can be serialized safely onto an
+/// HTTP/1.1 head without CRLF or control-byte injection. Keep in sync with
+/// `src/mcp/protocol/http_headers.zig` `sendable` (RFC 9110 sections 5.5/5.6.2).
+pub fn headersAreSendable(options: std.http.Client.RequestOptions) bool {
+    inline for (@typeInfo(@TypeOf(options.headers)).@"struct".field_names) |field_name| {
+        switch (@field(options.headers, field_name)) {
+            .override => |value| if (!isHeaderValueSendable(value)) return false,
+            else => {},
+        }
+    }
+    for (options.extra_headers) |header| {
+        if (!isHeaderNameSendable(header.name) or !isHeaderValueSendable(header.value)) return false;
+    }
+    for (options.privileged_headers) |header| {
+        if (!isHeaderNameSendable(header.name) or !isHeaderValueSendable(header.value)) return false;
+    }
+    return true;
+}
 
 /// Connects to `host:port`: through a tunnel for HTTPS when a proxy is set,
 /// direct for a host that bypasses the proxy, and otherwise with the
@@ -365,6 +403,7 @@ pub fn open(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) OpenError!std.http.Client.Request {
+    if (!headersAreSendable(options)) return error.InvalidHttpHeader;
     input_loop_guard.noteBlockingWork(.request_open);
     close_latch.holdWhileClosing("request");
     if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
@@ -549,7 +588,7 @@ const ByteWait = struct {
             var fds = [_]std.posix.pollfd{.{ .fd = w.fd, .events = std.posix.POLL.IN, .revents = 0 }};
             // A hang-up or error also wakes poll; the read after it fails.
             // `pollOnce` hands a signal back, so a storm of them cannot hold
-            // this wait past its deadline (RULES.md R2.3).
+            // this wait past its deadline (RULES.md D10).
             switch (poll_once.pollOnce(&fds, slice_ms) catch return error.ReadFailed) {
                 .ready => return,
                 .timed_out, .interrupted => {},
@@ -1109,7 +1148,6 @@ test "a storm of signals does not hold the CONNECT wait past its deadline" {
 const DripProxy = struct {
     server: std.Io.net.Server,
     serving: ?std.Io.Future(@typeInfo(@TypeOf(serveDrip)).@"fn".return_type.?) = null,
-    drip_ms: u32,
 
     fn serveDrip(server: *std.Io.net.Server, drip_ms: u32) !void {
         const stream = try server.accept(std.testing.io);
@@ -1131,7 +1169,7 @@ const DripProxy = struct {
 
     fn start(d: *DripProxy, drip_ms: u32) !void {
         var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-        d.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }), .drip_ms = drip_ms };
+        d.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }) };
         d.serving = try std.testing.io.concurrent(serveDrip, .{ &d.server, drip_ms });
     }
 
@@ -1237,4 +1275,33 @@ test "ignored proxy note: one note for all_proxy, none for a usable proxy, and o
     const bad = (try ignoredProxyNote(std.testing.allocator, FakeEnv.get)).?;
     defer std.testing.allocator.free(bad);
     try std.testing.expectEqualStrings("http_proxy is not a valid proxy URL, so fx connects directly.", bad);
+}
+
+test "net_proxy.open rejects CRLF and control bytes in authorization and extra headers" {
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer client.deinit();
+    const uri = try std.Uri.parse("http://127.0.0.1:1/");
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer tok\r\nEvil: 1" } },
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer tok\nEvil: 1" } },
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer tok\x00x" } },
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .extra_headers = &.{.{ .name = "x-test", .value = "ok\rInjected: 1" }},
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .extra_headers = &.{.{ .name = "bad:name", .value = "ok" }},
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .privileged_headers = &.{.{ .name = "x-priv", .value = "bad\x7f" }},
+    }));
+    // Spaces, tabs, and non-ASCII obs-text stay allowed in generic header values.
+    try std.testing.expect(headersAreSendable(.{
+        .headers = .{ .authorization = .{ .override = "Bearer tok-123" } },
+        .extra_headers = &.{.{ .name = "x-note", .value = "a b\tc \xc3\xa9" }},
+    }));
 }

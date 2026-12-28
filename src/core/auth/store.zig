@@ -65,7 +65,7 @@ const group_and_other_write_bits: u32 = 0o022;
 
 /// Why fx refuses a file with `facts` under `rule`, or null when it reads it.
 /// `user` is the user fx runs as, or null where the platform has none.
-pub fn refusal(facts: FileFacts, rule: Rule, user: ?u32) ?Refusal {
+fn refusal(facts: FileFacts, rule: Rule, user: ?u32) ?Refusal {
     if (facts.kind != .file) return .not_a_plain_file;
     if (facts.links != 1) return .other_links;
     const closed_bits = switch (rule) {
@@ -214,7 +214,7 @@ pub fn refusalNow(dir: std.Io.Dir, name: []const u8, rule: Rule) ?Refusal {
 }
 
 /// What is in the place of `name` in `dir` now, for `mayChange`.
-pub fn found(dir: std.Io.Dir, name: []const u8, rule: Rule) Found {
+fn found(dir: std.Io.Dir, name: []const u8, rule: Rule) Found {
     return switch (check(dir, name, rule)) {
         .missing => .missing,
         .accepted => |checked| {
@@ -268,10 +268,6 @@ pub const Locked = struct {
     rule: Rule,
     lock: io_mod.TimedAdvisoryLock,
 
-    pub fn read(self: *Locked, alloc: Allocator, max_bytes: usize) !?[]u8 {
-        return store_read(alloc, self.dir.dir, self.name, self.place, self.rule, max_bytes);
-    }
-
     /// What is in the file's place now (`mayChange`).
     pub fn current(self: *Locked) Found {
         return found(self.dir.dir, self.name, self.rule);
@@ -322,8 +318,6 @@ pub const Locked = struct {
     }
 };
 
-const store_read = read;
-
 /// Takes the lock on `name` in `dir`, which fx names `place`, waiting up to
 /// `wait_ms` for another fx, then failing with `error.LockBusy`. `dir`,
 /// `name`, and `place` must outlive the returned lock.
@@ -334,6 +328,26 @@ pub fn lock(dir: *io_mod.VerifiedDir, name: []const u8, place: []const u8, rule:
         .place = place,
         .rule = rule,
         .lock = try io_mod.acquireTimedAdvisoryLock(dir, lock_name, wait_ms),
+    };
+}
+
+/// Like `lock`, but stops waiting early with `error.Cancelled` once
+/// `cancel_flag` is set (such as at a process-exit handover deadline).
+pub fn lockCancellable(
+    dir: *io_mod.VerifiedDir,
+    name: []const u8,
+    place: []const u8,
+    rule: Rule,
+    lock_name: []const u8,
+    wait_ms: u64,
+    cancel_flag: *const std.atomic.Value(bool),
+) !Locked {
+    return .{
+        .dir = dir,
+        .name = name,
+        .place = place,
+        .rule = rule,
+        .lock = try io_mod.acquireTimedAdvisoryLockCancellable(dir, lock_name, wait_ms, cancel_flag),
     };
 }
 
@@ -585,7 +599,7 @@ test "a save under the lock replaces a file fx reads private to the user, and de
     try held.save(alloc, "new");
     const stat = try dir.dir.statFile(io_mod.getIo(), "token-pass.json", .{ .follow_symlinks = false });
     try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
-    const bytes = (try held.read(alloc, 64)).?;
+    const bytes = (try read(alloc, dir.dir, "token-pass.json", "~/.fx/token-pass.json", .record, 64)).?;
     defer secret.zeroAndFree(alloc, bytes);
     try std.testing.expectEqualStrings("new", bytes);
     try std.testing.expect(try held.delete());

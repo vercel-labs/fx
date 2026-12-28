@@ -634,11 +634,14 @@ pub fn prepareIdentity(alloc: Allocator, catalog: Catalog, name: ?[]const u8, lo
     errdefer alloc.free(path);
     const read_authority = if (selected.read_authority) |value| try alloc.dupe(u8, value) else null;
     errdefer if (read_authority) |value| alloc.free(value);
+    const root_read_authority = if (selected.root_read_authority) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (root_read_authority) |value| alloc.free(value);
     var copied = selected;
     copied.name = owned_name;
     copied.description = description;
     copied.path = path;
     copied.read_authority = read_authority;
+    copied.root_read_authority = root_read_authority;
     const diagnostics = try alloc.alloc(skill_runtime.SkillDiagnostic, catalog.diagnostics.len);
     var initialized: usize = 0;
     errdefer {
@@ -1249,16 +1252,10 @@ pub fn freeExecuteResult(alloc: Allocator, result: ExecuteResult) void {
 }
 
 fn loadVisibleSkillsForContext(alloc: Allocator, workspace_root: []const u8, skills_dir: []const u8) !skill_runtime.SkillDiscovery {
-    if (io_mod.homeDir() orelse homeFromSkillsDir(skills_dir)) |home| {
+    if (io_mod.homeDir() orelse skill_runtime.homeFromSkillsDir(skills_dir)) |home| {
         return skill_runtime.loadVisibleSkills(alloc, workspace_root, home, skills_dir, test_root_policy);
     }
     return skill_runtime.loadVisibleSkills(alloc, workspace_root, null, skills_dir, test_root_policy);
-}
-
-fn homeFromSkillsDir(skills_dir: []const u8) ?[]const u8 {
-    const suffix = "/.fx/skills";
-    if (!std.mem.endsWith(u8, skills_dir, suffix)) return null;
-    return skills_dir[0 .. skills_dir.len - suffix.len];
 }
 
 const SkillResourceRead = struct {
@@ -1593,7 +1590,6 @@ fn createSkillSymlinkOrSkip(
     link_path: []const u8,
     is_directory: bool,
 ) !void {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     dir.symLink(std.testing.io, target_path, link_path, .{ .is_directory = is_directory }) catch |err| {
         if (err == error.AccessDenied or std.mem.eql(u8, @errorName(err), "Permission" ++ "Denied")) {
             return error.SkipZigTest;

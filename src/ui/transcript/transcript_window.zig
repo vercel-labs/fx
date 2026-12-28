@@ -4,9 +4,10 @@
 //!
 //! `step` is pure: it maps a state and an event to the next state and at most
 //! one effect, with no I/O, clock, or allocation. The transcript runtime owns
-//! the block text and runs the effects; with `FX_TLA_NEXT_TRANSCRIPT_WINDOW=1`
-//! it drives this core through `transcript_window_shell.zig` and runs its
-//! drops. The main screen's paint and resize and Ctrl+O keep their own paths.
+//! the block text and runs the effects; once enabled via
+//! `setTranscriptWindowSaved` or `enableTranscriptWindow`, it drives this core
+//! through `transcript_window_shell.zig` and runs its drops. The main screen's
+//! paint and resize and Ctrl+O keep their own paths.
 //!
 //! Blocks are numbered in finish order. The held blocks are
 //! `[heldFirst(), next_seq)`: the entire current session (starting at `0`, or
@@ -57,7 +58,7 @@ const LiveSet = struct {
     ids: [max_live]BlockId = undefined,
     len: u16 = 0,
 
-    pub fn contains(self: *const LiveSet, id: BlockId) bool {
+    fn contains(self: *const LiveSet, id: BlockId) bool {
         return self.indexOf(id) != null;
     }
 
@@ -111,10 +112,6 @@ pub const State = struct {
 
     pub fn heldFirst(self: *const State) Seq {
         return self.held_first;
-    }
-
-    pub fn held(self: *const State) Range {
-        return .{ .from = self.heldFirst(), .to = self.next_seq };
     }
 };
 
@@ -461,7 +458,7 @@ test "mid-turn compaction keeps the whole turn held across compactions and turn 
     try testing.expectEqual(Effect{ .paint_final = 2 }, finished.effect.?);
     const ended = step(finished.state, .turn_ended);
     try testing.expect(ended.effect == null);
-    try testing.expectEqual(Range{ .from = 0, .to = 3 }, ended.state.held());
+    try testing.expectEqual(Range{ .from = 0, .to = 3 }, Range{ .from = ended.state.heldFirst(), .to = ended.state.next_seq });
     try testing.expectEqual(@as(Seq, 0), step(ended.state, .resized).state.painted_through);
 }
 
@@ -469,14 +466,14 @@ test "a compaction between turns keeps all history held through later turns" {
     const saved = step(finishBlocks(State.init(saved_config), 2), .{ .saved_through = 2 }).state;
     const compacted = step(saved, .compacted);
     try testing.expect(compacted.effect == null);
-    try testing.expectEqual(Range{ .from = 0, .to = 2 }, compacted.state.held());
+    try testing.expectEqual(Range{ .from = 0, .to = 2 }, Range{ .from = compacted.state.heldFirst(), .to = compacted.state.next_seq });
     try testing.expectEqual(@as(Seq, 0), step(compacted.state, .resized).state.painted_through);
     const ended = step(step(compacted.state, .turn_started).state, .turn_ended);
     try testing.expect(ended.effect == null);
-    try testing.expectEqual(Range{ .from = 0, .to = 2 }, ended.state.held());
+    try testing.expectEqual(Range{ .from = 0, .to = 2 }, Range{ .from = ended.state.heldFirst(), .to = ended.state.next_seq });
     const cleared = step(ended.state, .session_cleared);
     try testing.expectEqual(Effect{ .drop = .{ .from = 0, .to = 2 } }, cleared.effect.?);
-    try testing.expectEqual(Range{ .from = 0, .to = 0 }, cleared.state.held());
+    try testing.expectEqual(Range{ .from = 0, .to = 0 }, Range{ .from = cleared.state.heldFirst(), .to = cleared.state.next_seq });
     // An empty session emits no drop when cleared.
     try testing.expect(step(cleared.state, .session_cleared).effect == null);
 }
@@ -486,10 +483,10 @@ test "a resume whose newest compaction followed its last turn keeps the replayed
     while (state.reprinting) state = step(state, .reprint_tick).state;
     const compacted = step(state, .compacted);
     try testing.expect(compacted.effect == null);
-    try testing.expectEqual(Range{ .from = 0, .to = 2 }, compacted.state.held());
+    try testing.expectEqual(Range{ .from = 0, .to = 2 }, Range{ .from = compacted.state.heldFirst(), .to = compacted.state.next_seq });
     const ended = step(step(compacted.state, .turn_started).state, .turn_ended);
     try testing.expect(ended.effect == null);
-    try testing.expectEqual(Range{ .from = 0, .to = 2 }, ended.state.held());
+    try testing.expectEqual(Range{ .from = 0, .to = 2 }, Range{ .from = ended.state.heldFirst(), .to = ended.state.next_seq });
     const cleared = step(ended.state, .session_cleared);
     try testing.expectEqual(Effect{ .drop = .{ .from = 0, .to = 2 } }, cleared.effect.?);
 }
@@ -575,7 +572,7 @@ test "resume holds the log's last cycle and reprints it" {
     const out = step(cleared.state, .{ .resumed = .{ .cycle = 1, .cycle_first = 1, .next_seq = 2 } });
     state = out.state;
     try testing.expectEqual(Effect.reprint_begin, out.effect.?);
-    try testing.expectEqual(Range{ .from = 1, .to = 2 }, state.held());
+    try testing.expectEqual(Range{ .from = 1, .to = 2 }, Range{ .from = state.heldFirst(), .to = state.next_seq });
     try testing.expectEqual(@as(Seq, 2), state.saved_through);
     try testing.expect(!state.ctrlo.open and !state.turn_open and state.live.len == 0);
 }

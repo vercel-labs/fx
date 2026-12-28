@@ -67,7 +67,7 @@ const compactor = @import("../../compactor/compactor.zig");
 const Allocator = std.mem.Allocator;
 
 /// The newest event version this fx reads and writes.
-pub const version: u8 = handoff_version;
+const version: u8 = provenance_version;
 /// The version of an event that needs none of the later additions.
 const plain_version: u8 = 1;
 /// The version of a `tool_result` and of a progress that extends another.
@@ -93,6 +93,9 @@ const cancelling_version: u8 = 6;
 /// that reads only up to version 6 reports a newer journal instead of an
 /// invalid one.
 const handoff_version: u8 = 7;
+/// The version of an event that carries durable tool-call `provenance`, so an
+/// older fx reports a newer journal instead of an invalid one.
+const provenance_version: u8 = 8;
 /// The most event bytes one load accepts, and the most bytes one snapshot
 /// holds: each travels as one host attachment, and an attachment holds at
 /// most one kernel checkpoint. Longer sessions need snapshots.
@@ -120,7 +123,7 @@ const EventType = enum {
 pub const InputKind = enum { steer, follow_up };
 
 /// A steer or follow-up the host handed in.
-pub const Input = struct {
+const Input = struct {
     id: []const u8,
     text: []const u8,
     kind: InputKind = .steer,
@@ -128,7 +131,7 @@ pub const Input = struct {
 
 /// The open turn so far, before a model request, the inputs that request
 /// carries for the first time, and the model it goes to.
-pub const Progress = struct {
+const Progress = struct {
     checkpoint: session_codec.RecoveryCheckpoint,
     placed: []const []const u8 = &.{},
     model: ?[]const u8 = null,
@@ -181,6 +184,7 @@ pub const Event = union(EventType) {
     /// execution schema 11 or later, and `naming_version` when it names an
     /// image, one `stored` holds or one the session dropped.
     fn eventVersion(self: Event, stored: ?*const session_codec.StoredImages) u8 {
+        if (eventHasPersistedProvenance(self)) return provenance_version;
         if (eventHasSteeringHandoff(self)) return handoff_version;
         if (eventUsesNotesSchema(self)) return notes_version;
         if (eventNamesImages(self, stored)) return naming_version;
@@ -322,6 +326,18 @@ fn eventUsesNotesSchema(event: Event) bool {
     };
 }
 
+fn eventHasPersistedProvenance(event: Event) bool {
+    return switch (event) {
+        .turn_committed => |turn| session_codec.turnHasPersistedProvenance(turn),
+        .history_replaced => |history| for (history) |turn| {
+            if (session_codec.turnHasPersistedProvenance(turn)) break true;
+        } else false,
+        .turn_progress => |progress| session_codec.executionHasPersistedProvenance(progress.checkpoint.execution, if (progress.delta) |delta| delta.from.tool_steps else 0),
+        .tool_intent => |calls| session_codec.callsHavePersistedProvenance(calls),
+        else => false,
+    };
+}
+
 fn eventHasSteeringHandoff(event: Event) bool {
     return switch (event) {
         .turn_committed => |turn| session_codec.turnHasSteeringHandoff(turn),
@@ -365,9 +381,11 @@ const snapshot_naming_version: u8 = 3;
 /// Version 2's layout, with an open turn at execution schema 11 or later
 /// (`session_codec.executionUsesNotesSchema`), whether or not it names images.
 const snapshot_notes_version: u8 = 4;
+/// Version 2's layout, with an open turn carrying durable tool-call `provenance`.
+const snapshot_provenance_version: u8 = 5;
 const snapshot_header_bytes = snapshot_magic.len + 1 + 8 + 8 + 1;
 
-pub const Snapshot = struct {
+const Snapshot = struct {
     /// The last event the snapshot covers; the tail starts after it.
     seq: u64,
     turn: u64,
@@ -421,6 +439,18 @@ pub fn encodeSnapshotWithNotes(
     return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_notes_version);
 }
 
+/// Like `encodeSnapshot`, for an `open_turn` carrying durable tool-call `provenance`.
+pub fn encodeSnapshotWithProvenance(
+    alloc: Allocator,
+    seq: u64,
+    turn: u64,
+    last_turn_id: ?[]const u8,
+    open_turn: []const u8,
+    checkpoint: []const u8,
+) error{ OutOfMemory, SnapshotTooLarge }![]u8 {
+    return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_provenance_version);
+}
+
 /// `open_turn_version` is the version a snapshot with an open turn gets.
 fn encodeSnapshotWith(
     alloc: Allocator,
@@ -457,7 +487,7 @@ pub fn parseSnapshot(bytes: []const u8) LoadError!Snapshot {
         return error.InvalidJournal;
     }
     const found_version = bytes[snapshot_magic.len];
-    if (found_version > snapshot_notes_version) return error.UnsupportedJournalVersion;
+    if (found_version > snapshot_provenance_version) return error.UnsupportedJournalVersion;
     if (found_version == 0) return error.InvalidJournal;
     const has_open_turn = found_version != snapshot_version_quiet;
     const seq = std.mem.readInt(u64, bytes[snapshot_magic.len + 1 ..][0..8], .little);
@@ -530,7 +560,7 @@ fn writeOpenTurnWith(
     try writer.writeByte('}');
 }
 
-pub const LoadError = Allocator.Error || error{
+const LoadError = Allocator.Error || error{
     /// An event is not the shape this version writes.
     InvalidJournal,
     /// An event was written by a newer fx.
@@ -544,7 +574,7 @@ pub const LoadError = Allocator.Error || error{
 };
 
 /// A session rebuilt from its events. Owns every slice.
-pub const Folded = struct {
+const Folded = struct {
     history: []types.HistoryTurn,
     /// The turn a crash left open: progress with no commit or clear after it.
     open_turn: ?session_codec.RecoveryCheckpoint,
@@ -714,11 +744,6 @@ pub const Base = struct {
     /// is then only good for learning which images the host must stage.
     images: ?*session_codec.ImageResolver = null,
 };
-
-/// Rebuilds a session from `events_json`, a JSON array of events in order.
-pub fn fold(alloc: Allocator, events_json: []const u8) LoadError!Folded {
-    return foldFrom(alloc, events_json, .{});
-}
 
 /// Rebuilds a session from `base` and the events after it.
 pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError!Folded {
@@ -1239,7 +1264,7 @@ test "a journal folds back into the history it recorded" {
     });
     defer alloc.free(bytes);
 
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), folded.history.len);
     try std.testing.expectEqualStrings("list files", folded.history[0].assistant.user.text);
@@ -1257,7 +1282,7 @@ test "progress after the last commit is the turn a crash left open" {
 
     const open_bytes = try testJournal(alloc, &.{ .{ .turn_committed = first }, .{ .turn_progress = .{ .checkpoint = progress } } });
     defer alloc.free(open_bytes);
-    var open = try fold(alloc, open_bytes);
+    var open = try foldFrom(alloc, open_bytes, .{});
     defer open.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), open.history.len);
     try std.testing.expectEqualStrings("send the email", open.open_turn.?.user.text);
@@ -1266,7 +1291,7 @@ test "progress after the last commit is the turn a crash left open" {
     // A clear means the turn ended on purpose, so nothing is left to resume.
     const cleared_bytes = try testJournal(alloc, &.{ .{ .turn_committed = first }, .{ .turn_progress = .{ .checkpoint = progress } }, .turn_progress_cleared });
     defer alloc.free(cleared_bytes);
-    var cleared = try fold(alloc, cleared_bytes);
+    var cleared = try foldFrom(alloc, cleared_bytes, .{});
     defer cleared.deinit(alloc);
     try std.testing.expect(cleared.open_turn == null);
     try std.testing.expectEqual(Cursor{ .next_seq = 4, .turn = 2 }, cleared.cursor);
@@ -1285,7 +1310,7 @@ test "compaction replaces the folded history" {
         .{ .history_replaced = &.{kept} },
     });
     defer alloc.free(bytes);
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), folded.history.len);
     try std.testing.expectEqualStrings("kept", folded.history[0].assistant.user.text);
@@ -1301,14 +1326,14 @@ test "compaction during a turn leaves the turn open" {
 
     const open_bytes = try testJournal(alloc, &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .{ .history_replaced = &.{kept} } });
     defer alloc.free(open_bytes);
-    var open = try fold(alloc, open_bytes);
+    var open = try foldFrom(alloc, open_bytes, .{});
     defer open.deinit(alloc);
     try std.testing.expectEqualStrings("long task", open.open_turn.?.user.text);
 
     // Only a commit or a clear ends it.
     const cleared_bytes = try testJournal(alloc, &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .{ .history_replaced = &.{kept} }, .turn_progress_cleared });
     defer alloc.free(cleared_bytes);
-    var cleared = try fold(alloc, cleared_bytes);
+    var cleared = try foldFrom(alloc, cleared_bytes, .{});
     defer cleared.deinit(alloc);
     try std.testing.expect(cleared.open_turn == null);
 }
@@ -1332,7 +1357,7 @@ test "a committed compaction summary replaces the turns before it" {
         .{ .turn_committed = next },
     });
     defer alloc.free(bytes);
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), folded.history.len);
     try std.testing.expect(folded.history[0] == .compacted_summary);
@@ -1350,7 +1375,7 @@ test "announced calls without a result are what a crash left running" {
 
     const bytes = try testJournal(alloc, &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .{ .tool_intent = &calls } });
     defer alloc.free(bytes);
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), folded.running_calls.len);
     try std.testing.expectEqualStrings("call-a", folded.running_calls[0].id);
@@ -1388,7 +1413,7 @@ test "a call the open turn already answered is no longer running" {
         .{ .tool_intent = &send_calls },
     });
     defer alloc.free(bytes);
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), folded.running_calls.len);
     try std.testing.expectEqualStrings("call-send", folded.running_calls[0].id);
@@ -1396,7 +1421,7 @@ test "a call the open turn already answered is no longer running" {
 
 /// The open turn of `bytes`, folded, as a progress writes it.
 fn foldedOpenTurn(alloc: Allocator, bytes: []const u8) ![]u8 {
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     defer folded.deinit(alloc);
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1437,7 +1462,7 @@ test "a progress that carries only what is new folds into the same turn as one t
         .{ .turn_progress = .{ .checkpoint = after, .delta = .{ .base_seq = 1, .from = .{} } } },
     });
     defer alloc.free(extended);
-    const delta = extended[std.mem.findLast(u8, extended, "{\"v\":2").?..];
+    const delta = extended[std.mem.findLast(u8, extended, "{\"v\":8").?..];
     try std.testing.expect(std.mem.find(u8, delta, "\"base\":1,\"steps\":1") != null);
     try std.testing.expect(std.mem.find(u8, delta, "\"user\"") == null);
 
@@ -1446,25 +1471,25 @@ test "a progress that carries only what is new folds into the same turn as one t
     const actual = try foldedOpenTurn(alloc, extended);
     defer alloc.free(actual);
     try std.testing.expectEqualStrings(expected, actual);
-    var folded = try fold(alloc, extended);
+    var folded = try foldFrom(alloc, extended, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), folded.running_calls.len);
 
     // A version 1 event never extends another, and a delta extends only the
     // progress right before it, whose state it needs.
-    const as_v1 = try std.mem.replaceOwned(u8, alloc, extended, "{\"v\":2", "{\"v\":1");
+    const as_v1 = try std.mem.replaceOwned(u8, alloc, extended, ",{\"v\":8,\"seq\":3", ",{\"v\":1,\"seq\":3");
     defer alloc.free(as_v1);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, as_v1));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, as_v1, .{}));
     const wrong_base = try std.mem.replaceOwned(u8, alloc, extended, "\"base\":1", "\"base\":2");
     defer alloc.free(wrong_base);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, wrong_base));
-    const first = extended[0..std.mem.find(u8, extended, ",{\"v\":1,\"seq\":2").?];
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, wrong_base, .{}));
+    const first = extended[0..std.mem.find(u8, extended, ",{\"v\":8,\"seq\":2").?];
     const base_left_out = try std.mem.concat(alloc, u8, &.{
         "[{\"v\":1,\"seq\":1,\"turn\":1,\"type\":\"turn_progress\",\"data\":null}",
         extended[first.len..],
     });
     defer alloc.free(base_left_out);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, base_left_out));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, base_left_out, .{}));
 }
 
 test "a call whose result was recorded as it finished is answered by it" {
@@ -1483,7 +1508,7 @@ test "a call whose result was recorded as it finished is answered by it" {
     });
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "{\"v\":2,\"seq\":3,\"turn\":1,\"type\":\"tool_result\"") != null);
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), folded.running_calls.len);
     try std.testing.expectEqual(@as(usize, 1), folded.finished.len);
@@ -1495,7 +1520,7 @@ test "a call whose result was recorded as it finished is answered by it" {
     const left_out = try std.mem.replaceOwned(u8, alloc, bytes, "\"data\":{\"id\":\"call-a\",\"name\":\"send_email\",\"status\":\"success\",\"output\":\"sent\"}", "\"data\":null");
     defer alloc.free(left_out);
     try std.testing.expect(!std.mem.eql(u8, left_out, bytes));
-    var without = try fold(alloc, left_out);
+    var without = try foldFrom(alloc, left_out, .{});
     defer without.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), without.finished.len);
     try std.testing.expectEqual(@as(usize, 2), without.running_calls.len);
@@ -1511,14 +1536,14 @@ test "a commit ends the turn's intents, and an intent needs an open turn" {
 
     const committed = try testJournal(alloc, &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .{ .tool_intent = &calls }, .{ .turn_committed = turn } });
     defer alloc.free(committed);
-    var folded = try fold(alloc, committed);
+    var folded = try foldFrom(alloc, committed, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), folded.running_calls.len);
     try std.testing.expect(folded.open_turn == null);
 
     const orphan = try testJournal(alloc, &.{.{ .tool_intent = &calls }});
     defer alloc.free(orphan);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, orphan));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, orphan, .{}));
 }
 
 test "a yield stands until the open turn does anything more, and needs an open turn" {
@@ -1533,7 +1558,7 @@ test "a yield stands until the open turn does anything more, and needs an open t
         .turn_yielded,
     });
     defer alloc.free(yielded);
-    var open = try fold(alloc, yielded);
+    var open = try foldFrom(alloc, yielded, .{});
     defer open.deinit(alloc);
     try std.testing.expect(open.open_turn != null);
     try std.testing.expect(open.yielded);
@@ -1545,7 +1570,7 @@ test "a yield stands until the open turn does anything more, and needs an open t
         .{ .turn_progress = .{ .checkpoint = progress } },
     });
     defer alloc.free(resumed);
-    var continued = try fold(alloc, resumed);
+    var continued = try foldFrom(alloc, resumed, .{});
     defer continued.deinit(alloc);
     try std.testing.expect(continued.open_turn != null);
     try std.testing.expect(!continued.yielded);
@@ -1556,14 +1581,14 @@ test "a yield stands until the open turn does anything more, and needs an open t
         .{ .turn_committed = turn },
     });
     defer alloc.free(ended);
-    var committed = try fold(alloc, ended);
+    var committed = try foldFrom(alloc, ended, .{});
     defer committed.deinit(alloc);
     try std.testing.expect(committed.open_turn == null);
     try std.testing.expect(!committed.yielded);
 
     const orphan = try testJournal(alloc, &.{.turn_yielded});
     defer alloc.free(orphan);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, orphan));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, orphan, .{}));
 }
 
 test "a journal with a turn_resumed event is version 5 and folds back its count" {
@@ -1577,7 +1602,7 @@ test "a journal with a turn_resumed event is version 5 and folds back its count"
     });
     defer alloc.free(resumed);
     try std.testing.expect(std.mem.find(u8, resumed, "{\"v\":5,\"seq\":2,\"turn\":1,\"type\":\"turn_resumed\",\"data\":{\"crashes\":2}}") != null);
-    var folded = try fold(alloc, resumed);
+    var folded = try foldFrom(alloc, resumed, .{});
     defer folded.deinit(alloc);
     try std.testing.expect(folded.open_turn != null);
     try std.testing.expectEqual(@as(u8, 2), folded.open_crashes);
@@ -1595,7 +1620,7 @@ test "a journal keeps the newest turn_resumed count of the open turn" {
         .{ .turn_resumed = 3 },
     });
     defer alloc.free(counted);
-    var folded = try fold(alloc, counted);
+    var folded = try foldFrom(alloc, counted, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(u8, 3), folded.open_crashes);
 }
@@ -1614,7 +1639,7 @@ test "a journal turn that ends after a turn_resumed leaves the next turn at zero
         .{ .turn_progress = .{ .checkpoint = progress } },
     });
     defer alloc.free(committed);
-    var next = try fold(alloc, committed);
+    var next = try foldFrom(alloc, committed, .{});
     defer next.deinit(alloc);
     try std.testing.expect(next.open_turn != null);
     try std.testing.expectEqual(@as(u8, 0), next.open_crashes);
@@ -1626,7 +1651,7 @@ test "a journal turn that ends after a turn_resumed leaves the next turn at zero
         .{ .turn_progress = .{ .checkpoint = progress } },
     });
     defer alloc.free(cleared);
-    var after_clear = try fold(alloc, cleared);
+    var after_clear = try foldFrom(alloc, cleared, .{});
     defer after_clear.deinit(alloc);
     try std.testing.expectEqual(@as(u8, 0), after_clear.open_crashes);
 }
@@ -1647,7 +1672,7 @@ test "a turn_cancelling event is version 6, which an fx that reads up to version
     // the mark and continuing the turn.
     try std.testing.expect(cancelling_version > resumed_version);
     try std.testing.expect(cancelling_version <= version);
-    var folded = try fold(alloc, marked);
+    var folded = try foldFrom(alloc, marked, .{});
     defer folded.deinit(alloc);
     try std.testing.expect(folded.open_turn != null);
     try std.testing.expect(folded.open_cancelled);
@@ -1667,7 +1692,7 @@ test "an event with a steering handoff is a version an fx that reads up to versi
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, journal, .{});
         defer parsed.deinit();
         try std.testing.expect(parsed.value.array.items[0].object.get("v").?.integer > cancelling_version);
-        var folded = try fold(alloc, journal);
+        var folded = try foldFrom(alloc, journal, .{});
         defer folded.deinit(alloc);
         try std.testing.expect(folded.history[folded.history.len - 1].interrupted.steering_handoff);
     }
@@ -1689,7 +1714,7 @@ test "a journal's cancel mark stands until the turn ends, whatever the turn save
         .turn_yielded,
     });
     defer alloc.free(later);
-    var raced = try fold(alloc, later);
+    var raced = try foldFrom(alloc, later, .{});
     defer raced.deinit(alloc);
     try std.testing.expect(raced.open_turn != null);
     try std.testing.expect(raced.open_cancelled);
@@ -1703,7 +1728,7 @@ test "a journal's cancel mark stands until the turn ends, whatever the turn save
             .{ .turn_progress = .{ .checkpoint = progress } },
         });
         defer alloc.free(ended);
-        var next = try fold(alloc, ended);
+        var next = try foldFrom(alloc, ended, .{});
         defer next.deinit(alloc);
         try std.testing.expect(next.open_turn != null);
         try std.testing.expect(!next.open_cancelled);
@@ -1712,7 +1737,7 @@ test "a journal's cancel mark stands until the turn ends, whatever the turn save
     // A turn that never had the mark is not cancelled.
     const plain = try testJournal(alloc, &.{.{ .turn_progress = .{ .checkpoint = progress } }});
     defer alloc.free(plain);
-    var unmarked = try fold(alloc, plain);
+    var unmarked = try foldFrom(alloc, plain, .{});
     defer unmarked.deinit(alloc);
     try std.testing.expect(!unmarked.open_cancelled);
 }
@@ -1726,7 +1751,7 @@ test "a journal refuses a turn_cancelling event with no open turn or with data" 
 
     const orphan = try testJournal(alloc, &.{.turn_cancelling});
     defer alloc.free(orphan);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, orphan));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, orphan, .{}));
 
     const after_commit = try testJournal(alloc, &.{
         .{ .turn_progress = .{ .checkpoint = progress } },
@@ -1734,13 +1759,13 @@ test "a journal refuses a turn_cancelling event with no open turn or with data" 
         .turn_cancelling,
     });
     defer alloc.free(after_commit);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, after_commit));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, after_commit, .{}));
 
     const progress_only = try testJournal(alloc, &.{.{ .turn_progress = .{ .checkpoint = progress } }});
     defer alloc.free(progress_only);
     const with_data = try alloc.print("{s},{{\"v\":6,\"seq\":2,\"turn\":1,\"type\":\"turn_cancelling\",\"data\":{{}}}}]", .{progress_only[0 .. progress_only.len - 1]});
     defer alloc.free(with_data);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, with_data));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, with_data, .{}));
 }
 
 test "a journal without a turn_resumed event reads zero crashes" {
@@ -1749,7 +1774,7 @@ test "a journal without a turn_resumed event reads zero crashes" {
     defer progress.deinit(alloc);
     const bytes = try testJournal(alloc, &.{.{ .turn_progress = .{ .checkpoint = progress } }});
     defer alloc.free(bytes);
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(u8, 0), folded.open_crashes);
 }
@@ -1763,7 +1788,7 @@ test "a journal refuses a turn_resumed event with no open turn or a count past o
 
     const orphan = try testJournal(alloc, &.{.{ .turn_resumed = 1 }});
     defer alloc.free(orphan);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, orphan));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, orphan, .{}));
 
     const after_commit = try testJournal(alloc, &.{
         .{ .turn_progress = .{ .checkpoint = progress } },
@@ -1771,17 +1796,17 @@ test "a journal refuses a turn_resumed event with no open turn or a count past o
         .{ .turn_resumed = 1 },
     });
     defer alloc.free(after_commit);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, after_commit));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, after_commit, .{}));
 
     const progress_only = try testJournal(alloc, &.{.{ .turn_progress = .{ .checkpoint = progress } }});
     defer alloc.free(progress_only);
     const too_big = try alloc.print("{s},{{\"v\":5,\"seq\":2,\"turn\":1,\"type\":\"turn_resumed\",\"data\":{{\"crashes\":256}}}}]", .{progress_only[0 .. progress_only.len - 1]});
     defer alloc.free(too_big);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, too_big));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, too_big, .{}));
 }
 
 test "an empty journal is a new session" {
-    var folded = try fold(std.testing.allocator, "[]");
+    var folded = try foldFrom(std.testing.allocator, "[]", .{});
     defer folded.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), folded.history.len);
     try std.testing.expectEqual(Cursor{}, folded.cursor);
@@ -1800,14 +1825,14 @@ test "a journal with a gap, a repeat, or a wrong turn is rejected" {
         \\[{"v":1,"seq":1,"turn":2,"type":"turn_progress_cleared"}]
         ,
     };
-    for (cases) |bytes| try std.testing.expectError(error.OutOfOrderJournalEvent, fold(alloc, bytes));
+    for (cases) |bytes| try std.testing.expectError(error.OutOfOrderJournalEvent, foldFrom(alloc, bytes, .{}));
 }
 
 test "a journal from a newer fx or with a malformed event is rejected" {
     const alloc = std.testing.allocator;
     const newer = try alloc.print("[{{\"v\":{d},\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}}]", .{version + 1});
     defer alloc.free(newer);
-    try std.testing.expectError(error.UnsupportedJournalVersion, fold(alloc, newer));
+    try std.testing.expectError(error.UnsupportedJournalVersion, foldFrom(alloc, newer, .{}));
     const malformed = [_][]const u8{
         "{}",
         "[1]",
@@ -1820,7 +1845,7 @@ test "a journal from a newer fx or with a malformed event is rejected" {
         "[{\"v\":0,\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}]",
         "not json",
     };
-    for (malformed) |bytes| try std.testing.expectError(error.InvalidJournal, fold(alloc, bytes));
+    for (malformed) |bytes| try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, bytes, .{}));
 }
 
 test "a fold that runs out of memory frees what it built" {
@@ -1841,7 +1866,7 @@ test "a fold that runs out of memory frees what it built" {
 }
 
 fn foldAndFree(alloc: Allocator, bytes: []const u8) !void {
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     folded.deinit(alloc);
 }
 
@@ -1861,7 +1886,7 @@ test "an accepted steer stays pending until a progress places it" {
         .{ .input_withdrawn = "in_2" },
     });
     defer alloc.free(accepted);
-    var folded = try fold(alloc, accepted);
+    var folded = try foldFrom(alloc, accepted, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), folded.pending_inputs.len);
     try std.testing.expectEqualStrings("in_1", folded.pending_inputs[0].id);
@@ -1878,7 +1903,7 @@ test "an accepted steer stays pending until a progress places it" {
     });
     defer alloc.free(placed);
     try std.testing.expect(std.mem.find(u8, placed, "\"inputs\":[\"in_1\"]") != null);
-    var after = try fold(alloc, placed);
+    var after = try foldFrom(alloc, placed, .{});
     defer after.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), after.pending_inputs.len);
     try std.testing.expectEqualStrings("in_3", after.pending_inputs[0].id);
@@ -1894,7 +1919,7 @@ test "a turn that ends drops the inputs it never placed" {
     for ([_]Event{ .{ .turn_committed = turn }, .turn_progress_cleared }) |end| {
         const bytes = try testJournal(alloc, &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .{ .input_accepted = steer }, end });
         defer alloc.free(bytes);
-        var folded = try fold(alloc, bytes);
+        var folded = try foldFrom(alloc, bytes, .{});
         defer folded.deinit(alloc);
         try std.testing.expect(folded.open_turn == null);
         try std.testing.expectEqual(@as(usize, 0), folded.pending_inputs.len);
@@ -1917,7 +1942,7 @@ test "a journal that places or withdraws an input it never accepted is refused" 
     for (cases) |events| {
         const bytes = try testJournal(alloc, events);
         defer alloc.free(bytes);
-        try std.testing.expectError(error.InvalidJournal, fold(alloc, bytes));
+        try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, bytes, .{}));
     }
 }
 
@@ -1938,7 +1963,7 @@ test "a follow-up waits across turns until the turn that runs it places it" {
     });
     defer alloc.free(queued);
     try std.testing.expect(std.mem.find(u8, queued, "\"kind\":\"follow_up\"") != null);
-    var waiting = try fold(alloc, queued);
+    var waiting = try foldFrom(alloc, queued, .{});
     defer waiting.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), waiting.pending_inputs.len);
     try std.testing.expectEqual(@as(usize, 1), waiting.pending_follow_ups.len);
@@ -1951,7 +1976,7 @@ test "a follow-up waits across turns until the turn that runs it places it" {
         .{ .turn_progress = .{ .checkpoint = progress, .placed = &.{"in_1"} } },
     });
     defer alloc.free(ran);
-    var running = try fold(alloc, ran);
+    var running = try foldFrom(alloc, ran, .{});
     defer running.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), running.pending_follow_ups.len);
 }
@@ -1972,7 +1997,7 @@ test "a snapshot and the events after it fold into the same session as every eve
 
     const full = try testJournal(alloc, &events);
     defer alloc.free(full);
-    var replayed = try fold(alloc, full);
+    var replayed = try foldFrom(alloc, full, .{});
     defer replayed.deinit(alloc);
 
     // A snapshot after the first commit, then the tail from seq 2.
@@ -2025,12 +2050,12 @@ test "a superseded progress may leave out its state, the open turn's last may no
     const second_event = std.mem.find(u8, full[first_data..], "},{\"v\"").? + first_data;
     const stripped = try std.mem.concat(alloc, u8, &.{ full[0..first_data], "\"data\":null}", full[second_event + 1 ..] });
     defer alloc.free(stripped);
-    var folded = try fold(alloc, stripped);
+    var folded = try foldFrom(alloc, stripped, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqualStrings("last state", folded.open_turn.?.user.text);
 
     const only_null = "[{\"v\":1,\"seq\":1,\"turn\":1,\"type\":\"turn_progress\",\"data\":null}]";
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, only_null));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, only_null, .{}));
 }
 
 test "a progress event names the model its request goes to" {
@@ -2041,7 +2066,7 @@ test "a progress event names the model its request goes to" {
     const written = try testJournal(alloc, &events);
     defer alloc.free(written);
     try std.testing.expect(std.mem.find(u8, written, "\"model\":\"provider/model-a\"") != null);
-    var folded = try fold(alloc, written);
+    var folded = try foldFrom(alloc, written, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqualStrings("look at this", folded.open_turn.?.user.text);
 }
@@ -2143,7 +2168,7 @@ test "a journal snapshot of a yielded turn keeps its open turn's crash count" {
         .turn_yielded,
     });
     defer alloc.free(yielded);
-    var folded = try fold(alloc, yielded);
+    var folded = try foldFrom(alloc, yielded, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(u8, 2), folded.open_crashes);
 
@@ -2216,7 +2241,7 @@ test "a snapshot that is not one, or comes from a newer fx, is refused" {
     try std.testing.expectError(error.InvalidJournal, parseSnapshot(zero));
     const newer = try encodeSnapshot(alloc, 3, 2, null, null, "");
     defer alloc.free(newer);
-    newer[snapshot_magic.len] = snapshot_notes_version + 1;
+    newer[snapshot_magic.len] = snapshot_provenance_version + 1;
     try std.testing.expectError(error.UnsupportedJournalVersion, parseSnapshot(newer));
 }
 
@@ -2234,7 +2259,7 @@ test "a turn's first progress names it, and the turn keeps that name until it en
         .{ .turn_progress = .{ .checkpoint = progress, .turn_id = "other" } },
     });
     defer alloc.free(bytes);
-    var folded = try fold(alloc, bytes);
+    var folded = try foldFrom(alloc, bytes, .{});
     defer folded.deinit(alloc);
     try std.testing.expectEqualStrings("t1", folded.last_turn_id.?);
     try std.testing.expectEqualStrings("t2", folded.open_turn_id.?);
@@ -2246,7 +2271,7 @@ test "a turn's first progress names it, and the turn keeps that name until it en
         .{ .turn_progress = .{ .checkpoint = progress } },
     });
     defer alloc.free(unnamed);
-    var later = try fold(alloc, unnamed);
+    var later = try foldFrom(alloc, unnamed, .{});
     defer later.deinit(alloc);
     try std.testing.expectEqualStrings("t1", later.last_turn_id.?);
     try std.testing.expect(later.open_turn_id == null);
@@ -2256,7 +2281,7 @@ test "a turn's first progress names it, and the turn keeps that name until it en
     const at = std.mem.find(u8, named, "\"turnId\":\"x\"").?;
     const wrong = try std.mem.concat(alloc, u8, &.{ named[0..at], "\"turnId\":7", named[at + "\"turnId\":\"x\"".len ..] });
     defer alloc.free(wrong);
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, wrong));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, wrong, .{}));
 }
 
 fn testImageUser(alloc: Allocator, png: []const u8) !types.UserTurn {
@@ -2298,7 +2323,7 @@ test "a journal names the images the host stored and folds them back from its co
     try std.testing.expect(std.mem.find(u8, events, "journal-named") == null);
     try std.testing.expect(std.mem.find(u8, events, "\"inline_data\"") == null);
 
-    try std.testing.expectError(error.InvalidJournal, fold(alloc, events));
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, events, .{}));
 
     var staged: session_codec.StagedImages = .{};
     defer staged.deinit(alloc);
@@ -2358,7 +2383,7 @@ test "a turn with context notes or a saved runtime context is a version 4 event 
         // An fx that reads up to version 3 returns UnsupportedJournalVersion
         // for it, which libfx reports as FxJournalVersionError.
         try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":4,"));
-        var folded = try fold(alloc, out.written());
+        var folded = try foldFrom(alloc, out.written(), .{});
         defer folded.deinit(alloc);
         try std.testing.expect(session_codec.turnUsesNotesSchema(folded.history[0]));
     }
@@ -2381,6 +2406,96 @@ test "a turn with context notes or a saved runtime context is a version 4 event 
     defer alloc.free(snapshot);
     try std.testing.expectEqual(snapshot_notes_version, snapshot[snapshot_magic.len]);
     try std.testing.expectEqualStrings("{}", (try parseSnapshot(snapshot)).open_turn.?);
+}
+
+test "tool call provenance survives journal events, compaction replacement, and checkpoints" {
+    const alloc = std.testing.allocator;
+    const prov_call: types.ToolCall = .{ .id = "p1", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed };
+    const local_call: types.ToolCall = .{ .id = "l1", .name = "ask_user_question", .arguments_json = "{}", .provenance = .fx_local };
+    const answers = "[{\"question\":\"Q?\",\"answer\":\"A\"}]";
+    var calls = [_]types.ToolCall{ prov_call, local_call };
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("p1"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answers), .output_bytes = answers.len, .stored_output_bytes = answers.len },
+        .{ .tool_call_id = @constCast("l1"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answers), .output_bytes = answers.len, .stored_output_bytes = answers.len },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    const turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("ask") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    const summary: types.HistoryTurn = .{ .compacted_summary = .{
+        .summary = @constCast("sum"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+    } };
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var cursor: Cursor = .{};
+    try out.writer.writeByte('[');
+    cursor = try cursor.write(&out.writer, .{ .turn_committed = turn });
+    try out.writer.writeByte(',');
+    cursor = try cursor.write(&out.writer, .{ .history_replaced = &.{ summary, turn } });
+    try out.writer.writeByte(',');
+    cursor = try cursor.write(&out.writer, .{ .turn_progress = .{ .checkpoint = .{
+        .turn_id = 2,
+        .user = .{ .text = @constCast("open") },
+        .assistant_source = @constCast(""),
+        .execution = .{ .tool_steps = &steps },
+        .cause = .response_interrupted,
+        .action = .continuing_response,
+        .authority = .{ .provider = .gateway, .model = @constCast("test/model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 2,
+        .consumed_provider_attempts = 1,
+    } } });
+    try out.writer.writeByte(',');
+    const pending_prov: types.ToolCall = .{ .id = "p2", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed };
+    const pending_local: types.ToolCall = .{ .id = "l2", .name = "ask_user_question", .arguments_json = "{}", .provenance = .fx_local };
+    _ = try cursor.write(&out.writer, .{ .tool_intent = &.{ pending_prov, pending_local } });
+    try out.writer.writeByte(']');
+
+    var folded = try foldFrom(alloc, out.written(), .{});
+    defer folded.deinit(alloc);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, folded.history[1].assistant.execution.tool_steps[0].tool_calls[0].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, folded.history[1].assistant.execution.tool_steps[0].tool_calls[1].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, folded.open_turn.?.execution.tool_steps[0].tool_calls[0].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, folded.running_calls[0].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, folded.running_calls[1].provenance);
+
+    const cp = try checkpoint_codec.encode(alloc, folded.history, .{}, .{});
+    defer alloc.free(cp);
+    try std.testing.expect(std.mem.readInt(u16, cp[4..6], .little) > 5);
+    var decoded = try checkpoint_codec.decode(alloc, cp);
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, decoded.history[1].assistant.execution.tool_steps[0].tool_calls[0].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, decoded.history[1].assistant.execution.tool_steps[0].tool_calls[1].provenance);
+
+    // Older readers reject events/snapshots/checkpoints carrying durable provenance
+    // as newer versions, and a legacy turn without recorded provenance stays version 1/2.
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":8,"));
+    try std.testing.expectError(error.UnsupportedJournalVersion, foldFrom(alloc, "[{\"v\":9,\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}]", .{}));
+    const future_cp = try alloc.dupe(u8, cp);
+    defer alloc.free(future_cp);
+    std.mem.writeInt(u16, future_cp[4..6], std.mem.readInt(u16, cp[4..6], .little) + 1, .little);
+    try std.testing.expectError(error.UnsupportedCheckpointVersion, checkpoint_codec.decode(alloc, future_cp));
+    const snap = try encodeSnapshotWithProvenance(alloc, 2, 2, null, "{}", cp);
+    defer alloc.free(snap);
+    try std.testing.expectEqual(snapshot_provenance_version, snap[snapshot_magic.len]);
+    try std.testing.expectEqualStrings("{}", (try parseSnapshot(snap)).open_turn.?);
+    snap[snapshot_magic.len] = snapshot_provenance_version + 1;
+    try std.testing.expectError(error.UnsupportedJournalVersion, parseSnapshot(snap));
+    var legacy_calls = [_]types.ToolCall{.{ .id = "old", .name = "read_file", .arguments_json = "{}", .provenance_known = false }};
+    var legacy_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &legacy_calls, .tool_results = results[0..1] }};
+    const legacy_turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("old") }, .assistant = @constCast("ok"), .execution = .{ .tool_steps = &legacy_steps } } };
+    var legacy_out: std.Io.Writer.Allocating = .init(alloc);
+    defer legacy_out.deinit();
+    _ = try (Cursor{}).write(&legacy_out.writer, .{ .turn_committed = legacy_turn });
+    try std.testing.expect(std.mem.startsWith(u8, legacy_out.written(), "{\"v\":1,"));
+    const legacy_cp = try checkpoint_codec.encode(alloc, &.{legacy_turn}, .{}, .{});
+    defer alloc.free(legacy_cp);
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, legacy_cp[4..6], .little));
 }
 
 test "a turn with a saved effort and a tool result folds back from a version 4 event and checkpoint (D106)" {
@@ -2411,13 +2526,13 @@ test "a turn with a saved effort and a tool result folds back from a version 4 e
     try out.writer.writeByte('[');
     _ = try (Cursor{}).write(&out.writer, .{ .turn_committed = turn });
     try out.writer.writeByte(']');
-    try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":4,"));
-    var folded = try fold(alloc, out.written());
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":8,"));
+    var folded = try foldFrom(alloc, out.written(), .{});
     defer folded.deinit(alloc);
 
     const checkpoint = try checkpoint_codec.encode(alloc, &.{turn}, .{}, .{});
     defer alloc.free(checkpoint);
-    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, checkpoint[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, checkpoint[4..6], .little));
     var decoded = try checkpoint_codec.decode(alloc, checkpoint);
     defer decoded.deinit(alloc);
 

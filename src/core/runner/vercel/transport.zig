@@ -1,4 +1,4 @@
-//! The HTTP side of the built-in remote runner (spec 3.10, R2, R4.8): the
+//! The HTTP side of the built-in remote runner (spec 3.10, R2, RULES S3): the
 //! origin each request goes to, the token it carries, and the one request
 //! function that setup and run calls share. Every request has the call's
 //! cancel flag and a deadline, and its response body is bounded.
@@ -11,13 +11,13 @@ const gateway_client = @import("../../../gateway/client.zig");
 const credentials = @import("credentials.zig");
 
 const default_origin = "https://api.vercel.com";
-/// The variable the caller reads for the override (spec 3.10, registered in R5.1).
+/// The variable the caller reads for the override (spec 3.10, registered in RULES W1).
 pub const override_env = "FX_TEST_VERCEL_API_URL";
 /// The token every request carries while the test override is honored (spec 3.10).
 pub const test_token = "fx-test-token";
-/// The deadline of one request, from its start to the end of its body (R2.3).
+/// The deadline of one request, from its start to the end of its body (RULES D10).
 pub const request_deadline_ms: i64 = 10_000;
-/// The largest response body one request reads (R3.7).
+/// The largest response body one request reads (RULES D8).
 pub const max_response_bytes: usize = 256 * 1024;
 
 pub const Kind = enum { default, loopback_test, ignored_override };
@@ -71,7 +71,7 @@ pub fn bearerToken(base: BaseUrl, real: credentials.Token) []const u8 {
 }
 
 /// One request. `step` names the caller's step in the trace line; the trace
-/// names the step and the HTTP status only (U12, R4.8), never the path, the
+/// names the step and the HTTP status only (U12, RULES S3), never the path, the
 /// body, the token or a header.
 pub const Call = struct {
     step: []const u8,
@@ -100,22 +100,10 @@ pub const RequestError = std.mem.Allocator.Error || error{
     InvalidPath,
 };
 
-/// Sends one call. It fails with `error.Cancelled` once `cancel_flag` is set,
-/// with `error.Timeout` after `request_deadline_ms`, and with `error.BodyTooLarge`
+/// Sends one call within `deadline_ms`. It fails with `error.Cancelled` once `cancel_flag` is set,
+/// with `error.Timeout` after `deadline_ms`, and with `error.BodyTooLarge`
 /// past `call.max_bytes`. A redirect is not followed, so the token never
 /// goes to another host. The caller owns the response and frees it with `deinit`.
-fn request(
-    alloc: std.mem.Allocator,
-    cancel_flag: *std.atomic.Value(bool),
-    base: BaseUrl,
-    real: credentials.Token,
-    trace: credentials.Trace,
-    call: Call,
-) RequestError!Response {
-    return requestWithin(alloc, cancel_flag, base, real, trace, call, request_deadline_ms);
-}
-
-/// `request` with its own deadline, for a send that gets only what is left of a budget.
 pub fn requestWithin(
     alloc: std.mem.Allocator,
     cancel_flag: *std.atomic.Value(bool),
@@ -325,11 +313,11 @@ test "a request to the honored override sends the test token and the query, and 
     const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
     var capture: credentials.CaptureTrace = .{};
     var cancel = std.atomic.Value(bool).init(false);
-    const response = try request(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+    const response = try requestWithin(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
         .step = "user",
         .method = .GET,
         .path = "/v2/teams?limit=100",
-    });
+    }, request_deadline_ms);
     defer response.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), response.status);
     try std.testing.expectEqualStrings("{\"ok\":true}", response.body);
@@ -354,12 +342,12 @@ test "a POST sends its JSON body, and a 404 comes back as a status, not an error
     const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
     var capture: credentials.CaptureTrace = .{};
     var cancel = std.atomic.Value(bool).init(false);
-    const echoed = try request(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+    const echoed = try requestWithin(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
         .step = "create",
         .method = .POST,
         .path = "/v11/projects?teamId=team_fake",
         .body = payload,
-    });
+    }, request_deadline_ms);
     defer echoed.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(payload, echoed.body);
 
@@ -378,11 +366,11 @@ test "a body-less POST is sent with Content-Length 0 and gets its reply, not a s
     const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
     var capture: credentials.CaptureTrace = .{};
     var cancel = std.atomic.Value(bool).init(false);
-    const reply = try request(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+    const reply = try requestWithin(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
         .step = "stop",
         .method = .POST,
         .path = "/v2/sandboxes/sessions/s/stop?teamId=team_fake",
-    });
+    }, request_deadline_ms);
     defer reply.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("{}", reply.body);
 
@@ -401,11 +389,11 @@ test "a 404 is returned as its status" {
     const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
     var capture: credentials.CaptureTrace = .{};
     var cancel = std.atomic.Value(bool).init(false);
-    const response = try request(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+    const response = try requestWithin(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
         .step = "project",
         .method = .GET,
         .path = "/v9/projects/fake-web",
-    });
+    }, request_deadline_ms);
     defer response.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 404), response.status);
     try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step project, status 404") != null);
@@ -428,11 +416,11 @@ test "a refusal body that quotes the key is read and freed wiped" {
     var capture: credentials.CaptureTrace = .{};
     var cancel = std.atomic.Value(bool).init(false);
     var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
-    const response = try request(scan.allocator(), &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+    const response = try requestWithin(scan.allocator(), &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
         .step = "user",
         .method = .GET,
         .path = "/v2/user",
-    });
+    }, request_deadline_ms);
     const read_whole = std.mem.eql(u8, refusal, response.body);
     response.deinit(scan.allocator());
 
@@ -455,11 +443,11 @@ test "a request's Authorization value gives back no block that holds the token" 
     var cancel = std.atomic.Value(bool).init(false);
     // While the override is honored, the request carries the test token.
     var scan: testing_allocator.ReleaseScan = .{ .needle = test_token };
-    const response = try request(scan.allocator(), &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+    const response = try requestWithin(scan.allocator(), &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
         .step = "user",
         .method = .GET,
         .path = "/v2/user",
-    });
+    }, request_deadline_ms);
     response.deinit(scan.allocator());
 
     server.close();
@@ -477,11 +465,11 @@ test "a response over the body cap fails with BodyTooLarge" {
     const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
     var capture: credentials.CaptureTrace = .{};
     var cancel = std.atomic.Value(bool).init(false);
-    try std.testing.expectError(error.BodyTooLarge, request(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+    try std.testing.expectError(error.BodyTooLarge, requestWithin(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
         .step = "teams",
         .method = .GET,
         .path = "/v2/teams",
-    }));
+    }, request_deadline_ms));
     try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step teams, failed BodyTooLarge") != null);
 }
 
@@ -514,11 +502,11 @@ test "a cancel during a held response ends the request as Cancelled" {
     var origin_buffer: [64]u8 = undefined;
     const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
     var capture: credentials.CaptureTrace = .{};
-    try std.testing.expectError(error.Cancelled, request(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+    try std.testing.expectError(error.Cancelled, requestWithin(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
         .step = "user",
         .method = .GET,
         .path = "/v2/user",
-    }));
+    }, request_deadline_ms));
     try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step user, failed Cancelled") != null);
 }
 
@@ -532,11 +520,11 @@ test "a call whose cancel is already set sends nothing" {
     var origin_buffer: [64]u8 = undefined;
     const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
     var capture: credentials.CaptureTrace = .{};
-    try std.testing.expectError(error.Cancelled, request(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+    try std.testing.expectError(error.Cancelled, requestWithin(std.testing.allocator, &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
         .step = "user",
         .method = .GET,
         .path = "/v2/user",
-    }));
+    }, request_deadline_ms));
     server.close();
     try std.testing.expectEqual(@as(usize, 0), server.servedCount());
 }
@@ -559,11 +547,11 @@ test "a known token goes through load and one request without reaching a trace l
     var origin_buffer: [64]u8 = undefined;
     const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
     var cancel = std.atomic.Value(bool).init(false);
-    const response = try request(std.testing.allocator, &cancel, base, real, capture.trace(), .{
+    const response = try requestWithin(std.testing.allocator, &cancel, base, real, capture.trace(), .{
         .step = "user",
         .method = .GET,
         .path = "/v2/user",
-    });
+    }, request_deadline_ms);
     defer response.deinit(std.testing.allocator);
 
     server.close();

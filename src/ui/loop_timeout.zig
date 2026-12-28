@@ -33,6 +33,10 @@ pub const Facts = struct {
     /// How long until the box's unsent text is due to be written, so the loop
     /// wakes to write it (`draft_saver.zig`).
     draft_wake_ms: ?i32 = null,
+    /// Milliseconds until a buffered escape sequence reaches its flush
+    /// deadline (`terminal_action_decoder.zig`), so poll wakes on time without
+    /// overshooting by an `active_ms` tick.
+    input_wake_ms: ?i32 = null,
 
     fn focused(self: Facts) bool {
         return self.first_frame_pending or
@@ -71,6 +75,7 @@ pub fn timeoutMs(facts: Facts) i32 {
     if (facts.wait_row_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     if (facts.status_note_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     if (facts.draft_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
+    if (facts.input_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     return timeout;
 }
 

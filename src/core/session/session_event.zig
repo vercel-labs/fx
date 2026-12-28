@@ -18,7 +18,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const event_frame_max_bytes: usize = context_limits.emergency_ceiling_bytes;
 const raw_state_chunk_bytes: usize = 4 * 1024 * 1024;
 pub const Identifier = [16]u8;
-pub const Digest = [Sha256.digest_length]u8;
+const Digest = [Sha256.digest_length]u8;
 
 // Version 3 adds CommittedFilePresentation.content_handle on tool_result
 // frames: previous/after snapshots may live in a result-store artifact with
@@ -208,6 +208,51 @@ pub const ConversationToolCall = struct {
     provider_result: ?[]const u8 = null,
     final_identity: types.FinalToolIdentity = .valid,
     provenance: types.ToolExecutionProvenance = .fx_local,
+    /// In-memory only: omitted `provenance` on wire encodes `false`.
+    provenance_known: bool = true,
+
+    const Base = WithoutFields(ConversationToolCall, &.{ "provenance", "provenance_known" });
+    const WireProvenance = struct {
+        value: types.ToolExecutionProvenance = .fx_local,
+        present: bool = false,
+        pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !WireProvenance {
+            const raw = try json_decode.text_only.innerParse([]const u8, alloc, source, options);
+            return .{ .value = std.meta.stringToEnum(types.ToolExecutionProvenance, raw) orelse return error.InvalidEnumTag, .present = true };
+        }
+    };
+    const Wire = struct {
+        call_id: []const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        argument_integrity: types.ToolArgumentIntegrity = .valid,
+        provisional_id: ?[]const u8 = null,
+        provider_result: ?[]const u8 = null,
+        final_identity: types.FinalToolIdentity = .valid,
+        provenance: WireProvenance = .{},
+    };
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationToolCall {
+        comptime std.debug.assert(@typeInfo(Wire).@"struct".field_names.len == @typeInfo(Base).@"struct".field_names.len + 1);
+        const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
+        var out: ConversationToolCall = .{ .call_id = wire.call_id, .tool_name = wire.tool_name, .arguments_json = wire.arguments_json };
+        inline for (@typeInfo(Base).@"struct".field_names) |name| @field(out, name) = @field(wire, name);
+        out.provenance = if (wire.provider_result != null) .provider_executed else wire.provenance.value;
+        out.provenance_known = wire.provider_result != null or wire.provenance.present;
+        return out;
+    }
+
+    pub fn jsonStringify(self: ConversationToolCall, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Base).@"struct".field_names) |name| {
+            try writer.objectField(name);
+            try writer.write(@field(self, name));
+        }
+        if (self.provenance != .fx_local or self.provider_result != null or self.provenance_known) {
+            try writer.objectField("provenance");
+            try writer.write(if (self.provider_result != null) types.ToolExecutionProvenance.provider_executed else self.provenance);
+        }
+        try writer.endObject();
+    }
 };
 
 pub const ConversationToolResult = struct {
@@ -240,7 +285,7 @@ pub const ConversationToolResult = struct {
     display_output: ?[]const u8 = null,
     /// Never in the piece either: a v2 session saves it as a
     /// `tool_result_view_cap` item right after a truncated `tool_result` whose
-    /// live model view exceeded the 4 KiB saved preview (RULES R3.5).
+    /// live model view exceeded the 4 KiB saved preview (RULES H2).
     view_cap_bytes: ?usize = null,
 
     /// The fields only their own items carry. The piece never holds one, and
@@ -312,6 +357,11 @@ pub const ConversationInterruption = struct {
     cancel_question: types.CancelQuestion = .ask,
     /// Kept as a separate v2 item so older readers can skip it.
     steering_handoff: bool = false,
+    /// Remaining calls of the cancelled step that never ran because the user
+    /// cancelled the turn. The piece never holds them: `commitTurn` writes any
+    /// unlogged ones as `tool_running` items before the piece so forks and
+    /// restarts recover them without changing the piece schema.
+    cancelled_pending_calls: []const types.ToolCall = &.{},
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationInterruption {
         const Wire = struct {
@@ -848,6 +898,7 @@ pub fn appendHistoryTurnConversationEvents(
                     .provider_result = call.provider_result,
                     .final_identity = call.final_identity,
                     .provenance = call.provenance,
+                    .provenance_known = call.provenance_known,
                 } });
             }
             try events.append(alloc, .{ .interrupted = .{
@@ -867,6 +918,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .cancelled_wait_subagents = if (entry.cancelled_wait) |wait| wait.waited_for else null,
                 .cancel_question = entry.cancel_question,
                 .steering_handoff = entry.steering_handoff,
+                .cancelled_pending_calls = entry.cancelled_pending_calls,
             } });
         },
         .compacted_summary => return error.ConversationCheckpointRequiresSequence,
@@ -956,6 +1008,7 @@ pub fn appendExecutionConversationEvents(
                 .provider_result = call.provider_result,
                 .final_identity = call.final_identity,
                 .provenance = call.provenance,
+                .provenance_known = call.provenance_known,
             } });
         }
         for (step.tool_results) |result| {
@@ -1288,7 +1341,7 @@ const SequenceValidator = struct {
     }
 };
 
-pub const ReductionStart = struct {
+const ReductionStart = struct {
     generation: ?Identifier = null,
     next_seq: u64 = 1,
 };
@@ -1325,7 +1378,7 @@ pub fn encodeLegacyFixtureFrame(alloc: Allocator, envelope: Envelope) ![]u8 {
     try fmt_rt.print(&out.writer, ",\"seq\":{d},\"event_id\":", .{envelope.seq});
     try writeHexString(&out.writer, &envelope.event_id);
     try fmt_rt.print(&out.writer, ",\"timestamp_ms\":{d},\"kind\":", .{envelope.timestamp_ms});
-    try writeJsonString(&out.writer, @tagName(envelope.kind()));
+    try text_utils.writeJsonString(&out.writer, @tagName(envelope.kind()));
     try out.writer.writeAll(",\"payload\":");
     try writePayload(&out.writer, envelope.event);
     try out.writer.writeAll("}\n");
@@ -1396,44 +1449,6 @@ pub fn reduceJsonl(
     return reduceJsonlFrom(alloc, source, initial, .{});
 }
 
-/// Applies one contiguous semantic event frame to caller-owned state.
-/// On failure, `state` remains valid and unchanged.
-fn applyEventFrame(
-    alloc: Allocator,
-    state: *session_codec.DurableSessionState,
-    frame: []const u8,
-    start: ReductionStart,
-    expected_event_id: Identifier,
-) !ReductionBoundary {
-    if (start.generation == null or start.next_seq == 0) {
-        return error.InvalidReductionStart;
-    }
-    const frame_bytes = std.math.cast(u64, frame.len) orelse
-        return error.InvalidEventFrame;
-    var envelope = try decodeFrame(alloc, frame);
-    defer envelope.deinit(alloc);
-    var validator = SequenceValidator{
-        .generation = start.generation,
-        .next_seq = start.next_seq,
-    };
-    try validator.validate(envelope);
-    if (!std.mem.eql(u8, &envelope.event_id, &expected_event_id)) {
-        return error.InvalidEventFrame;
-    }
-    if (envelope.kind() == .session_started or
-        envelope.kind() == .state_replacement_started or
-        envelope.kind() == .state_replacement_chunk or
-        envelope.kind() == .state_replacement_committed)
-    {
-        return error.InvalidEventFrame;
-    }
-
-    var current: ?session_codec.DurableSessionState = state.*;
-    try applyDelta(alloc, &current, envelope);
-    state.* = current.?;
-    return reductionBoundary(envelope, frame_bytes);
-}
-
 inline fn failReduction(err: anytype) @TypeOf(err)!Reduction {
     return @errorCast(failReductionDynamic(err));
 }
@@ -1451,7 +1466,7 @@ test "session event reduction failures preserve exact error types and identities
     try std.testing.expectError(error.MissingSessionStarted, failReduction(error.MissingSessionStarted));
 }
 
-pub fn reduceJsonlFrom(
+fn reduceJsonlFrom(
     alloc: Allocator,
     source: *std.Io.Reader,
     initial: ?session_codec.DurableSessionState,
@@ -2001,16 +2016,17 @@ fn validateEnvelope(envelope: Envelope) !void {
 }
 
 fn writePayload(writer: *std.Io.Writer, event: Event) !void {
+    if (comptime !builtin.is_test) @compileError("legacy session encoding is test-only");
     switch (event) {
         .session_started => |payload| {
             try writer.writeAll("{\"id\":");
-            try writeJsonString(writer, payload.id);
+            try text_utils.writeJsonString(writer, payload.id);
             try writer.print(",\"created_at_ms\":{d},\"origin_workspace_root\":", .{payload.created_at_ms});
-            try writeJsonString(writer, payload.origin_workspace_root);
+            try text_utils.writeJsonString(writer, payload.origin_workspace_root);
             try writer.writeAll(",\"workspace_root\":");
-            try writeJsonString(writer, payload.workspace_root);
+            try text_utils.writeJsonString(writer, payload.workspace_root);
             try writer.writeAll(",\"conversation_language\":");
-            try writeJsonString(writer, payload.conversation_language.view());
+            try text_utils.writeJsonString(writer, payload.conversation_language.view());
             try writer.writeAll(",\"preferences\":");
             try writePreferences(writer, payload.preferences);
             if (payload.subagent_child) {
@@ -2029,13 +2045,13 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             if (payload.model) |model| {
                 if (wrote) try writer.writeByte(',');
                 try writer.writeAll("\"model\":");
-                try writeJsonString(writer, model);
+                try text_utils.writeJsonString(writer, model);
                 wrote = true;
             }
             if (payload.effort) |effort| {
                 if (wrote) try writer.writeByte(',');
                 try writer.writeAll("\"effort\":");
-                try writeJsonString(writer, effort.label());
+                try text_utils.writeJsonString(writer, effort.label());
                 wrote = true;
             }
             if (payload.fast_mode) |fast_mode| {
@@ -2051,14 +2067,14 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
         },
         .workspace_rebound => |payload| {
             try writer.writeAll("{\"previous_workspace_root\":");
-            try writeJsonString(writer, payload.previous_workspace_root);
+            try text_utils.writeJsonString(writer, payload.previous_workspace_root);
             try writer.writeAll(",\"workspace_root\":");
-            try writeJsonString(writer, payload.workspace_root);
+            try text_utils.writeJsonString(writer, payload.workspace_root);
             try writer.writeByte('}');
         },
         .history_turn_committed => |payload| {
             try writer.writeAll("{\"conversation_language\":");
-            try writeJsonString(writer, payload.conversation_language.view());
+            try text_utils.writeJsonString(writer, payload.conversation_language.view());
             try writer.print(",\"total_input_tokens\":{d},\"total_output_tokens\":{d},\"turn\":", .{
                 payload.total_input_tokens,
                 payload.total_output_tokens,
@@ -2066,7 +2082,7 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             try session_codec.writeHistoryTurn(writer, payload.turn);
             if (payload.work_id) |id| {
                 try writer.writeAll(",\"work_id\":");
-                try writeJsonString(writer, id);
+                try text_utils.writeJsonString(writer, id);
             }
             try writer.writeByte('}');
         },
@@ -2082,7 +2098,7 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             try writer.writeAll("{\"replacement_id\":");
             try writeHexString(writer, &payload.replacement_id);
             try writer.writeAll(",\"reason\":");
-            try writeJsonString(writer, @tagName(payload.reason));
+            try text_utils.writeJsonString(writer, @tagName(payload.reason));
             try writer.print(",\"encoded_bytes\":{d},\"sha256\":", .{payload.encoded_bytes});
             try writeHexString(writer, &payload.sha256);
             try writer.print(",\"chunk_count\":{d}}}", .{payload.chunk_count});
@@ -2353,10 +2369,11 @@ fn writePreferences(
     writer: *std.Io.Writer,
     preferences: session_codec.DurableSessionPreferences,
 ) !void {
+    if (comptime !builtin.is_test) @compileError("legacy session encoding is test-only");
     try writer.writeAll("{\"model\":");
-    try writeJsonString(writer, preferences.model);
+    try text_utils.writeJsonString(writer, preferences.model);
     try writer.writeAll(",\"effort\":");
-    try writeJsonString(writer, preferences.effort.label());
+    try text_utils.writeJsonString(writer, preferences.effort.label());
     try writer.print(",\"fast_mode\":{s}", .{
         if (preferences.fast_mode) "true" else "false",
     });
@@ -2452,6 +2469,7 @@ fn parseHex(comptime T: type, hex: []const u8) !T {
 }
 
 fn writeHexString(writer: *std.Io.Writer, bytes: []const u8) !void {
+    if (comptime !builtin.is_test) @compileError("legacy session encoding is test-only");
     try writer.writeByte('"');
     const alphabet = "0123456789abcdef";
     for (bytes) |byte| {
@@ -2459,10 +2477,6 @@ fn writeHexString(writer: *std.Io.Writer, bytes: []const u8) !void {
         try writer.writeByte(alphabet[byte & 0x0f]);
     }
     try writer.writeByte('"');
-}
-
-fn writeJsonString(writer: *std.Io.Writer, bytes: []const u8) !void {
-    try text_utils.writeJsonCompact(bytes, writer);
 }
 
 fn sha256(bytes: []const u8) Digest {
@@ -2744,73 +2758,6 @@ test "semantic reducer resumes a contiguous suffix from owned state" {
     );
 }
 
-test "single event application updates caller-owned state without replaying its prefix" {
-    const alloc = std.testing.allocator;
-    const generation = identifier(0x91);
-    const initial = singleEventTestState("session-single-event");
-    var state = try initial.dupe(alloc);
-    defer state.deinit(alloc);
-
-    var calls = [_]session.ToolCall{.{
-        .id = @constCast("call-1"),
-        .name = @constCast("read_file"),
-        .arguments_json = @constCast("{\"path\":\"README.md\"}"),
-    }};
-    var results = [_]session.PersistedToolResult{.{
-        .tool_call_id = @constCast("call-1"),
-        .tool_name = @constCast("read_file"),
-        .status = .success,
-        .output = @constCast("fixture output"),
-        .output_bytes = 14,
-        .stored_output_bytes = 14,
-        .truncated = false,
-        .provider_native = false,
-        .created_at_ms = 21,
-    }};
-    var steps = [_]session.ToolExecutionStep{.{
-        .tool_calls = calls[0..],
-        .tool_results = results[0..],
-    }};
-    const history = Envelope{
-        .log_generation = generation,
-        .seq = 5,
-        .event_id = identifier(0x92),
-        .timestamp_ms = 30,
-        .event = .{ .history_turn_committed = .{
-            .conversation_language = session.ConversationLanguage.literal("fr"),
-            .total_input_tokens = 100,
-            .total_output_tokens = 50,
-            .turn = .{ .assistant = .{
-                .user = .{ .text = @constCast("inspect") },
-                .assistant = @constCast("done"),
-                .execution = .{ .tool_steps = steps[0..] },
-            } },
-        } },
-    };
-    const line = try encodeLegacyFixtureFrame(alloc, history);
-    defer alloc.free(line);
-    const boundary = try applyEventFrame(
-        alloc,
-        &state,
-        line,
-        .{ .generation = generation, .next_seq = 5 },
-        history.event_id,
-    );
-
-    try std.testing.expectEqual(@as(u64, 5), boundary.seq);
-    try std.testing.expectEqualSlices(u8, &history.event_id, &boundary.event_id);
-    try std.testing.expectEqual(@as(u64, line.len), boundary.byte_offset);
-    try std.testing.expectEqual(@as(usize, 1), state.history.len);
-    try std.testing.expectEqualStrings(
-        "fixture output",
-        state.history[0].assistant.execution.tool_steps[0].tool_results[0].output,
-    );
-    try std.testing.expectEqualStrings("fr", state.conversation_language.view());
-    try std.testing.expectEqual(@as(u64, 100), state.total_input_tokens);
-    try std.testing.expectEqual(@as(u64, 50), state.total_output_tokens);
-    try std.testing.expectEqual(@as(i64, 30), state.updated_at_ms);
-}
-
 test "compacted summary event advances the durable replacement boundary" {
     const alloc = std.testing.allocator;
     var state: ?session_codec.DurableSessionState = try singleEventTestState(
@@ -2854,148 +2801,6 @@ test "compacted summary event advances the durable replacement boundary" {
     try std.testing.expectEqual(@as(usize, 2), state.?.history.len);
     try std.testing.expectEqual(@as(usize, 1), state.?.context_history_start);
     try std.testing.expectEqualStrings("exact prompt", state.?.history[0].assistant.user.text);
-}
-
-test "single event application preserves caller-owned state on allocation failure" {
-    const alloc = std.testing.allocator;
-    const generation = identifier(0xa1);
-    const event = Envelope{
-        .log_generation = generation,
-        .seq = 7,
-        .event_id = identifier(0xa2),
-        .timestamp_ms = 30,
-        .event = .{ .history_turn_committed = .{
-            .conversation_language = session.ConversationLanguage.literal("fr"),
-            .total_input_tokens = 10,
-            .total_output_tokens = 5,
-            .turn = .{ .assistant = .{
-                .user = .{ .text = @constCast("new prompt") },
-                .assistant = @constCast("new response"),
-            } },
-        } },
-    };
-    const line = try encodeLegacyFixtureFrame(alloc, event);
-    defer alloc.free(line);
-
-    const AllocationCheck = struct {
-        fn run(
-            failing_alloc: Allocator,
-            frame: []const u8,
-            expected_generation: Identifier,
-        ) !void {
-            const initial = singleEventTestState("session-single-event-oom");
-            var state = try initial.dupe(failing_alloc);
-            defer state.deinit(failing_alloc);
-
-            const boundary = applyEventFrame(
-                failing_alloc,
-                &state,
-                frame,
-                .{ .generation = expected_generation, .next_seq = 7 },
-                identifier(0xa2),
-            ) catch |err| {
-                try std.testing.expectEqualStrings("model-a", state.preferences.model);
-                try std.testing.expectEqualStrings("/tmp/current", state.workspace_root);
-                try std.testing.expectEqual(@as(usize, 0), state.history.len);
-                try std.testing.expectEqual(@as(i64, 20), state.updated_at_ms);
-                return err;
-            };
-            try std.testing.expectEqual(@as(u64, 7), boundary.seq);
-            try std.testing.expectEqual(@as(usize, 1), state.history.len);
-            try std.testing.expectEqualStrings(
-                "new response",
-                state.history[0].assistant.assistant,
-            );
-        }
-    };
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        AllocationCheck.run,
-        .{ line, generation },
-    );
-}
-
-test "single event application validates boundaries for every semantic event kind" {
-    const alloc = std.testing.allocator;
-    const generation = identifier(0xb1);
-    const initial = singleEventTestState("session-single-event-kinds");
-    var state = try initial.dupe(alloc);
-    defer state.deinit(alloc);
-
-    const events = [_]Envelope{
-        .{
-            .log_generation = generation,
-            .seq = 5,
-            .event_id = identifier(0xb2),
-            .timestamp_ms = 21,
-            .event = .{ .preferences_changed = .{
-                .model = @constCast("model-b"),
-                .effort = types.ReasoningEffort.literal("high"),
-                .fast_mode = true,
-            } },
-        },
-        .{
-            .log_generation = generation,
-            .seq = 6,
-            .event_id = identifier(0xb3),
-            .timestamp_ms = 22,
-            .event = .{ .workspace_rebound = .{
-                .previous_workspace_root = @constCast("/tmp/current"),
-                .workspace_root = @constCast("/tmp/next"),
-            } },
-        },
-        .{
-            .log_generation = generation,
-            .seq = 7,
-            .event_id = identifier(0xb4),
-            .timestamp_ms = 23,
-            .event = .{ .usage_checkpointed = .{} },
-        },
-    };
-
-    for (events, 0..) |event, index| {
-        const line = try encodeLegacyFixtureFrame(alloc, event);
-        defer alloc.free(line);
-        if (index == 0) {
-            try std.testing.expectError(
-                error.InvalidEventFrame,
-                applyEventFrame(
-                    alloc,
-                    &state,
-                    line,
-                    .{ .generation = generation, .next_seq = event.seq },
-                    identifier(0xff),
-                ),
-            );
-            try std.testing.expectEqualStrings("model-a", state.preferences.model);
-        }
-        if (index == 1) {
-            try std.testing.expectError(
-                error.NonContiguousSequence,
-                applyEventFrame(
-                    alloc,
-                    &state,
-                    line,
-                    .{ .generation = generation, .next_seq = event.seq - 1 },
-                    event.event_id,
-                ),
-            );
-            try std.testing.expectEqualStrings("/tmp/current", state.workspace_root);
-        }
-        _ = try applyEventFrame(
-            alloc,
-            &state,
-            line,
-            .{ .generation = generation, .next_seq = event.seq },
-            event.event_id,
-        );
-    }
-
-    try std.testing.expectEqualStrings("model-b", state.preferences.model);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), state.preferences.effort);
-    try std.testing.expect(state.preferences.fast_mode);
-    try std.testing.expectEqualStrings("/tmp/next", state.workspace_root);
-    try std.testing.expectEqual(@as(i64, 23), state.updated_at_ms);
 }
 
 fn singleEventTestState(id: []const u8) session_codec.DurableSessionState {
@@ -3678,7 +3483,6 @@ test "every piece type that reads itself takes its text only from a JSON string"
 }
 
 test "journal cancellation provenance survives reduction and durable checkpoint reload" {
-    const projection = @import("session_projection.zig");
     const alloc = std.testing.allocator;
     for (std.enums.values(types.CancellationOrigin)) |origin| {
         var jsonl: std.Io.Writer.Allocating = .init(alloc);
@@ -3723,20 +3527,15 @@ test "journal cancellation provenance survives reduction and durable checkpoint 
         try std.testing.expectEqual(origin, reduced.state.history[0].interrupted.cancellation_origin);
         var duplicate = try reduced.state.dupe(alloc);
         defer duplicate.deinit(alloc);
-        const checkpoint = try projection.encodeCheckpoint(alloc, .{
-            .session_id = duplicate.id,
-            .log_generation = identifier(1),
-            .through_seq = 2,
-            .through_event_id = identifier(3),
-            .through_event_log_bytes = jsonl.written().len,
-            .state = duplicate,
-        });
-        defer alloc.free(checkpoint);
-        var restored = try projection.decodeCheckpoint(alloc, checkpoint);
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try session_codec.encodeState(duplicate, &encoded.writer);
+        var state_source = std.Io.Reader.fixed(encoded.written());
+        var restored = try session_codec.decodeState(alloc, &state_source, .{});
         defer restored.deinit(alloc);
-        try std.testing.expectEqual(origin, restored.state.history[0].interrupted.cancellation_origin);
-        try std.testing.expectEqual(session.InterruptedTerminalReason.cancelled, restored.state.history[0].interrupted.terminal_reason);
-        try std.testing.expectEqualStrings("partial", restored.state.history[0].interrupted.assistant.?);
+        try std.testing.expectEqual(origin, restored.history[0].interrupted.cancellation_origin);
+        try std.testing.expectEqual(session.InterruptedTerminalReason.cancelled, restored.history[0].interrupted.terminal_reason);
+        try std.testing.expectEqualStrings("partial", restored.history[0].interrupted.assistant.?);
     }
 }
 
@@ -3746,6 +3545,39 @@ test "conversation frame rejects an oversized diff content handle" {
     const frame = try alloc.print("{{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{{\"tool_result\":{{\"call_id\":\"call-edit\",\"tool_name\":\"edit_file\",\"status\":\"success\",\"artifact_ref\":\"result.txt\",\"stored_bytes\":0,\"completeness\":\"complete\",\"committed_file_presentation\":{{\"path\":\"src/a.zig\",\"kind\":\"edited\",\"lines\":[],\"additions\":1,\"deletions\":1,\"truncated\":false,\"previous_content\":null,\"after_content\":null,\"lifecycle_id\":null,\"content_handle\":\"{s}\"}}}}}}}}}}\n", .{oversized});
     defer alloc.free(frame);
     try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, frame));
+}
+
+test "conversation tool call keeps provenance and leaves omitted provenance omitted on re-encode" {
+    const alloc = std.testing.allocator;
+    const omitted = "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c1\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null}}}\n";
+    var decoded_omitted = try decodeConversationFrame(alloc, omitted);
+    defer decoded_omitted.deinit();
+    var out_omitted: std.Io.Writer.Allocating = .init(alloc);
+    defer out_omitted.deinit();
+    try std.json.Stringify.value(decoded_omitted.value.event.tool_call, .{}, &out_omitted.writer);
+    try std.testing.expect(std.mem.find(u8, out_omitted.written(), "\"provenance\"") == null);
+
+    const provider = "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c2\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null,\"provenance\":\"provider_executed\"}}}\n";
+    var decoded_provider = try decodeConversationFrame(alloc, provider);
+    defer decoded_provider.deinit();
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, decoded_provider.value.event.tool_call.provenance);
+    var out_provider: std.Io.Writer.Allocating = .init(alloc);
+    defer out_provider.deinit();
+    try std.json.Stringify.value(decoded_provider.value.event.tool_call, .{}, &out_provider.writer);
+    try std.testing.expect(std.mem.find(u8, out_provider.written(), "\"provenance\":\"provider_executed\"") != null);
+
+    const conflict = "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c3\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":\"[]\",\"provenance\":\"fx_local\"}}}\n";
+    var decoded_conflict = try decodeConversationFrame(alloc, conflict);
+    defer decoded_conflict.deinit();
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, decoded_conflict.value.event.tool_call.provenance);
+
+    for ([_][]const u8{ "null", "0", "true", "\"other\"", "[102,120]" }) |bad| {
+        const frame = try alloc.print("{{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{{\"tool_call\":{{\"call_id\":\"c4\",\"tool_name\":\"read_file\",\"arguments_json\":\"{{}}\",\"provenance\":{s}}}}}}}\n", .{bad});
+        defer alloc.free(frame);
+        try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, frame));
+    }
+    const unknown_key = "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c5\",\"tool_name\":\"read_file\",\"arguments_json\":\"{}\",\"provenance_known\":true}}}\n";
+    try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, unknown_key));
 }
 
 test "conversation frame decoder stays bounded under fuzzed bytes" {
@@ -3760,6 +3592,9 @@ test "conversation frame decoder stays bounded under fuzzed bytes" {
             // message, which reads itself.
             "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"assistant\":{\"text\":[111,107]}}}\n",
             "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"user\":{\"text\":[111,107]}}}\n",
+            "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c1\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null}}}\n",
+            "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c2\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null,\"provenance\":\"provider_executed\"}}}\n",
+            "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c3\",\"tool_name\":\"read_file\",\"arguments_json\":\"{}\",\"provenance\":null}}}\n",
             // An edit's result with full-diff rows, so mutations reach their parsing.
             "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_result\":{\"call_id\":\"call-edit\",\"tool_name\":\"edit_file\"," ++
                 "\"status\":\"success\",\"artifact_ref\":\"result.txt\",\"stored_bytes\":0,\"completeness\":\"complete\"," ++

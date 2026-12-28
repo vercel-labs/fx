@@ -1,23 +1,20 @@
 // Host contract:
 // - fields: shadow_vt, layout, viewport_top_row, owned_top_row,
 //   pending_scroll_compact, min_visible_viewport_rows,
-//   reflow_clear_guard_rows, viewport_clear_pending, replaceable_row,
+//   viewport_clear_pending, replaceable_row,
 //   last_paint_bottom_reserved_rows, last_visible_transcript_*,
 //   last_viewport_selection, paint_trace, has_painted_transcript,
 //   footer_viewport, full_transcript
 // - notebook fields (`self.notebook.*`): transcript, entries,
-//   replaceable_last_line, replaceable_start, last_rendered_cols,
-//   folded_command_blocks
+//   replaceable_last_line, replaceable_start, last_rendered_cols
 // - methods: ensurePaintReservation, beginPaint, endPaint,
 //   resetCursorTracking, advanceCursor,
-//   compactAfterCollapsedResize, footerTopRowForExtra
+//   footerTopRowForExtra
 
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
-const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const render_engine = @import("../render_engine.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
@@ -48,7 +45,6 @@ const buildViewportSelection = viewport_selection.buildViewportSelection;
 const isVisuallyBlankLine = transcript_blocks.isVisuallyBlankLine;
 const nextCursorColForLine = transcript_blocks.nextCursorColForLine;
 const skipVisualRowsInLine = transcript_blocks.skipVisualRowsInLine;
-const stripTrailingNewline = transcript_blocks.stripTrailingNewline;
 const visualRowsForLine = transcript_blocks.visualRowsForLine;
 
 const blank_transcript_row_bytes = "\x1b[2K";
@@ -58,69 +54,17 @@ const ResizeHistoryPolicy = enum {
     skip,
 };
 
-fn rowForVisibleLineIndex(
-    selection: ViewportSelection,
-    line_visual_rows: []const u16,
-    target_line: usize,
-    max_row: u16,
-) ?u16 {
-    if (target_line >= line_visual_rows.len) return null;
-
-    if (selection.split_active) {
-        const prefix_lines = selection.split_prefix_lines;
-        const suffix_start = selection.split_suffix_start_line;
-        var row = selection.top_row;
-        var line_index: usize = 0;
-        const target_visible = if (target_line < prefix_lines)
-            target_line
-        else blk: {
-            if (target_line < suffix_start) return null;
-            while (line_index < prefix_lines) : (line_index += 1) {
-                row +|= line_visual_rows[line_index];
-            }
-            line_index = suffix_start;
-            break :blk target_line;
-        };
-
-        while (line_index < target_visible) : (line_index += 1) {
-            row +|= line_visual_rows[line_index];
-        }
-        if (row > max_row) return null;
-        return row;
-    }
-
-    if (target_line < selection.start_line) return null;
-
-    var row = selection.top_row;
-    var line_index = selection.start_line;
-    var skip_rows = selection.partial_skip_rows;
-    while (line_index < target_line) : (line_index += 1) {
-        const rows = line_visual_rows[line_index];
-        if (skip_rows >= rows) {
-            skip_rows -= rows;
-            continue;
-        }
-        row +|= rows - skip_rows;
-        skip_rows = 0;
-    }
-    if (row > max_row) return null;
-    return row;
-}
-
 const RenderedTranscriptRow = struct {
     row: u16,
     line_index: usize,
     bytes: []const u8,
     rows_painted: u16,
     partial_skip_rows: u16,
-    folded: bool,
-    blank: bool,
 };
 
 const RenderedTranscriptRows = struct {
     rows: std.ArrayList(RenderedTranscriptRow) = .empty,
     owned_bytes: std.ArrayList([]u8) = .empty,
-    first_row: u16 = 0,
     last_visible_line: []const u8 = "",
     last_visible_row: u16 = 0,
     last_visible_row_blank: bool = false,
@@ -204,7 +148,6 @@ fn renderTranscriptRows(
     projection_start_flow_offset: ?usize,
 ) !RenderedTranscriptRows {
     var rendered: RenderedTranscriptRows = .{
-        .first_row = top_row,
         .replaceable_start_row = top_row,
         .replaceable_line_index = total_lines,
     };
@@ -230,7 +173,6 @@ fn renderTranscriptRows(
                 line.ref.ref,
                 projection_start_flow_offset,
             ),
-            .folded_line => null,
         } else null;
         const available_rows: u16 = if (exact_tail) |tail|
             visualRowsForLine(tail, self.layout.cols)
@@ -289,8 +231,6 @@ fn renderTranscriptRows(
                     .bytes = emitted_bytes,
                     .rows_painted = rows_painted,
                     .partial_skip_rows = if (is_partial_tail) partial_skip_rows else 0,
-                    .folded = false,
-                    .blank = blank,
                 });
                 if (self.notebook.replaceable_last_line and line.ref.ref.start <= self.notebook.replaceable_start) {
                     rendered.replaceable_line_index = line_index;
@@ -298,47 +238,6 @@ fn renderTranscriptRows(
                 rendered.last_visible_line = cursor_line;
                 rendered.last_line_is_folded = false;
                 rendered.last_visible_row_blank = blank;
-            },
-            .folded_line => |folded| {
-                var folded_bytes = try foldedLineBytes(alloc, folded.text, folded.stream);
-                var folded_bytes_needs_free = true;
-                errdefer if (folded_bytes_needs_free) alloc.free(folded_bytes);
-                const rows_touched = visualRowsForLine(folded_bytes, self.layout.cols);
-                if (rows_touched < rows_painted) {
-                    const padded = try padAnsiBytesToRows(alloc, folded_bytes, rows_painted - rows_touched);
-                    alloc.free(folded_bytes);
-                    folded_bytes = padded;
-                }
-                folded_bytes_needs_free = false;
-                const owned = try rendered.rememberOwnedBytes(alloc, folded_bytes);
-                const tail = if (is_partial_tail)
-                    foldedPartialTailBytes(self, owned, partial_skip_rows)
-                else
-                    owned;
-                const bytes = if (projection_truncates_line)
-                    tail[0..skipVisualRowsInLine(tail, self.layout.cols, rows_painted)]
-                else
-                    tail;
-                logRenderedTranscriptRow(
-                    paint_row,
-                    rows_painted,
-                    line_index,
-                    if (folded.stream == .stderr) "folded_stderr" else "folded_stdout",
-                    if (is_partial_tail) partial_skip_rows else 0,
-                    folded.text,
-                );
-                try rendered.rows.append(alloc, .{
-                    .row = paint_row,
-                    .line_index = line_index,
-                    .bytes = if (bytes.len == 0) blank_transcript_row_bytes else bytes,
-                    .rows_painted = rows_painted,
-                    .partial_skip_rows = if (is_partial_tail) partial_skip_rows else 0,
-                    .folded = true,
-                    .blank = false,
-                });
-                rendered.last_visible_line = if (projection_truncates_line) bytes else "";
-                rendered.last_line_is_folded = !projection_truncates_line;
-                rendered.last_visible_row_blank = false;
             },
         }
 
@@ -379,34 +278,6 @@ fn transcriptRowBytes(self: anytype, text: []const u8, is_partial_tail: bool, pa
         .{ partial_skip_rows, self.layout.cols, tail_bytes },
     );
     return if (offset < text.len) text[offset..] else "";
-}
-
-fn foldedPartialTailBytes(self: anytype, bytes: []const u8, partial_skip_rows: u16) []const u8 {
-    if (partial_skip_rows == 0 or bytes.len == 0) return bytes;
-    const offset = skipVisualRowsInLine(bytes, self.layout.cols, partial_skip_rows);
-    return if (offset < bytes.len) bytes[offset..] else "";
-}
-
-fn foldedLineBytes(alloc: Allocator, text: []const u8, stream: command_output_content.Stream) ![]u8 {
-    const theme = shared_theme.current();
-    const style = if (stream == .stderr) theme.tool_stderr_style else theme.tool_stdout_style;
-    const trimmed = stripTrailingNewline(text);
-    const reset = "\x1b[0m";
-    const bytes = try alloc.alloc(u8, style.len + "│ ".len + trimmed.len + reset.len);
-    var offset: usize = 0;
-    @memcpy(bytes[offset .. offset + style.len], style);
-    offset += style.len;
-    @memcpy(bytes[offset .. offset + "│ ".len], "│ ");
-    offset += "│ ".len;
-    @memcpy(bytes[offset .. offset + trimmed.len], trimmed);
-    offset += trimmed.len;
-    @memcpy(bytes[offset .. offset + reset.len], reset);
-    return bytes;
-}
-
-fn padAnsiBytesToRows(alloc: Allocator, bytes: []const u8, missing_rows: u16) ![]u8 {
-    std.debug.assert(missing_rows > 0);
-    return alloc.print("{s}\x1b[{d}B\x1b[2K", .{ bytes, missing_rows });
 }
 
 fn logRenderedTranscriptRow(row: u16, rows_painted: u16, line_index: usize, kind_name: []const u8, partial_skip_rows: u16, text: []const u8) void {
@@ -469,53 +340,14 @@ fn calculateViewportCursor(
     };
 }
 
-fn recordPreFrameTranscriptInvalidation(
-    self: anytype,
-    reason: paint_plan.FrameInvalidationReason,
-    top: u16,
-    bottom: u16,
-) void {
-    if (top == 0 or bottom == 0 or bottom < top) return;
-    const Shell = @TypeOf(self.*);
-    if (comptime !@hasDecl(Shell, "recordFrameInvalidation")) return;
-    self.recordFrameInvalidation(.{ .reason = reason, .top = top, .bottom = bottom }) catch |err| {
-        debug_trace.logf(
-            "frame_plan",
-            "pre_frame_transcript_invalidation_drop reason={s} top={d} bottom={d} err={s}",
-            .{ @tagName(reason), top, bottom, @errorName(err) },
-        );
-    };
-}
-
-fn compactAfterCollapsedResize(self: anytype, metrics: *Metrics) !void {
-    _ = metrics;
-    if (!self.pending_scroll_compact) return;
-    self.pending_scroll_compact = false;
-    if (self.owned_top_row <= 1) return;
-
-    const scroll_rows = self.owned_top_row - 1;
-    debug_trace.logf("render", "viewport_scroll_compact rows={d} owned_top={d} layout={d}x{d}", .{ scroll_rows, self.owned_top_row, self.layout.cols, self.layout.rows });
-
-    self.owned_top_row = 1;
-    self.viewport_top_row = 1;
-    self.cursor_row = 1;
-    self.cursor_col = 1;
-    recordPreFrameTranscriptInvalidation(self, .viewport_reanchor, 1, self.layout.rows);
-    debug_trace.logf(
-        "scroll",
-        "viewport_scroll_compact_frame_deferred rows={d} layout={d}x{d}",
-        .{ scroll_rows, self.layout.cols, self.layout.rows },
-    );
-}
-
-fn visualOffsetForSelection(line_visual_rows: []const u16, selection: ViewportSelection) u32 {
+pub fn visualOffsetForSelection(line_visual_rows: []const u16, selection: ViewportSelection) u32 {
     var offset: u32 = 0;
     const end = @min(selection.start_line, line_visual_rows.len);
     for (line_visual_rows[0..end]) |rows| offset += rows;
     return offset + selection.partial_skip_rows;
 }
 
-fn totalVisualRows(line_visual_rows: []const u16) u32 {
+pub fn totalVisualRows(line_visual_rows: []const u16) u32 {
     var total: u32 = 0;
     for (line_visual_rows) |rows| total += rows;
     return total;
@@ -604,7 +436,6 @@ fn selectionFlowOffset(
     if (selection.start_line == batch.lines.len) return batch.transcript.bytes.len;
     const line = switch (batch.lines[selection.start_line]) {
         .transcript => |value| value,
-        .folded_line => return null,
     };
     const text = line.ref.resolve(batch.transcript);
     return @as(usize, line.ref.ref.start) +
@@ -619,7 +450,6 @@ fn nextTranscriptLineOffset(
     if (line_index + 1 >= batch.lines.len) return fallback;
     return switch (batch.lines[line_index + 1]) {
         .transcript => |line| line.ref.ref.start,
-        .folded_line => null,
     };
 }
 
@@ -639,7 +469,6 @@ fn collectMeasuredSourceRows(
     for (batch.lines, 0..) |visible, line_index| {
         const line = switch (visible) {
             .transcript => |value| value,
-            .folded_line => return null,
         };
         const text = line.ref.resolve(batch.transcript);
         const line_start: usize = line.ref.ref.start;
@@ -957,6 +786,135 @@ const FlowOffsetProjection = struct {
     exact: bool,
 };
 
+/// Counts visible non-whitespace bytes in `bytes`, skipping ANSI CSI/OSC/ESC
+/// sequences and ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`). This count
+/// is invariant across width rewrapping where soft line breaks, indentation,
+/// and SGR/OSC continuation sequences are inserted or removed (`RULES.md` A4).
+pub fn countVisibleNonSpaceBytes(bytes: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b == 0x1b) {
+            i = skipAnsiEscapeSequence(bytes, i);
+            continue;
+        }
+        if (b != ' ' and b != '\t' and b != '\r' and b != '\n') {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn skipAnsiEscapeSequence(bytes: []const u8, start: usize) usize {
+    if (start + 1 >= bytes.len) return bytes.len;
+    switch (bytes[start + 1]) {
+        '[' => {
+            var i = start + 2;
+            while (i < bytes.len) : (i += 1) {
+                if (bytes[i] >= 0x40 and bytes[i] <= 0x7e) return i + 1;
+            }
+            return bytes.len;
+        },
+        ']' => {
+            var i = start + 2;
+            while (i < bytes.len) : (i += 1) {
+                if (bytes[i] == 0x07) return i + 1;
+                if (bytes[i] == 0x1b and i + 1 < bytes.len and bytes[i + 1] == '\\') return i + 2;
+            }
+            return bytes.len;
+        },
+        else => return @min(start + 2, bytes.len),
+    }
+}
+
+/// Counts total visual rows occupied by `\n`-delimited `bytes` at width `cols`.
+pub fn visualRowsInBytes(bytes: []const u8, cols: u16) u32 {
+    if (bytes.len == 0 or cols == 0) return 0;
+    var total: u32 = 0;
+    var line_start: usize = 0;
+    while (line_start < bytes.len) {
+        const nl = std.mem.findScalarPos(u8, bytes, line_start, '\n');
+        const line_end = nl orelse bytes.len;
+        total += visualRowsForLine(bytes[line_start..line_end], cols);
+        line_start = if (nl) |pos| pos + 1 else bytes.len;
+    }
+    return total;
+}
+
+/// Maps a committed visible-non-whitespace byte count onto the starting visual
+/// row in `flow` at width `cols` so the resume floor stays exact even when a
+/// width change while stopped rewraps lines and inserts indentation (`RULES.md` A4).
+pub fn visualOffsetAfterVisibleNonSpaceBytesInFlow(
+    flow: []const u8,
+    cols: u16,
+    target_non_space: usize,
+) u32 {
+    if (target_non_space == 0 or cols == 0 or flow.len == 0) return 0;
+    var seen: usize = 0;
+    var visual_offset: u32 = 0;
+    var line_start: usize = 0;
+    while (line_start < flow.len) {
+        const nl = std.mem.findScalarPos(u8, flow, line_start, '\n');
+        const line_end = nl orelse flow.len;
+        const line = flow[line_start..line_end];
+        const rows = visualRowsForLine(line, cols);
+        const line_count = countVisibleNonSpaceBytes(line);
+        if (seen + line_count < target_non_space) {
+            seen += line_count;
+            visual_offset += rows;
+            line_start = if (nl) |pos| pos + 1 else flow.len;
+            continue;
+        }
+        if (seen + line_count == target_non_space) {
+            return visual_offset + rows;
+        }
+        // Boundary falls inside a single wrapped line: advance to the first
+        // visual row whose cumulative visible non-space bytes cover `target_non_space`.
+        var row: u16 = 0;
+        var prev_off: usize = 0;
+        while (row < rows) : (row += 1) {
+            const next_off = if (row + 1 < rows)
+                skipVisualRowsInLine(line, cols, row + 1)
+            else
+                line.len;
+            const seg = line[prev_off..@min(next_off, line.len)];
+            seen += countVisibleNonSpaceBytes(seg);
+            prev_off = @min(next_off, line.len);
+            if (seen >= target_non_space) return visual_offset + row + 1;
+        }
+        return visual_offset + rows;
+    }
+    return visual_offset;
+}
+
+/// Returns the byte offset in `bytes` where visual row `target_visual_offset`
+/// starts at width `cols`, using the same wrapping measurement as the painter
+/// (`RULES.md` A4).
+pub fn flowOffsetForVisualOffsetInBytes(
+    bytes: []const u8,
+    cols: u16,
+    target_visual_offset: u32,
+) usize {
+    if (target_visual_offset == 0 or cols == 0 or bytes.len == 0) return 0;
+    var remaining = target_visual_offset;
+    var line_start: usize = 0;
+    while (line_start < bytes.len) {
+        const nl = std.mem.findScalarPos(u8, bytes, line_start, '\n');
+        const line_end = nl orelse bytes.len;
+        const line = bytes[line_start..line_end];
+        const rows = visualRowsForLine(line, cols);
+        if (remaining < rows) {
+            return line_start + skipVisualRowsInLine(line, cols, @intCast(remaining));
+        }
+        remaining -= rows;
+        line_start = if (nl) |pos| pos + 1 else bytes.len;
+        if (remaining == 0) return line_start;
+    }
+    return bytes.len;
+}
+
 fn visualProjectionForFlowOffset(
     batch: VisibleTranscriptBatch,
     line_visual_rows: []const u16,
@@ -969,7 +927,6 @@ fn visualProjectionForFlowOffset(
     for (batch.lines, line_visual_rows) |visible, line_rows| {
         const line = switch (visible) {
             .transcript => |value| value,
-            .folded_line => return null,
         };
         const text = line.ref.resolve(batch.transcript);
         const line_start: usize = line.ref.ref.start;
@@ -1123,10 +1080,6 @@ const ProjectionSeed = struct {
 
 pub const PreparedTranscriptSurfacePaint = struct {
     bytes: []u8 = &.{},
-    owns_bytes: bool = true,
-    /// Whether the `source_*` line slices are owned here: they are when the
-    /// paint took over the line index of a source it prepared itself.
-    owns_source_lines: bool = false,
     visible_lines: std.ArrayList(VisibleTranscriptLine) = .empty,
     line_visual_rows: std.ArrayList(u16) = .empty,
     line_provenance: std.ArrayList(transcript_blocks.LineProvenance) = .empty,
@@ -1134,6 +1087,7 @@ pub const PreparedTranscriptSurfacePaint = struct {
     source_line_visual_rows: []const u16 = &.{},
     source_line_provenance: []const transcript_blocks.LineProvenance = &.{},
     source_visual_row_offsets: []const u32 = &.{},
+    flow_prefix: source_preparation.FlowPrefixIdentity = .{},
     selected_visible_lines: std.ArrayList(VisibleTranscriptLine) = .empty,
     selected_line_visual_rows: std.ArrayList(u16) = .empty,
     selected_line_provenance: std.ArrayList(transcript_blocks.LineProvenance) = .empty,
@@ -1154,9 +1108,6 @@ pub const PreparedTranscriptSurfacePaint = struct {
     projection_start_flow_offset: ?usize = null,
     total_lines: usize = 0,
     transcript_ends_with_newline: bool = false,
-    bottom_reserved_rows: u16 = 0,
-    tracked_entry_id: ?u32 = null,
-    tracked_entry_row: ?u16 = null,
     replaceable_last_line: bool = false,
     replaceable_start: usize = 0,
     replaceable_row: u16 = 1,
@@ -1179,13 +1130,6 @@ pub const PreparedTranscriptSurfacePaint = struct {
     pub fn deinit(self: *PreparedTranscriptSurfacePaint, alloc: Allocator) void {
         self.finality_candidates.deinit(alloc);
         if (self.frame_proof) |cell| cell.destroy();
-        if (self.owns_bytes and self.bytes.len > 0) alloc.free(self.bytes);
-        if (self.owns_source_lines) {
-            if (self.source_visible_lines.len > 0) alloc.free(self.source_visible_lines);
-            if (self.source_line_visual_rows.len > 0) alloc.free(self.source_line_visual_rows);
-            if (self.source_visual_row_offsets.len > 0) alloc.free(self.source_visual_row_offsets);
-            if (self.source_line_provenance.len > 0) alloc.free(self.source_line_provenance);
-        }
         self.visible_lines.deinit(alloc);
         self.line_visual_rows.deinit(alloc);
         self.line_provenance.deinit(alloc);
@@ -1213,7 +1157,7 @@ pub const PreparedTranscriptSurfacePaint = struct {
             self.visible_lines.items;
     }
 
-    pub fn visualRows(self: *const PreparedTranscriptSurfacePaint) []const u16 {
+    fn visualRows(self: *const PreparedTranscriptSurfacePaint) []const u16 {
         return if (self.use_selected) self.selected_line_visual_rows.items else self.sourceVisualRows();
     }
 
@@ -1269,130 +1213,6 @@ pub const PreparedTranscriptSurfacePaint = struct {
         };
     }
 };
-
-pub fn previewTranscriptFlow(
-    self: anytype,
-    alloc: Allocator,
-) !render_engine.frame_layout.TranscriptFlowPreview {
-    var source = try source_preparation.prepareTranscriptSource(self, alloc, null);
-    defer source.deinit(alloc);
-    return source.preview;
-}
-
-pub fn prepareTranscriptSurfacePaint(
-    self: anytype,
-    alloc: Allocator,
-    metrics: *Metrics,
-    bottom_reserved_rows: u16,
-) !PreparedTranscriptSurfacePaint {
-    return prepareTranscriptSurfacePaintWithOwnedSource(
-        self,
-        alloc,
-        metrics,
-        bottom_reserved_rows,
-        null,
-        null,
-    );
-}
-
-pub fn prepareTranscriptSurfacePaintForArea(
-    self: anytype,
-    alloc: Allocator,
-    metrics: *Metrics,
-    area: render_engine.frame_layout.FrameRect,
-) !PreparedTranscriptSurfacePaint {
-    return prepareTranscriptSurfacePaintWithOwnedSource(
-        self,
-        alloc,
-        metrics,
-        0,
-        area,
-        null,
-    );
-}
-
-pub fn prepareTranscriptSurfacePaintForAreaTrackingEntry(
-    self: anytype,
-    alloc: Allocator,
-    metrics: *Metrics,
-    area: render_engine.frame_layout.FrameRect,
-    entry_id: ?u32,
-) !PreparedTranscriptSurfacePaint {
-    return prepareTranscriptSurfacePaintWithOwnedSource(
-        self,
-        alloc,
-        metrics,
-        0,
-        area,
-        entry_id,
-    );
-}
-
-fn prepareTranscriptSurfacePaintWithOwnedSource(
-    self: anytype,
-    alloc: Allocator,
-    metrics: *Metrics,
-    bottom_reserved_rows: u16,
-    solved_area: ?render_engine.frame_layout.FrameRect,
-    tracked_entry_id: ?u32,
-) !PreparedTranscriptSurfacePaint {
-    var source = try source_preparation.prepareTranscriptSource(
-        self,
-        alloc,
-        tracked_entry_id,
-    );
-    defer source.deinit(alloc);
-
-    var prepared = try prepareTranscriptSurfacePaintInternal(
-        self,
-        alloc,
-        metrics,
-        bottom_reserved_rows,
-        solved_area,
-        &source,
-        true,
-        false,
-        .apply,
-        null,
-    );
-    if (source.bytes.len > 0) {
-        prepared.owns_bytes = true;
-        source.bytes = &.{};
-    }
-    // The paint borrows the source's line index when it fits as is; the
-    // source is freed here, so the paint takes the index over.
-    if (prepared.source_visible_lines.len > 0 and
-        prepared.source_visible_lines.ptr == source.transcript_visible_lines.ptr)
-    {
-        prepared.owns_source_lines = true;
-        source.transcript_visible_lines = &.{};
-        source.transcript_line_visual_rows = &.{};
-        source.transcript_visual_row_offsets = &.{};
-        if (prepared.source_line_provenance.len > 0) source.line_provenance = &.{};
-    }
-    return prepared;
-}
-
-pub fn prepareTranscriptSurfacePaintFromSourceForArea(
-    self: anytype,
-    alloc: Allocator,
-    metrics: *Metrics,
-    source: *const TranscriptPreparationSource,
-    area: render_engine.frame_layout.FrameRect,
-) !PreparedTranscriptSurfacePaint {
-    return prepareTranscriptSurfacePaintInternal(
-        self,
-        alloc,
-        metrics,
-        0,
-        area,
-        source,
-        false,
-        false,
-        .apply,
-        null,
-    );
-}
 
 pub fn preparePreselectedTranscriptSurfacePaintFromSourceForArea(
     self: anytype,
@@ -1583,6 +1403,24 @@ fn resolveResizeHistoryTarget(
                     }
                 }
             }
+        } else if (comptime @hasDecl(@TypeOf(self.*), "committedStableHistoryVisualOffset")) {
+            // When a live width-changing resize rewraps `transcript_bytes`
+            // mid-stream so it no longer starts with `anchor.flow`, keep the
+            // committed scrollback row floor when `row_delta <= 0` and native
+            // scrollback still exceeds the terminal's height growth, instead of
+            // falling back to 0 (which underflows `offsetBySignedRows(0, delta)`
+            // to 0 and duplicates rows already in terminal scrollback).
+            if (row_delta <= 0 and
+                self.committed_frame_layout.terminal_cols > 0 and
+                self.committed_frame_layout.terminal_cols != self.layout.cols)
+            {
+                const row_growth: u32 = self.layout.rows -| self.committed_frame_layout.terminal_rows;
+                if (self.committedStableHistoryVisualOffset()) |history_offset| {
+                    if (history_offset > row_growth) {
+                        committed_offset = history_offset;
+                    }
+                }
+            }
         }
     }
     if (recovery_accepted_visual_offset) |accepted_visual_offset| {
@@ -1727,19 +1565,32 @@ fn resolveResizeHistoryTarget(
     return target;
 }
 
-fn visualRowsBeforeFlowOffset(
+pub fn visualRowsBeforeFlowOffset(
     prepared: *const PreparedTranscriptSurfacePaint,
     flow_offset: usize,
 ) u32 {
     if (flow_offset == 0) return 0;
     if (flow_offset >= prepared.bytes.len) return prepared.sourceTotalVisualRows();
     const lines = prepared.sourceVisibleLines();
+    const offsets = prepared.source_visual_row_offsets;
+    if (offsets.len == lines.len + 1) {
+        var lo: usize = 0;
+        var hi: usize = lines.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (lines[mid]) {
+                .transcript => |t| {
+                    if (t.ref.ref.start < flow_offset) lo = mid + 1 else hi = mid;
+                },
+            }
+        }
+        return offsets[lo];
+    }
     const visual_rows = prepared.sourceVisualRows();
     var rows: u32 = 0;
     for (lines, 0..) |line, index| {
         switch (line) {
             .transcript => |t| if (t.ref.ref.start >= flow_offset) return rows,
-            .folded_line => {},
         }
         if (index < visual_rows.len) rows += visual_rows[index];
     }
@@ -1758,10 +1609,9 @@ fn prepareTranscriptSurfacePaintInternal(
     resize_history_policy: ResizeHistoryPolicy,
     forced_visual_offset: ?u32,
 ) !PreparedTranscriptSurfacePaint {
+    _ = metrics;
     if (commit_runtime_state) try self.ensurePaintReservation(alloc);
 
-    const tracked_entry_id = source.tracked_entry_id;
-    const tracked_entry_start_line = source.tracked_entry_start_line;
     const transcript_bytes = source.bytes;
     const effective_replaceable_last_line = source.replaceable_last_line;
     const effective_replaceable_start = source.replaceable_start;
@@ -1795,20 +1645,12 @@ fn prepareTranscriptSurfacePaintInternal(
 
     if (transcript_bytes.len == 0) {
         if (commit_runtime_state) self.last_paint_bottom_reserved_rows = 0;
-        if (commit_runtime_state and solved_area == null) {
-            self.last_visible_transcript_last_row = 0;
-            self.last_visible_transcript_last_row_blank = false;
-            self.last_visible_transcript_tail_kind = null;
-            self.last_viewport_selection = null;
-        }
         return .{
             .selection = empty_selection,
             .projection_area = if (initial_bottom >= initial_top)
                 .{ .top = initial_top, .bottom = initial_bottom }
             else
                 .empty(),
-            .bottom_reserved_rows = reserved_bottom_rows,
-            .tracked_entry_id = tracked_entry_id,
             .replaceable_last_line = effective_replaceable_last_line,
             .replaceable_start = effective_replaceable_start,
             .replaceable_row = effective_replaceable_row,
@@ -1825,10 +1667,8 @@ fn prepareTranscriptSurfacePaintInternal(
 
     var prepared = PreparedTranscriptSurfacePaint{
         .bytes = @constCast(transcript_bytes),
-        .owns_bytes = false,
+        .flow_prefix = source.flow_prefix,
         .selection = empty_selection,
-        .bottom_reserved_rows = reserved_bottom_rows,
-        .tracked_entry_id = tracked_entry_id,
         .replaceable_last_line = effective_replaceable_last_line,
         .replaceable_start = effective_replaceable_start,
         .replaceable_row = effective_replaceable_row,
@@ -1857,48 +1697,22 @@ fn prepareTranscriptSurfacePaintInternal(
     defer if (owned_hard_lines) |lines| lines.deinit(alloc);
 
     var top_row: u16 = initial_top;
-    if (solved_area == null) {
-        if (commit_runtime_state) {
-            self.last_paint_bottom_reserved_rows = reserved_bottom_rows;
-        }
-    }
     const bottom_row: u16 = initial_bottom;
     if (bottom_row < top_row) {
         if (commit_runtime_state) self.pending_scroll_compact = true;
         debug_trace.logf("render", "viewport_skip bottom={d} < top={d} (band collapsed)", .{ bottom_row, top_row });
-        if (solved_area == null) {
-            try compactAfterCollapsedResize(self, metrics);
-            top_row = @max(if (self.viewport_top_row < 1) 1 else self.viewport_top_row, self.owned_top_row);
-        }
-        if (bottom_row < top_row) return prepared;
-    }
-    if (solved_area == null) {
-        try compactAfterCollapsedResize(self, metrics);
-        top_row = @max(if (self.viewport_top_row < 1) 1 else self.viewport_top_row, self.owned_top_row);
+        return prepared;
     }
     prepared.projection_area = .{ .top = top_row, .bottom = bottom_row };
 
     const transcript_line_count = hard_lines.len();
-    // This count sizes the appendAssumeCapacity walk below, which expands
-    // folded blocks only through a source snapshot's summary indices.
-    const expand_folded_summaries = !commit_runtime_state or
-        source.recorded_entries_authoritative;
-    const total_lines = if (expand_folded_summaries)
-        source_preparation.visibleTranscriptLineCountFromSource(
-            self,
-            transcript_line_count,
-            source.folded_summary_indices,
-        )
-    else
-        transcript_line_count;
+    const total_lines = transcript_line_count;
     var visible_rows: u16 = bottom_row - top_row + 1;
 
     const capture_line_provenance = source.line_provenance.len > 0;
     var repl_line_idx: usize = total_lines;
-    var tracked_visible_line: ?usize = null;
     const precomputed_plain_lines =
         !effective_replaceable_last_line and
-        tracked_entry_start_line == null and
         total_lines == transcript_line_count and
         source.transcript_visible_lines.len == transcript_line_count and
         source.transcript_line_visual_rows.len == transcript_line_count and
@@ -1916,36 +1730,6 @@ fn prepareTranscriptSurfacePaintInternal(
         }
         var transcript_index: usize = 0;
         while (transcript_index < transcript_line_count) : (transcript_index += 1) {
-            if (tracked_entry_start_line == transcript_index) {
-                tracked_visible_line = prepared.visible_lines.items.len;
-            }
-            const matched_block = if (expand_folded_summaries)
-                source_preparation.foldedBlockAtTranscriptLine(
-                    self,
-                    source.folded_summary_indices,
-                    transcript_index,
-                )
-            else
-                null;
-
-            if (matched_block) |block| {
-                const effective_cols: u16 = if (self.layout.cols > 2) self.layout.cols - 2 else self.layout.cols;
-                for (block.lines.items) |line| {
-                    const trimmed = stripTrailingNewline(line.text);
-                    prepared.visible_lines.appendAssumeCapacity(.{ .folded_line = .{ .text = line.text, .stream = line.stream } });
-                    prepared.line_visual_rows.appendAssumeCapacity(visualRowsForLine(trimmed, effective_cols));
-                    if (capture_line_provenance) {
-                        prepared.line_provenance.appendAssumeCapacity(.{
-                            .folded_command_output = .{
-                                .entry_id = block.summary_entry_id,
-                                .stream = line.stream,
-                            },
-                        });
-                    }
-                }
-                continue;
-            }
-
             const ref = hardLineRefAt(hard_lines, transcript_buf.bytes.len, transcript_index);
             const transcript_ref = TranscriptRef{ .ref = ref };
             const text = transcript_ref.resolve(transcript_buf);
@@ -2121,27 +1905,6 @@ fn prepareTranscriptSurfacePaintInternal(
             }
         }
     }
-    if (comptime @hasField(@TypeOf(self.*), "tail_viewport_request")) {
-        if (self.tail_viewport_request) |request| {
-            const resolution = viewport_selection.resolveTailOffset(.{
-                .total_rows = prepared.sourceTotalVisualRows(),
-                .visible_rows = visible_rows,
-                .policy = request,
-            });
-            setSelectionVisualOffset(
-                &viewport_selection_snapshot,
-                prepared.sourceVisualRows(),
-                resolution.start_visual_row,
-            );
-            rows_budget = unusedRowsForSelection(
-                prepared.sourceVisualRows(),
-                viewport_selection_snapshot,
-                visible_rows,
-            );
-            welcome_decision = .none;
-            self.tail_viewport_resolution = resolution;
-        }
-    }
     if (forced_visual_offset) |visual_offset| {
         const remaining_visual_rows = projectionRemainingVisualRows(
             &prepared,
@@ -2236,17 +1999,6 @@ fn prepareTranscriptSurfacePaintInternal(
         self.paint_trace.transcript_entries != self.notebook.entries.items.len;
     prepared.trace_transcript_frame = trace_transcript_frame;
     prepared.trace_visible_rows = visible_rows;
-    if (commit_runtime_state) {
-        self.paint_trace.transcript_initialized = true;
-        self.paint_trace.transcript_top = top_row;
-        self.paint_trace.transcript_bottom = bottom_row;
-        self.paint_trace.transcript_start_line = start_line;
-        self.paint_trace.transcript_total_lines = render_total_lines;
-        self.paint_trace.transcript_visible_rows = visible_rows;
-        self.paint_trace.transcript_partial_skip_rows = partial_skip_rows;
-        self.paint_trace.transcript_entries = self.notebook.entries.items.len;
-        self.paint_trace.transcript_log_frame = trace_transcript_frame;
-    }
     if (trace_transcript_frame) {
         debug_trace.logf(
             "paint",
@@ -2266,18 +2018,6 @@ fn prepareTranscriptSurfacePaintInternal(
         );
     }
 
-    if (commit_runtime_state and solved_area == null) {
-        self.last_visible_transcript_top_row = top_row;
-        self.last_visible_transcript_start_line = start_line;
-        self.last_visible_transcript_partial_skip_rows = partial_skip_rows;
-        self.last_visible_transcript_split_active = viewport_selection_snapshot.split_active;
-        self.last_visible_transcript_split_prefix_lines = viewport_selection_snapshot.split_prefix_lines;
-        self.last_visible_transcript_split_suffix_start_line = viewport_selection_snapshot.split_suffix_start_line;
-        self.last_visible_transcript_tail_kind = viewport_selection_snapshot.tail_kind;
-        self.resetCursorTracking();
-        self.cursor_row = top_row;
-    }
-
     prepared.selection = viewport_selection_snapshot;
     prepared.total_lines = render_total_lines;
     prepared.transcript_ends_with_newline = hard_lines.ends_with_newline;
@@ -2290,21 +2030,9 @@ fn prepareTranscriptSurfacePaintInternal(
         .replaceable_row = effective_replaceable_row,
     };
     if (commit_runtime_state) {
-        if (solved_area == null) {
-            try refreshPreparedTranscriptState(self, alloc, &prepared, true);
-        } else {
-            try refreshPreparedTranscriptState(self, alloc, &prepared, false);
-        }
+        try refreshPreparedTranscriptState(self, alloc, &prepared);
     } else {
-        try refreshPreparedTranscriptState(&render_context, alloc, &prepared, false);
-    }
-    if (tracked_visible_line) |line_index| {
-        prepared.tracked_entry_row = rowForVisibleLineIndex(
-            prepared.selection,
-            prepared.sourceVisualRows(),
-            line_index,
-            prepared.selection.bottom_row,
-        );
+        try refreshPreparedTranscriptState(&render_context, alloc, &prepared);
     }
     return prepared;
 }
@@ -2313,7 +2041,6 @@ fn refreshPreparedTranscriptState(
     self: anytype,
     alloc: Allocator,
     prepared: *PreparedTranscriptSurfacePaint,
-    comptime commit_runtime_state: bool,
 ) !void {
     if (prepared.total_lines == 0) return;
 
@@ -2353,18 +2080,10 @@ fn refreshPreparedTranscriptState(
         self.replaceable_row,
     );
 
-    if (commit_runtime_state) {
-        self.last_visible_transcript_last_row = rendered_rows.last_visible_row;
-        self.last_visible_transcript_last_row_blank = rendered_rows.last_visible_row_blank;
-        self.last_viewport_selection = prepared.selection;
-        self.cursor_row = prepared.cursor.cursor_row;
-        self.cursor_col = prepared.cursor.cursor_col;
-        if (self.notebook.replaceable_last_line) self.replaceable_row = prepared.cursor.replaceable_row;
-    }
     debug_trace.logf(
         "render",
         "viewport_prepared cursor={d},{d} last_visible_row={d} replaceable_row={d} reserved_rows={d}",
-        .{ prepared.cursor.cursor_row, prepared.cursor.cursor_col, rendered_rows.last_visible_row, prepared.cursor.replaceable_row, prepared.bottom_reserved_rows },
+        .{ prepared.cursor.cursor_row, prepared.cursor.cursor_col, rendered_rows.last_visible_row, prepared.cursor.replaceable_row, @as(u16, 0) },
     );
 }
 
@@ -2457,7 +2176,6 @@ pub fn reprojectPreparedTranscriptForVisualOffset(
         &render_context,
         alloc,
         prepared,
-        false,
     );
     if (prepared.selection.last_visible_row > area.bottom) {
         return error.InvalidTranscriptTransition;
@@ -2574,7 +2292,6 @@ pub fn stagePreparedTranscriptForVisualOffset(
         &render_context,
         alloc,
         prepared,
-        false,
     );
     if (prepared.selection.last_visible_row > area.bottom) {
         return error.InvalidTranscriptTransition;
@@ -2649,12 +2366,103 @@ fn prepareControlBoundaryInterruptible(
 
     var state = try transcriptStateGrid(alloc, cols);
     defer state.deinit();
-    try feedStateInterruptible(&state, bytes[0..raw_offset], checkpoint);
+    if (!try tryFeedControlOnlyPrefix(&state, bytes[0..raw_offset], checkpoint)) {
+        try feedStateInterruptible(&state, bytes[0..raw_offset], checkpoint);
+    }
     if (!state.atControlSequenceBoundary()) {
         return error.InvalidTranscriptTransition;
     }
 
     return captureControlBoundary(alloc, &state);
+}
+
+fn prepareControlBoundaryFullForOracle(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_offset: usize,
+) !PreparedControlBoundary {
+    if (raw_offset > bytes.len) return error.InvalidTranscriptTransition;
+    var state = try transcriptStateGrid(alloc, cols);
+    defer state.deinit();
+    try state.feed(bytes[0..raw_offset]);
+    if (!state.atControlSequenceBoundary()) {
+        return error.InvalidTranscriptTransition;
+    }
+    return captureControlBoundary(alloc, &state);
+}
+
+/// Fast path for computing the presentation boundary (SGR + OSC-8 + cursor
+/// column/pending_wrap) at the end of `slice` when `state` starts at a control
+/// sequence boundary. Everything before the last `\n` only affects the final
+/// presentation state through SGR (`CSI ... m`) and OSC (`ESC ] ... BEL/ST`)
+/// sequences because `\n` resets `cursor_col = 1` and `pending_wrap = false`
+/// on a one-row `transcriptStateGrid`. Returns `false` if any other escape
+/// sequence appears before the last `\n`, letting the caller fall back to a
+/// full VT feed.
+fn tryFeedControlOnlyPrefix(
+    state: *vt_emulator.Grid,
+    slice: []const u8,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !bool {
+    if (!state.atControlSequenceBoundary()) return false;
+    const last_nl = std.mem.findScalarLast(u8, slice, '\n') orelse return false;
+    const prefix = slice[0..last_nl];
+    if (prefix.len < 512) return false;
+
+    // Validate all ESC sequences in `prefix` before mutating `state`, so a
+    // fallback never sees a partially mutated state.
+    var pos: usize = 0;
+    while (std.mem.findScalarPos(u8, prefix, pos, 0x1b)) |esc| {
+        const seq_end = controlOnlySequenceEnd(prefix, esc) orelse return false;
+        pos = seq_end;
+    }
+
+    pos = 0;
+    while (std.mem.findScalarPos(u8, prefix, pos, 0x1b)) |esc| {
+        const seq_end = controlOnlySequenceEnd(prefix, esc).?;
+        try build_checkpoint.consume(checkpoint, seq_end - pos);
+        try state.feed(prefix[esc..seq_end]);
+        pos = seq_end;
+    }
+    try build_checkpoint.consume(checkpoint, last_nl - pos + 1);
+    try state.feed("\n");
+    try feedStateInterruptible(state, slice[last_nl + 1 ..], checkpoint);
+    return true;
+}
+
+/// If `bytes[esc..]` starts a complete SGR (`ESC [ ... m`) or OSC (`ESC ] ...
+/// BEL` / `ESC ] ... ESC \`) sequence that neither reads nor depends on cursor
+/// position or cell contents, returns the index right after it.
+fn controlOnlySequenceEnd(bytes: []const u8, esc: usize) ?usize {
+    if (esc + 1 >= bytes.len) return null;
+    switch (bytes[esc + 1]) {
+        '[' => {
+            var i = esc + 2;
+            while (i < bytes.len) : (i += 1) {
+                const b = bytes[i];
+                if (b >= 0x40 and b <= 0x7e) {
+                    return if (b == 'm') i + 1 else null;
+                }
+                if (b < 0x20 or b > 0x3f) return null;
+            }
+            return null;
+        },
+        ']' => {
+            var i = esc + 2;
+            while (i < bytes.len) : (i += 1) {
+                const b = bytes[i];
+                if (b == 0x07) return i + 1;
+                if (b == 0x18 or b == 0x1a) return null;
+                if (b == 0x1b) {
+                    if (i + 1 < bytes.len and bytes[i + 1] == '\\') return i + 2;
+                    return null;
+                }
+            }
+            return null;
+        },
+        else => return null,
+    }
 }
 
 /// The bytes a state grid reads between two polls for input.
@@ -2736,7 +2544,9 @@ fn advanceControlBoundary(
         known.boundary.cursor_col,
         known.boundary.pending_wrap,
     );
-    try feedStateInterruptible(&state, bytes[known.offset..raw_offset], checkpoint);
+    if (!try tryFeedControlOnlyPrefix(&state, bytes[known.offset..raw_offset], checkpoint)) {
+        try feedStateInterruptible(&state, bytes[known.offset..raw_offset], checkpoint);
+    }
     if (!state.atControlSequenceBoundary()) {
         return error.InvalidTranscriptTransition;
     }
@@ -2794,7 +2604,9 @@ fn oracleFullFeed(bytes: []const u8, cols: u16, raw_offset: usize) !OracleFeed {
     // ones whether the feed was made before or not.
     var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer scratch.deinit();
-    const full = try prepareControlBoundary(scratch.allocator(), bytes, cols, raw_offset);
+    const counted = vt_emulator.test_fed_bytes;
+    defer vt_emulator.test_fed_bytes = counted;
+    const full = try prepareControlBoundaryFullForOracle(scratch.allocator(), bytes, cols, raw_offset);
     const arena = oracle_feed_arena.allocator();
     const feed: OracleFeed = .{
         .resume_bytes = try arena.dupe(u8, full.resume_bytes),
@@ -2824,24 +2636,6 @@ fn checkControlBoundaryAgainstFull(
         "control boundary oracle mismatch offset={d} full_resume={d} advanced_resume={d} full_col={d} advanced_col={d}",
         .{ raw_offset, full.resume_bytes.len, advanced.resume_bytes.len, full.cursor_col, advanced.cursor_col },
     );
-    return error.TranscriptOracleMismatch;
-}
-
-/// The oracle for a projection resume advanced from `base_offset`: feeds the
-/// whole prefix up to `offset` and compares the endpoint. A mismatch fails a
-/// test.
-fn checkResumeEndpointAgainstFull(
-    bytes: []const u8,
-    cols: u16,
-    base_offset: usize,
-    offset: usize,
-    advanced: *const PreparedResumeDocumentAppend,
-) !void {
-    const full = try oracleFullFeed(bytes, cols, offset);
-    if (std.mem.eql(u8, full.resume_bytes, advanced.endpoint_resume_bytes) and
-        full.cursor_col == advanced.endpoint_cursor_col and
-        full.pending_wrap == advanced.endpoint_pending_wrap) return;
-    debug_trace.logf("render", "projection resume oracle mismatch offset={d} base={d}", .{ offset, base_offset });
     return error.TranscriptOracleMismatch;
 }
 
@@ -3006,28 +2800,26 @@ fn replacePreparedProjectionResumeBytesForFlowOffset(
             if (resolved_offset == offset) return;
         }
         if (projectionResumeBase(prepared, offset)) |base| {
-            var advanced = try prepareResumeDocumentAppend(
+            var advanced = try advanceControlBoundary(
                 alloc,
                 prepared.bytes,
                 cols,
-                base.offset,
+                base,
                 offset,
-                false,
-                base.boundary,
-                false,
+                null,
             );
             defer advanced.deinit(alloc);
             if (source_preparation.prefix_oracle) {
-                try checkResumeEndpointAgainstFull(prepared.bytes, cols, base.offset, offset, &advanced);
+                try checkControlBoundaryAgainstFull(prepared.bytes, cols, offset, &advanced);
             }
             if (prepared.projection_resume_bytes.len > 0) {
                 alloc.free(prepared.projection_resume_bytes);
             }
-            prepared.projection_resume_bytes = advanced.endpoint_resume_bytes;
-            advanced.endpoint_resume_bytes = &.{};
+            prepared.projection_resume_bytes = advanced.resume_bytes;
+            advanced.resume_bytes = &.{};
             prepared.projection_resume_flow_offset = offset;
-            prepared.projection_resume_cursor_col = advanced.endpoint_cursor_col;
-            prepared.projection_resume_pending_wrap = advanced.endpoint_pending_wrap;
+            prepared.projection_resume_cursor_col = advanced.cursor_col;
+            prepared.projection_resume_pending_wrap = advanced.pending_wrap;
             return;
         }
     }
@@ -3099,39 +2891,6 @@ pub fn seedPreparedPresentationBoundary(
     };
 }
 
-/// Returns allocator-owned terminal-wire bytes when boundary state or LF is
-/// present. An empty slice means the raw source slice is LF-free and wire-safe.
-fn prepareTranscriptDocumentAppendBytes(
-    alloc: Allocator,
-    bytes: []const u8,
-    cols: u16,
-    raw_start: usize,
-    raw_end: usize,
-    close_endpoint: bool,
-) ![]u8 {
-    if (raw_start > raw_end or raw_end > bytes.len) {
-        return error.InvalidTranscriptTransition;
-    }
-
-    var append = try prepareTranscriptDocumentAppend(alloc, bytes, cols, raw_start, raw_end, close_endpoint);
-    defer append.deinit(alloc);
-    const result = append.bytes;
-    append.bytes = &.{};
-    return result;
-}
-
-/// Owns wire bytes and the source boundary needed for a cursor-addressed append.
-pub fn prepareTranscriptDocumentAppend(
-    alloc: Allocator,
-    bytes: []const u8,
-    cols: u16,
-    raw_start: usize,
-    raw_end: usize,
-    close_endpoint: bool,
-) !PreparedResumeDocumentAppend {
-    return prepareTranscriptDocumentAppendFrom(alloc, bytes, cols, raw_start, raw_end, close_endpoint, null);
-}
-
 /// The presentation state after the first `offset` bytes of a flow, computed
 /// earlier for these same bytes at the same width.
 pub const KnownControlBoundary = struct {
@@ -3144,6 +2903,7 @@ pub const KnownControlBoundary = struct {
 pub const FrameProofCell = struct {
     alloc: Allocator,
     measured: bool = false,
+    oom: bool = false,
     proof: ?MeasuredScreenProof = null,
 
     pub fn create(alloc: Allocator) !*FrameProofCell {
@@ -3157,6 +2917,7 @@ pub const FrameProofCell = struct {
         if (self.proof) |*proof| proof.deinit(self.alloc);
         self.proof = null;
         self.measured = false;
+        self.oom = false;
     }
 
     pub fn destroy(self: *FrameProofCell) void {
@@ -3195,37 +2956,6 @@ const MeasuredScreenProof = struct {
     }
 };
 
-/// Like `prepareTranscriptDocumentAppend`, but when `known` lies at or before
-/// `raw_start` it resumes the emulator there and feeds only the bytes after
-/// it, instead of the whole flow before the append. The caller guarantees
-/// `bytes[0..known.offset]` are the bytes `known` was computed from.
-fn prepareTranscriptDocumentAppendFrom(
-    alloc: Allocator,
-    bytes: []const u8,
-    cols: u16,
-    raw_start: usize,
-    raw_end: usize,
-    close_endpoint: bool,
-    known: ?KnownControlBoundary,
-) !PreparedResumeDocumentAppend {
-    var start = try controlBoundaryAt(alloc, bytes, cols, raw_start, known);
-    defer start.deinit(alloc);
-    return prepareResumeDocumentAppend(
-        alloc,
-        bytes,
-        cols,
-        raw_start,
-        raw_end,
-        close_endpoint,
-        .{
-            .resume_bytes = start.resume_bytes,
-            .cursor_col = start.cursor_col,
-            .pending_wrap = start.pending_wrap,
-        },
-        true,
-    );
-}
-
 test "an append resumed from a known boundary equals one from the whole flow" {
     const alloc = std.testing.allocator;
     // Colors that span lines, an open hyperlink, wide runes that wrap at a
@@ -3247,15 +2977,21 @@ test "an append resumed from a known boundary equals one from the whole flow" {
             var raw_start = known_at;
             while (raw_start <= flow.len) : (raw_start += 5) {
                 const raw_end = @min(flow.len, raw_start + 17);
-                var full = prepareTranscriptDocumentAppend(alloc, flow, cols, raw_start, raw_end, true) catch |err| switch (err) {
+                var full = prepareTranscriptDocumentAppendForTest(alloc, flow, cols, raw_start, raw_end, true) catch |err| switch (err) {
                     error.InvalidTranscriptTransition => continue,
                     else => return err,
                 };
                 defer full.deinit(alloc);
-                var resumed = try prepareTranscriptDocumentAppendFrom(alloc, flow, cols, raw_start, raw_end, true, .{
+                var start = try controlBoundaryAt(alloc, flow, cols, raw_start, .{
                     .offset = known_at,
                     .boundary = .{ .resume_bytes = known.resume_bytes, .cursor_col = known.cursor_col, .pending_wrap = known.pending_wrap },
                 });
+                defer start.deinit(alloc);
+                var resumed = try prepareResumeDocumentAppend(alloc, flow, cols, raw_start, raw_end, true, .{
+                    .resume_bytes = start.resume_bytes,
+                    .cursor_col = start.cursor_col,
+                    .pending_wrap = start.pending_wrap,
+                }, true);
                 defer resumed.deinit(alloc);
                 try std.testing.expectEqualStrings(full.bytes, resumed.bytes);
                 try std.testing.expectEqualStrings(full.endpoint_resume_bytes, resumed.endpoint_resume_bytes);
@@ -3307,7 +3043,7 @@ test "document append preparation emits terminal-ready newlines" {
         .{ .input = "one\r\ntwo\r", .expected = "one\r\ntwo\r" },
     };
     for (cases) |case| {
-        const prepared = try prepareTranscriptDocumentAppendBytes(
+        var prepared = try prepareTranscriptDocumentAppendForTest(
             std.testing.allocator,
             case.input,
             80,
@@ -3315,11 +3051,11 @@ test "document append preparation emits terminal-ready newlines" {
             case.input.len,
             false,
         );
-        defer std.testing.allocator.free(prepared);
-        try std.testing.expectEqualStrings(case.expected, prepared);
+        defer prepared.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.expected, prepared.bytes);
     }
 
-    const prepared = try prepareTranscriptDocumentAppendBytes(
+    var prepared = try prepareTranscriptDocumentAppendForTest(
         std.testing.allocator,
         "no newline",
         80,
@@ -3327,7 +3063,8 @@ test "document append preparation emits terminal-ready newlines" {
         "no newline".len,
         false,
     );
-    try std.testing.expectEqual(@as(usize, 0), prepared.len);
+    defer prepared.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), prepared.bytes.len);
 }
 
 test "document append preparation preserves presentation boundaries" {
@@ -3335,7 +3072,7 @@ test "document append preparation preserves presentation boundaries" {
     const raw = "old\nnew";
     const close = "\x1b]8;;\x1b\\";
     const source = open ++ raw ++ close;
-    const prepared = try prepareTranscriptDocumentAppendBytes(
+    var prepared = try prepareTranscriptDocumentAppendForTest(
         std.testing.allocator,
         source,
         80,
@@ -3343,22 +3080,46 @@ test "document append preparation preserves presentation boundaries" {
         open.len + raw.len,
         true,
     );
-    defer std.testing.allocator.free(prepared);
-    try std.testing.expectEqualStrings(open ++ "old\r\nnew" ++ close, prepared);
+    defer prepared.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(open ++ "old\r\nnew" ++ close, prepared.bytes);
 }
 
 pub const PreparedResumeDocumentAppend = struct {
     bytes: []u8 = &.{},
+    document_len: usize = 0,
     start_pending_wrap: bool = false,
     endpoint_resume_bytes: []u8 = &.{},
     endpoint_pending_wrap: bool = false,
     endpoint_cursor_col: u16 = 1,
+    checkpoint_resume_bytes: []u8 = &.{},
+    checkpoint_pending_wrap: bool = false,
+    checkpoint_cursor_col: u16 = 1,
+    checkpoint_captured: bool = false,
+    skip: ?render_engine.frame_scroll_plan.DocumentSkip = null,
+
+    pub fn document(self: PreparedResumeDocumentAppend) []const u8 {
+        return self.bytes[0..self.document_len];
+    }
 
     pub fn deinit(self: *PreparedResumeDocumentAppend, alloc: Allocator) void {
         if (self.bytes.len > 0) alloc.free(self.bytes);
         if (self.endpoint_resume_bytes.len > 0) alloc.free(self.endpoint_resume_bytes);
+        if (self.checkpoint_resume_bytes.len > 0) alloc.free(self.checkpoint_resume_bytes);
         self.* = undefined;
     }
+};
+
+const ResumeDocumentAppendOptions = struct {
+    /// Optional raw byte offset inside `(raw_start, raw_end)` where the caller
+    /// wants the presentation boundary snapshotted (e.g. the new viewport top)
+    /// so the next frame's screen proof starts there without re-feeding.
+    checkpoint_offset: ?usize = null,
+    /// Optional raw byte offset inside `(raw_start, raw_end)` ending the
+    /// scrolled-off prefix that `DocumentSkip` may omit from downstream VT grids.
+    skip_end_raw: ?usize = null,
+    /// Terminal height required to guarantee the rows after `skip_end_raw`
+    /// scroll every skipped row off the screen.
+    screen_rows: ?u16 = null,
 };
 
 pub fn prepareResumeDocumentAppend(
@@ -3370,6 +3131,39 @@ pub fn prepareResumeDocumentAppend(
     close_endpoint: bool,
     start: PresentationBoundary,
     materialize_bytes: bool,
+) !PreparedResumeDocumentAppend {
+    return prepareResumeDocumentAppendWithOptions(
+        alloc,
+        bytes,
+        cols,
+        raw_start,
+        raw_end,
+        close_endpoint,
+        start,
+        materialize_bytes,
+        .{},
+    );
+}
+
+fn canStartAppendSkip(state: vt_emulator.Grid) bool {
+    return state.appliesNextByteAtOnce() and
+        state.cursor_col == 1 and
+        !state.pending_wrap and
+        state.autowrap and
+        state.current_style.eql(.{}) and
+        state.active_hyperlink_params.len == 0;
+}
+
+pub fn prepareResumeDocumentAppendWithOptions(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_start: usize,
+    raw_end: usize,
+    close_endpoint: bool,
+    start: PresentationBoundary,
+    materialize_bytes: bool,
+    options: ResumeDocumentAppendOptions,
 ) !PreparedResumeDocumentAppend {
     if (raw_start > raw_end or raw_end > bytes.len) {
         return error.InvalidTranscriptTransition;
@@ -3383,9 +3177,120 @@ pub fn prepareResumeDocumentAppend(
         start.pending_wrap,
     );
 
-    const raw_bytes = bytes[raw_start..raw_end];
-    try state.feed(raw_bytes);
+    const checkpoint_target: ?usize = if (options.checkpoint_offset) |offset|
+        if (offset > raw_start and offset < raw_end) offset else null
+    else
+        null;
+    const skip_end_target: ?usize = if (materialize_bytes and options.screen_rows != null)
+        if (options.skip_end_raw) |offset|
+            if (offset > raw_start and offset < raw_end) offset else null
+        else
+            null
+    else
+        null;
+
+    var checkpoint_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer checkpoint_writer.deinit();
+    var checkpoint_cursor_col: u16 = 1;
+    var checkpoint_pending_wrap = false;
+    var checkpoint_captured = false;
+
+    const Feeder = struct {
+        state: *vt_emulator.Grid,
+        bytes: []const u8,
+        cursor: usize,
+        checkpoint_target: ?usize,
+        checkpoint_writer: *std.Io.Writer.Allocating,
+        checkpoint_cursor_col: *u16,
+        checkpoint_pending_wrap: *bool,
+        checkpoint_captured: *bool,
+
+        fn feedTo(self: *@This(), target: usize, advances: ?*u32) !void {
+            if (target <= self.cursor) return;
+            if (self.checkpoint_target) |cp| {
+                if (!self.checkpoint_captured.* and cp > self.cursor and cp <= target) {
+                    try self.feedChunk(self.bytes[self.cursor..cp], advances);
+                    if (self.state.atControlSequenceBoundary()) {
+                        try self.state.writePresentationResume(&self.checkpoint_writer.writer);
+                        self.checkpoint_cursor_col.* = self.state.cursor_col;
+                        self.checkpoint_pending_wrap.* = self.state.pending_wrap;
+                        self.checkpoint_captured.* = true;
+                    }
+                    self.cursor = cp;
+                }
+            }
+            if (self.cursor < target) {
+                try self.feedChunk(self.bytes[self.cursor..target], advances);
+                self.cursor = target;
+            }
+        }
+
+        fn feedChunk(self: *@This(), chunk: []const u8, advances: ?*u32) !void {
+            if (advances) |count| {
+                try feedCountingAdvances(self.state, chunk, count);
+            } else {
+                try self.state.feed(chunk);
+            }
+        }
+    };
+
+    var feeder = Feeder{
+        .state = &state,
+        .bytes = bytes,
+        .cursor = raw_start,
+        .checkpoint_target = checkpoint_target,
+        .checkpoint_writer = &checkpoint_writer,
+        .checkpoint_cursor_col = &checkpoint_cursor_col,
+        .checkpoint_pending_wrap = &checkpoint_pending_wrap,
+        .checkpoint_captured = &checkpoint_captured,
+    };
+
+    var skip_start_raw: ?usize = null;
+    var skip_end_raw: usize = 0;
+    var skip_rows: u32 = 0;
+    var after_rows: u32 = 0;
+    var skip_valid = false;
+    var skip_resume_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer skip_resume_writer.deinit();
+
+    if (skip_end_target) |skip_end| {
+        if (canStartAppendSkip(state)) {
+            skip_start_raw = raw_start;
+        } else {
+            var search = raw_start;
+            var attempts: usize = 0;
+            while (search < skip_end and attempts < 8) : (attempts += 1) {
+                const rel_nl = std.mem.findScalar(u8, bytes[search..skip_end], '\n') orelse break;
+                const next_line = search + rel_nl + 1;
+                try feeder.feedTo(next_line, null);
+                if (canStartAppendSkip(state)) {
+                    skip_start_raw = next_line;
+                    break;
+                }
+                search = next_line;
+            }
+        }
+        if (skip_start_raw) |skip_start| {
+            if (skip_start < skip_end and std.mem.find(u8, bytes[skip_start..skip_end], "\x1b]8;") == null) {
+                try feeder.feedTo(skip_end, &skip_rows);
+                if (skip_rows > 0 and skip_rows <= std.math.maxInt(u16) and
+                    state.appliesNextByteAtOnce() and state.autowrap and
+                    state.cursor_col == 1 and !state.pending_wrap and
+                    state.active_hyperlink_params.len == 0)
+                {
+                    try state.writePresentationResume(&skip_resume_writer.writer);
+                    skip_end_raw = skip_end;
+                    skip_valid = true;
+                }
+            }
+        }
+    }
+
+    try feeder.feedTo(raw_end, if (skip_valid) &after_rows else null);
     if (!state.atControlSequenceBoundary()) return error.InvalidTranscriptTransition;
+    if (skip_valid and after_rows < options.screen_rows.?) skip_valid = false;
+
+    const raw_bytes = bytes[raw_start..raw_end];
 
     var resume_writer: std.Io.Writer.Allocating = .init(alloc);
     defer resume_writer.deinit();
@@ -3398,10 +3303,16 @@ pub fn prepareResumeDocumentAppend(
         .start_pending_wrap = start.pending_wrap,
         .endpoint_pending_wrap = state.pending_wrap,
         .endpoint_cursor_col = state.cursor_col,
+        .checkpoint_pending_wrap = checkpoint_pending_wrap,
+        .checkpoint_cursor_col = checkpoint_cursor_col,
+        .checkpoint_captured = checkpoint_captured,
     };
     errdefer result.deinit(alloc);
     if (resume_writer.written().len > 0) {
         result.endpoint_resume_bytes = try resume_writer.toOwnedSlice();
+    }
+    if (checkpoint_captured and checkpoint_writer.written().len > 0) {
+        result.checkpoint_resume_bytes = try checkpoint_writer.toOwnedSlice();
     }
     const steady_bytes = steady_writer.written();
     const parts = [_][]const u8{ start.resume_bytes, raw_bytes, steady_bytes };
@@ -3419,15 +3330,22 @@ pub fn prepareResumeDocumentAppend(
         (start.resume_bytes.len > 0 or steady_bytes.len > 0 or
             std.mem.findScalar(u8, raw_bytes, '\n') != null))
     {
-        result.bytes = try alloc.alloc(
-            u8,
-            start.resume_bytes.len + raw_bytes.len + steady_bytes.len +
-                extra_carriage_returns,
-        );
+        const doc_len = start.resume_bytes.len + raw_bytes.len + steady_bytes.len + extra_carriage_returns;
+        const skip_resume = if (skip_valid) skip_resume_writer.written() else &.{};
+        result.bytes = try alloc.alloc(u8, doc_len + skip_resume.len);
+        result.document_len = doc_len;
         var offset: usize = 0;
         previous_was_carriage_return = false;
-        for (parts) |part| {
-            for (part) |byte| {
+        const rel_skip_start = if (skip_valid) skip_start_raw.? - raw_start else 0;
+        const rel_skip_end = if (skip_valid) skip_end_raw - raw_start else 0;
+        var mat_skip_start: usize = 0;
+        var mat_skip_end: usize = 0;
+        for (parts, 0..) |part, part_index| {
+            for (part, 0..) |byte, byte_index| {
+                if (skip_valid and part_index == 1) {
+                    if (byte_index == rel_skip_start) mat_skip_start = offset;
+                    if (byte_index == rel_skip_end) mat_skip_end = offset;
+                }
                 if (byte == '\n' and !previous_was_carriage_return) {
                     result.bytes[offset] = '\r';
                     offset += 1;
@@ -3436,22 +3354,24 @@ pub fn prepareResumeDocumentAppend(
                 offset += 1;
                 previous_was_carriage_return = byte == '\r';
             }
+            if (skip_valid and part_index == 1 and rel_skip_end == part.len) {
+                mat_skip_end = offset;
+            }
+        }
+        std.debug.assert(offset == doc_len);
+        if (skip_valid) {
+            if (skip_resume.len > 0) @memcpy(result.bytes[doc_len..], skip_resume);
+            result.skip = .{
+                .start = mat_skip_start,
+                .len = mat_skip_end,
+                .rows = @intCast(skip_rows),
+                .rows_after = after_rows,
+                .cols = cols,
+                .resume_bytes = result.bytes[doc_len..],
+            };
         }
     }
     return result;
-}
-
-fn prepareResetReplayDocument(
-    self: anytype,
-    alloc: Allocator,
-    transcript_bytes: []const u8,
-    visible_lines: []const VisibleTranscriptLine,
-    line_visual_rows: []const u16,
-    last_row_ended: bool,
-    rows_below_last_row: u16,
-) ![]u8 {
-    const document = try prepareResetReplayDocumentWithSkip(self, alloc, transcript_bytes, visible_lines, line_visual_rows, last_row_ended, rows_below_last_row, null);
-    return document.bytes;
 }
 
 /// A reset replay document and its `DocumentSkip`. `bytes` owns the
@@ -3460,8 +3380,6 @@ const ResetReplayDocument = struct {
     bytes: []u8 = &.{},
     document_len: usize = 0,
     skip: ?render_engine.frame_scroll_plan.DocumentSkip = null,
-    /// The document ends its last line with a line feed of its own.
-    ends_last_line: bool = false,
 
     pub fn document(self: ResetReplayDocument) []const u8 {
         return self.bytes[0..self.document_len];
@@ -3602,7 +3520,6 @@ pub fn prepareResetReplayDocumentWithSkip(
     return .{
         .bytes = bytes,
         .document_len = document_len,
-        .ends_last_line = ends_last_line,
         .skip = if (keep_skip) .{
             .len = skip_len.?,
             .rows = @intCast(skip_rows),
@@ -3667,37 +3584,6 @@ test "a control boundary inside a character split across reads is refused" {
     try std.testing.expectError(error.InvalidTranscriptTransition, controlBoundaryAt(alloc, bytes, 20, 4, null));
 }
 
-test "reset replay document preserves folded rows without filler" {
-    const alloc = std.testing.allocator;
-    var batch = try transcriptTestBatch(alloc, "hidden raw source\ntail", 24);
-    defer batch.deinit(alloc);
-    batch.lines[0] = .{ .folded_line = .{ .text = "folded-prefix", .stream = .stdout } };
-    batch.line_visual_rows[0] = 1;
-
-    var host = TestTranscriptPainterHost.init(alloc, testLayout(24, 8, 4));
-    defer host.deinit();
-    const replay = try prepareResetReplayDocument(
-        &host,
-        alloc,
-        batch.transcript_bytes,
-        batch.lines,
-        batch.line_visual_rows,
-        false,
-        0,
-    );
-    defer if (replay.len > 0) alloc.free(replay);
-
-    try std.testing.expect(std.mem.find(u8, replay, "│ folded-prefix") != null);
-    try std.testing.expect(std.mem.find(u8, replay, "tail") != null);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, replay, "\r\n"));
-
-    var terminal = try vt_emulator.Grid.init(alloc, 24, 1);
-    defer terminal.deinit();
-    var stats: vt_emulator.FeedStats = .{};
-    try terminal.feedWithStats(replay, &stats);
-    try std.testing.expectEqual(@as(u16, 1), stats.scroll_rows);
-}
-
 test "a reset replay skip leaves the same screen as feeding the whole document" {
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
@@ -3756,7 +3642,7 @@ test "reset replay document fills an unused terminal tail without scrolling blan
 
     var host = TestTranscriptPainterHost.init(alloc, testLayout(10, 8, 4));
     defer host.deinit();
-    const replay = try prepareResetReplayDocument(
+    const replay = (try prepareResetReplayDocumentWithSkip(
         &host,
         alloc,
         batch.transcript_bytes,
@@ -3764,7 +3650,8 @@ test "reset replay document fills an unused terminal tail without scrolling blan
         batch.line_visual_rows,
         false,
         2,
-    );
+        null,
+    )).bytes;
     defer if (replay.len > 0) alloc.free(replay);
 
     var terminal = try vt_emulator.Grid.init(alloc, 10, 4);
@@ -3797,7 +3684,7 @@ test "reset replay document crosses the u16 row chunk boundary" {
 
     var host = TestTranscriptPainterHost.init(alloc, testLayout(1, 8, 4));
     defer host.deinit();
-    const replay = try prepareResetReplayDocument(
+    const replay = (try prepareResetReplayDocumentWithSkip(
         &host,
         alloc,
         batch.transcript_bytes,
@@ -3805,7 +3692,8 @@ test "reset replay document crosses the u16 row chunk boundary" {
         batch.line_visual_rows,
         false,
         0,
-    );
+        null,
+    )).bytes;
     defer if (replay.len > 0) alloc.free(replay);
 
     try std.testing.expect(std.mem.find(u8, replay, "tail") != null);
@@ -3827,7 +3715,6 @@ fn preparedProjectionBoundary(
         if (position.line >= visible_lines.len) return null;
         const line = switch (visible_lines[position.line]) {
             .transcript => |value| value,
-            .folded_line => return null,
         };
         const text = line.ref.resolve(.{ .bytes = prepared.bytes });
         const start: usize = line.ref.ref.start;
@@ -3850,11 +3737,9 @@ fn preparedProjectionBoundary(
     }
 
     var remaining = visual_end;
-    var flow_exact = true;
     for (visible_lines, line_visual_rows) |visible, line_rows| {
         if (remaining > line_rows) {
             remaining -= line_rows;
-            if (std.meta.activeTag(visible) == .folded_line) flow_exact = false;
             continue;
         }
 
@@ -3869,7 +3754,7 @@ fn preparedProjectionBoundary(
                         @intCast(remaining),
                     );
                     break :blk .{
-                        .flow_end = if (flow_exact) start + local_end else null,
+                        .flow_end = start + local_end,
                         .line_terminated = false,
                     };
                 }
@@ -3879,14 +3764,10 @@ fn preparedProjectionBoundary(
                     end += 1;
                 }
                 break :blk .{
-                    .flow_end = if (flow_exact) end else null,
+                    .flow_end = end,
                     .line_terminated = end > start and
                         prepared.bytes[end - 1] == '\n',
                 };
-            },
-            .folded_line => .{
-                .flow_end = null,
-                .line_terminated = remaining == line_rows,
             },
         };
     }
@@ -3922,7 +3803,7 @@ pub fn paintPreparedTranscriptIntoSurface(
     alloc: Allocator,
     surface: *frame_surface.FrameSurface,
     prepared: *const PreparedTranscriptSurfacePaint,
-) !paint_plan.TranscriptPaintResult {
+) !void {
     const render_context = .{
         .layout = self.layout,
         .notebook = .{
@@ -3931,7 +3812,7 @@ pub fn paintPreparedTranscriptIntoSurface(
         },
         .replaceable_row = prepared.replaceable_row,
     };
-    const result = try paintTranscriptIntoSurfaceWithLimit(
+    try paintTranscriptIntoSurfaceWithLimit(
         &render_context,
         alloc,
         surface,
@@ -3951,30 +3832,6 @@ pub fn paintPreparedTranscriptIntoSurface(
             .visible = true,
         };
     }
-    return result;
-}
-
-fn paintTranscriptIntoSurface(
-    self: anytype,
-    alloc: Allocator,
-    surface: *frame_surface.FrameSurface,
-    batch: VisibleTranscriptBatch,
-    line_visual_rows: []const u16,
-    total_lines: usize,
-    transcript_ends_with_newline: bool,
-) !paint_plan.TranscriptPaintResult {
-    return paintTranscriptIntoSurfaceWithLimit(
-        self,
-        alloc,
-        surface,
-        batch,
-        line_visual_rows,
-        total_lines,
-        transcript_ends_with_newline,
-        null,
-        &.{},
-        null,
-    );
 }
 
 fn paintTranscriptIntoSurfaceWithLimit(
@@ -3988,16 +3845,9 @@ fn paintTranscriptIntoSurfaceWithLimit(
     max_visual_rows: ?u16,
     projection_resume_bytes: []const u8,
     projection_start_flow_offset: ?usize,
-) !paint_plan.TranscriptPaintResult {
+) !void {
+    if (total_lines == 0) return;
     const viewport = surface.plan.viewport;
-    if (total_lines == 0) {
-        return .{
-            .painted_rows = 0,
-            .first_row = 0,
-            .last_row = 0,
-            .replaceable_start_row = viewport.top_row,
-        };
-    }
 
     var rendered_rows = try renderTranscriptRows(
         self,
@@ -4047,13 +3897,6 @@ fn paintTranscriptIntoSurfaceWithLimit(
         self.replaceable_row,
     );
     surface.cursor_target = .{ .row = cursor.cursor_row, .col = cursor.cursor_col, .visible = true };
-
-    return .{
-        .painted_rows = rendered_rows.painted_rows,
-        .first_row = if (rendered_rows.rows.items.len == 0) 0 else rendered_rows.rows.items[0].row,
-        .last_row = rendered_rows.last_visible_row,
-        .replaceable_start_row = rendered_rows.replaceable_start_row,
-    };
 }
 
 const TestFooterGeometry = struct {
@@ -4081,7 +3924,6 @@ const TestTranscriptPainterHost = struct {
     emitted: std.ArrayList(u8) = .empty,
     footer_viewport: TestFooterViewport = .{},
     paint_trace: TestPaintTrace = .{},
-    reflow_clear_guard_rows: u16 = 0,
     viewport_clear_pending: bool = false,
     owned_top_row: u16 = 1,
     last_visible_transcript_last_row: u16 = 0,
@@ -4146,8 +3988,6 @@ fn testLayout(cols: u16, rows: u16, content_bottom: u16) types.Layout {
         .content_bottom = content_bottom,
         .divider_top_row = content_bottom + 1,
         .input_row = content_bottom + 2,
-        .divider_bottom_row = content_bottom + 3,
-        .hint_row = rows,
     };
 }
 
@@ -4178,39 +4018,18 @@ fn transcriptTestBatch(alloc: Allocator, bytes: []const u8, cols: u16) !TestTran
     };
 }
 
-fn foldedTestBatch(
-    alloc: Allocator,
-    stdout_text: []const u8,
-    stderr_text: []const u8,
-    cols: u16,
-) !TestTranscriptBatch {
-    const lines = try alloc.alloc(VisibleTranscriptLine, 2);
-    errdefer alloc.free(lines);
-    const line_visual_rows = try alloc.alloc(u16, 2);
-    errdefer alloc.free(line_visual_rows);
-    lines[0] = .{ .folded_line = .{ .text = stdout_text, .stream = .stdout } };
-    lines[1] = .{ .folded_line = .{ .text = stderr_text, .stream = .stderr } };
-    const effective_cols: u16 = if (cols > 2) cols - 2 else cols;
-    line_visual_rows[0] = visualRowsForLine(stripTrailingNewline(stdout_text), effective_cols);
-    line_visual_rows[1] = visualRowsForLine(stripTrailingNewline(stderr_text), effective_cols);
-    return .{
-        .transcript_bytes = try alloc.dupe(u8, ""),
-        .lines = lines,
-        .line_visual_rows = line_visual_rows,
-    };
-}
-
 fn testFooterRows(layout: types.Layout) render_engine.footer_layout.FooterRows {
+    const bottom_divider = layout.content_bottom + 3;
     return .{
         .top = layout.divider_top_row,
         .top_divider = layout.divider_top_row,
         .banner = layout.divider_top_row,
         .banner_active = false,
         .input_base = layout.input_row,
-        .picker_divider = layout.divider_bottom_row,
-        .picker_start = layout.hint_row,
-        .bottom_divider = layout.divider_bottom_row,
-        .hint = layout.hint_row,
+        .picker_divider = bottom_divider,
+        .picker_start = layout.rows,
+        .bottom_divider = bottom_divider,
+        .hint = layout.rows,
         .total_rows = layout.rows - layout.divider_top_row + 1,
     };
 }
@@ -4233,8 +4052,6 @@ fn testPaintPlan(layout: types.Layout, selection: ViewportSelection) paint_plan.
         .footer_clean_allowed = true,
         .synchronized_update = false,
         .cursor_target = null,
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -4250,7 +4067,7 @@ fn expectTranscriptSurfacePaint(
     defer surface.deinit();
     var surface_host = TestTranscriptPainterHost.init(alloc, layout);
     defer surface_host.deinit();
-    const result = try paintTranscriptIntoSurface(
+    try paintTranscriptIntoSurfaceWithLimit(
         &surface_host,
         alloc,
         &surface,
@@ -4258,14 +4075,13 @@ fn expectTranscriptSurfacePaint(
         batch.line_visual_rows,
         batch.lines.len,
         batch.ends_with_newline,
+        null,
+        &.{},
+        null,
     );
     var target = try surface.copyToTargetGrid(alloc);
     errdefer target.deinit();
 
-    try std.testing.expect(result.first_row >= selection.top_row);
-    try std.testing.expect(result.last_row <= selection.bottom_row);
-    try std.testing.expect(result.replaceable_start_row >= selection.top_row);
-    try std.testing.expectEqual(@as(u16, @intCast(result.last_row - selection.top_row + 1)), result.painted_rows);
     const cursor = surface.cursor_target.?;
     try std.testing.expect(cursor.row >= selection.top_row);
     try std.testing.expect(cursor.row <= selection.bottom_row);
@@ -4300,45 +4116,6 @@ test "resize history offset preserves the measured intra-line endpoint" {
     try std.testing.expect(applyResizeHistoryOffset(&selection, &rows, 3));
     try std.testing.expectEqual(@as(usize, 2), selection.start_line);
     try std.testing.expectEqual(@as(u16, 1), selection.partial_skip_rows);
-}
-
-test "measured source rows release partial groups at a folded boundary" {
-    const alloc = std.testing.allocator;
-    var batch = try transcriptTestBatch(alloc, "abcdefghij\nhidden", 5);
-    defer batch.deinit(alloc);
-    batch.lines[1] = .{ .folded_line = .{ .text = "folded", .stream = .stdout } };
-
-    const groups = try collectMeasuredSourceRows(
-        alloc,
-        batch.batch(),
-        5,
-        0,
-        batch.transcript_bytes.len,
-    );
-    try std.testing.expect(groups == null);
-}
-
-test "measured history endpoint is unavailable when selection starts on folded output" {
-    const alloc = std.testing.allocator;
-    var batch = try transcriptTestBatch(alloc, "summary\ntail", 8);
-    defer batch.deinit(alloc);
-    batch.lines[0] = .{ .folded_line = .{ .text = "folded", .stream = .stdout } };
-
-    const endpoint = try advanceMeasuredHistoryEndpoint(
-        alloc,
-        batch.batch(),
-        .{
-            .top_row = 1,
-            .bottom_row = 2,
-            .start_line = 0,
-            .partial_skip_rows = 0,
-            .line_count = batch.lines.len,
-        },
-        8,
-        4,
-        1,
-    );
-    try std.testing.expect(endpoint == null);
 }
 
 test "measured history endpoint advances through exact wrapped source rows" {
@@ -4546,36 +4323,6 @@ test "committed measured endpoint advances by source hard-row groups" {
     try std.testing.expectEqual(@as(usize, 22), advanced.endpoint.?.flow_offset);
 }
 
-test "exact measured endpoint mapping is inexact when folded output precedes it" {
-    const alloc = std.testing.allocator;
-    var source = try transcriptTestBatch(alloc, "head\ntail", 8);
-    defer source.deinit(alloc);
-    const endpoint = (try advanceMeasuredHistoryEndpoint(
-        alloc,
-        source.batch(),
-        .{
-            .top_row = 1,
-            .bottom_row = 2,
-            .start_line = 1,
-            .partial_skip_rows = 0,
-            .line_count = source.lines.len,
-        },
-        8,
-        4,
-        1,
-    )) orelse return error.TestExpectedMeasuredEndpoint;
-
-    source.lines[0] = .{ .folded_line = .{ .text = "folded", .stream = .stdout } };
-    try std.testing.expect(
-        visualOffsetForExactFlowOffset(
-            source.batch(),
-            source.line_visual_rows,
-            4,
-            endpoint.flow_offset,
-        ) == null,
-    );
-}
-
 test "resize history offset drops a pinned welcome split" {
     const rows = [_]u16{ 1, 1, 1, 1, 1 };
     var selection = ViewportSelection{
@@ -4734,23 +4481,6 @@ test "transcript surface painter renders hard newline row boundaries" {
     try expectGridContains(&target, alloc, "gamma");
 }
 
-test "transcript surface painter renders folded stdout and stderr" {
-    const alloc = std.testing.allocator;
-    var batch = try foldedTestBatch(alloc, "stdout wraps here", "stderr wraps here", 10);
-    defer batch.deinit(alloc);
-    const layout = testLayout(10, 10, 6);
-    var target = try expectTranscriptSurfacePaint(alloc, layout, .{
-        .top_row = 1,
-        .bottom_row = 6,
-        .start_line = 0,
-        .partial_skip_rows = 0,
-        .line_count = batch.lines.len,
-    }, batch);
-    defer target.deinit();
-    try expectGridContains(&target, alloc, "stdout");
-    try expectGridContains(&target, alloc, "stderr");
-}
-
 test "transcript surface painter renders block gap rows" {
     const alloc = std.testing.allocator;
     var batch = try transcriptTestBatch(alloc, "raw block\n\nassistant block\n\n╭ user block", 28);
@@ -4793,7 +4523,7 @@ test "transcript surface painter preserves OSC 8 links through target-grid diff"
     var diff_buf: std.ArrayList(u8) = .empty;
     defer diff_buf.deinit(alloc);
     var writer = std.Io.Writer.Allocating.fromArrayList(alloc, &diff_buf);
-    try vt_emulator.Grid.diffBand(diff_prev, target, 1, 1, &writer.writer);
+    try vt_emulator.Grid.diffBandHoldingStyle(diff_prev, target, 1, 1, diff_prev.current_style, &writer.writer);
     diff_buf = writer.toArrayList();
     try diff_prev.feed(diff_buf.items);
     const diff_cell = diff_prev.cellAt(1, 1).?;
@@ -4803,7 +4533,7 @@ test "transcript surface painter preserves OSC 8 links through target-grid diff"
 fn expectAppendBoundaryAllocation(alloc: Allocator) !void {
     const raw = "\x1b[31m\x1b]8;;https://example.com\x1b\\12345678X\nY\n";
     const start = raw.len - "X\nY\n".len;
-    var prepared = prepareTranscriptDocumentAppend(alloc, raw, 8, start, raw.len, true) catch |err| switch (err) {
+    var prepared = prepareTranscriptDocumentAppendForTest(alloc, raw, 8, start, raw.len, true) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => return err,
     };
@@ -4844,7 +4574,7 @@ test "resume document append matches full prefix replay" {
         true,
     );
     defer append.deinit(alloc);
-    const replay = try prepareTranscriptDocumentAppendBytes(
+    var replay = try prepareTranscriptDocumentAppendForTest(
         alloc,
         flow,
         4,
@@ -4852,9 +4582,9 @@ test "resume document append matches full prefix replay" {
         prefix.len + middle.len,
         true,
     );
-    defer if (replay.len > 0) alloc.free(replay);
+    defer replay.deinit(alloc);
 
-    try std.testing.expectEqualStrings(replay, append.bytes);
+    try std.testing.expectEqualStrings(replay.bytes, append.bytes);
     var endpoint = try vt_emulator.Grid.init(alloc, 4, 1);
     defer endpoint.deinit();
     try endpoint.feed(flow[0 .. prefix.len + middle.len]);
@@ -4885,10 +4615,7 @@ test "transcript surface painter handles zero transcript lines" {
     var host = TestTranscriptPainterHost.init(alloc, layout);
     defer host.deinit();
 
-    const result = try paintTranscriptIntoSurface(&host, alloc, &surface, batch.batch(), batch.line_visual_rows, 0, false);
-    try std.testing.expectEqual(@as(u16, 0), result.painted_rows);
-    try std.testing.expectEqual(@as(u16, 0), result.first_row);
-    try std.testing.expectEqual(@as(u16, 0), result.last_row);
+    try paintTranscriptIntoSurfaceWithLimit(&host, alloc, &surface, batch.batch(), batch.line_visual_rows, 0, false, null, &.{}, null);
     try std.testing.expect(surface.cursor_target == null);
 }
 
@@ -4945,7 +4672,7 @@ test "transcript document control cursor matches independent boundary preparatio
     var cursor = try TranscriptDocumentControlCursor.init(alloc, bytes, 20);
     defer cursor.deinit();
     for (ranges) |range| {
-        const expected = try prepareTranscriptDocumentAppendBytes(
+        var expected = try prepareTranscriptDocumentAppendForTest(
             alloc,
             bytes,
             20,
@@ -4953,7 +4680,7 @@ test "transcript document control cursor matches independent boundary preparatio
             range[1],
             true,
         );
-        defer if (expected.len > 0) alloc.free(expected);
+        defer expected.deinit(alloc);
         const actual = try cursor.prepareAppendBytes(
             alloc,
             range[0],
@@ -4961,7 +4688,7 @@ test "transcript document control cursor matches independent boundary preparatio
             true,
         );
         defer if (actual.len > 0) alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected.bytes, actual);
     }
 }
 
@@ -5006,11 +4733,11 @@ test "the transcript's append and reset grids read past a link longer than the e
     var cursor = try TranscriptDocumentControlCursor.init(alloc, bytes, 20);
     defer cursor.deinit();
     for ([_][2]usize{ .{ 0, link_start }, .{ link_start, link_end + 1 }, .{ link_end + 1, bytes.len } }) |range| {
-        const expected = try prepareTranscriptDocumentAppendBytes(alloc, bytes, 20, range[0], range[1], true);
-        defer if (expected.len > 0) alloc.free(expected);
+        var expected = try prepareTranscriptDocumentAppendForTest(alloc, bytes, 20, range[0], range[1], true);
+        defer expected.deinit(alloc);
         const actual = try cursor.prepareAppendBytes(alloc, range[0], range[1], true);
         defer if (actual.len > 0) alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqualStrings(expected.bytes, actual);
     }
 
     // A resume append from a boundary before the link reads across it, and
@@ -5023,9 +4750,9 @@ test "the transcript's append and reset grids read past a link longer than the e
         .pending_wrap = start.pending_wrap,
     }, true);
     defer append.deinit(alloc);
-    const replay = try prepareTranscriptDocumentAppendBytes(alloc, bytes, 20, link_start, bytes.len, true);
-    defer if (replay.len > 0) alloc.free(replay);
-    try std.testing.expectEqualStrings(replay, append.bytes);
+    var replay = try prepareTranscriptDocumentAppendForTest(alloc, bytes, 20, link_start, bytes.len, true);
+    defer replay.deinit(alloc);
+    try std.testing.expectEqualStrings(replay.bytes, append.bytes);
     var whole = try controlBoundaryAt(alloc, bytes, 20, bytes.len, null);
     defer whole.deinit(alloc);
     try std.testing.expectEqual(whole.cursor_col, append.endpoint_cursor_col);
@@ -5101,7 +4828,7 @@ test "a reset replay moves down as many rows as before except where its last row
                         defer alloc.free(text);
                         var batch = try transcriptTestBatch(alloc, text, 20);
                         defer batch.deinit(alloc);
-                        const layout: types.Layout = .{ .rows = rows, .cols = 20, .content_bottom = area_bottom, .divider_top_row = rows, .input_row = rows, .divider_bottom_row = rows, .hint_row = rows };
+                        const layout: types.Layout = .{ .rows = rows, .cols = 20, .content_bottom = area_bottom, .divider_top_row = rows, .input_row = rows };
                         var host = TestTranscriptPainterHost.init(alloc, layout);
                         defer host.deinit();
                         const replay = try prepareResetReplayDocumentWithSkip(&host, alloc, batch.transcript_bytes, batch.lines, batch.line_visual_rows, ends_with_newline, rows - last_row, null);
@@ -5137,7 +4864,7 @@ test "the cursor owes the last row's line end only when that ended row is the ar
             while (last_row <= area_bottom) : (last_row += 1) {
                 for ([_]bool{ false, true }) |ends_with_newline| for ([_]bool{ false, true }) |folded| {
                     errdefer std.debug.print("rows {d} area bottom {d} last row {d} line feed {} folded {}\n", .{ rows, area_bottom, last_row, ends_with_newline, folded });
-                    const layout: types.Layout = .{ .rows = rows, .cols = 20, .content_bottom = area_bottom, .divider_top_row = rows, .input_row = rows, .divider_bottom_row = rows, .hint_row = rows };
+                    const layout: types.Layout = .{ .rows = rows, .cols = 20, .content_bottom = area_bottom, .divider_top_row = rows, .input_row = rows };
                     const cursor = calculateViewportCursor(layout, area_bottom, 3, 0, 0, 1, "line", last_row, folded, 1, ends_with_newline, false, 1);
                     const ended = ends_with_newline or folded;
                     try std.testing.expectEqual(ended, cursor.last_row_ended);
@@ -5193,4 +4920,30 @@ test "a control boundary feed stops at its next poll when input waits" {
     try std.testing.expect(whole.resume_bytes.len > 0);
     try std.testing.expectEqualStrings(whole.resume_bytes, polled.resume_bytes);
     try std.testing.expectEqual(whole.cursor_col, polled.cursor_col);
+}
+
+fn prepareTranscriptDocumentAppendForTest(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_start: usize,
+    raw_end: usize,
+    close_endpoint: bool,
+) !PreparedResumeDocumentAppend {
+    var start = try controlBoundaryAt(alloc, bytes, cols, raw_start, null);
+    defer start.deinit(alloc);
+    return prepareResumeDocumentAppend(
+        alloc,
+        bytes,
+        cols,
+        raw_start,
+        raw_end,
+        close_endpoint,
+        .{
+            .resume_bytes = start.resume_bytes,
+            .cursor_col = start.cursor_col,
+            .pending_wrap = start.pending_wrap,
+        },
+        true,
+    );
 }

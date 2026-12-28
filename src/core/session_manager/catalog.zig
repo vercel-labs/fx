@@ -31,9 +31,6 @@ const index_lock_retry_ms: u64 = 5;
 /// sessions are saved, about 3 ms when every entry names the workspace.
 const recent_tail_bytes: u64 = 256 << 10;
 
-/// A `.tmp` entry younger than this may be a publish in progress.
-const sweep_after_ms: i64 = 60 * 60 * 1000;
-
 const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
 
 pub const Summary = struct {
@@ -150,7 +147,7 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
     const id = f.req([]const u8, "id") catch |err| return unreadable(err);
     // The index is outside data: a hand-edited or corrupted line must never
     // carry a name into the session folder, so an id that is not a session id
-    // rejects the line like a bad checksum does (R3.1, R3.2).
+    // rejects the line like a bad checksum does (RULES S6, RULES H8).
     if (!schema.validId(id)) return null;
     if (std.mem.eql(u8, op, "put")) {
         var summary: Summary = .{
@@ -446,8 +443,6 @@ pub const Target = union(enum) {
     last_opened: schema.Host,
 };
 
-pub const Rebuilt = struct { sessions: u64, swept: u64 };
-
 /// `index.lock`, opened once and kept for the manager's life (it is never
 /// renamed or removed). The flock excludes other processes; `mutex`
 /// excludes this process's threads, which share one open file and so one
@@ -507,9 +502,9 @@ pub const Catalog = struct {
                 // The fold already dropped the damaged lines, so the listing
                 // is right without the rewrite; a store that will not take it,
                 // whether its lock is held or its folder read-only, is a stale
-                // index, not a failed command (R3.1, D107). Either way the
+                // index, not a failed command (RULES S6; D107). Either way the
                 // refusal stands for the whole pass, so no later write in it
-                // waits out the lock again (R2.3).
+                // waits out the lock again (RULES D10).
                 else => blk: {
                     write_allowed.* = false;
                     diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = "" });
@@ -540,7 +535,7 @@ pub const Catalog = struct {
         // One refusal to write means the store will not take writes now, such
         // as when another fx holds the index lock or the profile is read-only.
         // Each attempt can wait out the lock's deadline, so this pass tries
-        // once and keeps the rest of its repairs in memory (R2.3, D107).
+        // once and keeps the rest of its repairs in memory (RULES D10; D107).
         var write_allowed = true;
         var stamp: recent_file.Stamp = undefined;
         var index = try cat.loadStamped(gpa, &write_allowed, &stamp);
@@ -708,7 +703,7 @@ pub const Catalog = struct {
     }
 
     /// `resolve` for `.last_opened{host}`, from only the index's last
-    /// `recent_tail_bytes`, for a check that runs at every start (R2.2).
+    /// `recent_tail_bytes`, for a check that runs at every start (RULES P1).
     /// Every fx, an older one too, appends a session's entry at each turn's
     /// start and end (D104, D107), and a rewrite ends with the entries worked
     /// in last, so a session the host worked in or that stopped lately is
@@ -733,67 +728,6 @@ pub const Catalog = struct {
         var index = try cat.load(gpa, &write_allowed);
         defer index.deinit();
         return index.isDeleted(id);
-    }
-
-    /// Re-derives the index from the session folders under `index.lock`,
-    /// keeping tombstones and each host's open times from the old index,
-    /// then sweeps `.trash` and old `.tmp` entries.
-    pub fn rebuild(cat: Catalog, gpa: std.mem.Allocator) Error!Rebuilt {
-        const env = cat.env;
-        const s = env.s;
-        const lock = try cat.acquireIndexLock();
-        defer cat.releaseIndexLock(lock);
-        const old_bytes = (try cat.readIndex(gpa)).bytes;
-        defer gpa.free(old_bytes);
-        var old = try Index.fold(gpa, old_bytes);
-        defer old.deinit();
-
-        var fresh: Index = .{ .arena = .init(gpa) };
-        defer fresh.deinit();
-        const arena = fresh.arena.allocator();
-        var sessions: u64 = 0;
-        var listing = s.list(env.root);
-        while (listing.next() catch |io_err| return storage.ioFault(io_err)) |entry| {
-            if (entry.kind != .directory or !schema.validId(entry.name)) continue;
-            if (old.isDeleted(entry.name)) continue;
-            const id = try arena.dupe(u8, entry.name);
-            var summary = session_mod.readSummary(env, id) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // Damaged or unreadable: listed by id so it can be recovered.
-                else => {
-                    try fresh.apply(.{ .put = .{ .id = id, .role = .root, .host = .app, .workspace = "", .created_ms = 0, .updated_ms = 0, .turns = 0 } });
-                    sessions += 1;
-                    continue;
-                },
-            };
-            defer summary.deinit(gpa);
-            const derived = try old.recoveredSummary(arena, id, &summary) orelse continue;
-            try fresh.apply(.{ .put = derived });
-            sessions += 1;
-        }
-        if (env.isPlanted(.rebuild_resurrects)) try cat.plantedResurrect(&fresh);
-        var it = old.entries.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.deleted) try fresh.apply(.{ .del = .{ .id = try arena.dupe(u8, kv.key_ptr.*), .ts_ms = kv.value_ptr.summary.updated_ms } });
-        }
-        _ = try cat.writeFresh(&fresh);
-        const swept = try cat.sweep();
-        if (swept > 0) diag.report(env.diagnostics, .{ .kind = .rebuild_swept, .session_id = "", .count = swept });
-        env.observeCatalog("", .rebuilt);
-        return .{ .sessions = sessions, .swept = swept };
-    }
-
-    /// Hooks only: the planted Catalog bug lists `.trash` entries as live.
-    fn plantedResurrect(cat: Catalog, fresh: *Index) Error!void {
-        const s = cat.env.s;
-        const trash = s.openDir(cat.env.root, ".trash") catch return;
-        defer s.closeDir(trash);
-        var listing = s.list(trash);
-        while (listing.next() catch |io_err| return storage.ioFault(io_err)) |entry| {
-            if (!schema.validId(entry.name)) continue;
-            const id = try fresh.arena.allocator().dupe(u8, entry.name);
-            try fresh.apply(.{ .put = .{ .id = id, .role = .root, .host = .app, .workspace = "/w", .created_ms = 0, .updated_ms = 0, .turns = 0 } });
-        }
     }
 
     // -- internals -----------------------------------------------------------
@@ -1055,7 +989,7 @@ pub const Catalog = struct {
             // The listing already holds the repaired entry, so a store that
             // will not take the write, such as one whose index lock another
             // fx holds or one that is read-only, records a stale index and
-            // returns the right answer anyway (R2.1, D107).
+            // returns the right answer anyway (RULES H3; D107).
             if (!write_allowed.*) {
                 diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
                 continue;
@@ -1075,7 +1009,7 @@ pub const Catalog = struct {
     /// read is no reason to fail the whole listing, so this probe answers
     /// null and says so in the trace; the entry then stands as it is, and the
     /// heal, the live listing, or the doctor report that session by its own
-    /// rules (R3.1).
+    /// rules (RULES S6).
     fn logStamp(cat: Catalog, id: []const u8) ?session_mod.LogStamp {
         if (!schema.validId(id)) return null;
         const s = cat.env.s;
@@ -1113,7 +1047,7 @@ pub const Catalog = struct {
             error.OutOfMemory => return error.OutOfMemory,
             // Its folder is gone, so the listing leaves it out either way; a
             // store that will not take the tombstone is a stale index, not a
-            // failed command (R3.1, D107).
+            // failed command (RULES S6; D107).
             else => {
                 write_allowed.* = false;
                 diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
@@ -1140,42 +1074,6 @@ pub const Catalog = struct {
         }
         sortNewestFirst(out.items);
         return out.items;
-    }
-
-    /// Removes `.trash` entries, and `.tmp` entries old enough that no
-    /// publish can still be writing them. Caller holds `index.lock`.
-    fn sweep(cat: Catalog) Error!u64 {
-        const env = cat.env;
-        const s = env.s;
-        var swept: u64 = 0;
-        const now = std.math.cast(i64, nowMs(env)) orelse std.math.maxInt(i64);
-        for ([_][]const u8{ ".trash", ".tmp" }) |folder| {
-            const dir = s.openDir(env.root, folder) catch |err| switch (err) {
-                error.NotFound => continue,
-                else => |io_err| return storage.ioFault(io_err),
-            };
-            defer s.closeDir(dir);
-            var names: std.ArrayList([]u8) = .empty;
-            defer {
-                for (names.items) |n| env.gpa.free(n);
-                names.deinit(env.gpa);
-            }
-            var listing = s.list(dir);
-            while (listing.next() catch |io_err| return storage.ioFault(io_err)) |entry| {
-                try names.append(env.gpa, try env.gpa.dupe(u8, entry.name));
-            }
-            for (names.items) |name| {
-                if (!schema.validId(name)) continue;
-                if (std.mem.eql(u8, folder, ".tmp")) {
-                    const st = s.stat(dir, name) catch continue;
-                    // A file system can report any time; a far one must not overflow (R3.1).
-                    if (now -| st.mtime_ms < sweep_after_ms) continue;
-                }
-                s.deleteTree(dir, name) catch |io_err| return storage.ioFault(io_err);
-                swept += 1;
-            }
-        }
-        return swept;
     }
 };
 
@@ -1829,7 +1727,7 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
     try checkLinesNaming(a, raw);
     // Every index line is framed, so the parser only ever sees a payload
     // behind a checksum: fuzz that shape too, or a mutation of the bytes never
-    // reaches the parser at all (R3.2).
+    // reaches the parser at all (RULES H8).
     // A seed or a mutation often carries its own closing brace and newline,
     // which the framing adds again; take them off so the payload is what a
     // real line holds.
@@ -1881,7 +1779,7 @@ fn checkLinesNaming(a: std.mem.Allocator, bytes: []const u8) !void {
 fn checkRecord(a: std.mem.Allocator, bytes: []const u8) !void {
     const record = (try decodeRecord(a, bytes)) orelse return;
     // Whatever the index gives fx is a name fx will use, so a record it
-    // accepts must carry a session id (R3.1, R3.2).
+    // accepts must carry a session id (RULES S6, RULES H8).
     const id = switch (record) {
         .put => |summary| summary.id,
         .opened => |opened| opened.id,
@@ -2172,7 +2070,7 @@ const catalog_model_tests = struct {
         defer gpa.free(id);
 
         // A hand-edited line with a good checksum and a name that would leave
-        // the store. It must not reach the file system (R3.1, R3.2).
+        // the store. It must not reach the file system (RULES S6, RULES H8).
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         try log_mod.appendFramed(gpa, &out, "{\"op\":\"put\",\"id\":\"../../../etc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":9,\"opened\":[0,0,0,0,0]");
@@ -2182,42 +2080,6 @@ const catalog_model_tests = struct {
         defer page.deinit();
         try testing.expectEqual(@as(usize, 1), page.items.len);
         try testing.expectEqualStrings(id, page.items[0].id);
-    }
-
-    test "a rebuild's sweep takes a .tmp entry's far time without overflow: one far past is old, one far future is young" {
-        // tmpfs keeps any time; a disk file system clamps these, so the test needs it.
-        var shm = std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{}) catch return error.SkipZigTest;
-        defer shm.close(io);
-        var random_bytes: [8]u8 = undefined;
-        io.random(&random_bytes);
-        const hex = std.fmt.bytesToHex(random_bytes, .lower);
-        var name_buf: [48]u8 = undefined;
-        const name = try std.mem.print(&name_buf, "fx-catalog-mtime-{s}", .{&hex});
-        shm.createDir(io, name, .default_dir) catch return error.SkipZigTest;
-        // A defer cannot return the error; a folder left here holds only an empty store.
-        defer shm.deleteTree(io, name) catch {};
-        var base = try shm.openDir(io, name, .{});
-        defer base.close(io);
-        try base.createDirPath(io, "sessions/v2/.tmp/farpast");
-        try base.createDirPath(io, "sessions/v2/.tmp/farfuture");
-        const far_ns: i96 = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
-        for ([_]struct { path: []const u8, ns: i96 }{
-            .{ .path = "sessions/v2/.tmp/farpast", .ns = -far_ns },
-            .{ .path = "sessions/v2/.tmp/farfuture", .ns = far_ns },
-        }) |case| {
-            const at: std.Io.Timestamp = .{ .nanoseconds = case.ns };
-            try base.setTimestamps(io, case.path, .{ .follow_symlinks = false, .access_timestamp = .{ .new = at }, .modify_timestamp = .{ .new = at } });
-            if ((try base.statFile(io, case.path, .{ .follow_symlinks = false })).mtime.nanoseconds != case.ns) return error.SkipZigTest;
-        }
-        const root_path = try std.mem.concat(gpa, u8, &.{ "/dev/shm/", name, "/sessions/v2" });
-        defer gpa.free(root_path);
-        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
-        defer m.deinit();
-
-        const rebuilt = try m.rebuild();
-        try testing.expectEqual(@as(u64, 1), rebuilt.swept);
-        try testing.expectError(error.FileNotFound, base.access(io, "sessions/v2/.tmp/farpast", .{}));
-        try base.access(io, "sessions/v2/.tmp/farfuture", .{});
     }
 
     test "a listing returns its answer when the index cannot be written (D107)" {
@@ -2369,7 +2231,7 @@ const catalog_model_tests = struct {
         return out;
     }
 
-    test "a listing that cannot write the index tries once, not once per entry (D107, R2.3)" {
+    test "a listing that cannot write the index tries once, not once per entry (D107, RULES D10)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2414,7 +2276,7 @@ const catalog_model_tests = struct {
         try testing.expectEqualStrings(stale.items, after);
     }
 
-    test "a listing with several gone folders waits out the store once (D107, R2.3)" {
+    test "a listing with several gone folders waits out the store once (D107, RULES D10)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2451,7 +2313,7 @@ const catalog_model_tests = struct {
         try testing.expectEqualStrings(before, after);
     }
 
-    test "a listing reads a damaged index it cannot rewrite (D107, R3.1)" {
+    test "a listing reads a damaged index it cannot rewrite (D107, RULES S6)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2504,7 +2366,7 @@ const catalog_model_tests = struct {
         try testing.expect(std.mem.find(u8, rewritten, "\"id\":\"abc\"") == null);
     }
 
-    test "a listing drops a session whose folder is gone without its tombstone (D107, R3.1)" {
+    test "a listing drops a session whose folder is gone without its tombstone (D107, RULES S6)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2583,7 +2445,7 @@ const catalog_model_tests = struct {
         }
     }
 
-    fn runCatalogTrace(case: []const u8, planted: trace.Planted) !void {
+    fn runCatalogTrace(case: []const u8) !void {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2602,7 +2464,7 @@ const catalog_model_tests = struct {
         defer tracer.deinit();
         m.env.observer = tracer.observer();
         m.env.catalog_observer = tracer.catalogObserver();
-        m.env.planted = planted;
+        m.env.planted = .none;
 
         const s1 = try publish(m);
         defer gpa.free(s1);
@@ -2625,24 +2487,14 @@ const catalog_model_tests = struct {
         tracer.kill_after = .{ .what = .trashed, .id = s2 };
         try testing.expectError(error.Io, m.delete(s2));
         tracer.crash();
-        // The list drops s2 but keeps s3. Rebuild purges .trash.
-        // The planted run rebuilds straight away: a tombstone from the heal
-        // would otherwise stop the planted bug (tombstones survive rebuild).
-        if (planted == .none) try testing.expectEqual(@as(usize, 1), try listCount(m));
-        _ = try m.rebuild();
-        if (planted == .none) {
-            try testing.expectEqual(@as(usize, 1), try listCount(m));
-            try testing.expectError(error.NotFound, m.read(gpa, s2, .start, .forward, 1));
-        }
+        // The list drops s2 but keeps s3.
+        try testing.expectEqual(@as(usize, 1), try listCount(m));
+        try testing.expectError(error.NotFound, m.read(gpa, s2, .start, .forward, 1));
         try tracer.trace.finish();
     }
 
-    test "Catalog trace: publish, crash before the index, delete, crash after trash, heal, rebuild" {
-        try runCatalogTrace("crashes-heal-rebuild", .none);
-    }
-
-    test "Catalog trace: planted bug, rebuild resurrects a trashed id" {
-        try runCatalogTrace("planted-rebuild_resurrects", .rebuild_resurrects);
+    test "Catalog trace: publish, crash before the index, delete, crash after trash, heal" {
+        try runCatalogTrace("crashes-heal");
     }
 };
 

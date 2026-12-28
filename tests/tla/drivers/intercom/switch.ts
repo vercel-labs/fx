@@ -214,7 +214,7 @@ class Code {
     }
     await session.kill();
     const said = existsSync(stderr) ? readFileSync(stderr, "utf8") : "";
-    if (said !== "fx: invalid profile configuration\n") this.problems.push(`fx ended at start without the refusal: ${JSON.stringify(said)}`);
+    if (!said.startsWith("fx: ~/.fx/settings.json is ignored: ") || !said.endsWith("\n")) this.problems.push(`fx ended at start without the refusal: ${JSON.stringify(said)}`);
     this.launched = "refused";
   }
 

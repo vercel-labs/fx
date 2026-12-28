@@ -2,7 +2,7 @@
 //! (`GET /coding-agent/v1/credits`) reports it: the monthly credit left of
 //! this month's grant, and, on the $5 plan, the 5-hour window. The one reader
 //! of `token_pass` for `/usage`, `/credits`, `fx credits` and the Token Pass
-//! check (RULES.md R1.8). Pure; the caller owns all I/O.
+//! check (RULES.md A4). Pure; the caller owns all I/O.
 //!
 //! Every value reaches the terminal, so only a plain decimal amount and an
 //! ISO 8601 time are kept; anything else reads as unknown.
@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 pub const credits_path = "/coding-agent/v1/credits";
 
 /// The reply is a few numbers; the cap matches the other `/usage` answers.
-pub const max_body_bytes: usize = report.max_body_bytes;
+const max_body_bytes: usize = report.max_body_bytes;
 
 /// The current 5-hour window of the $5 plan. Amounts are in dollars, as the
 /// Gateway writes them.
@@ -207,7 +207,7 @@ fn isIsoTime(text: []const u8) bool {
 }
 
 /// The value of a kept amount, or null.
-pub fn amount(text: ?[]const u8) ?f64 {
+fn amount(text: ?[]const u8) ?f64 {
     const t = text orelse return null;
     if (!isCreditAmount(t)) return null;
     return std.fmt.parseFloat(f64, t) catch null;

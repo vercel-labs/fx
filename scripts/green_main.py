@@ -1,7 +1,7 @@
 """Find the newest commit on main that CI passed, and pick a dev build's commit.
 
 `newest` walks main's first-parent history, newest first, and prints the
-first commit whose `ci.yml` run for a push to main concluded `success`. A
+first commit whose `pr.yml` run for a push to main concluded `success`. A
 push run on main runs every job of CI, so such a commit passed all of them.
 It prints nothing when no commit in the walk has one, and fails when it
 cannot read the history or the runs.
@@ -28,7 +28,7 @@ from scripts import child_process
 from scripts.clean_git import clean_git_environment, command_name, git_command
 from scripts.zig_imports import display, show_error
 
-CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+CI_WORKFLOW_PATH = ".github/workflows/pr.yml"
 # Green push runs come about every hour, so the newest 100 reach back days,
 # and main's newest 500 first-parent commits reach back further than that.
 GREEN_RUNS_PER_PAGE = 100
@@ -43,7 +43,7 @@ class GreenMainError(Exception):
 
 
 def is_green_push_run(run: Mapping[str, object], *, repo: str, branch: str) -> bool:
-    """A ci.yml run of this repository for a push to the branch that passed.
+    """A pr.yml run of this repository for a push to the branch that passed.
     The API filters ask for that already; each field is checked again so a
     wider answer can never count."""
     head_repository = run.get("head_repository")
@@ -108,7 +108,7 @@ def run_child(args: Sequence[str]) -> str:
 
 def green_shas(repo: str, branch: str, run: Runner) -> list[str]:
     path = (
-        f"repos/{repo}/actions/workflows/ci.yml/runs"
+        f"repos/{repo}/actions/workflows/pr.yml/runs"
         f"?branch={branch}&event=push&status=success&per_page={GREEN_RUNS_PER_PAGE}"
     )
     answer = run(["gh", "api", path])

@@ -17,7 +17,7 @@ const terminal_contracts = @import("../terminal/contracts.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Options = struct {
+const Options = struct {
     path: []const u8 = "",
     frames: bool = false,
     json: bool = false,
@@ -26,7 +26,7 @@ pub const Options = struct {
     frames_dir: ?[]const u8 = null,
 };
 
-pub const Error = error{
+const Error = error{
     MissingTapePath,
     TooManyArgs,
     UnknownFlag,
@@ -38,7 +38,7 @@ pub const Error = error{
 const ReplayFlag = enum { frames, golden, frames_dir, json, cells };
 const replay_flag_ids = cli_flags.idTable(ReplayFlag, builtin_commands.replay_options);
 
-pub fn parseArgs(args: []const [:0]const u8) Error!Options {
+fn parseArgs(args: []const [:0]const u8) Error!Options {
     var opts: Options = .{};
     var positional_seen = false;
     var parser: cli_flags.Parser = .init(builtin_commands.replay_options, args);
@@ -1436,7 +1436,7 @@ fn seedTapeFrame(comptime kind: u8, comptime payload: []const u8) []const u8 {
         payload;
 }
 
-/// A tape is bytes from outside (R3.2). What parses writes back the same.
+/// A tape is bytes from outside (RULES H8). What parses writes back the same.
 /// A replay of it, on the grid and through the frame step `runWithOutput`
 /// uses (`replayGrid`, `applyFrame`), takes exactly each size that fits,
 /// stops at the first size or the first bytes that the grid does not take,

@@ -8,6 +8,7 @@ const frame_scroll_plan = @import("frame_scroll_plan.zig");
 const frame_surface = @import("frame_surface.zig");
 const paint_plan = @import("paint_plan.zig");
 const terminal_diff = @import("terminal_diff.zig");
+const ui_terminal = @import("../terminal/terminal.zig");
 const build_checkpoint = @import("build_checkpoint.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
 const ui_observer = @import("ui_observer.zig");
@@ -19,7 +20,6 @@ const Metrics = types.Metrics;
 
 pub const FrameBody = union(enum) {
     transcript,
-    subagent_panel: []const u8,
     none,
 };
 
@@ -33,7 +33,6 @@ pub const TraceCounters = struct {
     retained_transcript_changed_cells: usize = 0,
 };
 
-pub const RetainedTranscriptBody = frame_retention.RetainedTranscriptBody;
 pub const TranscriptBodyDisposition = frame_retention.TranscriptBodyDisposition;
 
 pub const FramePresentation = frame_surface.FramePresentation;
@@ -55,6 +54,7 @@ const BuildFrameOptions = struct {
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: terminal_diff.FrameTerminalTransition = .none,
+    paste_events_transition: ui_terminal.PasteEventsTransition = .none,
     /// The first row under the transcript rows the shadow proves when the
     /// frame starts, or 0 when it proves none. The clear before the frame's
     /// scroll never starts above it, so it never erases a proven row
@@ -139,6 +139,16 @@ pub fn buildAndFlushFrame(
     _ = traceRetainedTranscriptChanges(&surface, &movement, &options);
 
     try surface.validate();
+    const provisional_slot: ?*?terminal_diff.ProvisionalRelativeState = if (comptime @hasDecl(@TypeOf(shell.*), "provisionalLaunchState"))
+        shell.provisionalLaunchState()
+    else
+        null;
+    const active_provisional = if (provisional_slot != null and
+        provisional_slot.?.* != null and
+        !plan.reset_terminal)
+        provisional_slot
+    else
+        null;
     const result = try terminal_diff.flushFrame(.{
         .previous = shadow,
         .checkpoint = options.checkpoint,
@@ -147,6 +157,7 @@ pub fn buildAndFlushFrame(
         .synchronized_update = plan.synchronized_update,
         .history_reset_uses_ris = shell.history_reset_uses_ris,
         .paste_events_enabled = paste_events_enabled,
+        .paste_events_transition = options.paste_events_transition,
         .scroll_plan = options.scroll_plan,
         .document_append = options.document_append,
         .terminal_transition = options.terminal_transition,
@@ -156,6 +167,7 @@ pub fn buildAndFlushFrame(
         .sink = shell.frameSink(),
         .metrics = metrics,
         .screen_colors = if (options.screen_theme) |screen| screen.colors else null,
+        .provisional_launch = active_provisional,
     });
 
     logFrameCommitResult(plan, result);
@@ -545,8 +557,6 @@ fn testPlan() paint_plan.PaintPlan {
             .content_bottom = 2,
             .divider_top_row = 3,
             .input_row = 3,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
         .viewport = .{
             .top_row = 2,
@@ -577,8 +587,6 @@ fn testPlan() paint_plan.PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = false,
         .cursor_target = .{ .row = 3, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -590,8 +598,6 @@ fn resizedTestPlan() paint_plan.PaintPlan {
         .content_bottom = 4,
         .divider_top_row = 5,
         .input_row = 5,
-        .divider_bottom_row = 5,
-        .hint_row = 6,
     };
     plan.viewport.bottom_row = 4;
     plan.viewport.last_visible_row = 4;
@@ -1008,8 +1014,6 @@ test "buildAndFlushFrame retains prior transcript and paints only a pending tail
     plan.layout.content_bottom = 3;
     plan.layout.divider_top_row = 4;
     plan.layout.input_row = 4;
-    plan.layout.divider_bottom_row = 4;
-    plan.layout.hint_row = 4;
     plan.activity = .none;
     plan.activity_band = paint_plan.FrameBand.empty(.activity);
     plan.transcript_band = .{ .top = 2, .bottom = 3, .owner = .transcript };
@@ -1156,8 +1160,6 @@ test "buildAndFlushFrame clears active transcript rows outside retained source" 
     plan.layout.content_bottom = 3;
     plan.layout.divider_top_row = 4;
     plan.layout.input_row = 4;
-    plan.layout.divider_bottom_row = 4;
-    plan.layout.hint_row = 4;
     plan.activity = .none;
     plan.activity_band = paint_plan.FrameBand.empty(.activity);
     plan.transcript_band = .{ .top = 2, .bottom = 3, .owner = .transcript };
@@ -1334,8 +1336,6 @@ test "buildAndFlushFrame does not resize authoritative shadow when sink fails" {
     plan.layout.content_bottom = 3;
     plan.layout.divider_top_row = 4;
     plan.layout.input_row = 4;
-    plan.layout.divider_bottom_row = 4;
-    plan.layout.hint_row = 5;
     plan.viewport.bottom_row = 3;
     plan.viewport.last_visible_row = 3;
     plan.footer.top = 4;

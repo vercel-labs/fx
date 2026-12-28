@@ -24,15 +24,11 @@ const PendingKind = enum(u8) {
 
 pub const Header = struct {
     storage_epoch: u64 = 0,
-    generation: u64 = 0,
     high_watermark: u64 = 0,
     active_count: u64 = 0,
     active_count_known: bool = true,
-    free_head: u64 = no_slot,
     delivery_offset: u64 = 0,
-    migration_inode: u64 = 0,
     migration_size: u64 = 0,
-    migration_mtime_ns: i128 = 0,
     migration_offset: u64 = 0,
     pending_kind: PendingKind = .none,
     pending_slot: u64 = no_slot,
@@ -40,27 +36,19 @@ pub const Header = struct {
     pending_child_len: u16 = 0,
     pending_child: [255]u8 = @splat(0),
 
-    pub fn pendingChild(self: *const Header) []const u8 {
+    fn pendingChild(self: *const Header) []const u8 {
         return self.pending_child[0..self.pending_child_len];
     }
 
-    pub fn setPendingChild(self: *Header, child_id: []const u8) void {
+    fn setPendingChild(self: *Header, child_id: []const u8) void {
         std.debug.assert(child_id.len <= self.pending_child.len);
         self.pending_child_len = @intCast(child_id.len);
         @memcpy(self.pending_child[0..child_id.len], child_id);
-    }
-
-    pub fn clearPending(self: *Header) void {
-        self.pending_kind = .none;
-        self.pending_slot = no_slot;
-        self.pending_next_free = no_slot;
-        self.pending_child_len = 0;
     }
 };
 
 pub const Slot = struct {
     occupied: bool = false,
-    next_free: u64 = no_slot,
     child_len: u16 = 0,
     child: [255]u8 = @splat(0),
 
@@ -68,60 +56,17 @@ pub const Slot = struct {
         return self.child[0..self.child_len];
     }
 
-    pub fn setOccupied(self: *Slot, child_id: []const u8) void {
+    fn setOccupied(self: *Slot, child_id: []const u8) void {
         std.debug.assert(child_id.len <= self.child.len);
         self.occupied = true;
-        self.next_free = no_slot;
         self.child_len = @intCast(child_id.len);
         @memcpy(self.child[0..child_id.len], child_id);
-    }
-
-    pub fn setFree(self: *Slot, next_free: u64) void {
-        self.occupied = false;
-        self.next_free = next_free;
-        self.child_len = 0;
     }
 };
 
 const PageData = struct {
-    number: u64,
-    storage_epoch: u64,
     slots: [page_slots]Slot = @splat(.{}),
-
-    // Field-wise init; a partial `.{}` literal materializes a page-sized
-    // (~17KB) const template at every call site.
-    pub fn init(number: u64, storage_epoch: u64) PageData {
-        var page: PageData = undefined;
-        page.number = number;
-        page.storage_epoch = storage_epoch;
-        for (&page.slots) |*slot| slot.* = .{};
-        return page;
-    }
 };
-
-pub fn encodeHeader(alloc: Allocator, header: Header) Allocator.Error![]u8 {
-    std.debug.assert(header.active_count_known);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    out.writer.writeAll(header_magic) catch return error.OutOfMemory;
-    writeInt(&out.writer, u32, header_schema_version) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.storage_epoch) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.generation) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.high_watermark) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.active_count) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.free_head) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.delivery_offset) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.migration_inode) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.migration_size) catch return error.OutOfMemory;
-    writeInt(&out.writer, i128, header.migration_mtime_ns) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.migration_offset) catch return error.OutOfMemory;
-    out.writer.writeByte(@backingInt(header.pending_kind)) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.pending_slot) catch return error.OutOfMemory;
-    writeInt(&out.writer, u64, header.pending_next_free) catch return error.OutOfMemory;
-    writeInt(&out.writer, u16, header.pending_child_len) catch return error.OutOfMemory;
-    out.writer.writeAll(header.pendingChild()) catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
 
 pub fn decodeHeader(bytes: []const u8) Error!Header {
     var cursor = ByteCursor{ .bytes = bytes };
@@ -139,24 +84,26 @@ pub fn decodeHeader(bytes: []const u8) Error!Header {
         try cursor.readInt(u64)
     else
         0;
-    const generation = try cursor.readInt(u64);
+    _ = try cursor.readInt(u64); // generation (RULES H2 layout)
     const high_watermark = try cursor.readInt(u64);
     const active_count = if (version == header_schema_version)
         try cursor.readInt(u64)
     else
         0;
+    _ = try cursor.readInt(u64); // free_head
+    const delivery_offset = try cursor.readInt(u64);
+    _ = try cursor.readInt(u64); // migration_inode
+    const migration_size = try cursor.readInt(u64);
+    _ = try cursor.readInt(i128); // migration_mtime_ns
+    const migration_offset = try cursor.readInt(u64);
     var header = Header{
         .storage_epoch = storage_epoch,
-        .generation = generation,
         .high_watermark = high_watermark,
         .active_count = active_count,
         .active_count_known = version == header_schema_version,
-        .free_head = try cursor.readInt(u64),
-        .delivery_offset = try cursor.readInt(u64),
-        .migration_inode = try cursor.readInt(u64),
-        .migration_size = try cursor.readInt(u64),
-        .migration_mtime_ns = try cursor.readInt(i128),
-        .migration_offset = try cursor.readInt(u64),
+        .delivery_offset = delivery_offset,
+        .migration_size = migration_size,
+        .migration_offset = migration_offset,
     };
     header.pending_kind = switch (try cursor.readByte()) {
         0 => .none,
@@ -224,8 +171,6 @@ noinline fn decodePageInto(
     else
         0;
     if (storage_epoch != expected_storage_epoch) return error.InvalidIndex;
-    page.number = number;
-    page.storage_epoch = storage_epoch;
     for (&page.slots) |*slot| {
         slot.* = .{};
         const occupied = switch (try cursor.readByte()) {
@@ -243,7 +188,6 @@ noinline fn decodePageInto(
             slot.setOccupied(child_id);
         } else {
             if (child_len != 0) return error.InvalidIndex;
-            slot.setFree(next_free);
         }
     }
     if (!cursor.done()) return error.InvalidIndex;
@@ -289,22 +233,28 @@ const ByteCursor = struct {
     }
 };
 
-fn writeInt(writer: *std.Io.Writer, comptime T: type, value: T) !void {
-    var bytes: [@sizeOf(T)]u8 = undefined;
-    std.mem.writeInt(T, &bytes, value, .little);
-    try writer.writeAll(&bytes);
-}
-
 test "relationship index header preserves active occupancy and reads legacy counts as unknown" {
     const alloc = std.testing.allocator;
-    const bytes = try encodeHeader(alloc, .{
-        .storage_epoch = 7,
-        .generation = 9,
-        .high_watermark = 4,
-        .active_count = 2,
-    });
-    defer alloc.free(bytes);
-    const decoded = try decodeHeader(bytes);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(header_magic);
+    try w.writeInt(u32, header_schema_version, .little);
+    try w.writeInt(u64, 7, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 4, .little);
+    try w.writeInt(u64, 2, .little);
+    try w.writeInt(u64, no_slot, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(i128, 0, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeByte(0);
+    try w.writeInt(u64, no_slot, .little);
+    try w.writeInt(u64, no_slot, .little);
+    try w.writeInt(u16, 0, .little);
+    const decoded = try decodeHeader(out.written());
     try std.testing.expect(decoded.active_count_known);
     try std.testing.expectEqual(@as(u64, 2), decoded.active_count);
 }

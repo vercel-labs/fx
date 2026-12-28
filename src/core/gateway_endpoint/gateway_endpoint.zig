@@ -116,7 +116,7 @@ pub const Setting = union(enum) {
 // ---------------------------------------------------------------------------
 // The setting. Pure: no I/O, no clock, no allocation.
 
-pub fn parse(value: std.json.Value) LoadError!Config {
+fn parse(value: std.json.Value) LoadError!Config {
     if (value != .object) return error.GatewayEndpointInvalid;
     const base_url = stringMember(value.object, "base_url") orelse return error.GatewayEndpointInvalid;
     if (value.object.get("auth")) |auth| {
@@ -191,27 +191,14 @@ pub fn validateKey(bytes: []const u8) LoadError![]const u8 {
     return key;
 }
 
-/// The setting found in the profile `settings.json` bytes, with the
-/// environment's base URL override, or null when it is not there. A file
-/// that is not a JSON object has no setting: fx ignores such a profile and
-/// says so. The addresses are allocated from `alloc`.
-fn fromSettings(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const u8) Allocator.Error!Setting {
-    return fromProfile(alloc, bytes, base_url_override, null);
-}
-
 fn conflicts(override: ?[]const u8, expected: []const u8) bool {
     const url = override orelse return false;
     return std.mem.trim(u8, url, " \t\r\n").len != 0 and !std.mem.eql(u8, url, expected);
 }
 
-fn fromProfile(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const u8, chat_override: ?[]const u8) Allocator.Error!Setting {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .off,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return .off;
-    const value = parsed.value.object.get("gateway_endpoint") orelse return .off;
+fn fromProfileValue(alloc: Allocator, root: std.json.Value, base_url_override: ?[]const u8, chat_override: ?[]const u8) Allocator.Error!Setting {
+    if (root != .object) return .off;
+    const value = root.object.get("gateway_endpoint") orelse return .off;
     const config = parse(value) catch |err| return .{ .unusable = err };
     if (config.source == .bearer_file) {
         var chat: [max_base_url_bytes + chat_path.len]u8 = undefined;
@@ -233,6 +220,11 @@ fn fromProfile(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const 
         .chat_url = chat_url,
         .unreachable_text = try std.mem.concat(alloc, u8, &.{ text_unreachable_prefix, originOf(base_url), text_unreachable_suffix }),
     } };
+}
+
+fn processAllocator() Allocator {
+    if (comptime builtin.link_libc) return std.heap.c_allocator;
+    return std.heap.page_allocator;
 }
 
 /// The scheme and address of `url`, with no path, query or fragment: what fx
@@ -263,7 +255,7 @@ pub fn current() *const Setting {
     while (true) switch (cache_state.load(.acquire)) {
         cache_ready => return &cached,
         cache_empty => if (cache_state.cmpxchgStrong(cache_empty, cache_filling, .acquire, .monotonic) == null) {
-            cached = readSetting(std.heap.page_allocator);
+            cached = readSetting(processAllocator());
             cache_state.store(cache_ready, .release);
             return &cached;
         },
@@ -271,15 +263,39 @@ pub fn current() *const Setting {
     };
 }
 
+/// Seeds the one-time process cache from the already-parsed active profile
+/// `settings.json` root (or `null` when the file is absent), avoiding a second
+/// read and JSON parse of `settings.json` during startup.
+pub fn seedFromProfileValue(root: ?std.json.Value) void {
+    if (comptime build_options.libfx) return;
+    if (builtin.is_test) return;
+    if (cache_state.load(.acquire) != cache_empty) return;
+    if (cache_state.cmpxchgStrong(cache_empty, cache_filling, .acquire, .monotonic) != null) return;
+    cached = blk: {
+        if (io_mod.getenv("FX_AUTH_MODE")) |mode| if (std.mem.eql(u8, mode, "host-managed")) break :blk .off;
+        const value = root orelse break :blk .off;
+        break :blk fromProfileValue(
+            processAllocator(),
+            value,
+            io_mod.getenv(gateway_base_url.env_name),
+            io_mod.getenv("FX_GATEWAY_CHAT_URL"),
+        ) catch .{ .unusable = error.GatewayEndpointInvalid };
+    };
+    cache_state.store(cache_ready, .release);
+}
+
 fn readSetting(alloc: Allocator) Setting {
     // A host that manages auth supplies the Gateway credential itself.
     if (io_mod.getenv("FX_AUTH_MODE")) |mode| if (std.mem.eql(u8, mode, "host-managed")) return .off;
     const config_runtime = @import("../config/config_runtime.zig");
-    const bytes = config_runtime.readProfileSettings(alloc) catch return .off;
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const bytes = config_runtime.readProfileSettings(scratch.allocator()) catch return .off;
     const text = bytes orelse return .off;
-    defer alloc.free(text);
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), text, .{}) catch return .off;
+    defer parsed.deinit();
     // The addresses live as long as the process.
-    return fromProfile(alloc, text, io_mod.getenv(gateway_base_url.env_name), io_mod.getenv("FX_GATEWAY_CHAT_URL")) catch .{ .unusable = error.GatewayEndpointInvalid };
+    return fromProfileValue(alloc, parsed.value, io_mod.getenv(gateway_base_url.env_name), io_mod.getenv("FX_GATEWAY_CHAT_URL")) catch .{ .unusable = error.GatewayEndpointInvalid };
 }
 
 /// Whether the setting is in the profile, usable or not.
@@ -288,7 +304,7 @@ pub fn isSet() bool {
 }
 
 /// The setting while it is on and usable, or null.
-pub fn active() ?*const Active {
+fn active() ?*const Active {
     return switch (current().*) {
         .on => |*value| value,
         .off, .unusable => null,
@@ -491,19 +507,28 @@ fn freeSetting(alloc: Allocator, setting: Setting) void {
     }
 }
 
+fn parseProfileForTest(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const u8, chat_override: ?[]const u8) Allocator.Error!Setting {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .off,
+    };
+    defer parsed.deinit();
+    return fromProfileValue(alloc, parsed.value, base_url_override, chat_override);
+}
+
 test "the profile's setting is read with its addresses, and its absence is off" {
     const alloc = std.testing.allocator;
-    try std.testing.expect(try fromSettings(alloc, "{}", null) == .off);
-    try std.testing.expect(try fromSettings(alloc, "not json", null) == .off);
-    try std.testing.expect(try fromSettings(alloc, "[]", null) == .off);
+    try std.testing.expect(try parseProfileForTest(alloc, "{}", null, null) == .off);
+    try std.testing.expect(try parseProfileForTest(alloc, "not json", null, null) == .off);
+    try std.testing.expect(try parseProfileForTest(alloc, "[]", null, null) == .off);
     // A workspace entry cannot set it: only the top level is read.
-    try std.testing.expect(try fromSettings(alloc,
+    try std.testing.expect(try parseProfileForTest(alloc,
         \\{"workspaces":{"/w":{"gateway_endpoint":{"base_url":"http://127.0.0.1:8787","key_file":"a.key"}}}}
-    , null) == .off);
+    , null, null) == .off);
 
-    const on = try fromSettings(alloc,
+    const on = try parseProfileForTest(alloc,
         \\{"gateway_endpoint":{"base_url":"http://127.0.0.1:8787/","key_file":"my-gateway.key","note":1}}
-    , null);
+    , null, null);
     defer freeSetting(alloc, on);
     try std.testing.expectEqualStrings("http://127.0.0.1:8787", on.on.base_url);
     try std.testing.expectEqualStrings("http://127.0.0.1:8787/v4/ai/language-model", on.on.chat_url);
@@ -511,28 +536,28 @@ test "the profile's setting is read with its addresses, and its absence is off" 
     try std.testing.expectEqualStrings("my-gateway.key", on.on.config.key_file.slice());
 
     // FX_GATEWAY_BASE_URL moves every request, chat included; a refused one does not.
-    const moved = try fromSettings(alloc,
+    const moved = try parseProfileForTest(alloc,
         \\{"gateway_endpoint":{"base_url":"http://[::1]:8787","key_file":"a.key"}}
-    , "http://127.0.0.1:9001/");
+    , "http://127.0.0.1:9001/", null);
     defer freeSetting(alloc, moved);
     try std.testing.expectEqualStrings("http://127.0.0.1:9001", moved.on.base_url);
     try std.testing.expectEqualStrings("http://127.0.0.1:9001/v4/ai/language-model", moved.on.chat_url);
     // An override can carry a secret in its path, query or fragment; the
     // words fx shows name only its scheme and address.
-    const secret_override = try fromSettings(alloc,
+    const secret_override = try parseProfileForTest(alloc,
         \\{"gateway_endpoint":{"base_url":"http://[::1]:8787","key_file":"a.key"}}
-    , "http://127.0.0.1:9001/p/tok_path?token=tok_query#tok_fragment");
+    , "http://127.0.0.1:9001/p/tok_path?token=tok_query#tok_fragment", null);
     defer freeSetting(alloc, secret_override);
     try std.testing.expectEqualStrings("Gateway endpoint at http://127.0.0.1:9001 is not answering", secret_override.on.unreachable_text);
-    const refused = try fromSettings(alloc,
+    const refused = try parseProfileForTest(alloc,
         \\{"gateway_endpoint":{"base_url":"http://[::1]:8787","key_file":"a.key"}}
-    , "https://example.com");
+    , "https://example.com", null);
     defer freeSetting(alloc, refused);
     try std.testing.expectEqualStrings("http://[::1]:8787", refused.on.base_url);
 
-    const bad = try fromSettings(alloc,
+    const bad = try parseProfileForTest(alloc,
         \\{"gateway_endpoint":{"base_url":"http://localhost:8787","key_file":"a.key"}}
-    , null);
+    , null, null);
     try std.testing.expectEqual(error.GatewayEndpointBaseUrlInvalid, bad.unusable);
 }
 
@@ -541,12 +566,12 @@ test "bearer token file requires a single source and a fixed Gateway address" {
     const profile =
         \\{"gateway_endpoint":{"base_url":"https://ai-gateway.vercel.sh/","auth":{"type":"bearer","file":"work.key"}}}
     ;
-    const saved = try fromProfile(alloc, profile, null, null);
+    const saved = try parseProfileForTest(alloc, profile, null, null);
     defer freeSetting(alloc, saved);
     try std.testing.expect(saved == .on);
     try std.testing.expectEqualStrings(public_origin, saved.on.base_url);
     try std.testing.expectEqualStrings(public_origin ++ chat_path, saved.on.chat_url);
-    try std.testing.expectEqual(error.GatewayEndpointAddressConflict, (try fromProfile(alloc, profile, null, "http://127.0.0.1:1234")).unusable);
+    try std.testing.expectEqual(error.GatewayEndpointAddressConflict, (try parseProfileForTest(alloc, profile, null, "http://127.0.0.1:1234")).unusable);
     for ([_][]const u8{
         \\{"gateway_endpoint":{"base_url":"https://ai-gateway.vercel.sh","key_file":"a.key"}}
         ,
@@ -559,7 +584,7 @@ test "bearer token file requires a single source and a fixed Gateway address" {
         \\{"gateway_endpoint":{"auth":{"type":"bearer","file":"a.key"}}}
         ,
     }) |invalid| {
-        const setting = try fromSettings(alloc, invalid, null);
+        const setting = try parseProfileForTest(alloc, invalid, null, null);
         defer freeSetting(alloc, setting);
         try std.testing.expect(setting == .unusable);
     }
@@ -709,7 +734,9 @@ fn fuzzDecoders(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [64 * 1024]u8 = undefined;
     for ([_]?[]const u8{ null, bytes }) |override| {
         var fba = std.heap.FixedBufferAllocator.init(&buf);
-        const setting = fromSettings(fba.allocator(), bytes, override) catch continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), bytes, .{}) catch continue;
+        defer parsed.deinit();
+        const setting = fromProfileValue(fba.allocator(), parsed.value, override, null) catch continue;
         if (setting == .on) {
             try std.testing.expect(std.mem.startsWith(u8, setting.on.chat_url, setting.on.base_url));
             try std.testing.expect(std.mem.endsWith(u8, setting.on.unreachable_text, text_unreachable_suffix));

@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const display_width = @import("../shared/display_width.zig");
 const link_rows = @import("../shared/link_rows.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 const shared_theme = @import("../shared/theme.zig");
 const ansi = @import("presentation/ansi.zig");
 const tu = @import("presentation/text_util.zig");
@@ -18,7 +19,6 @@ const block_render = @import("presentation/block_render.zig");
 /// Prevents OSC 8 hyperlinks from coalescing across wrapped terminal rows.
 var link_id_counter: u32 = 1;
 
-pub const setInlineCodeTheme = ansi.setInlineCodeTheme;
 pub const applyTheme = ansi.applyTheme;
 pub const writeHorizontalRule = ansi.writeHorizontalRule;
 
@@ -45,6 +45,11 @@ pub const Event = union(enum) {
     /// empty-reply nudge, not the model's. It waits for that text to show,
     /// so the host can mark the entry that holds it.
     operational_text_shown,
+    /// Held response-language prose was accepted at user cancel and is being
+    /// flushed before the pinned "Cancelling…" / "Cancelled" line.
+    cancelled_held_begin,
+    /// Ends a `cancelled_held_begin` release.
+    cancelled_held_end,
     /// The attempt broke off and the answer starts over. The host replaces
     /// what it showed of the attempt when it still can, and otherwise shows
     /// this line after it.
@@ -64,6 +69,8 @@ pub const Event = union(enum) {
             .thematic_rule => .thematic_rule,
             .attempt_start => .attempt_start,
             .operational_text_shown => .operational_text_shown,
+            .cancelled_held_begin => .cancelled_held_begin,
+            .cancelled_held_end => .cancelled_held_end,
             .attempt_restart => |text| .{ .attempt_restart = try alloc.dupe(u8, text) },
             .assistant_tail => |tail| .{ .assistant_tail = .{
                 .events = try cloneEventSlice(alloc, tail.events),
@@ -74,14 +81,15 @@ pub const Event = union(enum) {
                 errdefer alloc.destroy(boxed);
                 const events = try cloneEventSlice(alloc, staged.events);
                 errdefer freeEventSlice(alloc, events);
-                const delta: []u8 = if (staged.prefix_delta.len > 0)
-                    try alloc.dupe(u8, staged.prefix_delta)
+                const committed_text: []u8 = if (staged.committed_text.len > 0)
+                    try alloc.dupe(u8, staged.committed_text)
                 else
                     &.{};
+                errdefer if (committed_text.len > 0) alloc.free(committed_text);
                 boxed.* = .{
                     .mode = staged.mode,
                     .queued_ns = staged.queued_ns,
-                    .prefix_delta = delta,
+                    .committed_text = committed_text,
                     .events = events,
                 };
                 break :blk .{ .staged_assistant_tail = boxed };
@@ -91,35 +99,8 @@ pub const Event = union(enum) {
 
     pub fn requiresTextDrain(self: Event) bool {
         return switch (self) {
-            .text, .attempt_restart, .assistant_tail, .staged_assistant_tail => false,
+            .text, .attempt_restart, .assistant_tail, .staged_assistant_tail, .cancelled_held_begin, .cancelled_held_end => false,
             .table, .code_block, .thematic_rule, .attempt_start, .operational_text_shown => true,
-        };
-    }
-
-    pub fn retainedByteCount(self: Event) usize {
-        return switch (self) {
-            .text => |text| text.len,
-            .table => |table| blk: {
-                var total: usize = table.alignments.len;
-                for (table.rows) |row| {
-                    total +|= row.cells.len * @sizeOf([]u8);
-                    for (row.cells) |cell| total +|= cell.len;
-                }
-                break :blk total;
-            },
-            .code_block => |block| block.language.len +| block.code.len,
-            .thematic_rule, .attempt_start, .operational_text_shown => 1,
-            .attempt_restart => |text| text.len,
-            .assistant_tail => |tail| blk: {
-                var total: usize = 0;
-                for (tail.events) |event| total +|= event.retainedByteCount();
-                break :blk total;
-            },
-            .staged_assistant_tail => |staged| blk: {
-                var total: usize = @sizeOf(StagedAssistantTail) + staged.prefix_delta.len;
-                for (staged.events) |event| total +|= event.retainedByteCount();
-                break :blk total;
-            },
         };
     }
 
@@ -128,11 +109,11 @@ pub const Event = union(enum) {
             .text => |text| alloc.free(text),
             .table => |*table| table.deinit(alloc),
             .code_block => |*block| block.deinit(alloc),
-            .thematic_rule, .attempt_start, .operational_text_shown => {},
+            .thematic_rule, .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end => {},
             .attempt_restart => |text| alloc.free(text),
             .assistant_tail => |tail| freeEventSlice(alloc, tail.events),
             .staged_assistant_tail => |staged| {
-                if (staged.prefix_delta.len > 0) alloc.free(staged.prefix_delta);
+                if (staged.committed_text.len > 0) alloc.free(staged.committed_text);
                 freeEventSlice(alloc, staged.events);
                 alloc.destroy(staged);
             },
@@ -144,21 +125,14 @@ pub const Event = union(enum) {
 pub const AssistantTailMode = enum {
     /// Replaces the entire assistant tail and clears any staged prefix.
     replace,
-    /// Starts a fresh staged prefix with `prefix_delta` and sets `events` as the open tail.
-    staged_start,
-    /// Appends `prefix_delta` to the active staged prefix and replaces only the open tail.
-    staged_extend,
 };
 
 pub const AssistantTailUpdate = struct {
     mode: AssistantTailMode = .replace,
     /// Owned by the caller on error and by the sink on success.
-    prefix_delta: []u8 = &.{},
-    /// Owned by the caller on error and by the sink on success.
     events: []Event,
 
     pub fn deinit(self: AssistantTailUpdate, alloc: Allocator) void {
-        if (self.prefix_delta.len > 0) alloc.free(self.prefix_delta);
         freeEventSlice(alloc, self.events);
     }
 };
@@ -166,7 +140,7 @@ pub const AssistantTailUpdate = struct {
 pub const StagedAssistantTail = struct {
     mode: AssistantTailMode,
     queued_ns: i128,
-    prefix_delta: []u8 = &.{},
+    committed_text: []u8 = &.{},
     events: []Event,
 };
 
@@ -191,180 +165,6 @@ fn cloneEventSlice(alloc: Allocator, source: []const Event) Allocator.Error![]Ev
     return out;
 }
 
-/// The word pieces `events` show, as the TUI reveal counts them: each word of
-/// text with the blanks after it, and each table, code block, or rule as one.
-pub fn wordCount(events: []const Event) usize {
-    var count: usize = 0;
-    for (events) |event| count += eventWordCount(event);
-    return count;
-}
-
-fn eventWordCount(event: Event) usize {
-    return switch (event) {
-        .text, .attempt_restart => |text| textWordCount(text),
-        .table, .code_block, .thematic_rule => 1,
-        .attempt_start, .operational_text_shown, .assistant_tail, .staged_assistant_tail => 0,
-    };
-}
-
-fn textWordCount(text: []const u8) usize {
-    var count: usize = 0;
-    var pos: usize = 0;
-    while (pos < text.len) : (count += 1) pos = display_width.nextWordPieceEndIgnoringAnsi(text, pos);
-    return count;
-}
-
-/// The first `words` pieces of `events`, as `wordCount` counts them, for a
-/// reveal that shows part of a tail. A cut text keeps each escape sequence
-/// whole and closes the styles and the link it leaves open. The caller owns
-/// the result (`freeEventSlice`).
-fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocator.Error![]Event {
-    var out: std.ArrayList(Event) = .empty;
-    errdefer {
-        for (out.items) |*event| event.deinit(alloc);
-        out.deinit(alloc);
-    }
-    var left = words;
-    for (events) |event| {
-        // Room first, so the list always takes what was just built.
-        try out.ensureUnusedCapacity(alloc, 1);
-        const event_words = eventWordCount(event);
-        if (event_words <= left) {
-            out.appendAssumeCapacity(try event.clone(alloc));
-            left -= event_words;
-            continue;
-        }
-        if (left > 0) switch (event) {
-            .text => |text| out.appendAssumeCapacity(.{ .text = try cutText(alloc, text, left) }),
-            .attempt_restart => |text| out.appendAssumeCapacity(.{ .attempt_restart = try cutText(alloc, text, left) }),
-            else => {},
-        };
-        break;
-    }
-    return out.toOwnedSlice(alloc);
-}
-
-const sgr_reset = "\x1b[0m";
-
-/// The first `words` pieces of `text`. Its links keep the rule of every
-/// writer (`link_rows`): it leaves out a close that closes nothing and an
-/// opener after its last cell, and closes the link still open at its end.
-fn cutText(alloc: Allocator, text: []const u8, words: usize) Allocator.Error![]u8 {
-    var end: usize = 0;
-    for (0..words) |_| end = display_width.nextWordPieceEndIgnoringAnsi(text, end);
-    const kept = text[0..end];
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var held: ?[]const u8 = null;
-    try link_rows.appendRowText(alloc, &out, kept, &held);
-    if (held != null) try out.appendSlice(alloc, link_rows.link_close);
-    if (stylesOpenAtEnd(kept)) try out.appendSlice(alloc, sgr_reset);
-    return out.toOwnedSlice(alloc);
-}
-
-/// Whether `bytes` ends inside a style. Any SGR other than a plain reset
-/// counts as one, since closing one more is harmless.
-fn stylesOpenAtEnd(bytes: []const u8) bool {
-    var open = false;
-    var index: usize = 0;
-    while (index < bytes.len) {
-        if (bytes[index] != 0x1b) {
-            index += 1;
-            continue;
-        }
-        const end = display_width.ansiSequenceEnd(bytes, index);
-        if (end <= index) {
-            index += 1;
-            continue;
-        }
-        const sequence = bytes[index..end];
-        if (std.mem.startsWith(u8, sequence, "\x1b[") and sequence[sequence.len - 1] == 'm') {
-            open = !(std.mem.eql(u8, sequence, "\x1b[0m") or std.mem.eql(u8, sequence, "\x1b[m"));
-        }
-        index = end;
-    }
-    return open;
-}
-
-fn checkTailCutAllocationFailures(alloc: Allocator) !void {
-    const events = [_]Event{
-        .{ .text = @constCast("one \x1b[1mtwo\x1b[22m ") },
-        .thematic_rule,
-        .{ .text = @constCast("\x1b]8;;https://example.com\x1b\\three four\x1b]8;;\x1b\\ five") },
-    };
-    const cut = try cutToWords(alloc, &events, 4);
-    defer freeEventSlice(alloc, cut);
-    try std.testing.expectEqual(@as(usize, 3), cut.len);
-}
-
-test "a tail cut frees what it built when an allocation fails" {
-    // A clone or cut that its list fails to take is freed too.
-    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkTailCutAllocationFailures, .{});
-}
-
-test "a tail cut keeps whole word pieces and closes the style and link it leaves open" {
-    const alloc = std.testing.allocator;
-    var bold_text = "plain \x1b[1mbold words\x1b[0m end".*;
-    var link_text = "see \x1b]8;;https://example.com\x1b\\the link\x1b]8;;\x1b\\ now".*;
-    const events = [_]Event{ .{ .text = &bold_text }, .thematic_rule, .{ .text = &link_text } };
-    try std.testing.expectEqual(@as(usize, 4 + 1 + 4), wordCount(&events));
-
-    const bold_cut = try cutToWords(alloc, &events, 2);
-    defer freeEventSlice(alloc, bold_cut);
-    try std.testing.expectEqual(@as(usize, 1), bold_cut.len);
-    try std.testing.expectEqualStrings("plain \x1b[1mbold \x1b[0m", bold_cut[0].text);
-
-    const link_cut = try cutToWords(alloc, &events, 4 + 1 + 2);
-    defer freeEventSlice(alloc, link_cut);
-    try std.testing.expectEqual(@as(usize, 3), link_cut.len);
-    try std.testing.expect(link_cut[1] == .thematic_rule);
-    try std.testing.expectEqualStrings("see \x1b]8;;https://example.com\x1b\\the \x1b]8;;\x1b\\", link_cut[2].text);
-
-    const whole = try cutToWords(alloc, &events, wordCount(&events));
-    defer freeEventSlice(alloc, whole);
-    try std.testing.expectEqualStrings(&link_text, whole[2].text);
-}
-
-// The cut reads its links by `link_rows`, the one rule of every writer (R1.8).
-test "a tail cut leaves out a link close that closes nothing and an opener after its last cell" {
-    const alloc = std.testing.allocator;
-    var lone_close = ("one " ++ link_rows.link_close ++ "two three").*;
-    // A wide character ends the piece before it, so the cut ends right
-    // after the opener.
-    var trailing_opener = ("one" ++ link_rows.test_link_a ++ "\u{65e5} more").*;
-    const cases = [_]struct { text: []u8, words: usize, want: []const u8 }{
-        .{ .text = &lone_close, .words = 2, .want = "one two " },
-        .{ .text = &trailing_opener, .words = 1, .want = "one" },
-    };
-    for (cases) |case| {
-        const events = [_]Event{.{ .text = case.text }};
-        const cut = try cutToWords(alloc, &events, case.words);
-        defer freeEventSlice(alloc, cut);
-        try std.testing.expectEqualStrings(case.want, cut[0].text);
-    }
-}
-
-test "a tail cut closes a link that a malformed OSC 8 leaves open" {
-    const alloc = std.testing.allocator;
-    // `ESC]8;bad` has no second `;`, so the terminal reads it as no link and
-    // keeps the link before it open.
-    var text = (link_rows.test_link_a ++ "one \x1b]8;bad\x1b\\two three").*;
-    const events = [_]Event{.{ .text = &text }};
-    const cut = try cutToWords(alloc, &events, 2);
-    defer freeEventSlice(alloc, cut);
-    try std.testing.expectEqualStrings(link_rows.test_link_a ++ "one \x1b]8;bad\x1b\\two " ++ link_rows.link_close, cut[0].text);
-}
-
-test "a tail cut writes no close for an OSC 8 opener with no terminator" {
-    // An escape with no terminator runs to the end of the text, so only a
-    // cut of the whole text keeps one: the terminal reads it as no link.
-    const alloc = std.testing.allocator;
-    const text = "see \x1b]8;;https://example.com the";
-    const cut = try cutText(alloc, text, textWordCount(text));
-    defer alloc.free(cut);
-    try std.testing.expectEqualStrings(text, cut);
-}
-
 /// Frees every event in `events` and the slice itself.
 pub fn freeEventSlice(alloc: Allocator, events: []Event) void {
     for (events) |*event| event.deinit(alloc);
@@ -376,7 +176,8 @@ pub const renderTablePayload = block_render.renderTablePayload;
 pub const writeTableHeaderCell = block_render.writeTableHeaderCell;
 
 pub fn parseTablePayload(alloc: Allocator, buf: []const u8) !payload.TablePayload {
-    return block_render.parseTablePayload(alloc, buf, &link_id_counter);
+    if (comptime !@import("builtin").is_test) @compileError("parseTablePayload is test-only");
+    return block_render.parseTablePayloadWithFootnotes(alloc, buf, null, &link_id_counter);
 }
 
 test "assistant presentation event clone owns nested payloads" {
@@ -397,6 +198,15 @@ test "assistant presentation event clone owns nested payloads" {
     block_source[0] = 'b';
     try std.testing.expectEqualStrings("zig", block.code_block.language);
     try std.testing.expectEqualStrings("zig", block.code_block.code);
+    try std.testing.expect(block.code_block.last_line_has_lf);
+
+    var open_block = try (CodeBlockPayload{
+        .language = @constCast("zig"),
+        .code = &block_source,
+        .last_line_has_lf = false,
+    }).clone(alloc);
+    defer open_block.deinit(alloc);
+    try std.testing.expect(!open_block.last_line_has_lf);
 
     var table = try parseTablePayload(alloc, "| Name |\n|---|\n| api |\n");
     defer table.deinit(alloc);
@@ -408,7 +218,6 @@ test "assistant presentation event clone owns nested payloads" {
     try std.testing.expect(!(Event{ .text = @constCast("text") }).requiresTextDrain());
     try std.testing.expect((Event{ .table = table }).requiresTextDrain());
     try std.testing.expect(@as(Event, .thematic_rule).requiresTextDrain());
-    try std.testing.expectEqual(@as(usize, 1), @as(Event, .thematic_rule).retainedByteCount());
 }
 
 const isPipeLine = bp.isPipeLine;
@@ -449,6 +258,8 @@ pub const prepareFileLinks = inline_render.prepareFileLinks;
 pub const MarkdownProcessor = struct {
     file_links: ?*const FileTargets = null,
     line_buf: std.ArrayList(u8) = .empty,
+    /// Incremental O(1)-per-byte lookahead state for `line_buf`.
+    open_line_lookahead: bp.PendingLineLookahead = .empty,
     /// The current line with its control sequences written as visible text.
     safe_line: std.ArrayList(u8) = .empty,
     pending_top_level_line: std.ArrayList(u8) = .empty,
@@ -458,6 +269,7 @@ pub const MarkdownProcessor = struct {
     in_code_block: bool = false,
     /// Set for fenced blocks; null while inside an indented code block.
     code_fence: ?bp.CodeFence = null,
+    code_last_line_has_lf: bool = false,
     in_pipe_block: bool = false,
     pipe_last_line_has_lf: bool = false,
     active_blockquote: ?bp.BlockquotePrefix = null,
@@ -468,10 +280,6 @@ pub const MarkdownProcessor = struct {
     open_line_mode: inline_render.Mode = .committed,
     /// Preview clone only: the footnote whose last body line is still open.
     open_body_note: ?usize = null,
-    /// Preview clone only: the line index of a header row the preview completes while it is open.
-    open_pipe_row: ?usize = null,
-    /// Preview clone only: set when an open-end rule changes the open line.
-    open_end_fired: bool = false,
     /// Where new OSC 8 link ids come from. A preview points it at its own counter, so the shared counter never moves.
     link_ids: *u32 = &link_id_counter,
     next_footnote_number: usize = 0,
@@ -490,33 +298,15 @@ pub const MarkdownProcessor = struct {
         self.open_ordered_items.deinit(alloc);
     }
 
-    pub fn reset(self: *MarkdownProcessor, alloc: Allocator) void {
-        self.line_buf.clearAndFree(alloc);
-        self.safe_line.clearAndFree(alloc);
-        self.pending_top_level_line.clearAndFree(alloc);
-        self.pipe_buf.clearAndFree(alloc);
-        self.code_buf.clearAndFree(alloc);
-        self.code_language.clearAndFree(alloc);
-        self.deinitFootnotes(alloc);
-        self.open_ordered_items.clearAndFree(alloc);
-        self.in_code_block = false;
-        self.code_fence = null;
-        self.in_pipe_block = false;
-        self.pipe_last_line_has_lf = false;
-        self.active_blockquote = null;
-        self.active_definition = false;
-        self.active_footnote = null;
-        self.next_footnote_number = 0;
-        self.previous_line_was_blank = true;
-    }
-
     /// A deep copy of the held state, so flushing the copy never touches this processor.
     fn cloneForPreview(self: *const MarkdownProcessor, alloc: Allocator, link_ids: *u32) !MarkdownProcessor {
         var copy = MarkdownProcessor{
             .link_ids = link_ids,
             .file_links = self.file_links,
+            .open_line_lookahead = self.open_line_lookahead,
             .in_code_block = self.in_code_block,
             .code_fence = self.code_fence,
+            .code_last_line_has_lf = self.code_last_line_has_lf,
             .in_pipe_block = self.in_pipe_block,
             .pipe_last_line_has_lf = self.pipe_last_line_has_lf,
             .active_blockquote = self.active_blockquote,
@@ -548,16 +338,146 @@ pub const MarkdownProcessor = struct {
         return copy;
     }
 
-    /// Renders what the held text would commit, as the events a flush of this
-    /// processor produces, without changing this processor
-    /// (tests/tla/assistant_stream/StreamTail.tla CommittedIsPrefixOfFinal). The
-    /// caller owns the events appended to `tail`.
-    pub fn renderProvisional(
-        self: *const MarkdownProcessor,
-        alloc: Allocator,
-        tail: *std.ArrayList(Event),
-    ) !ProvisionalResult {
-        return self.renderProvisionalWithPolicy(alloc, tail, .decided);
+    /// Reports progress for a code block or markdown table currently held off
+    /// the provisional tail until it closes (`UI-3.6`), or `null` when prose is
+    /// streaming normally.
+    pub fn heldBlockProgress(self: *const MarkdownProcessor) ?types.HeldBlockProgress {
+        if (self.in_code_block) {
+            const committed_lines = std.mem.count(u8, self.code_buf.items, "\n");
+            const partial = self.line_buf.items;
+            const has_open_line = partial.len > 0 and !couldBeClosingFencePrefix(partial, self.code_fence);
+            return .{ .kind = .code, .lines = committed_lines + @intFromBool(has_open_line) };
+        }
+        if (self.in_pipe_block and bp.isValidTable(self.pipe_buf.items)) {
+            const committed_rows = std.mem.count(u8, self.pipe_buf.items, "\n");
+            const partial = self.line_buf.items;
+            const has_open_row = partial.len > 0 and bp.isPipeLine(partial);
+            return .{ .kind = .table, .lines = committed_rows + @intFromBool(has_open_row) };
+        }
+        return null;
+    }
+
+    /// Discards an unclosed, undrawn held code block or table on a recovery
+    /// retry (`beginRecoveryAttempt`), leaving any earlier committed prose
+    /// Safe snapshot of the currently held code block or confirmed table,
+    /// used to ship O(new bytes) cancel-freeze deltas without re-parsing.
+    /// `committed` already passed `handleModelLine` (`appendTerminalSafeText`);
+    /// `open_line` is escaped with the exact same encoding (plus fence/code
+    /// indent stripping) so model-controlled terminal escapes can never reach
+    /// the terminal on cancel or exit.
+    const HeldBlockRaw = struct {
+        kind: types.HeldBlockProgress.Kind,
+        language: []const u8,
+        committed: []const u8,
+        open_line: []u8,
+
+        pub fn deinit(self: *HeldBlockRaw, alloc: Allocator) void {
+            if (self.open_line.len > 0) alloc.free(self.open_line);
+            self.* = undefined;
+        }
+    };
+
+    pub fn heldBlockRaw(self: *const MarkdownProcessor, alloc: Allocator) !?HeldBlockRaw {
+        if (self.in_code_block) {
+            const partial = withoutIncompleteUtf8(self.line_buf.items);
+            const open_line: []u8 = if (partial.len == 0 or self.isPartialClosingFence(partial))
+                &.{}
+            else blk: {
+                var safe: std.ArrayList(u8) = .empty;
+                defer safe.deinit(alloc);
+                try text_utils.appendTerminalSafeText(alloc, &safe, partial);
+                const stripped: []const u8 = if (self.code_fence) |fence|
+                    bp.stripFenceIndent(safe.items, fence.indent)
+                else if (bp.hasIndentedCodePrefix(safe.items))
+                    bp.deindentCodeLine(safe.items)
+                else
+                    // Inside an indented code block, a non-indented partial
+                    // line is not part of the block (either <4 leading spaces
+                    // or prose that will close the block on '\n'); leave it
+                    // out of the snapshot until normal line handling runs.
+                    "";
+                break :blk if (stripped.len > 0) try alloc.dupe(u8, stripped) else &.{};
+            };
+            return .{
+                .kind = .code,
+                .language = self.code_language.items,
+                .committed = self.code_buf.items,
+                .open_line = open_line,
+            };
+        }
+        if (self.in_pipe_block and bp.isValidTable(self.pipe_buf.items)) {
+            const partial = withoutIncompleteUtf8(self.line_buf.items);
+            const open_line: []u8 = if (partial.len > 0 and bp.isPipeLine(partial))
+                try text_utils.dupeTerminalSafeText(alloc, partial)
+            else
+                &.{};
+            return .{
+                .kind = .table,
+                .language = "",
+                .committed = self.pipe_buf.items,
+                .open_line = open_line,
+            };
+        }
+        return null;
+    }
+
+    fn isPartialClosingFence(self: *const MarkdownProcessor, line: []const u8) bool {
+        const fence = self.code_fence orelse return false;
+        const trimmed = std.mem.trimStart(u8, line, " ");
+        if (trimmed.len == 0 or trimmed.len > fence.run + 8) return false;
+        if (line.len - trimmed.len > fence.indent + 3) return false;
+        var count: usize = 0;
+        while (count < trimmed.len and trimmed[count] == fence.marker) : (count += 1) {}
+        if (count == 0) return false;
+        return std.mem.trim(u8, trimmed[count..], " \t\r").len == 0;
+    }
+
+    /// Finalizes buffered held table markdown into a semantic `TablePayload`
+    /// for synchronous cancel-freeze on the UI thread (`freezeAssistantTail`).
+    pub fn parseHeldTableForFreeze(alloc: Allocator, raw_table: []const u8) !?TablePayload {
+        if (raw_table.len == 0) return null;
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        const Capture = struct {
+            alloc: Allocator,
+            table: ?TablePayload = null,
+            fn deliver(ctx: *anyopaque, table_payload: TablePayload, _: *std.ArrayList(u8)) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.table) |*prev| prev.deinit(self.alloc);
+                self.table = table_payload;
+            }
+        };
+        var capture = Capture{ .alloc = alloc };
+        errdefer if (capture.table) |*prev| prev.deinit(alloc);
+        const table_completion = TableCompletion{
+            .ctx = &capture,
+            .deliver = Capture.deliver,
+        };
+        try processor.pushWithCompletions(alloc, raw_table, &out, .{ .table = &table_completion });
+        try processor.flushWithCompletions(alloc, &out, .{ .table = &table_completion });
+        return capture.table;
+    }
+
+    /// untouched.
+    pub fn discardHeldBlock(self: *MarkdownProcessor) void {
+        if (self.in_code_block) {
+            self.code_buf.clearRetainingCapacity();
+            self.code_language.clearRetainingCapacity();
+            self.line_buf.clearRetainingCapacity();
+            self.open_line_lookahead = .empty;
+            self.in_code_block = false;
+            self.code_fence = null;
+            self.code_last_line_has_lf = false;
+        }
+        if (self.in_pipe_block) {
+            self.pipe_buf.clearRetainingCapacity();
+            self.line_buf.clearRetainingCapacity();
+            self.open_line_lookahead = .empty;
+            self.in_pipe_block = false;
+            self.pipe_last_line_has_lf = false;
+        }
     }
 
     /// Renders what the held text would show under `open_line_preview`, without
@@ -571,76 +491,78 @@ pub const MarkdownProcessor = struct {
         tail: *std.ArrayList(Event),
         open_line_preview: OpenLinePreview,
     ) !ProvisionalResult {
+        // Hold open code blocks and confirmed markdown tables (header +
+        // delimiter seen) completely off the provisional tail until they close
+        // (or flush at EOF / cancel), so every drawn code/table row is final on
+        // first paint (UI-3.6). Prose after an open table stays behind it until
+        // the table commits so output order never inverts.
+        if (self.in_code_block) {
+            return .{ .open_end_applied = true };
+        }
+        if (self.in_pipe_block and bp.isValidTable(self.pipe_buf.items)) {
+            return .{ .open_end_applied = true };
+        }
         const first = tail.items.len;
         errdefer deinitEventsFrom(alloc, tail, first);
         var preview_link_id = self.link_ids.*;
         var preview = try self.cloneForPreview(alloc, &preview_link_id);
         defer preview.deinit(alloc);
-        preview.open_line_mode = .{ .open_end = &preview.open_end_fired };
+        preview.open_line_mode = .open_end;
         var result = ProvisionalResult{};
         var collector = EventCollector{ .alloc = alloc, .events = tail };
         const completions = collector.completions();
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(alloc);
-        if (preview.in_code_block) {
-            if (open_line_preview == .live) {
-                const held_bytes = preview.line_buf.items.len;
-                dropTrailingCarriageReturn(&preview.line_buf);
-                dropIncompleteUtf8(&preview.line_buf);
-                if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
-            }
-        } else {
+        {
             const held_bytes = preview.line_buf.items.len;
-            // Held pipe rows decide from the whole open line whether a
-            // delimiter row may still follow them, so they look before the cut.
             const held_pipe_rows = preview.in_pipe_block;
-            if (held_pipe_rows) {
-                // The header decides from the open line as it arrived, before
-                // a split character is dropped or a line of only block markers
-                // is hidden: `\xc3`, `###`, or `> ` is no delimiter row, and
-                // `| :` may not fit under the cap.
-                try completeOpenTableHeader(alloc, &preview, &result);
-            }
             if (open_line_preview == .live) dropTrailingCarriageReturn(&preview.line_buf);
             dropIncompleteUtf8(&preview.line_buf);
-            if (held_pipe_rows) hideBlockMarkersOnlyLine(&preview, &result);
             const table_row = try opensTableRowSafe(alloc, &preview);
-            // The line handler ends held rows that the whole open line does
-            // not join, before it reads that line. The preview does the same,
-            // or the shorter decided part could still fit under the pipe
-            // buffer cap and join them.
-            if (preview.in_pipe_block and !table_row) try preview.finalizePipeBlock(alloc, &out, completions.table);
+            if (held_pipe_rows) {
+                // Only one unconfirmed pipe line is buffered so far (no
+                // delimiter row yet). Keep holding a pipe-starting header only
+                // while the open line is empty or still looks like a delimiter
+                // row; any prose line (or a line that does not start with `|`)
+                // releases as plain prose immediately.
+                const header_starts_with_pipe = isSingleHeaderLine(preview.pipe_buf.items) and
+                    startsWithPipe(std.mem.trimEnd(u8, preview.pipe_buf.items, "\n"));
+                if (header_starts_with_pipe and (preview.line_buf.items.len == 0 or table_row)) {
+                    return .{ .open_end_applied = true };
+                }
+                try preview.finalizePipeBlock(alloc, &out, completions.table);
+            }
             if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
-            if (!table_row) switch (open_line_preview) {
-                .decided => {
-                    // The open line shows only what later bytes cannot change, so no
-                    // shown word changes its style or kind. Table rows keep
-                    // their own preview.
-                    // The cut reads the line as it shows. A control byte in the
-                    // raw line can turn a link off that its escaped form turns on.
-                    try preview.makeOpenLineTerminalSafe(alloc);
-                    const shown_bytes = preview.line_buf.items.len;
-                    preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
-                    if (preview.line_buf.items.len != shown_bytes) result.open_end_applied = true;
-                    // What is left is decided, so it renders as committed text does.
-                    preview.open_line_mode = .committed;
-                },
-                .live => {
-                    // Keep all safe complete characters and render unfinished
-                    // Markdown through `open_end` rules so partial words and
-                    // formatted runs show without waiting for a space or finish.
-                    hideOpenCodeFenceLine(&preview, &result);
-                },
-            };
+            if (!held_pipe_rows and table_row) {
+                // Hold an opening pipe line until the next line decides whether
+                // it starts a table or plain prose, never flashing a fake box.
+                preview.line_buf.clearRetainingCapacity();
+                result.open_end_applied = true;
+            } else {
+                switch (open_line_preview) {
+                    .decided => {
+                        // The open line shows only what later bytes cannot change, so no
+                        // shown word changes its style or kind.
+                        try preview.makeOpenLineTerminalSafe(alloc);
+                        const shown_bytes = preview.line_buf.items.len;
+                        preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
+                        if (preview.line_buf.items.len != shown_bytes) result.open_end_applied = true;
+                        // What is left is decided, so it renders as committed text does.
+                        preview.open_line_mode = .committed;
+                    },
+                    .live => {
+                        // Keep all safe complete characters and render unfinished
+                        // Markdown through `open_end` rules so partial words and
+                        // formatted runs show without waiting for a space or finish.
+                    },
+                }
+                hideOpenCodeFenceLine(&preview, &result);
+                hideOpenIndentedCodeLine(&preview, &result);
+            }
             hideBlockMarkersOnlyLine(&preview, &result);
-            // Only a line that can be a table header gets the guessed
-            // delimiter row. A cut line is prose, though its decided part
-            // could fit under the cap with a delimiter row after it.
-            if (!held_pipe_rows and table_row) try completeOpenTableHeader(alloc, &preview, &result);
         }
         try preview.flushWithCompletions(alloc, &out, completions);
         try collector.appendPendingText(&out);
-        result.open_end_applied = result.open_end_applied or preview.open_end_fired;
         return result;
     }
 
@@ -674,27 +596,8 @@ pub const MarkdownProcessor = struct {
         if (!line_has_lf and active.append_body) self.open_body_note = active.index;
     }
 
-    /// The held table rows that the stream has not finished. Committed text has none.
-    fn openRows(self: *const MarkdownProcessor) block_render.OpenRows {
-        if (!self.open_line_mode.isOpenEnd()) return .{};
-        if (self.open_pipe_row) |first| return .{ .first = first, .mode = self.open_line_mode };
-        if (self.pipe_last_line_has_lf) return .{};
-        const lines = std.mem.count(u8, self.pipe_buf.items, "\n");
-        return .{ .first = lines -| 1, .mode = self.open_line_mode };
-    }
-
     pub fn push(self: *MarkdownProcessor, alloc: Allocator, input: []const u8, out: *std.ArrayList(u8)) !void {
         try self.pushWithCompletions(alloc, input, out, .{});
-    }
-
-    pub fn pushWithTableCompletion(
-        self: *MarkdownProcessor,
-        alloc: Allocator,
-        input: []const u8,
-        out: *std.ArrayList(u8),
-        completion: ?*const payload.TableCompletion,
-    ) !void {
-        try self.pushWithCompletions(alloc, input, out, .{ .table = completion });
     }
 
     pub fn pushWithCompletions(
@@ -711,23 +614,23 @@ pub const MarkdownProcessor = struct {
                 );
                 try self.handleModelLine(alloc, self.line_buf.items[0..line_end], true, out, completions);
                 self.line_buf.clearRetainingCapacity();
+                self.open_line_lookahead = .empty;
             } else {
                 try self.line_buf.append(alloc, byte);
+                self.open_line_lookahead = self.open_line_lookahead.advance(byte);
+                if (completions.thematic_rule != null and
+                    self.pending_top_level_line.items.len > 0 and
+                    !self.open_line_lookahead.couldWait())
+                {
+                    self.active_definition = false;
+                    try self.flushPendingTopLevelLine(alloc, out);
+                }
             }
         }
     }
 
     pub fn flush(self: *MarkdownProcessor, alloc: Allocator, out: *std.ArrayList(u8)) !void {
         try self.flushWithCompletions(alloc, out, .{});
-    }
-
-    pub fn flushWithTableCompletion(
-        self: *MarkdownProcessor,
-        alloc: Allocator,
-        out: *std.ArrayList(u8),
-        completion: ?*const payload.TableCompletion,
-    ) !void {
-        try self.flushWithCompletions(alloc, out, .{ .table = completion });
     }
 
     pub fn flushWithCompletions(
@@ -745,6 +648,7 @@ pub const MarkdownProcessor = struct {
         if (self.line_buf.items.len > 0) {
             try self.handleModelLine(alloc, self.line_buf.items, false, out, completions);
             self.line_buf.clearRetainingCapacity();
+            self.open_line_lookahead = .empty;
         }
         try self.flushPendingTopLevelLine(alloc, out);
         if (had_partial_line and out.items.len > len_before and out.items[out.items.len - 1] == '\n') {
@@ -954,8 +858,10 @@ pub const MarkdownProcessor = struct {
         completion: ?*const payload.CodeBlockCompletion,
     ) !void {
         if (completion != null) {
+            if (!line_has_lf and line.len == 0) return;
             try self.code_buf.appendSlice(alloc, line);
             try self.code_buf.append(alloc, '\n');
+            self.code_last_line_has_lf = line_has_lf;
             return;
         }
         try self.processLine(alloc, line, line_has_lf, out);
@@ -1046,14 +952,14 @@ pub const MarkdownProcessor = struct {
 
         if (bp.isValidTable(self.pipe_buf.items)) {
             if (completion) |sink| {
-                var table = try block_render.parseTablePayloadWithFootnotes(alloc, self.pipe_buf.items, &fs, self.link_ids, self.openRows());
+                var table = try block_render.parseTablePayloadWithFootnotes(alloc, self.pipe_buf.items, &fs, self.link_ids);
                 var delivered = false;
                 errdefer if (!delivered) table.deinit(alloc);
                 try sink.deliver(sink.ctx, table, out);
                 delivered = true;
                 return;
             }
-            try block_render.renderTable(alloc, self.pipe_buf.items, out, &fs, self.link_ids, self.openRows());
+            try block_render.renderTable(alloc, self.pipe_buf.items, out, &fs, self.link_ids);
             return;
         }
 
@@ -1076,6 +982,7 @@ pub const MarkdownProcessor = struct {
         defer {
             self.code_buf.clearRetainingCapacity();
             self.code_language.clearRetainingCapacity();
+            self.code_last_line_has_lf = false;
         }
 
         const sink = completion orelse return;
@@ -1085,6 +992,7 @@ pub const MarkdownProcessor = struct {
         var block = payload.CodeBlockPayload{
             .language = language.?,
             .code = code,
+            .last_line_has_lf = self.code_buf.items.len == 0 or self.code_last_line_has_lf,
         };
         language = null;
         var delivered = false;
@@ -1175,8 +1083,6 @@ pub const MarkdownProcessor = struct {
 };
 
 const pipe_byte: u8 = '|';
-const delimiter_row_lead = "|";
-const delimiter_cell = " --- |";
 const max_utf8_sequence_bytes = 4;
 
 const block_marker_bytes = "-=*#>|`_+~";
@@ -1229,6 +1135,31 @@ fn hideOpenCodeFenceLine(preview: *MarkdownProcessor, result: *ProvisionalResult
     result.open_end_applied = true;
 }
 
+/// An indented code line after a blank line becomes a code block on its
+/// newline, so holding its open line prevents flashing raw text before it
+/// enters the held code block.
+fn hideOpenIndentedCodeLine(preview: *MarkdownProcessor, result: *ProvisionalResult) void {
+    const line = preview.line_buf.items;
+    if (line.len == 0 or !preview.previous_line_was_blank or preview.active_blockquote != null or preview.continuesFootnote(line)) return;
+    if (!bp.hasIndentedCodePrefix(line)) return;
+    const is_list = bp.parseUnorderedList(line) != null or bp.parseOrderedList(line) != null;
+    if (is_list and tu.leftTrim(line)[0] != '+') return;
+    preview.line_buf.clearRetainingCapacity();
+    result.open_end_applied = true;
+}
+
+/// True when `line` could be the start of a closing fence matching `open`
+/// (e.g. `` ` `` or `` `` `` on its own line), so the held line counter does
+/// not briefly count a closing fence as an extra code line.
+fn couldBeClosingFencePrefix(line: []const u8, open: ?bp.CodeFence) bool {
+    const fence = open orelse return false;
+    var i: usize = 0;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+    if (i >= line.len or line[i] != fence.marker) return false;
+    while (i < line.len and line[i] == fence.marker) : (i += 1) {}
+    return tu.isBlankMarkdownLine(line[i..]);
+}
+
 /// Drops a lone trailing CR that may belong to a CRLF split across chunks, so
 /// the live preview does not flash `\r` before `\n` arrives.
 fn dropTrailingCarriageReturn(held: *std.ArrayList(u8)) void {
@@ -1257,8 +1188,6 @@ pub const OpenLinePreview = enum {
 const ProvisionalResult = struct {
     /// An open-end rule, a hidden block-marker line, or split UTF-8 changed the open line.
     open_end_applied: bool = false,
-    /// The held pipe row was completed with a display delimiter row.
-    table_header_completed: bool = false,
 };
 
 /// Frees the events from `first` on, then removes them from `events`.
@@ -1318,61 +1247,6 @@ const EventCollector = struct {
         try self.events.append(self.alloc, .thematic_rule);
     }
 };
-
-/// A row that starts with a pipe and has no delimiter row yet is a table header
-/// the stream has not finished. The preview adds a display-only delimiter row
-/// with the same column count, so the header shows as a table and never as raw pipes.
-fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result: *ProvisionalResult) !void {
-    if (preview.in_pipe_block) {
-        if (!isSingleHeaderLine(preview.pipe_buf.items)) return;
-        const header = std.mem.trimEnd(u8, preview.pipe_buf.items, "\n");
-        if (!startsWithPipe(header) or bp.isSeparatorLine(header)) return;
-        const open = preview.line_buf.items;
-        if (!acceptsDelimiterNext(open)) return;
-        // The delimiter row still to come is at least the open line, and one
-        // more byte for each of a dash and a pipe that it does not have yet,
-        // since a delimiter row needs both (`bp.isSeparatorLine`). When that
-        // does not fit under the cap after this header, the commit can never
-        // make it a table. The open line holds only delimiter bytes, which
-        // escaping keeps as they are.
-        const missing_dash: usize = @intFromBool(std.mem.findScalar(u8, open, '-') == null);
-        const missing_pipe: usize = @intFromBool(std.mem.findScalar(u8, open, pipe_byte) == null);
-        const delimiter_bytes = open.len + missing_dash + missing_pipe;
-        if (!preview.pipeBlockHasRoom(delimiter_bytes)) return;
-        try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
-        preview.pipe_last_line_has_lf = true;
-        result.table_header_completed = true;
-        // The added row stands in for the delimiter row still arriving
-        // (`| :`), so that start shows nothing, or it would show as a body row.
-        if (preview.line_buf.items.len > 0) {
-            preview.line_buf.clearRetainingCapacity();
-            result.open_end_applied = true;
-        }
-        return;
-    }
-    // Escaping keeps spaces, tabs, and pipes, and every escape starts with a
-    // backslash, so a raw line that does not start with a pipe is no header
-    // either. Prose, most of a reply, stops here without a copy.
-    if (!startsWithPipe(preview.line_buf.items)) return;
-    // The held line is raw model text. It goes into the table as committed
-    // text does: terminal-safe first, so no escape sequence reaches a cell (R4.6).
-    preview.safe_line.clearRetainingCapacity();
-    try text_utils.appendTerminalSafeText(alloc, &preview.safe_line, preview.line_buf.items);
-    const open = preview.safe_line.items;
-    std.debug.assert(startsWithPipe(open));
-    if (bp.isSeparatorLine(open)) return;
-    // `opensTableRowSafe` found that a delimiter row after this line makes a
-    // table, which is why the caller guesses a header for it.
-    const columns = tableColumnCount(open);
-    try preview.pipe_buf.appendSlice(alloc, open);
-    try preview.pipe_buf.append(alloc, '\n');
-    preview.open_pipe_row = std.mem.count(u8, preview.pipe_buf.items, "\n") - 1;
-    preview.line_buf.clearRetainingCapacity();
-    preview.in_pipe_block = true;
-    try appendDelimiterRow(alloc, &preview.pipe_buf, columns);
-    preview.pipe_last_line_has_lf = true;
-    result.table_header_completed = true;
-}
 
 /// True when the committed path turns the open pipe row into a table once a
 /// delimiter row follows it. It runs the committed path on a copy, so the context
@@ -1451,15 +1325,6 @@ fn startsWithPipe(row: []const u8) bool {
     return trimmed.len > 0 and trimmed[0] == pipe_byte;
 }
 
-/// The open line after a held header row decides whether the preview adds a
-/// delimiter row. Empty, or a line of only delimiter bytes that can still be
-/// the delimiter row (`|`, `| :`, `|---`): it adds one, which stands in for
-/// that line. Any other line, such as a second text row, `###`, or `> `,
-/// means the header is not a table.
-fn acceptsDelimiterNext(open: []const u8) bool {
-    return hasOnlyDelimiterBytes(open);
-}
-
 fn hasOnlyDelimiterBytes(line: []const u8) bool {
     for (line) |byte| switch (byte) {
         pipe_byte, ':', '-', ' ', '\t' => {},
@@ -1480,12 +1345,6 @@ fn tableColumnCount(row: []const u8) usize {
         if (byte == pipe_byte and !tu.isEscapedPunctuationAt(body, index)) pipes += 1;
     }
     return pipes + 1;
-}
-
-fn appendDelimiterRow(alloc: Allocator, buf: *std.ArrayList(u8), columns: usize) !void {
-    try buf.appendSlice(alloc, delimiter_row_lead);
-    for (0..columns) |_| try buf.appendSlice(alloc, delimiter_cell);
-    try buf.append(alloc, '\n');
 }
 
 /// Drops the bytes of a multi-byte character that has not finished arriving,
@@ -2815,8 +2674,8 @@ test "inline code backticks wrap with ANSI" {
 
 test "inline code uses the selected light background" {
     const alloc = std.testing.allocator;
-    setInlineCodeTheme(true);
-    defer setInlineCodeTheme(false);
+    applyTheme(shared_theme.builtin(true));
+    defer applyTheme(shared_theme.builtin(false));
 
     var processor = MarkdownProcessor{};
     defer processor.deinit(alloc);
@@ -2902,7 +2761,7 @@ test "setext headings use ATX styles and bypass thematic rule completion" {
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
 }
 
-test "setext candidate flushes at EOF and reset discards it" {
+test "setext candidate flushes at EOF" {
     const alloc = std.testing.allocator;
     const Capture = struct {
         calls: usize = 0,
@@ -2927,13 +2786,7 @@ test "setext candidate flushes at EOF and reset discards it" {
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
     try processor.flushWithCompletions(alloc, &out, .{ .thematic_rule = &completion });
     try std.testing.expectEqualStrings("ordinary title\n", out.items);
-
-    out.clearRetainingCapacity();
-    try processor.pushWithCompletions(alloc, "discarded title\n", &out, .{ .thematic_rule = &completion });
-    processor.reset(alloc);
-    try processor.pushWithCompletions(alloc, "---\n", &out, .{ .thematic_rule = &completion });
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
-    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try std.testing.expectEqual(@as(usize, 0), capture.calls);
 }
 
 test "definition lists render adjacent markers through thematic completion" {
@@ -3171,30 +3024,6 @@ test "definition bodies preserve LF and EOF hard-break behavior" {
             "\x1b[2m  \x1b[22meof\\",
         out.items,
     );
-}
-
-test "definition state resets with the processor" {
-    const alloc = std.testing.allocator;
-    const Capture = struct {
-        fn deliver(_: *anyopaque, _: *std.ArrayList(u8)) !void {}
-    };
-    var processor = MarkdownProcessor{};
-    defer processor.deinit(alloc);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(alloc);
-    var capture: u8 = 0;
-    var completion = ThematicRuleCompletion{
-        .ctx = &capture,
-        .deliver = Capture.deliver,
-    };
-
-    try processor.pushWithCompletions(alloc, "Status\n: accepted\n", &out, .{ .thematic_rule = &completion });
-    processor.reset(alloc);
-    out.clearRetainingCapacity();
-    try processor.pushWithCompletions(alloc, ": stale\n", &out, .{ .thematic_rule = &completion });
-    try processor.flushWithCompletions(alloc, &out, .{ .thematic_rule = &completion });
-
-    try std.testing.expectEqualStrings(": stale\n", out.items);
 }
 
 test "setext lookahead leaves structural predecessors as standalone rules" {
@@ -4063,22 +3892,6 @@ test "lazy blockquotes end before headings and fences" {
     );
 }
 
-test "reset clears lazy blockquote state" {
-    const alloc = std.testing.allocator;
-    var processor = MarkdownProcessor{};
-    defer processor.deinit(alloc);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(alloc);
-
-    try processor.push(alloc, "> quote\n", &out);
-    processor.reset(alloc);
-    try processor.push(alloc, "next turn\n", &out);
-    try std.testing.expectEqualStrings(
-        "\x1b[2m\xe2\x94\x82 \x1b[22mquote\nnext turn\n",
-        out.items,
-    );
-}
-
 test "flushing ends lazy blockquote state" {
     const alloc = std.testing.allocator;
     var processor = MarkdownProcessor{};
@@ -4423,23 +4236,6 @@ test "indented code requires a blank boundary and yields to list and lazy quote 
     try std.testing.expect(std.mem.find(u8, out.items, "   three spaces") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b[2m\xe2\x94\x82 \x1b[22m    lazy continuation") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b[2m\xe2\x94\x82 \x1b[22m- list item") == null);
-}
-
-test "reset clears an unfinished indented code block" {
-    const alloc = std.testing.allocator;
-    var processor = MarkdownProcessor{};
-    defer processor.deinit(alloc);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(alloc);
-
-    try processor.push(alloc, "    stale code\n", &out);
-    try std.testing.expect(processor.in_code_block);
-
-    processor.reset(alloc);
-    try std.testing.expect(!processor.in_code_block);
-    try processor.push(alloc, "after reset\n", &out);
-
-    try std.testing.expectEqualStrings("\x1b[2m\xe2\x94\x82 \x1b[22mstale code\nafter reset\n", out.items);
 }
 
 test "code block payload clone frees language if code allocation fails" {
@@ -5216,7 +5012,6 @@ const PreviewCheck = enum { none, state, marks, words };
 const PreviewTally = struct {
     renders: usize = 0,
     marks_checked: usize = 0,
-    marks_skipped: usize = 0,
     words_checked: usize = 0,
 };
 
@@ -5254,7 +5049,7 @@ fn commitCollect(alloc: Allocator, processor: *MarkdownProcessor, bytes: ?[]cons
 fn renderPreviewDisplay(alloc: Allocator, processor: *const MarkdownProcessor, out: *std.ArrayList(u8)) !void {
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
-    _ = try processor.renderProvisional(alloc, &tail);
+    _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .decided);
     for (tail.items) |event| try appendEventDisplay(alloc, event, out);
 }
 
@@ -5272,7 +5067,7 @@ fn appendEventDisplay(alloc: Allocator, event: Event, out: *std.ArrayList(u8)) !
         .table => |table| try renderTablePayload(alloc, table, out),
         .code_block => |block| try renderCodeBlockPayload(alloc, block, out),
         .thematic_rule => try writeHorizontalRule(alloc, out),
-        .attempt_start, .operational_text_shown, .assistant_tail, .staged_assistant_tail => {},
+        .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .assistant_tail, .staged_assistant_tail => {},
     }
 }
 
@@ -5379,7 +5174,7 @@ fn checkPreview(alloc: Allocator, processor: *const MarkdownProcessor, check: Pr
     const counter_before = link_id_counter;
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
-    _ = try processor.renderProvisional(alloc, &tail);
+    _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .decided);
     const after = try heldState(alloc, processor);
     defer alloc.free(after);
     try std.testing.expectEqualSlices(u8, before, after);
@@ -5434,7 +5229,7 @@ fn stripEscapes(alloc: Allocator, bytes: []const u8) ![]u8 {
             continue;
         }
         if (i + 1 < bytes.len and bytes[i + 1] == ']') {
-            // The OSC ends where the terminal ends it (R1.8).
+            // The OSC ends where the terminal ends it (RULES A4).
             i = display_width.ansiSequenceEnd(bytes, i);
             continue;
         }
@@ -5468,22 +5263,28 @@ fn expectNoRawMarks(plain: []const u8) !void {
     }
 }
 
-/// Counts the held words and checks each is in the preview. A line that
-/// rule 4 hides, such as "1.", holds a digit but shows nothing.
+/// Counts the held words and checks each is in the preview. Open code blocks
+/// and held tables are intentionally kept off the provisional tail until they
+/// close (UI-3.6), so only held prose words are expected in the preview.
 fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
+    if (p.in_code_block) return 0;
+    if (p.in_pipe_block and bp.isValidTable(p.pipe_buf.items)) return 0;
+    const line_is_table_row = try opensTableRowSafe(alloc, p);
+    if (p.in_pipe_block and (p.line_buf.items.len == 0 or line_is_table_row)) return 0;
+    if (!p.in_pipe_block and line_is_table_row) return 0;
     var checked: usize = 0;
     // Only the decided words of the open line show; the rest waits for later
     // bytes. The preview cuts the line as it shows, its terminal-safe copy.
     var safe_open: std.ArrayList(u8) = .empty;
     defer safe_open.deinit(alloc);
-    const decided = if (p.in_code_block or try opensTableRowSafe(alloc, p))
-        p.line_buf.items
-    else blk: {
-        try text_utils.appendTerminalSafeText(alloc, &safe_open, withoutIncompleteUtf8(p.line_buf.items));
-        break :blk safe_open.items[0..try inline_render.decidedOpenLength(alloc, safe_open.items)];
-    };
-    const open_line_hidden = decided.len > 0 and opensWithBlockMarkersOnly(decided);
-    const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else decided, p.pipe_buf.items, p.code_buf.items };
+    try text_utils.appendTerminalSafeText(alloc, &safe_open, withoutIncompleteUtf8(p.line_buf.items));
+    const decided = safe_open.items[0..try inline_render.decidedOpenLength(alloc, safe_open.items)];
+    const open_line_hidden = decided.len > 0 and (opensWithBlockMarkersOnly(decided) or
+        (p.active_blockquote == null and !p.continuesFootnote(decided) and
+            ((p.previous_line_was_blank and bp.hasIndentedCodePrefix(decided) and
+                ((bp.parseUnorderedList(decided) == null and bp.parseOrderedList(decided) == null) or tu.leftTrim(decided)[0] == '+')) or
+                (!(p.previous_line_was_blank and bp.hasIndentedCodePrefix(decided)) and bp.parseCodeFence(decided) != null))));
+    const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else decided, p.pipe_buf.items };
     for (parts) |held| {
         var i: usize = 0;
         while (i < held.len) {
@@ -5596,7 +5397,7 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
         }
         if (i + 1 < display.len and display[i + 1] == ']') {
             // The OSC ends where the terminal ends it, and an OSC 8 that it
-            // reads as no link changes nothing (R1.8).
+            // reads as no link changes nothing (RULES A4).
             const end = display_width.ansiSequenceEnd(display, i);
             if (link_rows.linkSequence(display[i..end])) |effect| switch (effect) {
                 .open => style |= 1 << 63,
@@ -5773,8 +5574,10 @@ const decided_cases = [_]DecidedCase{
     .{ .open = "| A | B |\nUse `c | d` and **bo", .shows = "| A | B |\nUse `c | d` and" },
     .{ .open = "| A | B |\n| 1 **bo", .shows = "| A | B |\n| 1" },
     .{ .open = "| A | B |\n| x |\nUse `c | d` and **bo", .shows = "| A | B |\n| x |\nUse `c | d` and" },
-    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is **bo", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is" },
-    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\n1", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\n" },
+    // A confirmed table and an incomplete line right after it stay held until
+    // the table commits so prose after the table never appears before it (UI-3.6).
+    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is **bo", .shows = "" },
+    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\n1", .shows = "" },
     .{ .open = "> 1. ", .shows = "" },
     .{ .open = "\u{2022} ", .shows = "" },
     .{ .open = "[^1]: ", .shows = "" },
@@ -5866,19 +5669,17 @@ fn expectShownBeforeFinal(alloc: Allocator, pushed: []const u8, whole: []const u
     try expectShownIsFinalPrefix(alloc, shown.items, final_display);
 }
 
-test "a pipe line that the held table cannot take shows only its decided words" {
+test "a pipe line that the held table cannot take stays held behind the table until commit" {
     const alloc = std.testing.allocator;
     const open_line = "Use `c | d` and **bo";
     const decided_line = "Use `c | d` and";
-    // Leave less room than even the decided line needs, so the commit ends
-    // the table before that line, as it does for the whole open line.
+    // While the table is open, both the table and the following line stay held
+    // so prose after a table never appears before the table commits (UI-3.6).
     var table = try heldTable(alloc, ansi.max_pipe_buffer_bytes - decided_line.len);
     defer table.deinit(alloc);
     const open = try std.mem.concat(alloc, u8, &.{ table.items, open_line });
     defer alloc.free(open);
-    const shows = try std.mem.concat(alloc, u8, &.{ table.items, decided_line });
-    defer alloc.free(shows);
-    try expectPreviewShows(alloc, .{ .open = open, .shows = shows });
+    try expectPreviewShows(alloc, .{ .open = open, .shows = "" });
 }
 
 test "a pipe line the held table cannot take stays out of the table while its decided words would fit" {
@@ -6015,31 +5816,8 @@ const CutTally = struct {
     compared: usize = 0,
     compared_with_table: usize = 0,
     compared_with_code: usize = 0,
-    compared_table_header: usize = 0,
     skipped_open_end: usize = 0,
 };
-
-/// Adds the delimiter row the preview shows under a held header, and returns the bytes to commit.
-fn withDelimiterRow(alloc: Allocator, held: *const MarkdownProcessor, prefix: []const u8, out: *std.ArrayList(u8)) ![]const u8 {
-    if (held.in_pipe_block) {
-        const header_line = held.pipe_buf.items[0..std.mem.findScalar(u8, held.pipe_buf.items, '\n').?];
-        const header_end = prefix.len - held.line_buf.items.len;
-        try out.appendSlice(alloc, prefix[0..header_end]);
-        try appendLiteralDelimiter(alloc, out, tableColumnCount(header_line));
-        try out.appendSlice(alloc, prefix[header_end..]);
-    } else {
-        try out.appendSlice(alloc, prefix);
-        try out.append(alloc, '\n');
-        try appendLiteralDelimiter(alloc, out, tableColumnCount(held.line_buf.items));
-    }
-    return out.items;
-}
-
-fn appendLiteralDelimiter(alloc: Allocator, out: *std.ArrayList(u8), columns: usize) !void {
-    try out.append(alloc, '|');
-    for (0..columns) |_| try out.appendSlice(alloc, "---|");
-    try out.append(alloc, '\n');
-}
 
 /// Checks one cut point: the provisional tail of the first `cut` bytes equals the
 /// events the processor commits for those bytes, unless an open-end rule changed the open line.
@@ -6053,20 +5831,17 @@ fn expectTailMatchesCommit(alloc: Allocator, source: []const u8, cut: usize, tal
     try commitCollect(alloc, &held, source[0..cut], &pushed);
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
-    const result = try held.renderProvisional(alloc, &tail);
+    const result = try held.renderProvisionalWithPolicy(alloc, &tail, .decided);
     if (result.open_end_applied) {
         tally.skipped_open_end += 1;
         return;
     }
-    var completed: std.ArrayList(u8) = .empty;
-    defer completed.deinit(alloc);
-    const input = if (result.table_header_completed) try withDelimiterRow(alloc, &held, source[0..cut], &completed) else source[0..cut];
     link_id_counter = 1;
     var fresh = MarkdownProcessor{};
     defer fresh.deinit(alloc);
     var committed: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &committed);
-    try commitCollect(alloc, &fresh, input, &committed);
+    try commitCollect(alloc, &fresh, source[0..cut], &committed);
     try commitCollect(alloc, &fresh, null, &committed);
     // What the reader sees: what was committed before the cut, then the tail.
     var shown: std.ArrayList(Event) = .empty;
@@ -6077,32 +5852,6 @@ fn expectTailMatchesCommit(alloc: Allocator, source: []const u8, cut: usize, tal
     tally.compared += 1;
     tally.compared_with_table += @intFromBool(countTag(tail.items, .table) > 0);
     tally.compared_with_code += @intFromBool(countTag(tail.items, .code_block) > 0);
-    tally.compared_table_header += @intFromBool(result.table_header_completed);
-}
-
-/// The commit check above adds the same delimiter row the preview adds, so it
-/// cannot see a wrong guess. This checks the guess against the whole reply: the
-/// line after a guessed header is a real delimiter row, so the preview never
-/// shows a table that the final reply does not have. It holds for real replies
-/// such as `commit_documents`, not for fuzzed text, where a header row may be
-/// followed by anything and the preview cannot know that yet.
-fn expectGuessedDelimiterComesNext(alloc: Allocator, source: []const u8, cut: usize) !void {
-    link_id_counter = 1;
-    var held = MarkdownProcessor{};
-    defer held.deinit(alloc);
-    var pushed: std.ArrayList(Event) = .empty;
-    defer deinitEvents(alloc, &pushed);
-    try commitCollect(alloc, &held, source[0..cut], &pushed);
-    var tail: std.ArrayList(Event) = .empty;
-    defer deinitEvents(alloc, &tail);
-    const result = try held.renderProvisional(alloc, &tail);
-    if (!result.table_header_completed) return;
-    const held_header_bytes = if (held.in_pipe_block) held.pipe_buf.items.len else 0;
-    const header_start = cut - held.line_buf.items.len - held_header_bytes;
-    const header_end = std.mem.findScalarPos(u8, source, header_start, '\n') orelse return error.GuessedTableNotInReply;
-    const next_start = header_end + 1;
-    const next_end = std.mem.findScalarPos(u8, source, next_start, '\n') orelse source.len;
-    if (!bp.isSeparatorLine(source[next_start..next_end])) return error.GuessedTableNotInReply;
 }
 
 fn appendCopies(alloc: Allocator, dest: *std.ArrayList(Event), src: []const Event) !void {
@@ -6119,7 +5868,6 @@ test "preview equals commit at every cut point" {
     for (commit_documents) |doc| {
         for (1..doc.source.len + 1) |cut| {
             try expectTailMatchesCommit(alloc, doc.source, cut, &tally);
-            try expectGuessedDelimiterComesNext(alloc, doc.source, cut);
         }
     }
 }
@@ -6525,11 +6273,18 @@ test "an open marker-only line never previews as a rule" {
         try commitCollect(alloc, &processor, held, &committed);
         var tail: std.ArrayList(Event) = .empty;
         defer deinitEvents(alloc, &tail);
-        _ = try processor.renderProvisional(alloc, &tail);
+        _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .decided);
+        for (committed.items) |event| {
+            if (std.meta.activeTag(event) == .thematic_rule) return error.RulePreviewed;
+        }
         for (tail.items) |event| {
             if (std.meta.activeTag(event) == .thematic_rule) return error.RulePreviewed;
         }
-        const shown = try displayOf(alloc, tail.items);
+        const shown_committed = try displayOf(alloc, committed.items);
+        defer alloc.free(shown_committed);
+        const shown_tail = try displayOf(alloc, tail.items);
+        defer alloc.free(shown_tail);
+        const shown = try std.mem.concat(alloc, u8, &.{ shown_committed, shown_tail });
         defer alloc.free(shown);
         try std.testing.expectEqualStrings("w1\n", shown);
     }
@@ -6545,7 +6300,7 @@ test "an open line with control bytes previews escaped, as committed text shows 
     try commitCollect(alloc, &processor, open_line, &committed);
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
-    _ = try processor.renderProvisional(alloc, &tail);
+    _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .decided);
     const shown = try displayOf(alloc, tail.items);
     defer alloc.free(shown);
 
@@ -6574,29 +6329,46 @@ test "an open marker line that gains text previews as text, not as a rule" {
     try commitCollect(alloc, &processor, "w1\n** ****w5", &committed);
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
-    _ = try processor.renderProvisional(alloc, &tail);
+    _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .decided);
+    for (committed.items) |event| {
+        try std.testing.expect(std.meta.activeTag(event) != .thematic_rule);
+    }
     for (tail.items) |event| {
         try std.testing.expect(std.meta.activeTag(event) != .thematic_rule);
     }
-    const shown = try displayOf(alloc, tail.items);
+    const shown_committed = try displayOf(alloc, committed.items);
+    defer alloc.free(shown_committed);
+    const shown_tail = try displayOf(alloc, tail.items);
+    defer alloc.free(shown_tail);
+    const shown = try std.mem.concat(alloc, u8, &.{ shown_committed, shown_tail });
     defer alloc.free(shown);
     // "****w5" opens emphasis with no partner yet, so it waits.
     try std.testing.expect(std.mem.find(u8, shown, "w5") == null);
     try std.testing.expectEqualStrings("w1\n", shown);
 }
 
-test "open table row shows its open marks as styled text" {
+test "open table stays held off provisional tail until closed, then commits styled once" {
     const alloc = std.testing.allocator;
     var processor = MarkdownProcessor{};
     defer processor.deinit(alloc);
-    var committed: std.ArrayList(u8) = .empty;
-    defer committed.deinit(alloc);
-    try processor.push(alloc, "| a | b |\n|---|---|\n| c | **d", &committed);
+    var committed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &committed);
+    try commitCollect(alloc, &processor, "| a | b |\n|---|---|\n| c | **d", &committed);
+    try std.testing.expectEqual(@as(usize, 0), committed.items.len);
     var preview: std.ArrayList(u8) = .empty;
     defer preview.deinit(alloc);
     try renderPreviewDisplay(alloc, &processor, &preview);
-    try std.testing.expect(std.mem.find(u8, preview.items, "**") == null);
-    try expectPreviewHas(preview.items, ansi.bold_open ++ "d");
+    try std.testing.expectEqualStrings("", preview.items);
+    try commitCollect(alloc, &processor, "** |\nAfter.\n", &committed);
+    try commitCollect(alloc, &processor, null, &committed);
+    try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .table));
+    const table_ev = for (committed.items) |ev| {
+        if (ev == .table) break ev.table;
+    } else return error.TestMissingTable;
+    try std.testing.expect(std.mem.find(u8, table_ev.rows[1].cells[1], ansi.bold_open ++ "d") != null);
+    const shown = try displayOf(alloc, committed.items);
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "After.") != null);
 }
 
 /// The list from a streamed reply that flashed as a table: two items whose
@@ -6616,7 +6388,7 @@ fn previewTail(alloc: Allocator, source: []const u8, tail: *std.ArrayList(Event)
     var pushed: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &pushed);
     try commitCollect(alloc, &held, source, &pushed);
-    _ = try held.renderProvisional(alloc, tail);
+    _ = try held.renderProvisionalWithPolicy(alloc, tail, .decided);
 }
 
 fn previewTableCount(alloc: Allocator, source: []const u8) !usize {
@@ -6635,24 +6407,32 @@ test "list items with pipes in inline code never preview as a table" {
     try std.testing.expectEqual(@as(usize, 0), cuts_with_table);
 }
 
-test "a header row that starts with a pipe previews as a table until a text row follows it" {
+test "open table header and partial rows stay held off provisional tail until closed" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b"));
-    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n"));
-    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n| :"));
-    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n|---"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n| :"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n|---"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n|---|---|\n| 1 | 2"));
     try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n| c"));
     try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\nnext line"));
 }
 
-test "an open table header with escape sequences previews them escaped" {
+test "table header with escape sequences stays held while open and commits escaped" {
     const alloc = std.testing.allocator;
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
     const header = "| ColA | \x1b]8;;https://evil.example\x1b\\Click\x1b]8;;\x1b\\ | \x1b]0;title\x07\x1b[31mRED";
     try previewTail(alloc, header, &tail);
-    try std.testing.expectEqual(@as(usize, 1), countTag(tail.items, .table));
-    for (tail.items) |event| {
+    try std.testing.expectEqual(@as(usize, 0), countTag(tail.items, .table));
+
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &committed);
+    try commitCollect(alloc, &processor, header ++ " |\n|---|---|---|\n| 1 | 2 | 3 |\n\n", &committed);
+    try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .table));
+    for (committed.items) |event| {
         if (event != .table) continue;
         // Cells may hold fx's own styles and links, but never the model's escapes.
         for (event.table.rows) |row| for (row.cells) |cell| {
@@ -6665,16 +6445,13 @@ test "an open table header with escape sequences previews them escaped" {
     }
 }
 
-test "the start of an aligned delimiter row under a header adds no body row" {
+test "the start of an aligned delimiter row under a header stays held off provisional tail" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "| Left | Center |\n| :", "| Left | Center |\n|:", "| Left | Center |\n| : |" }) |source| {
         var tail: std.ArrayList(Event) = .empty;
         defer deinitEvents(alloc, &tail);
         try previewTail(alloc, source, &tail);
-        try std.testing.expectEqual(@as(usize, 1), countTag(tail.items, .table));
-        for (tail.items) |event| {
-            if (event == .table) try std.testing.expectEqual(@as(usize, 1), event.table.rows.len);
-        }
+        try std.testing.expectEqual(@as(usize, 0), tail.items.len);
     }
 }
 
@@ -6830,7 +6607,8 @@ test "live open line handles split UTF-8, combining marks, invalid bytes, CR, an
         try std.testing.expect(std.mem.find(u8, preview.items, "\\r") == null);
     }
 
-    // Split UTF-8 inside an open fenced code block drops the incomplete sequence cleanly.
+    // An open fenced code block with split UTF-8 stays held off the provisional
+    // tail while open (UI-3.6) and reports held code progress.
     {
         var processor = MarkdownProcessor{};
         defer processor.deinit(alloc);
@@ -6840,10 +6618,8 @@ test "live open line handles split UTF-8, combining marks, invalid bytes, CR, an
         var tail: std.ArrayList(Event) = .empty;
         defer deinitEvents(alloc, &tail);
         _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
-        const shown = try displayOf(alloc, tail.items);
-        defer alloc.free(shown);
-        try std.testing.expect(std.mem.find(u8, shown, "\\xc3") == null);
-        try std.testing.expect(std.mem.find(u8, shown, "Caf") != null);
+        try std.testing.expectEqual(@as(usize, 0), tail.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .code, .lines = 1 }), processor.heldBlockProgress());
     }
 
     // Live previews over preview_docs never mutate processor state, never leak raw marks,
@@ -6876,5 +6652,447 @@ test "live open line handles split UTF-8, combining marks, invalid bytes, CR, an
         }
         try commitCollect(alloc, &processor, null, &events);
         try expectSameEvents(alloc, whole.items, events.items);
+    }
+}
+
+test "open code blocks and tables stay held off provisional tail across edge cases and commit once on close or EOF" {
+    const alloc = std.testing.allocator;
+
+    // 1. Fenced code block streamed 1 byte at a time: 0 provisional tail events
+    //    (including opening fence, body, and partial closing fence `` ` `` / `` `` ``),
+    //    heldBlockProgress tracks line count without counting closing fence, and
+    //    commits once at close followed by prose in exact order.
+    {
+        const doc = "Intro.\n\n```python\ndef f(x):\n    return x + 1\n```\n\nAfter.\n";
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        var saw_code_progress: usize = 0;
+        for (0..doc.len) |idx| {
+            try commitCollect(alloc, &processor, doc[idx .. idx + 1], &committed);
+            for ([_]OpenLinePreview{ .live, .decided }) |policy| {
+                var tail: std.ArrayList(Event) = .empty;
+                defer deinitEvents(alloc, &tail);
+                _ = try processor.renderProvisionalWithPolicy(alloc, &tail, policy);
+                try std.testing.expectEqual(@as(usize, 0), countTag(tail.items, .code_block));
+                try std.testing.expectEqual(@as(usize, 0), countTag(tail.items, .table));
+            }
+            if (processor.heldBlockProgress()) |held| {
+                try std.testing.expectEqual(types.HeldBlockProgress.Kind.code, held.kind);
+                saw_code_progress = @max(saw_code_progress, held.lines);
+            }
+        }
+        try commitCollect(alloc, &processor, null, &committed);
+        try std.testing.expectEqual(@as(usize, 2), saw_code_progress);
+        try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .code_block));
+        // Order: Intro text -> code_block -> After text.
+        try std.testing.expect(committed.items.len >= 3);
+        const cb_idx = for (committed.items, 0..) |ev, i| {
+            if (ev == .code_block) break i;
+        } else return error.TestMissingCodeBlock;
+        const after_idx = for (committed.items, 0..) |ev, i| {
+            if (ev == .text and std.mem.find(u8, ev.text, "After.") != null) break i;
+        } else return error.TestMissingAfterText;
+        try std.testing.expect(cb_idx < after_idx);
+        try std.testing.expectEqualStrings("python", committed.items[cb_idx].code_block.language);
+        try std.testing.expectEqualStrings("def f(x):\n    return x + 1\n", committed.items[cb_idx].code_block.code);
+    }
+
+    // 2. ~~~ fences, 4-backtick nested ``` fences, and indented fence inside a list.
+    for ([_][]const u8{
+        "~~~zig\nconst a = 1;\n```\n~~~\nAfter.\n",
+        "````md\n```python\nx = 1\n```\n````\nAfter.\n",
+        "- item\n  ```python\n  x = 1\n  ```\nAfter.\n",
+    }) |doc| {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        for (0..doc.len) |idx| {
+            try commitCollect(alloc, &processor, doc[idx .. idx + 1], &committed);
+            var tail: std.ArrayList(Event) = .empty;
+            defer deinitEvents(alloc, &tail);
+            _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+            try std.testing.expectEqual(@as(usize, 0), countTag(tail.items, .code_block));
+        }
+        try commitCollect(alloc, &processor, null, &committed);
+        try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .code_block));
+    }
+
+    // 3. Unclosed code block commits once at EOF (flush), and 1200-line block holds all lines until close.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "```zig\nconst eof = 1;\n", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try commitCollect(alloc, &processor, null, &committed);
+        try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .code_block));
+        try std.testing.expectEqualStrings("const eof = 1;\n", committed.items[0].code_block.code);
+    }
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "```zig\n", &committed);
+        for (0..1200) |_| try commitCollect(alloc, &processor, "const x = 1;\n", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .code, .lines = 1200 }), processor.heldBlockProgress());
+        try commitCollect(alloc, &processor, "```\n", &committed);
+        try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .code_block));
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), processor.heldBlockProgress());
+    }
+
+    // 4. Table immediately followed by prose: held until table ends, prose never shown before table.
+    {
+        const doc = "| Key | Val |\n|---|---|\n| a | 1 |\n| b | 2 |\nFollowing prose.\n";
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        var saw_table_rows: usize = 0;
+        for (0..doc.len) |idx| {
+            try commitCollect(alloc, &processor, doc[idx .. idx + 1], &committed);
+            var tail: std.ArrayList(Event) = .empty;
+            defer deinitEvents(alloc, &tail);
+            _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+            try std.testing.expectEqual(@as(usize, 0), countTag(tail.items, .table));
+            if (countTag(committed.items, .table) == 0) {
+                const tail_str = try displayOf(alloc, tail.items);
+                defer alloc.free(tail_str);
+                try std.testing.expect(std.mem.find(u8, tail_str, "Following") == null);
+            }
+            if (processor.heldBlockProgress()) |held| {
+                if (held.kind == .table) saw_table_rows = @max(saw_table_rows, held.lines);
+            }
+        }
+        try commitCollect(alloc, &processor, null, &committed);
+        try std.testing.expectEqual(@as(usize, 4), saw_table_rows);
+        try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .table));
+    }
+
+    // 5. C29 shapes (unfinished link-label `[docs]` and entity `R&amp` inside a table cell),
+    //    table as the very last thing in the reply (EOF flush), and unconfirmed pipe lines.
+    for ([_][2][]const u8{
+        .{ "[docs]", "[docs](https://example.com/docs)" },
+        .{ "R&amp", "R&amp;D" },
+    }) |pair| {
+        const prefix = "| Area | File | Function | Notes | Link |\n|---|---|---|---|---|\n| render | transcript_blocks.zig | renderTableForTranscript | draws the boxed grid when every word fits | ";
+        const part1 = try std.mem.concat(alloc, u8, &.{ prefix, pair[0] });
+        defer alloc.free(part1);
+        const part2 = try std.mem.concat(alloc, u8, &.{ pair[1][pair[0].len..], " |\n\nDone.\n" });
+        defer alloc.free(part2);
+
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, part1, &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .table, .lines = 3 }), processor.heldBlockProgress());
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+        try std.testing.expectEqual(@as(usize, 0), tail.items.len);
+
+        try commitCollect(alloc, &processor, part2, &committed);
+        try commitCollect(alloc, &processor, null, &committed);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), processor.heldBlockProgress());
+        try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .table));
+    }
+    // Table as the very last thing in the reply (no trailing newline or prose): EOF commits once.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "| k | v |\n|---|---|\n| a | 1 |", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .table, .lines = 3 }), processor.heldBlockProgress());
+        try commitCollect(alloc, &processor, null, &committed);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), processor.heldBlockProgress());
+        try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .table));
+    }
+    // Unconfirmed single pipe line never reports held table progress until a delimiter row confirms it.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Use `a | b` for OR.\n", &committed);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), processor.heldBlockProgress());
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+        const shown = try displayOf(alloc, tail.items);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "for OR.") != null);
+    }
+}
+
+test "indented code block heldBlockRaw handles short non-indented partial prose and random chunking without crashing" {
+    const alloc = std.testing.allocator;
+
+    // 0. Direct defense-in-depth bounds checks on bp.deindentCodeLine.
+    try std.testing.expectEqualStrings("", bp.deindentCodeLine(""));
+    try std.testing.expectEqualStrings("a", bp.deindentCodeLine("a"));
+    try std.testing.expectEqualStrings("ab", bp.deindentCodeLine("ab"));
+    try std.testing.expectEqualStrings("abc", bp.deindentCodeLine("abc"));
+    try std.testing.expectEqualStrings("x", bp.deindentCodeLine("  x"));
+    try std.testing.expectEqualStrings("", bp.deindentCodeLine("   "));
+    try std.testing.expectEqualStrings("", bp.deindentCodeLine("\t"));
+    try std.testing.expectEqualStrings("code", bp.deindentCodeLine("\tcode"));
+    try std.testing.expectEqualStrings("x", bp.deindentCodeLine("    x"));
+    try std.testing.expectEqualStrings("  x", bp.deindentCodeLine("      x"));
+
+    // 1. Exact failing-first cases after an open indented code block (no trailing newline).
+    for ([_][]const u8{ "a", "ab", "abc", "\t", "  x", "   ", "    y", "\tcode", "abcd", "x\x1b]52;c;cHdu\x07" }) |tail_chunk| {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+
+        try commitCollect(alloc, &processor, "Intro.\n\n    const x = 1;\n", &committed);
+        try commitCollect(alloc, &processor, tail_chunk, &committed);
+
+        if (try processor.heldBlockRaw(alloc)) |*raw| {
+            var owned = raw.*;
+            defer owned.deinit(alloc);
+            try std.testing.expectEqual(types.HeldBlockProgress.Kind.code, owned.kind);
+            try std.testing.expectEqualStrings("const x = 1;\n", owned.committed);
+            if (bp.hasIndentedCodePrefix(tail_chunk)) {
+                try std.testing.expectEqualStrings(bp.deindentCodeLine(tail_chunk), owned.open_line);
+            } else {
+                // Non-indented partial prose is not part of the indented code block.
+                try std.testing.expectEqualStrings("", owned.open_line);
+            }
+        }
+
+        // Complete the line and finish the document; final output must match single-push.
+        try commitCollect(alloc, &processor, "\nAfter.\n", &committed);
+        try commitCollect(alloc, &processor, null, &committed);
+
+        const full = try std.mem.concat(alloc, u8, &.{ "Intro.\n\n    const x = 1;\n", tail_chunk, "\nAfter.\n" });
+        defer alloc.free(full);
+        var ref_proc = MarkdownProcessor{};
+        defer ref_proc.deinit(alloc);
+        var ref_committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &ref_committed);
+        try commitCollect(alloc, &ref_proc, full, &ref_committed);
+        try commitCollect(alloc, &ref_proc, null, &ref_committed);
+
+        const got_display = try displayOf(alloc, committed.items);
+        defer alloc.free(got_display);
+        const ref_display = try displayOf(alloc, ref_committed.items);
+        defer alloc.free(ref_display);
+        try std.testing.expectEqualStrings(ref_display, got_display);
+    }
+
+    // 2. Seeded random-chunk property test over markdown mixing indented code,
+    //    short 1-3 char prose closers, tabs, fences, and tables.
+    const docs = [_][]const u8{
+        "Lead\n\n    a = 1\n    b = 2\nx\n\n\trow1\n\trow2\nab\n\n    z = 3\n  p\n\n    end = 4\nabc\n",
+        "Start\n\n    line1\n\n    line2\n  \n   \nq\n\n```sh\necho hi\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\nxy\n",
+        "P\n\n\tfirst\n   \n  x\n\n    second\n\x1b]52;c;cHdu\x07\nDone.\n",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5e334c0de);
+    const rand = prng.random();
+    for (docs) |doc| {
+        var ref_proc = MarkdownProcessor{};
+        defer ref_proc.deinit(alloc);
+        var ref_committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &ref_committed);
+        try commitCollect(alloc, &ref_proc, doc, &ref_committed);
+        try commitCollect(alloc, &ref_proc, null, &ref_committed);
+        const ref_display = try displayOf(alloc, ref_committed.items);
+        defer alloc.free(ref_display);
+
+        for (0..32) |_| {
+            var processor = MarkdownProcessor{};
+            defer processor.deinit(alloc);
+            var committed: std.ArrayList(Event) = .empty;
+            defer deinitEvents(alloc, &committed);
+
+            var pos: usize = 0;
+            while (pos < doc.len) {
+                const step = @min(doc.len - pos, rand.intRangeAtMost(usize, 1, 7));
+                try commitCollect(alloc, &processor, doc[pos .. pos + step], &committed);
+                _ = processor.heldBlockProgress();
+                if (try processor.heldBlockRaw(alloc)) |*raw| {
+                    var owned = raw.*;
+                    defer owned.deinit(alloc);
+                    try std.testing.expect(std.mem.findScalar(u8, owned.open_line, 0x1b) == null);
+                    try std.testing.expect(std.mem.findScalar(u8, owned.committed, 0x1b) == null);
+                }
+                var tail: std.ArrayList(Event) = .empty;
+                defer deinitEvents(alloc, &tail);
+                _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+                pos += step;
+            }
+            try commitCollect(alloc, &processor, null, &committed);
+            const got_display = try displayOf(alloc, committed.items);
+            defer alloc.free(got_display);
+            try std.testing.expectEqualStrings(ref_display, got_display);
+        }
+    }
+}
+
+test "tiny terminal scrollback: pending top-level line flushes as soon as open line rules out setext and definition" {
+    const alloc = std.testing.allocator;
+
+    // 1. Completed line followed by an open prose line must flush immediately without waiting for `\n`.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(
+            alloc,
+            &processor,
+            "STREAM-LINE-A first\nSTREAM-LINE-B second\nSTREAM-PARTIAL-MID long open tail",
+            &committed,
+        );
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        for (committed.items) |ev| switch (ev) {
+            .text => |t| try joined.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expect(std.mem.find(u8, joined.items, "STREAM-LINE-A first\n") != null);
+        try std.testing.expect(std.mem.find(u8, joined.items, "STREAM-LINE-B second\n") != null);
+    }
+
+    // 2. A valid setext prefix (`---` or `===`) keeps the pending line held until `\n` turns it into a heading.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Heading Title\n---", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try commitCollect(alloc, &processor, "\n", &committed);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        for (committed.items) |ev| switch (ev) {
+            .text => |t| try joined.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expect(std.mem.find(u8, joined.items, "Heading Title") != null);
+        try std.testing.expect(std.mem.find(u8, joined.items, "---") == null);
+    }
+
+    // 3. A definition list marker (`: `) keeps pending term held until `\n` renders it as a definition.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Term\n: def", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try commitCollect(alloc, &processor, "\n", &committed);
+        try std.testing.expect(committed.items.len > 0);
+    }
+
+    // 4. A dash followed by non-dash text (`- item`) rules out setext on `'i'` and flushes the pending line immediately.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Para line\n- item", &committed);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        for (committed.items) |ev| switch (ev) {
+            .text => |t| try joined.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expect(std.mem.find(u8, joined.items, "Para line\n") != null);
+    }
+}
+
+test "tiny terminal scrollback: long whitespace and underline open lines after prose stay O(N)" {
+    const alloc = std.testing.allocator;
+    // Check 4 KiB first so a quadratic regression fails fast, then verify 256 KiB
+    // in both 1-byte and single-chunk delivery.
+    for ([_]usize{ 4 * 1024, 256 * 1024 }) |size| {
+        for ([_]u8{ ' ', '-' }) |fill| {
+            const payload_line = try alloc.alloc(u8, size);
+            defer alloc.free(payload_line);
+            @memset(payload_line, fill);
+
+            // Large chunk.
+            {
+                var processor = MarkdownProcessor{};
+                defer processor.deinit(alloc);
+                var committed: std.ArrayList(Event) = .empty;
+                defer deinitEvents(alloc, &committed);
+                try commitCollect(alloc, &processor, "Pending prose\n", &committed);
+                const before = bp.test_lookahead_byte_steps;
+                try commitCollect(alloc, &processor, payload_line, &committed);
+                const steps = bp.test_lookahead_byte_steps - before;
+                try std.testing.expect(steps <= size * 2);
+                try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+                try commitCollect(alloc, &processor, "x", &committed);
+                try std.testing.expect(committed.items.len > 0);
+            }
+
+            // 1-byte chunks (first 4 KiB).
+            if (size == 4 * 1024) {
+                var processor = MarkdownProcessor{};
+                defer processor.deinit(alloc);
+                var committed: std.ArrayList(Event) = .empty;
+                defer deinitEvents(alloc, &committed);
+                try commitCollect(alloc, &processor, "Pending prose\n", &committed);
+                const before = bp.test_lookahead_byte_steps;
+                for (payload_line) |b| {
+                    try commitCollect(alloc, &processor, &.{b}, &committed);
+                }
+                const steps = bp.test_lookahead_byte_steps - before;
+                try std.testing.expect(steps <= size * 2);
+            }
+        }
+    }
+}
+
+test "tiny terminal scrollback: PendingLineLookahead matches full-scan oracle on random prefixes" {
+    const oracle = struct {
+        fn couldWait(prefix: []const u8) bool {
+            if (prefix.len == 0) return true;
+            if (prefix[0] == ':') return true;
+            var level: ?usize = null;
+            for (prefix) |byte| {
+                if (byte == ' ' or byte == '\t' or byte == '\r') continue;
+                const next_level: usize = switch (byte) {
+                    '=' => 1,
+                    '-' => 2,
+                    else => return false,
+                };
+                if (level) |existing| {
+                    if (existing != next_level) return false;
+                } else {
+                    level = next_level;
+                }
+            }
+            return true;
+        }
+    }.couldWait;
+
+    const alphabet = " \t\r=-:a#|`*>\x00\xff";
+    var prng = std.Random.DefaultPrng.init(0x7306_0324_a5b6);
+    const rand = prng.random();
+    var buf: [64]u8 = undefined;
+
+    for (0..1000) |_| {
+        const len = rand.uintLessThan(usize, buf.len + 1);
+        for (0..len) |i| buf[i] = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        var state: bp.PendingLineLookahead = .empty;
+        try std.testing.expectEqual(oracle(&.{}), state.couldWait());
+        for (0..len) |i| {
+            state = state.advance(buf[i]);
+            try std.testing.expectEqual(oracle(buf[0 .. i + 1]), state.couldWait());
+        }
     }
 }

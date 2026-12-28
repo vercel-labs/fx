@@ -28,11 +28,11 @@ const config_runtime = @import("../core/config/config_runtime.zig");
 const session_codec = @import("../core/session/session_codec.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
 
-pub const ProviderId = model_provider.ProviderId;
+const ProviderId = model_provider.ProviderId;
 
 /// Where a value the run chose came from: a flag of `fx acp`, which a new
 /// session saves, or the environment, which no session saves.
-pub const Origin = enum { flag, env };
+const Origin = enum { flag, env };
 
 const RunProvider = struct { id: ProviderId, origin: Origin };
 
@@ -50,12 +50,12 @@ const Initialize = struct {
 /// The settings a session's pair reads: `initialize`'s pick for a new
 /// session in the launch workspace (row D), else the session workspace's
 /// merged models.
-pub const Workspace = union(enum) {
+const Workspace = union(enum) {
     launch: Initialize,
     models: *const model_preferences.Preferences,
 };
 
-pub const Inputs = struct {
+const Inputs = struct {
     /// `--provider` or FX_PROVIDER, bound to its connection; null for neither.
     run_provider: ?RunProvider,
     /// `--model` or FX_MODEL; null for neither.
@@ -80,7 +80,7 @@ pub const Model = union(enum) {
 
 /// The pair a session runs, and for a new session what it saves. Every slice
 /// borrows from the inputs.
-pub const Choice = struct {
+const Choice = struct {
     provider: ProviderId,
     model: Model,
     /// A new session's saved model before the flags; null for a load, which
@@ -139,7 +139,7 @@ pub const SpeedInputs = token_pass.SpeedInputs;
 pub const runSpeeds = token_pass.runSpeeds;
 
 /// A session's model and speeds once the team's Token Pass answer is known.
-pub const Finished = struct { model: []const u8, speeds: Speeds };
+const Finished = struct { model: []const u8, speeds: Speeds };
 
 pub fn finish(model: Model, builtin_default: []const u8, has_pass: bool, speeds: SpeedInputs) Finished {
     return switch (model) {

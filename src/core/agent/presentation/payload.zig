@@ -60,6 +60,9 @@ pub const TablePayload = struct {
 pub const CodeBlockPayload = struct {
     language: []u8,
     code: []u8,
+    /// True when `code` is empty or its final line ended with a real line feed
+    /// rather than a synthetic one appended while flushing an open line.
+    last_line_has_lf: bool = true,
 
     pub fn deinit(self: *CodeBlockPayload, alloc: Allocator) void {
         alloc.free(self.language);
@@ -73,6 +76,7 @@ pub const CodeBlockPayload = struct {
         return .{
             .language = language,
             .code = try alloc.dupe(u8, self.code),
+            .last_line_has_lf = self.last_line_has_lf,
         };
     }
 };

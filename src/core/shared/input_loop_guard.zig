@@ -1,7 +1,7 @@
 //! Marks the thread that runs the TUI input loop. Work on that thread that
 //! waits on something outside it, a network request, a child process, or
 //! another thread, freezes typing and drawing until that answers (RULES.md
-//! R2.1), so the doors such work goes through report it: the request door,
+//! RULES H3), so the doors such work goes through report it: the request door,
 //! the process door, every await and cancel of a `std.Io` task or group
 //! (`wrap`, on the `std.Io` that `io.zig` hands out), the joins of raw threads
 //! that the input loop reaches, the MCP host's waits for its owner thread, and
@@ -29,7 +29,7 @@ threadlocal var stale_reports_for_test: u32 = 0;
 var report_count_for_test: std.atomic.Value(u32) = .init(0);
 
 /// The door a wait goes through, which names what it waits for.
-pub const WaitKind = enum {
+const WaitKind = enum {
     process_run,
     process_spawn,
     process_spawn_outliving,

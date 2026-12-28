@@ -1,0 +1,285 @@
+name: Probe one commit for PGSO bisect
+description: Build a commit's stale-profile candidate, optionally run one behavior scenario, and upload the verdict
+
+inputs:
+  sha:
+    description: Full commit SHA to probe
+    required: true
+  mode:
+    description: Bisect mode (stale-candidate or single-scenario)
+    required: true
+  scenario:
+    description: Behavior scenario name in scripts/pgso/corpus.json, for single-scenario
+    required: false
+    default: ""
+  target:
+    description: Target triple (aarch64-linux or aarch64-macos)
+    required: true
+  night-run-id:
+    description: Workflow run ID holding the qualified night's profile artifact
+    required: true
+  night-artifact:
+    description: Artifact name holding the qualified night's profile
+    required: true
+  github-token:
+    description: GitHub token with actions read access to download the night's artifact
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The probe commit's own tree, tools, and PGSO scripts build its
+    # candidate, as its nightly would; the bisect's own scripts sit beside it.
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        ref: ${{ inputs.sha }}
+        fetch-depth: 0
+
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        path: .pgso-bisect-tool
+
+    - name: Check that the commit has the stale-profile path
+      id: ready
+      shell: bash
+      run: |
+        if [ -f scripts/pgso/stale.py ]; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Setup pinned tools
+      id: setup
+      if: steps.ready.outputs.ready == 'true'
+      continue-on-error: true
+      uses: ./.github/actions/setup-pgso
+      with:
+        llvm: "true"
+        bun: ${{ inputs.mode == 'single-scenario' && 'true' || 'false' }}
+
+    - name: Install the scenario's dependencies
+      id: deps
+      if: steps.setup.outcome == 'success' && inputs.mode == 'single-scenario'
+      continue-on-error: true
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = Linux ]; then
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+        fi
+        cd tests/e2e && bun install --frozen-lockfile
+
+    - name: Download the night's candidate artifact
+      id: night
+      if: steps.setup.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RUN_ID: ${{ inputs.night-run-id }}
+        ARTIFACT: ${{ inputs.night-artifact }}
+      run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
+
+    # Composite action steps cannot declare timeout-minutes, so Python enforces
+    # the 90-minute build limit on both Linux and macOS. The exit status goes to
+    # a file as the script's last act, so a timeout or cancel leaves none (a
+    # skip, not a bad).
+    - name: Build the candidate from the night's profile
+      id: build
+      if: steps.night.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        python3 - <<'PY'
+        import os, signal, subprocess, sys, threading
+
+        timeout_s = 90 * 60
+        runner_temp = os.environ["RUNNER_TEMP"]
+        cmd = [
+            sys.executable, "-m", "scripts.pgso.stale", "candidate",
+            "--profile-dir", os.path.join(runner_temp, "fx-pgso-night"),
+            "--output-dir", os.path.join(runner_temp, "fx-pgso-stale"),
+            "--llvm-bin", os.environ["LLVM_BIN"],
+            "--target", os.environ["TARGET"],
+        ]
+        log_path = os.path.join(runner_temp, "build.log")
+        status_path = os.path.join(runner_temp, "build.status")
+
+        def stop_group(proc: subprocess.Popen[bytes]) -> None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=10)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+
+        with open(log_path, "wb") as log:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+            def on_term(_signum, _frame):
+                stop_group(proc)
+                sys.exit(143)
+
+            signal.signal(signal.SIGTERM, on_term)
+
+            def pump() -> None:
+                assert proc.stdout is not None
+                while chunk := proc.stdout.read(8192):
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                    log.write(chunk)
+                    log.flush()
+
+            reader = threading.Thread(target=pump, daemon=True)
+            reader.start()
+            try:
+                status = proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                stop_group(proc)
+                reader.join(timeout=5)
+                sys.exit(124)
+            reader.join(timeout=5)
+
+        with open(status_path, "w", encoding="utf-8") as out:
+            out.write(f"{status}\n")
+        sys.exit(status)
+        PY
+
+    - name: Smoke test the candidate
+      id: smoke
+      if: steps.build.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
+
+    # Enforces the 30-minute scenario limit on both Linux and macOS; a timeout
+    # or cancel leaves no scenario.status file (a skip, not a bad).
+    - name: Run the scenario against the candidate
+      id: scenario
+      if: steps.smoke.outcome == 'success' && inputs.mode == 'single-scenario' && steps.deps.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      working-directory: .pgso-bisect-tool
+      env:
+        SCENARIO: ${{ inputs.scenario }}
+        BUN: ${{ steps.setup.outputs.bun-bin }}
+      run: |
+        python3 - <<'PY'
+        import os, signal, subprocess, sys, threading
+
+        timeout_s = 30 * 60
+        runner_temp = os.environ["RUNNER_TEMP"]
+        cmd = [
+            sys.executable, "-m", "scripts.pgso.nightly_bisect", "scenario",
+            "--repo-root", os.environ["GITHUB_WORKSPACE"],
+            "--binary", os.path.join(runner_temp, "fx-pgso-stale", "candidate", "fx"),
+            "--name", os.environ["SCENARIO"],
+            "--output-dir", os.path.join(runner_temp, "fx-pgso-scenario"),
+            "--bun", os.environ["BUN"],
+        ]
+        log_path = os.path.join(runner_temp, "scenario.log")
+        status_path = os.path.join(runner_temp, "scenario.status")
+
+        def stop_group(proc: subprocess.Popen[bytes]) -> None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=10)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+
+        with open(log_path, "wb") as log:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+            def on_term(_signum, _frame):
+                stop_group(proc)
+                sys.exit(143)
+
+            signal.signal(signal.SIGTERM, on_term)
+
+            def pump() -> None:
+                assert proc.stdout is not None
+                while chunk := proc.stdout.read(8192):
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                    log.write(chunk)
+                    log.flush()
+
+            reader = threading.Thread(target=pump, daemon=True)
+            reader.start()
+            try:
+                status = proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                stop_group(proc)
+                reader.join(timeout=5)
+                sys.exit(124)
+            reader.join(timeout=5)
+
+        with open(status_path, "w", encoding="utf-8") as out:
+            out.write(f"{status}\n")
+        sys.exit(status)
+        PY
+
+    - name: Write the verdict
+      if: always()
+      shell: bash
+      working-directory: .pgso-bisect-tool
+      env:
+        SHA: ${{ inputs.sha }}
+        MODE: ${{ inputs.mode }}
+        READY: ${{ steps.ready.outputs.ready == 'true' && 'true' || 'false' }}
+        SETUP: ${{ steps.setup.outcome }}
+        DEPS: ${{ steps.deps.outcome }}
+        NIGHT: ${{ steps.night.outcome }}
+        BUILD: ${{ steps.build.outcome }}
+        SMOKE: ${{ steps.smoke.outcome }}
+        SCENARIO: ${{ steps.scenario.outcome }}
+      run: |
+        python3 -m scripts.pgso.nightly_bisect verdict --sha "$SHA" --mode "$MODE" --ready "$READY" \
+          --setup "$SETUP" --deps "$DEPS" --night "$NIGHT" --build "$BUILD" --smoke "$SMOKE" --scenario "$SCENARIO" \
+          --build-status "$RUNNER_TEMP/build.status" --build-log "$RUNNER_TEMP/build.log" \
+          --scenario-status "$RUNNER_TEMP/scenario.status" --scenario-log "$RUNNER_TEMP/scenario.log" \
+          --output "$RUNNER_TEMP/verdict/result.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload the verdict
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: pgso-bisect-result-${{ inputs.sha }}
+        path: ${{ runner.temp }}/verdict/result.json
+        if-no-files-found: error
+        retention-days: 14
+
+    - name: Upload the probe's evidence
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: pgso-bisect-evidence-${{ inputs.sha }}
+        path: |
+          ${{ runner.temp }}/build.log
+          ${{ runner.temp }}/scenario.log
+          ${{ runner.temp }}/fx-pgso-stale/manifest.json
+          ${{ runner.temp }}/fx-pgso-stale/logs
+          ${{ runner.temp }}/fx-pgso-scenario/logs
+        if-no-files-found: ignore
+        retention-days: 7

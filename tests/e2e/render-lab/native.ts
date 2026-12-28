@@ -392,6 +392,10 @@ export function nativeFxLaunchLine(
   return `FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}; echo "$?" > ${shellQuote(exitPath)}`;
 }
 
+function composerHoldsCommand(pane: string, command: string): boolean {
+  return pane.split("\n").some((line) => line.trimStart().startsWith("┃") && line.includes(command));
+}
+
 async function submitSlashCommand(
   context: NativeContext,
   controller: NativeController,
@@ -400,7 +404,16 @@ async function submitSlashCommand(
   event: string,
 ): Promise<void> {
   await controller.sendText(command);
-  await waitForText(controller, expected, 15_000);
+  const deadline = Date.now() + 15_000;
+  let lastText = "";
+  while (Date.now() < deadline) {
+    lastText = controller.readVisibleText();
+    if (lastText.includes(expected) && !composerHoldsCommand(lastText, command)) break;
+    await sleep(100);
+  }
+  if (!lastText.includes(expected) || composerHoldsCommand(lastText, command)) {
+    throw new Error(`timed out waiting for slash command ${command} (${expected})\n${lastText}`);
+  }
   await capture(context, controller, event);
 }
 

@@ -5,6 +5,14 @@ const types = @import("../shared/types.zig");
 pub const max_file_target_components: usize = 256;
 pub const max_file_target_proof_bytes: usize = 32 * 1024;
 pub const max_external_scope_tail_bytes: usize = 4 * 1024;
+/// Per-field preparation cap for built-in `write_file` and `edit_file` inputs,
+/// also used as the size threshold for bounding rejected oversized tool-call
+/// arguments in history, saved logs, and subsequent requests.
+pub const max_preparation_bytes: usize = 4 * 1024 * 1024;
+pub const path_limit_failure = "file mutation preparation failed: path exceeds the preparation limit";
+pub const write_content_limit_failure = "write_file failed: content exceeds the 4 MiB preparation limit";
+pub const edit_old_string_limit_failure = "edit_file failed: old_string exceeds the 4 MiB preparation limit";
+pub const edit_new_string_limit_failure = "edit_file failed: new_string exceeds the 4 MiB preparation limit";
 
 pub const PermissionTargetKind = enum {
     target,
@@ -111,23 +119,8 @@ pub const ResolvedFileMutationTargets = struct {
         return self.canonical_target_path[span.start..span.end];
     }
 
-    pub fn permissionPath(self: ResolvedFileMutationTargets, item: ResolvedPermissionTarget) []const u8 {
-        return self.canonical_target_path[0..item.path_end];
-    }
-
     pub fn proofValid(self: ResolvedFileMutationTargets) bool {
-        const canonical = self.canonical_target_path;
-        const components = self.anchor.relative_components;
-        const items = self.items;
-        if (!targetPathShapeValid(self, canonical, components)) return false;
-        if (!permissionTargetsValid(self, components, items)) return false;
-        const charge = proofCharge(
-            canonical.len,
-            components.len,
-            self.traversal_directories.len,
-            items.len,
-        ) orelse return false;
-        return charge <= max_file_target_proof_bytes;
+        return targetsProofValid(self);
     }
 };
 
@@ -158,7 +151,10 @@ pub const PolicyEvaluatedFileTargets = struct {
         return self.canonical_target_path[0..item.path_end];
     }
 
-    pub fn authorizationEql(
+    /// Compares the canonical target, traversal anchor and directories, and each
+    /// permission target's path and filesystem identity, ignoring policy-mode
+    /// evaluation fields (`rule`, `session_grant_allowed`, `prompt_required`).
+    pub fn targetIdentityEql(
         a: PolicyEvaluatedFileTargets,
         b: PolicyEvaluatedFileTargets,
     ) bool {
@@ -168,25 +164,47 @@ pub const PolicyEvaluatedFileTargets = struct {
         if (!std.meta.eql(a.anchor.identity, b.anchor.identity)) return false;
         if (!sliceEql(PathSpan, a.anchor.relative_components, b.anchor.relative_components)) return false;
         if (!sliceEql(TraversalDirectory, a.traversal_directories, b.traversal_directories)) return false;
-        if (!sliceEql(EvaluatedPermissionTarget, a.items, b.items)) return false;
+        if (a.items.len != b.items.len) return false;
+        for (a.items, b.items) |a_item, b_item| {
+            if (a_item.kind != b_item.kind) return false;
+            if (a_item.disposition != b_item.disposition) return false;
+            if (a_item.path_end != b_item.path_end) return false;
+            if (!std.meta.eql(a_item.expected_identity, b_item.expected_identity)) return false;
+        }
+        return true;
+    }
+
+    pub fn authorizationEql(
+        a: PolicyEvaluatedFileTargets,
+        b: PolicyEvaluatedFileTargets,
+    ) bool {
+        if (!a.targetIdentityEql(b)) return false;
+        for (a.items, b.items) |a_item, b_item| {
+            if (a_item.rule != b_item.rule) return false;
+            if (a_item.session_grant_allowed != b_item.session_grant_allowed) return false;
+        }
         return a.prompt_required == b.prompt_required;
     }
 
     pub fn proofValid(self: PolicyEvaluatedFileTargets) bool {
-        const canonical = self.canonical_target_path;
-        const components = self.anchor.relative_components;
-        const items = self.items;
-        if (!targetPathShapeValid(self, canonical, components)) return false;
-        if (!permissionTargetsValid(self, components, items)) return false;
-        const charge = proofCharge(
-            canonical.len,
-            components.len,
-            self.traversal_directories.len,
-            items.len,
-        ) orelse return false;
-        return charge <= max_file_target_proof_bytes;
+        return targetsProofValid(self);
     }
 };
+
+fn targetsProofValid(targets: anytype) bool {
+    const canonical = targets.canonical_target_path;
+    const components = targets.anchor.relative_components;
+    const items = targets.items;
+    if (!targetPathShapeValid(targets, canonical, components)) return false;
+    if (!permissionTargetsValid(targets, components, items)) return false;
+    const charge = proofCharge(
+        canonical.len,
+        components.len,
+        targets.traversal_directories.len,
+        items.len,
+    ) orelse return false;
+    return charge <= max_file_target_proof_bytes;
+}
 
 pub fn proofCharge(
     canonical_path_len: usize,
@@ -502,6 +520,14 @@ pub const FileGrantOffer = struct {
 pub fn isToolName(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, "write_file") or
         std.mem.eql(u8, tool_name, "edit_file");
+}
+
+/// Whether `failure` is a built-in file-mutation preparation size rejection.
+pub fn isPreparationSizeFailure(failure: []const u8) bool {
+    return std.mem.eql(u8, failure, path_limit_failure) or
+        std.mem.eql(u8, failure, write_content_limit_failure) or
+        std.mem.eql(u8, failure, edit_old_string_limit_failure) or
+        std.mem.eql(u8, failure, edit_new_string_limit_failure);
 }
 
 /// A file tool's failure after the label its tool puts first, such as

@@ -17,7 +17,6 @@ const process_provider = @import("../execution/process_provider.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const crash_panic = @import("crash_panic.zig");
@@ -73,7 +72,6 @@ pub const Config = struct {
     skill_root_policy: skill_contract.RootPolicy,
     ignored_list_entries: []const []const u8,
     max_list_entries: usize,
-    max_read_file_bytes: usize,
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
@@ -91,7 +89,7 @@ pub const Config = struct {
     acp_runner: acp_runner.Runner,
 };
 
-pub const RunOutcome = union(enum) {
+const RunOutcome = union(enum) {
     returned,
     exit: u8,
 };
@@ -102,8 +100,6 @@ const BeforeInteractiveResult = union(enum) {
     exit: u8,
 };
 
-const RunIfRequestedFn = *const fn (?*anyopaque, Allocator, []const [:0]const u8, cli_surface.Config) anyerror!cli_surface.RunResult;
-const GetenvFn = *const fn (?*anyopaque, []const u8) ?[]const u8;
 const WriteFn = *const fn (?*anyopaque, []const u8) anyerror!void;
 const FormatUnexpectedErrorFn = *const fn ([]u8, anyerror) anyerror![]const u8;
 /// The last argument is the one fd the new program inherits, if any: the read
@@ -115,13 +111,6 @@ const ReplaceProcessFn = *const fn (
     ?i32,
 ) std.process.ReplaceError;
 const RunDeps = struct {
-    cli_ctx: ?*anyopaque = null,
-    run_if_requested: RunIfRequestedFn = if (host_target.is_wasm)
-        unavailableCliDispatch
-    else
-        runIfRequestedDefault,
-    env_ctx: ?*anyopaque = null,
-    getenv: GetenvFn = getenvDefault,
     stderr_ctx: ?*anyopaque = null,
     write_stderr: WriteFn = writeRealStderr,
     stdout_ctx: ?*anyopaque = null,
@@ -130,21 +119,6 @@ const RunDeps = struct {
     replace_ctx: ?*anyopaque = null,
     replace_process: ReplaceProcessFn = replaceWithIo,
 };
-
-fn runWithDeps(comptime App: type, alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunOutcome {
-    var launch: cli_surface.InteractiveLaunch = .{};
-    defer launch.deinit(alloc);
-
-    const before = try runBeforeInteractiveWithDeps(alloc, args, cfg, deps);
-    switch (before) {
-        .interactive => |value| launch = value,
-        .returned => return .returned,
-        .exit => |code| return .{ .exit = code },
-    }
-
-    var app: App = undefined;
-    return runInteractiveWithDeps(App, false, &app, alloc, &launch, cfg.auth_mode, deps);
-}
 
 /// Arms the crash record for an interactive run before any of its setup runs, so
 /// a panic in that setup still saves a record. A CLI command arms nothing, and a
@@ -161,15 +135,6 @@ pub fn runBeforeInteractive(alloc: Allocator, args: []const [:0]const u8, cfg: C
     };
 
     return beforeInteractiveResultFromRunResult(alloc, run_result, benchEnabled());
-}
-
-fn runBeforeInteractiveWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !BeforeInteractiveResult {
-    const run_result = deps.run_if_requested(deps.cli_ctx, alloc, args, cliSurfaceConfig(cfg)) catch |err| switch (err) {
-        error.UnknownCliCommand => return .{ .exit = output_contracts.usage_exit_code },
-        else => return commandFailure(deps, err),
-    };
-
-    return beforeInteractiveResultFromRunResult(alloc, run_result, deps.getenv(deps.env_ctx, "FX_BENCH") != null);
 }
 
 fn beforeInteractiveResultFromRunResult(alloc: Allocator, run_result: cli_surface.RunResult, bench: bool) BeforeInteractiveResult {
@@ -209,10 +174,6 @@ pub fn runInteractiveCooperative(comptime App: type, alloc: Allocator, launch: *
     return runInteractiveWithDeps(App, true, &app, alloc, launch, auth_mode, .{});
 }
 
-fn unavailableCliDispatch(_: ?*anyopaque, _: Allocator, _: []const [:0]const u8, _: cli_surface.Config) anyerror!cli_surface.RunResult {
-    return error.UnknownCliCommand;
-}
-
 /// The exit for an interactive launch whose app could not start.
 fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: Allocator, err: anyerror) anyerror!RunOutcome {
     // This thread is the main loop's: the only one besides agents' workers
@@ -227,10 +188,6 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         error.DumbTerminal => {
             writeStderr(deps, "fx: TERM=dumb can't show the interactive session; use fx ask, or run fx in a terminal that supports cursor movement\n");
             return .{ .exit = 1 };
-        },
-        error.TerminalTooSmall => {
-            writeStderr(deps, "fx needs at least 5 terminal rows.\n");
-            return .returned;
         },
         error.TerminalTooLarge => {
             writeStderr(deps, ui_terminal.too_large_message);
@@ -314,6 +271,10 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, "fx: saved session uses an unsupported version and cannot be resumed by this fx build.\n");
             return .{ .exit = 1 };
         },
+        error.RetargetedAdditionalDirectory => {
+            writeStderr(deps, "fx: an inherited --add-dir folder changed during update restart, so fx quit instead of restarting.\n");
+            return .{ .exit = 1 };
+        },
         else => {
             // A storage fault is named (D29).
             if (v2StorageFaultMessage(err)) |message| {
@@ -324,6 +285,15 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             return err;
         },
     }
+}
+
+fn firstFrameCommitted(comptime App: type, app: *const App) bool {
+    if (comptime @hasField(App, "shell")) {
+        if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
+            return app.shell.has_committed_frame;
+        }
+    }
+    return true;
 }
 
 fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode, deps: RunDeps) !RunOutcome {
@@ -370,13 +340,17 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         // first work (`app_process_runtime.startWorkerForWork`).
         if (@hasDecl(App, "launchStartupInstances")) app.launchStartupInstances();
         app.startModelCacheWarmup();
-        if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
+        if (resume_requested and @hasDecl(App, "startPendingResume") and firstFrameCommitted(App, app)) {
+            app.startPendingResume(&app.main_agent);
+        }
     }
     // A cooperative host paints the resumed session's first frame during the
     // resume (`commitStartupResumeReplayAnchor`), so the resend queued here
     // waits for it, as the native branch's call does.
     if (comptime cooperative) {
-        if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
+        if (resume_requested and @hasDecl(App, "startPendingResume") and firstFrameCommitted(App, app)) {
+            app.startPendingResume(&app.main_agent);
+        }
     }
 
     app.run() catch |err| {
@@ -414,6 +388,13 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         reportCrashReport(deps, report);
         return err;
     };
+    if (comptime !cooperative and @hasDecl(App, "hasPendingCloseSignal") and @hasDecl(App, "presentCloseSignalExit")) {
+        if (app.hasPendingCloseSignal()) {
+            app_needs_deinit = false;
+            app.presentCloseSignalExit();
+            return .returned;
+        }
+    }
     var relaunch_request: ?auto_upgrade.RelaunchRequest = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeUpgradeRelaunchRequest"))
@@ -434,6 +415,25 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
                 writeStderr(deps, "fx: update installed, but fx could not hand its control dir to the new version, so it quit instead of restarting.\n");
                 relaunch_request = null;
             },
+        };
+    }
+    var upgrade_args: [][]u8 = &.{};
+    defer cli_surface.freeArgs(alloc, upgrade_args);
+    if (relaunch_request != null) {
+        const copied: app_session_runtime.Runtime(App).UpgradeRestartArgsError![][]u8 =
+            if (comptime @hasField(App, "launch_args")) blk: {
+                validateUpgradeAddDirs(App, app, alloc, app.launch_args) catch |err| break :blk err;
+                break :blk app_session_runtime.Runtime(App).upgradeRestartArgs(app, alloc);
+            } else app_session_runtime.Runtime(App).upgradeRestartArgs(app, alloc);
+        upgrade_args = copied catch |err| blk: {
+            const msg = switch (err) {
+                error.InstancePermissionModeConflict => "fx: update installed, but the session's permission modes, profile, or workspace folders changed from the restart flags, so fx quit instead of restarting.\n",
+                error.OutOfMemory => "fx: update installed, but fx could not copy its launch flags to the new version, so it quit instead of restarting.\n",
+            };
+            debug_trace.logf("upgrade", "event=relaunch_skipped reason=restart_args_failed err={s}", .{@errorName(err)});
+            writeStderr(deps, msg);
+            relaunch_request = null;
+            break :blk &.{};
         };
     }
     var folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
@@ -460,6 +460,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         .request = request,
         .control = control_handoff,
         .environ = if (upgrade_env) |*env| env else null,
+        .args = upgrade_args,
     } else null;
     app_needs_deinit = false;
     const shutdown: app_session_runtime.ShutdownOutcome = if (comptime cooperative) blk: {
@@ -491,11 +492,14 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             var handoff = value;
             defer handoff.deinit(alloc);
             var args: UpgradeArgs = undefined;
-            const replace_err = deps.replace_process(deps.replace_ctx, io_mod.getIo(), .{
-                .argv = args.build(restart, handoff.session_id),
-                .environ_map = restart.environ,
-            }, restart.keepFd());
-            writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id);
+            if (args.build(alloc, restart, handoff.session_id)) |argv| {
+                defer alloc.free(argv);
+                const replace_err = deps.replace_process(deps.replace_ctx, io_mod.getIo(), .{
+                    .argv = argv,
+                    .environ_map = restart.environ,
+                }, restart.keepFd());
+                writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id);
+            } else |err| writeUpgradeRelaunchFailure(deps, err, handoff.session_id);
         } else {
             writeStderr(
                 deps,
@@ -539,7 +543,7 @@ fn writeLastWords(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
 }
 
 /// Says which prompts the exit dropped, on the resume line's stream and
-/// before it, so none is dropped in silence (R3.8).
+/// before it, so none is dropped in silence (RULES D9).
 fn writeUnsentPrompts(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
     var buffer: [app_lifecycle.exit_prompts_line_max_bytes]u8 = undefined;
     const text = app_lifecycle.unsentPromptsLine(&buffer, prompts) orelse return;
@@ -595,33 +599,67 @@ test "a relaunch marks inherited fds close-on-exec" {
     try std.testing.expect(after & linux.FD_CLOEXEC != 0);
 }
 
+/// Confirms every `--add-dir=<path>` word in `args` still names the same
+/// canonical directory as an available command-line entry in `app.workspace.access`.
+fn validateUpgradeAddDirs(
+    comptime App: type,
+    app: *const App,
+    alloc: Allocator,
+    args: []const []const u8,
+) app_session_runtime.Runtime(App).UpgradeRestartArgsError!void {
+    if (comptime !@hasField(App, "workspace") or !@hasField(@FieldType(App, "workspace"), "access")) return;
+    for (args) |word| {
+        const path = cli_surface.addDirFromRelaunchWord(word) orelse continue;
+        const canonical = (try io_mod.realFolderAlloc(alloc, path)) orelse return error.InstancePermissionModeConflict;
+        defer alloc.free(canonical);
+        if (!std.mem.eql(u8, canonical, path)) return error.InstancePermissionModeConflict;
+        var matched = false;
+        for (app.workspace.access.entries) |entry| {
+            if (entry.command_line and entry.available and std.mem.eql(u8, entry.path, canonical)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return error.InstancePermissionModeConflict;
+    }
+}
+
 const UpgradeArgs = struct {
-    argv: [9][]const u8,
     key_fd: [16]u8,
 
-    fn build(self: *UpgradeArgs, upgrade: Upgrade, id: []const u8) []const []const u8 {
-        self.argv[0] = upgrade.request.executablePath();
+    /// Builds `exe`, any control handoff flags, `upgrade.args`, `resume <id> --upgrade-relaunch`,
+    /// and the previous revision when present. Borrows every word (including `self.key_fd`);
+    /// caller frees the returned slice.
+    fn build(self: *UpgradeArgs, alloc: Allocator, upgrade: Upgrade, id: []const u8) Allocator.Error![]const []const u8 {
+        const control_words: usize = if (upgrade.control != null) 4 else 0;
+        const revision = upgrade.request.previousRevision();
+        const revision_words: usize = if (revision != null) 1 else 0;
+        const argv = try alloc.alloc([]const u8, 1 + control_words + upgrade.args.len + 3 + revision_words);
+        argv[0] = upgrade.request.executablePath();
         var count: usize = 1;
         if (upgrade.control) |control| {
             const fd = std.mem.print(&self.key_fd, "{d}", .{control.read_fd}) catch unreachable;
-            self.argv[1..5].* = .{ "--control-dir", control.root_dir, "--control-key-fd", fd };
+            argv[1..5].* = .{ "--control-dir", control.root_dir, "--control-key-fd", fd };
             count = 5;
         }
-        self.argv[count..][0..3].* = .{ "resume", id, cli_surface.upgrade_relaunch_arg };
+        @memcpy(argv[count..][0..upgrade.args.len], upgrade.args);
+        count += upgrade.args.len;
+        argv[count..][0..3].* = .{ "resume", id, cli_surface.upgrade_relaunch_arg };
         count += 3;
-        if (upgrade.request.previousRevision()) |revision| {
-            self.argv[count] = revision;
+        if (revision) |rev| {
+            argv[count] = rev;
             count += 1;
         }
-        return self.argv[0..count];
+        return argv;
     }
 };
 
-/// The entry point owns the request, control pipe and environment until shutdown returns.
+/// The entry point owns the request, control pipe, launch args, and environment until shutdown returns.
 pub const Upgrade = struct {
     request: *const auto_upgrade.RelaunchRequest,
     control: ?app_control_runtime.Handoff,
     environ: ?*const std.process.Environ.Map,
+    args: []const []const u8 = &.{},
 
     fn keepFd(self: Upgrade) ?i32 {
         return if (self.control) |control| control.read_fd else null;
@@ -630,7 +668,7 @@ pub const Upgrade = struct {
     /// Freeze the session ID and all exec storage before teardown can free them.
     fn prepareDeadline(self: Upgrade, arena: Allocator, id: []const u8) !app_lifecycle.DeadlineRestart {
         var args: UpgradeArgs = undefined;
-        const words = args.build(self, id);
+        const words = try args.build(arena, self, id);
         const argv = try arena.allocSentinel(?[*:0]const u8, words.len, null);
         for (words, 0..) |word, i| argv[i] = (try arena.dupeSentinel(u8, word, 0)).ptr;
         const env = self.environ orelse &(try io_mod.cloneEnvironMap(arena));
@@ -677,6 +715,260 @@ test "deadline restart owns its arguments and environment and requires a valid h
     for (expected, plan.ready.argv) |arg, actual| try std.testing.expectEqualStrings(arg, std.mem.span(actual.?));
     try std.testing.expectEqual(@as(?i32, 27), plan.ready.keep_fd);
     try std.testing.expectEqualStrings("HOME=/example", std.mem.span(plan.ready.envp[0].?));
+}
+
+test "deadline restart preserves and owns upgrade launch flags and fails closed on OOM" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var request: auto_upgrade.RelaunchRequest = .{ .executable_path_len = 7, .previous_revision_len = 3 };
+    @memcpy(request.executable_path_buf[0..7], "/bin/fx");
+    @memcpy(request.previous_revision_buf[0..3], "abc");
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var id = "before".*;
+    var flag0 = "--ask".*;
+    var flag1 = "--permission-mode=ask".*;
+    var flag2 = "--no-additional-dirs".*;
+    const raw_args = [_][]const u8{ &flag0, &flag1, &flag2 };
+    const upgrade: Upgrade = .{
+        .request = &request,
+        .control = null,
+        .environ = &env,
+        .args = &raw_args,
+    };
+    const plan = deadlineRestart(arena.allocator(), upgrade, &id, null);
+    try std.testing.expect(plan == .ready);
+    @memset(&flag0, 'x');
+    @memset(&flag1, 'x');
+    @memset(&flag2, 'x');
+    const expected = [_][]const u8{ "/bin/fx", "--ask", "--permission-mode=ask", "--no-additional-dirs", "resume", "before", "--upgrade-relaunch", "abc" };
+    try std.testing.expectEqual(expected.len, plan.ready.argv.len);
+    for (expected, plan.ready.argv) |want, got| try std.testing.expectEqualStrings(want, std.mem.span(got.?));
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expect(deadlineRestart(failing.allocator(), upgrade, "before", null) == .unavailable);
+}
+
+test "UpgradeArgs.build handles more than nine arguments without truncation" {
+    const alloc = std.testing.allocator;
+    var request: auto_upgrade.RelaunchRequest = .{ .executable_path_len = 7, .previous_revision_len = 3 };
+    @memcpy(request.executable_path_buf[0..7], "/bin/fx");
+    @memcpy(request.previous_revision_buf[0..3], "abc");
+    var many: [20][]const u8 = undefined;
+    for (&many) |*slot| slot.* = "--ask";
+    var root = "/ctrl".*;
+    var builder: UpgradeArgs = undefined;
+    const argv = try builder.build(alloc, .{
+        .request = &request,
+        .control = .{ .root_dir = &root, .read_fd = 9 },
+        .environ = null,
+        .args = &many,
+    }, "sess");
+    defer alloc.free(argv);
+    try std.testing.expectEqual(@as(usize, 29), argv.len);
+    try std.testing.expectEqualStrings("/bin/fx", argv[0]);
+    try std.testing.expectEqualStrings("--control-dir", argv[1]);
+    try std.testing.expectEqualStrings("9", argv[4]);
+    for (argv[5..25]) |arg| try std.testing.expectEqualStrings("--ask", arg);
+    try std.testing.expectEqualStrings("resume", argv[25]);
+    try std.testing.expectEqualStrings("sess", argv[26]);
+    try std.testing.expectEqualStrings("--upgrade-relaunch", argv[27]);
+    try std.testing.expectEqualStrings("abc", argv[28]);
+}
+
+test "upgradeRestartArgs preserves chosen owner mode and refuses widening siblings" {
+    const ChosenAgent = struct {
+        permission_mode: ?types.PermissionMode = null,
+        permission_mode_chosen: bool = false,
+        session_grants: void = {},
+        role: enum { instance, subagent } = .instance,
+        root_instance: ?*@This() = null,
+        child_run: ?void = null,
+        profile: struct { profile: struct { name: []const u8 = "main" } = .{} } = .{},
+    };
+    const ChosenChild = struct { agent: ChosenAgent };
+    const ChosenApp = struct {
+        alloc: Allocator = std.testing.allocator,
+        screen_owner: ?*ChosenAgent = null,
+        permission_engine: struct { mode: types.PermissionMode = .ask } = .{},
+        permission_state: struct {} = .{},
+        launch_args: []const []const u8 = &.{},
+        launch_permission_override: ?types.PermissionMode = null,
+        workspace: struct { launch_dir_removed: bool = false } = .{},
+        instances: struct { first_open: bool = true, seed: struct { profile_name: ?[]const u8 = null } = .{} } = .{},
+        child_agents: struct { items: []const *ChosenChild = &.{} } = .{},
+        main_agent: ChosenAgent = .{},
+    };
+    const alloc = std.testing.allocator;
+    const Session = app_session_runtime.Runtime(ChosenApp);
+
+    var app: ChosenApp = .{
+        .launch_args = &.{ "--full-access", "--model=x" },
+        .launch_permission_override = .yolo,
+        .main_agent = .{ .permission_mode = .yolo, .permission_mode_chosen = false },
+    };
+    const unchosen = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, unchosen);
+    try std.testing.expectEqual(@as(usize, 2), unchosen.len);
+    try std.testing.expectEqualStrings("--full-access", unchosen[0]);
+    try std.testing.expectEqualStrings("--model=x", unchosen[1]);
+
+    // Switching the owning instance to ask appends --permission-mode=ask even if a
+    // focused subagent holds a looser mode.
+    app.main_agent.permission_mode = .ask;
+    app.main_agent.permission_mode_chosen = true;
+    var sub_child: ChosenChild = .{ .agent = .{
+        .permission_mode = .yolo,
+        .role = .subagent,
+        .root_instance = &app.main_agent,
+    } };
+    app.screen_owner = &sub_child.agent;
+    const chosen = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, chosen);
+    try std.testing.expectEqual(@as(usize, 3), chosen.len);
+    try std.testing.expectEqualStrings("--permission-mode=ask", chosen[2]);
+
+    // A looser override (--full-access) is refused when an open sibling runs in ask.
+    var restricted_sibling: ChosenChild = .{ .agent = .{ .permission_mode = .ask, .role = .instance } };
+    app.main_agent.permission_mode = .yolo;
+    app.main_agent.permission_mode_chosen = false;
+    app.screen_owner = &app.main_agent;
+    app.child_agents = .{ .items = &.{&restricted_sibling} };
+    try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
+
+    // A stricter override (--ask) does not widen a looser sibling and succeeds.
+    app.launch_args = &.{"--ask"};
+    app.launch_permission_override = .ask;
+    app.main_agent.permission_mode = .ask;
+    restricted_sibling.agent.permission_mode = .yolo;
+    const narrowed = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, narrowed);
+    try std.testing.expectEqual(@as(usize, 1), narrowed.len);
+    try std.testing.expectEqualStrings("--ask", narrowed[0]);
+
+    // A closed main_agent does not trigger a spurious conflict for a looser sibling.
+    app.instances.first_open = false;
+    app.launch_args = &.{"--full-access"};
+    app.launch_permission_override = .yolo;
+    app.screen_owner = &restricted_sibling.agent;
+    const closed_main = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, closed_main);
+    try std.testing.expectEqual(@as(usize, 1), closed_main.len);
+    try std.testing.expectEqualStrings("--full-access", closed_main[0]);
+
+    // An explicit --profile launch flag is refused when the resumed instance runs a different profile.
+    app.launch_args = &.{"--profile=writer"};
+    app.launch_permission_override = null;
+    app.instances.seed.profile_name = "writer";
+    restricted_sibling.agent.profile.profile.name = "reviewer";
+    try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
+
+    // When the resumed instance runs the same explicit profile, restart succeeds.
+    restricted_sibling.agent.profile.profile.name = "writer";
+    const same_profile = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, same_profile);
+    try std.testing.expectEqual(@as(usize, 1), same_profile.len);
+    try std.testing.expectEqualStrings("--profile=writer", same_profile[0]);
+
+    // A subagent with an explicit narrowing override, or an open sibling with an
+    // unpreserved session-scoped permission choice, blocks restart when no global
+    // override enforces it; an inheriting subagent on an unchanged sibling does not.
+    var narrowed_sub: ChosenChild = .{ .agent = .{ .permission_mode = .ask, .role = .subagent, .root_instance = &restricted_sibling.agent } };
+    app.child_agents = .{ .items = &.{ &restricted_sibling, &narrowed_sub } };
+    app.instances.first_open = true;
+    app.screen_owner = &app.main_agent;
+    app.main_agent.permission_mode = .yolo;
+    app.instances.seed.profile_name = null;
+    try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
+    narrowed_sub.agent.permission_mode = null;
+    restricted_sibling.agent.permission_mode = .ask;
+    restricted_sibling.agent.permission_mode_chosen = true;
+    try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
+    restricted_sibling.agent.permission_mode_chosen = false;
+    const inheriting_sub = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, inheriting_sub);
+    try std.testing.expectEqual(@as(usize, 1), inheriting_sub.len);
+
+    // Removing a launch --add-dir directory during the session blocks restart.
+    app.workspace.launch_dir_removed = true;
+    try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
+}
+
+test "validateUpgradeAddDirs rejects symlink aliases, missing folders, and unmatched roots" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "approved", .default_dir);
+    try tmp.dir.symLink(std.testing.io, "approved", "alias", .{ .is_directory = true });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const approved = try std.Io.Dir.path.join(alloc, &.{ root, "approved" });
+    defer alloc.free(approved);
+    const alias = try std.Io.Dir.path.join(alloc, &.{ root, "alias" });
+    defer alloc.free(alias);
+    const alias_z = try alloc.dupeSentinel(u8, alias, 0);
+    defer alloc.free(alias_z);
+
+    // `parseInteractiveLaunch` stores the canonical path for an existing symlink `--add-dir`.
+    var parsed = try cli_surface.parseInteractiveLaunch(alloc, &.{ "--add-dir", alias_z }, test_builtin_commands.top_level_registry);
+    var launch = switch (parsed) {
+        .interactive => |v| v,
+        .noninteractive => |*v| {
+            v.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    try std.testing.expectEqualStrings(approved, cli_surface.addDirFromRelaunchWord(launch.modifiers.relaunch_args[0]).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), cli_surface.addDirFromRelaunchWord("--ask"));
+
+    const Entry = struct { path: []const u8, command_line: bool, available: bool };
+    const WsApp = struct {
+        workspace: struct { access: struct { entries: []const Entry } },
+    };
+    const approved_arg = try std.mem.concat(alloc, u8, &.{ "--add-dir=", approved });
+    defer alloc.free(approved_arg);
+    const alias_arg = try std.mem.concat(alloc, u8, &.{ "--add-dir=", alias });
+    defer alloc.free(alias_arg);
+
+    const ok_app: WsApp = .{ .workspace = .{ .access = .{ .entries = &.{.{ .path = approved, .command_line = true, .available = true }} } } };
+    try validateUpgradeAddDirs(WsApp, &ok_app, alloc, &.{ "--ask", approved_arg });
+    try std.testing.expectError(error.InstancePermissionModeConflict, validateUpgradeAddDirs(WsApp, &ok_app, alloc, &.{alias_arg}));
+    const saved_only: WsApp = .{ .workspace = .{ .access = .{ .entries = &.{.{ .path = approved, .command_line = false, .available = true }} } } };
+    try std.testing.expectError(error.InstancePermissionModeConflict, validateUpgradeAddDirs(WsApp, &saved_only, alloc, &.{approved_arg}));
+    const unavailable: WsApp = .{ .workspace = .{ .access = .{ .entries = &.{.{ .path = approved, .command_line = true, .available = false }} } } };
+    try std.testing.expectError(error.InstancePermissionModeConflict, validateUpgradeAddDirs(WsApp, &unavailable, alloc, &.{approved_arg}));
+    try std.testing.expectError(error.InstancePermissionModeConflict, validateUpgradeAddDirs(WsApp, &ok_app, alloc, &.{"--add-dir=/no/such/fx-dir"}));
+}
+
+test "an upgrade relaunch refuses to restart instead of dropping flags when allocation fails" {
+    const base_alloc = std.testing.allocator;
+    var saw_copy_skip = false;
+    var saw_build_fail = false;
+    for (0..12) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_index });
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.resume_handoff_id = "session-123";
+        capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+        capture.resume_token_kept = false;
+        capture.launch_args = &.{ "--ask", "--provider-strict" };
+        var launch: cli_surface.InteractiveLaunch = .{};
+        var app: TestApp = undefined;
+        _ = runInteractiveWithDeps(TestApp, false, &app, failing.allocator(), &launch, .local, capture.deps()) catch |err|
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        if (capture.replace_calls > 0) {
+            try std.testing.expectEqual(@as(usize, 6), capture.replace_arg_count);
+            try std.testing.expectEqualStrings("--ask", capture.replaceArg(1));
+            try std.testing.expectEqualStrings("--provider-strict", capture.replaceArg(2));
+        } else if (std.mem.find(u8, capture.stderr.written(), "could not copy its launch flags") != null) {
+            saw_copy_skip = true;
+        } else if (std.mem.find(u8, capture.stderr.written(), "relaunch failed") != null) {
+            saw_build_fail = true;
+        }
+    }
+    try std.testing.expect(saw_copy_skip);
+    try std.testing.expect(saw_build_fail);
 }
 
 const Replacement = union(enum) {
@@ -732,7 +1024,7 @@ test "a relaunch keeps only the key pipe's read end across the exec" {
 /// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
 /// the start failed, after it says how to resume by hand.
 fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
-    // First, so every way the restart can fail prints it too (R3.8).
+    // First, so every way the restart can fail prints it too (RULES D9).
     writeUnsentLaunchPrompt(alloc, deps, relaunch);
     const zio = io_mod.getIo();
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -760,7 +1052,7 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
 /// The launch's first prompt was for another session than the one the
 /// restart opens, or for none (D112), so the restart does not send it. It
 /// goes to stderr, which stays in the terminal's scrollback, so it is not
-/// lost (R3.8).
+/// lost (RULES D9).
 fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     const prompt = relaunch.unsent_prompt orelse return;
     debug_trace.logf("input", "event=launch_prompt_unsent_on_restart named_session={} prompt_bytes={d}", .{ relaunch.unsent_named_session, prompt.len });
@@ -777,7 +1069,7 @@ fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app
 /// The exit does not run the folder restart the question asked for (D112),
 /// for `reason`, so it says what a failed restart says: the launch prompt it
 /// would not have sent, how to resume the session from its folder, and that
-/// the prompt it would have sent was not sent (R3.8).
+/// the prompt it would have sent was not sent (RULES D9).
 fn writeFolderRelaunchSkipped(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch, reason: anyerror) void {
     writeUnsentLaunchPrompt(alloc, deps, relaunch);
     writeFolderRelaunchFailure(deps, reason, relaunch);
@@ -802,7 +1094,7 @@ fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app
 
 fn writeUpgradeRelaunchFailure(
     deps: RunDeps,
-    err: std.process.ReplaceError,
+    err: anyerror,
     session_id: []const u8,
 ) void {
     debug_trace.logf("core", "upgrade relaunch failed err={s}", .{@errorName(err)});
@@ -885,7 +1177,6 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .skill_root_policy = cfg.skill_root_policy,
         .ignored_list_entries = cfg.ignored_list_entries,
         .max_list_entries = cfg.max_list_entries,
-        .max_read_file_bytes = cfg.max_read_file_bytes,
         .max_read_file_lines = cfg.max_read_file_lines,
         .max_read_file_line_len = cfg.max_read_file_line_len,
         .max_command_output_bytes = cfg.max_command_output_bytes,
@@ -900,14 +1191,6 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .mcp_server_names = cfg.mcp_server_names,
         .acp_runner = cfg.acp_runner,
     };
-}
-
-fn runIfRequestedDefault(_: ?*anyopaque, alloc: Allocator, args: []const [:0]const u8, cfg: cli_surface.Config) !cli_surface.RunResult {
-    return cli_surface.runIfRequested(alloc, args, cfg);
-}
-
-fn getenvDefault(_: ?*anyopaque, key: []const u8) ?[]const u8 {
-    return io_mod.getenv(key);
 }
 
 fn writeRealStderr(_: ?*anyopaque, text: []const u8) !void {
@@ -1164,7 +1447,6 @@ fn testConfig() Config {
         .skill_root_policy = .{ .managed_root_source = .global_fx },
         .ignored_list_entries = &.{ ".git", "zig-out" },
         .max_list_entries = 100,
-        .max_read_file_bytes = 1024,
         .max_read_file_lines = 10,
         .max_read_file_line_len = 80,
         .max_command_output_bytes = 2048,
@@ -1224,13 +1506,8 @@ fn expectEvents(expected: []const []const u8) !void {
 
 const TestCapture = struct {
     run_result: cli_surface.RunResult,
-    /// The error the command run returns in place of `run_result`.
-    cli_error: ?anyerror = null,
-    cli_calls: usize = 0,
-    seen_config: ?cli_surface.Config = null,
     stderr: std.Io.Writer.Allocating,
     stdout: std.Io.Writer.Allocating,
-    bench_value: ?[]const u8 = null,
     init_error: ?anyerror = null,
     /// `init_error` fails only the first init.
     init_error_once: bool = false,
@@ -1263,8 +1540,9 @@ const TestCapture = struct {
     replace_error: std.process.ReplaceError = error.InvalidExe,
     replace_calls: usize = 0,
     replace_arg_count: usize = 0,
-    replace_arg_bufs: [9][128]u8 = undefined,
-    replace_arg_lens: [9]usize = @splat(0),
+    replace_arg_bufs: [32][128]u8 = undefined,
+    replace_arg_lens: [32]usize = @splat(0),
+    launch_args: []const []const u8 = &.{},
     replace_keep_fd: ?i32 = null,
     /// The control root `TestApp` hands to the relaunch, or null for no
     /// control dir.
@@ -1300,10 +1578,6 @@ const TestCapture = struct {
     fn deps(self: *TestCapture) RunDeps {
         active_capture = self;
         return .{
-            .cli_ctx = self,
-            .run_if_requested = runIfRequestedForTest,
-            .env_ctx = self,
-            .getenv = getenvForTest,
             .stderr_ctx = self,
             .write_stderr = writeStderrForTest,
             .stdout_ctx = self,
@@ -1317,6 +1591,13 @@ const TestCapture = struct {
         };
     }
 
+    fn runInteractive(self: *TestCapture, alloc: Allocator, cfg: Config) !RunOutcome {
+        var launch = self.run_result.interactive;
+        defer launch.deinit(alloc);
+        var app: TestApp = undefined;
+        return runInteractiveWithDeps(TestApp, false, &app, alloc, &launch, cfg.auth_mode, self.deps());
+    }
+
     fn replaceArg(self: *const TestCapture, index: usize) []const u8 {
         return self.replace_arg_bufs[index][0..self.replace_arg_lens[index]];
     }
@@ -1326,20 +1607,6 @@ const TestCapture = struct {
         return self.replace_token_buf[0..len];
     }
 };
-
-fn runIfRequestedForTest(ctx: ?*anyopaque, _: Allocator, _: []const [:0]const u8, cfg: cli_surface.Config) !cli_surface.RunResult {
-    const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
-    capture.cli_calls += 1;
-    capture.seen_config = cfg;
-    if (capture.cli_error) |err| return err;
-    return capture.run_result;
-}
-
-fn getenvForTest(ctx: ?*anyopaque, key: []const u8) ?[]const u8 {
-    const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
-    if (std.mem.eql(u8, key, "FX_BENCH")) return capture.bench_value;
-    return null;
-}
 
 fn writeStderrForTest(ctx: ?*anyopaque, text: []const u8) !void {
     const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
@@ -1396,6 +1663,7 @@ const TestApp = struct {
     alloc: Allocator = std.testing.allocator,
     main_agent: struct {} = .{},
     requested_resume: ?cli_surface.ResumeTarget = null,
+    launch_args: []const []const u8 = &.{},
     terminal_released: bool = false,
 
     fn init(_: Allocator, launch: *cli_surface.InteractiveLaunch, _: credentials.AuthMode) !TestApp {
@@ -1405,7 +1673,7 @@ const TestApp = struct {
             return err;
         }
 
-        var app = TestApp{};
+        var app = TestApp{ .launch_args = active_capture.?.launch_args };
         if (launch.requested_resume) |target| {
             app.requested_resume = target;
             launch.requested_resume = null;
@@ -1544,8 +1812,7 @@ const TestApp = struct {
 
 test "app entry returns after handled CLI success without initializing app" {
     const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.handled_success);
-    defer capture.deinit();
+    resetTestEvents();
     const skill_roots = [_]skill_contract.RootSpec{
         .{ .source = .workspace_fx, .path = "skills" },
     };
@@ -1555,70 +1822,58 @@ test "app entry returns after handled CLI success without initializing app" {
     cfg.url_opener.context = &url_opener_context;
     cfg.secret_store.context = &secret_store_context;
     cfg.skill_root_policy.workspace_roots = &skill_roots;
-    const outcome = try runWithDeps(TestApp, alloc, &.{@constCast("help")}, cfg, capture.deps());
+    const seen = cliSurfaceConfig(cfg);
+    const outcome = beforeInteractiveResultFromRunResult(alloc, .handled_success, false);
 
-    try std.testing.expectEqual(RunOutcome.returned, outcome);
-    try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
-    try std.testing.expectEqualStrings("0.2.10", capture.seen_config.?.version);
-    const seen_catalog = capture.seen_config.?.command_catalog;
+    try std.testing.expect(outcome == .returned);
+    try std.testing.expectEqualStrings("0.2.10", seen.version);
+    const seen_catalog = seen.command_catalog;
     try std.testing.expectEqualStrings("help", seen_catalog.specs[0].token.slice(seen_catalog.blob));
-    try std.testing.expectEqualStrings("test.entry_context", capture.seen_config.?.context_registry.defaultProvider().id);
-    try std.testing.expectEqualStrings("entry", capture.seen_config.?.mode_registry.default_mode_id);
-    try std.testing.expectEqualStrings("entry_test_tool", capture.seen_config.?.tool_set.order[0]);
-    try std.testing.expectEqualStrings("skills", capture.seen_config.?.skill_root_policy.workspace_roots[0].path);
-    try std.testing.expect(capture.seen_config.?.gateway_provider.chat_url.resolve_fn == test_builtin_gateway.chat_url_provider.resolve_fn);
-    try std.testing.expect(capture.seen_config.?.provider_set.gateway.cli_model_catalog.?.fetch_fn == test_builtin_gateway.cli_model_catalog_provider.fetch_fn);
-    try std.testing.expect(capture.seen_config.?.provider_set.gateway.fx_search.?.execute_fn == test_builtin_gateway.default_web_search_provider.execute_fn);
-    try std.testing.expect(capture.seen_config.?.provider_set.gateway.model_catalog.?.fetch_fn == test_builtin_gateway.model_catalog_provider.fetch_fn);
-    try std.testing.expect(capture.seen_config.?.url_opener.context == cfg.url_opener.context);
-    try std.testing.expect(capture.seen_config.?.url_opener.open_fn == cfg.url_opener.open_fn);
-    try std.testing.expect(capture.seen_config.?.secret_store.context == cfg.secret_store.context);
-    try std.testing.expect(capture.seen_config.?.secret_store.load_fn == cfg.secret_store.load_fn);
-    try std.testing.expect(capture.seen_config.?.inspect_mcp_profile_config == noMcpConfigInspectionForTest);
+    try std.testing.expectEqualStrings("test.entry_context", seen.context_registry.defaultProvider().id);
+    try std.testing.expectEqualStrings("entry", seen.mode_registry.default_mode_id);
+    try std.testing.expectEqualStrings("entry_test_tool", seen.tool_set.order[0]);
+    try std.testing.expectEqualStrings("skills", seen.skill_root_policy.workspace_roots[0].path);
+    try std.testing.expect(seen.gateway_provider.chat_url.resolve_fn == test_builtin_gateway.chat_url_provider.resolve_fn);
+    try std.testing.expect(seen.provider_set.gateway.cli_model_catalog.?.fetch_fn == test_builtin_gateway.cli_model_catalog_provider.fetch_fn);
+    try std.testing.expect(seen.provider_set.gateway.fx_search.?.execute_fn == test_builtin_gateway.default_web_search_provider.execute_fn);
+    try std.testing.expect(seen.provider_set.gateway.model_catalog.?.fetch_fn == test_builtin_gateway.model_catalog_provider.fetch_fn);
+    try std.testing.expect(seen.url_opener.context == cfg.url_opener.context);
+    try std.testing.expect(seen.url_opener.open_fn == cfg.url_opener.open_fn);
+    try std.testing.expect(seen.secret_store.context == cfg.secret_store.context);
+    try std.testing.expect(seen.secret_store.load_fn == cfg.secret_store.load_fn);
+    try std.testing.expect(seen.inspect_mcp_profile_config == noMcpConfigInspectionForTest);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
 test "app entry exits after handled CLI failure" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.handled_failure);
-    defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{@constCast("models")}, testConfig(), capture.deps());
+    resetTestEvents();
+    const outcome = beforeInteractiveResultFromRunResult(std.testing.allocator, .handled_failure, false);
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
 test "app entry maps handled CLI exit without initializing app" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .handled_exit = 42 });
-    defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("replay"), @constCast("tape") }, testConfig(), capture.deps());
+    resetTestEvents();
+    const outcome = beforeInteractiveResultFromRunResult(std.testing.allocator, .{ .handled_exit = 42 }, false);
 
     try std.testing.expectEqual(@as(u8, 42), outcome.exit);
-    try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
 test "app entry returns after handled zero exit without initializing app" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .handled_exit = 0 });
-    defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("replay"), @constCast("tape") }, testConfig(), capture.deps());
+    resetTestEvents();
+    const outcome = beforeInteractiveResultFromRunResult(std.testing.allocator, .{ .handled_exit = 0 }, false);
 
-    try std.testing.expectEqual(RunOutcome.returned, outcome);
-    try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
+    try std.testing.expect(outcome == .returned);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
 test "app entry honors FX_BENCH before app initialization" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.bench_value = "1";
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    resetTestEvents();
+    const outcome = beforeInteractiveResultFromRunResult(std.testing.allocator, .{ .interactive = .{} }, true);
 
-    try std.testing.expectEqual(RunOutcome.returned, outcome);
-    try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
+    try std.testing.expect(outcome == .returned);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
@@ -1626,7 +1881,7 @@ test "app entry runs interactive startup callbacks in active order" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
@@ -1652,7 +1907,7 @@ test "app entry reports persistence failure after teardown instead of a successf
     capture.resume_handoff_id = "session-123";
     capture.shutdown_failure = error.InputOutput;
     capture.record_stderr_event = true;
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
     try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
     try std.testing.expectEqualStrings("fx: couldn't save the session: a disk read or write failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
@@ -1667,7 +1922,7 @@ test "app entry writes exact resume handoff after interactive teardown" {
     capture.resume_handoff_id = "session-123";
     capture.record_stdout_event = true;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings(
@@ -1708,7 +1963,7 @@ test "app entry leaves SIGINT to its handler during the exit, so a Ctrl+C then r
     capture.resume_handoff_id = "session-123";
     capture.raise_sigint_during_deinit = true;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings(
@@ -1726,7 +1981,7 @@ test "an upgrade relaunch with a control dir passes the root and the key pipe's 
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.control_handoff_root = "/tmp/example-control";
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
@@ -1743,6 +1998,55 @@ test "an upgrade relaunch with a control dir passes the root and the key pipe's 
     try std.testing.expectEqualStrings("--upgrade-relaunch", capture.replaceArg(7));
 }
 
+test "an upgrade relaunch passes launch flags on alongside control dir and revision" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.resume_handoff_id = "session-123";
+    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+    capture.upgrade_previous_revision = "abc123";
+    capture.control_handoff_root = "/tmp/example-control";
+    capture.launch_args = &.{
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit=skill_file_bytes=123",
+        "--tool-placement=shell=on_demand",
+        "--provider-strict",
+        "--profile=reviewer",
+        "--model=openai/gpt-5",
+        "--effort=low",
+    };
+
+    const outcome = try capture.runInteractive(alloc, testConfig());
+
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+    const keep_fd = capture.replace_keep_fd orelse return error.TestExpectedKeptFd;
+    var fd_text: [16]u8 = undefined;
+    const expected_fd = try std.mem.print(&fd_text, "{d}", .{keep_fd});
+    const expected = [_][]const u8{
+        "/tmp/fx-upgraded",
+        "--control-dir",
+        "/tmp/example-control",
+        "--control-key-fd",
+        expected_fd,
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit=skill_file_bytes=123",
+        "--tool-placement=shell=on_demand",
+        "--provider-strict",
+        "--profile=reviewer",
+        "--model=openai/gpt-5",
+        "--effort=low",
+        "resume",
+        "session-123",
+        "--upgrade-relaunch",
+        "abc123",
+    };
+    try std.testing.expectEqual(expected.len, capture.replace_arg_count);
+    for (expected, 0..) |want, i| try std.testing.expectEqualStrings(want, capture.replaceArg(i));
+}
+
 test "an upgrade relaunch whose control dir cannot be handed over quits instead of restarting" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1751,7 +2055,7 @@ test "an upgrade relaunch whose control dir cannot be handed over quits instead 
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.control_handoff_fails = true;
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
     try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "could not hand its control dir to the new version") != null);
@@ -1783,7 +2087,7 @@ fn folderRestartSkippedText(comptime kind: FolderRestartPrompt, comptime reason:
     };
 }
 
-test "a save failure that stops the folder restart says what became of the launch prompt, and how to resume (R3.8, D112)" {
+test "a save failure that stops the folder restart says what became of the launch prompt, and how to resume (RULES D9; D112)" {
     const alloc = std.testing.allocator;
     inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1791,7 +2095,7 @@ test "a save failure that stops the folder restart says what became of the launc
         capture.shutdown_failure = error.TestSaveFailed;
         capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
@@ -1802,7 +2106,7 @@ test "a save failure that stops the folder restart says what became of the launc
     }
 }
 
-test "an update relaunch that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+test "an update relaunch that goes ahead of a folder restart says first what became of the launch prompt (RULES D9; D112)" {
     const alloc = std.testing.allocator;
     inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1811,7 +2115,7 @@ test "an update relaunch that goes ahead of a folder restart says first what bec
         capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
         capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
@@ -1824,7 +2128,7 @@ test "an update relaunch that goes ahead of a folder restart says first what bec
     }
 }
 
-test "an update relaunch with no handoff that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+test "an update relaunch with no handoff that goes ahead of a folder restart says first what became of the launch prompt (RULES D9; D112)" {
     const alloc = std.testing.allocator;
     inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1833,7 +2137,7 @@ test "an update relaunch with no handoff that goes ahead of a folder restart say
         capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
         capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
@@ -1855,7 +2159,7 @@ test "a save failure that stops a bare fx --resume's folder restart prints its l
     relaunch.unsent_named_session = false;
     capture.folder_relaunch = relaunch;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqualStrings(
@@ -1873,19 +2177,19 @@ test "a folder restart the exit never takes, because the run failed, is freed wi
     capture.run_error = error.TestRunFailed;
     capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
 
-    try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, capture.runInteractive(alloc, testConfig()));
 
     // Still the capture's: `std.testing.allocator` reports it as a leak unless `TestCapture.deinit` frees it.
     try std.testing.expect(capture.folder_relaunch != null);
 }
 
-test "a folder restart that fails to start prints the launch prompt it would not have sent once (R3.8)" {
+test "a folder restart that fails to start prints the launch prompt it would not have sent once (RULES D9)" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
     capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     // The folder does not exist, so the restart fails before it replaces the process.
@@ -1903,13 +2207,7 @@ test "app entry relaunches only after teardown with the validated handoff" {
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.record_stderr_event = true;
 
-    const outcome = try runWithDeps(
-        TestApp,
-        alloc,
-        &.{},
-        testConfig(),
-        capture.deps(),
-    );
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
@@ -1985,13 +2283,7 @@ test "app entry carries the previous revision through upgrade relaunch" {
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.upgrade_previous_revision = "1111111111111111111111111111111111111111";
 
-    _ = try runWithDeps(
-        TestApp,
-        alloc,
-        &.{},
-        testConfig(),
-        capture.deps(),
-    );
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 5), capture.replace_arg_count);
     try std.testing.expectEqualStrings("--upgrade-relaunch", capture.replaceArg(3));
@@ -2008,7 +2300,7 @@ test "app entry relaunch passes the program resume token in its environment" {
     capture.resume_handoff_id = "session-123";
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
     try std.testing.expect(capture.replace_has_environ);
@@ -2026,7 +2318,7 @@ test "app entry relaunch keeps the process environment without a program resume 
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.resume_token_kept = false;
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
     try std.testing.expect(!capture.replace_has_environ);
@@ -2042,7 +2334,7 @@ test "app entry upgrade relaunch hands the status record to the next fx, with or
         capture.resume_token_kept = token_kept;
         capture.relaunch_status = .done;
 
-        _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        _ = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
         try std.testing.expect(capture.replace_has_environ);
@@ -2060,7 +2352,7 @@ test "an update restart that starts no next fx clears the status record it kept"
     // The exit gave the terminal back with the record kept, as the real app's does for an update restart.
     app_lifecycle.keepStatusRecordForTest();
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     // The test's exec fails, so fx quits.
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -2074,7 +2366,7 @@ test "app entry clears the program resume record on a normal interactive exit" {
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
     try std.testing.expectEqual(@as(usize, 1), capture.program_resume_clears);
@@ -2087,7 +2379,7 @@ test "app entry upgrade relaunch keeps the program resume record" {
     capture.resume_handoff_id = "session-123";
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.program_resume_clears);
@@ -2095,30 +2387,19 @@ test "app entry upgrade relaunch keeps the program resume record" {
 
 /// A `shutdown` trace written to a file in its own temporary folder.
 const TestShutdownTrace = struct {
-    tmp: std.testing.TmpDir,
-    path: []u8,
+    file: debug_trace.TestTraceFile,
 
     fn start(alloc: Allocator) !TestShutdownTrace {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(dir);
-        const path = try std.Io.Dir.path.join(alloc, &.{ dir, "shutdown-trace.log" });
-        errdefer alloc.free(path);
-        debug_trace.resetForTest();
-        try debug_trace.configureForTestWithScopes(alloc, path, "shutdown");
-        return .{ .tmp = tmp, .path = path };
+        return .{ .file = try debug_trace.TestTraceFile.start(alloc, "shutdown-trace.log", "shutdown") };
     }
 
     fn deinit(self: *TestShutdownTrace, alloc: Allocator) void {
-        debug_trace.resetForTest();
-        alloc.free(self.path);
-        self.tmp.cleanup();
+        self.file.deinit(alloc);
     }
 
     /// The trace written so far; an empty trace when nothing was written. Caller owns the text.
     fn read(self: *const TestShutdownTrace, alloc: Allocator) ![]const u8 {
-        return switch (io_mod.readRegularFile(alloc, self.path, 64 * 1024)) {
+        return switch (io_mod.readRegularFile(alloc, self.file.path, 64 * 1024)) {
             .bytes => |bytes| bytes,
             .missing => try alloc.dupe(u8, ""),
             .unreadable, .too_large => error.TestUnexpectedResult,
@@ -2135,7 +2416,7 @@ test "app entry traces the exit records clear on a normal interactive exit" {
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     const text = try trace.read(alloc);
     defer alloc.free(text);
@@ -2152,7 +2433,7 @@ test "app entry upgrade relaunch keeps the exit records and traces no clear of t
     capture.resume_handoff_id = "session-123";
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
     const text = try trace.read(alloc);
@@ -2184,13 +2465,7 @@ test "app entry never relaunches without a validated handoff" {
     defer capture.deinit();
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
 
-    const outcome = try runWithDeps(
-        TestApp,
-        alloc,
-        &.{},
-        testConfig(),
-        capture.deps(),
-    );
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
@@ -2226,7 +2501,7 @@ test "app entry says which prompts the exit dropped, before the resume line" {
         capture.resume_handoff_id = case.handoff;
         capture.dropped_prompts = case.prompts;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(RunOutcome.returned, outcome);
         try std.testing.expectEqualStrings(case.stdout, capture.stdout.written());
@@ -2241,7 +2516,7 @@ test "app entry ignores resume handoff stdout failures" {
     capture.resume_handoff_id = "session-123";
     capture.stdout_error = error.TestStdoutWriteFailed;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 1), capture.stdout_calls);
@@ -2249,13 +2524,12 @@ test "app entry ignores resume handoff stdout failures" {
     try std.testing.expectEqualStrings("", capture.stderr.written());
 }
 
-fn runWithOuterCleanup(comptime App: type, alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunOutcome {
+fn runWithOuterCleanup(alloc: Allocator, cfg: Config, capture: *TestCapture) !RunOutcome {
     defer appendTestEvent("outer-defer");
-    return runWithDeps(App, alloc, args, cfg, deps);
+    return capture.runInteractive(alloc, cfg);
 }
 
 test "a command that ends on an error reports it in plain words" {
-    const alloc = std.testing.allocator;
     const cases = [_]struct { err: anyerror, stderr: []const u8 }{
         .{ .err = error.InvalidGatewaySseEvent, .stderr = "fx: unreadable reply\n" },
         .{ .err = error.NoSpaceLeft, .stderr = "fx: the disk is full\n" },
@@ -2265,34 +2539,29 @@ test "a command that ends on an error reports it in plain words" {
     for (cases) |case| {
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
-        capture.cli_error = case.err;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{"ask"}, testConfig(), capture.deps());
-        try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
+        const outcome = commandFailure(capture.deps(), case.err);
+        try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
     }
 }
 
 test "a command whose output reader went away ends quietly with SIGPIPE's status" {
-    const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
-    capture.cli_error = error.OutputReaderGone;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{"ask"}, testConfig(), capture.deps());
-    try std.testing.expectEqual(RunOutcome{ .exit = 141 }, outcome);
+    const outcome = commandFailure(capture.deps(), error.OutputReaderGone);
+    try std.testing.expectEqual(@as(u8, 141), outcome.exit);
     try std.testing.expectEqualStrings("", capture.stderr.written());
 }
 
 test "a command whose terminal hung up ends quietly with SIGHUP's status" {
-    const alloc = std.testing.allocator;
     for ([_]anyerror{ error.TerminalHungUp, error.TerminalInputClosed }) |err| {
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
-        capture.cli_error = err;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{"status"}, testConfig(), capture.deps());
-        try std.testing.expectEqual(RunOutcome{ .exit = 129 }, outcome);
+        const outcome = commandFailure(capture.deps(), err);
+        try std.testing.expectEqual(@as(u8, 129), outcome.exit);
         try std.testing.expectEqualStrings("", capture.stderr.written());
     }
 }
@@ -2304,7 +2573,7 @@ test "app entry reports unexpected init errors once and preserves identity" {
     capture.init_error = error.TestInitFailed;
     capture.record_stderr_event = true;
 
-    try std.testing.expectError(error.TestInitFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestInitFailed, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: test init failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "stderr-attempt" });
@@ -2316,14 +2585,13 @@ test "app entry reports an error that ends startup in plain words, not its name"
     defer capture.deinit();
     capture.init_error = error.UnknownHostName;
 
-    try std.testing.expectError(error.UnknownHostName, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx: cannot resolve host\n", capture.stderr.written());
+    try std.testing.expectError(error.UnknownHostName, capture.runInteractive(alloc, testConfig()));
+    try std.testing.expectEqualStrings("fx: cannot resolve host (check network)\n", capture.stderr.written());
 }
 
-test "a launch in a terminal fx cannot draw says what fits and ends as the too-short one does, with no crash report" {
+test "a launch in a terminal fx cannot draw says what fits and ends cleanly, with no crash report" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { err: anyerror, stderr: []const u8 }{
-        .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
         .{
             .err = error.TerminalTooLarge,
             .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",
@@ -2336,7 +2604,7 @@ test "a launch in a terminal fx cannot draw says what fits and ends as the too-s
         // A saved report would add its own line to stderr.
         capture.crash_report_path = "/tmp/example-crash.jsonl";
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
         try std.testing.expectEqual(RunOutcome.returned, outcome);
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
     }
@@ -2348,7 +2616,7 @@ test "app entry says what's wrong with ~/.fx/mcp.json instead of naming the erro
     defer capture.deinit();
     capture.init_error = error.McpConfigLinkLoop;
 
-    try std.testing.expectError(error.McpConfigLinkLoop, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.McpConfigLinkLoop, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings(
         profile_paths.displayText("fx: ~/.fx/mcp.json is a link that loops or passes through too many links; replace it with a plain file\n"),
         capture.stderr.written(),
@@ -2378,10 +2646,10 @@ test "a run error and a hang-up name the terminal release before they give the t
         capture.run_error = run_error;
 
         if (run_error == error.TestRunFailed) {
-            try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+            try std.testing.expectError(error.TestRunFailed, capture.runInteractive(alloc, testConfig()));
         } else {
             // A hang-up ends the run as a normal return.
-            try std.testing.expectEqual(RunOutcome.returned, try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+            try std.testing.expectEqual(RunOutcome.returned, try capture.runInteractive(alloc, testConfig()));
         }
 
         const text = try trace.read(alloc);
@@ -2407,7 +2675,7 @@ test "app entry releases terminal before reporting initial context failures exac
 
         try std.testing.expectError(
             expected_error,
-            runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()),
+            capture.runInteractive(alloc, testConfig()),
         );
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
         try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
@@ -2432,7 +2700,7 @@ test "app entry reports run errors before deinit and outer cleanup" {
     capture.run_error = error.TestRunFailed;
     capture.record_stderr_event = true;
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings("fx: test run failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
@@ -2447,7 +2715,7 @@ test "app entry saves a crash report before it releases the terminal and says wh
     capture.record_stderr_event = true;
     capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings(
         "fx: test run failed\nfx: crash report saved to /Users/example/.fx/diagnostics/last-crash.jsonl\n",
         capture.stderr.written(),
@@ -2466,7 +2734,7 @@ test "app entry says a crash report is saved, and not synced, when the disk did 
     capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
     capture.crash_report_synced = false;
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings(
         "fx: test run failed\nfx: crash report saved to /Users/example/.fx/diagnostics/last-crash.jsonl (not synced to disk)\n",
         capture.stderr.written(),
@@ -2485,7 +2753,7 @@ test "app entry names the diagnostics folder when the saved path is too long for
     capture.record_stderr_event = true;
     capture.crash_report_path = long_path;
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings(
         "fx: test run failed\nfx: crash report saved under ~/.fx/diagnostics\n",
         capture.stderr.written(),
@@ -2500,7 +2768,7 @@ test "app entry says the crash report was not saved, after the error and the ter
     capture.record_stderr_event = true;
     capture.crash_report_error = error.AccessDenied;
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings("fx: test run failed\nfx: crash report not saved: permission denied. Check the permissions under ~/.fx/diagnostics, then reproduce the error.\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
@@ -2551,7 +2819,7 @@ test "app entry does not save a crash report for a hang-up" {
     capture.record_stderr_event = true;
     capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
@@ -2577,13 +2845,7 @@ test "app entry treats terminal input closure as abnormal cleanup without stderr
     capture.record_stderr_event = true;
     capture.resume_handoff_id = "session-123";
 
-    const outcome = try runWithDeps(
-        TestApp,
-        alloc,
-        &.{},
-        testConfig(),
-        capture.deps(),
-    );
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
@@ -2611,7 +2873,7 @@ test "app entry closes as a hang-up when a frame write finds the terminal hung u
     capture.run_error = error.TerminalHungUp;
     capture.record_stderr_event = true;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
@@ -2627,7 +2889,7 @@ test "app entry still reports a frame write that fails another way" {
     capture.run_error = error.TerminalSyncRecoveryFailed;
     capture.record_stderr_event = true;
 
-    try std.testing.expectError(error.TerminalSyncRecoveryFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TerminalSyncRecoveryFailed, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: terminal sync recovery failed\n", capture.stderr.written());
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
 }
@@ -2638,7 +2900,7 @@ test "app entry says a busy terminal could not take a full redraw" {
     defer capture.deinit();
     capture.run_error = error.TerminalRedrawCut;
 
-    try std.testing.expectError(error.TerminalRedrawCut, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TerminalRedrawCut, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: the terminal was too busy to take a full redraw, so fx stopped\n", capture.stderr.written());
 }
 
@@ -2648,7 +2910,7 @@ test "app entry says fx could not follow what a busy terminal took" {
     defer capture.deinit();
     capture.run_error = error.TerminalCutShadowLost;
 
-    try std.testing.expectError(error.TerminalCutShadowLost, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TerminalCutShadowLost, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: a busy terminal took part of a frame that fx could not follow, so fx stopped\n", capture.stderr.written());
 }
 
@@ -2658,7 +2920,7 @@ test "app entry says fx could not read back a row it drew, not that it ran out o
     defer capture.deinit();
     capture.run_error = error.AnsiBandUnreadable;
 
-    try std.testing.expectError(error.AnsiBandUnreadable, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.AnsiBandUnreadable, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: a row fx drew held bytes that fx could not read back, so fx stopped\n", capture.stderr.written());
 }
 
@@ -2669,7 +2931,7 @@ test "app entry preserves run errors when fatal formatting fails" {
     capture.run_error = error.TestRunFailed;
     capture.fail_unexpected_format = true;
 
-    try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
@@ -2683,7 +2945,7 @@ test "app entry preserves run errors when fatal writer fails" {
     capture.stderr_error = error.TestStderrWriteFailed;
     capture.record_stderr_event = true;
 
-    try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
@@ -2694,7 +2956,7 @@ test "app entry passes requested resume into app init" {
     const id = try alloc.dupe(u8, "session-123");
     var capture = TestCapture.init(.{ .interactive = .{ .requested_resume = .{ .id = id } } });
     defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123") }, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try expectEvents(&.{ "init:session-123", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
@@ -2708,7 +2970,7 @@ test "app entry opens a fresh session when an upgrade relaunch hands over a sess
     defer capture.deinit();
     capture.init_error = error.SessionNotFound;
     capture.init_error_once = true;
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("pristine-123"), @constCast("--upgrade-relaunch") }, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
@@ -2722,7 +2984,7 @@ test "app entry upgrade relaunch with a saved session plays no startup sound" {
     const id = try alloc.dupe(u8, "session-123");
     var capture = TestCapture.init(.{ .interactive = .{ .requested_resume = .{ .id = id }, .upgrade_relaunch = .{} } });
     defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123"), @constCast("--upgrade-relaunch") }, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 0), capture.startup_sound_calls);
@@ -2733,7 +2995,7 @@ test "app entry maps noninteractive terminal startup to exit one" {
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
     capture.init_error = error.NotATerminal;
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqualStrings("fx requires an interactive terminal (TTY).\n", capture.stderr.written());
@@ -2755,7 +3017,7 @@ test "app entry maps missing saved sessions to exit one" {
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
         capture.init_error = case.err;
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
@@ -2796,7 +3058,7 @@ test "app entry maps unavailable session state to one expected startup failure" 
         capture.init_error = case.init_error;
         capture.fail_unexpected_format = true;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.message, capture.stderr.written());
@@ -2822,7 +3084,7 @@ test "app entry names a v2 storage fault at startup, and v1 keeps the bare error
         capture.init_error = case.init_error;
         capture.fail_unexpected_format = true;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.message, capture.stderr.written());
@@ -2848,7 +3110,7 @@ test "app entry says why a terminal recording could not start" {
         capture.init_error = case.init_error;
         capture.fail_unexpected_format = true;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.message, capture.stderr.written());
@@ -2863,7 +3125,7 @@ test "app entry returns failure when terminal closure cannot save the session" {
     capture.shutdown_failure = error.InputOutput;
     capture.resume_handoff_id = "session-123";
     capture.record_stderr_event = true;
-    const outcome = try runWithDeps(TestApp, std.testing.allocator, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(std.testing.allocator, testConfig());
     try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
     try std.testing.expectEqualStrings("fx: couldn't save the session: a disk read or write failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
@@ -2879,11 +3141,216 @@ test "app entry treats terminal hang-up during startup as quiet exit without std
         capture.init_error = err;
         capture.record_stderr_event = true;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(RunOutcome.returned, outcome);
         try std.testing.expectEqualStrings("", capture.stderr.written());
         try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
         try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
     }
+}
+
+const upgrade_relaunch_args_buffer_bytes = 512;
+
+fn checkUpgradeRelaunchRoundTrip(
+    alloc: Allocator,
+    input_argv: []const [:0]const u8,
+    chosen_mode: ?types.PermissionMode,
+    with_control: bool,
+    with_revision: bool,
+) !void {
+    const catalog = test_builtin_commands.top_level_registry;
+    var parsed = cli_surface.parseInteractiveLaunch(alloc, input_argv, catalog) catch return;
+    var launch = switch (parsed) {
+        .interactive => |value| value,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return;
+        },
+    };
+    defer launch.deinit(alloc);
+    if (launch.requested_resume != null or launch.initial_prompt != null) return;
+
+    const restart_args = try app_session_runtime.FolderRelaunch.restartArgs(alloc, launch.modifiers.relaunch_args, chosen_mode);
+    defer cli_surface.freeArgs(alloc, restart_args);
+
+    var request: auto_upgrade.RelaunchRequest = .{ .executable_path_len = 7 };
+    @memcpy(request.executable_path_buf[0..7], "/bin/fx");
+    if (with_revision) {
+        @memcpy(request.previous_revision_buf[0..7], "1234abc");
+        request.previous_revision_len = 7;
+    }
+    var ctrl_root = "/tmp/ctrl".*;
+    const control: ?app_control_runtime.Handoff = if (with_control) .{ .root_dir = &ctrl_root, .read_fd = 11 } else null;
+    var builder: UpgradeArgs = undefined;
+    const built = try builder.build(alloc, .{
+        .request = &request,
+        .control = control,
+        .environ = null,
+        .args = restart_args,
+    }, "sess-42");
+    defer alloc.free(built);
+
+    try std.testing.expectEqualStrings("/bin/fx", built[0]);
+
+    var sentinel = try alloc.alloc([:0]u8, built.len - 1);
+    defer {
+        for (sentinel) |w| alloc.free(w);
+        alloc.free(sentinel);
+    }
+    for (built[1..], 0..) |word, i| sentinel[i] = try alloc.dupeSentinel(u8, word, 0);
+    const sentinel_const = try alloc.alloc([:0]const u8, sentinel.len);
+    defer alloc.free(sentinel_const);
+    for (sentinel, 0..) |w, i| sentinel_const[i] = w;
+
+    var again = try cli_surface.parseInteractiveLaunch(alloc, sentinel_const, catalog);
+    var relaunched = switch (again) {
+        .interactive => |value| value,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer relaunched.deinit(alloc);
+
+    try std.testing.expect(relaunched.upgrade_relaunch != null);
+    try std.testing.expectEqualStrings("sess-42", relaunched.requested_resume.?.id);
+    if (with_revision) {
+        try std.testing.expectEqualStrings("1234abc", relaunched.upgrade_relaunch.?.previous_revision.?);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), relaunched.upgrade_relaunch.?.previous_revision);
+    }
+    try std.testing.expectEqual(chosen_mode orelse launch.modifiers.permission_override, relaunched.modifiers.permission_override);
+    try std.testing.expectEqual(launch.modifiers.saved_directories_suppressed, relaunched.modifiers.saved_directories_suppressed);
+    try std.testing.expectEqual(launch.modifiers.provider_strict_override, relaunched.modifiers.provider_strict_override);
+    try std.testing.expectEqual(launch.modifiers.effort_override, relaunched.modifiers.effort_override);
+    try std.testing.expectEqual(launch.modifiers.fast_override, relaunched.modifiers.fast_override);
+    try std.testing.expectEqual(launch.modifiers.ultrafast_override, relaunched.modifiers.ultrafast_override);
+    try std.testing.expectEqual(launch.modifiers.provider_override, relaunched.modifiers.provider_override);
+    try std.testing.expectEqual(launch.modifiers.context_limit_overrides.len, relaunched.modifiers.context_limit_overrides.len);
+    try std.testing.expectEqual(launch.modifiers.tool_placement_overrides.len, relaunched.modifiers.tool_placement_overrides.len);
+    try std.testing.expectEqual(launch.modifiers.additional_directories.len, relaunched.modifiers.additional_directories.len);
+    try std.testing.expectEqual(@as(?usize, null), relaunched.modifiers.instances);
+    if (launch.modifiers.model_override) |want| {
+        try std.testing.expectEqualStrings(want, relaunched.modifiers.model_override.?);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), relaunched.modifiers.model_override);
+    }
+    if (launch.modifiers.profile_name) |want| {
+        try std.testing.expectEqualStrings(want, relaunched.modifiers.profile_name.?);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), relaunched.modifiers.profile_name);
+    }
+    if (with_control) {
+        try std.testing.expectEqualStrings("/tmp/ctrl", relaunched.modifiers.control_dir.?);
+        try std.testing.expectEqual(@as(?i32, 11), relaunched.modifiers.control_key_fd);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), relaunched.modifiers.control_dir);
+    }
+}
+
+fn fuzzUpgradeRelaunchArgs(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var input: [upgrade_relaunch_args_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input));
+    const slice = input[0..len];
+    if (slice.len == 0) {
+        try checkUpgradeRelaunchRoundTrip(alloc, &.{}, null, false, false);
+        return;
+    }
+    const meta = slice[0];
+    const chosen_mode: ?types.PermissionMode = switch (meta & 0x3) {
+        0 => null,
+        1 => .ask,
+        2 => .auto,
+        else => .yolo,
+    };
+    const with_control = (meta & 0x4) != 0;
+    const with_revision = (meta & 0x8) != 0;
+    var owned: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (owned.items) |w| alloc.free(w);
+        owned.deinit(alloc);
+    }
+    var it = std.mem.tokenizeScalar(u8, slice[1..], 0);
+    while (it.next()) |tok| {
+        if (owned.items.len >= 32) break;
+        try owned.append(alloc, try alloc.dupeSentinel(u8, tok, 0));
+    }
+    const argv = try alloc.alloc([:0]const u8, owned.items.len);
+    defer alloc.free(argv);
+    for (owned.items, 0..) |w, i| argv[i] = w;
+    try checkUpgradeRelaunchRoundTrip(alloc, argv, chosen_mode, with_control, with_revision);
+}
+
+test "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzUpgradeRelaunchArgs, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00--ask",
+            "\x00--permission-mode\x00ask",
+            "\x0c--ask\x00--no-additional-dirs\x00--provider-strict\x00--profile\x00reviewer",
+            "\x01--full-access\x00--model\x00openai/gpt-5",
+            "\x08--context-limit\x00skill_file_bytes=123\x00--tool-placement\x00shell=on_demand",
+            "\x04--instances\x002\x00--control-dir\x00/tmp/old\x00--control-key-fd\x007\x00--ask",
+        }) ++ @import("fuzz_corpus").upgrade_relaunch_args.*),
+    });
+}
+
+test "every saved input of the upgrade_relaunch_args fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").upgrade_relaunch_args, upgrade_relaunch_args_buffer_bytes);
+}
+
+test "upgrade_relaunch_args: fixed-seed random launch flags round-trip through UpgradeArgs.build" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2b8e_54f1);
+    const rng = prng.random();
+    const groups = [_][]const [:0]const u8{
+        &.{"--ask"},
+        &.{"--auto"},
+        &.{"--full-access"},
+        &.{"--yolo"},
+        &.{ "--permission-mode", "ask" },
+        &.{"--permission-mode=auto"},
+        &.{"--no-additional-dirs"},
+        &.{ "--context-limit", "skill_file_bytes=256" },
+        &.{ "--tool-placement", "shell=on_demand" },
+        &.{"--provider-strict"},
+        &.{"--no-provider-strict"},
+        &.{ "--model", "openai/gpt-5" },
+        &.{ "--effort", "low" },
+        &.{ "--profile", "reviewer" },
+        &.{"--fast"},
+        &.{"--no-fast"},
+        &.{"--ultrafast"},
+        &.{"--no-ultrafast"},
+        &.{ "--add-dir", "/tmp/extra" },
+        &.{ "--instances", "3" },
+        &.{ "--control-dir", "/tmp/old", "--control-key-fd", "7" },
+    };
+    const modes = [_]?types.PermissionMode{ null, .ask, .auto, .yolo };
+    var buf: [64][:0]const u8 = undefined;
+    for (0..500) |_| {
+        var n: usize = 0;
+        const count = rng.intRangeAtMost(usize, 0, 12);
+        for (0..count) |_| {
+            const pick = groups[rng.uintLessThan(usize, groups.len)];
+            if (n + pick.len > buf.len) break;
+            @memcpy(buf[n..][0..pick.len], pick);
+            n += pick.len;
+        }
+        const chosen = modes[rng.uintLessThan(usize, modes.len)];
+        try checkUpgradeRelaunchRoundTrip(alloc, buf[0..n], chosen, rng.boolean(), rng.boolean());
+    }
+}
+
+test "initFailure exits with code 1 on retargeted upgrade add-dir" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.handled_success);
+    defer capture.deinit();
+    var launch: cli_surface.InteractiveLaunch = .{};
+    defer launch.deinit(alloc);
+    const outcome = try initFailure(capture.deps(), &launch, alloc, error.RetargetedAdditionalDirectory);
+    try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
+    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "inherited --add-dir folder changed during update restart") != null);
 }

@@ -62,7 +62,10 @@ pub const agent_stream_provider = stream_provider.Provider{
     // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
     .fixed_efforts_fn = fixedEfforts,
+    .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
+    .fallback_models = &google_gemini_models.fallback_models,
 };
 
 /// The thinking levels Google's table fixes for `model`
@@ -228,11 +231,6 @@ pub fn modelsUrl(alloc: Allocator, page_token: ?[]const u8) ![]u8 {
 }
 
 /// Caller owns the returned endpoint URL.
-fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8 {
-    return selectEndpointForRoute(alloc, .api_key, override_url);
-}
-
-/// Caller owns the returned endpoint URL.
 pub fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
     return selectEndpointForRoute(alloc, route, io_mod.getenv(base_url_env));
 }
@@ -323,6 +321,8 @@ const HttpFailurePlan = struct {
     daily_limit: bool = false,
     needs_account_change: bool = false,
     message: []u8,
+    /// Every class but `.other` names its own cause.
+    image_refusal: stream_provider.ImageRefusal = .other_cause,
     interactive_message: ?[]u8 = null,
     retry_after_seconds: ?u64,
     resend_waits_ms: ?[]const u32 = null,
@@ -345,6 +345,7 @@ fn resendWaitsForServerError(route: Route, status: std.http.Status) ?[]const u32
 pub fn classifyHttpFailure(
     alloc: Allocator,
     route: Route,
+    model: []const u8,
     status: std.http.Status,
     raw_body: []const u8,
     retry_after_header: ?[]const u8,
@@ -358,7 +359,7 @@ pub fn classifyHttpFailure(
     // The classify cuts the body's message at spaces and can quote a model
     // name from it, so the held key is masked over the whole body first: a
     // cut of a key that holds a space would leave a half no mask finds
-    // (RULES.md R4.8). Every step below reads this copy.
+    // (RULES.md S3). Every step below reads this copy.
     var key_slot: [1][]const u8 = undefined;
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, raw_body, chat_completions_protocol.secretList(&key_slot, credential_secret));
     defer secret.zeroAndFree(alloc, masked_body);
@@ -390,8 +391,8 @@ pub fn classifyHttpFailure(
         },
         .model_unavailable => |unavail| .{
             .kind = .invalid_request,
-            .message = if (unavail.model) |model|
-                try secret.allocPrint(alloc, "Gemini model {s} is unavailable on this route. Switch to a supported Gemini model.", .{model})
+            .message = if (unavail.model) |named|
+                try secret.allocPrint(alloc, "Gemini model {s} is unavailable on this route. Switch to a supported Gemini model.", .{named})
             else
                 try alloc.dupe(u8, "This Gemini model is unavailable on this route. Switch to a supported Gemini model."),
             .retry_after_seconds = parsed_retry_after,
@@ -404,11 +405,11 @@ pub fn classifyHttpFailure(
                     .retry_after_seconds = parsed_retry_after,
                 };
             }
-            break :blk try planRouteNotEntitledFailure(alloc, parsed_retry_after);
+            break :blk try accountChangeFailure(alloc, plan_not_entitled_cli_message, plan_not_entitled_tui_message, parsed_retry_after);
         },
         .api_key_invalid => blk: {
-            if (route == .api_key) break :blk try refusedApiKeyFailure(alloc, parsed_retry_after);
-            break :blk try planRouteNotEntitledFailure(alloc, parsed_retry_after);
+            if (route == .api_key) break :blk try accountChangeFailure(alloc, refused_api_key_cli_message, refused_api_key_tui_message, parsed_retry_after);
+            break :blk try accountChangeFailure(alloc, plan_not_entitled_cli_message, plan_not_entitled_tui_message, parsed_retry_after);
         },
         .server_error => .{
             .kind = stream_provider.FailureKind.fromHttpStatus(status),
@@ -416,18 +417,38 @@ pub fn classifyHttpFailure(
             .retry_after_seconds = parsed_retry_after,
             .resend_waits_ms = resendWaitsForServerError(route, status),
         },
+        .context_overflow => .{
+            .kind = .invalid_request,
+            .message = try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message),
+            .retry_after_seconds = parsed_retry_after,
+        },
+        .request_too_large => .{
+            .kind = .request_too_large,
+            .message = try alloc.dupe(u8, "Gemini request is too large."),
+            .retry_after_seconds = parsed_retry_after,
+        },
         .other => |other| blk: {
             const kind = stream_provider.FailureKind.fromHttpStatus(status);
             const message = if (kind == .invalid_request and
                 stream_provider.isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast(body) }))
-                try alloc.dupe(u8, "Gemini request exceeds the context window.")
+                try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message)
+            else if (kind == .invalid_request and !other.blocked and google_gemini_models.isNonChat(model))
+                try std.mem.concat(alloc, u8, &.{ model, " is not made for chat. Choose a chat model." })
             else
-                try alloc.print("Gemini request failed (HTTP {d}).", .{other.status});
+                try formatFailedRequestMessage(alloc, status_code, body, credential_secret);
             break :blk .{
                 .kind = kind,
                 .message = message,
+                .image_refusal = other.image,
                 .retry_after_seconds = parsed_retry_after,
             };
+        },
+        // Worded as `gateway_error_format.namesModelNotFound` reads it, so a
+        // waiting chat goes on with the model the person picks.
+        .model_not_found => .{
+            .kind = .provider_error,
+            .message = try alloc.print("The model {s} is not available on this Google account (HTTP {d}).", .{ model, status_code }),
+            .retry_after_seconds = parsed_retry_after,
         },
         .scope_missing,
         .unauthenticated,
@@ -483,10 +504,15 @@ fn simpleFailurePlan(
     };
 }
 
-fn planRouteNotEntitledFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.Error!HttpFailurePlan {
-    const message = try alloc.dupe(u8, plan_not_entitled_cli_message);
+fn accountChangeFailure(
+    alloc: Allocator,
+    cli_message: []const u8,
+    tui_message: []const u8,
+    retry_after_seconds: ?u64,
+) Allocator.Error!HttpFailurePlan {
+    const message = try alloc.dupe(u8, cli_message);
     errdefer alloc.free(message);
-    const interactive_message = try alloc.dupe(u8, plan_not_entitled_tui_message);
+    const interactive_message = try alloc.dupe(u8, tui_message);
     return .{
         .kind = .forbidden,
         .needs_account_change = true,
@@ -496,17 +522,20 @@ fn planRouteNotEntitledFailure(alloc: Allocator, retry_after_seconds: ?u64) Allo
     };
 }
 
-fn refusedApiKeyFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.Error!HttpFailurePlan {
-    const message = try alloc.dupe(u8, refused_api_key_cli_message);
-    errdefer alloc.free(message);
-    const interactive_message = try alloc.dupe(u8, refused_api_key_tui_message);
-    return .{
-        .kind = .forbidden,
-        .needs_account_change = true,
-        .message = message,
-        .interactive_message = interactive_message,
-        .retry_after_seconds = retry_after_seconds,
-    };
+/// An HTTP 400 shows Google's own sentence, but only when fx holds the
+/// credential and can mask it; a host's key could be quoted in it (RULES S3).
+fn formatFailedRequestMessage(
+    alloc: Allocator,
+    status_code: u16,
+    body: []const u8,
+    credential_secret: ?[]const u8,
+) Allocator.Error![]u8 {
+    if (status_code == 400 and credential_secret != null) {
+        const detail = try extractRedactedRefusalDetail(alloc, body, credential_secret, .sentence_only);
+        defer if (detail) |text| secret.zeroAndFree(alloc, text);
+        if (detail) |text| return std.mem.concat(alloc, u8, &.{ "Google says: ", text });
+    }
+    return alloc.print("Gemini request failed (HTTP {d}).", .{status_code});
 }
 
 fn formatRefusedApiKeyMessage(
@@ -517,7 +546,7 @@ fn formatRefusedApiKeyMessage(
 ) Allocator.Error![]u8 {
     // With a key only the host holds, nothing masks the detail, so the copy
     // and the growing print go back wiped.
-    const detail = try extractRedactedRefusalDetail(alloc, body, credential_secret);
+    const detail = try extractRedactedRefusalDetail(alloc, body, credential_secret, .or_whole_body);
     defer if (detail) |text| secret.zeroAndFree(alloc, text);
     if (detail) |text| {
         return secret.allocPrint(alloc, "Google refused this Gemini API key (HTTP {d}). {s}", .{ status_code, text });
@@ -525,10 +554,14 @@ fn formatRefusedApiKeyMessage(
     return alloc.print("Google refused this Gemini API key (HTTP {d}).", .{status_code});
 }
 
+/// What of a refusal to show when its body holds no `error.message`.
+const NoSentence = enum { sentence_only, or_whole_body };
+
 fn extractRedactedRefusalDetail(
     alloc: Allocator,
     body: []const u8,
     credential_secret: ?[]const u8,
+    no_sentence: NoSentence,
 ) Allocator.Error!?[]u8 {
     var key_slot: [1][]const u8 = undefined;
     const secrets = chat_completions_protocol.secretList(&key_slot, credential_secret);
@@ -537,7 +570,7 @@ fn extractRedactedRefusalDetail(
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, body, secrets);
     defer secret.zeroAndFree(alloc, masked_body);
     // The bound keeps no start of a key fx does not hold, which only a mask
-    // of the shown text can find, and only whole (R4.8). The cut below adds
+    // of the shown text can find, and only whole (RULES S3). The cut below adds
     // a `...` marker, by which that mask finds a key the cut splits.
     const bounded = masked_body[0..text_utils.secretSafePrefixLen(masked_body, max_refusal_parse_bytes)];
     // The parse decodes escapes, so it and the message it copies out can
@@ -545,7 +578,7 @@ fn extractRedactedRefusalDetail(
     var wiping: secret.Wiping = .init(alloc);
     const extracted = try extractErrorMessage(wiping.allocator(), bounded);
     defer if (extracted) |text| secret.zeroAndFree(alloc, text);
-    const candidate = extracted orelse bounded;
+    const candidate = extracted orelse if (no_sentence == .or_whole_body) bounded else return null;
     // The decoded message is masked whole before its trim and its cut: a
     // key that starts or ends with a space would lose it to the trim, and
     // the rest of it would match no mask.
@@ -677,7 +710,7 @@ fn streamCompletion(
 
 fn requestDeadlineExpired(request: stream_provider.ModelRequest) bool {
     const deadline = request.deadline orelse return false;
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
     return !std.Io.Clock.Timestamp.compare(now, .lt, deadline);
 }
 
@@ -726,8 +759,9 @@ pub fn streamPrepared(
         }
     }
 
+    const connect_clock: std.Io.Clock = if (request.deadline) |deadline| deadline.clock else .awake;
     var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+        .clock = connect_clock,
         .raw = .fromMilliseconds(connect_timeout_ms),
     });
     if (request.deadline) |deadline| {
@@ -785,6 +819,7 @@ pub fn streamPrepared(
         const plan = try classifyHttpFailure(
             alloc,
             route,
+            request.model,
             response.head.status,
             body orelse "",
             retry_after_str,
@@ -820,6 +855,7 @@ pub fn streamPrepared(
                 .interactive_detail = interactive_detail,
                 .retry_after_seconds = plan.retry_after_seconds,
                 .resend_waits_ms = plan.resend_waits_ms,
+                .image_refusal = plan.image_refusal,
                 .ownership = .owned,
             },
         };
@@ -1196,6 +1232,24 @@ fn testInteractionSse(
         "data: [DONE]\n\n";
 }
 
+test "only a gemini 400 with a sentence shows what Google says, and only when fx holds the key" {
+    const alloc = std.testing.allocator;
+    const refusal = "{\"error\":{\"message\":\"Function calling is not enabled for this model.\"}}";
+    const Case = struct { status: u16 = 400, body: []const u8 = refusal, key: ?[]const u8 = "held-gemini-key", shows: []const u8 };
+    for ([_]Case{
+        .{ .shows = "Google says: Function calling is not enabled for this model." },
+        .{ .key = null, .shows = "Gemini request failed (HTTP 400)." },
+        .{ .status = 409, .shows = "Gemini request failed (HTTP 409)." },
+        .{ .body = "", .shows = "Gemini request failed (HTTP 400)." },
+        .{ .body = "<html>Bad Request</html>", .shows = "Gemini request failed (HTTP 400)." },
+        .{ .body = "{\"error\":{\"code\":\"invalid_request\",\"message\":\" \"}}", .shows = "Gemini request failed (HTTP 400)." },
+    }) |case| {
+        const message = try formatFailedRequestMessage(alloc, case.status, case.body, case.key);
+        defer alloc.free(message);
+        try std.testing.expectEqualStrings(case.shows, message);
+    }
+}
+
 test "Google Gemini constants match Google docs and 3600s stall budget" {
     try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com", default_base_url);
     try std.testing.expectEqualStrings("/v1beta/interactions", api_key_path);
@@ -1211,7 +1265,7 @@ test "Google Gemini constants match Google docs and 3600s stall budget" {
 
 test "Google Gemini base URL override accepts loopback HTTP only" {
     const alloc = std.testing.allocator;
-    const default_url = try selectInteractionsEndpoint(alloc, null);
+    const default_url = try selectEndpointForRoute(alloc, .api_key, null);
     defer alloc.free(default_url);
     try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/interactions", default_url);
 
@@ -1222,7 +1276,7 @@ test "Google Gemini base URL override accepts loopback HTTP only" {
         "http://[::1]:9001",
     }) |override| {
         errdefer std.debug.print("failed case: {s}\n", .{override});
-        const url = try selectInteractionsEndpoint(alloc, override);
+        const url = try selectEndpointForRoute(alloc, .api_key, override);
         defer alloc.free(url);
         try std.testing.expect(std.mem.endsWith(u8, url, "/v1beta/interactions"));
         try std.testing.expect(std.mem.find(u8, url, "?key=") == null);
@@ -1236,7 +1290,7 @@ test "Google Gemini base URL override accepts loopback HTTP only" {
         "http://user@127.0.0.1:8080",
     }) |bad| {
         errdefer std.debug.print("failed case: {s}\n", .{bad});
-        try std.testing.expectError(error.InvalidE2EGeminiBaseUrl, selectInteractionsEndpoint(alloc, bad));
+        try std.testing.expectError(error.InvalidE2EGeminiBaseUrl, selectEndpointForRoute(alloc, .api_key, bad));
     }
 }
 
@@ -1670,6 +1724,12 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
         },
         .{
             .status = .bad_request,
+            .body = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).\"}}",
+            .kind = .invalid_request,
+            .needle = "exceeds the context window",
+        },
+        .{
+            .status = .bad_request,
             .body = "{\"error\":{\"message\":\"Input exceeds the context window.\"}}",
             .kind = .invalid_request,
             .needle = "exceeds the context window",
@@ -1697,7 +1757,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
 
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s} route, {s}, {s}\n", .{ @tagName(case.route), @tagName(case.status), case.body });
-        const plan = try classifyHttpFailure(alloc, case.route, case.status, case.body, case.retry_after, case.secret_value);
+        const plan = try classifyHttpFailure(alloc, case.route, "gemini-4-hydrogen", case.status, case.body, case.retry_after, case.secret_value);
         defer alloc.free(plan.message);
         defer if (plan.interactive_message) |msg| alloc.free(msg);
         try std.testing.expectEqual(case.kind, plan.kind);
@@ -1717,7 +1777,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             try std.testing.expect(plan.interactive_message == null);
         }
     }
-    const plan_not_entitled = try classifyHttpFailure(alloc, .plan, .forbidden, "{\"error\":{\"message\":\"Plan required.\"}}", null, null);
+    const plan_not_entitled = try classifyHttpFailure(alloc, .plan, "gemini-4-hydrogen", .forbidden, "{\"error\":{\"message\":\"Plan required.\"}}", null, null);
     defer alloc.free(plan_not_entitled.message);
     defer if (plan_not_entitled.interactive_message) |msg| alloc.free(msg);
     try std.testing.expect(std.mem.endsWith(u8, plan_not_entitled.message, "Or use a Gemini API key: fx login google --api-key."));
@@ -1762,7 +1822,7 @@ test "Google Gemini's refusal detail shows none of the bytes of a key that its c
         defer alloc.free(message);
         const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
         defer alloc.free(body);
-        const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
+        const detail = (try extractRedactedRefusalDetail(alloc, body, key, .or_whole_body)).?;
         defer secret.zeroAndFree(alloc, detail);
         try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
         try std.testing.expectEqualStrings(stars[0..before_cut], detail[kept_bytes - before_cut .. kept_bytes]);
@@ -1778,7 +1838,7 @@ test "Google Gemini's refusal detail with no key near its cut keeps every byte b
     defer alloc.free(message);
     const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
     defer alloc.free(body);
-    const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
+    const detail = (try extractRedactedRefusalDetail(alloc, body, key, .or_whole_body)).?;
     defer secret.zeroAndFree(alloc, detail);
     const filler: [39]u8 = @splat('x');
     const stars: [key.len]u8 = @splat('*');
@@ -1791,7 +1851,7 @@ test "Google Gemini's refusal detail keeps the shared limit and leaves out a lin
     const alloc = std.testing.allocator;
     const filler = text_utils.repeat("x", types.provider_failure_detail_max_bytes - 40);
     const body = "{\"error\":{\"code\":403,\"message\":\"" ++ filler ++ " https://example.com/" ++ text_utils.repeat("a", 60) ++ " then retry.\"}}";
-    const detail = (try extractRedactedRefusalDetail(alloc, body, null)).?;
+    const detail = (try extractRedactedRefusalDetail(alloc, body, null, .or_whole_body)).?;
     defer secret.zeroAndFree(alloc, detail);
     try std.testing.expectEqualStrings(filler ++ "...", detail);
 }
@@ -1803,7 +1863,7 @@ test "Google Gemini's plain-text refusal shows none of a key that its parse boun
     // bound leaves out its 7 masked bytes, and only spaces are left.
     const spaces: [max_refusal_parse_bytes - 7]u8 = @splat(' ');
     const body = &spaces ++ key;
-    const detail = try extractRedactedRefusalDetail(alloc, body, key);
+    const detail = try extractRedactedRefusalDetail(alloc, body, key, .or_whole_body);
     defer if (detail) |text| secret.zeroAndFree(alloc, text);
     try std.testing.expectEqual(@as(?[]u8, null), detail);
 }
@@ -1822,7 +1882,7 @@ test "Google Gemini's refusal detail keeps no start of a key fx does not hold th
             defer alloc.free(message);
             const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
             defer alloc.free(body);
-            const detail = (try extractRedactedRefusalDetail(alloc, body, "held-gemini-key")).?;
+            const detail = (try extractRedactedRefusalDetail(alloc, body, "held-gemini-key", .or_whole_body)).?;
             defer secret.zeroAndFree(alloc, detail);
             const shown = try text_utils.maskSecretsCutShort(arena, detail);
             try std.testing.expect(std.mem.find(u8, shown, "Leak") == null);
@@ -1834,7 +1894,7 @@ test "Google Gemini's refusal detail keeps no start of a key fx does not hold th
     // spaces come before it.
     const key = "AIzaSyLeakBound0123456789abcdefghijklm";
     const spaces: [max_refusal_parse_bytes - 7]u8 = @splat(' ');
-    const detail = try extractRedactedRefusalDetail(alloc, &spaces ++ key, "held-gemini-key");
+    const detail = try extractRedactedRefusalDetail(alloc, &spaces ++ key, "held-gemini-key", .or_whole_body);
     defer if (detail) |text| secret.zeroAndFree(alloc, text);
     try std.testing.expectEqual(@as(?[]u8, null), detail);
 }
@@ -1880,7 +1940,7 @@ test "a Gemini 429 allowance message shows no piece of a key with a space that i
         "{\"error\":{\"message\":\"You've reached today's limit for \\u0041Iza-hostile kqx-0123456789abcdef\"}}",
     };
     for (bodies) |body| for ([_]Route{ .api_key, .plan }) |route| {
-        const plan = try classifyHttpFailure(alloc, route, .too_many_requests, body, null, key);
+        const plan = try classifyHttpFailure(alloc, route, "gemini-4-hydrogen", .too_many_requests, body, null, key);
         defer secret.zeroAndFree(alloc, plan.message);
         defer if (plan.interactive_message) |text| secret.zeroAndFree(alloc, text);
         try std.testing.expect(plan.daily_limit);
@@ -2296,7 +2356,7 @@ test "the plan's 503 and 504 carry Google's 2 s and 4 s waits, and every other f
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
-        const plan = try classifyHttpFailure(alloc, case.route, case.status, unavailable_body, "30", null);
+        const plan = try classifyHttpFailure(alloc, case.route, "gemini-4-hydrogen", case.status, unavailable_body, "30", null);
         defer alloc.free(plan.message);
         try std.testing.expectEqual(case.waits == null, plan.resend_waits_ms == null);
         try std.testing.expectEqualSlices(u32, case.waits orelse &.{}, plan.resend_waits_ms orelse &.{});
@@ -2322,7 +2382,7 @@ test "a project permission 403 on the plan route says Google is still setting up
     const body =
         \\{"error":{"message":"Caller does not have required permission to use project example-project-123. Grant the caller the roles/serviceusage.serviceUsageConsumer role, or a custom role with the serviceusage.services.use permission, by visiting https://console.developers.google.com/iam-admin/iam?project=example-project-123 and then retry. Propagation of the new permission may take a few minutes.","code":"permission_denied"}}
     ;
-    const plan = try classifyHttpFailure(alloc, .plan, .forbidden, body, null, null);
+    const plan = try classifyHttpFailure(alloc, .plan, "gemini-4-hydrogen", .forbidden, body, null, null);
     defer alloc.free(plan.message);
     defer if (plan.interactive_message) |msg| alloc.free(msg);
     try std.testing.expectEqualStrings("Google is still setting up your plan for fx. Try again in a few minutes.", plan.message);
@@ -2433,7 +2493,7 @@ fn expectThinkingLevel(body: []const u8, want: ?[]const u8) !void {
     try std.testing.expectEqualDeep(want, level);
 }
 
-test "a Gemini API key Fast Talker request keeps the key, sends Hydrogen at low before any catalog answers, and never reaches AI Gateway" {
+test "a Gemini API key Fast Talker request keeps the key, sends Helium at minimal before any catalog answers, and never reaches AI Gateway" {
     const alloc = std.testing.allocator;
     const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{.{ .events = talker_replies.status }});
     defer harness.stop();
@@ -2450,8 +2510,8 @@ test "a Gemini API key Fast Talker request keeps the key, sends Hydrogen at low 
     try std.testing.expectEqualStrings("gemini-key-1", request.header("x-goog-api-key").?);
     try std.testing.expectEqual(null, request.header("authorization"));
     const body = request.body;
-    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-4-hydrogen\"") != null);
-    try expectThinkingLevel(body, "low");
+    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-helium\"") != null);
+    try expectThinkingLevel(body, "minimal");
     // A fresh interaction: nothing stored, no earlier one, one user input.
     try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
     try std.testing.expect(std.mem.find(u8, body, "previous_interaction_id") == null);
@@ -2475,12 +2535,12 @@ test "a Gemini plan Fast Talker request goes to the plan with its token, at the 
     const cases = [_]Case{
         // Flash-Lite takes minimal, so its default is minimal.
         .{ .settings = "{\"google\":{\"model\":\"gemini-3.5-flash-lite\"}}", .model = "gemini-3.5-flash-lite", .level = "minimal" },
-        .{ .settings = "{\"google\":{\"effort\":\"high\"}}", .model = "gemini-4-hydrogen", .level = "high" },
+        .{ .settings = "{\"google\":{\"effort\":\"high\"}}", .model = "gemini-helium", .level = "high" },
         // A fixed minimal would fail on Hydrogen: it gets its lowest level.
-        .{ .settings = "{\"google\":{\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .level = "low" },
+        .{ .settings = "{\"google\":{\"model\":\"gemini-4-hydrogen\",\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .level = "low" },
         .{ .settings = "{\"google\":{\"model\":\"gemini-4-carbon\",\"effort\":\"medium\"}}", .model = "gemini-4-carbon", .level = "medium" },
         // auto names no level, so Google picks the model's own.
-        .{ .settings = "{\"google\":{\"effort\":\"auto\"}}", .model = "gemini-4-hydrogen", .level = null },
+        .{ .settings = "{\"google\":{\"effort\":\"auto\"}}", .model = "gemini-helium", .level = null },
     };
     for (cases, 1..) |case, input| {
         errdefer std.debug.print("failed case: {s}\n", .{case.settings});

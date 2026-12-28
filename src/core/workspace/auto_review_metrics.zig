@@ -6,6 +6,7 @@
 //! clear, so a session of cleared commands can't push out the one that was
 //! held. Every agent's worker thread reviews, so one mutex guards both rings.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
@@ -13,8 +14,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
 
-pub const recent_capacity: usize = 64;
-pub const held_capacity: usize = 32;
+pub const recent_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 64;
+pub const held_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 8 else 32;
 const max_tool_name_len: usize = 64;
 const max_action_kind_len: usize = 16;
 const max_reason_len: usize = 48;
@@ -42,6 +43,8 @@ const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failu
 pub const Attempt = struct {
     result: AttemptResult,
     elapsed_ms: u32,
+    /// Unix time in milliseconds when this send started; 0 when unknown.
+    started_at_ms: i64 = 0,
     error_name_buf: [max_error_name_len]u8 = @splat(0),
     error_name_len: u8 = 0,
     /// The reviewer's HTTP status, or 0 when none came.
@@ -333,7 +336,8 @@ pub fn chatTotals(chat: u64) ?Counts {
     return chat_counts.get(chat);
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -342,7 +346,7 @@ pub fn reset() void {
     held.head = 0;
     held.stored = 0;
     counts = .{};
-    chat_counts.clear();
+    chat_counts.chats = @splat(0);
 }
 
 const testing = std.testing;
@@ -377,8 +381,8 @@ fn freeForTest(snapshots: anytype) void {
 }
 
 test "a review keeps its call, action, rationale, and decision" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     record(.{
         .outcome = .caution,
@@ -410,8 +414,8 @@ test "a review keeps its call, action, rationale, and decision" {
 }
 
 test "cleared reviews never reach the held ring" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     recordForTest(0, .unavailable);
     var index: usize = 1;
@@ -427,8 +431,8 @@ test "cleared reviews never reach the held ring" {
 }
 
 test "the held ring keeps the newest holds" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var index: usize = 0;
     while (index < held_capacity + 1) : (index += 1) recordForTest(index, .caution);
@@ -442,8 +446,8 @@ test "the held ring keeps the newest holds" {
 }
 
 test "a reused hold counts apart from the reviews" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     record(.{ .outcome = .caution, .risk = .high, .call_id = "first", .tool_name = "shell", .at_ms = 1 });
     record(.{ .outcome = .caution, .risk = .high, .reused = true, .call_id = "again", .tool_name = "shell", .at_ms = 2 });
@@ -456,8 +460,8 @@ test "a reused hold counts apart from the reviews" {
 }
 
 test "long values are cut on a UTF-8 boundary and keep their full size" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     // One ASCII byte first, so each cut falls inside a character.
     const rationale = "a" ++ text_utils.repeat("\xc3\xa9", max_rationale_len);
@@ -475,8 +479,8 @@ test "long values are cut on a UTF-8 boundary and keep their full size" {
 }
 
 test "a cut call ID keeps its first bytes, its length, and a key of the whole ID" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     const id_a = "call_" ++ text_utils.repeat("x", 123) ++ "A1";
     const id_b = "call_" ++ text_utils.repeat("x", 123) ++ "B2";
@@ -510,14 +514,14 @@ test "a review keeps no part of a secret the action or rationale cut splits" {
 
     var shift: usize = 0;
     while (shift < token.len) : (shift += 1) {
-        reset();
+        resetForTest();
         const action = fillCutValue(&value_buf, token, max_action_len - token.len + shift);
         record(.{ .outcome = .caution, .call_id = "c", .tool_name = "shell", .action = action, .at_ms = 1 });
         try testing.expectEqual(@as(usize, 1), snapshotRecent(out));
         try testing.expectEqual(@as(u32, @intCast(action.len)), out[0].action_total_bytes);
         try testing.expect(std.mem.find(u8, try text_utils.maskSecrets(arena, out[0].action()), "AAAAAA") == null);
 
-        reset();
+        resetForTest();
         const rationale = fillCutValue(&value_buf, token, max_rationale_len - token.len + shift);
         record(.{ .outcome = .caution, .call_id = "c", .tool_name = "shell", .rationale = rationale, .at_ms = 1 });
         try testing.expectEqual(@as(usize, 1), snapshotRecent(out));
@@ -539,12 +543,12 @@ fn fillCutValue(value_buf: []u8, planted: []const u8, planted_start: usize) []co
 }
 
 test "a reset clears both rings and the counts" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     recordForTest(0, .caution);
     recordForTest(1, .clear);
-    reset();
+    resetForTest();
     const snapshots = try snapshotsForTest();
     defer freeForTest(snapshots);
     try testing.expectEqual(@as(usize, 0), snapshots.recent.len);
@@ -553,8 +557,8 @@ test "a reset clears both rings and the counts" {
 }
 
 test "both review rings match a reference list on seeded random sequences" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var reference: std.ArrayList(struct { id: usize, outcome: Outcome }) = .empty;
     defer reference.deinit(testing.allocator);
@@ -569,14 +573,14 @@ test "both review rings match a reference list on seeded random sequences" {
     while (seed < 64) : (seed += 1) {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
-        reset();
+        resetForTest();
         reference.clearRetainingCapacity();
         var next_id: usize = 0;
         const steps = random.uintAtMost(u32, 300);
         var step: u32 = 0;
         while (step < steps) : (step += 1) {
             if (random.uintLessThan(u8, 100) == 0) {
-                reset();
+                resetForTest();
                 reference.clearRetainingCapacity();
                 continue;
             }
@@ -624,8 +628,8 @@ test "both review rings match a reference list on seeded random sequences" {
 }
 
 test "reviews recorded from many threads stay bounded, whole, and counted" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     const thread_count = 16;
     const per_thread = 10_000;
@@ -714,8 +718,8 @@ fn reviewIsWhole(review: *const Review) bool {
 }
 
 test "a review keeps its sends in order, up to the limit" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var sends: [max_attempts + 2]Attempt = undefined;
     for (&sends, 0..) |*send, index| send.* = .{

@@ -21,7 +21,7 @@ const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Environment = struct {
+const Environment = struct {
     term: ?[]const u8 = null,
     term_program: ?[]const u8 = null,
     kitty_window_id: ?[]const u8 = null,
@@ -53,7 +53,7 @@ pub fn supported() bool {
 /// `supported` for the given environment values. It names the terminals
 /// known to draw placeholder cells and fails closed for every other, since a
 /// terminal that does not would show the rows as blank or unknown characters.
-pub fn supportedFor(env: Environment) bool {
+fn supportedFor(env: Environment) bool {
     if (env.term) |term| {
         if (std.mem.eql(u8, term, "dumb")) return false;
         if (std.mem.startsWith(u8, term, "tmux") or std.mem.startsWith(u8, term, "screen")) return false;
@@ -104,7 +104,7 @@ const cell_width_px: u32 = 10;
 /// length a file has, in base64.
 pub const max_transmit_bytes = 96 + (std.Io.Dir.max_path_bytes + 2) / 3 * 4;
 /// The most images a screen keeps for the terminal: as many as have a file
-/// (R3.7). The oldest goes first; its rows stay in the transcript, and the
+/// (RULES D8). The oldest goes first; its rows stay in the transcript, and the
 /// terminal draws them for as long as it keeps the image.
 const max_screen_images: usize = tool_image_display.max_images;
 

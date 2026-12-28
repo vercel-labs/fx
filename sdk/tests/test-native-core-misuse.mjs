@@ -243,7 +243,11 @@ try {
   assert.equal(addon.startCoreFetchResponse(lifecycleCore, firstHandle, 200), 1);
   assert.equal(addon.pushCoreFetchResponse(lifecycleCore, firstHandle, Buffer.alloc(8 * 1024 * 1024 + 1)), 2);
   assert.equal(addon.pushCoreFetchResponse(lifecycleCore, firstHandle, responseBytes("first")), 1);
-  assert.equal(addon.finishCoreFetch(lifecycleCore, firstHandle), 1);
+  // The worker parses the finish/[DONE] events and closes the fetch handle on
+  // its own thread, so a trailing finishCoreFetch can either apply (1) or see
+  // the handle already closed (0), as sdk/node.js allows.
+  const firstFinish = addon.finishCoreFetch(lifecycleCore, firstHandle);
+  assert.ok(firstFinish === 0 || firstFinish === 1, `unexpected finishCoreFetch result: ${firstFinish}`);
   assert.equal((await Promise.race([waitForResponse(firstPrompt), timeout("first prompt result")])).result.stopReason, "end_turn");
   assert.equal(addon.coreFetchActive(lifecycleCore, firstHandle), false);
   assert.equal(addon.coreFetchDisposition(lifecycleCore, firstHandle), 2, "logical consumption must survive the normal fetch close");
@@ -273,8 +277,12 @@ try {
   assert.equal(addon.coreFetchActive(lifecycleCore, secondHandle), true, "a rejected start must not mutate the active handle");
   assert.equal(addon.startCoreFetchResponseWithRetryAfter(lifecycleCore, secondHandle, 200, -1), 1);
   assert.equal(addon.pushCoreFetchResponse(lifecycleCore, secondHandle, responseBytes("second")), 1);
-  assert.equal(addon.finishCoreFetch(lifecycleCore, secondHandle), 1);
+  // Wait for the turn response first so the worker has closed the handle on
+  // finish/[DONE], then verify a trailing finishCoreFetch reports stale (0)
+  // and leaves logical consumption intact.
   assert.equal((await Promise.race([waitForResponse(secondPrompt), timeout("second prompt result")])).result.stopReason, "end_turn");
+  assert.equal(addon.coreFetchActive(lifecycleCore, secondHandle), false);
+  assert.equal(addon.finishCoreFetch(lifecycleCore, secondHandle), 0);
   assert.equal(addon.coreFetchDisposition(lifecycleCore, firstHandle), 0, "new consumption replaces only the previous consumed identity");
   assert.equal(addon.coreFetchDisposition(lifecycleCore, secondHandle), 2);
   assert.equal(addon.coreFetchDisposition(lifecycleCore, secondHandle + 1), 0);

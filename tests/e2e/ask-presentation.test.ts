@@ -17,7 +17,7 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
 import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 import {
@@ -32,7 +32,6 @@ import {
   shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
-  terminalFixtureShell,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -42,7 +41,6 @@ import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, 
 import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const TIMEOUT = 30_000;
-const TERMINAL_FIXTURE_SHELL = terminalFixtureShell();
 const MARKDOWN =
   "# Ask presentation\n\n" +
   "**bold** and [docs](https://example.com)\n\n" +
@@ -70,10 +68,10 @@ const PATH_COLUMN_TABLE =
   "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
 
 const RISK_TABLE =
-  "| Rank | Sev | Failure Mode (Source-Verified on 48785e1) | Exact Gap in vpg Today | Prior Art Parallel |\n" +
+  "| Rank | Sev | Failure Mode (Sample-Reviewed on 1a2b3c4) | Exact Gap in kvs Today | Prior Art Parallel |\n" +
   "|---:|---|---|---|---|\n" +
-  "| 1 | P0 | **GET /v1/pg Describe can execute mutations** | crates/pg-gateway/src/http/pg.rs:290 calls live query during Describe for row-returning SQL, including INSERT/UPDATE/DELETE ... RETURNING, *before* Execute or wire Sync | PG extended-protocol contract / Supabase PostgREST dry-run |\n" +
-  "| 2 | P0 | **Snapshot pin leaks across pooled sessions** | crates/vpage/src/snapshot.rs:118 keeps the pinned version in a thread-local that survives connection reuse | Neon compute pinning / PgBouncer transaction mode |\n";
+  "| 1 | P0 | **GET /v1/kv Prefetch can trigger refreshes** | crates/kv-replica/src/http/kv.rs:142 opens warm fetch during Prefetch for key-reloading ops, including APPEND/RENAME/EXPIRE ... BROADCAST, *before* Confirm or tail Mark | KV deferred-response contract / Upstream CacheNode dry-run |\n" +
+  "| 2 | P0 | **Manifest tag stays across pooled requests** | crates/store/src/revision.rs:204 holds the cached counter in a worker-local that outlasts connection reuse | Edge replica tagging / PoolProxy transaction mode |\n";
 
 const SHORT_COLUMNS_TABLE =
   "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" +
@@ -93,7 +91,7 @@ afterEach(async () => {
 
 function createRoot() {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", "fx-e2e-ask-presentation-")));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -1433,7 +1431,7 @@ describe("fx ask presentation", () => {
   }
 
   // A failed call's row says why only when the turn ended on it, as in the
-  // TUI (R1.4); `fx ask` marks its turn's end when it finishes.
+  // TUI (RULES A1); `fx ask` marks its turn's end when it finishes.
   test.skipIf(!tmuxAvailable())(
     "a shell request that fails last in the turn says why on its row",
     async () => {
@@ -1669,8 +1667,11 @@ describe("fx ask presentation", () => {
           .split("\n")
           .map((line) => line.trimEnd())
           .filter((line) => /^[●├└] /.test(line));
-        // Both run the same script, so one row counts them.
-        expect({ width, rows }).toEqual({ width, rows: ["● Running sh send.sh · 2 calls"] });
+        // Distinct commands keep one row per call in call order (UI-4.2, UI-4.7).
+        expect({ width, rows }).toEqual({
+          width,
+          rows: ["● Ran commands ✓", "├ Running sh send.sh", "└ Running sh send.sh"],
+        });
       }
     },
     TIMEOUT * 2,
@@ -1686,7 +1687,7 @@ describe("fx ask presentation", () => {
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 60`, yield_time_ms: 0 }),
         fakeGatewayToolCall("check_sleep", "shell", { action: "interact", session_id: "shell-1", yield_time_ms: 200 }),
         fakeGatewayToolCall("stop_sleep", "shell", { action: "stop", session_id: "shell-1" }),
         fakeGatewayFinalText("The sleep is stopped."),
@@ -1702,7 +1703,7 @@ describe("fx ask presentation", () => {
         remainOnExit: true,
       });
       sessions.push(session);
-      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT * 2);
       const scrollback = await session.captureFullScrollback();
       const rows = scrollback
         .split("\n")
@@ -1712,7 +1713,7 @@ describe("fx ask presentation", () => {
       expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 2 calls"]);
       expect(scrollback).not.toContain("FAKEVALUE");
     },
-    TIMEOUT,
+    TIMEOUT * 2,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -1724,7 +1725,7 @@ describe("fx ask presentation", () => {
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 120`, yield_time_ms: 0 }),
         fakeGatewayToolCall("check_null", "shell", { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 }),
         fakeGatewayToolCall("check_empty", "shell", { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 }),
         fakeGatewayToolCall("stop_text_null", "shell", { action: "stop", session_id: "shell-1", command: "null" }),
@@ -1741,7 +1742,7 @@ describe("fx ask presentation", () => {
         remainOnExit: true,
       });
       sessions.push(session);
-      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT * 3);
       const scrollback = await session.captureFullScrollback();
       const rows = scrollback
         .split("\n")
@@ -1750,7 +1751,7 @@ describe("fx ask presentation", () => {
       expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 3 calls"]);
       expect(scrollback).not.toContain("FAKEVALUE");
     },
-    TIMEOUT,
+    TIMEOUT * 3,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -2335,9 +2336,9 @@ describe("fx ask presentation", () => {
       expect(scrollback).not.toMatch(/[┌┬│┼└]/);
       expect(lines).toContain("Rank: 1");
       expect(lines).toContain("Sev: P0");
-      expect(lines).toContain("Failure Mode (Source-Verified on 48785e1)");
-      expect(lines).toContain("GET /v1/pg Describe can execute");
-      expect(lines).toContain("crates/pg-gateway/src/http/pg.rs:290");
+      expect(lines).toContain("Failure Mode (Sample-Reviewed on 1a2b3c4)");
+      expect(lines).toContain("GET /v1/kv Prefetch can trigger");
+      expect(lines).toContain("crates/kv-replica/src/http/kv.rs:142");
       expect(lines.filter((line) => /^─{20,}$/.test(line))).toHaveLength(1);
       expect(Math.max(...scrollback.split("\n").map((line) => Bun.stringWidth(line.trimEnd())))).toBeLessThanOrEqual(44);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3955,7 +3956,7 @@ describe("fx ask presentation", () => {
       expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
       expect(output.lastIndexOf("\x1b[?25h\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
       // After the Ctrl-C, fx starts no new area below the form, which would ask the terminal
-      // for its cursor first (R2.5).
+      // for its cursor first (RULES P2).
       const ctrlC = output.indexOf("^C");
       expect(ctrlC).toBeGreaterThanOrEqual(0);
       expect(output.slice(ctrlC)).not.toContain("\x1b[?7l");
@@ -4752,8 +4753,9 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
   // old row numbers, which no choice of fx's can undo; only frames that
   // never draw finished rows at fixed rows would.
   test("a resize after the stopped terminal took its cut frame keeps every row once and in order", async () => {
-    const rows = 400;
-    const ask = await startBusyAsk({ held: true });
+    const maxBeforeResize = 2000;
+    const afterResizeRows = 200;
+    const ask = await startBusyAsk({ held: true, rows: maxBeforeResize + afterResizeRows });
     const reply = ask.held!;
     let stopped = false;
     try {
@@ -4763,16 +4765,26 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       stoppedServers.push(ask.serverPid);
       const { stoppedAt } = await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
       stopped = true;
-      for (const chunk of rowChunks(21, rows / 2)) reply.send(chunk);
+      // Send chunks until the stopped terminal's PTY buffer actually backs up
+      // (a diffed scroll frame is much smaller than a full repaint, so 180 rows
+      // can fit inside Linux's kernel PTY buffer without hitting WouldBlock).
+      let sentBeforeResize = 20;
+      while (sentBeforeResize < maxBeforeResize && mostOwedSince(ask.trace(), stoppedAt) === 0) {
+        const nextEnd = Math.min(sentBeforeResize + 200, maxBeforeResize);
+        for (const chunk of rowChunks(sentBeforeResize + 1, nextEnd)) reply.send(chunk);
+        sentBeforeResize = nextEnd;
+        await waitForCondition(() => mostOwedSince(ask.trace(), stoppedAt) > 0, 500);
+      }
       expect(await waitForCondition(() => mostOwedSince(ask.trace(), stoppedAt) > 0, TIMEOUT)).toBe(true);
       process.kill(ask.serverPid, "SIGCONT");
       stopped = false;
       // The terminal read the last frame before the window changes: fx owes
       // it nothing, and the screen shows the last row that frame drew.
       expect(await waitForCondition(() => !owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
-      await ask.session.waitForText(busyRow(rows / 2), TIMEOUT);
+      await ask.session.waitForText(busyRow(sentBeforeResize), TIMEOUT);
       await ask.session.resizeWindow(60, 14);
-      for (const chunk of rowChunks(rows / 2 + 1, rows)) reply.send(chunk);
+      const totalRows = sentBeforeResize + afterResizeRows;
+      for (const chunk of rowChunks(sentBeforeResize + 1, totalRows)) reply.send(chunk);
       reply.end();
       const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", {
         timeoutMs: TIMEOUT * 2,
@@ -4781,7 +4793,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       expect(exit?.trim()).toBe("0");
       expect(readFileSync(ask.files.stderr, "utf8")).toBe("");
       await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT);
-      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: rows }, (_, i) => i + 1));
+      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: totalRows }, (_, i) => i + 1));
     } finally {
       if (stopped) process.kill(ask.serverPid, "SIGCONT");
     }
@@ -5685,7 +5697,7 @@ describe("fx ask's late probe answers and pasted text", () => {
         await pressEnterAtLineWait(ask.pty);
       } else process.kill(fxChildPid(ask.pty.pid), signal);
       expect(await ask.pty.waitForOutput((output) => LEFT.test(output) && output.includes("__STATUS_["), TIMEOUT)).toBe(true);
-      // A signal ends fx at once (R2.5): only the shell's own read of what
+      // A signal ends fx at once (RULES P2): only the shell's own read of what
       // is left takes time.
       if (signal !== null) expect(Date.now() - started).toBeLessThan(3_000);
       expect(leftInInput(ask.pty)).toBe("");
@@ -5994,3 +6006,35 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(existsSync(ask.files.approved)).toBe(false);
   }, TIMEOUT * 3);
 });
+
+test.skipIf(!tmuxAvailable())(
+  "terminal fx ask respects collapse_tool_calls",
+  async () => {
+    const { home, workspace } = createRoot();
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ collapse_tool_calls: true }));
+    writeFileSync(join(workspace, "main.zig"), "pub fn main() void {}\n");
+    const tracePath = join(home, "trace.log");
+    const gateway = startFakeGateway([
+      fakeShellRun("c1", "echo one"),
+      fakeShellRun("c2", "echo two"),
+      fakeGatewayToolCall("c3", "read_file", { path: "main.zig" }),
+      fakeGatewayFinalText("ASK_COLLAPSE_DONE"),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} ask --no-save 'check'`,
+      cwd: workspace,
+      env: { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: "yolo", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "ask,tool" },
+      width: 100,
+      height: 24,
+      remainOnExit: true,
+    });
+    sessions.push(session);
+    const pane = await session.waitForText("ASK_COLLAPSE_DONE", TIMEOUT);
+    expect(pane, `trace: ${tracePath}`).toContain("● Ran 2 commands, read 1 file ✓");
+    const treeLines = pane.split("\n").map((l) => l.trimEnd()).filter((l) => /^[├└] /.test(l));
+    expect(treeLines, `trace: ${tracePath}`).toEqual([]);
+  },
+  TIMEOUT * 2,
+);

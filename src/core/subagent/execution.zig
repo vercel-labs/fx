@@ -13,6 +13,7 @@ const domain = @import("domain.zig");
 const live_metrics = @import("live_metrics.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const session = @import("../session/session.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
@@ -24,6 +25,9 @@ const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Test builds: set right after `markNoted` runs for an approval request.
+var test_approval_noted = std.atomic.Value(?*std.Io.Event).init(null);
 
 /// What a child reads when its approval request could not be announced.
 const unannounced_approval_feedback = "fx could not tell your parent about this request, so it was refused.";
@@ -110,7 +114,7 @@ pub fn resolveLiveToolActionFor(
 test "a hosted run's turn context leaves saving to the child's own agent" {
     var turn = TurnContext.initHosted(std.testing.allocator, 8);
     defer turn.deinit();
-    try std.testing.expect(turn.isHosted());
+    try std.testing.expect(turn.child == null);
     try turn.beginTurn();
     try std.testing.expectError(error.ChildCapabilityUnavailable, turn.childCapability());
     const saved: types.HistoryTurn = .{ .assistant = .{
@@ -383,9 +387,9 @@ pub const TurnContext = struct {
     /// This work's turn id in `turn_marks`: each work of the slot takes the
     /// next (`Owner.markNext`).
     host_turn: u64 = 0,
-    /// This child's event queue, which only the main loop drains.
-    /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
+    /// True when this turn completed after at least one automatic retry.
+    recovered_from_retry: bool = false,
     committed: bool = false,
     /// Where the child's workspace captures go while
     /// `experimental.workspace_capture` is on; null when it is off. A hosted
@@ -465,11 +469,6 @@ pub const TurnContext = struct {
         self.turn_capture.reach(context, dir, tool_name, &self.capture_lock);
     }
 
-    /// True when the child's own agent holds the session.
-    pub fn isHosted(self: *const TurnContext) bool {
-        return self.child == null;
-    }
-
     /// Whether a hosted turn may begin now (`begin_fn`). True when nothing asks.
     pub fn hostedTurnBegins(self: *TurnContext) bool {
         const begin = self.begin_fn orelse return true;
@@ -534,14 +533,7 @@ pub const TurnContext = struct {
         return self.hosted_worker orelse &self.worker;
     }
 
-    pub fn appendLiveText(_: *TurnContext, _: []const u8) void {}
-
-    pub fn appendLiveEvent(
-        _: *TurnContext,
-        _: worker_runtime.WorkerEvent,
-    ) void {}
-
-    pub fn resolveLiveAuthority(
+    fn resolveLiveAuthority(
         self: *TurnContext,
         alloc: Allocator,
     ) authority_mod.Error!authority_mod.Snapshot {
@@ -563,10 +555,6 @@ pub const TurnContext = struct {
         const self: *TurnContext = @ptrCast(@alignCast(raw));
         const resolver = self.live_authority orelse return error.HostAuthorityUnavailable;
         return livePermissionModeFor(resolver, self.child_id orelse return error.ChildNotAttached, null, alloc);
-    }
-
-    pub fn toolActivityRecorder(self: *TurnContext) runtime_deps.ToolActivityRecorder {
-        return .{ .context = self, .record_fn = recordToolActivity };
     }
 
     /// The parent answers, and its approval only runs the exact call through
@@ -606,7 +594,7 @@ pub const TurnContext = struct {
         ) catch |err| switch (err) {
             // A request whose note went nowhere, or that fx could not hold for
             // an answer, is refused at once with the reason the subagent reads
-            // (RULES.md R4.2): waiting would be for ever.
+            // (RULES.md S1): waiting would be for ever.
             error.PermissionRegistrationFailed, error.PermissionCapacityExceeded => return permission_request.OwnedPermissionResponse.init(
                 alloc,
                 .deny,
@@ -650,7 +638,7 @@ pub const TurnContext = struct {
             // The request is registered first, so the parent's answer finds it.
             // Only a posted note counts as noted (`ParentApproval.tla` `Note`),
             // and a note that could not be posted refuses the request at once
-            // (RULES.md R4.2), so the subagent never waits on a note nobody got.
+            // (RULES.md S1), so the subagent never waits on a note nobody got.
             if (self.turn.approval_note_fn) |note| {
                 const child_id = self.turn.child_id orelse return;
                 const context = self.turn.approval_note_context orelse return;
@@ -663,7 +651,12 @@ pub const TurnContext = struct {
                     if (self.turn.approval_registry) |registry| registry.withdraw(&self.stable_id);
                     return error.PermissionRegistrationFailed;
                 }
-                if (self.turn.approval_registry) |registry| registry.markNoted(&self.stable_id);
+                if (self.turn.approval_registry) |registry| {
+                    registry.markNoted(&self.stable_id);
+                    if (comptime builtin.is_test) {
+                        if (test_approval_noted.load(.acquire)) |event| event.set(io_mod.getIo());
+                    }
+                }
             }
         }
     };
@@ -689,13 +682,6 @@ pub const TurnContext = struct {
             target_kind,
         );
     }
-
-    fn recordToolActivity(
-        _: *anyopaque,
-        _: []const u8,
-        _: []const u8,
-        _: runtime_deps.ToolActivityPhase,
-    ) !void {}
 
     pub fn registerApproval(
         self: *TurnContext,
@@ -1339,20 +1325,15 @@ test "a request is not counted as noted while its note is being posted" {
     // An answer is accepted only while the worker runs a turn.
     _ = turn.worker.beginDirectProcessing(1);
     defer turn.worker.finishProcessing();
+    var noted: std.Io.Event = .unset;
+    test_approval_noted.store(&noted, .release);
+    defer test_approval_noted.store(null, .release);
     var response: ?permission_request.OwnedPermissionResponse = null;
     var done: std.Io.Event = .unset;
     const thread = try std.Thread.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
 
     // Once the note returned, its mark is visible to the fallback.
-    var marked_seen = false;
-    var attempts: usize = 0;
-    while (attempts < 500) : (attempts += 1) {
-        if (approvals.allPendingNoted(parent.parent.id())) {
-            marked_seen = true;
-            break;
-        }
-        io_mod.sleep(10 * std.time.ns_per_ms);
-    }
+    const marked_seen = testing_event.setInTime(&noted) and approvals.allPendingNoted(parent.parent.id());
     var pending = (try approvals.firstPendingForChild(alloc, "child-1")) orelse {
         thread.join();
         return error.TestUnexpectedResult;

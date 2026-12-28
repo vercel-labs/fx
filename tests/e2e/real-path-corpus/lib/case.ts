@@ -55,5 +55,5 @@ export const SHARED_FILES = [
   "src/core/workspace/record_tape.zig",
   "build.zig",
   "build.zig.zon",
-  ".github/workflows/real-path-corpus.yml",
+  ".github/workflows/pr.yml",
 ];

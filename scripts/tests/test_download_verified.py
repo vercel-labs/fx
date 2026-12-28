@@ -26,7 +26,7 @@ SCRIPT = REPO_ROOT / "scripts" / "download-verified.sh"
 TLA_SCRIPT = REPO_ROOT / "scripts" / "download-tla2tools.sh"
 # Every CI step that fetches tla2tools.jar calls scripts/download-tla2tools.sh.
 # A new model check job adds one; change this number with it.
-TLA_DOWNLOAD_SITES = 20
+TLA_DOWNLOAD_SITES = 59
 # A call of the script with its output, not its name in the Shellcheck list.
 TLA_CALL = re.compile(r"scripts/download-tla2tools\.sh[ \t]+\S")
 # The pin, read from the script, so this file holds no copy of it.
@@ -48,7 +48,7 @@ TLA_PIN_READERS = {
     "tests/tla/sdk/check.sh",
     "tests/tla/session_manager/check.sh",
 }
-BENCH = REPO_ROOT / ".github" / "workflows" / "bench.yml"
+BENCH = REPO_ROOT / ".github" / "workflows" / "pr.yml"
 SETUP_PGSO = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
 URL = "https://example.com/tool.deb"
 PAYLOAD = b"pinned payload\n"
@@ -306,7 +306,7 @@ class TlaToolsDownloadTests(unittest.TestCase):
         texts = tracked_texts()
         # The read covers the repository, so it cannot pass on none.
         self.assertIn("scripts/download-tla2tools.sh", texts)
-        self.assertIn(".github/workflows/ci.yml", texts)
+        self.assertIn(".github/workflows/pr.yml", texts)
         self.assertEqual([], tla_pin_problems(texts))
 
     def test_a_call_in_an_action_or_a_yaml_workflow_counts(self) -> None:
@@ -346,7 +346,7 @@ class TlaToolsDownloadTests(unittest.TestCase):
 
     def test_a_removed_caller_fails(self) -> None:
         texts = tracked_texts()
-        ci = ".github/workflows/ci.yml"
+        ci = ".github/workflows/pr.yml"
         call = 'scripts/download-tla2tools.sh "$jar"'
         self.assertIn(call, texts[ci])
         for removed, replacement in ((1, "true"), (2, "true"), (1, "")):

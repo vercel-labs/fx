@@ -1,6 +1,6 @@
 //! Multi-account saved login store for Google AI Ultra plan OAuth + DPoP.
 //!
-//! Why `subscription_session.Store` is not used directly (`RULES.md` R6.5):
+//! Why `subscription_session.Store` is not used directly (`RULES.md` A7):
 //! `subscription_session.Store` hardcodes a single-account profile-file JSON
 //! schema and millisecond deadlines, whereas Google plan logins store a
 //! multi-account map keyed by `sub` with DPoP keys and nonces, use second
@@ -10,9 +10,9 @@
 //! `subscription_session.openExistingPrivateFxDir`.
 //!
 //! Concurrency follows Design A (`tests/tla/gemini_auth/GeminiDpopRefresh.tla`):
-//! `beginMutation` takes `google-auth.lock` and reads the saved record inside
+//! `beginCancellableMutation` takes `google-auth.lock` and reads the saved record inside
 //! the lock; writes write tokens, DPoP key, and nonce in one atomic write; and
-//! `signOutOnDevice` takes the same lock.
+//! `google_oauth.signOutOnDevice` takes the same lock.
 
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
@@ -47,7 +47,7 @@ const max_scopes_per_account: usize = 32;
 const mutation_step_ms: i64 = @max(native_keychain.keychain_call_ms, oauth_transport.default_request_timeout_ms);
 const mutation_lock_wait_ms: i64 = mutation_step_ms + leased_lock.slack_ms;
 
-pub const DeleteOutcome = subscription_session.DeleteOutcome;
+const DeleteOutcome = subscription_session.DeleteOutcome;
 
 pub const ParseError = error{
     InvalidGoogleSession,
@@ -124,7 +124,7 @@ pub const Account = struct {
     }
 
     /// The caller owns the returned `Account` and frees it with `deinit`.
-    pub fn clone(self: Account, alloc: Allocator) Allocator.Error!Account {
+    fn clone(self: Account, alloc: Allocator) Allocator.Error!Account {
         return init(alloc, self.asInput());
     }
 
@@ -204,7 +204,7 @@ pub const Record = struct {
     }
 
     /// Moves the active account out of `self`; caller owns it and calls `deinit`.
-    pub fn takeActiveAccount(self: *Record, alloc: Allocator) ?Account {
+    fn takeActiveAccount(self: *Record, alloc: Allocator) ?Account {
         const sub = self.active_account_sub orelse return null;
         const index = self.findIndex(sub) orelse return null;
         const account = self.accounts.orderedRemove(index);
@@ -318,14 +318,6 @@ fn nativeKeychainStore(_: ?*anyopaque, value: []const u8) KeychainError!void {
 
 fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) KeychainError!bool {
     return native_keychain.deleteGoogleSession(alloc);
-}
-
-fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) StorageBackend {
-    return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
-}
-
-pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
 }
 
 /// Whether Google logins are kept in the macOS Keychain rather than the profile file.
@@ -466,10 +458,15 @@ pub const Mutation = struct {
 /// Caller owns the returned `Record` and frees it with `deinit`.
 pub fn load(alloc: Allocator) !?Record {
     if (comptime host_target.is_wasm) return null;
-    return switch (storageBackend()) {
-        .macos_keychain => loadKeychain(alloc, keychainBackend()),
-        .profile_file => loadProfileFile(alloc),
-    };
+    switch (storageBackend()) {
+        .macos_keychain => {
+            // Skip only a definitive `.missing` so absent Keychain items do not
+            // spawn `osascript`; `.unavailable` still falls through to surface errors.
+            if ((keychainPresence() catch .unavailable) == .missing) return null;
+            return loadKeychain(alloc, keychainBackend());
+        },
+        .profile_file => return loadProfileFile(alloc),
+    }
 }
 
 fn loadProfileFile(alloc: Allocator) !?Record {
@@ -525,16 +522,9 @@ fn openPrivateFxDir(create: bool) !?io_mod.VerifiedDir {
 
 /// Acquires `google-auth.lock`, reads the saved record inside the lock
 /// (`tests/tla/gemini_auth/GeminiDpopRefresh.tla`), and returns a `Mutation`
-/// holding both. Caller frees with `deinit`.
-pub fn beginMutation(alloc: Allocator) !Mutation {
-    if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
-    const fx_dir = (try openPrivateFxDir(true)).?;
-    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), keychainBackend());
-}
-
-/// Like `beginMutation`, except the wait for `google-auth.lock` ends with
-/// `error.Cancelled` once `cancel_flag` is set, so a cancelled sign-in does not
-/// wait out another fx's hold (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
+/// holding both. Caller frees with `deinit`. The wait for `google-auth.lock`
+/// ends with `error.Cancelled` once `cancel_flag` is set, so a cancelled sign-in
+/// does not wait out another fx's hold (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
 /// CancelStopsLockWait).
 pub fn beginCancellableMutation(alloc: Allocator, cancel_flag: *const std.atomic.Value(bool)) !Mutation {
     if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
@@ -549,28 +539,17 @@ fn tryLockUnlessCancelled(ctx: ?*anyopaque, file: std.Io.File) anyerror!bool {
     return file.tryLock(io_mod.getIo(), .exclusive);
 }
 
-/// Like `beginMutation`, except on profile-file storage it returns null without
-/// creating `~/.fx` when the profile folder does not exist yet.
+/// Like `beginCancellableMutation`, except it returns null without creating the profile
+/// folder when `~/.fx` does not exist yet on profile-file storage, or when the
+/// macOS Keychain item is absent.
 pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     if (comptime host_target.is_wasm) return null;
     const backend = storageBackend();
+    // Skip only a definitive `.missing` so absent Keychain items do not create
+    // `~/.fx`, take the lock, or spawn `osascript`; `.unavailable` falls through.
+    if (backend == .macos_keychain and (keychainPresence() catch .unavailable) == .missing) return null;
     const fx_dir = (try openPrivateFxDir(backend == .macos_keychain)) orelse return null;
     return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, keychainBackend());
-}
-
-/// Removes `sub` from the saved Google accounts under `google-auth.lock`,
-/// deleting the entire store item or file when no account remains.
-pub fn signOutOnDevice(alloc: Allocator, sub: []const u8) !bool {
-    var mutation = (try beginExistingMutation(alloc)) orelse return false;
-    defer mutation.deinit(alloc);
-    const record = &(mutation.record orelse return false);
-    if (!(try record.removeAccount(alloc, sub))) return false;
-    if (record.accounts.items.len == 0) {
-        _ = try mutation.delete(alloc);
-        return true;
-    }
-    try mutation.save(alloc, record.*);
-    return true;
 }
 
 fn lockMutation(
@@ -764,12 +743,12 @@ const JsonRecord = struct {
 
 /// Parses a versioned Google session JSON record (`bytes`). Caller owns the
 /// returned `Record` and frees it with `deinit`.
-pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
+fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     if (bytes.len == 0) return error.InvalidGoogleSession;
     if (bytes.len > max_record_bytes) return error.GoogleSessionTooLarge;
 
     // The parse decodes the tokens, the DPoP key, and the nonce, so its arena
-    // wipes every block it gives back, also when the parse fails (R4.8).
+    // wipes every block it gives back, also when the parse fails (RULES S3).
     // `Account.init` copies every field the record keeps onto `alloc`.
     var wiping: secret.Wiping = .init(alloc);
     var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -818,7 +797,7 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
 
 /// Serializes `record` to JSON. Caller owns the returned slice and must zero
 /// and free it with `secret.zeroAndFree`.
-pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
+fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
     if (record.schema_version != schema_version) return error.InvalidGoogleSession;
     if (record.accounts.items.len == 0) return error.InvalidGoogleSession;
     if (record.accounts.items.len > max_accounts) return error.GoogleSessionTooManyAccounts;
@@ -1064,7 +1043,8 @@ pub fn testKeychainLoginJsonAlloc(alloc: Allocator, access_token: []const u8) ![
 }
 
 fn seedTestAccounts(alloc: Allocator, inputs: []const AccountInput, active_index: usize) !void {
-    var mutation = try beginMutation(alloc);
+    const never_cancel: std.atomic.Value(bool) = .init(false);
+    var mutation = try beginCancellableMutation(alloc, &never_cancel);
     defer mutation.deinit(alloc);
     try testing.expect(mutation.record == null);
 
@@ -1126,41 +1106,6 @@ test "Google session store round-trips two accounts and reads the active account
     try testing.expectEqualStrings("sub-2", active.subject);
     try testing.expectEqualStrings("ya29.access-2", active.access_token);
     try testing.expect(active.dpop_nonce == null);
-}
-
-test "Google session signOutOnDevice deletes one account and keeps the other, then deletes the file when empty" {
-    const alloc = testing.allocator;
-    const env = try TestEnv.create(alloc);
-    defer env.deinit();
-
-    const key1 = try testDpopKeyAlloc(alloc, 0x31);
-    defer secret.zeroAndFree(alloc, key1);
-    const key2 = try testDpopKeyAlloc(alloc, 0x32);
-    defer secret.zeroAndFree(alloc, key2);
-
-    try seedTestAccounts(alloc, &.{
-        testAccountInput("sub-a", "a@example.com", key1, null),
-        testAccountInput("sub-b", "b@example.com", key2, "n-b"),
-    }, 0);
-
-    try testing.expect(!(try signOutOnDevice(alloc, "missing-sub")));
-    try testing.expect(try signOutOnDevice(alloc, "sub-a"));
-
-    {
-        var loaded = (try load(alloc)) orelse return error.TestUnexpectedMissingGoogleSession;
-        defer loaded.deinit(alloc);
-        try testing.expectEqual(@as(usize, 1), loaded.accounts.items.len);
-        // sub-a was active: no account is active until the person picks one.
-        try testing.expectEqual(@as(?[]u8, null), loaded.active_account_sub);
-        try testing.expect(loaded.findAccount("sub-b") != null);
-        try testing.expect(loaded.findAccount("sub-a") == null);
-    }
-    try testing.expect((try loadActiveAccount(alloc)) == null);
-
-    try testing.expect(try signOutOnDevice(alloc, "sub-b"));
-    try testing.expect((try load(alloc)) == null);
-    try testing.expectEqual(host.SecretStorePresence.missing, presence());
-    try testing.expectError(error.FileNotFound, env.tmp.dir.statFile(testing.io, ".fx/" ++ auth_file_name, .{}));
 }
 
 test "a Google session record with no active account parses, writes back, and loads no active account" {
@@ -1417,7 +1362,7 @@ test "Google session lock is held during reads and writes and serializes handles
     try kc_mutation.save(alloc, record);
 
     try testing.expect(probe.lock_held_on_calls);
-    // 1 load during beginMutation + 1 store + 1 verify load during save = 3 stamped calls.
+    // 1 load during lockAndReadMutation + 1 store + 1 verify load during save = 3 stamped calls.
     try testing.expectEqual(@as(usize, 3), probe.stamps.items.len);
     try testing.expect(probe.stamps.items[1] > probe.stamps.items[0]);
     try testing.expect(probe.stamps.items[2] > probe.stamps.items[1]);
@@ -1466,13 +1411,14 @@ test "Google session damaged load errors and traces never include secrets" {
     }
 }
 
-test "Google session beginMutation and beginExistingMutation return InvalidGoogleSession on damaged file without double-closing" {
+test "Google session beginCancellableMutation and beginExistingMutation return InvalidGoogleSession on damaged file without double-closing" {
     const alloc = testing.allocator;
     const env = try TestEnv.create(alloc);
     defer env.deinit();
+    const never_cancel: std.atomic.Value(bool) = .init(false);
 
     {
-        var init_mutation = try beginMutation(alloc);
+        var init_mutation = try beginCancellableMutation(alloc, &never_cancel);
         init_mutation.deinit(alloc);
     }
     try env.tmp.dir.writeFile(testing.io, .{
@@ -1482,16 +1428,82 @@ test "Google session beginMutation and beginExistingMutation return InvalidGoogl
     });
 
     try testing.expectError(error.InvalidGoogleSession, beginExistingMutation(alloc));
-    try testing.expectError(error.InvalidGoogleSession, beginMutation(alloc));
+    try testing.expectError(error.InvalidGoogleSession, beginCancellableMutation(alloc, &never_cancel));
 }
 
-test "Google session backend selection uses Keychain on macOS only when enabled" {
-    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, null));
-    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, "0"));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "1"));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "true"));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, null));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, "1"));
+fn expectDirMissing(dir: std.Io.Dir, sub_path: []const u8) !void {
+    if (dir.openDir(testing.io, sub_path, .{})) |opened| {
+        var mutable = opened;
+        mutable.close(testing.io);
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.FileNotFound, err);
+    }
+}
+
+test "Google session load and beginExistingMutation skip missing Keychain item without touching disk" {
+    const alloc = testing.allocator;
+    const env = try TestEnv.create(alloc);
+    defer env.deinit();
+
+    // Profile-file mode returns null when absent and leaves `.fx` uncreated.
+    try testing.expectEqual(StorageBackend.profile_file, storageBackend());
+    try testing.expectEqual(host.SecretStorePresence.missing, presence());
+    try testing.expect((try load(alloc)) == null);
+    try testing.expect((try beginExistingMutation(alloc)) == null);
+    try expectDirMissing(env.tmp.dir, ".fx");
+
+    var fake: FakeGoogleKeychain = .{ .alloc = alloc };
+    defer fake.deinit();
+    fake.install();
+    defer FakeGoogleKeychain.uninstall();
+
+    // Missing Keychain item with absent `.fx`: skip load and do not create `.fx`.
+    try testing.expectEqual(host.SecretStorePresence.missing, presence());
+    try testing.expect((try beginExistingMutation(alloc)) == null);
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+    try expectDirMissing(env.tmp.dir, ".fx");
+
+    // Missing Keychain item with existing `.fx`: skip load and do not create `google-auth.lock`.
+    try env.tmp.dir.createDirPath(testing.io, ".fx");
+    try testing.expect((try load(alloc)) == null);
+    try testing.expect((try loadActiveAccount(alloc)) == null);
+    try testing.expect((try beginExistingMutation(alloc)) == null);
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+    try testing.expectError(error.FileNotFound, env.tmp.dir.statFile(testing.io, ".fx/" ++ lock_file_name, .{}));
+
+    // Unavailable presence with `value == null` still falls through and surfaces the error.
+    fake.load_err = error.KeychainReadFailed;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, presence());
+    try testing.expectError(error.KeychainReadFailed, load(alloc));
+    try testing.expectEqual(@as(usize, 1), fake.load_calls);
+    try testing.expectError(error.KeychainReadFailed, beginExistingMutation(alloc));
+    try testing.expectEqual(@as(usize, 2), fake.load_calls);
+
+    // Present Keychain item invokes load in both `load` and `beginExistingMutation`.
+    fake.load_err = null;
+    fake.value = try testKeychainLoginJsonAlloc(alloc, "ya29.present-session");
+    try testing.expectEqual(host.SecretStorePresence.present, presence());
+    {
+        var loaded = (try load(alloc)) orelse return error.TestExpectedSavedRecord;
+        defer loaded.deinit(alloc);
+        try testing.expectEqualStrings("sub-test-kc", loaded.active_account_sub.?);
+    }
+    try testing.expectEqual(@as(usize, 3), fake.load_calls);
+    {
+        var mutation = (try beginExistingMutation(alloc)) orelse return error.TestExpectedSavedMutation;
+        defer mutation.deinit(alloc);
+        try testing.expect(mutation.record != null);
+    }
+    try testing.expectEqual(@as(usize, 4), fake.load_calls);
+
+    // Unavailable presence with `value != null` still falls through and surfaces the error.
+    fake.load_err = error.KeychainReadFailed;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, presence());
+    try testing.expectError(error.KeychainReadFailed, load(alloc));
+    try testing.expectEqual(@as(usize, 5), fake.load_calls);
+    try testing.expectError(error.KeychainReadFailed, beginExistingMutation(alloc));
+    try testing.expectEqual(@as(usize, 6), fake.load_calls);
 }
 
 test "Google session reads each text only from a JSON string" {
@@ -1623,16 +1635,18 @@ const google_session_parse_buffer_bytes = 8192;
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {
     var buffer: [google_session_parse_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
-    const alloc = testing.allocator;
+    try checkRecordRoundTrip(testing.allocator, buffer[0..len]);
+}
 
-    var record = parse(alloc, buffer[0..len]) catch |err| switch (err) {
+fn checkRecordRoundTrip(alloc: Allocator, bytes: []const u8) !void {
+    var record = parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.InvalidGoogleSession, error.GoogleSessionTooLarge, error.GoogleSessionTooManyAccounts => return,
     };
     defer record.deinit(alloc);
 
     try testing.expect(record.accounts.items.len >= 1 and record.accounts.items.len <= max_accounts);
-    try testing.expect(record.activeAccount() != null);
+    try testing.expectEqual(record.active_account_sub != null, record.activeAccount() != null);
 
     const text = try stringify(alloc, record);
     defer secret.zeroAndFree(alloc, text);
@@ -1641,7 +1655,10 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
     var again = try parse(alloc, text);
     defer again.deinit(alloc);
     try testing.expectEqual(record.schema_version, again.schema_version);
-    try testing.expectEqualStrings(record.active_account_sub.?, again.active_account_sub.?);
+    try testing.expectEqual(record.active_account_sub != null, again.active_account_sub != null);
+    if (record.active_account_sub) |want_active| {
+        try testing.expectEqualStrings(want_active, again.active_account_sub.?);
+    }
     try testing.expectEqual(record.accounts.items.len, again.accounts.items.len);
     for (record.accounts.items, again.accounts.items) |want, got| {
         try testing.expectEqualStrings(want.subject, got.subject);
@@ -1658,6 +1675,20 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
         for (want.granted_scopes, got.granted_scopes) |ws, gs| {
             try testing.expectEqualStrings(ws, gs);
         }
+    }
+}
+
+test "a Google session record with no active account round-trips through the fuzz check" {
+    const cases = [_][]const u8{
+        // Omitted active_account_sub (same shape as google_session_parse-b761cce9ef59).
+        "{\"schema_version\":1,\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
+        // Explicit null active_account_sub.
+        "{\"schema_version\":1,\"active_account_sub\":null,\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
+        // Named fallback account with active_account_picked=false.
+        "{\"schema_version\":1,\"active_account_sub\":\"1\",\"active_account_picked\":false,\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
+    };
+    for (cases) |bytes| {
+        try checkRecordRoundTrip(testing.allocator, bytes);
     }
 }
 

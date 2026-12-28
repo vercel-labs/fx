@@ -41,7 +41,7 @@ pub const Column = struct {
     natural: usize = 0,
     /// Width of the widest run between spaces.
     word: usize = 0,
-    /// Width of the widest run that may not break (`longestPiece`).
+    /// Width of the widest run that may not break (`CellWords.longest_piece`).
     piece: usize = 0,
     /// Words in body cells, and how many of them are at least `long_token_cells` wide.
     body_words: usize = 0,
@@ -49,7 +49,7 @@ pub const Column = struct {
 
     /// `cell` starts a new line at each `line_break`. The bytes each step of
     /// its passes over the cell reads, and each line, count as work for
-    /// `checkpoint`, so a pending key stops a huge cell (R2.1).
+    /// `checkpoint`, so a pending key stops a huge cell (RULES H3).
     pub fn addCell(column: *Column, cell: []const u8, is_body: bool, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
         const words = try countedCellWords(cell, checkpoint);
         var lines = std.mem.splitScalar(u8, cell, line_break);
@@ -69,7 +69,7 @@ pub const Column = struct {
 
     /// The narrowest width that keeps every piece up to `whole_word_cells`
     /// whole, and never below `min_column_cells` unless the column is narrower.
-    pub fn need(column: Column) usize {
+    fn need(column: Column) usize {
         const kept = @max(@min(column.piece, whole_word_cells), min_column_cells);
         return @min(kept, column.natural);
     }
@@ -308,16 +308,8 @@ pub fn countedVisibleWidth(text: []const u8, checkpoint: ?*build_checkpoint.Buil
     return scan.width;
 }
 
-/// Measures every word of `text` in one pass, ignoring escapes.
-fn cellWords(text: []const u8) CellWords {
-    return countedCellWords(text, null) catch |err| switch (err) {
-        // With no checkpoint it polls for no input.
-        error.InputPending => unreachable,
-    };
-}
-
-/// `cellWords` that counts the bytes each step reads as work for
-/// `checkpoint`.
+/// Measures every word of `text` in one pass, ignoring escapes, counting the
+/// bytes each step reads as work for `checkpoint`.
 fn countedCellWords(text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) error{InputPending}!CellWords {
     var words: CellWords = .{};
     var word: usize = 0;
@@ -360,11 +352,6 @@ fn countedCellWords(text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckp
     }
     words.addWord(word, piece);
     return words;
-}
-
-/// The widest run of `text` that may not break, in cells (`CellWords.longest_piece`).
-fn longestPiece(text: []const u8) usize {
-    return cellWords(text).longest_piece;
 }
 
 fn testColumn(natural: usize, word: usize) Column {
@@ -488,36 +475,36 @@ test "a borderless gap is at least the gap that /trace splits a row's cells at" 
     try std.testing.expect(borderless_gap_cells >= @import("../../core/shared/text_utils.zig").column_gap_spaces);
 }
 
-test "longestPiece splits at spaces and after path marks, and keeps closing marks with the word" {
-    try std.testing.expectEqual(@as(usize, 8), longestPiece("Failure Mode (Source-Verified on 48785e1)"));
-    try std.testing.expectEqual(@as(usize, 9), longestPiece("crates/pg-gateway/src/http/pg.rs:290"));
-    try std.testing.expectEqual(@as(usize, 7), longestPiece("src/agent/tools/,"));
-    try std.testing.expectEqual(@as(usize, 4), longestPiece("-v -x /usr"));
-    try std.testing.expectEqual(@as(usize, 10), longestPiece("\x1b[1mこんにちは\x1b[22m"));
-    try std.testing.expectEqual(@as(usize, 0), longestPiece("   "));
+test "countedCellWords longest_piece splits at spaces and after path marks, and keeps closing marks with the word" {
+    try std.testing.expectEqual(@as(usize, 8), (try countedCellWords("Failure Mode (Sample-Reviewed on 1a2b3c4)", null)).longest_piece);
+    try std.testing.expectEqual(@as(usize, 9), (try countedCellWords("crates/kv-replica/src/http/kv.rs:142", null)).longest_piece);
+    try std.testing.expectEqual(@as(usize, 7), (try countedCellWords("src/agent/tools/,", null)).longest_piece);
+    try std.testing.expectEqual(@as(usize, 4), (try countedCellWords("-v -x /usr", null)).longest_piece);
+    try std.testing.expectEqual(@as(usize, 10), (try countedCellWords("\x1b[1mこんにちは\x1b[22m", null)).longest_piece);
+    try std.testing.expectEqual(@as(usize, 0), (try countedCellWords("   ", null)).longest_piece);
 }
 
-test "cellWords counts long tokens by display width" {
-    const nineteen = cellWords("aaaaaaaaaaaaaaaaaaa");
+test "countedCellWords counts long tokens by display width" {
+    const nineteen = try countedCellWords("aaaaaaaaaaaaaaaaaaa", null);
     try std.testing.expectEqual(@as(usize, 19), nineteen.longest);
     try std.testing.expectEqual(@as(usize, 0), nineteen.long);
 
-    const twenty = cellWords("aaaaaaaaaaaaaaaaaaaa");
+    const twenty = try countedCellWords("aaaaaaaaaaaaaaaaaaaa", null);
     try std.testing.expectEqual(@as(usize, 20), twenty.longest);
     try std.testing.expectEqual(@as(usize, 1), twenty.count);
     try std.testing.expectEqual(@as(usize, 1), twenty.long);
 
-    const wide = cellWords("表表表表表表表表表表");
+    const wide = try countedCellWords("表表表表表表表表表表", null);
     try std.testing.expectEqual(@as(usize, 20), wide.longest);
     try std.testing.expectEqual(@as(usize, 1), wide.long);
 
-    const zero_width = cellWords("a \u{200B} b");
+    const zero_width = try countedCellWords("a \u{200B} b", null);
     try std.testing.expectEqual(@as(usize, 2), zero_width.count);
     try std.testing.expectEqual(@as(usize, 1), zero_width.longest);
 
-    try std.testing.expectEqual(@as(usize, 2), cellWords("  a  b  ").count);
+    try std.testing.expectEqual(@as(usize, 2), (try countedCellWords("  a  b  ", null)).count);
 
-    const styled = cellWords("\x1b[1m" ++ "aaaaaaaaaaaaaaaaaaaa" ++ "\x1b[0m");
+    const styled = try countedCellWords("\x1b[1m" ++ "aaaaaaaaaaaaaaaaaaaa" ++ "\x1b[0m", null);
     try std.testing.expectEqual(@as(usize, 20), styled.longest);
     try std.testing.expectEqual(@as(usize, 1), styled.long);
 }
@@ -554,7 +541,7 @@ test "leftover cells go to the open prose column, not to a settled token-heavy c
 }
 
 // The pass for a cell's widest line counts each empty line too, so a huge
-// cell of line breaks does not run that pass between two polls (R2.1).
+// cell of line breaks does not run that pass between two polls (RULES H3).
 test "a column counts each line of a cell as it measures the cell's widest line" {
     const Probe = struct {
         polls: usize = 0,
@@ -574,4 +561,25 @@ test "a column counts each line of a cell as it measures the cell's widest line"
     // The pass for the cell's words reads each line break too, and counts it.
     const passes = 2;
     try std.testing.expect(probe.polls >= passes * cell.len / quota);
+}
+
+test "table column measurement matches terminal widths for combining marks, Hangul jamo, and format chars" {
+    const cases = [_]struct { text: []const u8, width: usize }{
+        .{ .text = "か\u{3099}き\u{3099}く\u{3099}け\u{3099}", .width = 8 },
+        .{ .text = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}", .width = 4 },
+        .{ .text = "\u{1100}\u{d7b0}\u{d7cb}\u{a960}\u{d7b0}\u{d7cb}", .width = 4 },
+        .{ .text = "\u{ac00}\u{d7cb}\u{ac00}\u{d7fb}", .width = 4 },
+        .{ .text = "م\u{064e}ر\u{0652}ح\u{064e}ب\u{064b}ا", .width = 5 },
+        .{ .text = "a\u{0600}\u{06dd}\u{0890}\u{08e2}b", .width = 2 },
+        .{ .text = "ש\u{05b8}\u{05c1}לו\u{05b9}ם", .width = 4 },
+        .{ .text = "ผ\u{0e39}\u{0e49}หญ\u{0e34}ง", .width = 4 },
+        .{ .text = "a\u{180e}\u{fff9}\u{fffb}b", .width = 2 },
+        .{ .text = "\u{1f3fb}\u{1f3fc}", .width = 4 },
+        .{ .text = "\u{1f44d}\u{1f3fb}\u{1f44d}\u{1f3fc}", .width = 4 },
+    };
+    for (cases) |case| {
+        var col: Column = .{};
+        try col.addCell(case.text, true, null);
+        try std.testing.expectEqual(case.width, col.natural);
+    }
 }

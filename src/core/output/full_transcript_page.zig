@@ -17,6 +17,7 @@ const Archive = struct {
 };
 
 pub const Request = struct {
+    screen_epoch: u64 = 0,
     content_revision: u64,
     cols: u16,
     anchor: Anchor,
@@ -28,23 +29,6 @@ pub const SourceRange = struct {
 
     pub fn len(self: SourceRange) usize {
         return self.end - self.start;
-    }
-};
-
-/// The page's range when every entry costs one.
-pub fn sourceRange(request: Request, total_entries: usize) SourceRange {
-    return weightedSourceRange(request, UnitCosts{ .total = total_entries });
-}
-
-const UnitCosts = struct {
-    total: usize,
-
-    pub fn len(self: UnitCosts) usize {
-        return self.total;
-    }
-
-    pub fn cost(_: UnitCosts, _: usize) usize {
-        return 1;
     }
 };
 
@@ -116,13 +100,14 @@ fn clampedCost(entries: anytype, index: usize) usize {
 }
 
 pub fn sameRequest(lhs: Request, rhs: Request) bool {
-    return lhs.content_revision == rhs.content_revision and
+    return lhs.screen_epoch == rhs.screen_epoch and
+        lhs.content_revision == rhs.content_revision and
         lhs.cols == rhs.cols and
         std.meta.eql(lhs.anchor, rhs.anchor);
 }
 
 pub fn sameSurface(lhs: Request, rhs: Request) bool {
-    return lhs.cols == rhs.cols and std.meta.eql(lhs.anchor, rhs.anchor);
+    return lhs.screen_epoch == rhs.screen_epoch and lhs.cols == rhs.cols and std.meta.eql(lhs.anchor, rhs.anchor);
 }
 
 pub fn previousAnchor(range: SourceRange) ?Anchor {
@@ -135,33 +120,45 @@ pub fn nextAnchor(range: SourceRange, total_entries: usize) ?Anchor {
     return .{ .entry_index = range.end };
 }
 
+const TestUnitCosts = struct {
+    total: usize,
+
+    pub fn len(self: TestUnitCosts) usize {
+        return self.total;
+    }
+
+    pub fn cost(_: TestUnitCosts, _: usize) usize {
+        return 1;
+    }
+};
+
 test "full transcript page range stays bounded at the tail" {
     const request = Request{
         .content_revision = 41,
         .cols = 80,
         .anchor = .tail,
     };
-    const range = sourceRange(request, 10_000);
+    const range = weightedSourceRange(request, TestUnitCosts{ .total = 10_000 });
 
     try std.testing.expectEqual(@as(usize, 10_000), range.end);
     try std.testing.expectEqual(max_source_entries, range.len());
 }
 
 test "full transcript page range centers an entry without crossing bounds" {
-    const middle = sourceRange(.{
+    const middle = weightedSourceRange(.{
         .content_revision = 42,
         .cols = 120,
         .anchor = .{ .entry_index = 5_000 },
-    }, 10_000);
+    }, TestUnitCosts{ .total = 10_000 });
     try std.testing.expect(middle.start <= 5_000);
     try std.testing.expect(middle.end > 5_000);
     try std.testing.expectEqual(max_source_entries, middle.len());
 
-    const head = sourceRange(.{
+    const head = weightedSourceRange(.{
         .content_revision = 42,
         .cols = 120,
         .anchor = .{ .entry_index = 0 },
-    }, 3);
+    }, TestUnitCosts{ .total = 3 });
     try std.testing.expectEqual(SourceRange{ .start = 0, .end = 3 }, head);
 }
 
@@ -190,7 +187,7 @@ test "a weighted page with unit costs is the count page" {
         for (anchors) |anchor| {
             const request = Request{ .content_revision = 1, .cols = 80, .anchor = anchor };
             const weighted = weightedSourceRange(request, TestCosts{ .costs = ones[0..total] });
-            try std.testing.expectEqual(sourceRange(request, total), weighted);
+            try std.testing.expectEqual(weightedSourceRange(request, TestUnitCosts{ .total = total }), weighted);
         }
     }
 }
@@ -342,12 +339,45 @@ test "an archive page ranges over its own cycle's entries" {
         .cols = 80,
         .anchor = .{ .archive = .{ .back = 2, .entry_index = std.math.maxInt(usize) } },
     };
-    const tail = sourceRange(request, 1000);
+    const tail = weightedSourceRange(request, TestUnitCosts{ .total = 1000 });
     try std.testing.expectEqual(@as(usize, 1000), tail.end);
     try std.testing.expectEqual(max_source_entries, tail.len());
     var middle = request;
     middle.anchor.archive.entry_index = 500;
-    const range = sourceRange(middle, 1000);
+    const range = weightedSourceRange(middle, TestUnitCosts{ .total = 1000 });
     try std.testing.expect(range.start <= 500 and 500 < range.end);
     try std.testing.expect(!sameRequest(request, middle));
+}
+
+test "full transcript screen isolation: screen_epoch mismatch splits sameRequest and sameSurface" {
+    const first = Request{ .screen_epoch = 1, .content_revision = 19, .cols = 80, .anchor = .tail };
+    const other_epoch = Request{ .screen_epoch = 2, .content_revision = 19, .cols = 80, .anchor = .tail };
+    try std.testing.expect(sameRequest(first, first) and sameSurface(first, first));
+    try std.testing.expect(!sameRequest(first, other_epoch) and !sameSurface(first, other_epoch));
+
+    var prng = std.Random.DefaultPrng.init(0x7415_cafe);
+    const rng = prng.random();
+    const randReq = struct {
+        fn next(r: std.Random) Request {
+            const anchor: Anchor = switch (r.uintLessThan(u8, 3)) {
+                0 => .tail,
+                1 => .{ .entry_index = r.uintLessThan(usize, 8) },
+                else => .{ .archive = .{ .back = r.uintLessThan(u32, 4), .entry_index = r.uintLessThan(usize, 8) } },
+            };
+            return .{ .screen_epoch = r.uintLessThan(u64, 4), .content_revision = r.uintLessThan(u64, 4), .cols = 40 + r.uintLessThan(u16, 4), .anchor = anchor };
+        }
+    }.next;
+    for (0..4096) |_| {
+        const a = randReq(rng);
+        const b = randReq(rng);
+        try std.testing.expect(sameRequest(a, a) and sameSurface(a, a));
+        try std.testing.expectEqual(sameRequest(a, b), sameRequest(b, a));
+        try std.testing.expectEqual(sameSurface(a, b), sameSurface(b, a));
+        if (a.screen_epoch != b.screen_epoch) {
+            try std.testing.expect(!sameRequest(a, b) and !sameSurface(a, b));
+        } else {
+            try std.testing.expectEqual(a.cols == b.cols and std.meta.eql(a.anchor, b.anchor), sameSurface(a, b));
+            try std.testing.expectEqual(sameSurface(a, b) and a.content_revision == b.content_revision, sameRequest(a, b));
+        }
+    }
 }

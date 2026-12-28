@@ -11,6 +11,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const secret = @import("secret.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_event = @import("../shared/testing_event.zig");
 
 const expiry_margin_s: i64 = 60;
 const wait_poll_ms: i64 = 25;
@@ -118,13 +119,6 @@ const Entry = struct {
         if (self.failure_message) |old| alloc.free(old);
         self.failure_message = message;
     }
-
-    fn clear(self: *Entry) void {
-        self.clearHeld();
-        self.freeTaskInputs();
-        self.setFailureMessage(null);
-        self.* = .{};
-    }
 };
 
 var mutex: std.Io.Mutex = .init;
@@ -192,7 +186,7 @@ pub fn lastFailure(alloc: std.mem.Allocator, identity: [32]u8) std.mem.Allocator
 }
 
 /// Signals every running helper to stop and awaits every stored task so no
-/// helper process outlives fx (`RULES.md` R3.9). It returns only after every
+/// helper process outlives fx (`RULES.md` D7). It returns only after every
 /// start that was awaiting an earlier task has left that await, and no start
 /// after this one spawns a helper.
 pub fn shutdown() void {
@@ -546,7 +540,12 @@ pub fn resetForTest() void {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    for (&entries) |*entry| entry.clear();
+    for (&entries) |*entry| {
+        entry.clearHeld();
+        entry.freeTaskInputs();
+        entry.setFailureMessage(null);
+        entry.* = .{};
+    }
     closing = false;
 }
 
@@ -556,13 +555,6 @@ fn waiterCountForTest(identity: [32]u8) u16 {
     defer mutex.unlock(io);
     const entry = findEntryLocked(identity) orelse return 0;
     return entry.state.waiters;
-}
-
-fn closingForTest() bool {
-    const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
-    return closing;
 }
 
 fn isRunningForTest(identity: [32]u8) bool {
@@ -1213,13 +1205,10 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
 
     // The old task of an earlier run, still winding down until the test releases it.
     const Gate = struct {
-        release: std.atomic.Value(bool) = .init(false),
+        release: std.Io.Event = .unset,
 
         fn run(self: *@This()) void {
-            const started = io_mod.milliTimestamp();
-            while (!self.release.load(.acquire) and io_mod.milliTimestamp() - started < 10_000) {
-                io_mod.sleep(5 * std.time.ns_per_ms);
-            }
+            _ = testing_event.setWithin(&self.release, 10_000);
         }
     };
     var gate: Gate = .{};
@@ -1231,7 +1220,7 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
         entry.task = try std.Io.concurrent(io, Gate.run, .{&gate});
     }
     // Runs before resetForTest's shutdown, which awaits the gate's task.
-    defer gate.release.store(true, .release);
+    defer gate.release.set(io_mod.getIo());
 
     const Worker = struct {
         conn: Connection,
@@ -1248,11 +1237,11 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
         }
     };
     const Closer = struct {
-        returned: std.atomic.Value(bool) = .init(false),
+        returned: std.Io.Event = .unset,
 
         fn run(self: *@This()) void {
             shutdown();
-            self.returned.store(true, .release);
+            self.returned.set(io_mod.getIo());
         }
     };
     var worker: Worker = .{ .conn = conn };
@@ -1267,7 +1256,7 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
         // joins every thread that started. It runs on every path, before any
         // assertion reads the results.
         defer {
-            gate.release.store(true, .release);
+            gate.release.set(io_mod.getIo());
             if (closer_thread) |t| t.join();
             if (worker_thread) |t| t.join();
         }
@@ -1290,18 +1279,28 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
 
         closer_thread = try std.Thread.spawn(.{}, Closer.run, .{&closer});
 
-        // Wait until shutdown has begun. If it returns without waiting for the await,
-        // it does so within this window.
-        const began_start = io_mod.milliTimestamp();
-        while (!began and io_mod.milliTimestamp() - began_start < 2_000) {
-            began = closingForTest();
-            if (!began) io_mod.sleep(5 * std.time.ns_per_ms);
+        // Wait until shutdown has begun (`shutdown` sets `closing` and broadcasts
+        // `entry.changed` under `mutex`). If it returns without waiting for the
+        // await, it does so within the window below.
+        const began_start = io_mod.awakeMilliTimestamp();
+        {
+            const io = io_mod.getIo();
+            mutex.lockUncancelable(io);
+            defer mutex.unlock(io);
+            const entry = findEntryLocked(id) orelse return error.TestEntryMissing;
+            while (!closing) {
+                const elapsed = io_mod.awakeMilliTimestamp() - began_start;
+                if (elapsed >= 2_000) break;
+                const remaining: i64 = 2_000 - elapsed;
+                entry.changed.waitTimeout(io, &mutex, .{
+                    .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake },
+                }) catch |err| switch (err) {
+                    error.Timeout, error.Canceled => break,
+                };
+            }
+            began = closing;
         }
-        const window_start = io_mod.milliTimestamp();
-        while (!closer.returned.load(.acquire) and io_mod.milliTimestamp() - window_start < 300) {
-            io_mod.sleep(5 * std.time.ns_per_ms);
-        }
-        returned_before_release = closer.returned.load(.acquire);
+        returned_before_release = testing_event.setWithin(&closer.returned, 300);
     }
 
     try std.testing.expect(awaiting);

@@ -35,11 +35,9 @@ pub const max_bytes: usize = 3072;
 const version: u32 = 1;
 
 pub const StartedWith = struct {
-    /// Where the profile came from. A mod's, a repository's, and fx's own
-    /// profiles never set a mode, and fx's own set no lists.
+    /// Where the profile came from. A repository's and fx's own profiles never
+    /// set a mode, and fx's own set no lists.
     source: profiles.Source,
-    /// Set when `source == .mod`: the name of the mod that supplied it.
-    mod_name: ?[]const u8 = null,
     permission_mode: ?types.PermissionMode = null,
     /// A list the profile set, as written. Null when it set none.
     tools: ?[]const []const u8 = null,
@@ -50,7 +48,6 @@ pub const StartedWith = struct {
 pub fn of(profile: *const profiles.Profile) StartedWith {
     return .{
         .source = profile.source,
-        .mod_name = if (profile.source == .mod) profile.mod_name else null,
         .permission_mode = if (profile.source == .home) profile.permission_mode else null,
         .tools = if (profile.source == .builtin) null else profile.tools,
         .mcp_servers = if (profile.source == .builtin) null else profile.mcp_servers,
@@ -65,7 +62,6 @@ pub fn toProfile(started: StartedWith, name: []const u8) profiles.Profile {
         .name = name,
         .description = "",
         .source = started.source,
-        .mod_name = started.mod_name,
         .permission_mode = started.permission_mode,
         .tools = started.tools,
         .mcp_servers = started.mcp_servers,
@@ -75,7 +71,6 @@ pub fn toProfile(started: StartedWith, name: []const u8) profiles.Profile {
 const Wire = struct {
     v: u32 = version,
     from: []const u8,
-    mod: ?[]const u8 = null,
     permission_mode: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
     mcp_servers: ?[]const []const u8 = null,
@@ -87,7 +82,6 @@ pub fn encode(arena: Allocator, started: StartedWith) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     std.json.Stringify.value(Wire{
         .from = @tagName(started.source),
-        .mod = if (started.source == .mod) started.mod_name else null,
         .permission_mode = if (started.permission_mode) |mode| @tagName(mode) else null,
         .tools = started.tools,
         .mcp_servers = started.mcp_servers,
@@ -106,19 +100,26 @@ const Read = union(enum) {
     none,
     /// The data has a block that fx would not have written.
     invalid,
+    /// The data has a block from the retired `mod` source; callers fail closed
+    /// so resuming cannot drop saved restrictions by reloading another profile
+    /// of the same name.
+    retired,
     started: StartedWith,
 };
 
 /// The block in a spawn line's `data`, if fx wrote it. What it accepts is a
 /// block whose parsed value is what `encode` gives for what it says: the same
 /// keys in the same order with values fx can write. Another JSON spelling of
-/// that value, with spaces or `\u` escapes, reads the same. Anything else, such
-/// as a version fx does not know, an unknown key, a mode on a repository's
-/// profile, or a repeated key anywhere in the data, reads as `.invalid`, and
-/// the child is treated as if it had none. A repeated key is the one way saved
-/// data fails to parse and still gets here: data cut short breaks its log line,
-/// which fx refuses with the whole session, and a repeated key in a field the
-/// child's own load reads fails that load first. The result belongs to `arena`.
+/// that value, with spaces or `\u` escapes, reads the same. A block from the
+/// retired `mod` source reads as `.retired` so callers leave the child out
+/// instead of reloading a same-named profile from another source. Anything
+/// else, such as a version fx does not know, an unknown key, a mode on a
+/// repository's profile, or a repeated key anywhere in the data, reads as
+/// `.invalid`, and the child is treated as if it had none. A repeated key is
+/// the one way saved data fails to parse and still gets here: data cut short
+/// breaks its log line, which fx refuses with the whole session, and a
+/// repeated key in a field the child's own load reads fails that load first.
+/// The result belongs to `arena`.
 pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, spawn_data, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -126,6 +127,7 @@ pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     };
     if (root != .object) return .none;
     const block = root.object.get(key) orelse return .none;
+    if (isRetiredSource(block)) return .retired;
     const started = (try extract(arena, block)) orelse return .invalid;
     const canonical = try encode(arena, started);
     if (!fits(canonical)) return .invalid;
@@ -133,6 +135,12 @@ pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     text_utils.writeJsonCompact(block, &again.writer) catch return error.OutOfMemory;
     if (!std.mem.eql(u8, again.written(), canonical)) return .invalid;
     return .{ .started = started };
+}
+
+fn isRetiredSource(block: std.json.Value) bool {
+    if (block != .object) return false;
+    const from = block.object.get("from") orelse return false;
+    return from == .string and std.mem.eql(u8, from.string, "mod");
 }
 
 fn extract(arena: Allocator, block: std.json.Value) Allocator.Error!?StartedWith {
@@ -151,9 +159,6 @@ fn extract(arena: Allocator, block: std.json.Value) Allocator.Error!?StartedWith
             if (value != .string) return null;
             started.source = std.meta.stringToEnum(profiles.Source, value.string) orelse return null;
             has_source = true;
-        } else if (std.mem.eql(u8, name, "mod")) {
-            if (value != .string or !validModName(value.string)) return null;
-            started.mod_name = try arena.dupe(u8, value.string);
         } else if (std.mem.eql(u8, name, "permission_mode")) {
             if (value != .string) return null;
             started.permission_mode = std.meta.stringToEnum(types.PermissionMode, value.string) orelse return null;
@@ -164,19 +169,9 @@ fn extract(arena: Allocator, block: std.json.Value) Allocator.Error!?StartedWith
         } else return null;
     }
     if (!has_version or !has_source) return null;
-    if ((started.source == .mod) != (started.mod_name != null)) return null;
     if (started.source != .home and started.permission_mode != null) return null;
     if (started.source == .builtin and (started.tools != null or started.mcp_servers != null)) return null;
     return started;
-}
-
-fn validModName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 64 or name[0] == '-') return false;
-    for (name) |byte| switch (byte) {
-        'a'...'z', '0'...'9', '-' => {},
-        else => return false,
-    };
-    return true;
 }
 
 fn names(arena: Allocator, value: std.json.Value) Allocator.Error!?[]const []const u8 {
@@ -188,14 +183,11 @@ fn names(arena: Allocator, value: std.json.Value) Allocator.Error!?[]const []con
 
 /// A copy of `started` that `alloc` owns. Free it with `free`.
 pub fn dupe(alloc: Allocator, started: StartedWith) Allocator.Error!StartedWith {
-    const mod_name = if (started.mod_name) |text| try alloc.dupe(u8, text) else null;
-    errdefer if (mod_name) |text| alloc.free(text);
     const tools = if (started.tools) |list| try profiles.cloneNames(alloc, list) else null;
     errdefer if (tools) |list| freeNames(alloc, list);
     const mcp_servers = if (started.mcp_servers) |list| try profiles.cloneNames(alloc, list) else null;
     return .{
         .source = started.source,
-        .mod_name = mod_name,
         .permission_mode = started.permission_mode,
         .tools = tools,
         .mcp_servers = mcp_servers,
@@ -203,7 +195,6 @@ pub fn dupe(alloc: Allocator, started: StartedWith) Allocator.Error!StartedWith 
 }
 
 pub fn free(alloc: Allocator, started: StartedWith) void {
-    if (started.mod_name) |text| alloc.free(text);
     if (started.tools) |list| freeNames(alloc, list);
     if (started.mcp_servers) |list| freeNames(alloc, list);
 }
@@ -214,15 +205,8 @@ fn freeNames(alloc: Allocator, list: []const []const u8) void {
 }
 
 pub fn eql(a: StartedWith, b: StartedWith) bool {
-    return a.source == b.source and optEql(a.mod_name, b.mod_name) and
-        a.permission_mode == b.permission_mode and
+    return a.source == b.source and a.permission_mode == b.permission_mode and
         namesEql(a.tools, b.tools) and namesEql(a.mcp_servers, b.mcp_servers);
-}
-
-fn optEql(a: ?[]const u8, b: ?[]const u8) bool {
-    const left = a orelse return b == null;
-    const right = b orelse return false;
-    return std.mem.eql(u8, left, right);
 }
 
 fn namesEql(a: ?[]const []const u8, b: ?[]const []const u8) bool {
@@ -349,6 +333,20 @@ test "a block fx would not write reads as invalid" {
     try testing.expectEqual(Read.none, try read(arena, "{\"extra\":1,\"extra\":2}"));
 }
 
+test "a block from the retired mod source reads as retired" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\"}",
+        "{\"v\":1,\"from\":\"m\\u006fd\",\"mod\":\"alpha\",\"tools\":[\"read_file\"]}",
+        "{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"mcp_servers\":[\"github\"]}",
+    }) |block| {
+        const spawn = try arena.print("{{\"fingerprint\":\"ab\",\"started_with\":{s}}}", .{block});
+        try testing.expectEqual(Read.retired, try read(arena, spawn));
+    }
+}
+
 test "a block spelled with spaces or escapes reads as the block it says, and is written back as fx writes it" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -400,7 +398,7 @@ fn fuzzRead(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [subagent_started_with_buffer_bytes]u8 = undefined;
     const spawn = buffer[0..smith.slice(&buffer)];
     switch (try read(arena, spawn)) {
-        .none, .invalid => {},
+        .none, .invalid, .retired => {},
         .started => |started| {
             // What is accepted is what `encode` writes: it fits, a mode only
             // comes with a profile of the user's own, and fx's own set no lists.
@@ -436,54 +434,4 @@ test "a saved profile block stays canonical for fuzzed spawn data" {
 
 test "every saved input of the subagent_started_with fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_started_with, subagent_started_with_buffer_bytes);
-}
-
-test "a mod profile started_with round trips with its mod name and never carries permission_mode" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const mod_profile: profiles.Profile = .{
-        .name = "helper",
-        .description = "Helps",
-        .source = .mod,
-        .mod_name = "alpha",
-        .permission_mode = .yolo,
-        .tools = &.{ "read_file", "!shell" },
-        .mcp_servers = &.{"github"},
-    };
-    const started = of(&mod_profile);
-    try testing.expect(started.permission_mode == null);
-    try testing.expectEqualStrings("alpha", started.mod_name.?);
-
-    const encoded = try encode(arena, started);
-    try testing.expectEqualStrings(
-        "{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"tools\":[\"read_file\",\"!shell\"],\"mcp_servers\":[\"github\"]}",
-        encoded,
-    );
-    const spawn_line = try arena.print("{{\"agent\":\"kid\",\"started_with\":{s}}}", .{encoded});
-    const parsed = try read(arena, spawn_line);
-    try testing.expect(parsed == .started);
-    try testing.expect(eql(started, parsed.started));
-
-    const duped = try dupe(testing.allocator, parsed.started);
-    defer free(testing.allocator, duped);
-    try testing.expect(eql(started, duped));
-
-    const built = toProfile(duped, "helper");
-    try testing.expectEqual(profiles.Source.mod, built.source);
-    try testing.expectEqualStrings("alpha", built.mod_name.?);
-
-    // Invalid combinations and unknown future sources read as `.invalid`
-    // without failing the session (matching `child_state.savedStartedWith`).
-    const invalid_cases = [_][]const u8{
-        "{\"started_with\":{\"v\":1,\"from\":\"mod\"}}",
-        "{\"started_with\":{\"v\":1,\"from\":\"home\",\"mod\":\"alpha\"}}",
-        "{\"started_with\":{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"permission_mode\":\"yolo\"}}",
-        "{\"started_with\":{\"v\":1,\"from\":\"mod\",\"mod\":\"../evil\"}}",
-        "{\"started_with\":{\"v\":1,\"from\":\"future_source\",\"extra\":\"x\"}}",
-    };
-    for (invalid_cases) |raw| {
-        try testing.expectEqual(Read.invalid, try read(arena, raw));
-    }
 }

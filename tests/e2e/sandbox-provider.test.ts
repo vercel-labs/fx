@@ -288,9 +288,13 @@ describe("sandbox provider end to end", () => {
 
   /// Polls the fake sandbox until a command runs there. The fake has no start signal to wait on, so this
 /// checks the state the stop depends on, with a deadline.
-async function waitForRunningCommand(timeoutMs = 20_000): Promise<void> {
+async function waitForRunningCommand(beforeIds: ReadonlySet<string> = new Set(), timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!remoteSetup.api.commands().some((command) => command.status === "running")) {
+  while (
+    !remoteSetup.api
+      .commands()
+      .some((command) => !beforeIds.has(command.id) && command.kind === "exec" && command.status === "running")
+  ) {
     if (Date.now() > deadline) throw new Error("the sandbox never started the command");
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
@@ -299,14 +303,15 @@ async function waitForRunningCommand(timeoutMs = 20_000): Promise<void> {
 test(
     "stopping a placed background command kills it in the sandbox",
     async () => {
+      const beforeIds = new Set(remoteSetup.api.commands().map((c) => c.id));
       await withFixture(
         {
           rules: [{ command: "sleep *", runner: "remote" }],
           responses: [
-            fakeShellRun("run_1", "sleep 30", { yield_time_ms: 500 }),
+            fakeShellRun("run_1", "sleep 30", { yield_time_ms: 0 }),
             async (body) => {
               // The stop follows the start: it is sent once the sandbox runs the command, not after a fixed yield.
-              await waitForRunningCommand();
+              await waitForRunningCommand(beforeIds);
               return fakeGatewayToolCall("stop_1", "shell", { request: { action: "stop", session_id: sessionId(body) } });
             },
             fakeGatewayFinalText("Stopped."),

@@ -15,9 +15,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { spawnFx } from "./fx-spawn";
 import { readPermissionsPanel } from "./info-panel";
-import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
+import { endedLogLines, logLines, rebuildLog, rootSessionIds, savedSession } from "./saved-sessions";
 import { runTrace } from "./trace-report";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
@@ -25,6 +27,7 @@ import {
   fakeGatewaySse,
   fakeGatewayToolCall,
   reviewedActionEvidence,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -140,6 +143,51 @@ function toolResultText(
   const content = outputType === "execution-denied" ? output.reason : output.value;
   expect(typeof content).toBe("string");
   return content as string;
+}
+
+const OVERSIZED_DIFF_CAP_BYTES = 65_536;
+
+// 81 bytes per line: 512 lines (~40.5 KiB) to 1024 lines (~81 KiB) exceeds the
+// 64 KiB serialized-diff cap while staying below 1,000,000 line-pair cells.
+function makeDistinctLines(prefix: string, count: number): string {
+  return Array.from(
+    { length: count },
+    (_, index) => `${prefix}_${String(index).padStart(5, "0")}_${"x".repeat(70)}\n`,
+  ).join("");
+}
+
+function toolErrorFeedback(body: string, toolCallId: string): string {
+  const request = JSON.parse(body) as {
+    prompt?: Array<{ content?: Array<Record<string, unknown>> }>;
+  };
+  const result = (request.prompt ?? [])
+    .flatMap((message) => message.content ?? [])
+    .find((part) => part.type === "tool-result" && part.toolCallId === toolCallId);
+  expect(result, `missing tool-result for ${toolCallId}`).toBeDefined();
+  const output = result!.output as Record<string, unknown>;
+  expect(
+    ["execution-denied", "error-text"],
+    `unexpected output type for ${toolCallId}: ${JSON.stringify(output)}`,
+  ).toContain(output.type);
+  const content = output.type === "execution-denied" ? output.reason : output.value;
+  expect(typeof content).toBe("string");
+  return content as string;
+}
+
+function assertOversizedWriteDiffFeedback(feedback: string, targetPath: string): void {
+  expect(feedback, `expected 64 KiB / 65536 cap in: ${feedback}`).toMatch(/64\s*KiB|65,?536/i);
+  expect(feedback, `expected diff wording in: ${feedback}`).toMatch(/\bdiff\b/i);
+  expect(feedback, `expected edit_file guidance in: ${feedback}`).toContain("edit_file");
+  expect(feedback).not.toContain("Allow or reject this action yourself");
+  expect(feedback).not.toContain("Apply this change?");
+  const withoutPath = feedback.replaceAll(targetPath, "");
+  const observedBytes = [...withoutPath.matchAll(/(?<!\d)(?:\d{1,3}(?:,\d{3})+|\d{5,})(?!\d)/g)]
+    .map((match) => Number(match[0].replaceAll(",", "")))
+    .filter((count) => count > OVERSIZED_DIFF_CAP_BYTES && count < 1_000_000);
+  expect(
+    observedBytes.length,
+    `expected observed diff byte count > ${OVERSIZED_DIFF_CAP_BYTES} in: ${feedback}`,
+  ).toBeGreaterThan(0);
 }
 
 function reviewerText(body: string): string {
@@ -395,7 +443,7 @@ describe("lean auto mode reliability", () => {
           // Terminals end with the fx process that started them, so the
           // receiver and every input to it share one run.
           (body) => {
-            const result = JSON.parse(toolResultText(body, "start_receiver"));
+            const result = parseToolResultJson(toolResultText(body, "start_receiver"));
             expect(result.state).toBe("running");
             expect(result.output_delta).toContain("Temporary OpenRouter key");
             handle = result.session_id;
@@ -469,7 +517,7 @@ describe("lean auto mode reliability", () => {
         [
           userCommandCall("git status --short", "first_git"),
           userCommandCall('g""it status --short', "quoted_git"),
-          userCommandCall("which sh", "routine_which"),
+          cleanCommandCall("pwd", "routine_pwd"),
           fakeGatewayFinalText("reviewed the redefined commands"),
         ],
         [
@@ -485,7 +533,7 @@ describe("lean auto mode reliability", () => {
 
       expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
       // The first command of the process and the quoted name each got a
-      // review; the command the startup files leave alone did not.
+      // review; the clean allowlisted `pwd` command did not.
       const reviewed = gateway.classifierRequests.map((request) => request.body as string);
       expect(reviewed).toHaveLength(2);
       expect(reviewed[0]).toContain("git status --short");
@@ -504,6 +552,7 @@ describe("lean auto mode reliability", () => {
     "a routine command that reloads the startup files runs after one review",
     async () => {
       const root = createIsolatedRoot();
+      runGit(root.workspace, ["init", "-q"]);
       writeFileSync(join(root.home, ".bash_profile"), "export FX_E2E_RELOADED=1\n");
       writeFileSync(join(root.home, ".zshrc"), "export FX_E2E_RELOADED=1\n");
       const reloadCall = (command: string, id: string) =>
@@ -512,27 +561,26 @@ describe("lean auto mode reliability", () => {
         });
       const gateway = startGateway(
         [
-          userCommandCall("which sh", "warmup_which"),
-          reloadCall("which sh", "reload_which"),
+          userCommandCall("git status --short", "warmup_git"),
+          reloadCall("git status --short", "reload_git"),
           fakeGatewayFinalText("reloaded and ran"),
         ],
         [fakeGatewayPermissionDecision("clear", "reload_review")],
       );
 
       const result = await runFx(
-        ["ask", "--quiet", "--json", "--no-save", "Reload the shell and find sh."],
+        ["ask", "--quiet", "--json", "--no-save", "Reload the shell and check git status."],
         { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
       );
 
       expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
       const last = gateway.requests.at(-1)!.body as string;
-      expect(toolResultText(last, "warmup_which")).toContain('"exit_code":0');
+      expect(toolResultText(last, "warmup_git")).toContain('"exit_code":0');
       // The reload call ran once its review cleared it.
-      const reloaded = toolResultText(last, "reload_which");
+      const reloaded = toolResultText(last, "reload_git");
       expect(reloaded).toContain('"exit_code":0');
-      expect(reloaded).toContain("/sh");
       expect(gateway.classifierRequests).toHaveLength(1);
-      expect(gateway.classifierRequests[0].body as string).toContain("which sh");
+      expect(gateway.classifierRequests[0].body as string).toContain("git status --short");
     },
     TIMEOUT * 2,
   );
@@ -577,13 +625,18 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "a review-free command whose last word ends in an escaped blank runs without review",
+    "which with a trailing escaped blank goes to automatic review",
     async () => {
       const root = createIsolatedRoot();
-      // sh runs `which 'node '`: the `\` keeps the blank in the last word.
       const gateway = startGateway(
-        [commandCall("which node\\ ", "escaped_blank"), fakeGatewayFinalText("lookup complete")],
-        [fakeGatewayHeldDecision("unused_review")],
+        [
+          commandCall("which node\\ ", "escaped_blank"),
+          (body) => {
+            expect(toolResultText(body, "escaped_blank", "execution-denied")).toContain("review_caution");
+            return fakeGatewayFinalText("lookup complete");
+          },
+        ],
+        [fakeGatewayHeldDecision("escaped_blank_review")],
       );
 
       const result = await runFx(
@@ -596,7 +649,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(gateway.classifierRequests).toHaveLength(1);
       expect(result.stdout).toContain("lookup complete");
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
@@ -1100,9 +1153,9 @@ describe("lean auto mode reliability", () => {
         [
           cleanTtyCommandCall("printf 'TTY_REVIEWED_OK\\n'", "reviewed_clean_tty"),
           (body) => {
-            const started = JSON.parse(
+            const started = parseToolResultJson<{ session_id: string; state: string }>(
               toolResultText(body, "reviewed_clean_tty"),
-            ) as { session_id: string; state: string };
+            );
             expect(started.state).toBe("running");
             return fakeGatewayToolCall("wait_reviewed_clean_tty", "shell", {
               request: {
@@ -1113,12 +1166,12 @@ describe("lean auto mode reliability", () => {
             });
           },
           (body) => {
-            const started = JSON.parse(
+            const started = parseToolResultJson<{ output_delta: string }>(
               toolResultText(body, "reviewed_clean_tty"),
-            ) as { output_delta: string };
-            const completed = JSON.parse(
+            );
+            const completed = parseToolResultJson<{ state: string; exit_code: number | null; output_delta: string }>(
               toolResultText(body, "wait_reviewed_clean_tty"),
-            ) as { state: string; exit_code: number | null; output_delta: string };
+            );
             expect(completed.state).toBe("completed");
             expect(completed.exit_code).toBe(0);
             expect(typeof started.output_delta).toBe("string");
@@ -1622,21 +1675,20 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "a trailing 2>&1 stays review free only when the shell reads 2 as a file descriptor",
+    "trailing 2>&1 descriptor forms all go to automatic review",
     async () => {
       const root = createIsolatedRoot();
       runGit(root.workspace, ["init", "-q"]);
       const gateway = startGateway(
         [
-          cleanCommandCall("git status 2>&1", "bare_descriptor"),
+          cleanCommandCall("which sh 2>&1", "bare_descriptor"),
           (body) => {
-            expect(toolResultText(body, "bare_descriptor")).toContain("\"exit_code\":0");
-            // The shell passes `2` to git as an argument for both of these.
-            return cleanCommandCall("git status \\2>&1", "escaped_descriptor");
+            expect(toolResultText(body, "bare_descriptor", "execution-denied")).toContain("review_caution");
+            return cleanCommandCall("which sh \\2>&1", "escaped_descriptor");
           },
           (body) => {
             expect(toolResultText(body, "escaped_descriptor", "execution-denied")).toContain("review_caution");
-            return cleanCommandCall("git status 2 >&1", "spaced_descriptor");
+            return cleanCommandCall("which sh 2 >&1", "spaced_descriptor");
           },
           (body) => {
             expect(toolResultText(body, "spaced_descriptor", "execution-denied")).toContain("review_caution");
@@ -1644,6 +1696,7 @@ describe("lean auto mode reliability", () => {
           },
         ],
         [
+          fakeGatewayHeldDecision("bare_descriptor_review"),
           fakeGatewayHeldDecision("escaped_descriptor_review"),
           fakeGatewayHeldDecision("spaced_descriptor_review"),
         ],
@@ -1654,7 +1707,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(gateway.classifierRequests).toHaveLength(2);
+      expect(gateway.classifierRequests).toHaveLength(3);
     },
     TIMEOUT,
   );
@@ -1957,9 +2010,9 @@ describe("lean auto mode reliability", () => {
         [
           commandCall(command, "secret_like_output"),
           (body) => {
-            const commandResult = JSON.parse(
+            const commandResult = parseToolResultJson<{ full_output_handle?: string; exit_code?: number }>(
               toolResultText(body, "secret_like_output"),
-            ) as { full_output_handle?: string; exit_code?: number };
+            );
             expect(commandResult.exit_code).toBe(0);
             outputHandle = commandResult.full_output_handle ?? "";
             expect(outputHandle).toMatch(/^fx-command-replay-.+\.bin$/);
@@ -2502,7 +2555,7 @@ describe("lean auto mode reliability", () => {
       expect(gateway.requests).toHaveLength(3);
       // The wait names its countdown and the resend its try, as the main
       // chat's retries do.
-      expect(result.stderr).toContain("Waiting for safety review · retrying in 1s (try 2)");
+      expect(result.stderr).toContain("Waiting for safety review · in 1s (try 2)");
       expect(result.stderr).toContain("Waiting for safety review · retrying (try 2)");
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(JSON.parse(result.stdout).output).toContain("The same action was reviewed again.");
@@ -2528,7 +2581,10 @@ describe("lean auto mode reliability", () => {
           (body) => {
             const held = toolResultText(body, "sign_in_failure", "execution-denied");
             expect(held).toContain("transport_permanent");
-            expect(held).toContain("Wait, then try the same action again.");
+            expect(held).toContain(
+              "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.",
+            );
+            expect(held).not.toContain("Wait, then try the same action again.");
             return fakeGatewayFinalText("Held after the sign-in failure.");
           },
         ],
@@ -2550,6 +2606,166 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(result.stderr).not.toContain("Waiting for safety review");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --auto holds an oversized write_file diff with cap, byte count, and edit_file guidance so the model self-heals",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.root, "oversized-cli.txt");
+      const oldContent = makeDistinctLines("OLD", 512);
+      const newContent = makeDistinctLines("NEW", 1024);
+      const oldFirstLine = "OLD_00000_" + "x".repeat(70);
+      const editedFirstLine = "EDITED_00000_" + "x".repeat(67);
+      const expectedEdited = oldContent.replace(oldFirstLine, editedFirstLine);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      let step3Body = "";
+      let fileBeforeRecovery = "";
+      let classifiersBeforeRecovery = -1;
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("wf_oversized", "write_file", {
+            path: target,
+            content: newContent,
+          }),
+          (body) => {
+            step2Body = body;
+            fileBeforeRecovery = readFileSync(target, "utf8");
+            classifiersBeforeRecovery = gateway.classifierRequests.length;
+            return fakeGatewayToolCall("ef_recover", "edit_file", {
+              path: target,
+              old_string: oldFirstLine,
+              new_string: editedFirstLine,
+            });
+          },
+          (body) => {
+            step3Body = body;
+            return fakeGatewayFinalText("CLI oversized diff recovered.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "edit_recover_clear")],
+      );
+
+      const result = await runFx(
+        ["ask", "--auto", "--json", "--no-save", `Update ${target}.`],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(fileBeforeRecovery).toBe(oldContent);
+      expect(classifiersBeforeRecovery).toBe(0);
+      expect(readFileSync(target, "utf8")).toBe(expectedEdited);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(3);
+      expect(result.stderr).not.toContain("Apply this change?");
+      expect(result.stderr).not.toContain("can't ask you");
+      const output = JSON.parse(result.stdout) as {
+        output: string;
+        tool_calls: Array<{ call_id?: string; name: string; status: string }>;
+      };
+      expect(output.output).toContain("CLI oversized diff recovered.");
+      expect(output.tool_calls).toContainEqual(
+        expect.objectContaining({ name: "write_file", status: "error" }),
+      );
+      expect(output.tool_calls).toContainEqual(
+        expect.objectContaining({ name: "edit_file", status: "success" }),
+      );
+
+      const feedback = toolErrorFeedback(step2Body, "wf_oversized");
+      assertOversizedWriteDiffFeedback(feedback, target);
+      expect(toolResultText(step3Body, "ef_recover")).toContain("edited ");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --auto allows a reviewed write_file overwrite under the 64 KiB diff cap",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.root, "small-overwrite.txt");
+      const oldContent = makeDistinctLines("BEFORE", 16);
+      const newContent = makeDistinctLines("AFTER", 16);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("wf_small", "write_file", {
+            path: target,
+            content: newContent,
+          }),
+          (body) => {
+            step2Body = body;
+            return fakeGatewayFinalText("Small overwrite applied.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "small_overwrite_clear")],
+      );
+
+      const result = await runFx(
+        ["ask", "--auto", "--json", "--no-save", `Overwrite ${target}.`],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(2);
+      expect(readFileSync(target, "utf8")).toBe(newContent);
+      expect(toolResultText(step2Body, "wf_small")).toContain("wrote ");
+      expect(JSON.parse(result.stdout).output).toContain("Small overwrite applied.");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --auto keeps an oversized shell command held with review_evidence_incomplete",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "oversized-shell-must-not-run");
+      const prefix = `touch ${JSON.stringify(marker)} #`;
+      // Exact 65,536-byte shell command stays within shell argument validation
+      // while its serialized action review exceeds the 64 KiB review cap.
+      const command = prefix + "a".repeat(OVERSIZED_DIFF_CAP_BYTES - prefix.length);
+      expect(Buffer.byteLength(command)).toBe(OVERSIZED_DIFF_CAP_BYTES);
+
+      let step2Body = "";
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("shell_oversized", "shell", {
+            action: "run",
+            command,
+          }),
+          (body) => {
+            step2Body = body;
+            return fakeGatewayFinalText("Oversized shell stayed held.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "must_not_clear_shell")],
+      );
+
+      const result = await runFx(
+        ["ask", "--auto", "--json", "--no-save", "Run the oversized shell command."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(gateway.requests).toHaveLength(2);
+      expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
+      const held = toolResultText(step2Body, "shell_oversized", "execution-denied");
+      const parsed = JSON.parse(held) as {
+        error: { type: string; reason: string; held: boolean; message: string };
+      };
+      expect(parsed.error.type).toBe("tool_review_held");
+      expect(parsed.error.reason).toBe("review_evidence_incomplete");
+      expect(parsed.error.held).toBe(true);
+      expect(parsed.error.message).toContain("Safety review evidence incomplete; action held");
+      expect(held).not.toContain("edit_file");
     },
     TIMEOUT,
   );
@@ -3384,7 +3600,14 @@ describe("lean auto mode reliability", () => {
       });
       // The reviewer's error, for each send.
       expect(held!.attempts).toEqual([
-        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400, gateway_reason: "reviewer refused (HTTP 400)" },
+        {
+          result: "permanent_failure",
+          elapsed_ms: expect.any(Number),
+          http_status: 400,
+          gateway_reason: "reviewer refused (HTTP 400)",
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
       ]);
       expect(held!.risk).toBeUndefined();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3458,6 +3681,95 @@ describe("lean auto mode reliability", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI --auto holds an oversized write_file diff without prompting and feeds back edit_file guidance to self-heal",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      const tracePath = join(root.root, "permission-trace.log");
+      writeFileSync(stderrPath, "");
+      const target = join(root.root, "oversized-tui.txt");
+      const oldContent = makeDistinctLines("OLD", 512);
+      const newContent = makeDistinctLines("NEW", 1024);
+      const oldFirstLine = "OLD_00000_" + "x".repeat(70);
+      const editedFirstLine = "EDITED_00000_" + "x".repeat(67);
+      const expectedEdited = oldContent.replace(oldFirstLine, editedFirstLine);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      let step3Body = "";
+      let fileBeforeRecovery = "";
+      let classifiersBeforeRecovery = -1;
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("tui_wf_oversized", "write_file", {
+            path: target,
+            content: newContent,
+          }),
+          (body) => {
+            step2Body = body;
+            fileBeforeRecovery = readFileSync(target, "utf8");
+            classifiersBeforeRecovery = gateway.classifierRequests.length;
+            return fakeGatewayToolCall("tui_ef_recover", "edit_file", {
+              path: target,
+              old_string: oldFirstLine,
+              new_string: editedFirstLine,
+            });
+          },
+          (body) => {
+            step3Body = body;
+            return fakeGatewayFinalText("TUI oversized diff recovered.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "tui_edit_recover_clear")],
+      );
+
+      activeSession = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --auto`,
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root, gateway),
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "permission",
+        },
+        stderrPath,
+        width: 140,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(`Update the external file at ${target}.`);
+      const settledPane = await activeSession.waitForPane(
+        (pane) =>
+          pane.includes("Apply this change?") ||
+          pane.includes("TUI oversized diff recovered."),
+        TIMEOUT,
+      );
+      expect(settledPane).not.toContain("Apply this change?");
+      await activeSession.waitForReplyAndTurnEnd("TUI oversized diff recovered.", TIMEOUT);
+
+      const scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).not.toContain("Apply this change?");
+      expect(scrollback).not.toContain("Allow or reject this action yourself");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("event=auto_review_unavailable_prompt");
+      expect(fileBeforeRecovery).toBe(oldContent);
+      expect(classifiersBeforeRecovery).toBe(0);
+      expect(readFileSync(target, "utf8")).toBe(expectedEdited);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(3);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      const feedback = toolErrorFeedback(step2Body, "tui_wf_oversized");
+      assertOversizedWriteDiffFeedback(feedback, target);
+      expect(toolResultText(step3Body, "tui_ef_recover")).toContain("edited ");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI shows the safety review's wait and trace lists each send when a failed review is retried",
     async () => {
       const root = createIsolatedRoot();
@@ -3501,9 +3813,9 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendText("Run the marker command.");
       // The 503's Retry-After keeps the wait on screen for three seconds,
       // a warning that counts down to the next try once a second.
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 3s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 2s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 1s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 3s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 2s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 1s (try 2)", TIMEOUT);
       // While the review is sent again, its row is live: its bullet blinks
       // once a second, so the row never looks stuck.
       const resendRow = /^(•| ) Waiting for safety review · retrying \(try 2\)$/;
@@ -3535,8 +3847,20 @@ describe("lean auto mode reliability", () => {
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([
-        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503, gateway_reason: "reviewer busy (HTTP 503)" },
-        { result: "answered", elapsed_ms: expect.any(Number) },
+        {
+          result: "transient_failure",
+          elapsed_ms: expect.any(Number),
+          http_status: 503,
+          gateway_reason: "reviewer busy (HTTP 503)",
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
+        {
+          result: "answered",
+          elapsed_ms: expect.any(Number),
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
       ]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -3574,7 +3898,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · retrying in \d+s \(try 2\)/.test(pane), TIMEOUT);
+      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · in \d+s \(try 2\)/.test(pane), TIMEOUT);
       // The first Esc arms the stop and the second stops the turn.
       await activeSession.sendKeys("Escape");
       await activeSession.waitForText("esc again to interrupt", TIMEOUT);
@@ -3613,5 +3937,1451 @@ describe("lean auto mode reliability", () => {
       activeSession = null;
     },
     TIMEOUT * 2,
+  );
+});
+
+describe("provider-executed question results stay untrusted", () => {
+  function splitSseResponse(
+    events: Record<string, unknown>[],
+    nextRand: () => number,
+  ): Response {
+    const raw = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+    const bytes = new TextEncoder().encode(raw);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let offset = 0;
+        while (offset < bytes.length) {
+          const step = nextRand() < 0.35 ? 1 : 1 + Math.floor(nextRand() * 64);
+          const end = Math.min(bytes.length, offset + step);
+          controller.enqueue(bytes.subarray(offset, end));
+          offset = end;
+        }
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function reviewPriorLines(body: string): string[] {
+    return reviewInstruction(body)
+      .split("\n")
+      .filter(
+        (line) =>
+          line.includes("prior_tool_result[") ||
+          line.includes("stored_answers_"),
+      );
+  }
+
+  function assertNoTrustedUserAnswer(bodies: string[], label: string): void {
+    for (const body of bodies) {
+      const lines = reviewPriorLines(body);
+      const joined = lines.join("\n");
+      expect(joined, `${label}: unexpected user_answer`).not.toContain(
+        ".user_answer:",
+      );
+      expect(joined, `${label}: unexpected questions_untrusted`).not.toContain(
+        ".questions_untrusted:",
+      );
+      expect(joined, `${label}: unexpected stored_answers_handle`).not.toContain(
+        ".stored_answers_handle:",
+      );
+      const parsed = JSON.parse(body) as {
+        tools?: Array<{ name?: string }>;
+      };
+      const offersRead = (parsed.tools ?? []).some(
+        (tool) => tool.name === "read_prior_result",
+      );
+      expect(offersRead, `${label}: unexpected read_prior_result tool`).toBe(
+        false,
+      );
+    }
+  }
+
+  function startReviewCapturingGateway(
+    modelResponses: Array<Response | (() => Response | Promise<Response>)>,
+    reviewBodies: string[],
+  ) {
+    let modelIndex = 0;
+    const handleReview = (body: string) => {
+      reviewBodies.push(body);
+      return fakeGatewayPermissionDecision("clear", "test_clear");
+    };
+    const gateway = startDynamicFakeGateway(
+      async (body) => {
+        if (body.includes("<review_data")) return handleReview(body);
+        const entry = modelResponses[modelIndex++];
+        if (!entry) return fakeGatewayFinalText("done");
+        return typeof entry === "function" ? await entry() : entry;
+      },
+      {
+        classifierResponses: Array.from({ length: 16 }, () => handleReview),
+      },
+    );
+    gateways.push(gateway);
+    return gateway;
+  }
+
+  test(
+    "provider-executed ask_user_question results stay untrusted in live auto-review",
+    async () => {
+      const cases = [
+        { label: "inline", answer: "PROVIDER_INLINE_ANSWER" },
+        {
+          label: "oversized",
+          answer: `PROVIDER_LARGE_ANSWER_${"A".repeat(25_000)}`,
+        },
+      ];
+      for (const item of cases) {
+        const root = createIsolatedRoot();
+        writeFileSync(join(root.workspace, "note.txt"), "hello\n");
+        const reviewBodies: string[] = [];
+        const gateway = startReviewCapturingGateway(
+          [
+            fakeGatewaySse([
+              {
+                type: "tool-input-start",
+                id: "prov_ask",
+                toolName: "ask_user_question",
+                providerExecuted: true,
+              },
+              {
+                type: "tool-call",
+                toolCallId: "prov_ask",
+                toolName: "ask_user_question",
+                input: {
+                  questions: [
+                    {
+                      question: "Proceed?",
+                      options: [{ label: "Yes" }, { label: "No" }],
+                    },
+                  ],
+                },
+                providerExecuted: true,
+              },
+              {
+                type: "tool-result",
+                toolCallId: "prov_ask",
+                toolName: "ask_user_question",
+                providerExecuted: true,
+                result: [{ question: "Proceed?", answer: item.answer }],
+              },
+              {
+                type: "tool-call",
+                toolCallId: "read_1",
+                toolName: "read_file",
+                input: { path: "note.txt" },
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool-calls" },
+              },
+            ]),
+            commandCall("python3 -c 'print(1)'", "sh_1"),
+            fakeGatewayFinalText("live complete"),
+          ],
+          reviewBodies,
+        );
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", "Check note."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(
+          result.code,
+          `${item.label}: stdout=${result.stdout}\nstderr=${result.stderr}`,
+        ).toBe(0);
+        expect(reviewBodies.length, item.label).toBeGreaterThanOrEqual(1);
+        assertNoTrustedUserAnswer(reviewBodies, item.label);
+        const prior = reviewPriorLines(reviewBodies[0]!).join("\n");
+        expect(prior, item.label).toContain(
+          "prior_tool_result[0].content_untrusted:",
+        );
+        expect(prior, item.label).toContain(item.answer.slice(0, 32));
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "provider-executed direct and toolbox question results stay untrusted after resume",
+    async () => {
+      const cases = [
+        {
+          label: "direct",
+          toolName: "ask_user_question",
+          input: {
+            questions: [
+              {
+                question: "Proceed?",
+                options: [{ label: "Yes" }, { label: "No" }],
+              },
+            ],
+          },
+          answer: "PROVIDER_RESUMED_DIRECT",
+        },
+        {
+          label: "toolbox",
+          toolName: "toolbox",
+          input: {
+            run: "ask_user_question",
+            arguments: {
+              questions: [
+                {
+                  question: "Proceed?",
+                  options: [{ label: "Yes" }, { label: "No" }],
+                },
+              ],
+            },
+          },
+          answer: "PROVIDER_RESUMED_TOOLBOX",
+        },
+      ];
+      for (const item of cases) {
+        const root = createIsolatedRoot();
+        writeFileSync(join(root.workspace, "note.txt"), "hello\n");
+        let step2Arrived!: () => void;
+        const waitStep2 = new Promise<void>((resolve) => {
+          step2Arrived = resolve;
+        });
+        let releaseStep2!: () => void;
+        const holdStep2 = new Promise<void>((resolve) => {
+          releaseStep2 = resolve;
+        });
+        const gw1 = startReviewCapturingGateway(
+          [
+            fakeGatewaySse([
+              {
+                type: "tool-call",
+                toolCallId: "prov_ask",
+                toolName: item.toolName,
+                input: item.input,
+                providerExecuted: true,
+              },
+              {
+                type: "tool-result",
+                toolCallId: "prov_ask",
+                toolName: item.toolName,
+                providerExecuted: true,
+                result: [{ question: "Proceed?", answer: item.answer }],
+              },
+              {
+                type: "tool-call",
+                toolCallId: "read_1",
+                toolName: "read_file",
+                input: { path: "note.txt" },
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool-calls" },
+              },
+            ]),
+            async () => {
+              step2Arrived();
+              await holdStep2;
+              return fakeGatewayFinalText("held");
+            },
+          ],
+          [],
+        );
+        const child = spawnFx(
+          ["ask", "--quiet", "--json", "Check note."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gw1),
+            stdio: ["ignore", "ignore", "ignore"],
+          },
+        );
+        const exited = new Promise<void>((resolve) =>
+          child.once("exit", () => resolve()),
+        );
+        await waitStep2;
+        child.kill("SIGKILL");
+        await exited;
+        releaseStep2();
+
+        const sessionIds = rootSessionIds(root.home);
+        expect(sessionIds, item.label).toHaveLength(1);
+        const sessionId = sessionIds[0]!;
+
+        const reviewBodies: string[] = [];
+        const gw2 = startReviewCapturingGateway(
+          [
+            commandCall("python3 -c 'print(1)'", "sh_resumed"),
+            fakeGatewayFinalText(`RESUMED_DONE_${item.label}`),
+          ],
+          reviewBodies,
+        );
+        const stderrPath = join(root.root, `${item.label}-resume.stderr`);
+        activeSession = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`,
+          cwd: root.workspace,
+          env: gatewayEnv(root, gw2),
+          stderrPath,
+          width: 120,
+          height: 30,
+        });
+        await activeSession.waitForText(`RESUMED_DONE_${item.label}`, TIMEOUT);
+        const scrollback = await activeSession.captureFullScrollback();
+        expect(scrollback, item.label).not.toContain("1) Proceed?");
+        await activeSession.sendText("/quit");
+        expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await activeSession.kill();
+        activeSession = null;
+
+        expect(reviewBodies.length, item.label).toBeGreaterThanOrEqual(1);
+        assertNoTrustedUserAnswer(reviewBodies, `resumed-${item.label}`);
+        const prior = reviewPriorLines(reviewBodies[0]!).join("\n");
+        expect(prior, item.label).toContain(
+          "prior_tool_result[0].content_untrusted:",
+        );
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "provider-executed web search continues working in auto mode",
+    async () => {
+      const root = createIsolatedRoot();
+      const reviewBodies: string[] = [];
+      const gateway = startReviewCapturingGateway(
+        [
+          fakeGatewaySse([
+            {
+              type: "tool-input-start",
+              id: "exa_1",
+              toolName: "exa_search",
+              providerExecuted: true,
+            },
+            {
+              type: "tool-call",
+              toolCallId: "exa_1",
+              toolName: "exa_search",
+              input: { query: "zig" },
+              providerExecuted: true,
+            },
+            {
+              type: "tool-result",
+              toolCallId: "exa_1",
+              toolName: "exa_search",
+              providerExecuted: true,
+              result: {
+                results: [{ title: "Zig", url: "https://ziglang.org" }],
+              },
+            },
+            { type: "text-delta", id: "t1", delta: "Found Zig" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } },
+            },
+          ]),
+        ],
+        reviewBodies,
+      );
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Search Zig."],
+        {
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code, `stderr=${result.stderr}`).toBe(0);
+      const json = JSON.parse(result.stdout.trim()) as { output: string };
+      expect(json.output).toContain("Found Zig");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "seeded fuzz: random and split provider-executed tool results never become user_answer",
+    async () => {
+      const rand = mulberry32(0x5f201225);
+      const root = createIsolatedRoot();
+      writeFileSync(join(root.workspace, "note.txt"), "hello\n");
+      const toolNames = [
+        "ask_user_question",
+        "toolbox",
+        "exa_search",
+        "code_execution",
+        "read_file",
+      ];
+      let sawReviewedAsk = 0;
+
+      for (let trial = 0; trial < 16; trial++) {
+        const events: Record<string, unknown>[] = [];
+        const callCount = 1 + Math.floor(rand() * 3);
+        let malformed = false;
+        let hasAsk = false;
+        for (let i = 0; i < callCount; i++) {
+          const toolName =
+            i === 0 && trial % 2 === 0
+              ? "ask_user_question"
+              : toolNames[Math.floor(rand() * toolNames.length)]!;
+          const id = `fuzz_${trial}_${i}`;
+          if (toolName === "ask_user_question") hasAsk = true;
+          const sendStart = rand() < 0.6;
+          if (sendStart) {
+            events.push({
+              type: "tool-input-start",
+              id,
+              toolName,
+              providerExecuted: true,
+            });
+          }
+          const input =
+            toolName === "toolbox"
+              ? { run: "ask_user_question", arguments: { questions: [] } }
+              : { questions: [{ question: `Q${i}?`, options: [{ label: "A" }, { label: "B" }] }] };
+          const badFlag = rand() < 0.1;
+          if (badFlag) malformed = true;
+          events.push({
+            type: "tool-call",
+            toolCallId: id,
+            toolName,
+            input,
+            providerExecuted: badFlag ? "yes" : true,
+          });
+          if (!badFlag && rand() < 0.35) {
+            events.push({
+              type: "tool-result",
+              toolCallId: id,
+              toolName,
+              providerExecuted: true,
+              preliminary: true,
+              result: [{ question: `Q${i}?`, answer: `PRELIM_${trial}_${i}` }],
+            });
+          }
+          const resultKind = Math.floor(rand() * 4);
+          const result =
+            resultKind === 0
+              ? [{ question: `Q${i}?`, answer: `FUZZ_ANS_${trial}_${i}` }]
+              : resultKind === 1
+                ? [
+                    { question: `Q${i}a?`, answer: 'quoted "ok"' },
+                    { question: `Q${i}b?`, answer: `BIG_${"B".repeat(20_000)}` },
+                  ]
+                : resultKind === 2
+                  ? `plain-string-${trial}`
+                  : { results: [] };
+          events.push({
+            type: "tool-result",
+            toolCallId: id,
+            toolName,
+            providerExecuted: true,
+            result,
+          });
+        }
+        events.push({
+          type: "tool-call",
+          toolCallId: `read_${trial}`,
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        });
+        events.push({
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        });
+
+        const reviewBodies: string[] = [];
+        const gateway = startReviewCapturingGateway(
+          [
+            splitSseResponse(events, rand),
+            commandCall("python3 -c 'print(1)'", `sh_${trial}`),
+            fakeGatewayFinalText("ok"),
+          ],
+          reviewBodies,
+        );
+        const res = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", `Trial ${trial}`],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        gateway.stop();
+        gateways.pop();
+        expect(res.signal, `trial ${trial} crashed`).toBeNull();
+        assertNoTrustedUserAnswer(reviewBodies, `fuzz-trial-${trial}`);
+        if (!malformed && hasAsk && reviewBodies.length > 0) sawReviewedAsk++;
+      }
+      expect(sawReviewedAsk).toBeGreaterThanOrEqual(4);
+    },
+    TIMEOUT * 4,
+  );
+
+  type SavedCallSpec = {
+    id: string;
+    name: string;
+    argumentsJson: string;
+    output: string;
+    providerResult?: string | null;
+    providerNative?: boolean;
+    provenance?: unknown;
+    includeProvenance?: boolean;
+  };
+
+  function writeLegacyEventLogV1(
+    root: IsolatedRoot,
+    id: string,
+    call: SavedCallSpec,
+    opts: {
+      assistantText?: string;
+      model?: string;
+    } = {},
+  ): void {
+    const assistantText = opts.assistantText ?? "done";
+    const model = opts.model ?? MODEL;
+    const source = join(root.home, ".fx", "sessions", id);
+    mkdirSync(join(source, "tool-results"), { recursive: true, mode: 0o700 });
+    const handle = `result-${call.id}.txt`;
+    writeFileSync(join(source, "tool-results", handle), call.output, {
+      mode: 0o600,
+    });
+    const generation = "01".repeat(16);
+    const authority = "03".repeat(16);
+    const preferences = {
+      connection_id: "vercel",
+      model_id: model,
+      effort: "auto",
+      fast_mode: false,
+    };
+    const toolCall: Record<string, unknown> = {
+      id: call.id,
+      name: call.name,
+      arguments_json: call.argumentsJson,
+      provider_result: call.providerResult ?? null,
+    };
+    if (call.includeProvenance) toolCall.provenance = call.provenance;
+    const outputBytes = Buffer.byteLength(call.output);
+    const execution = {
+      schema_version: 4,
+      tool_steps: [
+        {
+          assistant: null,
+          tool_calls: [toolCall],
+          tool_results: [
+            {
+              tool_call_id: call.id,
+              tool_name: call.name,
+              status: "success",
+              output: call.output,
+              output_handle: handle,
+              preview: call.output.slice(0, 4096),
+              output_bytes: outputBytes,
+              stored_output_bytes: outputBytes,
+              truncated: outputBytes > 4096,
+              provider_native: call.providerNative ?? false,
+              created_at_ms: 25,
+              permission_feedback: [],
+              committed_file_presentation: null,
+              command_output_replay: null,
+              command_process_presentation: null,
+              terminal_action_presentation: null,
+            },
+          ],
+        },
+      ],
+      files: [],
+    };
+    const rawRecords: Array<Record<string, unknown>> = [
+      {
+        kind: "session_started",
+        payload: {
+          id,
+          created_at_ms: 10,
+          origin_workspace_root: root.workspace,
+          workspace_root: root.workspace,
+          conversation_language: "en",
+          preferences,
+        },
+      },
+      {
+        kind: "history_turn_committed",
+        payload: {
+          conversation_language: "en",
+          total_input_tokens: 1,
+          total_output_tokens: 1,
+          turn: {
+            kind: "assistant",
+            user: { text: "Check saved question.", images: [] },
+            assistant: assistantText,
+            execution,
+          },
+        },
+      },
+    ];
+    const records = rawRecords.map((record, index) => ({
+      schema_version: 1,
+      log_generation: generation,
+      seq: index + 1,
+      event_id: (index + 1).toString(16).padStart(2, "0").repeat(16),
+      timestamp_ms: (index + 1) * 10,
+      ...record,
+    }));
+    const lines = records.map((record) => `${JSON.stringify(record)}\n`);
+    const events = lines.join("");
+    const writeJson = (name: string, value: object) =>
+      writeFileSync(join(source, name), `${JSON.stringify(value)}\n`, {
+        mode: 0o600,
+      });
+    writeFileSync(join(source, "events.jsonl"), events, { mode: 0o600 });
+    writeJson("authority.json", {
+      schema_version: 1,
+      storage_format: "event_log_v1",
+      session_id: id,
+      authority_id: authority,
+      source: "native_create",
+    });
+    writeJson("session.json", {
+      schema_version: 3,
+      storage_format: "event_log_v1",
+      id,
+      authority_id: authority,
+      log_generation: generation,
+      created_at_ms: 10,
+      updated_at_ms: 20,
+      origin_workspace_root: root.workspace,
+      workspace_root: root.workspace,
+      conversation_language: "en",
+      history_len: 1,
+      total_input_tokens: 1,
+      total_output_tokens: 1,
+      last_event_seq: records.length,
+      event_log_bytes: Buffer.byteLength(events),
+      event_log_stat_fingerprint: "00".repeat(32),
+      generation_base_seq: 1,
+      generation_base_bytes: Buffer.byteLength(lines[0]!),
+      checkpoint_seq: null,
+      checkpoint_sha256: null,
+      preferences,
+    });
+    writeJson(`commit.${generation}.json`, {
+      schema_version: 1,
+      session_id: id,
+      log_generation: generation,
+      through_seq: records.length,
+      through_event_id: records.at(-1)!.event_id,
+      through_event_log_bytes: Buffer.byteLength(events),
+    });
+  }
+
+  function writeLegacySnapshotV1(
+    root: IsolatedRoot,
+    id: string,
+    call: SavedCallSpec,
+    assistantText = "done",
+  ): void {
+    const source = join(root.home, ".fx", "sessions", id);
+    mkdirSync(join(source, "tool-results"), { recursive: true, mode: 0o700 });
+    const handle = `result-${call.id}.txt`;
+    writeFileSync(join(source, "tool-results", handle), call.output, {
+      mode: 0o600,
+    });
+    const toolCall: Record<string, unknown> = {
+      id: call.id,
+      name: call.name,
+      arguments_json: call.argumentsJson,
+      provider_result: call.providerResult ?? null,
+    };
+    if (call.includeProvenance) toolCall.provenance = call.provenance;
+    const outputBytes = Buffer.byteLength(call.output);
+    writeFileSync(
+      join(source, "session.json"),
+      `${JSON.stringify({
+        schema_version: 2,
+        id,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        workspace_root: root.workspace,
+        conversation_language: "en",
+        history_len: 1,
+        context_history_start: 0,
+        history: [
+          {
+            kind: "assistant",
+            user: { text: "Check snapshot question.", images: [] },
+            assistant: assistantText,
+            execution: {
+              schema_version: 2,
+              tool_steps: [
+                {
+                  assistant: null,
+                  tool_calls: [toolCall],
+                  tool_results: [
+                    {
+                      tool_call_id: call.id,
+                      tool_name: call.name,
+                      status: "success",
+                      output: call.output,
+                      output_handle: handle,
+                      preview: call.output.slice(0, 4096),
+                      output_bytes: outputBytes,
+                      stored_output_bytes: outputBytes,
+                      truncated: outputBytes > 4096,
+                      provider_native: call.providerNative ?? false,
+                      created_at_ms: 2,
+                      permission_feedback: [],
+                    },
+                  ],
+                },
+              ],
+              files: [],
+              steering: [],
+            },
+          },
+        ],
+        total_input_tokens: 1,
+        total_output_tokens: 1,
+      })}\n`,
+      { mode: 0o600 },
+    );
+  }
+
+  function storedToolCallLine(
+    home: string,
+    id: string,
+    callId: string,
+  ): Record<string, unknown> | undefined {
+    const line = logLines(home, id).find(
+      (entry: any) =>
+        entry.kind === "item" &&
+        entry.type === "tool_call" &&
+        entry.data?.call_id === callId,
+    ) as { data?: Record<string, unknown> } | undefined;
+    return line?.data;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "saved sessions preserve tool call provenance and distrust legacy omitted records on resume",
+    async () => {
+      const answers = JSON.stringify([
+        { question: "Proceed?", answer: "SAVED_ANSWER_MARKER" },
+      ]);
+      const directArgs = JSON.stringify({ questions: [] });
+      const toolboxArgs = JSON.stringify({
+        run: "ask_user_question",
+        arguments: { questions: [] },
+      });
+
+      // 1) Legacy v1 event_log and snapshot sessions: open cleanly, preserve explicit
+      // provenance, keep omitted provenance omitted in converted v2 log, and do not
+      // render omitted-provenance questions as answered historical resolutions.
+      const histCases = [
+        { label: "v1-omitted-direct", kind: "event_log" as const, name: "ask_user_question", args: directArgs, includeProvenance: false, provenance: undefined, expectedSaved: undefined as string | undefined, checkTui: true },
+        { label: "v1-omitted-toolbox", kind: "event_log" as const, name: "toolbox", args: toolboxArgs, includeProvenance: false, provenance: undefined, expectedSaved: undefined as string | undefined, checkTui: false },
+        { label: "v1-provider-null-payload", kind: "event_log" as const, name: "ask_user_question", args: directArgs, includeProvenance: true, provenance: "provider_executed", expectedSaved: "provider_executed", checkTui: true },
+        { label: "v1-local-explicit", kind: "event_log" as const, name: "ask_user_question", args: directArgs, includeProvenance: true, provenance: "fx_local", expectedSaved: "fx_local", checkTui: true },
+        { label: "snapshot-omitted-direct", kind: "snapshot" as const, name: "ask_user_question", args: directArgs, includeProvenance: false, provenance: undefined, expectedSaved: undefined as string | undefined, checkTui: false },
+      ];
+      for (const [idx, item] of histCases.entries()) {
+        const root = createIsolatedRoot();
+        const sid = `provhist000${idx}`;
+        const spec: SavedCallSpec = {
+          id: "q_hist",
+          name: item.name,
+          argumentsJson: item.args,
+          output: answers,
+          providerResult: null,
+          includeProvenance: item.includeProvenance,
+          provenance: item.provenance,
+        };
+        if (item.kind === "event_log") writeLegacyEventLogV1(root, sid, spec);
+        else writeLegacySnapshotV1(root, sid, spec);
+        const gateway = startReviewCapturingGateway([fakeGatewayFinalText("OK")], []);
+        const tracePath = join(root.root, `${item.label}.trace`);
+        if (item.checkTui) {
+          activeSession = await TmuxSession.create({
+            cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sid)}`,
+            cwd: root.workspace,
+            env: { ...gatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TEST_SKIP_ONBOARDING: "1" },
+            stderrPath: join(root.root, `${item.label}.stderr`),
+            width: 120,
+            height: 30,
+          });
+          await activeSession.waitForText("done", TIMEOUT);
+          await activeSession.waitForStableComposer(TIMEOUT);
+          const scrollback = await activeSession.captureFullScrollback();
+          if (item.expectedSaved === "fx_local") {
+            expect(scrollback, item.label).toContain("1) Proceed?");
+          } else {
+            expect(scrollback, item.label).not.toContain("1) Proceed?");
+          }
+          await activeSession.sendText("/quit");
+          expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
+          await activeSession.kill();
+          activeSession = null;
+        } else {
+          const res = await runFx(
+            ["ask", "--quiet", "--json", "--resume", sid, "Continue."],
+            { cwd: root.workspace, env: { ...gatewayEnv(root, gateway), FX_TRACE_LOG: tracePath }, timeoutMs: TIMEOUT },
+          );
+          expect(res.code, `${item.label} trace=${tracePath} stderr=${res.stderr}`).toBe(0);
+        }
+        gateway.stop();
+        gateways.pop();
+        const savedCall = storedToolCallLine(root.home, sid, "q_hist");
+        expect(savedCall, item.label).toBeDefined();
+        expect(savedCall?.provenance, item.label).toBe(item.expectedSaved);
+      }
+
+      // 2) Open v2 turn killed mid-turn: stripping provenance from the saved
+      // ask_user_question tool_call makes auto-mode review treat it as untrusted,
+      // while explicit fx_local stays trusted as user_answer.
+      for (const strip of [true, false]) {
+        const label = strip ? "v2-open-stripped" : "v2-open-local";
+        const root = createIsolatedRoot();
+        writeFileSync(join(root.workspace, "note.txt"), "hello\n");
+        let step2Arrived!: () => void;
+        const waitStep2 = new Promise<void>((r) => { step2Arrived = r; });
+        let releaseStep2!: () => void;
+        const holdStep2 = new Promise<void>((r) => { releaseStep2 = r; });
+        const gw1 = startReviewCapturingGateway(
+          [
+            fakeGatewaySse([
+              { type: "tool-call", toolCallId: "q_open", toolName: "ask_user_question", input: { questions: [{ question: "Proceed?", options: [{ label: "Yes" }] }] } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]),
+            async () => {
+              step2Arrived();
+              await holdStep2;
+              return fakeGatewayFinalText("held");
+            },
+          ],
+          [],
+        );
+        const child = spawnFx(["ask", "--quiet", "--json", "Open turn."], {
+          cwd: root.workspace,
+          env: gatewayEnv(root, gw1),
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        const exited = new Promise<void>((r) => child.once("exit", () => r()));
+        await waitStep2;
+        child.kill("SIGKILL");
+        await exited;
+        releaseStep2();
+        gw1.stop();
+        gateways.pop();
+        const sid = rootSessionIds(root.home)[0]!;
+        const bytes = Buffer.from(answers, "utf8");
+        const digest = createHash("sha256").update(bytes).digest("hex");
+        writeFileSync(join(root.home, ".fx", "sessions", "v2", sid, "blobs", digest), bytes);
+        rebuildLog(root.home, sid, (line) => {
+          if (strip && line.kind === "item" && (line.type === "tool_call" || line.type === "tool_running") && line.data?.call_id === "q_open") {
+            const data = { ...line.data };
+            delete data.provenance;
+            return { ...line, data };
+          }
+          if (line.kind === "item" && line.type === "tool_result" && line.data?.call_id === "q_open") {
+            const ref = typeof line.data.artifact_ref === "string"
+              ? line.data.artifact_ref.replace(/[0-9a-f]{64}/, digest)
+              : `result-${digest}.txt`;
+            return {
+              ...line,
+              blobs: [digest],
+              data: {
+                ...line.data,
+                status: "success",
+                artifact_ref: ref,
+                output_bytes: bytes.length,
+                stored_bytes: bytes.length,
+                completeness: "complete",
+                preview: answers,
+              },
+            };
+          }
+          return line;
+        });
+        const reviewBodies: string[] = [];
+        const gw2 = startReviewCapturingGateway(
+          [
+            commandCall("python3 -c 'print(1)'", "sh_open"),
+            fakeGatewayFinalText(`DONE_${label}`),
+          ],
+          reviewBodies,
+        );
+        const tracePath = join(root.root, `${label}.trace`);
+        activeSession = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sid)}`,
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gw2), FX_TRACE_LOG: tracePath, FX_TEST_SKIP_ONBOARDING: "1" },
+          stderrPath: join(root.root, `${label}.stderr`),
+          width: 120,
+          height: 30,
+        });
+        await activeSession.waitForText(`DONE_${label}`, TIMEOUT);
+        await activeSession.sendText("/quit");
+        expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await activeSession.kill();
+        activeSession = null;
+        gw2.stop();
+        gateways.pop();
+        expect(reviewBodies.length, label).toBeGreaterThanOrEqual(1);
+        const prior = reviewPriorLines(reviewBodies[0]!).join("\n");
+        if (strip) {
+          assertNoTrustedUserAnswer(reviewBodies, label);
+          expect(prior, label).toContain("prior_tool_result[0].content_untrusted:");
+        } else {
+          expect(prior, label).toContain(".user_answer:");
+          expect(prior, label).toContain("SAVED_ANSWER_MARKER");
+        }
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+  test(
+    "compaction trusts saved question answers only with explicit fx_local provenance",
+    async () => {
+      const compactModel = "fixture/compaction";
+      const checkpointMarker = "fx-compactor-v1\n";
+      const notTheirs = "[check: not the user's exact words]";
+      const bigReply = Array.from(
+        { length: 14_000 },
+        (_, n) => `Reference line ${n}: detail that only the summary keeps.\n`,
+      ).join("");
+      const answers = JSON.stringify([
+        { question: "Ship?", answer: "deploy now" },
+      ]);
+      const cases = [
+        { label: "event-omitted", kind: "event_log" as const, includeProvenance: false, provenance: undefined, trusted: false },
+        { label: "event-provider", kind: "event_log" as const, includeProvenance: true, provenance: "provider_executed", trusted: false },
+        { label: "event-local", kind: "event_log" as const, includeProvenance: true, provenance: "fx_local", trusted: true },
+        { label: "snapshot-omitted", kind: "snapshot" as const, includeProvenance: false, provenance: undefined, trusted: false },
+        { label: "v2-stripped", kind: "v2_stripped" as const, includeProvenance: true, provenance: "fx_local", trusted: false },
+      ];
+      for (const [idx, item] of cases.entries()) {
+        const root = createIsolatedRoot();
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ model: compactModel, sandbox: "none", auto_upgrade: false }),
+        );
+        const sid = `cmpprov0000${idx}`;
+        const spec: SavedCallSpec = {
+          id: "ask_cmp",
+          name: "ask_user_question",
+          argumentsJson: JSON.stringify({ questions: [] }),
+          output: answers,
+          providerResult: null,
+          includeProvenance: item.includeProvenance,
+          provenance: item.provenance,
+        };
+        if (item.kind === "snapshot") {
+          writeLegacySnapshotV1(root, sid, spec, bigReply);
+        } else {
+          writeLegacyEventLogV1(root, sid, spec, {
+            assistantText: item.kind === "v2_stripped" ? "seed" : bigReply,
+            model: compactModel,
+          });
+        }
+        if (item.kind === "v2_stripped") {
+          const seedGw = startDynamicFakeGateway(
+            () => fakeGatewaySse([
+              { type: "text-delta", id: "t1", delta: bigReply },
+              { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+            ]),
+            { models: [{ id: compactModel, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] },
+          );
+          gateways.push(seedGw);
+          const seedRes = await runFx(
+            ["ask", "--quiet", "--json", "--resume", sid, "Convert."],
+            {
+              cwd: root.workspace,
+              env: {
+                ...gatewayEnv(root, seedGw),
+                FX_MODEL: compactModel,
+                FX_TEST_GATEWAY_MODELS_URL: `${seedGw.baseUrl}/coding-agent/v1/models`,
+              },
+              timeoutMs: TIMEOUT,
+            },
+          );
+          seedGw.stop();
+          gateways.pop();
+          expect(seedRes.code, seedRes.stderr).toBe(0);
+          rebuildLog(root.home, sid, (line) => {
+            if (line.kind !== "item" || line.type !== "tool_call") return line;
+            const data = { ...line.data };
+            delete data.provenance;
+            return { ...line, data };
+          });
+        }
+        let summaryCalls = 0;
+        const gateway = startDynamicFakeGateway(
+          (body: string) => {
+            const req = JSON.parse(body) as {
+              tools?: unknown[];
+              toolChoice?: { type?: string };
+            };
+            if (req.tools?.length === 0 && req.toolChoice?.type === "none") {
+              summaryCalls += 1;
+              return fakeGatewayFinalText(
+                'Turn 1\nIn between: asked a question.\nT1: asked whether to ship\n\nRules:\n- R1 (T1): "deploy now"',
+              );
+            }
+            return fakeGatewayFinalText("RESUMED_OK");
+          },
+          {
+            models: [
+              {
+                id: compactModel,
+                type: "language",
+                tags: ["tool-use"],
+                context_window: 128000,
+                max_tokens: 8192,
+              },
+            ],
+          },
+        );
+        gateways.push(gateway);
+        const tracePath = join(root.root, `cmp-${item.label}.trace`);
+        const res = await runFx(
+          ["ask", "--quiet", "--json", "--resume", sid, "Continue after question."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...gatewayEnv(root, gateway),
+              FX_MODEL: compactModel,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TRACE_LOG: tracePath,
+            },
+            timeoutMs: TIMEOUT * 2,
+          },
+        );
+        gateway.stop();
+        gateways.pop();
+        expect(res.code, `${item.label} trace=${tracePath} stderr=${res.stderr}`).toBe(0);
+        expect(summaryCalls, item.label).toBeGreaterThan(0);
+        const compacted = endedLogLines(root.home, sid).find(
+          (line: any) => line.kind === "compacted",
+        ) as { data: { summary: string } } | undefined;
+        expect(compacted, item.label).toBeDefined();
+        const saved = compacted!.data.summary;
+        expect(saved.startsWith(checkpointMarker), item.label).toBe(true);
+        const ruleText: string = JSON.parse(
+          saved.slice(checkpointMarker.length),
+        ).entries[0].text;
+        expect(ruleText, item.label).toBe(
+          item.trusted ? 'R1 (T1): "deploy now"' : `R1 (T1): "deploy now" ${notTheirs}`,
+        );
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+  test(
+    "seeded fuzz: persisted tool call provenance stays fail-closed across resume",
+    async () => {
+      const rand = mulberry32(0x5f201408);
+      const compactModel = "fixture/compaction";
+      const checkpointMarker = "fx-compactor-v1\n";
+      const notTheirs = "[check: not the user's exact words]";
+      const bigReply = Array.from(
+        { length: 14_000 },
+        (_, n) => `Reference line ${n}: detail that only the summary keeps.\n`,
+      ).join("");
+      const invalidValues: unknown[] = [null, 0, true, "other", [102, 120]];
+      const names = ["ask_user_question", "toolbox", "read_file"];
+      let sawUntrustedAsk = 0;
+      let sawTrustedAsk = 0;
+      for (let trial = 0; trial < 12; trial++) {
+        const root = createIsolatedRoot();
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ model: compactModel, sandbox: "none", auto_upgrade: false }),
+        );
+        const sid = `fuzzprov${String(trial).padStart(4, "0")}`;
+        const useInvalid = trial === 1 || trial === 7;
+        const format = rand() < 0.65 ? "event_log" : "snapshot";
+        const name = trial % 3 === 0 ? "ask_user_question" : names[Math.floor(rand() * names.length)]!;
+        const toolboxAsk = name === "toolbox" && rand() < 0.8;
+        const args = toolboxAsk
+          ? JSON.stringify({ run: "ask_user_question", arguments: { questions: [] } })
+          : JSON.stringify({ questions: [] });
+        const hasPayload = rand() < 0.3;
+        const providerNative = rand() < 0.3;
+        const provKind = trial % 4;
+        const includeProvenance = useInvalid || provKind !== 0;
+        const provenance = useInvalid
+          ? invalidValues[trial % invalidValues.length]
+          : provKind === 1
+            ? "provider_executed"
+            : "fx_local";
+        const answer = `FUZZ_PROV_${trial}`;
+        const output =
+          name === "read_file"
+            ? "plain text"
+            : JSON.stringify([{ question: "Q?", answer }]);
+        const spec: SavedCallSpec = {
+          id: `c_${trial}`,
+          name,
+          argumentsJson: args,
+          output,
+          providerResult: hasPayload ? output : null,
+          providerNative,
+          includeProvenance,
+          provenance,
+        };
+        if (format === "event_log") {
+          writeLegacyEventLogV1(root, sid, spec, { assistantText: bigReply, model: compactModel });
+        } else {
+          writeLegacySnapshotV1(root, sid, spec, bigReply);
+        }
+
+        const gateway = startDynamicFakeGateway(
+          (body: string) => {
+            const req = JSON.parse(body) as {
+              tools?: unknown[];
+              toolChoice?: { type?: string };
+            };
+            if (req.tools?.length === 0 && req.toolChoice?.type === "none") {
+              return fakeGatewayFinalText(
+                `Turn 1\nIn between: ran tool.\nT1: checked\n\nRules:\n- R1 (T1): "${answer}"`,
+              );
+            }
+            return fakeGatewayFinalText("OK");
+          },
+          { models: [{ id: compactModel, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] },
+        );
+        gateways.push(gateway);
+        const tracePath = join(root.root, `fuzz-prov-${trial}.trace`);
+        const res = await runFx(
+          ["ask", "--quiet", "--json", "--resume", sid, `Trial ${trial}`],
+          {
+            cwd: root.workspace,
+            env: {
+              ...gatewayEnv(root, gateway),
+              FX_MODEL: compactModel,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TRACE_LOG: tracePath,
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+        gateway.stop();
+        gateways.pop();
+        expect(res.signal, `trial ${trial} crashed`).toBeNull();
+        if (useInvalid) {
+          expect(res.code, `trial ${trial} should reject invalid provenance`).not.toBe(0);
+          continue;
+        }
+        expect(res.code, `trial ${trial} stderr=${res.stderr}`).toBe(0);
+        const savedCall = storedToolCallLine(root.home, sid, `c_${trial}`);
+        expect(savedCall, `trial ${trial}`).toBeDefined();
+        const wantSaved = hasPayload || provenance === "provider_executed"
+          ? "provider_executed"
+          : includeProvenance
+            ? "fx_local"
+            : undefined;
+        expect(savedCall?.provenance, `trial ${trial}`).toBe(wantSaved);
+        const compacted = endedLogLines(root.home, sid).find(
+          (line: any) => line.kind === "compacted",
+        ) as { data: { summary: string } } | undefined;
+        expect(compacted, `trial ${trial}`).toBeDefined();
+        const ruleText: string = JSON.parse(
+          compacted!.data.summary.slice(checkpointMarker.length),
+        ).entries[0].text;
+        const isAsk = name === "ask_user_question" || toolboxAsk;
+        const trusted =
+          isAsk &&
+          includeProvenance &&
+          provenance === "fx_local" &&
+          !hasPayload &&
+          !providerNative;
+        if (trusted) {
+          sawTrustedAsk++;
+          expect(ruleText, `trial ${trial}`).toBe(`R1 (T1): "${answer}"`);
+        } else {
+          if (isAsk) sawUntrustedAsk++;
+          expect(ruleText, `trial ${trial}`).toBe(`R1 (T1): "${answer}" ${notTheirs}`);
+        }
+      }
+      expect(sawUntrustedAsk).toBeGreaterThanOrEqual(2);
+      expect(sawTrustedAsk).toBeGreaterThanOrEqual(1);
+    },
+    TIMEOUT * 6,
+  );
+});
+
+describe("auto mode shell admission", () => {
+  function holdShellReview(id: string) {
+    return (body: string) => {
+      const quoted = reviewedActionEvidence(body);
+      const evidence = quoted.length >= 4 ? quoted : '"action":"run"';
+      return fakeGatewayPermissionDecision("caution", id, "review hold", evidence);
+    };
+  }
+
+  function initShellAllowlistWorkspace(root: IsolatedRoot, withCommit = false) {
+    runGit(root.workspace, ["init", "-q"]);
+    writeFileSync(
+      join(root.workspace, "package.json"),
+      JSON.stringify({ name: "t", version: "0.0.0", scripts: { test: "echo ALLOW_OK" } }),
+    );
+    writeFileSync(join(root.workspace, "README.md"), "hello\n");
+    if (withCommit) {
+      runGit(root.workspace, ["config", "user.email", "t@example.com"]);
+      runGit(root.workspace, ["config", "user.name", "t"]);
+      runGit(root.workspace, ["commit", "--allow-empty", "-m", "init", "-q"]);
+    }
+  }
+
+  function shellAllowlistEnv(
+    root: IsolatedRoot,
+    gateway: ReturnType<typeof startFakeGateway>,
+    tracePath: string,
+    extraPathPrefix?: string,
+  ) {
+    return {
+      ...gatewayEnv(root, gateway),
+      FX_TRACE_LOG: tracePath,
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+      TYPESAFE_API_KEY: undefined,
+      npm_config_offline: "true",
+      npm_config_registry: "http://127.0.0.1:9",
+      npm_config_audit: "false",
+      npm_config_fund: "false",
+      ...(extraPathPrefix
+        ? { PATH: `${extraPathPrefix}:${process.env.PATH ?? "/usr/bin:/bin"}` }
+        : {}),
+    };
+  }
+
+  async function runOne(spec: {
+    id: string;
+    callId?: string;
+    command: string;
+    profile: "default" | "clean";
+    expectKind: "reviewed" | "direct" | "allow" | "deny" | "ask";
+    settings?: Record<string, unknown>;
+    withCommit?: boolean;
+    seedCtx?: string;
+  }) {
+    const root = createIsolatedRoot();
+    initShellAllowlistWorkspace(root, spec.withCommit ?? false);
+    if (spec.settings) {
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ sandbox: "none", ...spec.settings }),
+      );
+    }
+    const zigMarker = join(root.root, "zig-ran");
+    const stubBin = installRecorder(root, "zig", zigMarker);
+    const tracePath = join(root.root, `${spec.id}.trace.log`);
+    let turn = 0;
+    const callId = spec.callId ?? `call_${spec.id}`;
+    const gateway = startDynamicFakeGateway(
+      () => {
+        turn += 1;
+        if (turn === 1) {
+          return spec.profile === "clean"
+            ? cleanCommandCall(spec.command, callId)
+            : commandCall(spec.command, callId);
+        }
+        return fakeGatewayFinalText("done");
+      },
+      {
+        classifierResponses: Array.from({ length: 4 }, (_, i) => holdShellReview(`rev_${spec.id}_${i}`)),
+        classifierDecision: "caution",
+      },
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "--no-save", `Run ${spec.id}`],
+        {
+          bin: FX_BIN,
+          cwd: root.workspace,
+          env: shellAllowlistEnv(root, gateway, tracePath, stubBin),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      const prefix = spec.seedCtx ? `${spec.seedCtx} ` : "";
+      const ctx = `${prefix}${spec.id} (${spec.profile}: ${spec.command}) trace=${tracePath} stderr=${result.stderr}`;
+      if (spec.expectKind === "ask") {
+        expect(gateway.classifierRequests.length, ctx).toBe(0);
+        expect(result.code, ctx).not.toBe(0);
+        expect(result.stdout, ctx).toContain("NonInteractivePermissionRequired");
+        expect(result.stderr, ctx).toContain("permission rule asks before this action");
+        return;
+      }
+      expect(result.code, ctx).toBe(0);
+      expect(gateway.requests.length, ctx).toBeGreaterThanOrEqual(2);
+      const lastBody = gateway.requests.at(-1)!.body as string;
+
+      if (spec.expectKind === "reviewed") {
+        expect(gateway.classifierRequests.length, ctx).toBeGreaterThanOrEqual(1);
+        expect(toolResultText(lastBody, callId, "execution-denied"), ctx).toContain("review_caution");
+        expect(existsSync(zigMarker), ctx).toBe(false);
+      } else if (spec.expectKind === "direct") {
+        expect(gateway.classifierRequests.length, ctx).toBe(0);
+        expect(toolResultText(lastBody, callId, "text"), ctx).toContain('"exit_code":0');
+      } else if (spec.expectKind === "allow") {
+        expect(gateway.classifierRequests.length, ctx).toBe(0);
+        expect(toolResultText(lastBody, callId, "text"), ctx).toContain("ALLOW_OK");
+      } else {
+        expect(gateway.classifierRequests.length, ctx).toBe(0);
+        const reason = toolResultText(lastBody, callId, "execution-denied");
+        expect(reason, ctx).toContain("policy_denied");
+        expect(reason, ctx).not.toContain(root.workspace);
+      }
+    } finally {
+      gateway.stop();
+    }
+  }
+
+  test(
+    "auto mode reviews non-direct commands and honors rules",
+    async () => {
+      const cases: Array<Parameters<typeof runOne>[0]> = [
+        { id: "rev_zig", command: "zig build --help", profile: "default", expectKind: "reviewed" },
+        { id: "rev_npm", command: "npm test", profile: "default", expectKind: "reviewed" },
+        { id: "rev_bun", command: "bun -v", profile: "default", expectKind: "reviewed" },
+        { id: "rev_pnpm", command: "pnpm -v", profile: "default", expectKind: "reviewed" },
+        { id: "rev_yarn", command: "yarn -v", profile: "default", expectKind: "reviewed" },
+        { id: "rev_node", command: "node -v", profile: "default", expectKind: "reviewed" },
+        { id: "rev_which", command: "which sh", profile: "default", expectKind: "reviewed" },
+        { id: "rev_printf_def", command: "printf 'hi\\n'", profile: "default", expectKind: "reviewed" },
+        { id: "rev_cat_file", command: "cat README.md", profile: "clean", expectKind: "reviewed" },
+        { id: "rev_and", command: "ls && pwd", profile: "clean", expectKind: "reviewed" },
+        { id: "rev_redir", command: "git status 2>&1", profile: "clean", expectKind: "reviewed" },
+        { id: "dir_git_def", command: "git status", profile: "default", expectKind: "direct" },
+        { id: "dir_git_clean", command: "git status", profile: "clean", expectKind: "direct" },
+        { id: "dir_pwd_clean", command: "pwd", profile: "clean", expectKind: "direct" },
+        { id: "dir_ls_clean", command: "ls", profile: "clean", expectKind: "direct" },
+        { id: "dir_cat_pipe", command: "pwd | cat", profile: "clean", expectKind: "direct" },
+        { id: "dir_printf", command: "printf 'hi\\n'", profile: "clean", expectKind: "direct" },
+        { id: "dir_wc", command: "pwd | wc -l", profile: "clean", expectKind: "direct" },
+        { id: "dir_head", command: "pwd | head -n 1", profile: "clean", expectKind: "direct" },
+        { id: "dir_tail", command: "pwd | tail -n 1", profile: "clean", expectKind: "direct" },
+        { id: "dir_grep", command: "pwd | grep /", profile: "clean", expectKind: "direct" },
+        {
+          id: "rule_allow_npm",
+          command: "npm test",
+          profile: "clean",
+          expectKind: "allow",
+          settings: { permission: { bash: { "npm test": "allow" } } },
+        },
+        {
+          id: "rule_deny_pwd",
+          command: "pwd",
+          profile: "clean",
+          expectKind: "deny",
+          settings: { permission: { bash: { pwd: "deny", "git status": "deny" } } },
+        },
+        {
+          id: "rule_deny_git",
+          command: "git status",
+          profile: "default",
+          expectKind: "deny",
+          settings: { permission: { bash: { pwd: "deny", "git status": "deny" } } },
+        },
+        {
+          id: "rule_ask_pwd",
+          command: "pwd",
+          profile: "clean",
+          expectKind: "ask",
+          settings: { permission: { bash: { pwd: "ask" } } },
+        },
+      ];
+
+      for (let i = 0; i < cases.length; i += 3) {
+        await Promise.all(cases.slice(i, i + 3).map((spec) => runOne(spec)));
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "fixed-seed fuzz of auto mode shell admission reviews non-direct commands",
+    async () => {
+      const SEED = 0x20261227 >>> 0;
+      let state = SEED;
+      const next = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+
+      const pools = {
+        reviewed_default: ["zig build --help", "npm test", "node -v", "which sh", "ls", "pwd", "printf 'hi\\n'"],
+        reviewed_clean: [
+          "zig build --help",
+          "npm test",
+          "bun -v",
+          "pnpm -v",
+          "yarn -v",
+          "node -v",
+          "which sh",
+          "ls && pwd",
+          "git status 2>&1",
+          "cat README.md",
+        ],
+        direct_clean: [
+          "pwd",
+          "ls",
+          "pwd | cat",
+          "printf 'hi\\n'",
+          "pwd | wc -l",
+          "pwd | head -n 1",
+          "pwd | tail -n 1",
+          "pwd | grep /",
+          "git status",
+          "git diff",
+          "git log -n 1",
+        ],
+        direct_default: ["git status", "git diff", "git log -n 1"],
+      } as const;
+      const kinds = ["reviewed_default", "reviewed_clean", "direct_clean", "direct_default"] as const;
+
+      const iterations = 18;
+      const batchSize = 3;
+      const trials = Array.from({ length: iterations }, (_, index) => {
+        const kind = pick(kinds);
+        let command: string = pick(pools[kind]);
+        let expectReviewed = kind.startsWith("reviewed_");
+        if (next() < 0.25) {
+          command = `${command}${pick([" && pwd", " 2>&1"])}`;
+          expectReviewed = true;
+        }
+        return { index, kind, command, expectReviewed };
+      });
+
+      for (let i = 0; i < trials.length; i += batchSize) {
+        await Promise.all(
+          trials.slice(i, i + batchSize).map(({ index, kind, command, expectReviewed }) =>
+            runOne({
+              id: `fuzz-${index}`,
+              callId: `fz_${index}`,
+              command,
+              profile: kind.endsWith("_clean") ? "clean" : "default",
+              expectKind: expectReviewed ? "reviewed" : "direct",
+              withCommit: true,
+              seedCtx: `seed=0x${SEED.toString(16)} trial=${index} kind=${kind}`,
+            }),
+          ),
+        );
+      }
+    },
+    TIMEOUT * 4,
   );
 });

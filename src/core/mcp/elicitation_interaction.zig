@@ -251,7 +251,7 @@ const FieldValue = struct {
     }
 };
 
-/// Traces the answers a form drops without sending them: how many and why, never their text (RULES.md R3.8).
+/// Traces the answers a form drops without sending them: how many and why, never their text (RULES.md D9).
 fn traceDroppedFormAnswers(values: []const FieldValue, reason: []const u8) void {
     if (!debug_trace.isScopeEnabled("mcp")) return;
     var answered: usize = 0;
@@ -1869,7 +1869,6 @@ test "legacy URL completion is separate from consent and supports bounded manual
         Fixture.legacyOrigin(),
         .{
             .input_requests_json = required_json,
-            .legacy_retry_without_responses = true,
             .legacy_url_phase = .await_completion,
             .legacy_url_completion_signal = &signal,
         },
@@ -1894,7 +1893,6 @@ test "legacy URL completion is separate from consent and supports bounded manual
         Fixture.legacyOrigin(),
         .{
             .input_requests_json = required_json,
-            .legacy_retry_without_responses = true,
             .legacy_url_phase = .await_completion,
             .legacy_url_completion_signal = &signal,
         },

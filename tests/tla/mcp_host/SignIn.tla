@@ -118,6 +118,17 @@ Phases == {"unused", "open", "consumed", "redeeming", "confirming", "closed"}
 \* (refuse_unrenewed), or fails (a 5xx, a dropped connection, no answer in time,
 \* a 403 that isn't a step-up).
 Answers == {"accept", "refuse", "fail", "refuse_unrenewed"}
+\* Restricts ck[1].srv in Init so SignIn.stress can be checked in four disjoint
+\* parts (one per value of Answers). Proof: no action in Next changes ck[k].srv
+\* (every ck' update only changes .notified, .asked, or .taken), so ck[1].srv is
+\* constant along every behavior and the four parts partition both the reachable
+\* states and the behavior set with no overlap. Leaving FirstAnswers as Answers
+\* keeps every existing config unchanged.
+FirstAnswers == Answers
+FirstAccept == {"accept"}
+FirstRefuse == {"refuse"}
+FirstFail == {"fail"}
+FirstRefuseUnrenewed == {"refuse_unrenewed"}
 \* The answers that refuse the token. The 401 stands whatever the refresh does after it.
 Refusals == {"refuse", "refuse_unrenewed"}
 \* The host's reading of a 401 whose refresh got no usable answer. fx has it as a
@@ -206,6 +217,7 @@ Init ==
     /\ shownUrl = [k \in Logins |-> FALSE]
     /\ indicator = FALSE /\ saved = {}
     /\ ck \in [Logins -> [srv : Answers, notified : {FALSE}, asked : {FALSE}, taken : {FALSE}]]
+    /\ ck[1].srv \in FirstAnswers
     /\ next = 1
     /\ badRedeem = FALSE /\ foreignTaken = FALSE
     /\ unread = FALSE /\ swapped = FALSE /\ gone = {} /\ events = [k \in Logins |-> <<>>]

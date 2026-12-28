@@ -56,7 +56,6 @@ const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const mcp_access_policy = @import("../mcp/access_policy.zig");
 const tool_admission = @import("tool_admission.zig");
-const tool_args = @import("tool_args.zig");
 const command_result_mapping = @import("command_result_mapping.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_specs = @import("tool_specs.zig");
@@ -82,7 +81,6 @@ const model_provider = @import("../config/model_provider.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
-const context_contract = @import("../workspace/context_contract.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
@@ -103,20 +101,12 @@ const ChatMessage = types.ChatMessage;
 
 const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
-const ToolPermissionDecision = types.ToolPermissionDecision;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
 const SessionRuntime = session_runtime.SessionRuntime;
 const WorkerRuntime = worker_runtime.WorkerRuntime;
 
-const helpers = struct {
-    const requiredStringArg = tool_args.requiredStringArg;
-    const parseToolArgsObject = tool_args.parseToolArgsObject;
-};
-
-const parseToolArgsObject = helpers.parseToolArgsObject;
 const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
-const host_capabilities = @import("../hosts/host.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const terminal_managed_observer = @import("../terminal/managed_observer.zig");
 
@@ -137,11 +127,11 @@ const ToolLifecyclePublisher = struct {
     push_fn: *const fn (*anyopaque, types.ToolLifecycleEvent) anyerror!void,
     save_bridge_call_fn: ?*const fn (*anyopaque, types.BridgeCallRecord) anyerror!void = null,
 
-    pub fn push(self: ToolLifecyclePublisher, event: types.ToolLifecycleEvent) anyerror!void {
+    fn push(self: ToolLifecyclePublisher, event: types.ToolLifecycleEvent) anyerror!void {
         return self.push_fn(self.context, event);
     }
 
-    pub fn saveBridgeCall(self: ToolLifecyclePublisher, record: types.BridgeCallRecord) anyerror!void {
+    fn saveBridgeCall(self: ToolLifecyclePublisher, record: types.BridgeCallRecord) anyerror!void {
         const save = self.save_bridge_call_fn orelse return;
         return save(self.context, record);
     }
@@ -158,7 +148,7 @@ const CommandStatusSink = struct {
 
 /// A surface's place for a tool call's progress line: `show_fn` shows `text`
 /// on the row of the call `call` names.
-pub const ProgressSink = struct {
+const ProgressSink = struct {
     context: *anyopaque,
     show_fn: *const fn (context: *anyopaque, call: types.ToolLifecycleId, text: []const u8) void,
 };
@@ -169,7 +159,6 @@ pub const Context = struct {
     access_scope: ?workspace_access.AccessScope = null,
     ignored_list_entries: []const []const u8,
     max_list_entries: usize,
-    max_read_file_bytes: usize,
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
@@ -207,7 +196,6 @@ pub const Context = struct {
     current_turn_messages: []const ChatMessage = &.{},
     gateway_retry_count: usize,
     gateway_chat_url: []const u8,
-    gateway_models_path: []const u8 = "/v1/models",
     agent_step_limit: usize,
     tool_registry: tool_dispatch.Registry = .{},
     host_tool_provider: ?tool_dispatch.HostToolProvider = null,
@@ -233,8 +221,6 @@ pub const Context = struct {
     skills_dir: []const u8 = "",
     skill_locations: ?*const skill_contract.Locations = null,
     context_limits: context_limits.Values = .{},
-    context_registry: context_contract.Registry,
-    context_enabled: bool = true,
     output_chunk_lifecycle_id: ?types.ToolLifecycleId = null,
     /// The row group of the call `output_chunk_lifecycle_id` names.
     output_chunk_presentation_group_id: ?types.ToolPresentationGroupId = null,
@@ -251,6 +237,10 @@ pub const Context = struct {
     command_timeout_started_ms: ?i64 = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
     command_replay_unavailable: bool = false,
+    has_trailing_ready_call: bool = false,
+    defer_wait: bool = false,
+    steer_yield_immediate: bool = false,
+    expected_read_identity: @FieldType(tool_dispatch.DispatchContext, "expected_read_identity") = null,
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
@@ -315,7 +305,6 @@ pub const Context = struct {
     /// How a host that is not the terminal puts questions to the user, such
     /// as an ACP client's form. Null when the host has no way.
     question_asker: ?tool_dispatch.QuestionAsker = null,
-    lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     lifecycle_scope: hooks.Scope = .{
         .kind = .interactive,
         .workspace_root = "",
@@ -369,7 +358,6 @@ pub const Context = struct {
             .permission_prompter = self.permission_prompter,
             .advertised_dynamic_tool_names = self.advertised_dynamic_tool_names,
             .mcp_runtime = mcpRuntimeCapabilities(self),
-            .context_limits = self.context_limits,
             .auto_classifier = self.admissionAutoClassifier(),
             .terminal_review_context = if (builtin_tools_built) self.terminalReviewContext() else null,
             .review_result_store = .{
@@ -512,14 +500,51 @@ pub fn checkToolAvailability(ctx: Context, arena: Allocator, call: ToolCall) !?[
     );
 }
 
+noinline fn recordToolDiag(ctx: *const Context, request: *const tool_contracts.ToolExecutionRequest, started_at_ms: i64, call_dir: []const u8, model_output: []const u8, outcome: @TypeOf(classifyReturnedToolCallOutcome(.{ .model_output = "" })), reads_startup_files: bool) void {
+    diagnostics.recordToolCallResult(.{ .name = request.call.name, .arguments_json = request.call.arguments_json, .model_output = model_output, .outcome = outcome, .started_at_ms = started_at_ms, .subagent_id = ctx.lifecycle_scope.subagent_id orelse 0, .turn_id = request.trace_turn_id, .step_id = request.trace_step_id, .chat = ctx.trace_chat, .call_id = request.call.id, .dir = call_dir, .reads_startup_files = reads_startup_files });
+}
+
+noinline fn awaitPendingCall(ctx: *const Context, request: *const tool_contracts.ToolExecutionRequest, await_call: *const tool_dispatch.AwaitCall) !ToolExecutionResult {
+    var dispatch_ctx = typedDispatchContextForCall(ctx.*, request.result_allocator, request.call);
+    dispatch_ctx.scratch_allocator = request.call_allocator;
+    dispatch_ctx.steer_yield_immediate = request.steer_yield_immediate;
+    dispatch_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
+    var dispatch_metadata: DispatchMetadata = .{};
+    dispatch_metadata.attach(&dispatch_ctx);
+    var result_commit_token: ?result_commit.Token = null;
+    dispatch_ctx.result_commit_sink = &result_commit_token;
+    var pending_slot: ?*tool_dispatch.PendingCall = null;
+    dispatch_ctx.pending_call_sink = &pending_slot;
+    const call_dir = workspace_access.AccessScope.primaryDirectoryOf(ctx.access_scope, ctx.workspace_root);
+    const dispatched = shell_impl.awaitDeferred(&dispatch_ctx, await_call) catch |err| {
+        if (result_commit_token) |token| token.cancel();
+        recordToolDiag(ctx, request, await_call.call.started_at_ms, call_dir, "", classifyToolExecutionError(err), false);
+        return err;
+    };
+    if (pending_slot) |still_pending| return .{ .model_output = "", .pending_call = still_pending };
+    const auth_res: tool_dispatch.AuthorizedDispatchResult = switch (dispatched) {
+        .success => |b| .{ .status = .success, .body = b },
+        .failure => |b| .{ .status = .failure, .body = b },
+        .rich => unreachable,
+    };
+    var execution = toolExecutionResultFromDispatch(auth_res, dispatch_metadata);
+    execution.model_output = auth_res.body;
+    if (execution.display_output == null) execution.display_output = dispatch_metadata.display_output;
+    execution.result_commit = result_commit_token;
+    if (await_call.action == .cancel) execution.cancelled = true;
+    const outcome = classifyReturnedToolCallOutcome(execution);
+    recordToolDiag(ctx, request, await_call.call.started_at_ms, call_dir, execution.model_output, outcome, outcome == .command_failed and callReadsStartupFiles(ctx.*, tool_dispatch.presentation_scratch_allocator, request.call));
+    return execution;
+}
+
 pub fn executeToolCallAuthorized(
     ctx: Context,
     request: tool_contracts.ToolExecutionRequest,
 ) !ToolExecutionResult {
-    var replay_continuation_transferred = request.command_replay_capture == null;
-    defer if (!replay_continuation_transferred) {
-        request.command_replay_capture.?.abort(request.result_allocator);
-    };
+    if (request.await_call) |await_call| {
+        if (comptime !builtin_tools_built) return error.UnsupportedTool;
+        return awaitPendingCall(&ctx, &request, await_call);
+    }
     var execution_ctx = ctx;
     execution_ctx.observer = request.observer orelse ctx.observer;
     execution_ctx.toolbox_behind = request.toolbox_behind;
@@ -552,9 +577,10 @@ pub fn executeToolCallAuthorized(
     execution_ctx.current_turn_messages = request.current_turn_messages;
     execution_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
     execution_ctx.output_chunk_presentation_group_id = request.presentation_group_id;
-    execution_ctx.command_timeout_started_ms = request.command_timeout_started_ms;
-    execution_ctx.command_replay_capture = request.command_replay_capture;
-    execution_ctx.command_replay_unavailable = request.command_replay_unavailable;
+    execution_ctx.has_trailing_ready_call = request.has_trailing_ready_call;
+    execution_ctx.defer_wait = request.defer_wait;
+    execution_ctx.steer_yield_immediate = request.steer_yield_immediate;
+    execution_ctx.expected_read_identity = request.expected_read_identity;
 
     const started_at_ms = io_mod.milliTimestamp();
     // The trace lists the call while it runs; its tool record comes when it
@@ -610,47 +636,16 @@ pub fn executeToolCallAuthorized(
             request.classification_complete,
             request.authorized_image_catalog,
         )) catch |err| {
-        diagnostics.recordToolCallResult(.{
-            .name = request.call.name,
-            .arguments_json = request.call.arguments_json,
-            .model_output = "",
-            .outcome = classifyToolExecutionError(err),
-            .started_at_ms = started_at_ms,
-            .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
-            .turn_id = request.trace_turn_id,
-            .step_id = request.trace_step_id,
-            .chat = execution_ctx.trace_chat,
-            .call_id = request.call.id,
-            .dir = call_dir,
-            // The tool returned no result, so nothing shows that a command
-            // ran: a run cancelled or out of time before it started ends here,
-            // as does a shell that could not start.
-            .reads_startup_files = false,
-        });
+        recordToolDiag(&execution_ctx, &request, started_at_ms, call_dir, "", classifyToolExecutionError(err), false);
         return if (err == error.CancelledBeforeExecution) error.Cancelled else err;
     };
-    const outcome = classifyReturnedToolCallOutcome(result);
-    diagnostics.recordToolCallResult(.{
-        .name = request.call.name,
-        .arguments_json = request.call.arguments_json,
-        .model_output = result.model_output,
-        .outcome = outcome,
-        .started_at_ms = started_at_ms,
-        .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
-        .turn_id = request.trace_turn_id,
-        .step_id = request.trace_step_id,
-        .chat = execution_ctx.trace_chat,
-        .call_id = request.call.id,
-        .dir = call_dir,
-        // Only a command that ran leaves a command result, which makes the call
-        // `command_failed`; a call refused before its command started, and one
-        // that succeeded, are not resolved again.
-        .reads_startup_files = builtin_tools_built and outcome == .command_failed and
-            callReadsStartupFiles(execution_ctx, tool_dispatch.presentation_scratch_allocator, request.call),
-    });
-    if (request.command_replay_capture) |continued| {
-        replay_continuation_transferred = result.command_replay_capture == continued;
+    var final_result = result;
+    if (final_result.pending_call != null) {
+        final_result.pending_call.?.started_at_ms = started_at_ms;
+        return final_result;
     }
+    const outcome = classifyReturnedToolCallOutcome(final_result);
+    recordToolDiag(&execution_ctx, &request, started_at_ms, call_dir, result.model_output, outcome, builtin_tools_built and outcome == .command_failed and callReadsStartupFiles(execution_ctx, tool_dispatch.presentation_scratch_allocator, request.call));
     return result;
 }
 
@@ -830,23 +825,6 @@ fn containsName(values: []const []const u8, needle: []const u8) bool {
         if (std.mem.eql(u8, value, needle)) return true;
     }
     return false;
-}
-
-pub fn executeToolCall(
-    ctx: Context,
-    arena: Allocator,
-    call: ToolCall,
-) !ToolExecutionResult {
-    return executeToolCallAuthorized(ctx, .{
-        .call_allocator = arena,
-        .result_allocator = arena,
-        .call = call,
-        .authority = .ordinary,
-        .current_turn_messages = ctx.current_turn_messages,
-        .session_grants = ctx.session_grants,
-        .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-        .agent_settings = ctx.agent_settings,
-    });
 }
 
 const ToolDispatchPrelude = union(enum) {
@@ -1040,6 +1018,8 @@ fn executeRegisteredTool(
     dispatch_metadata.attach(&dispatch_ctx);
     var result_commit_token: ?result_commit.Token = null;
     dispatch_ctx.result_commit_sink = &result_commit_token;
+    var pending_call_token: ?*tool_dispatch.PendingCall = null;
+    dispatch_ctx.pending_call_sink = &pending_call_token;
     dispatch_ctx.execution_authority = authority;
     dispatch_ctx.mcp_call_options = .{
         .observer = ctx.observer,
@@ -1123,6 +1103,7 @@ fn executeRegisteredTool(
     }
     execution.context_notices = context_notice_sink.notices.items;
     execution.result_commit = result_commit_token;
+    execution.pending_call = pending_call_token;
     if (dispatch_ctx.cancel_flag) |cancel_flag| {
         if (cancel_flag.load(.seq_cst) and
             tool_dispatch.cancelMakesCommandCancelled(registry, call.name))
@@ -1220,6 +1201,8 @@ fn authorizeBridgeCall(
         .refused => |why| return .{ .deny = why },
     };
     const call: ToolCall = .{ .id = request_id, .name = tool, .arguments_json = arguments_json };
+    // A note the person typed with an allow is not passed on here: the calling
+    // command reads only the tool's result, and nothing carries a note to it.
     return switch (try checkNestedCall(ctx, arena, call, resolved)) {
         .allow => .{ .allow = .{ .binding = resolved.mcp_binding } },
         .deny => |why| .{ .deny = why },
@@ -1256,8 +1239,9 @@ fn noMcpToolText(arena: Allocator, tool: []const u8) Allocator.Error![]const u8 
 }
 
 const NestedCheck = union(enum) {
-    /// The context the call runs in.
-    allow: Context,
+    /// The context the call runs in, and the note the person typed with
+    /// their allow when a prompt asked them, which only a prompt answer sets.
+    allow: struct { context: Context, note: ?[]const u8 = null },
     /// Why not, for the model.
     deny: []const u8,
     /// The check needs a person, and no one can be asked through this
@@ -1295,7 +1279,7 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         if (outcome.decision == .always) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
-        return .{ .allow = check };
+        return .{ .allow = .{ .context = check, .note = outcome.feedback } };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
     if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(
@@ -1313,7 +1297,12 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         arena,
         call.name,
         reason,
-        if (outcome.auto_review_result) |result| result.rationale else null,
+        if (outcome.auto_review_result) |result|
+            result.rationale
+        else if (reason == .review_evidence_incomplete)
+            outcome.review_explanation
+        else
+            null,
         outcome.auto_review_failure,
     ) };
 }
@@ -1474,11 +1463,7 @@ fn missingToolTexts(arena: Allocator, tool: []const u8, mcp_tool: ?types.McpTool
     return .{ .model = model.model, .display = display };
 }
 
-/// What a subagent hears for an MCP tool its view of the session's servers no
-/// longer holds: the cause, not that the tool is missing.
-fn staleViewRefusalTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
-    return model_context_encoding.formatModelAndDisplay(arena, "{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), tool_mcp_runtime.servers_changed_reason });
-}
+const staleViewRefusalTexts = tool_mcp_runtime.staleViewRefusalTexts;
 
 /// Whether this run's MCP view is one the session's servers have changed
 /// under since it was given.
@@ -1736,11 +1721,12 @@ fn lookupBridge(
                 error.InvalidToolSchema => return .{ .status = .failed, .bytes = try arena.print("The schema of {f} could not be read.", .{text_utils.terminalSafe(tool)}) },
             };
         },
-        .list, .search => |text| {
+        .list, .list_cached, .search => |text| {
             const runtime = ctx.mcp_ctx orelse return .{ .status = .failed, .bytes = "MCP is not available in this session." };
             const search = ctx.mcp_search_tools orelse return .{ .status = .failed, .bytes = "MCP is not available in this session." };
+            const is_list = question == .list or question == .list_cached;
             const query = try arena.create(lexical_relevance.PreparedQuery);
-            query.* = lexical_relevance.prepare(if (question == .list) "" else text) catch |err| {
+            query.* = lexical_relevance.prepare(if (is_list) "" else text) catch |err| {
                 return .{ .status = .failed, .bytes = try arena.print("fx can't search for that: {s}.", .{@errorName(err)}) };
             };
             var limits = ctx.context_limits;
@@ -1751,10 +1737,12 @@ fn lookupBridge(
                 const request: capability_retrieval.Request = .{
                     .query = query,
                     .kind = .mcp,
-                    .server = if (question == .list) text else null,
+                    .server = if (is_list) text else null,
                     .limit = capability_retrieval.max_limit,
                     .cursor = cursor,
+                    .load_schemas = false,
                     .login_sentence = true,
+                    .refresh = (question != .list_cached) and (cursor == null),
                 };
                 request.validate() catch |err| {
                     return .{ .status = .failed, .bytes = try arena.print("fx can't search for that: {s}.", .{@errorName(err)}) };
@@ -1765,7 +1753,7 @@ fn lookupBridge(
                     error.InvalidSearchPage => return .{ .status = .failed, .bytes = "The MCP search returned a page fx could not read." },
                 };
                 if (page.problem) |problem| if (out.written().len == 0) return .{ .status = .failed, .bytes = problem };
-                if (question == .search) break;
+                if (!is_list) break;
                 const next = page.next_cursor orelse break;
                 // A page that holds no tool would only repeat itself.
                 if (page.tools == 0) break;
@@ -2095,6 +2083,7 @@ const DispatchMetadata = struct {
     command_result_json: ?[]const u8 = null,
     display_output: ?[]u8 = null,
     status_detail: ?[]u8 = null,
+    yielded_for_steering: bool = false,
 
     fn attach(self: *DispatchMetadata, ctx: *tool_dispatch.DispatchContext) void {
         ctx.model_content_kind_sink = &self.model_content_kind;
@@ -2105,10 +2094,11 @@ const DispatchMetadata = struct {
         ctx.command_result_json_sink = &self.command_result_json;
         ctx.display_output_sink = &self.display_output;
         ctx.status_detail_sink = &self.status_detail;
+        ctx.yielded_for_steering_sink = &self.yielded_for_steering;
     }
 };
 
-fn toolExecutionResultFromDispatch(
+noinline fn toolExecutionResultFromDispatch(
     result: tool_dispatch.AuthorizedDispatchResult,
     metadata: DispatchMetadata,
 ) ToolExecutionResult {
@@ -2128,6 +2118,7 @@ fn toolExecutionResultFromDispatch(
             .subagent_completion = metadata.subagent_completion,
             .tool_result_memory = memory,
             .command_result_json = metadata.command_result_json,
+            .yielded_for_steering = metadata.yielded_for_steering,
         },
         .failure => .{
             .status = .failure,
@@ -2140,6 +2131,9 @@ fn toolExecutionResultFromDispatch(
             .subagent_completion = metadata.subagent_completion,
             .tool_result_memory = memory,
             .command_result_json = metadata.command_result_json,
+            // `finishPrepared` can still return `.failure` (e.g. `output_incomplete`)
+            // with `steering_notice` attached after delivery handoff succeeded.
+            .yielded_for_steering = metadata.yielded_for_steering,
         },
     };
 }
@@ -2408,7 +2402,7 @@ test "a command's fx mcp call and help hear why a tool can't be used, as toolbox
     try std.testing.expect(help.status == .failed);
     try std.testing.expectEqualStrings(login_reason, help.bytes);
     // It is the very text `toolbox {open}` gives.
-    const opened = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
+    const opened = try executeToolCallForTest(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try std.testing.expectEqualStrings(login_reason, opened.model_output);
 
     // A server's words never reach the terminal as control bytes.
@@ -2446,15 +2440,15 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
 
     const refusal = "mcp_fixture_echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason;
     // `toolbox {open}` of an MCP tool says the servers changed, not that the toolbox has no such tool.
-    const opened = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
+    const opened = try executeToolCallForTest(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, opened.status);
     try std.testing.expectEqualStrings(refusal, opened.model_output);
     // A name that is no MCP tool of any view keeps its answer.
-    const typo = try executeToolCall(rt.context(), arena, .{ .id = "3", .name = "toolbox", .arguments_json = "{\"open\":\"nothing_here\",\"kind\":\"tool\"}" });
+    const typo = try executeToolCallForTest(rt.context(), arena, .{ .id = "3", .name = "toolbox", .arguments_json = "{\"open\":\"nothing_here\",\"kind\":\"tool\"}" });
     try expectContains(typo.model_output, "No tool named nothing_here is in the toolbox menu.");
     // And a view the servers did not change under keeps it for an MCP tool too.
     rt.mcp_access_changed = null;
-    const same = try executeToolCall(rt.context(), arena, .{ .id = "4", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
+    const same = try executeToolCallForTest(rt.context(), arena, .{ .id = "4", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
 }
 
@@ -2466,14 +2460,14 @@ test "toolbox open of a tool on a changed MCP server gives people the plain name
     var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = goneMcpSchema, .mcp_access_changed = accessAlwaysChanged };
     defer rt.deinit(std.testing.allocator);
 
-    const opened = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture\\\"echo\",\"kind\":\"tool\"}" });
+    const opened = try executeToolCallForTest(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture\\\"echo\",\"kind\":\"tool\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, opened.status);
     // The model keeps the scalar-encoded name; people read it plain.
     try std.testing.expectEqualStrings("mcp_fixture&quot;echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, opened.model_output);
     try std.testing.expectEqualStrings("mcp_fixture\"echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, opened.display_output.?);
 
     // A name with nothing to encode has no second text.
-    const same = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
+    const same = try executeToolCallForTest(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try std.testing.expectEqual(@as(?[]const u8, null), same.display_output);
 }
 
@@ -2491,7 +2485,7 @@ test "a toolbox run of a tool fx can't find tells the person in words, and the m
     };
     for (cases) |case| {
         const arguments = try arena.print("{{\"run\":\"{s}\",\"arguments\":{{}}}}", .{case.tool});
-        const result = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = arguments });
+        const result = try executeToolCallForTest(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = arguments });
         try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
         try std.testing.expectEqualStrings(try arena.print("No tool named {s} is in the toolbox. Use toolbox search to find it.", .{case.tool}), result.model_output);
         try std.testing.expectEqualStrings(case.display, result.display_output orelse return error.TestExpectedDisplay);
@@ -2506,12 +2500,12 @@ test "a subagent whose MCP view the servers changed under names a missing non-MC
     var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = goneMcpSchema, .mcp_access_changed = accessAlwaysChanged };
     defer rt.deinit(std.testing.allocator);
 
-    const missing_bash = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"run\":\"bash\",\"arguments\":{}}" });
+    const missing_bash = try executeToolCallForTest(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"run\":\"bash\",\"arguments\":{}}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing_bash.status);
     try std.testing.expectEqualStrings("No tool named bash is in the toolbox. Use toolbox search to find it.", missing_bash.model_output);
 
     const refusal = "mcp__server__tool is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason;
-    const missing_mcp = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"run\":\"mcp__server__tool\",\"arguments\":{}}" });
+    const missing_mcp = try executeToolCallForTest(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"run\":\"mcp__server__tool\",\"arguments\":{}}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing_mcp.status);
     try std.testing.expectEqualStrings(refusal, missing_mcp.model_output);
 }
@@ -2552,7 +2546,7 @@ fn remoteSetupContext(ctx: Context) tool_dispatch.RemoteSetupContext {
 
 fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchContext {
     var capabilities = tool_dispatch.ToolCapabilities.for_host(
-        host_capabilities.current(),
+        host_mod.current(),
     );
     capabilities.web_search_runtime_ready =
         ctx.web_search_runtime_ready and ctx.web_search_backend != null;
@@ -2561,7 +2555,6 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .observer = ctx.observer,
         .sandbox_policy = ctx.sandbox_policy,
         .remote_setup = remoteSetupContext(ctx),
-        .permission_mode = ctx.permission_mode,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.access_scope,
         .change_tracker = ctx.tracker,
@@ -2572,7 +2565,6 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .context_limits = ctx.context_limits,
         .ignored_list_entries = ctx.ignored_list_entries,
         .max_list_entries = ctx.max_list_entries,
-        .max_read_file_bytes = ctx.max_read_file_bytes,
         .max_read_file_lines = ctx.max_read_file_lines,
         .max_read_file_line_len = ctx.max_read_file_line_len,
         .max_tool_result_bytes = ctx.agent_settings.max_tool_result_bytes,
@@ -2594,6 +2586,10 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .lifecycle_allocator = ctx.session_allocator,
         .cancel_flag = runtimeCancelFlag(ctx),
         .tool_yield_flag = &ctx.worker.tool_yield_requested,
+        .has_trailing_ready_call = ctx.has_trailing_ready_call,
+        .defer_wait = ctx.defer_wait,
+        .steer_yield_immediate = ctx.steer_yield_immediate,
+        .expected_read_identity = ctx.expected_read_identity,
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
@@ -2632,15 +2628,18 @@ fn terminal_lease_cleanup_dispatch_context(
 }
 
 /// Stops the shell commands that steering moved to the background during
-/// turn `turn_id`, after the user cancelled that turn. The stop ignores the
-/// turn's cancel flag, which is set by then. It returns once the stops
-/// start; they keep their own copy of what they need from the context.
+/// turn `turn_id`, after that turn was explicitly cancelled. For `.subagent`
+/// turns, also stops nonzero-`yield_time_ms` commands started in `turn_id`
+/// that timed out into the background. The stop ignores the turn's cancel
+/// flag, which is set by then. It returns once the stops start; they keep
+/// their own copy of what they need from the context.
 pub fn stop_steering_detached_commands(ctx: Context, turn_id: u64) !void {
     var arena_state = std.heap.ArenaAllocator.init(ctx.session_allocator);
     defer arena_state.deinit();
-    return shell_impl.stopSteeringDetached(
+    return shell_impl.stopDetachedForTurn(
         terminal_lease_cleanup_dispatch_context(ctx, arena_state.allocator()),
         turn_id,
+        ctx.lifecycle_scope.kind == .subagent,
     );
 }
 
@@ -2699,7 +2698,7 @@ fn runtimeCancelFlag(ctx: Context) *std.atomic.Value(bool) {
     return ctx.cancel_flag orelse &ctx.worker.worker_cancel_requested;
 }
 
-fn typedDispatchContextForCall(
+noinline fn typedDispatchContextForCall(
     ctx: Context,
     arena: Allocator,
     call: ToolCall,
@@ -3045,9 +3044,7 @@ fn toolRunCommand(
     }
     if (comptime builtin.target.os.tag == .wasi) return error.WorkspaceUnavailable;
 
-    try execution_router.validateConfigContext(.{
-        .max_command_output_bytes = ctx.max_command_output_bytes,
-    }, command_ctx);
+    try execution_router.validateConfigContext(command_ctx);
     var route = try execution_router.prepareAuthorizedRoute(arena, command_ctx, authority);
     defer route.deinit(arena);
 
@@ -3477,7 +3474,7 @@ test "file mutations reject ordinary execution authority without mutating" {
     for (cases) |case| {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
-        const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+        const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
             .id = "runtime-only",
             .name = case.name,
             .arguments_json = case.arguments_json,
@@ -3516,76 +3513,6 @@ fn requestDerivedSubagentSessionTitle(alloc: Allocator, call: ToolCall) Allocato
     const action = try tool_presentation.subagentAction(alloc, call, .identity) orelse return null;
     alloc.free(action.detail);
     return action.label;
-}
-
-const SubagentProgressBridge = struct {
-    alloc: Allocator,
-    call: ToolCall,
-    renderer: types.SubagentStatusRenderer,
-    progress: ProgressSink,
-    lifecycle_id: types.ToolLifecycleId,
-
-    fn init(alloc: Allocator, ctx: Context, call: ToolCall) ?SubagentProgressBridge {
-        return .{
-            .alloc = alloc,
-            .call = call,
-            .renderer = ctx.subagent_status_renderer orelse return null,
-            .progress = ctx.tool_progress orelse return null,
-            .lifecycle_id = ctx.output_chunk_lifecycle_id orelse return null,
-        };
-    }
-
-    fn sink(self: *SubagentProgressBridge) subagent_tool_host.ProgressSink {
-        return .{ .context = self, .publish_fn = publish };
-    }
-
-    fn publish(raw: *anyopaque, status: types.SubagentStatus) void {
-        const self: *SubagentProgressBridge = @ptrCast(@alignCast(raw));
-        var rendered_status = status;
-        const session_title = requestDerivedSubagentSessionTitle(self.alloc, self.call) catch null;
-        defer if (session_title) |title| self.alloc.free(title);
-        rendered_status.session_title = session_title;
-        var status_buf: [256]u8 = undefined;
-        const status_line = self.renderer.render(&status_buf, rendered_status);
-        if (status_line.len == 0) return;
-        const first_line = (tool_presentation.formatSubagentPlainAction(self.alloc, self.call, .active) catch return) orelse return;
-        defer self.alloc.free(first_line);
-        const row = self.alloc.print("● {s}\n  {s}", .{ first_line, status_line }) catch return;
-        defer self.alloc.free(row);
-        self.progress.show_fn(self.progress.context, self.lifecycle_id, row);
-    }
-};
-
-test "subagent progress publishes a complete two-line lifecycle row" {
-    const Capture = struct {
-        text: ?[]u8 = null,
-
-        fn render(_: *anyopaque, buf: []u8, status: types.SubagentStatus) []const u8 {
-            return std.mem.print(buf, "{s} · {s} · {s} · {d}k", .{ status.model, status.effort.displayLabel(), status.session_title orelse "missing", status.input_tokens / 1000 }) catch "";
-        }
-
-        fn publish(raw: *anyopaque, _: types.ToolLifecycleId, text: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.text = std.testing.allocator.dupe(u8, text) catch null;
-        }
-    };
-    var capture = Capture{};
-    defer if (capture.text) |text| std.testing.allocator.free(text);
-    var bridge = SubagentProgressBridge{
-        .alloc = std.testing.allocator,
-        .call = .{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}" },
-        .renderer = .{ .ctx = &capture, .render_fn = Capture.render },
-        .progress = .{ .context = &capture, .show_fn = Capture.publish },
-        .lifecycle_id = .{ .turn_id = 4, .call_id = "child" },
-    };
-    bridge.sink().publish(.{
-        .model = "openai/gpt-5.5",
-        .effort = types.ReasoningEffort.literal("high"),
-        .input_tokens = 12_000,
-        .context_window = 100_000,
-    });
-
-    try std.testing.expectEqualStrings("● reviewer working · inspect auth\n  openai/gpt-5.5 · high · reviewer · 12k", capture.text.?);
 }
 
 test "subagent session title is derived only from the current request identity" {
@@ -3627,35 +3554,40 @@ const SubagentApprovalCheck = struct {
     /// in main's session. Empty when the answer is not for a named subagent.
     agent: []const u8 = "",
 
-    fn check(raw: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 {
+    fn check(raw: *anyopaque, arena: Allocator, call: ToolCall) anyerror!subagent_tool_host.ApprovalVerdict {
         const self: *SubagentApprovalCheck = @ptrCast(@alignCast(raw));
         const ctx = self.runtime;
         // A name this context cannot resolve is refused, not allowed:
         // `requestPermissionOutcome` allows a name it has no contract for as
         // its not-registered default, and the child's own admission runs the
         // action, so allowing it would grant what main never saw (RULES.md
-        // R4.3). An MCP tool main does not advertise is such a name, since
+        // S7). An MCP tool main does not advertise is such a name, since
         // the child's profile may select servers main never did.
         if (ctx.tool_registry.lookup(call.name) == null and
             !containsName(ctx.advertised_dynamic_tool_names, call.name))
         {
-            return try arena.dupe(u8, "your parent's permissions cannot check this action");
+            return .{ .deny = try arena.dupe(u8, "your parent's permissions cannot check this action") };
         }
         // The check answers another agent's call, not one of main's, so its
         // card gets an id of its own: main's session must not reuse a card of
         // its own with the child's id, and ACP names the agent on the card
-        // from this prefix (`subagentCardAgent`).
+        // from this prefix (`subagentCardAgent`). A toolbox open or search
+        // keeps what it stands for, so main's rules for the tool it replaced
+        // decide it, as they decide main's own.
         const check_call = types.ToolCall{
             .id = try arena.print("subagent:{s}:{s}", .{ self.agent, call.id }),
             .name = call.name,
             .arguments_json = call.arguments_json,
+            .toolbox_lookup = call.toolbox_lookup,
         };
         // No selected MCP view is passed: a dynamic tool is checked as an
         // advertised name of main's, and one it does not advertise is refused
         // above, so nothing is checked through a view this path cannot supply.
+        // The person's note on an allow goes to the subagent with it, as a
+        // note on a root prompt goes to the root's model.
         return switch (try checkNestedCall(ctx, arena, check_call, null)) {
-            .allow => null,
-            .deny, .needs_person => |message| message,
+            .allow => |allowed| .{ .allow = allowed.note },
+            .deny, .needs_person => |message| .{ .deny = message },
         };
     }
 };
@@ -3668,7 +3600,7 @@ pub fn checkSubagentApprovalCall(
     arena: Allocator,
     agent: []const u8,
     call: ToolCall,
-) anyerror!?[]const u8 {
+) anyerror!subagent_tool_host.ApprovalVerdict {
     var approval_check = SubagentApprovalCheck{
         .runtime = ctx,
         .agent = agent,
@@ -3756,7 +3688,6 @@ fn executeSubagentProvider(
     const caller_id = ctx.subagent_caller_id orelse
         return subagentProviderRefusal(arena, .{ .caller_unavailable = .unidentified });
     const identity_epoch = host.issueOperationIdentity(invocation_id);
-    var progress_bridge = SubagentProgressBridge.init(arena, ctx, state.call);
     // The parent's answer checks the subagent's waiting call as main's own,
     // with the permission context this call runs under.
     var approval_check = SubagentApprovalCheck{
@@ -3783,15 +3714,12 @@ fn executeSubagentProvider(
             .ultrafast_mode = ctx.agent_settings.ultrafast_mode,
             .conversation_language = ctx.session.languageSnapshot(),
         },
-        .max_result_bytes = ctx.agent_settings.max_tool_result_bytes,
         .timestamp_ms = io_mod.milliTimestamp(),
         .identity_epoch = identity_epoch,
         .cancel_flag = runtimeCancelFlag(ctx),
         .caller_worker = ctx.worker,
         .turn_messages = ctx.current_turn_messages,
         .approval_check = .{ .context = &approval_check, .check_fn = SubagentApprovalCheck.check },
-        .progress = if (progress_bridge) |*bridge| bridge.sink() else null,
-        .model_capability_resolver = ctx.model_capability_resolver,
         .model_override_resolver = ctx.model_override_resolver,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -3799,11 +3727,6 @@ fn executeSubagentProvider(
         debug_trace.logf("subagent", "host failure err={s}", .{@errorName(err)});
         return subagentProviderRefusal(arena, .{ .host_failure = .internal });
     };
-    if (output.final_status) |status_value| {
-        var status = status_value;
-        status.session_title = requestDerivedSubagentSessionTitle(arena, state.call) catch null;
-        state.completion_sink.* = status;
-    }
     return .{
         .status = if (output.success) .success else .failure,
         .body = output.body,
@@ -3938,7 +3861,6 @@ const test_captured_shell = blk: {
     tool.captured_command_fn = null;
     tool.process_local_fn = null;
     tool.reads_only_fn = testCapturedShellFalse;
-    tool.irreversible_fn = testCapturedShellFalse;
     break :blk tool;
 };
 
@@ -4006,22 +3928,6 @@ const test_compatibility_registry = tool_dispatch.Registry{ .tools = &.{
 const test_failing_compatibility_registry = tool_dispatch.Registry{ .tools = &.{
     test_captured_shell,
     test_failing_compatible_tool,
-} };
-
-fn gatherNoopTestContext(_: Allocator, _: context_contract.InitialContextInput) context_contract.ProviderError!context_contract.ProviderContext {
-    return .{};
-}
-
-fn appendNoopTestStaticContext(_: context_contract.StaticContextInput, _: Allocator, _: *std.ArrayList(ChatMessage)) context_contract.ProviderError!void {}
-
-fn appendNoopTestTransientContext(_: context_contract.TransientContextInput, _: Allocator, _: *std.ArrayList(ChatMessage)) context_contract.ProviderError!void {}
-
-const test_context_registry = context_contract.Registry{ .default_provider = .{
-    .id = "test.tool_runtime_context",
-    .gather_project_context_fn = gatherNoopTestContext,
-    .select_applicable_project_context_fn = context_contract.selectNoApplicableProjectContext,
-    .append_static_fn = appendNoopTestStaticContext,
-    .append_transient_fn = appendNoopTestTransientContext,
 } };
 
 const test_review_calls = [_]ToolCall{
@@ -4113,7 +4019,6 @@ const TestRuntime = struct {
             .workspace_root = self.workspace_root,
             .ignored_list_entries = self.ignored_list_entries,
             .max_list_entries = 100,
-            .max_read_file_bytes = 64 * 1024,
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = self.max_command_output_bytes,
@@ -4146,7 +4051,6 @@ const TestRuntime = struct {
             .session = &self.session,
             .session_allocator = self.session_allocator,
             .skills_dir = self.skills_dir,
-            .context_registry = test_context_registry,
             .context_limits = self.context_limits,
             .output_chunk_ctx = undefined,
             .on_output_chunk = noopOutput,
@@ -4432,7 +4336,7 @@ test "a safety review never gets a sign-in its provider does not take" {
     // A ChatGPT token never goes to AI Gateway's reviewer.
     ctx.provider = .gateway;
     try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
-    // That review is unavailable, so it never approves (R4.2).
+    // That review is unavailable, so it never approves (RULES S1).
     const refused = try ctx.admissionInput().auto_classifier.review(std.testing.allocator, undefined);
     try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, refused);
 
@@ -4618,15 +4522,12 @@ fn expectToolOutput(ctx: Context, tool_name: []const u8, args_json: []const u8, 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const result = try executeToolCall(ctx, arena, .{
+    const result = try executeToolCallForTest(ctx, arena, .{
         .id = "1",
         .name = tool_name,
         .arguments_json = args_json,
     });
     try std.testing.expectEqualStrings(expected, result.model_output);
-    if (result.diff_entry) |payload| {
-        diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    }
 }
 
 fn absolutePathExists(path: []const u8) bool {
@@ -4668,7 +4569,7 @@ test "agent terminal lease cleanup ignores preexisting turn cancellation" {
 test "read-only local runtime tools are registered in built-in registry" {
     const cases = [_]struct {
         name: []const u8,
-        kind: tool_specs.ExecutorKind,
+        kind: tool_dispatch.ExecutorKind,
     }{
         .{ .name = "glob_files", .kind = .glob_files },
         .{ .name = "grep_files", .kind = .grep_files },
@@ -4685,7 +4586,7 @@ test "read-only local runtime tools are registered in built-in registry" {
     }
     const terminal_tool = test_builtin_tools.registry.lookup("shell") orelse
         return error.TestExpectedEqual;
-    try std.testing.expectEqual(tool_specs.ExecutorKind.terminal, terminal_tool.executor_kind);
+    try std.testing.expectEqual(tool_dispatch.ExecutorKind.terminal, terminal_tool.executor_kind);
     try std.testing.expect(registry.lookup("run_command") == null);
 }
 
@@ -4707,7 +4608,7 @@ test "tool runtime validates and executes only tools from supplied registry" {
         (try validateToolCallTexts(empty_rt.context(), arena, call)).result,
     );
 
-    const missing = try executeToolCall(empty_rt.context(), arena, call);
+    const missing = try executeToolCallForTest(empty_rt.context(), arena, call);
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing.status);
     try std.testing.expectEqualStrings("Unsupported tool: read_file", missing.model_output);
 
@@ -4725,7 +4626,7 @@ test "removed tool names are not callable" {
     const arena = arena_state.allocator();
 
     for ([_][]const u8{ "memory", "skill_search", "mcp_search_tools" }) |name| {
-        const result = try executeToolCall(rt.context(), arena, .{
+        const result = try executeToolCallForTest(rt.context(), arena, .{
             .id = "removed-tool",
             .name = name,
             .arguments_json = "{\"query\":\"review runtime\"}",
@@ -4753,7 +4654,7 @@ test "a call of a tool fx does not know names it as visible text in the result t
         const call: ToolCall = .{ .id = "odd-tool", .name = case.name, .arguments_json = "{}" };
         // The same text through the way a native call is run and the way a
         // wasi host runs a workspace call.
-        const executed = try executeToolCall(rt.context(), arena, call);
+        const executed = try executeToolCallForTest(rt.context(), arena, call);
         try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, executed.status);
         try std.testing.expectEqualStrings(case.shown, executed.model_output);
         const workspace = try executeWorkspaceToolCallInner(rt.context(), arena, call, .ordinary, true);
@@ -4989,13 +4890,15 @@ fn runQuestionBridge(state: *QuestionBridgeThreadState) void {
     };
 }
 
+const test_worker_prompt_wait_ms: i64 = 5_000;
+
 fn waitForQuestionBridgeSnapshot(worker: *WorkerRuntime) !worker_runtime.PendingQuestionBatchSnapshot {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
+    const deadline_ms = io_mod.milliTimestamp() + test_worker_prompt_wait_ms;
+    while (true) {
         if (try worker.snapshotPendingQuestionBatch(std.testing.allocator)) |snapshot| return snapshot;
+        if (io_mod.milliTimestamp() >= deadline_ms) return error.TestExpectedEqual;
         io_mod.sleep(std.time.ns_per_ms);
     }
-    return error.TestExpectedEqual;
 }
 
 test "ask_user_question worker bridge preserves allocator ownership" {
@@ -5210,7 +5113,7 @@ test "web_fetch execution uses supplied registry entry" {
 
     var rt = TestRuntime{ .tool_registry = registry };
     defer rt.deinit(alloc);
-    const direct = try executeToolCall(rt.context(), arena, call);
+    const direct = try executeToolCallForTest(rt.context(), arena, call);
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, direct.status);
     try std.testing.expectEqualStrings("registry-owned web_fetch", direct.model_output);
 }
@@ -5233,7 +5136,7 @@ test "web_search execution uses supplied registry entry" {
     };
     defer rt.deinit(alloc);
 
-    const result = try executeToolCall(rt.context(), arena, .{
+    const result = try executeToolCallForTest(rt.context(), arena, .{
         .id = "web-search-registry",
         .name = "web_search",
         .arguments_json = "{\"query\":\"current news\"}",
@@ -5305,7 +5208,7 @@ test "stateful install_skill execution uses its supplied registry entry" {
     };
 
     for (cases) |case| {
-        const result = try executeToolCall(rt.context(), arena, .{
+        const result = try executeToolCallForTest(rt.context(), arena, .{
             .id = "stateful",
             .name = case.name,
             .arguments_json = case.args,
@@ -5433,7 +5336,7 @@ test "executeToolCall invokes injected private web_search backend" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"current news\"}",
@@ -5457,7 +5360,7 @@ test "valid allowed web_search emits searching query status" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    _ = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    _ = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "call_search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"current news\"}",
@@ -5505,7 +5408,7 @@ test "web_search emits found result count status" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    _ = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    _ = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "call_search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"current news\"}",
@@ -5526,7 +5429,7 @@ test "web_search completion includes searches and duration" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "call_search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"current news\"}",
@@ -5560,7 +5463,7 @@ test "web_fetch uses the configured shared runtime" {
     try std.testing.expect(ctx.web_fetch_artifact_store == null);
 
     const call = ToolCall{ .id = "fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://example.com/file.bin\"}" };
-    const direct = try executeToolCall(ctx, arena_state.allocator(), call);
+    const direct = try executeToolCallForTest(ctx, arena_state.allocator(), call);
     try std.testing.expect(direct.web_fetch_completion.?.cache_hit);
     try std.testing.expectEqualStrings("https://example.com/file.bin", direct.web_fetch_completion.?.url());
 }
@@ -5587,7 +5490,7 @@ test "parent web_fetch tool-call metric omits URL and fetched result content" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":\"https://example.com/docs\"}",
@@ -5754,7 +5657,7 @@ test "tool-call metrics retain caller identity across returned results" {
     for (callers, 0..) |caller, index| {
         var ctx = rt.context();
         ctx.lifecycle_scope = .{ .kind = if (caller == null) .interactive else .subagent, .workspace_root = root, .subagent_id = caller };
-        const result = try executeToolCall(ctx, arena.allocator(), .{
+        const result = try executeToolCallForTest(ctx, arena.allocator(), .{
             .id = "attribution",
             .name = if (index == 2) "unknown_tool" else "read_file",
             .arguments_json = "{\"path\":\"note.txt\"}",
@@ -5809,19 +5712,19 @@ test "request tool permission keeps safe defaults while local writes bypass revi
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "1",
         .name = "write_file",
         .arguments_json = "{\"path\":\"fx-permission-test.txt\",\"content\":\"hello\"}",
     }, .auto, &.{})).decision);
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "1",
         .name = "glob_files",
         .arguments_json = "{\"pattern\":\"*\"}",
     }, .ask, &.{})).decision);
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "1",
         .name = "ask_user_question",
         .arguments_json = "{}",
@@ -5846,7 +5749,7 @@ test "run_command default user profile requires configured or reviewed shell aut
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
     }, .ask, &.{}));
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, direct.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, direct.decision);
     try std.testing.expect(direct.execution_authority == null);
 
     const blocked = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
@@ -5854,7 +5757,7 @@ test "run_command default user profile requires configured or reviewed shell aut
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch blocked.txt\"}",
     }, .ask, &.{}));
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, blocked.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, blocked.decision);
     try std.testing.expect(blocked.execution_authority == null);
 
     var rules = [_]types.PermissionRule{
@@ -5913,15 +5816,21 @@ test "tool context projects immutable session permission state into admission" {
         arena,
         call,
     );
-    try std.testing.expectEqual(
-        session_permission_state.ApplyStatus.applied,
-        try rt.session.applyPermissionEvent(alloc, .{ .set = .{
+    {
+        var current = try rt.session.snapshotPermissionState(alloc);
+        defer current.deinit(alloc);
+        var next = switch (try session_permission_state.apply(alloc, current, .{ .set = .{
             .key = key,
             .display_identity = "touch configured.txt",
             .decision = .deny,
             .expected_generation = null,
-        } }),
-    );
+        } })) {
+            .applied => |state| state,
+            else => return error.TestExpectedEqual,
+        };
+        defer next.deinit(alloc);
+        rt.session.replacePermissionStateOwned(alloc, &next);
+    }
 
     const outcome = try tool_admission.requestPermissionOutcome(
         rt.context().admissionInput(),
@@ -5930,7 +5839,7 @@ test "tool context projects immutable session permission state into admission" {
         .auto,
         &.{},
     );
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, outcome.decision);
     try std.testing.expect(outcome.execution_authority == null);
 }
 
@@ -5978,7 +5887,7 @@ test "local file mutations bypass review while external mutations use exact revi
             .auto,
             &.{},
         );
-        try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+        try std.testing.expectEqual(types.ToolPermissionDecision.once, outcome.decision);
         const authority = switch (outcome.execution_authority orelse
             return error.TestExpectedEqual) {
             .file_mutation => |value| value,
@@ -5987,7 +5896,15 @@ test "local file mutations bypass review while external mutations use exact revi
         const prepared = authority.prepared orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(@as(usize, 2), prepared.review.additions);
         try std.testing.expectEqual(@as(usize, 0), prepared.review.deletions);
-        try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+        if (index == 0) {
+            try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+            try std.testing.expectEqual(
+                std.meta.Tag(permission_auto_classifier.Action).file_mutation,
+                reviewer.action_tag.?,
+            );
+        }
         try std.testing.expect(rt.worker.pending_permission_request_shared == null);
         try std.testing.expect(!absolutePathExists(target));
     }
@@ -6657,7 +6574,7 @@ test "disabled automatic reviewer returns a recoverable denial without a human p
         .name = "write_file",
         .arguments_json = args,
     }, .auto, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, outcome.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, outcome.denial_reason.?);
     try std.testing.expect(outcome.requirement == null);
     try std.testing.expect(outcome.execution_authority == null);
@@ -6672,7 +6589,7 @@ test "web_fetch permits valid public hosts by default" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":\"https://docs.vercel.com/frameworks/nextjs\"}",
@@ -6695,13 +6612,13 @@ test "web_fetch exact session grant authorizes only matching canonical domain" {
     };
     rt.permission_rules = .{ .rules = &ask_rules };
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":\"https://example.com/docs\"}",
     }, .auto, &grants)).decision);
 
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "fetch_other",
         .name = "web_fetch",
         .arguments_json = "{\"url\":\"https://example.org/docs\"}",
@@ -6735,7 +6652,7 @@ test "request tool permission honors configured deny and allow rules" {
         .{ .permission = @constCast("grep"), .pattern = @constCast("src"), .action = .deny },
     };
     rt.permission_rules = .{ .rules = &deny_rules };
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "1",
         .name = "grep_files",
         .arguments_json = "{\"pattern\":\"TODO\",\"path\":\"src\"}",
@@ -6746,7 +6663,7 @@ test "request tool permission honors configured deny and allow rules" {
         .{ .permission = @constCast("read"), .pattern = @constCast("src/app.zig"), .action = .allow },
     };
     rt.permission_rules = .{ .rules = &allow_rules };
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "1",
         .name = "read_file",
         .arguments_json = "{\"path\":\"src/app.zig\"}",
@@ -6772,7 +6689,7 @@ test "executeToolCall rejects overlong glob pattern with failure status" {
     const arena = arena_state.allocator();
     const args = try arena.print("{{\"pattern\":\"{s}\"}}", .{pattern});
 
-    const result = try executeToolCall(rt.context(), arena, .{
+    const result = try executeToolCallForTest(rt.context(), arena, .{
         .id = "glob",
         .name = "glob_files",
         .arguments_json = args,
@@ -6803,7 +6720,7 @@ test "executeToolCall glob_files finds match beyond former traversal cap" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "glob",
         .name = "glob_files",
         .arguments_json = "{\"pattern\":\"**/*.zig\"}",
@@ -6829,7 +6746,7 @@ test "executeToolCall carries authoritative read coverage metadata" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const full = try executeToolCall(rt.context(), arena, .{
+    const full = try executeToolCallForTest(rt.context(), arena, .{
         .id = "full",
         .name = "read_file",
         .arguments_json = "{\"path\":\"notes.txt\"}",
@@ -6838,7 +6755,7 @@ test "executeToolCall carries authoritative read coverage metadata" {
         full.tool_result_memory.?.model_view_covers_full_file.?,
     );
 
-    const partial = try executeToolCall(rt.context(), arena, .{
+    const partial = try executeToolCallForTest(rt.context(), arena, .{
         .id = "partial",
         .name = "read_file",
         .arguments_json = "{\"path\":\"notes.txt\",\"start_line\":2,\"line_count\":1}",
@@ -6867,7 +6784,7 @@ test "executeToolCall traces non-text grep skips in normal runtime" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "grep",
         .name = "grep_files",
         .arguments_json = "{\"pattern\":\"needle\",\"path\":\"binaryish\"}",
@@ -6901,7 +6818,7 @@ test "executeToolCall searches large files in normal runtime" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "grep",
         .name = "grep_files",
         .arguments_json = "{\"pattern\":\"needle\",\"path\":\"oversized\"}",
@@ -6909,7 +6826,7 @@ test "executeToolCall searches large files in normal runtime" {
 
     // A 260 KiB file, its second line one long run, is searched in full.
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
-    try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - oversized/huge.txt:1: needle hidden\n", result.model_output);
+    try std.testing.expectEqualStrings("[grep] 1 matches for needle\noversized/huge.txt\n  1: needle hidden\n", result.model_output);
 
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
@@ -6929,7 +6846,7 @@ test "executeToolCall returns failure status for missing grep path" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "grep",
         .name = "grep_files",
         .arguments_json = "{\"pattern\":\"needle\",\"path\":\"missing/nope.txt\"}",
@@ -6952,14 +6869,13 @@ test "executeToolCall returns friendly failure for missing read_file path" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "read",
         .name = "read_file",
         .arguments_json = "{\"path\":\"missing/nope.txt\"}",
     });
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
-    try std.testing.expect(!result.finish_turn);
     try expectToolErrorField(result.model_output, "type", "tool_execution_failed");
     try expectToolErrorField(result.model_output, "tool_name", "read_file");
     try expectToolErrorDetailString(result.model_output, "field", "path");
@@ -6983,14 +6899,14 @@ test "executeToolCall preserves explicit ignored directory grep roots" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "grep",
         .name = "grep_files",
         .arguments_json = "{\"pattern\":\"needle\",\"path\":\"node_modules\"}",
     });
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
-    try expectContains(result.model_output, "node_modules/pkg/index.js:1: needle module");
+    try expectContains(result.model_output, "node_modules/pkg/index.js\n  1: needle module\n");
 }
 
 test "effective command timeout uses the earlier remaining budget" {
@@ -7194,7 +7110,7 @@ test "registered read_tool_result restores an omitted stored-result suffix" {
         .{suffixless_handle},
     );
 
-    const result = try executeToolCall(rt.context(), arena, .{
+    const result = try executeToolCallForTest(rt.context(), arena, .{
         .id = "suffixless-result-read",
         .name = "read_tool_result",
         .arguments_json = arguments_json,
@@ -7227,6 +7143,18 @@ test "a main call with no saved session still has a session key, so its declines
     const main_call = typedDispatchContext(rt.context(), arena).remote_setup;
     try std.testing.expect(main_call.allowed);
     try std.testing.expect(main_call.session_key != null);
+}
+
+test "typedDispatchContext forwards has_trailing_ready_call" {
+    var rt = TestRuntime{};
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expect(!typedDispatchContext(rt.context(), arena).has_trailing_ready_call);
+    var ctx = rt.context();
+    ctx.has_trailing_ready_call = true;
+    try std.testing.expect(typedDispatchContext(ctx, arena).has_trailing_ready_call);
 }
 
 test "typedDispatchContext copies the remote setup values: the flag, the session key and the active turn" {
@@ -7285,9 +7213,9 @@ test "no-save terminal exec publishes one readable ephemeral replay" {
         .{
             .system_prompt = "",
             .gateway_retry_count = 0,
-            .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .ephemeral_command_replay = &store,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -7466,9 +7394,9 @@ test "run_command timeout returns model-visible failure" {
     const config = runtime_config.Config{
         .system_prompt = "",
         .gateway_retry_count = 0,
-        .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .session_child_capability = &capability,
     };
     var prepared = try runtime_execution_memory.prepareCapturedToolModelOutput(
@@ -8112,7 +8040,7 @@ test "shell run rejects legacy background input without creating state" {
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf row07-headless-bg\",\"background\":true}",
@@ -8125,12 +8053,12 @@ test "shell run rejects legacy background input without creating state" {
 }
 
 const PermissionThreadState = struct {
-    decision: ?ToolPermissionDecision = null,
+    decision: ?types.ToolPermissionDecision = null,
     err: ?anyerror = null,
 };
 
 const FilePermissionThreadState = struct {
-    decision: ?ToolPermissionDecision = null,
+    decision: ?types.ToolPermissionDecision = null,
     file_authority: bool = false,
     prepared: bool = false,
     additions: usize = 0,
@@ -8277,17 +8205,17 @@ fn runPermissionRequest(state: *PermissionThreadState, req_ctx: Context, call: T
 }
 
 fn waitForPermissionPrompt(worker: *WorkerRuntime, expected: []const u8) !u64 {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
+    const deadline_ms = io_mod.milliTimestamp() + test_worker_prompt_wait_ms;
+    while (true) {
         var snapshot = try worker.snapshotState(std.testing.allocator);
         defer snapshot.deinit(std.testing.allocator);
         if (snapshot.pending_permission_request) |request| {
             try expectContains(request.label, expected);
             return request.id;
         }
+        if (io_mod.milliTimestamp() >= deadline_ms) return error.TestExpectedEqual;
         io_mod.sleep(1 * std.time.ns_per_ms);
     }
-    return error.TestExpectedEqual;
 }
 
 test "configured ask rule prompts the worker" {
@@ -8300,6 +8228,7 @@ test "configured ask rule prompts the worker" {
         .permission_mode = .auto,
     };
     defer rt.deinit(std.testing.allocator);
+    rt.worker.worker_processing = true;
 
     var state = PermissionThreadState{};
     const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, rt.context(), ToolCall{ .id = "1", .name = "glob_files", .arguments_json = "{\"pattern\":\"*\"}" }, PermissionMode.auto });
@@ -8309,7 +8238,6 @@ test "configured ask rule prompts the worker" {
         thread.join();
     };
 
-    rt.worker.worker_processing = true;
     const request_id = try waitForPermissionPrompt(&rt.worker, "glob_files");
     try std.testing.expectEqual(
         worker_runtime.PermissionSubmissionResult.accepted,
@@ -8321,7 +8249,7 @@ test "configured ask rule prompts the worker" {
     thread.join();
     thread_joined = true;
     try std.testing.expect(state.err == null);
-    try std.testing.expectEqual(ToolPermissionDecision.once, state.decision.?);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, state.decision.?);
 }
 
 const McpFixture = struct {
@@ -8342,8 +8270,8 @@ const McpFixture = struct {
         expected_runtime_generation: ?u64 = null,
     };
 
-    fn hasTrue(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-        return true;
+    fn hasTrue(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+        return .available;
     }
 
     fn validateArguments(raw_ctx: *anyopaque, arena: Allocator, _: []const u8, arguments_json: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.ValidationResult {
@@ -8447,7 +8375,7 @@ test "toolbox search forwards permission rules to MCP search" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    _ = try executeToolCall(rt.context(), arena, .{
+    _ = try executeToolCallForTest(rt.context(), arena, .{
         .id = "search",
         .name = "toolbox",
         .arguments_json = "{\"search\":\"read\",\"server\":\"fixture\"}",
@@ -8457,7 +8385,7 @@ test "toolbox search forwards permission rules to MCP search" {
 
     rt.permission_mode = .yolo;
     permission_context = .{};
-    _ = try executeToolCall(rt.context(), arena, .{
+    _ = try executeToolCallForTest(rt.context(), arena, .{
         .id = "yolo-search",
         .name = "toolbox",
         .arguments_json = "{\"search\":\"read\",\"server\":\"fixture\"}",
@@ -8541,6 +8469,68 @@ const PagingSearch = struct {
     }
 };
 
+test "a bridge lookup never loads schemas and refreshes only on fresh first pages" {
+    const Recorder = struct {
+        const Entry = struct { refresh: bool, load_schemas: bool, server: ?[]const u8 };
+        entries: [4]Entry = undefined,
+        len: usize = 0,
+        total_pages: usize = 1,
+
+        fn search(raw_ctx: *anyopaque, arena: Allocator, request: capability_retrieval.Request, _: types.PermissionRuleSet, _: context_limits.Values, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            std.debug.assert(self.len < self.entries.len);
+            self.entries[self.len] = .{ .refresh = request.refresh, .load_schemas = request.load_schemas, .server = request.server };
+            self.len += 1;
+            const has_next = self.len < self.total_pages;
+            const body = if (has_next)
+                try arena.print("{{\"tools\":[{{\"name\":\"mcp_fs_t{d}\",\"server\":\"fs\",\"description\":\"Tool\"}}],\"count\":1,\"next_cursor\":\"c{d}\"}}", .{ self.len, self.len })
+            else
+                try arena.print("{{\"tools\":[{{\"name\":\"mcp_fs_t{d}\",\"server\":\"fs\",\"description\":\"Tool\"}}],\"count\":1}}", .{self.len});
+            return .{ .model_output = body };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    // `.list` refreshes page 0 only; continuation pages reuse the snapshot.
+    var rec: Recorder = .{ .total_pages = 3 };
+    var rt = TestRuntime{ .mcp_ctx = @ptrCast(&rec), .mcp_search_tools = Recorder.search };
+    defer rt.deinit(std.testing.allocator);
+    var bridge = McpCallBridgeState{ .runtime = rt.context() };
+    const listed = try lookupBridge(@ptrCast(&bridge), arena, .{ .list = "fs" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, listed.status);
+    try std.testing.expectEqual(@as(usize, 3), rec.len);
+    try std.testing.expect(rec.entries[0].refresh);
+    try std.testing.expect(!rec.entries[1].refresh);
+    try std.testing.expect(!rec.entries[2].refresh);
+    for (rec.entries[0..3]) |e| {
+        try std.testing.expect(!e.load_schemas);
+        try std.testing.expectEqualStrings("fs", e.server.?);
+    }
+
+    // `.list_cached` keeps `refresh = false` on every page including page 0.
+    rec = .{ .total_pages = 2 };
+    const cached = try lookupBridge(@ptrCast(&bridge), arena, .{ .list_cached = "fs" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, cached.status);
+    try std.testing.expectEqual(@as(usize, 2), rec.len);
+    for (rec.entries[0..2]) |e| {
+        try std.testing.expect(!e.refresh);
+        try std.testing.expect(!e.load_schemas);
+        try std.testing.expectEqualStrings("fs", e.server.?);
+    }
+
+    // `.search` refreshes and disables `load_schemas`.
+    rec = .{ .total_pages = 1 };
+    const searched = try lookupBridge(@ptrCast(&bridge), arena, .{ .search = "read" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, searched.status);
+    try std.testing.expectEqual(@as(usize, 1), rec.len);
+    try std.testing.expect(rec.entries[0].refresh);
+    try std.testing.expect(!rec.entries[0].load_schemas);
+    try std.testing.expect(rec.entries[0].server == null);
+}
+
 test "a bridge lookup cancelled before it starts reads nothing, and one cancelled between pages reads no more" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -8574,7 +8564,7 @@ test "MCP dynamic tool cannot execute before it is advertised" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const result = try executeToolCall(rt.context(), arena, .{
+    const result = try executeToolCallForTest(rt.context(), arena, .{
         .id = "dynamic",
         .name = "mcp_fs_read",
         .arguments_json = "{}",
@@ -8597,7 +8587,7 @@ test "MCP unadvertised dynamic names stay unsupported without a runtime call" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const result = try executeToolCall(null_rt.context(), arena, .{
+    const result = try executeToolCallForTest(null_rt.context(), arena, .{
         .id = "dynamic",
         .name = "mcp_unknown",
         .arguments_json = "{}",
@@ -8637,7 +8627,7 @@ test "a toolbox run of an MCP tool the server removed says it is no longer avail
         .{ .rt = &no_rt, .name = "mcp_fixture_echo", .carried_by = null, .message = "Unsupported tool: mcp_fixture_echo" },
     };
     for (cases) |case| {
-        const result = try executeToolCall(case.rt.context(), arena, .{
+        const result = try executeToolCallForTest(case.rt.context(), arena, .{
             .id = "1",
             .name = case.name,
             .arguments_json = "{}",
@@ -8665,7 +8655,7 @@ test "MCP dynamic tool executes after its schema was advertised" {
     // A name the request did not advertise is refused and reaches no server.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const refused = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const refused = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "other",
         .name = "mcp_other",
         .arguments_json = "{}",
@@ -8695,7 +8685,7 @@ test "an MCP call that finishes after a cancel is not a cancelled command" {
     defer rt.deinit(std.testing.allocator);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "dynamic",
         .name = "mcp_fs_read",
         .arguments_json = "{}",
@@ -8746,7 +8736,7 @@ test "a host tool that answers as the user cancels keeps its result" {
     defer rt.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{
         .id = "host",
         .name = "lookup",
         .arguments_json = "{}",
@@ -8879,7 +8869,7 @@ test "MCP dynamic tool preserves provider errors without leaking dispatch output
 
     try std.testing.expectError(
         error.McpFixtureFailure,
-        executeToolCall(rt.context(), std.testing.allocator, .{
+        executeToolCallForTest(rt.context(), std.testing.allocator, .{
             .id = "dynamic-error",
             .name = "mcp_fs_read",
             .arguments_json = "{}",
@@ -8909,7 +8899,7 @@ test "MCP availability controls permission targets and rules" {
 
     const target = try tool_admission.permissionTargetForCall(ctx.admissionInput(), arena, .{ .id = "1", .name = "mcp_fs_write", .arguments_json = "{}" });
     try std.testing.expectEqualStrings("mcp_fs_write", target);
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try tool_admission.requestPermissionOutcome(ctx.admissionInput(), arena, .{ .id = "1", .name = "mcp_fs_write", .arguments_json = "{}" }, .auto, &.{})).decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, (try tool_admission.requestPermissionOutcome(ctx.admissionInput(), arena, .{ .id = "1", .name = "mcp_fs_write", .arguments_json = "{}" }, .auto, &.{})).decision);
 }
 
 test "MCP unadvertised dynamic names do not receive permission targets" {
@@ -8929,7 +8919,7 @@ test "MCP unadvertised dynamic names do not receive permission targets" {
     const arena = arena_state.allocator();
     const ctx = rt.context();
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(ctx.admissionInput(), arena, .{ .id = "1", .name = "mcp_fs_write", .arguments_json = "{}" }, .auto, &.{})).decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(ctx.admissionInput(), arena, .{ .id = "1", .name = "mcp_fs_write", .arguments_json = "{}" }, .auto, &.{})).decision);
 }
 
 test "install_skill explicit tool installs local skill source" {
@@ -8960,7 +8950,7 @@ test "install_skill explicit tool installs local skill source" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{ .id = "1", .name = "install_skill", .arguments_json = args_json });
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{ .id = "1", .name = "install_skill", .arguments_json = args_json });
     try expectContains(result.model_output, "Installed 1 skill(s) into fx.");
     try expectContains(result.model_output, "- workflow&quot;&lt;injected&gt;\n");
     try expectNotContains(result.model_output, "<skill");
@@ -9020,7 +9010,7 @@ test "toolbox skill open preserves resource and discovery notices separately" {
     var ctx = rt.context();
     ctx.context_limits.skill_chunk_bytes = .{ .value = .{ .bytes = 96 }, .source = .command_line };
     const call: ToolCall = .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" };
-    const result = try executeToolCall(ctx, arena_state.allocator(), call);
+    const result = try executeToolCallForTest(ctx, arena_state.allocator(), call);
     try expectContains(result.model_output, "<skill_content name=\"workflow\" resource=\"SKILL.md\" offset=\"0\"");
     try expectContains(result.model_output, "use the workflow skill");
     try expectNotContains(result.model_output, "assets/data.txt");
@@ -9089,26 +9079,26 @@ test "toolbox open loads the exact advertised duplicate and rejects ambiguous or
     const arena = arena_state.allocator();
 
     const exact_managed_args = try arena.print("{{\"open\":\"{s}\"}}", .{managed_skill});
-    const exact = try executeToolCall(rt.context(), arena, .{ .id = "exact", .name = "toolbox", .arguments_json = exact_managed_args });
+    const exact = try executeToolCallForTest(rt.context(), arena, .{ .id = "exact", .name = "toolbox", .arguments_json = exact_managed_args });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, exact.status);
     try expectContains(exact.model_output, "MANAGED BODY B");
     try expectNotContains(exact.model_output, "b-only.txt");
     try expectNotContains(exact.model_output, "WORKSPACE BODY A");
     try expectNotContains(exact.model_output, "a-only.txt");
 
-    const duplicate = try executeToolCall(rt.context(), arena, .{ .id = "duplicate", .name = "toolbox", .arguments_json = exact_managed_args });
+    const duplicate = try executeToolCallForTest(rt.context(), arena, .{ .id = "duplicate", .name = "toolbox", .arguments_json = exact_managed_args });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, duplicate.status);
     try expectContains(duplicate.model_output, "MANAGED BODY B");
     try expectNotContains(duplicate.model_output, "already loaded");
 
-    const ambiguous = try executeToolCall(rt.context(), arena, .{ .id = "ambiguous", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" });
+    const ambiguous = try executeToolCallForTest(rt.context(), arena, .{ .id = "ambiguous", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, ambiguous.status);
     try expectContains(ambiguous.model_output, "ambiguous");
     try expectContains(ambiguous.model_output, workspace_skill);
     try expectContains(ambiguous.model_output, managed_skill);
 
     const outside_args = try arena.print("{{\"open\":\"{s}\"}}", .{outside_skill});
-    const outside = try executeToolCall(rt.context(), arena, .{ .id = "outside", .name = "toolbox", .arguments_json = outside_args });
+    const outside = try executeToolCallForTest(rt.context(), arena, .{ .id = "outside", .name = "toolbox", .arguments_json = outside_args });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, outside.status);
     try expectNotContains(outside.model_output, "OUTSIDE BODY SENTINEL");
     try expectNotContains(outside.model_output, "outside-only.txt");
@@ -9140,7 +9130,7 @@ test "toolbox open by name rediscovers a duplicate added after the first read" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const first = try executeToolCall(rt.context(), arena, .{ .id = "first", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" });
+    const first = try executeToolCallForTest(rt.context(), arena, .{ .id = "first", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, first.status);
     try expectContains(first.model_output, "MANAGED BODY A");
 
@@ -9151,7 +9141,7 @@ test "toolbox open by name rediscovers a duplicate added after the first read" {
         try file.writeStreamingAll(io_mod.getIo(), "---\nname: workflow\ndescription: workspace workflow\n---\n\nWORKSPACE BODY B\n");
     }
 
-    const rediscovered = try executeToolCall(rt.context(), arena, .{ .id = "rediscovered", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" });
+    const rediscovered = try executeToolCallForTest(rt.context(), arena, .{ .id = "rediscovered", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, rediscovered.status);
     try expectContains(rediscovered.model_output, "ambiguous");
     try expectNotContains(rediscovered.model_output, "already loaded");
@@ -9176,7 +9166,7 @@ test "a session grant for skill authorizes a toolbox open of that skill" {
         .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
     }, .ask, &grants)).decision;
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, decision);
 }
 
 test "rules for the tools toolbox replaced decide its opens and searches" {
@@ -9231,7 +9221,7 @@ test "toolbox open reports a missing skill with the next step" {
     defer rt.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"missing\"}" });
+    const result = try executeToolCallForTest(rt.context(), arena_state.allocator(), .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"missing\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
     try expectContains(result.model_output, "Nothing named missing is in the toolbox menu.");
     try expectContains(result.model_output, "Use toolbox search to find it.");
@@ -10494,8 +10484,122 @@ test "the approve check refuses a name main cannot resolve" {
         arena.allocator(),
         .{ .id = "call-1", .name = "not_a_main_tool", .arguments_json = "{}" },
     );
-    try std.testing.expect(refused != null);
-    try expectContains(refused.?, "your parent's permissions cannot check this action");
+    try expectContains(refused.deny, "your parent's permissions cannot check this action");
+}
+
+test "subagent approve check and bridge authorization deny when advertised MCP tool is unavailable" {
+    const Unavailable = struct {
+        fn has(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return .unavailable;
+        }
+    };
+    var marker: u8 = 0;
+    const advertised = [_][]const u8{"mcp_fixture_echo"};
+    var rt = TestRuntime{
+        .interactive = false,
+        .permission_mode = .auto,
+        .mcp_ctx = &marker,
+        .mcp_has_tool = Unavailable.has,
+        .mcp_tool_schema = echoMcpSchema,
+        .advertised_dynamic_tool_names = &advertised,
+    };
+    defer rt.deinit(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var check = SubagentApprovalCheck{ .runtime = rt.context() };
+    const subagent_verdict = try SubagentApprovalCheck.check(&check, arena.allocator(), .{ .id = "c1", .name = "mcp_fixture_echo", .arguments_json = "{}" });
+    try std.testing.expect(subagent_verdict == .deny);
+
+    var bridge: McpCallBridgeState = .{ .runtime = rt.context() };
+    const bridge_verdict = try authorizeBridgeCall(&bridge, arena.allocator(), "c2", "mcp_fixture_echo", "{}");
+    try std.testing.expect(bridge_verdict == .deny);
+}
+
+test "the approve check decides a subagent's toolbox open by the tool it replaced" {
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("skill"), .pattern = @constCast("workflow"), .action = .deny },
+        .{ .permission = @constCast("capability_search"), .pattern = @constCast("*"), .action = .ask },
+    };
+    var rt = TestRuntime{ .interactive = false, .permission_rules = .{ .rules = &rules } };
+    defer rt.deinit(std.testing.allocator);
+    var check = SubagentApprovalCheck{ .runtime = rt.context(), .agent = "worker" };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const Case = struct { arguments: []const u8, lookup: types.ToolboxLookup, refused: bool };
+    const cases = [_]Case{
+        // Main's deny and ask rules for the replaced tools hold for a
+        // subagent's open or search, as they do for main's own.
+        .{ .arguments = "{\"open\":\"workflow\"}", .lookup = .{ .permission = "skill", .target = "workflow" }, .refused = true },
+        .{ .arguments = "{\"search\":\"read\"}", .lookup = .{ .permission = "capability_search", .target = "*" }, .refused = true },
+        // With no rule for it, an open goes on without a person.
+        .{ .arguments = "{\"open\":\"other\"}", .lookup = .{ .permission = "skill", .target = "other" }, .refused = false },
+    };
+    for (cases) |case| {
+        const answer = try SubagentApprovalCheck.check(&check, arena.allocator(), .{
+            .id = "call-1",
+            .name = "toolbox",
+            .arguments_json = case.arguments,
+            .toolbox_lookup = case.lookup,
+        });
+        try std.testing.expectEqual(case.refused, answer == .deny);
+    }
+}
+
+test "the approve check passes the person's note with an allow to the subagent, and keeps a refusal's note as its reason" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    // The person answers main's prompt for the subagent's request, with a note.
+    const Person = struct {
+        decision: types.ToolPermissionDecision,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, self.decision, try resp_alloc.dupe(u8, "keep it inside the scratch folder"));
+        }
+    };
+
+    const tools = [_]tool_dispatch.Tool{test_builtin_tools.shell};
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .tool_registry = .{ .tools = &tools },
+        .permission_mode = .ask,
+        .interactive = true,
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const call = ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch notes.txt\"}" };
+
+    for ([_]types.ToolPermissionDecision{ .once, .deny }) |decision| {
+        var person = Person{ .decision = decision };
+        var ctx = rt.context();
+        ctx.permission_prompter = .{ .context = &person, .request_fn = Person.request };
+        var check = SubagentApprovalCheck{ .runtime = ctx, .agent = "worker" };
+        switch (try SubagentApprovalCheck.check(&check, arena_state.allocator(), call)) {
+            .allow => |note| {
+                try std.testing.expectEqual(types.ToolPermissionDecision.once, decision);
+                try std.testing.expectEqualStrings("keep it inside the scratch folder", note orelse return error.TestExpectedNote);
+            },
+            .deny => |reason| {
+                try std.testing.expectEqual(types.ToolPermissionDecision.deny, decision);
+                try expectContains(reason, "keep it inside the scratch folder");
+            },
+        }
+    }
 }
 
 test "2019_T3: checkNestedCall with allow_always on shell interact and stop stores terminal grant" {
@@ -10623,4 +10727,18 @@ test "sibling hints require the child's live glob_files tool in every permission
         const permitted = try tool_admission.requestPermissionOutcome(ctx.admissionInputWithLiveAuthority(live), arena, call, mode, &.{});
         try std.testing.expect(std.mem.find(u8, permitted.tool_failure.?, "branch_store.rs") != null);
     }
+}
+
+fn executeToolCallForTest(ctx: Context, arena: Allocator, call: ToolCall) !ToolExecutionResult {
+    if (comptime !builtin.is_test) @compileError("executeToolCallForTest is test-only");
+    return executeToolCallAuthorized(ctx, .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = call,
+        .authority = .ordinary,
+        .current_turn_messages = ctx.current_turn_messages,
+        .session_grants = ctx.session_grants,
+        .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
+        .agent_settings = ctx.agent_settings,
+    });
 }

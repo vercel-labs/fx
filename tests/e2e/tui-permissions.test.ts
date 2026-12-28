@@ -28,6 +28,7 @@ import {
   startDynamicFakeGateway,
   startFakeGateway as startGateway,
   TmuxSession,
+  nonRepeatingText,
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
@@ -2409,7 +2410,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const target = join(root.workspace, "maximum.txt");
-      const content = "x".repeat(4 * 1024 * 1024);
+      const content = nonRepeatingText(4 * 1024 * 1024, 1);
       const expectedHash = createHash("sha256").update(content).digest("hex");
       const gateway = startFakeGateway([
         chunkedWriteToolCall("maximum_write", "maximum.txt", content),
@@ -2443,25 +2444,27 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const target = join(root.workspace, "oversized.txt");
-      const content = "x".repeat(4 * 1024 * 1024 + 1);
+      const content = nonRepeatingText(4 * 1024 * 1024 + 1, 2);
       const gateway = startFakeGateway([
         chunkedWriteToolCall("oversized_write", "oversized.txt", content),
         finalText("The oversized write was rejected before execution."),
-        finalText("oversized write complete"),
       ]);
       const { session, stderrPath } = await launch(root, gateway);
 
       await session.sendText("Create the oversized fixture.");
       const settled = await session.waitForText(
-        "oversized write complete",
+        "The oversized write was rejected before execution.",
         60_000,
       );
 
       expect(settled).not.toContain(APPLY_QUESTION);
       expect(existsSync(target)).toBe(false);
-      expect(gateway.requests).toHaveLength(3);
-      expect(gateway.requests[1]!.body).toContain("[Tool result T1: write_file]");
-      expect(gateway.requests[2]!.body).toContain("compacted_conversation");
+      expect(gateway.requests).toHaveLength(2);
+      const followUpBody = gateway.requests[1]!.body;
+      expect(Buffer.byteLength(followUpBody)).toBeLessThan(256 * 1024);
+      expect(followUpBody).toContain("oversized.txt");
+      expect(followUpBody).toContain("omitted");
+      expect(followUpBody).not.toContain("compacted_conversation");
       expectCleanStderr(stderrPath);
     },
     90_000,
@@ -3367,8 +3370,9 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-// A file approval asked while the pane is below fx's 5-row minimum is never on
-// screen, so no yes key may answer it until a frame shows it.
+// A file approval asked while the pane is below the file review screen's
+// minimum height cannot show the path or diff, so no yes key may answer it
+// until a frame shows it.
 describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
   for (const key of ["Enter", "1"] as const) {
     test(`a file approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
@@ -3402,7 +3406,7 @@ describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
       await session.sendText("Create the unseen fixture.");
       await wasRequested;
       await session.resizeWindow(120, 4, 0);
-      await waitTrace("invalid_dimensions err=TerminalTooSmall");
+      await waitTrace("[resize] settled_reset_committed");
       release();
       await waitTrace("event=permission_requested");
       expect((await session.capturePaneGrid()).join("\n")).not.toContain(APPLY_QUESTION);
@@ -3414,7 +3418,13 @@ describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
       expect(existsSync(target)).toBe(false);
       expect(traceHas("event=permission_decision")).toBe(false);
 
+      const beforeGrow = readFileSync(tracePath, "utf8").length;
       await session.resizeWindow(120, 40, 0);
+      const growDeadline = Date.now() + TIMEOUT;
+      while (!readFileSync(tracePath, "utf8").slice(beforeGrow).includes("[resize] settled_reset_committed")) {
+        if (Date.now() > growDeadline) throw new Error("timed out waiting for settled resize at 120x40");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
       await waitForFileApproval(session, { required: ["unseen.txt"] });
       expect(existsSync(target)).toBe(false);
       await decide(session, 1);

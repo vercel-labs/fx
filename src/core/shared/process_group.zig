@@ -70,13 +70,14 @@ const input_loop_guard = @import("input_loop_guard.zig");
 const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
 const child_wait = @import("child_wait.zig");
+const darwin_spawn = @import("darwin_process_spawn.zig");
 const signal_disposition = @import("signal_disposition.zig");
 const child_env = @import("../child_env/child_env.zig");
 const experiments = @import("../config/experiments.zig");
 const process_tree = @import("../execution/process_tree.zig");
 
 /// The `std.process.RunOptions` fields that fx's callers set.
-pub const Options = struct {
+const Options = struct {
     argv: []const []const u8,
     cwd: std.process.Child.Cwd = .inherit,
     environ_map: ?*const std.process.Environ.Map = null,
@@ -160,7 +161,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
 }
 
 /// How a listed entry stops, fixed when it is listed.
-pub const Stop = enum(u3) {
+const Stop = enum(u3) {
     /// It runs in fx's own process group, or in another's: only its pid is
     /// killed, so a signal never reaches fx's own group.
     process = 1,
@@ -192,7 +193,7 @@ pub const Owner = u32;
 pub const owner_limit: Owner = 1 << 28;
 
 /// What a start asks of the door besides `std.process.spawn`'s options.
-pub const How = struct {
+const How = struct {
     /// The child is a foreground supervisor (`Stop.supervisor`).
     supervisor: bool = false,
     /// The child is a terminal's launcher (`Stop.terminal`).
@@ -209,7 +210,7 @@ pub const Slot = struct {
 
 /// One list entry. wasm32 has no 64-bit atomics and starts no process, so
 /// there the word is never packed.
-pub const Word = if (@bitSizeOf(usize) >= 64) u64 else usize;
+const Word = if (@bitSizeOf(usize) >= 64) u64 else usize;
 
 pub const Spawned = struct {
     child: std.process.Child,
@@ -242,6 +243,7 @@ fn spawnUnreported(io: std.Io, options: std.process.SpawnOptions, how: How) Spaw
 const can_start = builtin.target.os.tag != .wasi and @bitSizeOf(Word) >= 64;
 
 fn spawnListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    try darwin_spawn.rejectNulBytes(given);
     var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer environment_arena.deinit();
     const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
@@ -402,7 +404,6 @@ var child_defaults_mutex: std.Io.Mutex = .init;
 /// macOS fx spawns with posix_spawn, whose attributes set the same signals
 /// (`darwin_process_spawn.zig`).
 fn setChildDefaults(io: std.Io) void {
-    if (comptime !builtin.link_libc) return;
     if (child_defaults_set.load(.acquire)) return;
     child_defaults_mutex.lockUncancelable(io);
     defer child_defaults_mutex.unlock(io);
@@ -433,6 +434,7 @@ const Outlives = enum {
 /// an unreaped zombie keeps its pid.
 pub fn spawnOutliving(io: std.Io, given: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
     input_loop_guard.noteBlockingWork(.process_spawn_outliving);
+    try darwin_spawn.rejectNulBytes(given);
     var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer environment_arena.deinit();
     const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
@@ -454,7 +456,7 @@ pub fn spawnOutliving(io: std.Io, given: std.process.SpawnOptions, why: Outlives
 /// needs an outer fx's access; a command that the bridge registered keeps
 /// the socket and token of this fx's own bridge, which are never the outer
 /// ones. Both copies are made in `arena`. When fx's environment holds the
-/// names and cannot be read, the child does not start (`RULES.md` R4.2).
+/// names and cannot be read, the child does not start (`RULES.md` S1).
 /// When it holds none of the names, `options` is unchanged, so a start pays
 /// nothing.
 fn withoutInheritedBridgeNames(arena: std.mem.Allocator, options: std.process.SpawnOptions) error{ OutOfMemory, AccessDenied }!std.process.SpawnOptions {
@@ -527,7 +529,7 @@ var outliving: [max_outliving]std.atomic.Value(std.posix.pid_t) = @splat(.init(0
 var outliving_reaping: std.atomic.Value(bool) = .init(false);
 
 /// Reaps each child `spawnOutliving` started that has exited, so none stays
-/// a zombie while fx lives (`RULES.md` R3.9). It never blocks, so any thread
+/// a zombie while fx lives (`RULES.md` D7). It never blocks, so any thread
 /// may call it: one that finds another call running returns at once, as that
 /// call waits for every kept child.
 pub fn reapOutliving() void {
@@ -811,8 +813,9 @@ fn unlockConnections() void {
     connection_lock.store(false, .release);
 }
 
-/// How many children are listed now.
+/// Test-only: how many children are listed now.
 pub fn listedCount() usize {
+    if (comptime !builtin.is_test) @compileError("listedCount is test-only");
     var count: usize = 0;
     for (&entries) |*entry| {
         const value = entry.load(.seq_cst);
@@ -1084,8 +1087,8 @@ fn isListed(pid: std.posix.pid_t) bool {
     return false;
 }
 
-/// How many children can be listed at once.
-pub const capacity = max_children;
+/// Test-only: how many children can be listed at once.
+pub const capacity = if (builtin.is_test) max_children else @compileError("capacity is test-only");
 
 /// Test-only: lists a pid no process has in every free entry, so a start
 /// finds the list full, and returns how many it took; the test gives each
@@ -1124,6 +1127,7 @@ fn groupLives(pid: std.posix.pid_t) bool {
 }
 
 var seen_pid: std.atomic.Value(std.posix.pid_t) = .init(0);
+var seen_event: std.Io.Event = .unset;
 var seen_listed: std.atomic.Value(bool) = .init(false);
 var seen_int: ?std.posix.Sigaction.handler_fn = null;
 var seen_hup: ?std.posix.Sigaction.handler_fn = null;
@@ -1137,6 +1141,7 @@ fn recordListing(pid: std.posix.pid_t) void {
     std.posix.sigaction(.HUP, null, &hup_action);
     seen_hup = hup_action.handler.handler;
     seen_pid.store(pid, .seq_cst);
+    seen_event.set(std.testing.io);
 }
 
 /// Puts the `fx mcp call` access of an outer fx's command, and one other
@@ -1262,7 +1267,7 @@ test "a child given a changed copy of fx's environment gets none of the fx mcp c
     var outer = try OuterAccess.set();
     defer outer.restore();
     io_mod.setEnvironMap(&outer.view);
-    // As `fx mod add` gives git and `fx doctor` gives gh: fx's environment and a name of the caller's own.
+    // As `fx doctor` gives gh: fx's environment and a name of the caller's own.
     var given = try io_mod.cloneEnvironMap(std.testing.allocator);
     defer given.deinit();
     try given.put("PROCESS_DOOR_TEST_GIVEN", "given");
@@ -1384,15 +1389,15 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
     const Stopper = struct {
         fn run(abort: *std.atomic.Value(bool)) void {
             // Waits for the run to list its group; the test's 10 s limit ends a
-            // run that never does, and a run that fails first sets `abort`.
-            while (seen_pid.load(.seq_cst) == 0) {
-                if (abort.load(.seq_cst)) return;
-                std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch return;
-            }
+            // run that never does, and a run that exits first sets `abort` and
+            // `seen_event`.
+            seen_event.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return;
+            if (abort.load(.seq_cst) or seen_pid.load(.seq_cst) == 0) return;
             stopAll();
         }
     };
     seen_pid.store(0, .seq_cst);
+    seen_event = .unset;
     test_after_listing = recordListing;
     defer test_after_listing = null;
     defer resetStopForTest();
@@ -1403,8 +1408,11 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
         // Joins the stopper on each exit, before the stop is reset above, so
         // it never calls stopAll after this test ends.
         const thread = try std.Thread.spawn(.{}, Stopper.run, .{&abort});
-        defer thread.join();
-        errdefer abort.store(true, .seq_cst);
+        defer {
+            abort.store(true, .seq_cst);
+            seen_event.set(std.testing.io);
+            thread.join();
+        }
         break :result try run(std.testing.allocator, std.testing.io, .{
             .argv = &.{ "/bin/sh", "-c", "sleep 30 & sleep 30" },
             .timeout = .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } },
@@ -2159,4 +2167,128 @@ test "every child the door starts gets the close signals at their default, and f
         // `handler` is an untagged C union, so compare the handler pointer.
         try std.testing.expect(now.handler.handler == std.posix.SIG.IGN);
     }
+}
+
+test "embedded NUL: process_group entry points reject NUL in argv, cwd, and environ_map" {
+    if (comptime !can_start) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const testing_io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buffer[0..try tmp.dir.realPath(testing_io, &path_buffer)];
+    const bad_cwd = try alloc.print("{s}\x00extra", .{tmp_path});
+    defer alloc.free(bad_cwd);
+    const bad_cmd = try alloc.print("touch {s}/before.txt\x00 && echo tail", .{tmp_path});
+    defer alloc.free(bad_cmd);
+    const cwd_cmd = try alloc.print("touch {s}/cwd_out.txt", .{tmp_path});
+    defer alloc.free(cwd_cmd);
+
+    var bad_key_env = std.process.Environ.Map.init(alloc);
+    defer bad_key_env.deinit();
+    // Environ.Map.put asserts no NUL in keys; populate the backing map directly to test spawn validation.
+    {
+        const bad_key = try alloc.dupe(u8, "FOO\x00BAR");
+        errdefer alloc.free(bad_key);
+        const bad_key_val = try alloc.dupe(u8, "1");
+        errdefer alloc.free(bad_key_val);
+        try bad_key_env.array_hash_map.put(alloc, bad_key, bad_key_val);
+    }
+
+    var bad_val_env = std.process.Environ.Map.init(alloc);
+    defer bad_val_env.deinit();
+    try bad_val_env.put("FOO", "ok\x00tail");
+
+    const Case = struct {
+        label: []const u8,
+        argv: []const []const u8,
+        cwd: std.process.Child.Cwd = .inherit,
+        env: ?*const std.process.Environ.Map = null,
+    };
+    const cases = [_]Case{
+        .{ .label = "argv0", .argv = &.{ "/bin/sh\x00extra", "-c", cwd_cmd } },
+        .{ .label = "argv2", .argv = &.{ "/bin/sh", "-c", bad_cmd } },
+        .{ .label = "cwd_path", .argv = &.{ "/bin/sh", "-c", cwd_cmd }, .cwd = .{ .path = bad_cwd } },
+        .{ .label = "env_key", .argv = &.{ "/bin/sh", "-c", cwd_cmd }, .env = &bad_key_env },
+        .{ .label = "env_value", .argv = &.{ "/bin/sh", "-c", cwd_cmd }, .env = &bad_val_env },
+    };
+
+    const ios = [_]struct { name: []const u8, io: std.Io }{
+        .{ .name = "testing_io", .io = testing_io },
+        .{ .name = "app_io", .io = io_mod.getIo() },
+    };
+
+    for (ios) |entry| {
+        for (cases) |case| {
+            const count_before = listedCount();
+            errdefer std.debug.print("process_group NUL case failed: io={s} case={s}\n", .{ entry.name, case.label });
+
+            if (spawn(entry.io, .{
+                .argv = case.argv,
+                .cwd = case.cwd,
+                .environ_map = case.env,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            }, .{})) |spawned_val| {
+                var spawned = spawned_val;
+                killAndReap(&spawned.child, spawned.slot, "embedded NUL test");
+                closePipes(entry.io, &spawned.child);
+                std.debug.print("spawn unexpectedly succeeded: io={s} case={s}\n", .{ entry.name, case.label });
+                return error.TestExpectedError;
+            } else |err| {
+                try std.testing.expectEqual(error.BadPathName, err);
+            }
+            try std.testing.expectEqual(count_before, listedCount());
+
+            if (run(alloc, entry.io, .{
+                .argv = case.argv,
+                .cwd = case.cwd,
+                .environ_map = case.env,
+            })) |res| {
+                alloc.free(res.stdout);
+                alloc.free(res.stderr);
+                std.debug.print("run unexpectedly succeeded: io={s} case={s}\n", .{ entry.name, case.label });
+                return error.TestExpectedError;
+            } else |err| {
+                try std.testing.expectEqual(error.BadPathName, err);
+            }
+            try std.testing.expectEqual(count_before, listedCount());
+
+            if (runChild(alloc, entry.io, .{
+                .argv = case.argv,
+                .cwd = case.cwd,
+                .environ_map = case.env,
+            })) |res| {
+                alloc.free(res.stdout);
+                alloc.free(res.stderr);
+                std.debug.print("runChild unexpectedly succeeded: io={s} case={s}\n", .{ entry.name, case.label });
+                return error.TestExpectedError;
+            } else |err| {
+                try std.testing.expectEqual(error.BadPathName, err);
+            }
+            try std.testing.expectEqual(count_before, listedCount());
+
+            if (spawnOutliving(entry.io, .{
+                .argv = case.argv,
+                .cwd = case.cwd,
+                .environ_map = case.env,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            }, .mcp_stop_helper)) |child_val| {
+                var child = child_val;
+                child.kill(entry.io);
+                std.debug.print("spawnOutliving unexpectedly succeeded: io={s} case={s}\n", .{ entry.name, case.label });
+                return error.TestExpectedError;
+            } else |err| {
+                try std.testing.expectEqual(error.BadPathName, err);
+            }
+            try std.testing.expectEqual(count_before, listedCount());
+        }
+    }
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(testing_io, "before.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(testing_io, "cwd_out.txt", .{}));
 }

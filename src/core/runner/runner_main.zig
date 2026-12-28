@@ -163,7 +163,7 @@ pub const Inputs = struct {
 /// Parses the words after the subcommand (L1). `args[0]` must be `run`. The
 /// contract is checked first, so an older host's line gets N12 whatever its other
 /// flags are (AC-26).
-pub fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed {
+fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed {
     const words = try flags.sentinelWords(arena, args);
     if (!contractIsSupported(words)) return .{ .refused = .contract };
     if (args.len == 0 or !std.mem.eql(u8, args[0], "run")) {
@@ -342,7 +342,7 @@ pub const Run = struct {
 
 /// Parses `args`, the words after the subcommand, and checks the login (V1). It makes no
 /// network call.
-pub fn decide(arena: Allocator, args: []const []const u8, inputs: Inputs) !Decision {
+fn decide(arena: Allocator, args: []const []const u8, inputs: Inputs) !Decision {
     return switch (try parse(arena, args)) {
         .refused => |refused| .{ .refused = refused },
         .command => |command| switch (try checkLogin(arena, inputs, command.token_sha256)) {
@@ -905,7 +905,7 @@ fn environmentPairs(arena: Allocator, names: []const []const u8) Allocator.Error
 
 /// N22: the runner state folder could not be opened.
 fn stateRefusal(arena: Allocator, stderr: *std.Io.Writer, state: []const u8, opened: []const u8, err: anyerror) u8 {
-    // The words can name a part of the path, which is outside text (R4.6).
+    // The words can name a part of the path, which is outside text (RULES S8).
     const words = arena.print("{f}", .{no_follow.words(state, opened, err)}) catch return exit_did_not_run;
     const line = arena.print("fx: did not run: the runner state folder could not be opened: {f}\n", .{text_utils.terminalSafe(words)}) catch return exit_did_not_run;
     writeNote(stderr, line);
@@ -913,7 +913,7 @@ fn stateRefusal(arena: Allocator, stderr: *std.Io.Writer, state: []const u8, ope
 }
 
 /// The notes for a failed push: N16 for the lock, N1 for the sandbox, N2 for the files.
-/// The detail carries API text, so it is made terminal-safe first (R4.6).
+/// The detail carries API text, so it is made terminal-safe first (RULES S8).
 /// N11 (V13): Vercel rejected the login before the command started. It is the one line for every such refusal.
 fn loginRejectedLine(arena: Allocator, status: u16) ![]u8 {
     return arena.print("fx: did not run: Vercel rejected the login ({d}). Run `vercel whoami` or `vercel login`.\n", .{status});
@@ -1471,7 +1471,7 @@ test "the exit codes and notes of an exec outcome (V6 to V10, N3, N4, N5, N13, N
     try std.testing.expectEqual(exit_unknown, gone.code);
     try std.testing.expectEqualStrings("fx: the sandbox reached its time limit\n", gone.note);
 
-    const refused = try exitNoteOf(arena, .{ .sandbox_refused = .{ .step = "exec", .status = 410, .detail = vercel.session_ended_detail } });
+    const refused = try exitNoteOf(arena, .{ .sandbox_refused = .{ .step = "exec", .status = 410, .detail = "the session ended before the command started; run it again" } });
     try std.testing.expectEqual(exit_did_not_run, refused.code);
     try std.testing.expectEqualStrings("fx: did not run: the Vercel sandbox could not start: 410 the session ended before the command started; run it again\n", refused.note);
 
@@ -1480,7 +1480,7 @@ test "the exit codes and notes of an exec outcome (V6 to V10, N3, N4, N5, N13, N
     try std.testing.expectEqualStrings("fx: did not run: sending the command failed: the connection was refused\n", not_sent.note);
 }
 
-// --- Stop signals (V10, R2.4) ---------------------------------------------------
+// --- Stop signals (V10, RULES D6) ---------------------------------------------------
 
 /// Tests only: sets every stop signal to `start` and gives back what each was, so a test does not
 /// depend on what the test process inherited.
@@ -1574,8 +1574,7 @@ const SignalledRun = struct {
     ended: std.Io.Event = .unset,
 
     fn go(job: *SignalledRun) void {
-        const limits: vercel.ExecLimits = .{ .first_line_ms = 2_000, .extend_every_ms = 60 * 60 * 1000, .reattach_pause_ms = 1 };
-        job.outcome = vercel.runExec(job.context, job.session, job.request, .{ .stdout = job.stdout, .stderr = job.stderr }, limits);
+        job.outcome = vercel.runExec(job.context, job.session, job.request, .{ .stdout = job.stdout, .stderr = job.stderr }, .{ .first_line_ms = 2_000, .extend_every_ms = 60 * 60 * 1000, .reattach_pause_ms = 1 });
         job.ended.set(io_mod.getIo());
     }
 
@@ -1595,7 +1594,7 @@ const Stall = enum { exec_stream, reattach_logs, reattach_wait };
 
 /// A SIGINT while the run reads the exec stream, or, after a quiet close, the reattach logs or the
 /// wait for the exit code, sends kill 15, then kill 9, cuts the read, and ends within the grace
-/// with 130 (V8, V10, R2.4). The server holds the stalled reply and sets `sent` then, so the raise
+/// with 130 (V8, V10, RULES D6). The server holds the stalled reply and sets `sent` then, so the raise
 /// comes after the run can know the command's id.
 fn expectSigintStops(stall: Stall) !void {
     const test_server = @import("vercel/test_server.zig");
@@ -1672,7 +1671,7 @@ fn expectSigintStops(stall: Stall) !void {
         .stdout = &out_stdout.writer,
         .stderr = &out_stderr.writer,
     };
-    // The run is a task this helper owns and awaits on every path (R3.9), so an error never frees
+    // The run is a task this helper owns and awaits on every path (RULES D7), so an error never frees
     // what the run still uses. Closing the server first drops the held reply, so the run ends.
     // Both calls may run twice: `close` and `await` are idempotent.
     var running = try std.testing.io.concurrent(SignalledRun.go, .{&job});
@@ -1696,14 +1695,14 @@ fn expectSigintStops(stall: Stall) !void {
     try std.testing.expect(std.mem.find(u8, server.kept[0..server.kept_len], "\"signal\":9") != null);
 }
 
-test "a SIGINT while the exec streams sends kill 15, then 9, cuts the stream, and exits 130 within the grace (V10, R2.4)" {
+test "a SIGINT while the exec streams sends kill 15, then 9, cuts the stream, and exits 130 within the grace (V10, RULES D6)" {
     try expectSigintStops(.exec_stream);
 }
 
-test "a SIGINT while the reattach reads stalled logs sends kill 15, then 9, cuts the read, and exits 130 within the grace (V8, V10, R2.4)" {
+test "a SIGINT while the reattach reads stalled logs sends kill 15, then 9, cuts the read, and exits 130 within the grace (V8, V10, RULES D6)" {
     try expectSigintStops(.reattach_logs);
 }
 
-test "a SIGINT while the reattach waits on a stalled exit code sends kill 15, then 9, cuts the wait, and exits 130 within the grace (V8, V10, R2.4)" {
+test "a SIGINT while the reattach waits on a stalled exit code sends kill 15, then 9, cuts the wait, and exits 130 within the grace (V8, V10, RULES D6)" {
     try expectSigintStops(.reattach_wait);
 }

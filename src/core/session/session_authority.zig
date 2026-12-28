@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const session_codec = @import("session_codec.zig");
 const session_event = @import("session_event.zig");
 const session_log = @import("session_log.zig");
 const session_projection = @import("session_projection.zig");
@@ -22,7 +23,6 @@ const AuthoritySource = enum {
 pub const AuthorityMarker = struct {
     session_id: []u8,
     authority_id: session_event.Identifier,
-    source: AuthoritySource,
 
     pub fn deinit(self: *AuthorityMarker, alloc: Allocator) void {
         alloc.free(self.session_id);
@@ -122,7 +122,9 @@ fn loadAuthorityMarkerOptional(
         16 * 1024,
     ) orelse return null;
     defer alloc.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
+    var parse_scratch: [2048]u8 = undefined;
+    var parse_buf: std.heap.BufferFirstAllocator = .init(&parse_scratch, alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, parse_buf.allocator(), bytes, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -136,7 +138,7 @@ fn loadAuthorityMarkerOptional(
     {
         return error.InvalidSessionFormat;
     }
-    const source = std.meta.stringToEnum(
+    _ = std.meta.stringToEnum(
         AuthoritySource,
         try objectString(object, "source"),
     ) orelse return error.InvalidSessionFormat;
@@ -146,7 +148,6 @@ fn loadAuthorityMarkerOptional(
     return .{
         .session_id = session_id,
         .authority_id = try parseIdentifier(try objectString(object, "authority_id")),
-        .source = source,
     };
 }
 
@@ -163,27 +164,11 @@ pub fn requireAuthorityFenceAbsent(
     }
 }
 
-/// Reads and exact-parses `authority.pending.json` if present, returning null
-/// when absent. Caller owns the returned transition.
 pub fn exactJsonObject(
     value: std.json.Value,
     expected_keys: []const []const u8,
 ) !std.json.ObjectMap {
-    if (value != .object or value.object.count() != expected_keys.len) {
-        return error.InvalidSessionFormat;
-    }
-    var iter = value.object.iterator();
-    while (iter.next()) |entry| {
-        var found = false;
-        for (expected_keys) |key| {
-            if (std.mem.eql(u8, entry.key_ptr.*, key)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return error.InvalidSessionFormat;
-    }
-    return value.object;
+    return session_codec.exactObject(value, expected_keys);
 }
 
 pub fn readOptionalSessionFile(
@@ -192,12 +177,14 @@ pub fn readOptionalSessionFile(
     name: []const u8,
     max_bytes: usize,
 ) !?[]u8 {
-    var file = openSessionFile(session_dir, name, .read_only) catch |err| switch (err) {
+    std.debug.assert(std.mem.findScalar(u8, name, '/') == null);
+    var opened = io_mod.openPrivateReadOnlyRegularFileWithStat(session_dir.dir, name, false) catch |err| switch (err) {
         error.FileNotFound => return null,
+        error.DurablePathUnsafe, error.SymLinkLoop, error.IsDir, error.NotDir => return error.SessionPathUnsafe,
         else => return err,
     };
-    defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, max_bytes) catch |err| switch (err) {
+    defer opened.file.close(io_mod.getIo());
+    return io_mod.readOpenedRegularFileToEnd(alloc, &opened.file, opened.stat.size, max_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidSessionFormat,
     };
@@ -258,24 +245,6 @@ pub fn entryExistsRelative(
         else => return err,
     };
     return true;
-}
-
-/// Returns the size of a session's event log, the input to the projection
-/// staleness check. Rejects non-regular or hard-linked files as
-/// `error.SessionPathUnsafe`; a missing log is `error.InvalidSessionFormat`.
-pub fn eventLogSize(
-    session_dir: *io_mod.VerifiedDir,
-    name: []const u8,
-) !u64 {
-    const stat = session_dir.dir.statFile(io_mod.getIo(), name, .{
-        .follow_symlinks = false,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return error.InvalidSessionFormat,
-        error.SymLinkLoop, error.NotDir => return error.SessionPathUnsafe,
-        else => return err,
-    };
-    if (stat.kind != .file or stat.nlink != 1) return error.SessionPathUnsafe;
-    return stat.size;
 }
 
 /// Parses the top-level `schema_version` from manifest/snapshot bytes.

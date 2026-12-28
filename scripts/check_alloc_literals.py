@@ -1,6 +1,6 @@
 """Keep production struct literals from leaving an allocation on an error.
 
-RULES.md R3.9: each allocation is freed on success and on error by its owner.
+RULES.md D7: each allocation is freed on success and on error by its owner.
 A struct literal whose field allocates, such as `.name = try alloc.dupe(...)`,
 leaves that allocation when a later field's `try` fails, because the literal
 was never made and nothing owns the first copy:
@@ -227,7 +227,7 @@ def check(root: pathlib.Path, write: bool = False) -> tuple[list[str], list[str]
     if grown:
         problems = [
             f"Some files have more struct literals in production code that leave an earlier field's allocation when a later field's `try` fails "
-            f"than {BASELINE} allows. Each allocation is freed on success and on error (RULES.md R3.9): "
+            f"than {BASELINE} allows. Each allocation is freed on success and on error (RULES.md D7): "
             "make each allocation a `const` with an `errdefer` before the literal. For an arena this check cannot see, "
             "mark the literal with `// check_alloc_literals: <reason>` on its line or the line above. "
             "A literal that only moved to another file needs: python3 -m scripts.check_alloc_literals --write"

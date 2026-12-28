@@ -4,6 +4,7 @@ const testing_fifo = @import("testing_fifo.zig");
 const darwin_process_spawn = @import("darwin_process_spawn.zig");
 const net_connect = @import("net_connect.zig");
 const os_errors = @import("os_errors.zig");
+const net_steps = @import("../net_steps/net_steps.zig");
 const input_loop_guard = @import("input_loop_guard.zig");
 const profile_paths = @import("profile_paths.zig");
 
@@ -14,16 +15,16 @@ var real_io: ?std.Io = null;
 
 // The fallback is built once, by the first thread that needs it, because
 // building it installs process storage: the Darwin process adapter,
-// `net_connect.wrap`, and `os_errors.wrap` each write one vtable there before
-// returning it, so a second builder would race with the first. The other
-// threads read the finished value after `fallback_phase` turns `ready`.
+// `net_connect.wrap`, `os_errors.wrap`, and `net_steps.wrap` each write one
+// vtable there before returning it, so a second builder would race with the
+// first. The other threads read the finished value after `fallback_phase`
+// turns `ready`.
 var fallback_io: std.Io = undefined;
 
 const FallbackPhase = enum(u8) { empty, building, ready };
 var fallback_phase: std.atomic.Value(FallbackPhase) = .init(.empty);
 
 var global_environ: ?*const std.process.Environ.Map = null;
-var global_environ_block: ?std.process.Environ.Block = null;
 var global_raw_environ: ?RawEnviron = null;
 // Set when another program owns the process environment and may change it,
 // as Node.js does for the N-API addon: the environment is read from libc at
@@ -46,10 +47,11 @@ pub fn setIo(zio: std.Io) void {
 
 /// `zio` with fx's process spawn on Darwin and fx's TCP connect, with the
 /// errno kept for `/trace` when a network read, write, receive, send, or DNS
-/// lookup returns `error.Unexpected`, and with each task and group wait
-/// reported to the input loop guard.
+/// lookup returns `error.Unexpected`, with each DNS lookup timed for
+/// `/trace`, and with each task and group wait reported to the input loop
+/// guard.
 fn processIo(zio: std.Io) std.Io {
-    return input_loop_guard.wrap(os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio))));
+    return input_loop_guard.wrap(net_steps.wrap(os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio)))));
 }
 
 /// Tests only: `getIo` returns `zio`, as given, until `restoreIoForTest`
@@ -303,6 +305,29 @@ test "process I/O keeps the errno behind a network read that std reports as Unex
     } else {
         try std.testing.expectEqualStrings("NOTSOCK", notes[0].errnoName().?);
     }
+}
+
+test "process I/O times a DNS lookup as a net step and skips an IP address" {
+    if (comptime !net_steps.supported) return error.SkipZigTest;
+    const io = processIo(std.testing.io);
+    net_steps.resetForTest(io);
+    defer net_steps.resetForTest(io);
+
+    var canonical: [std.Io.net.HostName.max_len]u8 = undefined;
+    // localhost resolves from the hosts file, with no network.
+    for ([_][]const u8{ "localhost", "127.0.0.1" }) |text| {
+        var results: [8]std.Io.net.HostName.LookupResult = undefined;
+        var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
+        const name: std.Io.net.HostName = try .init(text);
+        try name.lookup(io, &queue, .{ .port = 443, .canonical_name_buffer = &canonical });
+    }
+
+    var steps: [net_steps.capacity]net_steps.Step = undefined;
+    try std.testing.expectEqual(@as(usize, 1), net_steps.snapshot(io, &steps));
+    try std.testing.expectEqual(net_steps.Kind.lookup, steps[0].kind);
+    try std.testing.expectEqualStrings("localhost", steps[0].target());
+    try std.testing.expectEqual(net_steps.Result.ok, steps[0].result);
+    try std.testing.expect(steps[0].started_at_ms > 0);
 }
 
 test "non-Darwin process I/O keeps the original vtable" {
@@ -728,6 +753,20 @@ pub fn openExistingReadOnlyRegularFile(
     });
 }
 
+/// Opens an existing read-only regular file according to `final_symlink` and
+/// returns both the handle and its post-open stat. The caller owns `file`.
+pub fn openExistingReadOnlyRegularFileWithStat(
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    final_symlink: FinalSymlinkPolicy,
+) !OpenedRegularFile {
+    return openExistingRegularFileWithPolicyStat(dir, sub_path, .{
+        .mode = .read_only,
+        .final_symlink = final_symlink,
+        .hardlinks = .allow,
+    });
+}
+
 pub const FinalSymlinkPolicy = enum {
     no_follow,
     follow,
@@ -744,11 +783,80 @@ const RegularFileOpenPolicy = struct {
     hardlinks: HardlinkPolicy,
 };
 
+pub const OpenedRegularFile = struct {
+    file: std.Io.File,
+    stat: std.Io.File.Stat,
+};
+
+/// Opens an existing regular file and returns both the verified handle and its
+/// post-open stat, avoiding a duplicate `stat` call in callers that inspect
+/// file size or metadata. The caller owns `file`.
+pub fn openExistingRegularFileWithStat(
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    mode: std.Io.Dir.OpenFileOptions.Mode,
+) !OpenedRegularFile {
+    return openExistingRegularFileWithPolicyStat(dir, sub_path, .{
+        .mode = mode,
+        .final_symlink = .no_follow,
+        .hardlinks = .reject,
+    });
+}
+
+/// Opens a single-component leaf regular file read-only inside an already
+/// verified private directory without a redundant pre-open `stat`: `O_NONBLOCK`
+/// avoids waiting on a FIFO, `O_NOFOLLOW` refuses symlinks, and the post-open
+/// `stat` enforces regular-file and hardlink policy. Caller owns `file`.
+pub fn openPrivateReadOnlyRegularFileWithStat(
+    dir: std.Io.Dir,
+    leaf_name: []const u8,
+    allow_hardlinks: bool,
+) !OpenedRegularFile {
+    std.debug.assert(std.mem.findScalar(u8, leaf_name, '/') == null);
+    const policy: RegularFileOpenPolicy = .{
+        .mode = .read_only,
+        .final_symlink = .no_follow,
+        .hardlinks = if (allow_hardlinks) .allow else .reject,
+    };
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return openExistingRegularFileWithPolicyStat(dir, leaf_name, policy);
+    }
+    var flags: std.posix.O = .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+    };
+    if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+    if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+
+    const fd = openat(dir.handle, leaf_name, flags, 0) catch |err| switch (err) {
+        error.NoDevice, error.SymLinkLoop, error.NotDir => return error.DurablePathUnsafe,
+        else => return err,
+    };
+    var file = std.Io.File{
+        .handle = fd,
+        .flags = .{ .nonblocking = false },
+    };
+    errdefer file.close(getIo());
+    const stat = try file.stat(getIo());
+    try verifyOpenedRegularFileWithPolicy(stat, policy);
+    return .{ .file = file, .stat = stat };
+}
+
 fn openExistingRegularFileWithPolicy(
     dir: std.Io.Dir,
     sub_path: []const u8,
     policy: RegularFileOpenPolicy,
 ) !std.Io.File {
+    return (try openExistingRegularFileWithPolicyStat(dir, sub_path, policy)).file;
+}
+
+fn openExistingRegularFileWithPolicyStat(
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    policy: RegularFileOpenPolicy,
+) !OpenedRegularFile {
     const initial = try statFile(dir, sub_path, .{
         .follow_symlinks = policy.final_symlink == .follow,
     });
@@ -766,7 +874,7 @@ fn openExistingRegularFileWithPolicy(
         errdefer file.close(getIo());
         const stat = try file.stat(getIo());
         try verifyOpenedRegularFileWithPolicy(stat, policy);
-        return file;
+        return .{ .file = file, .stat = stat };
     }
 
     var flags: std.posix.O = .{
@@ -793,8 +901,14 @@ fn openExistingRegularFileWithPolicy(
     errdefer file.close(getIo());
     const stat = try file.stat(getIo());
     try verifyOpenedRegularFileWithPolicy(stat, policy);
-    try makeFileBlocking(&file);
-    return file;
+    // O_NONBLOCK has no effect on regular files in POSIX, so a read-only
+    // regular file does not need two fcntl syscalls to clear it.
+    if (policy.mode == .read_only) {
+        file.flags.nonblocking = false;
+    } else {
+        try makeFileBlocking(&file);
+    }
+    return .{ .file = file, .stat = stat };
 }
 
 pub fn verifyOpenedRegularFile(
@@ -820,7 +934,7 @@ fn verifyOpenedRegularFileWithPolicy(stat: std.Io.File.Stat, policy: RegularFile
     }
 }
 
-fn makeFileBlocking(file: *std.Io.File) !void {
+pub fn makeFileBlocking(file: *std.Io.File) !void {
     const current = while (true) {
         const rc = std.posix.system.fcntl(
             file.handle,
@@ -1282,14 +1396,6 @@ test "openat refuses a path with a NUL byte as BadPathName instead of trapping" 
 
 pub fn setEnvironMap(m: *const std.process.Environ.Map) void {
     global_environ = m;
-    global_environ_block = null;
-    global_raw_environ = null;
-    global_libc_environ = false;
-}
-
-fn setEnvironBlock(block: std.process.Environ.Block) void {
-    global_environ = null;
-    global_environ_block = block;
     global_raw_environ = null;
     global_libc_environ = false;
 }
@@ -1298,7 +1404,6 @@ fn setEnvironBlock(block: std.process.Environ.Block) void {
 /// so it stays readable even after the process changes its environment.
 pub fn setRawEnviron(raw: RawEnviron) void {
     global_environ = null;
-    global_environ_block = null;
     global_raw_environ = raw;
     global_libc_environ = false;
 }
@@ -1309,7 +1414,6 @@ pub fn setRawEnviron(raw: RawEnviron) void {
 /// to it is kept between uses.
 pub fn setLibcEnviron() void {
     global_environ = null;
-    global_environ_block = null;
     global_raw_environ = null;
     global_libc_environ = true;
 }
@@ -1322,14 +1426,12 @@ pub fn setLibcEnviron() void {
 pub fn resetEnvironForTest() void {
     if (comptime !builtin.is_test) @compileError("resetEnvironForTest is test-only");
     global_environ = null;
-    global_environ_block = null;
     global_raw_environ = null;
     global_libc_environ = false;
 }
 
 pub fn getenv(key: []const u8) ?[]const u8 {
     if (global_environ) |m| return m.get(key);
-    if (global_environ_block) |block| return getenvFromBlock(block, key);
     if (global_raw_environ) |raw| return getenvFromLibc(key) orelse getenvFromRaw(raw, key);
     if (global_libc_environ) {
         if (getenvFromLibc(key)) |value| return value;
@@ -1369,10 +1471,19 @@ pub fn absolutePath(value: ?[]const u8) ?[]const u8 {
     return if (std.Io.Dir.path.isAbsolute(path)) path else null;
 }
 
+/// The real path of the home folder, owned by the caller. Null when `home` is
+/// missing, relative, or cannot be resolved.
+pub fn realHomeAlloc(alloc: std.mem.Allocator, home: ?[]const u8) error{OutOfMemory}!?[]const u8 {
+    const path = absolutePath(home) orelse return null;
+    return realpathAlloc(alloc, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
+
 /// The environment array libc holds now, valid only until the process next
 /// changes its environment.
 fn liveLibcEnviron() ?RawEnviron {
-    if (comptime !builtin.link_libc) return null;
     return @ptrCast(std.c.environ);
 }
 
@@ -1410,9 +1521,6 @@ pub fn cloneEnvironMap(
     alloc: std.mem.Allocator,
 ) CloneEnvironMapError!std.process.Environ.Map {
     if (global_environ) |map| return map.clone(alloc);
-    if (global_environ_block) |block| {
-        return std.process.Environ.createMap(.{ .block = block }, alloc);
-    }
     if (global_raw_environ) |raw| return mapFromRaw(alloc, raw);
     if (global_libc_environ) return mapFromRaw(alloc, liveLibcEnviron() orelse return error.EnvironmentUnavailable);
     if (comptime builtin.is_test) return std.process.Environ.createMap(std.testing.environ, alloc);
@@ -1430,24 +1538,7 @@ fn mapFromRaw(alloc: std.mem.Allocator, raw: RawEnviron) CloneEnvironMapError!st
     return map;
 }
 
-fn getenvFromBlock(block: std.process.Environ.Block, key: []const u8) ?[]const u8 {
-    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .freestanding or builtin.target.os.tag == .other) {
-        return null;
-    }
-    if (comptime (builtin.target.os.tag == .wasi or builtin.target.os.tag == .emscripten) and !builtin.link_libc) {
-        return null;
-    }
-
-    const view = block.view();
-    for (view.slice) |entry_z| {
-        const entry = std.mem.sliceTo(entry_z, 0);
-        if (entry.len <= key.len or entry[key.len] != '=') continue;
-        if (std.mem.eql(u8, entry[0..key.len], key)) return entry[key.len + 1 ..];
-    }
-    return null;
-}
-
-fn getenvFromRaw(raw: RawEnviron, key: []const u8) ?[]const u8 {
+pub fn getenvFromRaw(raw: RawEnviron, key: []const u8) ?[]const u8 {
     @setRuntimeSafety(false);
     var i: usize = 0;
     while (raw[i]) |entry_z| : (i += 1) {
@@ -1459,7 +1550,6 @@ fn getenvFromRaw(raw: RawEnviron, key: []const u8) ?[]const u8 {
 }
 
 fn getenvFromLibc(key: []const u8) ?[]const u8 {
-    if (comptime !builtin.link_libc) return null;
     if (key.len >= 128) return null;
 
     var key_buf: [128]u8 = undefined;
@@ -1471,6 +1561,17 @@ fn getenvFromLibc(key: []const u8) ?[]const u8 {
 
 pub var test_after_reader_init: if (builtin.is_test) ?*const fn (*std.Io.File.Reader) void else void =
     if (builtin.is_test) null else {};
+
+var test_max_positional_read_bytes: if (builtin.is_test) ?usize else void =
+    if (builtin.is_test) null else {};
+
+fn readPositionalStep(file: *std.Io.File, zio: std.Io, dest: []u8, offset: u64) !usize {
+    const slice = if (comptime builtin.is_test) blk: {
+        if (test_max_positional_read_bytes) |cap| break :blk dest[0..@min(dest.len, cap)];
+        break :blk dest;
+    } else dest;
+    return file.readPositional(zio, &.{slice}, offset);
+}
 
 /// Bytes that `readFileToEnd` asks for in one step, which is also the size of
 /// its file reader's buffer.
@@ -1533,12 +1634,65 @@ pub fn readFileToEndWithReaderErr(
     return content.toOwnedSlice(alloc);
 }
 
-fn readFileToEndZ(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![:0]u8 {
-    const data = try readFileToEnd(alloc, file, max_bytes);
-    errdefer alloc.free(data);
-    const result = try alloc.realloc(data, data.len + 1);
-    result[data.len] = 0;
-    return result[0..data.len :0];
+/// Reads all of a verified regular `file` whose post-open `known_size` is
+/// already known, avoiding the extra `stat` that `readFileToEnd` pays for
+/// streams while still looping on short positional reads until EOF (`n == 0`).
+/// A file of `max_bytes` or more bytes is `error.StreamTooLong`. Caller owns
+/// the returned bytes.
+pub fn readOpenedRegularFileToEnd(
+    alloc: std.mem.Allocator,
+    file: *std.Io.File,
+    known_size: u64,
+    max_bytes: usize,
+) ![]u8 {
+    if (known_size >= max_bytes) return error.StreamTooLong;
+    if (comptime builtin.is_test) {
+        if (test_after_reader_init != null) return readFileToEnd(alloc, file, max_bytes);
+    }
+    const zio = getIo();
+    if (known_size < read_chunk_bytes) {
+        var stack_buf: [read_chunk_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &stack_buf);
+        const cap: usize = @min(max_bytes, stack_buf.len);
+        var filled: usize = 0;
+        while (filled < cap) {
+            const n = try readPositionalStep(file, zio, stack_buf[filled..cap], filled);
+            if (n == 0) return alloc.dupe(u8, stack_buf[0..filled]);
+            filled += n;
+        }
+        if (filled >= max_bytes) return error.StreamTooLong;
+        // File grew past `stack_buf.len`: copy what we read and continue.
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(alloc);
+        try content.appendSlice(alloc, stack_buf[0..filled]);
+        while (true) {
+            const remaining = max_bytes - content.items.len;
+            if (remaining == 0) return error.StreamTooLong;
+            const grow_by = @min(remaining, read_chunk_bytes);
+            try content.ensureUnusedCapacity(alloc, grow_by);
+            const dest = content.unusedCapacitySlice()[0..grow_by];
+            const n = try readPositionalStep(file, zio, dest, content.items.len);
+            if (n == 0) break;
+            content.items.len += n;
+        }
+        return content.toOwnedSlice(alloc);
+    }
+
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    const initial_cap: usize = @min(max_bytes, @as(usize, @intCast(known_size)) + 1);
+    try content.ensureTotalCapacity(alloc, initial_cap);
+    while (true) {
+        const remaining = max_bytes - content.items.len;
+        if (remaining == 0) return error.StreamTooLong;
+        const grow_by = @min(remaining, @max(read_chunk_bytes, initial_cap -| content.items.len));
+        try content.ensureUnusedCapacity(alloc, grow_by);
+        const dest = content.unusedCapacitySlice()[0..grow_by];
+        const n = try readPositionalStep(file, zio, dest, content.items.len);
+        if (n == 0) break;
+        content.items.len += n;
+    }
+    return content.toOwnedSlice(alloc);
 }
 
 /// What reading a file at a path found. `unreadable` covers a failed open or
@@ -1584,7 +1738,7 @@ pub noinline fn nanoTimestamp() i128 {
 /// A file time in milliseconds on the real clock, held at the ends of `i64`.
 /// A file system can report any time, also one whose milliseconds do not fit
 /// an `i64`, so a time far in the past stays the oldest and one far in the
-/// future stays the newest when files are sorted by it (R3.1).
+/// future stays the newest when files are sorted by it (RULES S6).
 pub fn fileTimeMs(time: std.Io.Timestamp) i64 {
     const ms = @divFloor(time.nanoseconds, std.time.ns_per_ms);
     return std.math.cast(i64, ms) orelse if (ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
@@ -1615,7 +1769,7 @@ pub fn addMillis(now_ms: i64, duration_ms: i64) i64 {
 /// How long before `now_ms`, on the real clock, a file was last changed at
 /// `modified`, in milliseconds, held at the ends of `i64`. A file system can
 /// report any time, also one whose milliseconds do not fit an `i64`, so the
-/// difference is taken in nanoseconds, where it always fits (R3.1). A time
+/// difference is taken in nanoseconds, where it always fits (RULES S6). A time
 /// after `now_ms` gives a negative age.
 pub fn fileAgeMs(now_ms: i64, modified: std.Io.Timestamp) i64 {
     const age_ns = @as(i128, now_ms) * std.time.ns_per_ms - modified.nanoseconds;
@@ -1762,7 +1916,6 @@ pub fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
 /// The handle must come from an `openDir` that requested iteration. Linux returns an
 /// `O_PATH` descriptor otherwise, and `fsync` rejects those with `EBADF`.
 pub fn syncVerifiedDir(dir: std.Io.Dir) !void {
-    if (comptime builtin.target.os.tag == .windows) return error.OperationUnsupported;
     while (true) {
         const rc = std.c.fsync(dir.handle);
         if (rc == 0) return;
@@ -2207,7 +2360,7 @@ pub fn lockWithin(mutex: *std.Io.Mutex, ms: u64) bool {
     while (!mutex.tryLock()) {
         if (awakeMilliTimestamp() - started_ms >= budget_ms) return false;
         // Dropped on purpose: the clock check above ends the wait, so a failed
-        // sleep cannot stretch it (RULES R3.1).
+        // sleep cannot stretch it (RULES S6).
         getIo().sleep(.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
     }
     return true;
@@ -2332,6 +2485,40 @@ pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.Te
     // and `tcsetattr` reports that.
     while (dropUnreadInputErrno(fd) == .INTR) {}
     return tcsetattr(fd, .NOW, term);
+}
+
+/// Index of `VMIN` in `std.posix.termios.cc` for the current target.
+pub fn vminIndex() usize {
+    return switch (builtin.target.os.tag) {
+        .linux => 6,
+        .macos, .ios, .tvos, .watchos, .visionos => 16,
+        else => 16,
+    };
+}
+
+/// Index of `VTIME` in `std.posix.termios.cc` for the current target.
+pub fn vtimeIndex() usize {
+    return switch (builtin.target.os.tag) {
+        .linux => 5,
+        .macos, .ios, .tvos, .watchos, .visionos => 17,
+        else => 17,
+    };
+}
+
+/// Whether the open folder belongs to this user and only this user can use it.
+pub fn ownPrivateFolder(dir: std.Io.Dir) bool {
+    // A WebAssembly host makes no store, and has no user to ask about.
+    if (comptime builtin.target.os.tag == .wasi) return false;
+    if (comptime builtin.target.os.tag == .linux) {
+        const linux = std.os.linux;
+        var buf = std.mem.zeroes(linux.Statx);
+        if (linux.errno(linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
+        return buf.uid == linux.geteuid() and buf.mode & 0o077 == 0;
+    } else {
+        var buf = std.mem.zeroes(std.c.Stat);
+        if (std.c.fstat(dir.handle, &buf) != 0) return false;
+        return buf.uid == std.c.geteuid() and buf.mode & 0o077 == 0;
+    }
 }
 
 /// The queue selector of `tcflush(3)` that drops received input not read yet.
@@ -2594,6 +2781,50 @@ pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     return alloc.dupe(u8, resolved);
 }
 
+/// `path`, an existing place with no symlink on it such as a `realpathAlloc`
+/// result, with its folder written as the file system stores it. On macOS one
+/// folder opens by more than one spelling: through a firmlink, such as
+/// `/System/Volumes/Data/Users` for `/Users`, and with a non-ASCII name in
+/// another Unicode form. libc `realpath` keeps the firmlinked spelling; an open
+/// folder's handle names the one path the file system stores, so two paths to
+/// one place compare equal. Only a folder is opened, for events alone, so the
+/// open needs no read access and cannot wait on or act on a file, FIFO, or
+/// device: the nearest folder on the path that opens gives its stored path,
+/// and the rest of the path stays as given below it. A path with no such
+/// folder, and any path on another system, comes back as given. The caller
+/// owns the result.
+pub fn onDiskPathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (comptime builtin.target.os.tag == .macos) {
+        // The nearest folder on the path that opens, with the rest of the path as given below it.
+        var folder = path;
+        while (true) {
+            if (try storedFolderPathAlloc(alloc, folder)) |stored| {
+                if (folder.len == path.len) return stored;
+                defer alloc.free(stored);
+                const rest = std.mem.trimStart(u8, path[folder.len..], "/");
+                return std.mem.concat(alloc, u8, &.{ std.mem.trimEnd(u8, stored, "/"), "/", rest });
+            }
+            const parent = std.Io.Dir.path.dirname(folder) orelse break;
+            if (parent.len >= folder.len) break;
+            folder = parent;
+        }
+    }
+    return alloc.dupe(u8, path);
+}
+
+/// The stored path of the folder at `path`, or null when it is not a folder fx can open.
+fn storedFolderPathAlloc(alloc: std.mem.Allocator, path: []const u8) !?[]u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return null;
+    const fd = std.c.open(path_z, .{ .EVTONLY = true, .DIRECTORY = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    return handlePathAlloc(alloc, fd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
 fn handlePathAlloc(alloc: std.mem.Allocator, handle: std.Io.File.Handle) ![]u8 {
     if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
         // F_GETPATH (macOS fcntl command 50): resolve filesystem path for an fd.
@@ -2634,7 +2865,7 @@ pub fn dirRealpathAlloc(alloc: std.mem.Allocator, dir: std.Io.Dir, sub_path: []c
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.FileNotFound,
         };
-        if (sub_path.len == 0) return dir_path;
+        if (sub_path.len == 0 or std.mem.eql(u8, sub_path, ".")) return dir_path;
         defer alloc.free(dir_path);
         const joined = try std.Io.Dir.path.join(alloc, &.{ dir_path, sub_path });
         defer alloc.free(joined);
@@ -2644,7 +2875,11 @@ pub fn dirRealpathAlloc(alloc: std.mem.Allocator, dir: std.Io.Dir, sub_path: []c
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.FileNotFound,
         };
-        if (sub_path.len == 0) return dir_path;
+        if (std.mem.endsWith(u8, dir_path, " (deleted)")) {
+            alloc.free(dir_path);
+            return error.FileNotFound;
+        }
+        if (sub_path.len == 0 or std.mem.eql(u8, sub_path, ".")) return dir_path;
         defer alloc.free(dir_path);
         const joined = try std.Io.Dir.path.join(alloc, &.{ dir_path, sub_path });
         defer alloc.free(joined);
@@ -2728,14 +2963,11 @@ test "environMap returns borrowed process environment map" {
 
 test "cloneEnvironMap falls back to the test runner environment" {
     const previous_map = global_environ;
-    const previous_block = global_environ_block;
     const previous_raw = global_raw_environ;
     global_environ = null;
-    global_environ_block = null;
     global_raw_environ = null;
     defer {
         global_environ = previous_map;
-        global_environ_block = previous_block;
         global_raw_environ = previous_raw;
     }
 
@@ -2748,12 +2980,10 @@ test "cloneEnvironMap falls back to the test runner environment" {
 
 test "resetEnvironForTest gives child processes the test runner environment again" {
     const previous_map = global_environ;
-    const previous_block = global_environ_block;
     const previous_raw = global_raw_environ;
     const previous_libc = global_libc_environ;
     defer {
         global_environ = previous_map;
-        global_environ_block = previous_block;
         global_raw_environ = previous_raw;
         global_libc_environ = previous_libc;
     }
@@ -2775,11 +3005,9 @@ test "resetEnvironForTest gives child processes the test runner environment agai
 
 test "cloneEnvironMap owns an independent copy of map environment state" {
     const previous_map = global_environ;
-    const previous_block = global_environ_block;
     const previous_raw = global_raw_environ;
     defer {
         global_environ = previous_map;
-        global_environ_block = previous_block;
         global_raw_environ = previous_raw;
     }
 
@@ -2794,35 +3022,11 @@ test "cloneEnvironMap owns an independent copy of map environment state" {
     try std.testing.expectEqualStrings("/map/bin", cloned.get("PATH").?);
 }
 
-test "cloneEnvironMap copies installed block environment state" {
-    const previous_map = global_environ;
-    const previous_block = global_environ_block;
-    const previous_raw = global_raw_environ;
-    defer {
-        global_environ = previous_map;
-        global_environ_block = previous_block;
-        global_raw_environ = previous_raw;
-    }
-
-    var source = std.process.Environ.Map.init(std.testing.allocator);
-    defer source.deinit();
-    try source.put("HOME", "/block/home");
-    const block = try source.createPosixBlock(std.testing.allocator, .{});
-    defer block.deinit(std.testing.allocator);
-    setEnvironBlock(block);
-
-    var cloned = try cloneEnvironMap(std.testing.allocator);
-    defer cloned.deinit();
-    try std.testing.expectEqualStrings("/block/home", cloned.get("HOME").?);
-}
-
 test "cloneEnvironMap copies installed raw environment state" {
     const previous_map = global_environ;
-    const previous_block = global_environ_block;
     const previous_raw = global_raw_environ;
     defer {
         global_environ = previous_map;
-        global_environ_block = previous_block;
         global_raw_environ = previous_raw;
     }
 
@@ -2845,12 +3049,10 @@ test "libc environment lookups follow a host that grows the environment" {
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
     const previous_map = global_environ;
-    const previous_block = global_environ_block;
     const previous_raw = global_raw_environ;
     const previous_libc = global_libc_environ;
     defer {
         global_environ = previous_map;
-        global_environ_block = previous_block;
         global_raw_environ = previous_raw;
         global_libc_environ = previous_libc;
     }
@@ -2978,21 +3180,6 @@ test "readFileToEnd: file over cap returns error.StreamTooLong" {
     } else |err| {
         try std.testing.expectEqual(error.StreamTooLong, err);
     }
-}
-
-test "readFileToEndZ returns null-terminated slice" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeTempFile(tmp.dir, "sentinel.txt", "hello");
-
-    var file = try tmp.dir.openFile(getIo(), "sentinel.txt", .{});
-    defer file.close(getIo());
-    const data = try readFileToEndZ(alloc, &file, 100);
-    defer alloc.free(data);
-    try std.testing.expectEqual(@as(usize, 5), data.len);
-    try std.testing.expectEqualStrings("hello", data);
-    try std.testing.expectEqual(@as(u8, 0), data.ptr[data.len]);
 }
 
 test "timestamp wrappers return plausible real-clock values" {
@@ -3544,7 +3731,7 @@ const SeenReadBuffer = struct {
 const read_buffer_needle = "SECRET_MARK_read_buffer";
 const read_buffer_filler: [read_chunk_bytes]u8 = @splat('x');
 
-test "readFileToEnd leaves no byte past its limit in the reader's buffer when the file is too long (R4.8)" {
+test "readFileToEnd leaves no byte past its limit in the reader's buffer when the file is too long (RULES S3)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeTempFile(tmp.dir, "login.json", "8 bytes " ++ read_buffer_needle ++ "\n");
@@ -3558,7 +3745,7 @@ test "readFileToEnd leaves no byte past its limit in the reader's buffer when th
     try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
 }
 
-test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a whole read (R4.8)" {
+test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a whole read (RULES S3)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     // The first step takes the filler, so the needle after it goes to the reader's buffer.
@@ -3720,7 +3907,6 @@ test "readFileToEnd makes no second reservation after a short read" {
 /// session store's lock, and a read of a closed stdin ends at once. Call it
 /// before fx opens anything.
 pub fn reserveClosedStandardStreams() void {
-    if (comptime !builtin.link_libc or builtin.target.os.tag == .windows) return;
     for ([_]std.c.fd_t{ 0, 1, 2 }) |fd| {
         if (std.c.fcntl(fd, std.c.F.GETFD) != -1) continue;
         // `open` returns the lowest free number, which is `fd` once the
@@ -3766,4 +3952,59 @@ test "an async call on a process Io runs on a worker while fx's own tasks hold e
     };
     var probe = io.async(Probe.run, .{});
     try std.testing.expect(probe.await(io) != std.Thread.getCurrentId());
+}
+
+test "readOpenedRegularFileToEnd loops across short positional reads until EOF" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Small file (< read_chunk_bytes) with short positional reads.
+    const small_body = "0123456789abcdef";
+    try writeTempFile(tmp.dir, "small.bin", small_body);
+    {
+        var file = try tmp.dir.openFile(getIo(), "small.bin", .{});
+        defer file.close(getIo());
+        test_max_positional_read_bytes = 3;
+        defer test_max_positional_read_bytes = null;
+        const got = try readOpenedRegularFileToEnd(alloc, &file, small_body.len, small_body.len + 1);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(small_body, got);
+        try std.testing.expectError(
+            error.StreamTooLong,
+            readOpenedRegularFileToEnd(alloc, &file, small_body.len - 2, small_body.len),
+        );
+    }
+
+    // Large file (>= read_chunk_bytes) with short positional reads.
+    const large_body = try alloc.alloc(u8, read_chunk_bytes + 513);
+    defer alloc.free(large_body);
+    for (large_body, 0..) |*b, idx| b.* = @intCast((idx * 31) % 251);
+    try writeTempFile(tmp.dir, "large.bin", large_body);
+    {
+        var file = try tmp.dir.openFile(getIo(), "large.bin", .{});
+        defer file.close(getIo());
+        test_max_positional_read_bytes = 1024;
+        defer test_max_positional_read_bytes = null;
+        const got = try readOpenedRegularFileToEnd(alloc, &file, large_body.len, large_body.len + 1);
+        defer alloc.free(got);
+        try std.testing.expectEqualSlices(u8, large_body, got);
+        try std.testing.expectError(
+            error.StreamTooLong,
+            readOpenedRegularFileToEnd(alloc, &file, large_body.len - 10, large_body.len),
+        );
+    }
+}
+
+test "dirRealpathAlloc on Linux rejects an unlinked open directory" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(getIo(), "unlinked");
+    var sub = try tmp.dir.openDir(getIo(), "unlinked", .{ .iterate = true, .follow_symlinks = false });
+    defer sub.close(getIo());
+    try tmp.dir.deleteDir(getIo(), "unlinked");
+    try std.testing.expectError(error.FileNotFound, dirRealpathAlloc(alloc, sub, "."));
+    try std.testing.expectError(error.FileNotFound, dirRealpathAlloc(alloc, sub, ""));
 }

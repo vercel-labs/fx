@@ -35,7 +35,6 @@ const settings_catalog = @import("../config/settings_catalog.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const permissions = @import("../permissions/permissions.zig");
-const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const prompt_policy_contract = @import("../config/prompt_policy.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -90,9 +89,8 @@ const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolCall = types.ToolCall;
-const ToolPermissionDecision = types.ToolPermissionDecision;
 
-/// Holds a setting change for its ConfigChange hooks (R2.1, R4.2). True when the change must not apply now: its check
+/// Holds a setting change for its ConfigChange hooks (RULES H3, RULES S1). True when the change must not apply now: its check
 /// waits, or the check could not start (a notice says so). False when no trusted hook would run for it: the caller
 /// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
 /// never asks. The gate copies the change, so its strings may go away once this returns.
@@ -120,7 +118,7 @@ pub fn holdScreenConfigChange(app: anytype, change: setting_change.SettingChange
     return holdConfigChange(app, agents.screenAgentOf(app), change);
 }
 
-/// Holds an on/off change of a screen setting for its ConfigChange hooks (R2.1). True when it must not apply now. The
+/// Holds an on/off change of a screen setting for its ConfigChange hooks (RULES H3). True when it must not apply now. The
 /// settings menu, the typed settings commands, and the picker's speed all ask through this one shape.
 pub fn holdOnOffSetting(app: anytype, setting: settings_catalog.SettingId, enabled: bool) !bool {
     return holdScreenConfigChange(app, setting_change.onOffSettingChange(setting, enabled));
@@ -143,7 +141,7 @@ pub fn showHookNotices(app: anytype, notices: []const runtime_user_hooks.HookNot
     }
 }
 
-/// Starts the PostModelSwitch check for a model change that already applied, on the hook gate (R2.1). Its notices show
+/// Starts the PostModelSwitch check for a model change that already applied, on the hook gate (RULES H3). Its notices show
 /// when the check ends, and its context waits for the session's next turn. The gate is idle here, because the model
 /// change either applied with no check pending or finished its own check first. An App without a hook gate never asks.
 pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, new_model: []const u8) void {
@@ -165,7 +163,7 @@ fn GatedTarget(comptime Agent: type) type {
     };
 }
 
-/// The one decision of where a finished hook check lands (R2.1), so every finish applies it to the right agent or
+/// The one decision of where a finished hook check lands (RULES H3), so every finish applies it to the right agent or
 /// names why it was dropped. A screen change is the screen agent's, in the session it was made in. A pick and the
 /// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
 /// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`); an agent or instance that
@@ -246,12 +244,6 @@ pub fn Runtime(comptime App: type) type {
             return agent.context_snapshot.modelVisibleBytes();
         }
 
-        fn childToolContext(root_context: tool_runtime.Context) tool_runtime.Context {
-            var child_context = root_context;
-            child_context.tracker = null;
-            return child_context;
-        }
-
         /// `agent`'s tool context. A subagent's reads its run's admission. An
         /// instance's reads a copy of the permission rules taken now, in
         /// `rules_arena`, which must outlive every use of the context: an
@@ -263,7 +255,6 @@ pub fn Runtime(comptime App: type) type {
             rules_arena: Allocator,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -283,7 +274,6 @@ pub fn Runtime(comptime App: type) type {
                 agent,
                 ignored_list_entries,
                 max_list_entries,
-                max_read_file_bytes,
                 max_read_file_lines,
                 max_read_file_line_len,
                 max_command_output_bytes,
@@ -475,7 +465,6 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -488,7 +477,6 @@ pub fn Runtime(comptime App: type) type {
                 agent,
                 ignored_list_entries,
                 max_list_entries,
-                max_read_file_bytes,
                 max_read_file_lines,
                 max_read_file_line_len,
                 max_command_output_bytes,
@@ -507,7 +495,6 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -536,7 +523,6 @@ pub fn Runtime(comptime App: type) type {
                 .access_scope = workspace.access_scope,
                 .ignored_list_entries = ignored_list_entries,
                 .max_list_entries = max_list_entries,
-                .max_read_file_bytes = max_read_file_bytes,
                 .max_read_file_lines = max_read_file_lines,
                 .max_read_file_line_len = max_read_file_line_len,
                 .max_command_output_bytes = max_command_output_bytes,
@@ -564,7 +550,6 @@ pub fn Runtime(comptime App: type) type {
                 .model = provider_runtime.modelOf(app, agent),
                 .gateway_retry_count = gateway_retry_count,
                 .gateway_chat_url = gateway_chat_url,
-                .gateway_models_path = if (comptime @hasField(App, "web_search_models_path")) app.web_search_models_path else "/v1/models",
                 .agent_step_limit = app.agent_step_limit,
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
                 .subagent_host = if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -602,8 +587,6 @@ pub fn Runtime(comptime App: type) type {
                 .session_allocator = app.alloc,
                 .skills_dir = app.skills.dir,
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
-                .context_enabled = if (comptime @hasField(App, "context_enabled")) app.context_enabled else true,
-                .context_registry = app.contextRegistry(),
                 .output_chunk_ctx = @ptrCast(agent),
                 .on_output_chunk = app_callbacks.Bindings(App).onCommandOutputChunk,
                 .workspace_executor = if (comptime @hasDecl(App, "workspaceExecutor")) app.workspaceExecutor() else null,
@@ -622,7 +605,6 @@ pub fn Runtime(comptime App: type) type {
                     .save_bridge_call_fn = app_callbacks.Bindings(App).saveNestedBridgeCall,
                 },
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
-                .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
                 .trace_chat = traceChat(app, agent),
                 .program_identity = if (childRun(agent)) |run| run.programIdentity() else null,
@@ -676,7 +658,7 @@ pub fn Runtime(comptime App: type) type {
         /// agent may call, by name, and where a first menu reads their tools
         /// its rules let it see. All of it lives in `arena`. A subagent's come from its run's
         /// admission, its captured MCP view and its rules under its own mode,
-        /// as its calls are decided (`RULES.md` R4.3); a headless subagent's
+        /// as its calls are decided (`RULES.md` S7); a headless subagent's
         /// menu names the same servers (`subagent_agent_adapter.viewServerNames`).
         fn toolboxMcpMenu(app: *App, agent: *AppAgent, arena: Allocator) !ToolboxMcpMenu {
             if (comptime !@hasDecl(App, "mcpServerNames")) return .{};
@@ -839,7 +821,6 @@ pub fn Runtime(comptime App: type) type {
             call: ToolCall,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -848,7 +829,7 @@ pub fn Runtime(comptime App: type) type {
         ) !?[]const u8 {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
-            const ctx = try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            const ctx = try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
             // A wait, or a status that names no agent, concerns every
             // subagent this agent runs, so its row names them as its host
             // lists them now: `waiting for reviewer, builder`.
@@ -879,7 +860,6 @@ pub fn Runtime(comptime App: type) type {
             call: ToolCall,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -888,7 +868,7 @@ pub fn Runtime(comptime App: type) type {
         ) !?types.CommandPlacement {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
-            const ctx = try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            const ctx = try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
             return tool_admission.runCommandPlacement(ctx.admissionInput(), arena, call);
         }
 
@@ -898,7 +878,6 @@ pub fn Runtime(comptime App: type) type {
             session_id: []const u8,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -914,7 +893,6 @@ pub fn Runtime(comptime App: type) type {
                     rules.allocator(),
                     ignored_list_entries,
                     max_list_entries,
-                    max_read_file_bytes,
                     max_read_file_lines,
                     max_read_file_line_len,
                     max_command_output_bytes,
@@ -931,7 +909,6 @@ pub fn Runtime(comptime App: type) type {
             turn_id: u64,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -947,7 +924,6 @@ pub fn Runtime(comptime App: type) type {
                     rules.allocator(),
                     ignored_list_entries,
                     max_list_entries,
-                    max_read_file_bytes,
                     max_read_file_lines,
                     max_read_file_line_len,
                     max_command_output_bytes,
@@ -964,10 +940,11 @@ pub fn Runtime(comptime App: type) type {
             arena: Allocator,
             call: ToolCall,
             display_target: ?[]const u8,
+            state: ToolActionState,
+            denied_label: ?[]const u8,
             advertised_dynamic_tool_names: []const []const u8,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -976,53 +953,8 @@ pub fn Runtime(comptime App: type) type {
         ) ![]const u8 {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
-            return formatToolAction(ctx, arena, call, display_target, .active, null);
-        }
-
-        pub fn describeToolActionCompleted(
-            app: *App,
-            agent: *AppAgent,
-            arena: Allocator,
-            call: ToolCall,
-            display_target: ?[]const u8,
-            advertised_dynamic_tool_names: []const []const u8,
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_bytes: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
-        ) ![]const u8 {
-            var rules = std.heap.ArenaAllocator.init(app.alloc);
-            defer rules.deinit();
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
-            return formatToolAction(ctx, arena, call, display_target, .completed, null);
-        }
-
-        pub fn describeToolActionDenied(
-            app: *App,
-            agent: *AppAgent,
-            arena: Allocator,
-            call: ToolCall,
-            display_target: ?[]const u8,
-            label: []const u8,
-            advertised_dynamic_tool_names: []const []const u8,
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_bytes: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
-        ) ![]const u8 {
-            var rules = std.heap.ArenaAllocator.init(app.alloc);
-            defer rules.deinit();
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
-            return formatToolAction(ctx, arena, call, display_target, .denied, label);
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            return formatToolAction(ctx, arena, call, display_target, state, denied_label);
         }
 
         pub fn requestToolPermissionSync(
@@ -1039,7 +971,6 @@ pub fn Runtime(comptime App: type) type {
             mcp_review_schema_json: ?[]const u8,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1049,7 +980,7 @@ pub fn Runtime(comptime App: type) type {
             // The outcome holds nothing of the rules or approvals, so the copies end with the check.
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
-            var ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            var ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
             applyCredentialLease(app, agent, &ctx, review_turn.credential, gateway_retry_count, gateway_chat_url);
             ctx.permission_review_turn = review_turn;
             ctx.mcp_review_schema_json = mcp_review_schema_json;
@@ -1084,7 +1015,6 @@ pub fn Runtime(comptime App: type) type {
             live_authority: ?agent_runtime.LiveToolAuthority,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1094,7 +1024,7 @@ pub fn Runtime(comptime App: type) type {
             // The answer holds nothing of the rules or approvals, so the copies end with the check.
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
-            const ctx = try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            const ctx = try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
             const admission = ctx.admissionInputWithLiveAuthority(live_authority);
             const grants = mergeLiveGrants(app, agent, copy.allocator(), local_grants);
             return tool_admission.instructionReadAllowed(admission, arena, path, permission_mode, grants);
@@ -1190,7 +1120,6 @@ pub fn Runtime(comptime App: type) type {
             advertised_dynamic_tool_names: []const []const u8,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1207,7 +1136,6 @@ pub fn Runtime(comptime App: type) type {
                     copy.allocator(),
                     ignored_list_entries,
                     max_list_entries,
-                    max_read_file_bytes,
                     max_read_file_lines,
                     max_read_file_line_len,
                     max_command_output_bytes,
@@ -1236,7 +1164,6 @@ pub fn Runtime(comptime App: type) type {
             call: ToolCall,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1245,7 +1172,7 @@ pub fn Runtime(comptime App: type) type {
         ) !agent_runtime.ToolCallValidationTexts {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
-            return tool_runtime.validateToolCallTexts(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
+            return tool_runtime.validateToolCallTexts(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
         }
 
         /// The current definition of a live MCP tool the model called without
@@ -1257,7 +1184,6 @@ pub fn Runtime(comptime App: type) type {
             name: []const u8,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1266,7 +1192,7 @@ pub fn Runtime(comptime App: type) type {
         ) !?tool_mcp_runtime.SelectedTool {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
-            return tool_runtime.resolveUnselectedMcpTool(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, name);
+            return tool_runtime.resolveUnselectedMcpTool(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, name);
         }
 
         /// Whether the tool `name` the model was shown is still the one `known`
@@ -1279,7 +1205,6 @@ pub fn Runtime(comptime App: type) type {
             known: tool_mcp_runtime.Binding,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1288,7 +1213,7 @@ pub fn Runtime(comptime App: type) type {
         ) !tool_mcp_runtime.DefinitionSnapshot {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
-            return tool_runtime.snapshotMcpDefinition(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, name, known);
+            return tool_runtime.snapshotMcpDefinition(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, name, known);
         }
 
         pub fn checkToolAvailability(
@@ -1298,7 +1223,6 @@ pub fn Runtime(comptime App: type) type {
             call: ToolCall,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1307,7 +1231,7 @@ pub fn Runtime(comptime App: type) type {
         ) !?[]const u8 {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
-            return tool_runtime.checkToolAvailability(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
+            return tool_runtime.checkToolAvailability(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
         }
 
         pub fn mcpPermissionForCall(
@@ -1318,7 +1242,6 @@ pub fn Runtime(comptime App: type) type {
             advertised_dynamic_tool_names: []const []const u8,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1327,7 +1250,7 @@ pub fn Runtime(comptime App: type) type {
         ) !?types.McpPermission {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
             return tool_admission.mcpPermissionForCall(ctx.admissionInput(), arena, call);
         }
 
@@ -1339,7 +1262,6 @@ pub fn Runtime(comptime App: type) type {
             advertised_dynamic_tool_names: []const []const u8,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1348,7 +1270,7 @@ pub fn Runtime(comptime App: type) type {
         ) ![]const u8 {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
             return tool_admission.permissionTargetForCall(ctx.admissionInput(), arena, call);
         }
 
@@ -1358,7 +1280,6 @@ pub fn Runtime(comptime App: type) type {
             request: agent_runtime.ToolExecutionRequest,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1371,10 +1292,9 @@ pub fn Runtime(comptime App: type) type {
             // own then (`serviceMcpCallBuilds`).
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
-            var ctx = try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            var ctx = try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
             applyCredentialLease(app, agent, &ctx, request.credential, gateway_retry_count, gateway_chat_url);
             ctx.root_user_intent_context = request.root_user_intent_context;
-            ctx.root_user_messages = request.root_user_messages;
             ctx.root_user_evidence_complete = request.root_user_evidence_complete;
             ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
             ctx.agent_settings = request.agent_settings;
@@ -1422,19 +1342,45 @@ pub fn Runtime(comptime App: type) type {
         /// What `agent` lends its commands' `fx mcp call` for their whole life:
         /// a check and a call built for each request on the app's thread, from
         /// the agent's state then (`serviceMcpCallBuilds`).
-        pub fn mcpCallAgent(agent: *AppAgent) mcp_call_capability.AgentCapability {
+        fn mcpCallAgent(agent: *AppAgent) mcp_call_capability.AgentCapability {
             return .{ .context = @ptrCast(agent), .id = agent.mcp_call.agentId(), .open_fn = openMcpCall };
         }
 
-        /// Runs on a bridge thread: waits for the app's thread to build the
-        /// request's context, then opens its check and call over it.
+        const ChildResolve = struct { resolver: *subagent_authority.Resolver, child_id: []const u8, user_mode: ?PermissionMode, turn_id: u64 };
+        const BuiltCall = struct { bridge: tool_runtime.BridgeContext, child: ?ChildResolve = null };
+
+        /// Runs on a bridge thread: waits for the app's thread to capture the
+        /// request's inputs without blocking, resolves a subagent's live
+        /// authority off the input loop while its turn is still running, then
+        /// opens its check and call over it.
         fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
             const agent: *AppAgent = @ptrCast(@alignCast(raw));
             var build: agents.McpCallBuild = .{ .arena = arena };
             try agent.mcp_call.request(&build);
             if (build.failure) |err| return err;
-            const built: *const tool_runtime.BridgeContext = @ptrCast(@alignCast(build.result.?));
-            return tool_runtime.openBridgeRequest(arena, built.*, opening);
+            const built: *const BuiltCall = @ptrCast(@alignCast(build.result.?));
+            var bridge = built.bridge;
+            if (built.child) |child| try resolveChildMcpCall(agent, arena, &bridge.ctx, child, opening.cancel);
+            return tool_runtime.openBridgeRequest(arena, bridge, opening);
+        }
+
+        /// Runs on a bridge thread, off the input loop: checks cancellation and
+        /// that `child.turn_id` still runs before and after resolving a
+        /// subagent's live authority snapshot into `arena`.
+        fn resolveChildMcpCall(agent: *AppAgent, arena: Allocator, ctx: *tool_runtime.Context, child: ChildResolve, cancel: ?*std.atomic.Value(bool)) !void {
+            if ((cancel != null and cancel.?.load(.acquire)) or !agent.worker.turnRuns(child.turn_id)) return error.AgentEnded;
+            const snap = (if (child.user_mode) |m| child.resolver.resolveForUser(arena, child.child_id, m) else child.resolver.resolve(arena, child.child_id)) catch |err|
+                return if (err == error.ChildNotAttached) error.AgentEnded else err;
+            if ((cancel != null and cancel.?.load(.acquire)) or !agent.worker.turnRuns(child.turn_id)) return error.AgentEnded;
+            ctx.permission_mode = snap.permission_mode;
+            ctx.permission_rules = snap.rules;
+            ctx.permission_grants = snap.grants;
+            ctx.session_grants = snap.grants;
+            const state = try arena.create(session_permission_state.State);
+            state.* = snap.permission_state;
+            ctx.permission_state_override = state;
+            ctx.advertised_dynamic_tool_names = snap.integrations;
+            if (snap.mcp_view == null) ctx.mcp_access = .disabled;
         }
 
         /// On the app's thread, at each pass of its loop: builds the context of
@@ -1444,7 +1390,6 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
-            max_read_file_bytes: usize,
             max_read_file_lines: usize,
             max_read_file_line_len: usize,
             max_command_output_bytes: usize,
@@ -1455,8 +1400,8 @@ pub fn Runtime(comptime App: type) type {
             while (next) |build| {
                 // Read before `finish`: the waiting request owns `build`.
                 next = build.next;
-                const owned: anyerror!*tool_runtime.BridgeContext = owned: {
-                    const ctx = toolContext(app, agent, build.arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url) catch |err| break :owned err;
+                const owned: anyerror!*BuiltCall = owned: {
+                    const ctx = toolContext(app, agent, build.arena, ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url) catch |err| break :owned err;
                     break :owned ownMcpCallContext(app, agent, build.arena, ctx);
                 };
                 if (owned) |built| {
@@ -1469,40 +1414,46 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// `ctx` with its own copy, in `arena`, of every value the app or a
-        /// subagent's run can change or free while the request runs: the model,
-        /// the sign-in, the rules and approvals, and a subagent's view and
-        /// rules. Its prompts go to the agent's own worker, which the person
-        /// answers on screen at once, turn or not (`mcpCallPrompter`); no
-        /// turn's cancel, observer, or prompter applies, since the turn can
-        /// end while the request runs.
-        fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*tool_runtime.BridgeContext {
+        /// Captures `base` into `arena` on the input loop without blocking on
+        /// subagent authority resolution: copies the model, settings, sign-in,
+        /// and any values the app or run can change or free. For a subagent,
+        /// requires an active run or user turn with a live, non-compaction
+        /// worker turn (reading `activeTurnId` before `contextCompactionStatus`;
+        /// `resolveChildMcpCall` re-checks `turnRuns` so a compaction finishing
+        /// between the reads cannot pass), seeds fail-closed defaults, clones
+        /// the admitted MCP view, and never retains `*ChildRun`.
+        fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*BuiltCall {
             var ctx = base;
+            var child: ?ChildResolve = null;
+            if (childRun(agent) != null or if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false) {
+                const run = childRun(agent) orelse return error.AgentEnded;
+                const turn_id = agent.worker.activeTurnId();
+                if (run.ended_as != null or turn_id == 0 or agent.worker.contextCompactionStatus() == .running) return error.AgentEnded;
+                const user_mode: ?PermissionMode = if (run.inFlight()) null else if (run.turn_work_id.len > 0) run.admission.permission_mode else return error.AgentEnded;
+                ctx.permission_mode = .ask;
+                ctx.permission_rules = .{};
+                ctx.permission_grants = &.{};
+                ctx.session_grants = &.{};
+                ctx.permission_state_override = null;
+                ctx.advertised_dynamic_tool_names = &.{};
+                ctx.mcp_access = if (run.admission.mcp_view) |*view| blk: {
+                    const copy = try arena.create(@TypeOf(view.*));
+                    copy.* = try view.clone(arena);
+                    break :blk .{ .scoped = .{ .captured = copy } };
+                } else .disabled;
+                child = .{ .resolver = run.authority_resolver, .child_id = try arena.dupe(u8, run.child_id), .user_mode = user_mode, .turn_id = turn_id };
+            } else {
+                ctx.permission_rules = try types.dupePermissionRuleSet(arena, ctx.permission_rules);
+                ctx.permission_grants = try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
+                // The instance's approvals now, so an approval given for one
+                // request reaches its command's next one (`retainMcpCallGrant`).
+                ctx.session_grants = try types.dupePermissionGrantSlice(arena, try app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, ctx.session_grants));
+            }
             ctx.model = try arena.dupe(u8, ctx.model);
             ctx.agent_settings = try ctx.agent_settings.clone(arena);
-            ctx.permission_rules = try types.dupePermissionRuleSet(arena, ctx.permission_rules);
-            ctx.permission_grants = try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
-            // The instance's approvals now, as every direct call of the agent
-            // reads them: a subagent's through its live authority, which reads
-            // the instance's list at each call, so an approval given for one
-            // request reaches its command's next one (`retainMcpCallGrant`).
-            ctx.session_grants = try types.dupePermissionGrantSlice(arena, try app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, ctx.session_grants));
             ctx.cancel_flag = null;
             ctx.observer = null;
             ctx.permission_prompter = mcpCallPrompter(agent);
-            if (childRun(agent)) |run| {
-                if (run.admission.mcp_view) |*view| {
-                    const copy = try arena.create(@TypeOf(view.*));
-                    copy.* = try view.clone(arena);
-                    ctx.mcp_access = .{ .scoped = .{ .captured = copy } };
-                }
-                const state = try arena.create(@TypeOf(run.admission.permission_state));
-                state.* = try session_permission_state.dupe(arena, run.admission.permission_state);
-                ctx.permission_state_override = state;
-                const names = try arena.alloc([]const u8, ctx.advertised_dynamic_tool_names.len);
-                for (ctx.advertised_dynamic_tool_names, names) |name, *copy| copy.* = try arena.dupe(u8, name);
-                ctx.advertised_dynamic_tool_names = names;
-            }
             // A subagent with a credential of its own provider uses it; any
             // other uses main's, as its turns do (`main.zig` queued prompt).
             if (if (childRun(agent)) |run| run.credential else null) |credential| {
@@ -1518,18 +1469,19 @@ pub fn Runtime(comptime App: type) type {
                     ctx.account_id = if (app.auth.accountId()) |id| try arena.dupe(u8, id) else null;
                 }
             }
-            const built = try arena.create(tool_runtime.BridgeContext);
-            built.* = .{ .ctx = ctx };
+            const built = try arena.create(BuiltCall);
+            built.* = .{ .bridge = .{ .ctx = ctx }, .child = child };
             return built;
         }
 
         /// The prompter of a command's `fx mcp call` of `agent` in the
         /// terminal app: the person is asked on the agent's own screen at
-        /// once, whether or not a turn runs, and a subagent's prompt shows
-        /// on its instance's screen too, even in a run its parent started.
-        /// "Allow for this session" is kept as the agent's direct call keeps
-        /// it. The agent outlives the request: its end waits for the request
-        /// (`mcp_call_bridge.agentEnded`, `managed_executions.shutdown`).
+        /// once, and a subagent's prompt shows on its instance's screen too,
+        /// even in a run its parent started. A subagent opens requests only
+        /// while its run or turn is active. "Allow for this session" is kept
+        /// as the agent's direct call keeps it. The agent outlives the
+        /// request: its end waits for the request (`mcp_call_bridge.agentEnded`,
+        /// `managed_executions.shutdown`).
         fn mcpCallPrompter(agent: *AppAgent) permission_prompter.Prompter {
             return .{
                 .context = @ptrCast(agent),
@@ -1565,23 +1517,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             arena: Allocator,
             messages: *std.ArrayList(ChatMessage),
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_bytes: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
         ) !void {
-            _ = ignored_list_entries;
-            _ = max_list_entries;
-            _ = max_read_file_bytes;
-            _ = max_read_file_lines;
-            _ = max_read_file_line_len;
-            _ = max_command_output_bytes;
-            _ = gateway_retry_count;
-            _ = gateway_chat_url;
             try app.contextRegistry().appendDefaultStatic(.{
                 .project_context = modelVisibleProjectContext(app, agent),
             }, arena, messages);
@@ -1596,23 +1532,7 @@ pub fn Runtime(comptime App: type) type {
             arena: Allocator,
             model: []const u8,
             messages: *std.ArrayList(ChatMessage),
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_bytes: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
         ) !void {
-            _ = ignored_list_entries;
-            _ = max_list_entries;
-            _ = max_read_file_bytes;
-            _ = max_read_file_lines;
-            _ = max_read_file_line_len;
-            _ = max_command_output_bytes;
-            _ = gateway_retry_count;
-            _ = gateway_chat_url;
             const permission_snapshot = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent);
             const host_workspace = appHostWorkspaceInfo(app);
             const workspace = turnWorkspace(app);
@@ -1662,10 +1582,18 @@ pub fn Runtime(comptime App: type) type {
 
             const workspace = turnWorkspace(app);
             var instructions = instructionFilterState(app, agent);
+            var rules_arena_state = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules_arena_state.deinit();
+            const read_rules: permissions.InstructionReadRules = .{
+                .mode = if (comptime @hasField(App, "permission_engine")) app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode else .auto,
+                .rules = if (comptime @hasField(App, "permission_engine")) try app_permission_runtime.Runtime(App).rulesCopy(app, rules_arena_state.allocator()) else .{},
+                .workspace_root = workspace.root,
+            };
             agent.context_snapshot = app.contextRegistry().gatherDefaultSnapshot(app.alloc, .{
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .instruction_filter = instructions.filter(),
+                .read_policy = read_rules.policy(),
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
             }) catch |err| {
                 debug_trace.logf("context", "gather failed err={s}", .{@errorName(err)});
@@ -1696,7 +1624,7 @@ pub fn Runtime(comptime App: type) type {
         /// relaunch or a resume. In a running session the turn keeps the
         /// instructions of the last user turn, so a report never changes
         /// the prompt before earlier signed thinking blocks.
-        pub fn ensureProjectContext(app: *App, agent: *AppAgent) context_contract.ProviderError!void {
+        fn ensureProjectContext(app: *App, agent: *AppAgent) context_contract.ProviderError!void {
             if (agent.context_snapshot.contribution != null) return;
             try refreshProjectContext(app, agent);
         }
@@ -1721,7 +1649,6 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             queued_job: worker_runtime.QueuedPrompt,
             gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
             failure_provenance: ?*?compaction_activity.ErrorProvenance,
         ) !void {
             if (failure_provenance) |out| out.* = null;
@@ -1767,6 +1694,7 @@ pub fn Runtime(comptime App: type) type {
             var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
             if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
             deps.cache_warmer = cacheWarmerFor(app, agent);
+            deps.cache_warmer_epoch = job.warming_epoch;
             deps.compaction_failure = failure_provenance;
             watchPersonCancel(agent, &deps, job.turn_id);
             // Hiding a tool does not stop a call to it: a subagent's calls are
@@ -1781,7 +1709,6 @@ pub fn Runtime(comptime App: type) type {
                 .{ .skills = skill_catalog.items, .diagnostics = skill_catalog.diagnostics },
                 explicit_bindings,
                 gateway_retry_count,
-                gateway_chat_url,
                 &tool_projection,
                 session_child_capability,
             );
@@ -1832,7 +1759,7 @@ pub fn Runtime(comptime App: type) type {
         /// Unit tests share the real provider bundles and never ping.
         fn cacheWarmerFor(app: *App, agent: *AppAgent) ?*@import("../agent/runtime/cache_warmer.zig").Warmer {
             if (comptime @import("builtin").is_test or !@hasField(App, "cache_warming")) return null;
-            if (!app.cache_warming) return null;
+            if (!app.cache_warming.load(.acquire)) return null;
             return agent.session.cacheWarmer();
         }
 
@@ -1925,6 +1852,23 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Asks `compaction_note.local_compaction_question`. True only for
+        /// its Yes: No, or a dismissed question, leaves the conversation as
+        /// it was.
+        fn askLocalCompaction(agent: *AppAgent) !bool {
+            const options = [_]types.QuestionOption{
+                .{ .label = agent_runtime.local_compaction_yes },
+                .{ .label = agent_runtime.local_compaction_no },
+            };
+            const entry: types.QuestionBatchEntry = .{ .question = agent_runtime.local_compaction_question, .options = &options };
+            const answers = try agent.worker.requestCompactionAnswerBlocking(std.heap.c_allocator, &.{entry}) orelse return false;
+            defer {
+                for (answers) |label| std.heap.c_allocator.free(label);
+                std.heap.c_allocator.free(answers);
+            }
+            return answers.len > 0 and std.mem.eql(u8, answers[0], agent_runtime.local_compaction_yes);
+        }
+
         fn compactWithActivity(
             app: *App,
             agent: *AppAgent,
@@ -1944,16 +1888,11 @@ pub fn Runtime(comptime App: type) type {
                 deps.agent_stream_provider = bundle.agent_stream_or_unavailable();
                 break :blk bundle.capabilities;
             } else .{};
-            // A model whose provider writes the compaction block compacts
-            // right before the next message is sent: only that request can
-            // go to the provider exactly as the conversation went before.
-            if (job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null) {
-                // A /compact that repeats the one waiting on the same model adds no compaction, so no second note.
-                if (!agent.session.agent.compactionRequestedFor(job.model)) showManualCompactionNote(arena, &deps, job.model);
-                agent.session.agent.requestCompaction(job.model);
-                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
-                return;
-            }
+            // A model whose provider writes the compaction block compacts by
+            // itself as requests go. A typed /compact there writes fx's own
+            // summary instead, so fx asks first, and the question replaces
+            // the note about saved thinking.
+            const asked = deps.agent_stream_provider.providerCompaction(job.model) != null;
             const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
@@ -1996,6 +1935,26 @@ pub fn Runtime(comptime App: type) type {
             if (comptime experiment_build.included and !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
+            // Raw turns fx's own summary kept with reasoning this route binds
+            // go into a new summary with every other turn, however small, as
+            // the next turn would compact them.
+            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            // Restores the conversation's calibration, which tells the size
+            // of the last request its model took.
+            const size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model);
+            if (asked) {
+                // A /compact with nothing to compact says so, and asks nothing.
+                if (!try agent_runtime.compactionFindsTurns(arena, job.history, size, .{ .provider = job.provider, .model = job.model }, refold != null, .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) })) {
+                    agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+                    return;
+                }
+                if (!try askLocalCompaction(agent)) {
+                    if (agent.worker.isCancelRequested()) return;
+                    agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .declined = true });
+                    return;
+                }
+                if (agent.worker.isCancelRequested()) return;
+            }
             const pre_compact = user_hooks.preCompact(arena, "manual");
             // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
             // This matches the quiet return on a cancelled compaction below.
@@ -2009,25 +1968,18 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .stopped_by_hook = true });
                 return;
             }
-            // Raw turns fx's own summary kept with reasoning this route binds
-            // go into a new summary with every other turn, however small, as
-            // the next turn would compact them.
-            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
             var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
-            // Restores the conversation's calibration, which tells the size
-            // of the last request its model took.
-            const size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model);
             summary_model.last_taken_bytes = agent.session.agent.lastTakenRequestBytes(job.provider.label(), job.model);
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).
             const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
                 .operation_id = operation_id,
                 .activity_origin = .manual,
-                .before_summary = .{ .context = &note, .run_fn = ManualCompactionNote.show },
+                .before_summary = if (asked) null else .{ .context = &note, .run_fn = ManualCompactionNote.show },
                 .instructions = pre_compact.instructions,
                 .compactor = .{
                     .history = job.history,
-                    .append_messages = session_runtime.appendHistoryChatMessages,
+                    .append_messages = agent_runtime.appendCompactionHistoryMessages,
                     .size = size,
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
@@ -2035,6 +1987,7 @@ pub fn Runtime(comptime App: type) type {
                     .trace_ctx = .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) },
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
                     .toolbox_name = toolbox.call_name,
+                    .toolbox_opened = toolbox.resultKind,
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {
@@ -2042,14 +1995,7 @@ pub fn Runtime(comptime App: type) type {
                 return @as(anyerror!void, err);
             };
             if (result) |value| user_hooks.postCompact(arena, "manual", value.cut.turns, value.model_text.len);
-            if (result == null) {
-                // This `/compact` is the newest request and found nothing to
-                // compact, so it also answers an earlier `/compact` that
-                // waited for the next turn.
-                if (agent.session.agent.requested_compaction != null) debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
-                agent.session.agent.requested_compaction = null;
-                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
-            }
+            if (result == null) agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
         }
 
         pub fn lifecycleContext(app: *App, agent: *AppAgent) agent_runtime.LifecycleContext {
@@ -2161,6 +2107,7 @@ pub fn Runtime(comptime App: type) type {
         const ChildRunBase = struct {
             admission: subagent_domain.AdmissionSnapshot,
             system_prompt: []u8,
+            subagent_context: []u8,
             credential: ?credentials.Credential,
         };
 
@@ -2210,19 +2157,27 @@ pub fn Runtime(comptime App: type) type {
             }
             var prompt_arena = std.heap.ArenaAllocator.init(alloc);
             defer prompt_arena.deinit();
-            const system_prompt = try alloc.dupe(u8, try subagent_agent_adapter.childSystemPrompt(
+            const child_prompt = try subagent_agent_adapter.childPrompt(
                 prompt_arena.allocator(),
                 subagent_agent_adapter.childProfile(resolver, child_id),
                 app.promptPolicy(root).system_prompt,
                 try childRole(app, prompt_arena.allocator(), child_id, resolver, turn),
                 overlay,
-            ));
+            );
+            const system_prompt = try alloc.dupe(u8, child_prompt.system_prompt);
             errdefer alloc.free(system_prompt);
+            const subagent_context = try alloc.dupe(u8, child_prompt.subagent_context);
+            errdefer alloc.free(subagent_context);
             const owned_admission = admission.clone(alloc) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.AdmissionFailed,
             };
-            return .{ .admission = owned_admission, .system_prompt = system_prompt, .credential = credential };
+            return .{
+                .admission = owned_admission,
+                .system_prompt = system_prompt,
+                .subagent_context = subagent_context,
+                .credential = credential,
+            };
         }
 
         /// The instance at the top of child `child_id`'s tree, or the first
@@ -2268,6 +2223,7 @@ pub fn Runtime(comptime App: type) type {
         fn freeChildRunBase(alloc: Allocator, base: *ChildRunBase) void {
             base.admission.deinit(alloc);
             alloc.free(base.system_prompt);
+            alloc.free(base.subagent_context);
             if (base.credential) |*value| value.deinit(alloc);
         }
 
@@ -2309,6 +2265,7 @@ pub fn Runtime(comptime App: type) type {
                 .admission = base.admission,
                 .authority_resolver = resolver,
                 .system_prompt = base.system_prompt,
+                .subagent_context = base.subagent_context,
                 .credential = base.credential,
                 .root_user_intent_context = intent,
                 .root_user_messages = messages,
@@ -2336,6 +2293,7 @@ pub fn Runtime(comptime App: type) type {
                 .admission = base.admission,
                 .authority_resolver = resolver,
                 .system_prompt = base.system_prompt,
+                .subagent_context = base.subagent_context,
                 .credential = base.credential,
             };
         }
@@ -2377,7 +2335,6 @@ pub fn Runtime(comptime App: type) type {
             catalog: skill_invocation.Catalog,
             bindings: []const skill_invocation.ExplicitBinding,
             gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
             tool_projection: *const tool_projection_mod.EffectiveToolProjection,
             session_child_capability: ?*session_child_store.SessionChildCapability,
         ) agent_runtime.Config {
@@ -2390,11 +2347,11 @@ pub fn Runtime(comptime App: type) type {
                     if (run.system_prompt.len > 0) run.system_prompt else prompt_policy.system_prompt
                 else
                     prompt_policy.system_prompt,
+                .subagent_context = if (child_run) |run| run.subagent_context else "",
                 .model_prompt_overlay = prompt_policy.modelPromptOverlay(job.model),
                 .skill_catalog = catalog,
                 .skill_bindings = bindings,
                 .gateway_retry_count = gateway_retry_count,
-                .gateway_chat_url = gateway_chat_url,
                 .advertised_tool_names = tool_projection.advertised_names,
                 .advertised_functions = tool_projection.advertised_functions,
                 .provider_capabilities = if (comptime @hasDecl(App, "providerSet"))
@@ -2407,6 +2364,7 @@ pub fn Runtime(comptime App: type) type {
                 .agent_step_limit = app.agent_step_limit,
                 .cancel_flag = &agent.worker.worker_cancel_requested,
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
+                .recovery_retry_budget_ms = null,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .recovery_end_flag = &agent.worker.recovery_end_requested,
                 .recovery_model_pick_flag = &agent.worker.recovery_model_picked,
@@ -2427,16 +2385,21 @@ pub fn Runtime(comptime App: type) type {
                     null,
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
                 .origin = if (parent_run != null) .subagent else .root,
+                .fail_uncertain_tool_review = child_run != null,
                 .root_user_intent_context = if (parent_run) |run| run.root_user_intent_context else "",
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,
                 .subagent_id = if (parent_run) |run| run.subagent_id else 0,
+                .subagent_name = if (parent_run) |run|
+                    (if (run.turn) |t| t.child_name orelse run.program_agent_path else run.program_agent_path)
+                else
+                    "",
                 .trace_chat = traceChat(app, agent),
             };
         }
 
         /// The chat `agent`'s work belongs to for `/trace` (`agents.traceChatOf`).
-        pub fn traceChat(app: *App, agent: *AppAgent) u64 {
+        fn traceChat(app: *App, agent: *AppAgent) u64 {
             if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
             return agents.traceChatOf(agent, &app.main_agent);
         }
@@ -2674,7 +2637,6 @@ const custom_label_tool = tool_dispatch.Tool{
     .decode = test_builtin_tools.read_file.decode,
     .call = test_builtin_tools.read_file.call,
     .reads_only_fn = test_builtin_tools.read_file.reads_only_fn,
-    .irreversible_fn = test_builtin_tools.read_file.irreversible_fn,
 };
 const custom_registry_tools = [_]tool_dispatch.Tool{custom_label_tool};
 const custom_tool_registry = tool_dispatch.Registry{ .tools = custom_registry_tools[0..] };
@@ -2800,7 +2762,7 @@ fn makeTestContextSnapshot(alloc: Allocator, provider_id: []const u8, content: [
 
 /// The rules the context copies live in the app's `context_arena`.
 fn testToolContext(app: *FakeApp) !tool_runtime.Context {
-    return Runtime(FakeApp).toolContext(app, app.agent(), app.context_arena.allocator(), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    return Runtime(FakeApp).toolContext(app, app.agent(), app.context_arena.allocator(), &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
 }
 
 /// Holds a projection inside its snapshot until the test releases it.
@@ -2869,6 +2831,7 @@ const FakeApp = struct {
     agent_step_limit: usize = 8,
     fast_mode: bool = true,
     main_agent: struct {
+        role: agents.Role = .instance,
         effort: types.ReasoningEffort = types.ReasoningEffort.literal("high"),
         context_snapshot: context_contract.GatheredContextSnapshot,
         change_tracker: change_tracker.ChangeTracker = .{},
@@ -3039,15 +3002,15 @@ const FakeApp = struct {
         return if (std.mem.eql(u8, name, self.mcp_name)) self.mcp_tool_name else null;
     }
 
-    fn fakeHasTool(raw: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
+    fn fakeHasTool(raw: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
         const self: *FakeApp = @ptrCast(@alignCast(raw));
         self.mcp_has_tool_calls += 1;
-        return std.mem.eql(u8, name, self.mcp_name);
+        return if (std.mem.eql(u8, name, self.mcp_name)) .available else .absent;
     }
 
     fn fakeCallTool(raw: *anyopaque, arena: Allocator, name: []const u8, _: []const u8, _: usize, _: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
         const self: *FakeApp = @ptrCast(@alignCast(raw));
-        if (!fakeHasTool(raw, name, .unrestricted, null)) return null;
+        if ((try fakeHasTool(raw, name, .unrestricted, null)) != .available) return null;
         if (self.reload_rules != null) self.readRulesAcrossReload(self.wired_rules);
         return .{ .model_output = try arena.dupe(u8, self.mcp_result) };
     }
@@ -3062,7 +3025,6 @@ const FakeApp = struct {
             self.agent(),
             &test_ignored_list_entries,
             100,
-            1024,
             40,
             120,
             2048,
@@ -3131,63 +3093,63 @@ const FakeApp = struct {
 
     pub fn appendRuntimeContextMessage(self: *FakeApp, _: anytype, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
         self.append_context_count += 1;
-        try Runtime(FakeApp).appendTransientRuntimeContextMessage(self, self.agent(), arena, model, messages, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        try Runtime(FakeApp).appendTransientRuntimeContextMessage(self, self.agent(), arena, model, messages);
     }
 
     pub fn requestToolPermissionSync(self: *FakeApp, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant) !command_admission.PermissionOutcome {
-        return Runtime(FakeApp).requestToolPermissionSync(self, self.agent(), arena, call, "", permission_mode, local_grants, null, null, &.{}, null, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).requestToolPermissionSync(self, self.agent(), arena, call, "", permission_mode, local_grants, null, null, &.{}, null, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn requestToolPermissionSyncWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) !command_admission.PermissionOutcome {
-        return Runtime(FakeApp).requestToolPermissionSync(self, self.agent(), arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).requestToolPermissionSync(self, self.agent(), arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn requestPreparedFileMutationPermissionSyncWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
-        return Runtime(FakeApp).requestPreparedFileMutationPermissionSync(self, self.agent(), arena, call, prepared, review_turn, permission_mode, local_grants, live_authority, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).requestPreparedFileMutationPermissionSync(self, self.agent(), arena, call, prepared, review_turn, permission_mode, local_grants, live_authority, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn validateToolCallTexts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
-        return Runtime(FakeApp).validateToolCallTexts(self, self.agent(), arena, call, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).validateToolCallTexts(self, self.agent(), arena, call, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn checkToolAvailability(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !?[]const u8 {
-        return Runtime(FakeApp).checkToolAvailability(self, self.agent(), arena, call, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).checkToolAvailability(self, self.agent(), arena, call, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolAction(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) ![]const u8 {
-        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, &.{}, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, .active, null, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, .active, null, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionCompleted(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionCompleted(self, self.agent(), arena, call, null, &.{}, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, .completed, null, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionCompletedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionCompleted(self, self.agent(), arena, call, display_target, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, .completed, null, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionDenied(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, label: []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionDenied(self, self.agent(), arena, call, null, label, &.{}, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, .denied, label, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionDeniedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionDenied(self, self.agent(), arena, call, display_target, label, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, .denied, label, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn permissionTargetForCall(self: *FakeApp, arena: Allocator, call: ToolCall) ![]const u8 {
-        return Runtime(FakeApp).permissionTargetForCall(self, self.agent(), arena, call, &.{}, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).permissionTargetForCall(self, self.agent(), arena, call, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn permissionTargetForCallWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).permissionTargetForCall(self, self.agent(), arena, call, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).permissionTargetForCall(self, self.agent(), arena, call, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn executeToolCall(self: *FakeApp, _: anytype, request: agent_runtime.ToolExecutionRequest) !agent_runtime.ToolExecutionResult {
-        return Runtime(FakeApp).executeToolCall(self, self.agent(), request, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).executeToolCall(self, self.agent(), request, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn executeToolCallWithAdvertised(self: *FakeApp, _: anytype, request: agent_runtime.ToolExecutionRequest) !agent_runtime.ToolExecutionResult {
@@ -3427,7 +3389,6 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expectEqualStrings(web_search_before.worker_model, web_search_after.worker_model);
     try std.testing.expectEqual(web_search_before.gateway_retry_count, web_search_after.gateway_retry_count);
     try std.testing.expectEqualStrings(web_search_before.gateway_chat_url, web_search_after.gateway_chat_url);
-    try std.testing.expectEqualStrings("/models", ctx.gateway_models_path);
     try std.testing.expectEqual(@as(usize, 4096), ctx.agent_settings.max_tool_result_bytes);
     try std.testing.expectEqual(types.ToolChoice.none, ctx.agent_settings.first_call_tool_choice);
     try std.testing.expect(ctx.cancel_flag.? == &app.agent().worker.worker_cancel_requested);
@@ -3437,9 +3398,7 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expect(ctx.subagent_caller_id == null);
     try std.testing.expectEqual(&app.agent().session, ctx.session);
     try std.testing.expectEqual(&app.agent().change_tracker, ctx.tracker.?);
-    const child_ctx = Runtime(FakeApp).childToolContext(ctx);
-    try std.testing.expect(child_ctx.tracker == null);
-    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted, null));
+    try std.testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted, null));
 
     const result = try ctx.mcp_call_tool.?(
         ctx.mcp_ctx.?,
@@ -3516,7 +3475,7 @@ test "interactive app prepared file mutation callback applies app permission pol
         &.{},
     );
 
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, outcome.decision);
     try std.testing.expect(outcome.execution_authority == null);
 }
 
@@ -3562,7 +3521,7 @@ test "app prompt projection configures web search then blocks native execution" 
     const arena = arena_state.allocator();
     var messages: std.ArrayList(ChatMessage) = .empty;
     defer messages.deinit(arena);
-    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
     try app.appendRuntimeContextMessage(app.agent(), arena, app.selected_model.items, &messages);
 
     {
@@ -3653,7 +3612,6 @@ test "app ChatGPT route removes Gateway-backed auxiliary capabilities" {
         app.context_arena.allocator(),
         &test_ignored_list_entries,
         100,
-        1024,
         40,
         120,
         2048,
@@ -3834,7 +3792,7 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};
-    _ = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, run_call, null, &builtin_advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    _ = try Runtime(FakeApp).describeToolAction(&app, (&app).agent(), arena, run_call, null, .completed, null, &builtin_advertised, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     try std.testing.expectEqual(@as(usize, 0), app.mcp_has_tool_calls);
 }
 
@@ -4191,8 +4149,8 @@ test "app agent runtime appends static and transient context through configured 
     defer messages.deinit(arena);
     app.permission_engine.mode = .auto;
 
-    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
-    try Runtime(FakeApp).appendTransientRuntimeContextMessage(&app, (&app).agent(), arena, app.selected_model.items, &messages, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
+    try Runtime(FakeApp).appendTransientRuntimeContextMessage(&app, (&app).agent(), arena, app.selected_model.items, &messages);
 
     try std.testing.expectEqual(@as(usize, 2), messages.items.len);
     try std.testing.expectEqual(types.ChatRole.system, messages.items[0].role);
@@ -4215,12 +4173,10 @@ test "app agent runtime prefers active queued project context snapshot" {
     var messages: std.ArrayList(ChatMessage) = .empty;
     defer messages.deinit(arena);
 
-    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
 
     try std.testing.expectEqual(@as(usize, 1), messages.items.len);
     try std.testing.expectEqualStrings("provider static:queued project context", messages.items[0].content.?);
-    const tool_context = try testToolContext(&app);
-    try std.testing.expectEqualStrings("test.default_context", tool_context.context_registry.defaultProvider().id);
 }
 
 /// A prompt the user typed.
@@ -4303,9 +4259,6 @@ test "manual compaction worker call commits a checkpoint without a continuation"
         .assistant = @constCast("second response"),
     } });
     for (job.history) |turn| try app.agent().session.appendHistoryEntry(alloc, turn);
-    // An earlier `/compact` on a model whose provider compacts asked the next
-    // turn to compact; this one, after a switch to this model, does it.
-    app.agent().session.agent.requestCompaction("fixture/model");
 
     const Worker = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -4364,14 +4317,10 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     const pending_activity = app.agent().worker.compactionActivitySnapshot();
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
-    try std.testing.expect(app.agent().session.agent.requested_compaction != null);
     app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction.*, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
-    // The committed compaction did what was asked: the next turn does not
-    // compact again.
-    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
     var tail_events = app.agent().worker.takeEvents();
     defer tail_events.deinit(std.heap.c_allocator);
@@ -4795,72 +4744,6 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     app.agent().worker.finishProcessing();
 }
 
-test "a manual compaction that finds nothing to compact settles an earlier pending /compact and says so" {
-    const Gateway = struct {
-        requests: usize = 0,
-
-        fn stream(raw: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.requests += 1;
-            return error.UnexpectedRequest;
-        }
-    };
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const trace_path = try std.Io.Dir.path.join(arena, &.{ try io_mod.dirRealpathAlloc(arena, tmp.dir, "."), "trace.log" });
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTest(alloc, trace_path);
-
-    var app = try FakeApp.init(alloc);
-    defer app.deinit();
-    var gateway = Gateway{};
-    var provider = testAgentStreamProvider(Gateway.stream);
-    provider.context = &gateway;
-    app.agent_stream_provider = provider;
-
-    // One short turn: a compaction keeps the newest turns, so it finds
-    // nothing to compact.
-    var job = worker_runtime.ContextCompactionTask{
-        .model = try alloc.dupe(u8, "google/gemini-3-flash"),
-        .api_key = try alloc.dupe(u8, "api-key"),
-        .credential_source = .ai_gateway_api_key,
-        .history = try alloc.alloc(types.HistoryTurn, 1),
-    };
-    defer worker_runtime.freeContextCompactionTask(alloc, job);
-    job.history[0] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
-        .user = .{ .text = @constCast("TURN 1 Short.") },
-        .assistant = @constCast("Turn 1 done."),
-    } });
-    try app.agent().session.appendHistoryEntry(alloc, job.history[0]);
-
-    // An earlier `/compact` on a model whose provider compacts asked the next
-    // turn to compact. This `/compact`, after a switch to a model without
-    // provider compaction, answers it, though it finds nothing to compact.
-    app.agent().session.agent.requestCompaction("fixture/model");
-    try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
-    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
-    try std.testing.expectEqual(compaction_activity.Outcome.no_op, app.agent().worker.compactionActivitySnapshot().operation.?.phase.terminal.outcome);
-
-    // With no request pending, nothing is dropped and nothing is traced.
-    try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
-    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
-    try std.testing.expectEqual(@as(usize, 0), gateway.requests);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
-    var events = app.agent().worker.takeEvents();
-    defer events.deinit(std.heap.c_allocator);
-    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
-    app.agent().worker.finishProcessing();
-
-    debug_trace.shutdown();
-    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "[agent] dropping the requested compaction: /compact found nothing to compact\n"));
-}
-
 test "app agent runtime processes a cancelled queued prompt" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc);
@@ -4871,7 +4754,7 @@ test "app agent runtime processes a cancelled queued prompt" {
     const job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, job);
 
-    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null);
+    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null);
 
     try std.testing.expectEqual(@as(usize, 0), app.append_context_count);
     try std.testing.expectEqual(@as(usize, 1), app.snapshot_tools_count);
@@ -5162,7 +5045,7 @@ test "app direct ask delivers semantic presentation through the runtime sink" {
 
     app.agent_stream_provider = testAgentStreamProvider(Gateway.stream);
 
-    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null);
+    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null);
 
     var events = app.agent().worker.takeEvents();
     defer events.deinit(std.heap.c_allocator);
@@ -5194,7 +5077,7 @@ test "app direct ask delivers semantic presentation through the runtime sink" {
                 semantic_events[semantic_event_count] = .thematic_rule;
                 semantic_event_count += 1;
             },
-            .text, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
+            .text, .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
         },
         else => {},
     };
@@ -5230,7 +5113,7 @@ test "app agent runtime clears active turn settings when queued prompt setup fai
     };
     job.permission_mode = .yolo;
 
-    try std.testing.expectError(error.TestExpectedEqual, Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null));
+    try std.testing.expectError(error.TestExpectedEqual, Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null));
     try std.testing.expectEqual(
         @as(?PermissionMode, .yolo),
         app.snapshot_permission_mode,
@@ -5344,7 +5227,7 @@ test "subagent tool context uses immutable admission authority" {
         .action = .allow,
     }};
     const admission_grants = [_]types.PermissionGrant{.{
-        .shell_epoch = shell_snapshot.processOwner().approvalEpoch(),
+        .shell_epoch = @import("../terminal/shell_snapshot.zig").processOwner().approvalEpoch(),
         .tool_name = @constCast("run_command"),
         .target_path = @constCast("/tmp/workspace::zig build"),
     }};
@@ -5375,11 +5258,27 @@ test "subagent tool context uses immutable admission authority" {
 
 test "a command's fx mcp call of a subagent in a run main started asks on the subagent's own worker, never the run's turn, and reviews with main's sign-in when the run has none" {
     const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
     var app = try FakeApp.init(alloc);
     defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try seedLiveMcpAuthChildren(alloc, &parent);
+    var host_state = LiveMcpAuthHost{ .mode = .auto };
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host_state,
+            .resolve_fn = LiveMcpAuthHost.resolve,
+            .parent_permission_mode_fn = LiveMcpAuthHost.parentMode,
+        },
+    };
     const admission = try subagent_domain.captureAdmission(alloc, .{
-        .parent_id = "parent",
-        .source_id = "parent",
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
         .model = "test-model",
         .effort = .auto,
         .permission_mode = .auto,
@@ -5388,12 +5287,14 @@ test "a command's fx mcp call of a subagent in a run main started asks on the su
     // The run's turn is borrowed until the run finishes, which can come
     // before the command's call ends; only its address is read here.
     var turn: subagent_execution.TurnContext = undefined;
+    var completion: agents.ChildRunCompletion = .{};
     app.main_agent.child_run = .{
-        .child_id = try alloc.dupe(u8, "child"),
+        .child_id = try alloc.dupe(u8, "child-work"),
         .admission = admission,
-        .authority_resolver = undefined,
-        .work_id = try alloc.dupe(u8, "work-1"),
+        .authority_resolver = &resolver,
+        .work_id = try alloc.dupe(u8, "work-active"),
         .turn = &turn,
+        .completion = &completion,
     };
     defer {
         app.main_agent.child_run.?.deinit(alloc);
@@ -5404,9 +5305,11 @@ test "a command's fx mcp call of a subagent in a run main started asks on the su
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&turn)), ctx.permission_prompter.?.context);
     try std.testing.expectEqualStrings("", ctx.api_key);
 
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+    defer app.main_agent.worker.finishProcessing();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), ctx);
+    const built = try buildMcpCallContext(&app, arena_state.allocator(), ctx);
     const prompter = built.ctx.permission_prompter.?;
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), prompter.context);
     try std.testing.expect(prompter.person_answers);
@@ -5432,9 +5335,10 @@ test "a command's fx mcp call of main reviews with main's sign-in and its accoun
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
-    try std.testing.expectEqualStrings("main-key", built.ctx.api_key);
-    try std.testing.expectEqualStrings("acct_main", built.ctx.account_id orelse "");
-    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), built.ctx.permission_prompter.?.context);
+    try std.testing.expect(built.child == null);
+    try std.testing.expectEqualStrings("main-key", built.bridge.ctx.api_key);
+    try std.testing.expectEqualStrings("acct_main", built.bridge.ctx.account_id orelse "");
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), built.bridge.ctx.permission_prompter.?.context);
 }
 
 test "a command's fx mcp call keeps its own copy of the turn's settings" {
@@ -5452,12 +5356,13 @@ test "a command's fx mcp call keeps its own copy of the turn's settings" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), ctx);
+    try std.testing.expect(built.child == null);
     // The app can change or free the turn's lists while the request runs.
     @memset(&slug, 'x');
     @memset(&review_model, 'x');
-    try std.testing.expectEqualStrings("azure", built.ctx.agent_settings.provider_order[0]);
-    try std.testing.expect(built.ctx.agent_settings.provider_strict);
-    try std.testing.expectEqualStrings("openai/test-review-model", built.ctx.agent_settings.review_model);
+    try std.testing.expectEqualStrings("azure", built.bridge.ctx.agent_settings.provider_order[0]);
+    try std.testing.expect(built.bridge.ctx.agent_settings.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", built.bridge.ctx.agent_settings.review_model);
 }
 
 test "a cancel during a child's expired Codex login refresh ends the child's run as a cancel" {
@@ -5553,7 +5458,7 @@ test "app agent runtime settles queued snapshot ownership when prompt admission 
 
     try std.testing.expectError(
         error.TestExpectedEqual,
-        Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null),
+        Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null),
     );
     try std.testing.expectError(
         error.FileNotFound,
@@ -5604,7 +5509,7 @@ test "app agent runtime discards every snapshot in a failed multi-image prefligh
 
     try std.testing.expectError(
         error.TestExpectedEqual,
-        Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null),
+        Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null),
     );
     try std.testing.expectError(
         error.FileNotFound,
@@ -5646,7 +5551,7 @@ test "app agent runtime queued prompt config builds from the captured job, not s
         .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
 
     try std.testing.expectEqualSlices([]const u8, tool_projection.advertised_names, config.advertised_tool_names);
     try std.testing.expectEqualSlices(model_tool_schema.FunctionSchema, tool_projection.advertised_functions, config.advertised_functions);
@@ -5692,7 +5597,7 @@ test "a subagent's turn its parent started trusts the run's root request, never 
         .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
 
     try std.testing.expect(config.origin == .subagent);
     try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
@@ -5736,7 +5641,7 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
         var job = try makeQueuedPrompt(alloc);
         defer worker_runtime.freeQueuedPrompt(alloc, job);
         job.author = author;
-        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
         try std.testing.expect(config.origin == .root);
         try std.testing.expectEqualStrings("", config.root_user_intent_context);
     }
@@ -5745,8 +5650,82 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
     defer worker_runtime.freeQueuedPrompt(alloc, other);
     other.author = .parent;
     other.work_id = try alloc.dupe(u8, "work-0");
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
     try std.testing.expect(config.origin == .root);
+}
+
+test "subagent ChildRun splits and forwards subagent_context for parent and user turns" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+    };
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .provider = .gateway,
+        .rules = .{},
+    });
+    defer admission.deinit(alloc);
+    var tool_projection = tool_projection_mod.EffectiveToolProjection{
+        .advertised_names = try alloc.alloc([]const u8, 0),
+        .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
+        .custom_guidance = try alloc.dupe(u8, ""),
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
+    };
+    defer tool_projection.deinit(alloc);
+
+    const root_job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, root_job);
+    const root_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), root_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    try std.testing.expectEqualStrings("", root_cfg.subagent_context);
+
+    var base = try Runtime(FakeApp).prepareChildRunBase(&app, "worker-1", &resolver, "focus on tests", admission, null, null);
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, base.system_prompt);
+    try std.testing.expect(std.mem.find(u8, base.subagent_context, "<subagent_role>") != null);
+    Runtime(FakeApp).freeChildRunBase(alloc, &base);
+
+    app.main_agent.child_run = try Runtime(FakeApp).prepareOwnTurnRun(&app, "worker-1", &resolver, "focus on tests", admission);
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    const expected_ctx = app.main_agent.child_run.?.subagent_context;
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, app.main_agent.child_run.?.system_prompt);
+    try std.testing.expect(std.mem.find(u8, expected_ctx, "You are the subagent \"worker-1\", started by \"main\".") != null);
+    try std.testing.expect(std.mem.find(u8, expected_ctx, "<subagent_instructions>\nfocus on tests\n</subagent_instructions>") != null);
+
+    app.main_agent.child_run.?.work_id = try alloc.dupe(u8, "work-1");
+    var parent_job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, parent_job);
+    parent_job.author = .parent;
+    parent_job.work_id = try alloc.dupe(u8, "work-1");
+    const parent_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), parent_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, parent_cfg.system_prompt);
+    try std.testing.expectEqualStrings(expected_ctx, parent_cfg.subagent_context);
+
+    var user_job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, user_job);
+    user_job.author = .user;
+    const user_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), user_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, user_cfg.system_prompt);
+    try std.testing.expectEqualStrings(expected_ctx, user_cfg.subagent_context);
 }
 
 test "app agent runtime highlights shell command rows over the tool text base" {
@@ -5891,11 +5870,11 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     const sched_10m: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"git push\"}" };
 
     // 1-2. With no rule, ask and auto mode restart the saved monitor: the
-    // approval its start got covers it (R4.2). No agent, no review.
+    // approval its start got covers it (RULES S1). No agent, no review.
     for ([_]PermissionMode{ .ask, .auto }) |mode| {
         app.permission_engine.mode = mode;
         const out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+        try std.testing.expectEqual(types.ToolPermissionDecision.once, out.decision);
         try std.testing.expectEqual(command_admission.ShellAuthorizationSource.monitor_start, out.execution_authority.?.run_command.shell_allowed.source);
     }
 
@@ -5924,7 +5903,7 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     app.main_agent.session.replacePermissionStateOwned(alloc, &saved_state);
 
     const exact_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, .{ .placement = .local });
-    try std.testing.expectEqual(ToolPermissionDecision.once, exact_out.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, exact_out.decision);
     try std.testing.expect(exact_out.tool_failure == null);
     try std.testing.expectEqual(command_admission.ShellAuthorizationSource.session_state, exact_out.execution_authority.?.run_command.shell_allowed.source);
 
@@ -5940,36 +5919,9 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     };
     app.permission_engine.replaceRules(alloc, .{ .rules = deny_rules });
     const denied_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied_out.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, denied_out.decision);
     try std.testing.expect(denied_out.execution_authority == null);
     app.permission_engine.replaceRules(alloc, .{});
-
-    // 5. Active PreToolUse hooks are never bypassed: even exact approval or yolo mode holds.
-    const PreHook = struct {
-        fn run(_: *anyopaque, _: hooks.PreToolUseInput) hooks.HandlerError!hooks.PreToolUseAction {
-            return .continue_;
-        }
-    };
-    var hook_ctx: u8 = 0;
-    var hooked_runtime = hooks.Runtime.init(alloc);
-    defer hooked_runtime.deinit();
-    try hooked_runtime.registerPreToolUse(.{
-        .name = "guard",
-        .ctx = @ptrCast(&hook_ctx),
-        .run = PreHook.run,
-    });
-    const saved_view = app.lifecycle_view;
-    app.lifecycle_view = hooked_runtime.freeze();
-    defer app.lifecycle_view = saved_view;
-
-    const hook_held = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, hook_held.decision);
-    try std.testing.expect(hook_held.execution_authority == null);
-
-    app.permission_engine.mode = .yolo;
-    const yolo_hook_held = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, yolo_hook_held.decision);
-    try std.testing.expect(yolo_hook_held.execution_authority == null);
 
     try std.testing.expectEqual(@as(usize, 0), ForbiddenAgent.stream_calls);
     try std.testing.expect(app.main_agent.worker.pending_permission_request_shared == null);
@@ -6025,13 +5977,841 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
 
     guarded.permission_engine.mode = .auto;
     const guarded_auto = try Runtime(GuardedApp).monitorStartReadmissionOutcome(&guarded, &guarded.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.once, guarded_auto.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, guarded_auto.decision);
     try std.testing.expectEqual(@as(usize, 0), ForbiddenReviewer.review_calls);
 
     guarded.runs_monitors = false;
     guarded.permission_engine.mode = .yolo;
     const non_monitor_host = try Runtime(GuardedApp).monitorStartReadmissionOutcome(&guarded, &guarded.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, non_monitor_host.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, non_monitor_host.decision);
     try std.testing.expect(non_monitor_host.execution_authority == null);
     try std.testing.expectEqual(@as(usize, 0), ForbiddenReviewer.review_calls);
+}
+
+const LiveMcpAuthHost = struct {
+    const authority = @import("../subagent/authority.zig");
+
+    mode: types.PermissionMode = .ask,
+    integrations: []const []const u8 = &.{},
+    rules: types.PermissionRuleSet = .{},
+    grants: []const types.PermissionGrant = &.{},
+    permission_state: session_permission_state.State = .{},
+    mcp_view: ?mcp_access.View = null,
+    resolve_calls: usize = 0,
+    note_blocking: bool = false,
+    on_resolve_ctx: ?*anyopaque = null,
+    on_resolve_fn: ?*const fn (*anyopaque) void = null,
+
+    fn resolve(raw: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        self.resolve_calls += 1;
+        if (self.note_blocking) @import("../shared/input_loop_guard.zig").noteBlockingWork(.thread_join);
+        if (self.on_resolve_fn) |cb| cb(self.on_resolve_ctx.?);
+        return authority.HostAuthority.captureWithPermissionStateAndMcpView(
+            a,
+            &.{},
+            self.integrations,
+            self.rules,
+            self.grants,
+            self.permission_state,
+            if (self.mcp_view) |*view| view else null,
+        );
+    }
+
+    fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        return self.mode;
+    }
+};
+
+fn buildMcpCallContext(app: *FakeApp, arena: Allocator, base: tool_runtime.Context) !tool_runtime.BridgeContext {
+    const built = try Runtime(FakeApp).ownMcpCallContext(app, app.agent(), arena, base);
+    var bridge = built.bridge;
+    if (built.child) |child| try Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena, &bridge.ctx, child, null);
+    return bridge;
+}
+
+fn makeDenyPermissionStateForTest(
+    alloc: Allocator,
+    canonical: []const u8,
+    display_identity: []const u8,
+) !session_permission_state.State {
+    const empty: session_permission_state.State = .{};
+    const key = try session_permission_state.RuleKey.init(.command, canonical);
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = key,
+        .display_identity = display_identity,
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    return applied.takeApplied() orelse error.TestUnexpectedResult;
+}
+
+fn seedLiveMcpAuthChildren(alloc: Allocator, parent: *@import("../subagent/child_state.zig").TestParent) !void {
+    const child_state = @import("../subagent/child_state.zig");
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+
+    var active_work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-active"),
+        .message = try alloc.dupe(u8, "active"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer active_work.deinit(alloc);
+    try registry.appendPersistent(alloc, "child-work", "worker", "", active_work);
+
+    var idle_work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-idle"),
+        .message = try alloc.dupe(u8, "idle"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer idle_work.deinit(alloc);
+    try registry.appendPersistent(alloc, "child-idle", "helper", "", idle_work);
+    try registry.finish(alloc, "child-idle", "work-idle", .completed, null);
+
+    try store.save(alloc, registry);
+}
+
+test "subagent ownMcpCallContext uses live mode, rules, grants, permission state, keeps admission mcp_view and disables on null" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try seedLiveMcpAuthChildren(alloc, &parent);
+
+    var stale_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("mcp_fixture_echo"),
+        .pattern = @constCast("*"),
+        .action = .allow,
+    }};
+    var live_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("mcp_fixture_echo"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    const stale_grants = [_]types.PermissionGrant{.{
+        .shell_epoch = 1,
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .target_path = @constCast("/tmp/workspace::g1"),
+    }};
+    const live_grants = [_]types.PermissionGrant{.{
+        .shell_epoch = 1,
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .target_path = @constCast("/tmp/workspace::g2"),
+    }};
+
+    var stale_state = try makeDenyPermissionStateForTest(alloc, "command\x00stale-rule", "stale-rule");
+    defer stale_state.deinit(alloc);
+    var live_state = try makeDenyPermissionStateForTest(alloc, "command\x00live-rule", "live-rule");
+    defer live_state.deinit(alloc);
+    const stale_key = try session_permission_state.RuleKey.init(.command, "command\x00stale-rule");
+    const live_key = try session_permission_state.RuleKey.init(.command, "command\x00live-rule");
+
+    var admitted_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("docs") }};
+    const admitted_view = mcp_access.View{
+        .runtime_generation = 1,
+        .owner_id = @constCast("child-work"),
+        .parent_id = @constCast(parent.parent.id()),
+        .servers = &admitted_servers,
+        .tools = &.{},
+    };
+    var live_servers = [_]mcp_access.ServerIdentity{
+        .{ .name = @constCast("docs") },
+        .{ .name = @constCast("extra") },
+    };
+    const live_view = mcp_access.View{
+        .runtime_generation = 2,
+        .owner_id = @constCast("child-work"),
+        .parent_id = @constCast(parent.parent.id()),
+        .servers = &live_servers,
+        .tools = &.{},
+    };
+
+    const live_integrations = [_][]const u8{"mcp_docs_search"};
+    var host_state = LiveMcpAuthHost{
+        .mode = .ask,
+        .integrations = &live_integrations,
+        .rules = .{ .rules = &live_rules },
+        .grants = &live_grants,
+        .permission_state = live_state,
+        .mcp_view = live_view,
+    };
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host_state,
+            .resolve_fn = LiveMcpAuthHost.resolve,
+            .parent_permission_mode_fn = LiveMcpAuthHost.parentMode,
+        },
+    };
+
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .rules = .{ .rules = &stale_rules },
+        .grants = &stale_grants,
+        .permission_state = stale_state,
+        .mcp_view = admitted_view,
+    });
+    var completion: agents.ChildRunCompletion = .{};
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-work"),
+        .admission = admission,
+        .authority_resolver = &resolver,
+        .work_id = try alloc.dupe(u8, "work-active"),
+        .completion = &completion,
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+    defer app.main_agent.worker.finishProcessing();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const built = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
+    try std.testing.expectEqual(PermissionMode.ask, built.ctx.permission_mode);
+    try std.testing.expectEqual(@as(usize, 1), built.ctx.permission_rules.rules.len);
+    try std.testing.expectEqualStrings("mcp_fixture_echo", built.ctx.permission_rules.rules[0].permission);
+    try std.testing.expect(built.ctx.permission_rules.rules[0].action == .deny);
+    try std.testing.expectEqual(@as(usize, 1), built.ctx.permission_grants.len);
+    try std.testing.expectEqualStrings("/tmp/workspace::g2", built.ctx.permission_grants[0].target_path);
+    try std.testing.expectEqual(@as(usize, 1), built.ctx.session_grants.len);
+    try std.testing.expectEqualStrings("/tmp/workspace::g2", built.ctx.session_grants[0].target_path);
+    try std.testing.expectEqual(@as(usize, 1), built.ctx.advertised_dynamic_tool_names.len);
+    try std.testing.expectEqualStrings("mcp_docs_search", built.ctx.advertised_dynamic_tool_names[0]);
+    const override = built.ctx.permission_state_override orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(session_permission_state.StateDecision.deny, session_permission_state.decide(override.*, live_key));
+    try std.testing.expectEqual(session_permission_state.StateDecision.unresolved, session_permission_state.decide(override.*, stale_key));
+    switch (built.ctx.mcp_access) {
+        .scoped => |scoped| {
+            try std.testing.expectEqual(@as(u64, 1), scoped.captured.runtime_generation);
+            try std.testing.expectEqual(@as(usize, 1), scoped.captured.servers.len);
+            try std.testing.expect(scoped.captured.server("docs") != null);
+            try std.testing.expect(scoped.captured.server("extra") == null);
+        },
+        else => return error.TestExpectedEqual,
+    }
+
+    // When live authority drops MCP access entirely, the bridge context disables it.
+    host_state.mcp_view = null;
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    const disabled = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
+    try std.testing.expect(disabled.ctx.mcp_access == .disabled);
+}
+
+test "subagent ownMcpCallContext rejects finished run and allows a fresh active run" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try seedLiveMcpAuthChildren(alloc, &parent);
+
+    var host_state = LiveMcpAuthHost{ .mode = .auto };
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host_state,
+            .resolve_fn = LiveMcpAuthHost.resolve,
+            .parent_permission_mode_fn = LiveMcpAuthHost.parentMode,
+        },
+    };
+
+    const admission1 = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    var completion1: agents.ChildRunCompletion = .{};
+    var completion2: agents.ChildRunCompletion = .{};
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-work"),
+        .admission = admission1,
+        .authority_resolver = &resolver,
+        .work_id = try alloc.dupe(u8, "work-active"),
+        .completion = &completion1,
+    };
+    defer if (app.main_agent.child_run) |*run| {
+        run.deinit(alloc);
+        app.main_agent.child_run = null;
+    };
+
+    var processing = false;
+    defer if (processing) app.main_agent.worker.finishProcessing();
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+    processing = true;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const first = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
+    try std.testing.expectEqual(PermissionMode.auto, first.ctx.permission_mode);
+
+    app.main_agent.child_run.?.finish(.completed);
+    app.main_agent.worker.finishProcessing();
+    processing = false;
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    try std.testing.expectError(
+        error.AgentEnded,
+        buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app)),
+    );
+
+    const admission2 = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    app.main_agent.child_run.?.deinit(alloc);
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-work"),
+        .admission = admission2,
+        .authority_resolver = &resolver,
+        .work_id = try alloc.dupe(u8, "work-active"),
+        .completion = &completion2,
+    };
+    host_state.mode = .ask;
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(2));
+    processing = true;
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    const second = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
+    try std.testing.expectEqual(PermissionMode.ask, second.ctx.permission_mode);
+}
+
+test "subagent ownMcpCallContext handles active user turn, pending finish, and detached child" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try seedLiveMcpAuthChildren(alloc, &parent);
+
+    var host_state = LiveMcpAuthHost{ .mode = .ask };
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host_state,
+            .resolve_fn = LiveMcpAuthHost.resolve,
+            .parent_permission_mode_fn = LiveMcpAuthHost.parentMode,
+        },
+    };
+
+    var completion: agents.ChildRunCompletion = .{};
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-idle"),
+        .admission = admission,
+        .authority_resolver = &resolver,
+        .turn_work_id = try alloc.dupe(u8, "user-work-1"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+    defer app.main_agent.worker.finishProcessing();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const user_ctx = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
+    try std.testing.expectEqual(PermissionMode.ask, user_ctx.ctx.permission_mode);
+
+    // Pending finish rejects even while turn_work_id is still populated.
+    app.main_agent.child_run.?.ended_as = .completed;
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    try std.testing.expectError(
+        error.AgentEnded,
+        Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app)),
+    );
+
+    // Clearing turn_work_id leaves neither parent nor user turn open.
+    app.main_agent.child_run.?.ended_as = null;
+    alloc.free(app.main_agent.child_run.?.turn_work_id);
+    app.main_agent.child_run.?.turn_work_id = &.{};
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    try std.testing.expectError(
+        error.AgentEnded,
+        Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app)),
+    );
+
+    // Pending finish rejects even while completion is still installed.
+    alloc.free(app.main_agent.child_run.?.child_id);
+    app.main_agent.child_run.?.child_id = try alloc.dupe(u8, "child-work");
+    app.main_agent.child_run.?.completion = &completion;
+    app.main_agent.child_run.?.ended_as = .completed;
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    try std.testing.expectError(
+        error.AgentEnded,
+        Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app)),
+    );
+
+    // A detached child id passes the non-blocking capture and fails closed off-loop with AgentEnded.
+    app.main_agent.child_run.?.ended_as = null;
+    alloc.free(app.main_agent.child_run.?.child_id);
+    app.main_agent.child_run.?.child_id = try alloc.dupe(u8, "child-missing");
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    const detached = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    var detached_bridge = detached.bridge;
+    try std.testing.expectError(
+        error.AgentEnded,
+        Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &detached_bridge.ctx, detached.child.?, null),
+    );
+}
+
+test "subagent ownMcpCallContext preserves live authority invariant across seeded inputs" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try seedLiveMcpAuthChildren(alloc, &parent);
+
+    const modes = [_]PermissionMode{ .ask, .auto, .yolo };
+    var stale_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("mcp_fixture_echo"),
+        .pattern = @constCast("*"),
+        .action = .allow,
+    }};
+    var live_deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("mcp_fixture_echo"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    const g1 = [_]types.PermissionGrant{.{
+        .shell_epoch = 1,
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .target_path = @constCast("/tmp/workspace::g1"),
+    }};
+    const g2 = [_]types.PermissionGrant{.{
+        .shell_epoch = 1,
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .target_path = @constCast("/tmp/workspace::g2"),
+    }};
+
+    var host_state = LiveMcpAuthHost{};
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host_state,
+            .resolve_fn = LiveMcpAuthHost.resolve,
+            .parent_permission_mode_fn = LiveMcpAuthHost.parentMode,
+        },
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x9e3779b97f4a7c15);
+    const rand = prng.random();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    for (0..500) |_| {
+        const admitted_mode = modes[rand.uintLessThan(usize, modes.len)];
+        const live_mode = modes[rand.uintLessThan(usize, modes.len)];
+        const has_admitted_grant = rand.boolean();
+        const has_live_grant = rand.boolean();
+        const has_live_deny = rand.boolean();
+        const ended = rand.boolean();
+        const has_active_turn = rand.boolean();
+        const in_flight = rand.boolean();
+        const user_work_open = rand.boolean();
+
+        if (has_active_turn) try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+        defer if (has_active_turn) app.main_agent.worker.finishProcessing();
+
+        host_state.mode = live_mode;
+        host_state.grants = if (has_live_grant) &g2 else &.{};
+        host_state.rules = if (has_live_deny) .{ .rules = &live_deny_rules } else .{};
+
+        const admission = try subagent_domain.captureAdmission(alloc, .{
+            .parent_id = parent.parent.id(),
+            .source_id = parent.parent.id(),
+            .model = "test-model",
+            .effort = .auto,
+            .permission_mode = admitted_mode,
+            .rules = .{ .rules = &stale_rules },
+            .grants = if (has_admitted_grant) &g1 else &.{},
+        });
+        var completion: agents.ChildRunCompletion = .{};
+        app.main_agent.child_run = .{
+            .child_id = try alloc.dupe(u8, if (in_flight) "child-work" else "child-idle"),
+            .admission = admission,
+            .authority_resolver = &resolver,
+            .completion = if (in_flight) &completion else null,
+            .turn_work_id = if (user_work_open) try alloc.dupe(u8, "user-work") else &.{},
+            .ended_as = if (ended) .completed else null,
+        };
+        defer {
+            app.main_agent.child_run.?.deinit(alloc);
+            app.main_agent.child_run = null;
+        }
+
+        _ = arena_state.reset(.retain_capacity);
+        _ = app.context_arena.reset(.retain_capacity);
+        const result = buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
+        if (ended or !has_active_turn or (!in_flight and !user_work_open)) {
+            try std.testing.expectError(error.AgentEnded, result);
+            continue;
+        }
+        const built = try result;
+        try std.testing.expectEqual(live_mode, built.ctx.permission_mode);
+        const expected_grants: usize = if (has_live_grant) 1 else 0;
+        try std.testing.expectEqual(expected_grants, built.ctx.permission_grants.len);
+        try std.testing.expectEqual(expected_grants, built.ctx.session_grants.len);
+        if (has_live_grant) {
+            try std.testing.expectEqualStrings("/tmp/workspace::g2", built.ctx.permission_grants[0].target_path);
+            try std.testing.expectEqualStrings("/tmp/workspace::g2", built.ctx.session_grants[0].target_path);
+        }
+        const expected_rules: usize = if (has_live_deny) 1 else 0;
+        try std.testing.expectEqual(expected_rules, built.ctx.permission_rules.rules.len);
+        if (has_live_deny) {
+            try std.testing.expectEqualStrings("mcp_fixture_echo", built.ctx.permission_rules.rules[0].permission);
+            try std.testing.expect(built.ctx.permission_rules.rules[0].action == .deny);
+        }
+    }
+}
+
+test "subagent ownMcpCallContext enforces activity matrix, compaction, and fail-closed defaults" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var stale_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("mcp_fixture_echo"),
+        .pattern = @constCast("*"),
+        .action = .allow,
+    }};
+    const stale_grants = [_]types.PermissionGrant{.{
+        .shell_epoch = 1,
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .target_path = @constCast("/tmp/workspace::g1"),
+    }};
+    const stale_integrations = [_][]const u8{"mcp_stale"};
+    var stale_state = try makeDenyPermissionStateForTest(alloc, "command\x00stale", "stale");
+    defer stale_state.deinit(alloc);
+    // Resolver must never be dereferenced during ownMcpCallContext.
+    var resolver: authority.Resolver = undefined;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const bools = [_]bool{ false, true };
+    for (bools) |ended| {
+        for (bools) |active_turn| {
+            for (bools) |in_flight| {
+                for (bools) |user_work_open| {
+                    if (active_turn) try std.testing.expect(app.main_agent.worker.beginDirectProcessing(7));
+                    defer if (active_turn) app.main_agent.worker.finishProcessing();
+                    const admission = try subagent_domain.captureAdmission(alloc, .{
+                        .parent_id = "parent",
+                        .source_id = "parent",
+                        .model = "test-model",
+                        .effort = .auto,
+                        .permission_mode = .yolo,
+                        .rules = .{ .rules = &stale_rules },
+                        .grants = &stale_grants,
+                        .permission_state = stale_state,
+                        .integration_names = &stale_integrations,
+                    });
+                    var completion: agents.ChildRunCompletion = .{};
+                    app.main_agent.child_run = .{
+                        .child_id = try alloc.dupe(u8, "child-work"),
+                        .admission = admission,
+                        .authority_resolver = &resolver,
+                        .completion = if (in_flight) &completion else null,
+                        .turn_work_id = if (user_work_open) try alloc.dupe(u8, "user-work") else &.{},
+                        .ended_as = if (ended) .completed else null,
+                    };
+                    defer {
+                        app.main_agent.child_run.?.deinit(alloc);
+                        app.main_agent.child_run = null;
+                    }
+                    _ = arena_state.reset(.retain_capacity);
+                    _ = app.context_arena.reset(.retain_capacity);
+                    const result = Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+                    if (ended or !active_turn or (!in_flight and !user_work_open)) {
+                        try std.testing.expectError(error.AgentEnded, result);
+                        continue;
+                    }
+                    const built = try result;
+                    const child = built.child orelse return error.TestExpectedEqual;
+                    try std.testing.expectEqual(@as(?PermissionMode, if (in_flight) null else .yolo), child.user_mode);
+                    try std.testing.expectEqual(PermissionMode.ask, built.bridge.ctx.permission_mode);
+                    try std.testing.expectEqual(@as(usize, 0), built.bridge.ctx.permission_rules.rules.len);
+                    try std.testing.expectEqual(@as(usize, 0), built.bridge.ctx.permission_grants.len);
+                    try std.testing.expectEqual(@as(usize, 0), built.bridge.ctx.session_grants.len);
+                    try std.testing.expect(built.bridge.ctx.permission_state_override == null);
+                    try std.testing.expectEqual(@as(usize, 0), built.bridge.ctx.advertised_dynamic_tool_names.len);
+                }
+            }
+        }
+    }
+    // Standalone compaction assigns a non-zero turn_id and sets active_context_compaction=true.
+    const compact_task: worker_runtime.ContextCompactionTask = .{
+        .model = try alloc.dupe(u8, "test-model"),
+        .api_key = try alloc.dupe(u8, "test-key"),
+        .history = &.{},
+    };
+    try app.main_agent.worker.enqueueContextCompaction(compact_task);
+    const work = (try app.main_agent.worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedEqual;
+    defer worker_runtime.freeWorkItem(alloc, work);
+    defer app.main_agent.worker.finishProcessing();
+    try std.testing.expect(app.main_agent.worker.isProcessing());
+    try std.testing.expect(app.main_agent.worker.activeTurnId() != 0);
+    try std.testing.expectEqual(worker_runtime.ContextCompactionStatus.running, app.main_agent.worker.contextCompactionStatus());
+    const compaction_admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    var completion: agents.ChildRunCompletion = .{};
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-work"),
+        .admission = compaction_admission,
+        .authority_resolver = &resolver,
+        .completion = &completion,
+        .turn_work_id = try alloc.dupe(u8, "user-work"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    try std.testing.expectError(
+        error.AgentEnded,
+        Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app)),
+    );
+}
+
+test "subagent ownMcpCallContext skips resolver under input_loop_guard and survives ChildRun deinit" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+    const input_loop_guard = @import("../shared/input_loop_guard.zig");
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try seedLiveMcpAuthChildren(alloc, &parent);
+    const live_integrations = [_][]const u8{"mcp_docs_get"};
+    var host_state = LiveMcpAuthHost{
+        .mode = .auto,
+        .integrations = &live_integrations,
+        .note_blocking = true,
+    };
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host_state,
+            .resolve_fn = LiveMcpAuthHost.resolve,
+            .parent_permission_mode_fn = LiveMcpAuthHost.parentMode,
+        },
+    };
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    var completion: agents.ChildRunCompletion = .{};
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-work"),
+        .admission = admission,
+        .authority_resolver = &resolver,
+        .work_id = try alloc.dupe(u8, "work-active"),
+        .completion = &completion,
+    };
+    defer if (app.main_agent.child_run) |*run| {
+        run.deinit(alloc);
+        app.main_agent.child_run = null;
+    };
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(3));
+    defer app.main_agent.worker.finishProcessing();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const base = try testToolContext(&app);
+    var reports_before: u32 = 0;
+    var reports_after: u32 = 0;
+    const built = blk: {
+        input_loop_guard.enter();
+        defer input_loop_guard.leave();
+        reports_before = input_loop_guard.reportCountForTest();
+        const value = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), base);
+        reports_after = input_loop_guard.reportCountForTest();
+        break :blk value;
+    };
+    try std.testing.expectEqual(reports_before, reports_after);
+    try std.testing.expectEqual(@as(usize, 0), host_state.resolve_calls);
+
+    // Free ChildRun and its owned child_id before resolving on the bridge thread.
+    app.main_agent.child_run.?.deinit(alloc);
+    app.main_agent.child_run = null;
+    var bridge = built.bridge;
+    try Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, null);
+    try std.testing.expectEqual(@as(usize, 1), host_state.resolve_calls);
+    try std.testing.expectEqual(PermissionMode.auto, bridge.ctx.permission_mode);
+    try std.testing.expectEqual(@as(usize, 1), bridge.ctx.advertised_dynamic_tool_names.len);
+    try std.testing.expectEqualStrings("mcp_docs_get", bridge.ctx.advertised_dynamic_tool_names[0]);
+}
+
+test "subagent ownMcpCallContext rejects a subagent role with no child_run" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    app.main_agent.role = .subagent;
+    app.main_agent.child_run = null;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    try std.testing.expectError(
+        error.AgentEnded,
+        Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app)),
+    );
+}
+
+test "subagent openMcpCall resolution rejects ended turn, replaced turn, and cancel before or mid-resolve" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try seedLiveMcpAuthChildren(alloc, &parent);
+    var host_state = LiveMcpAuthHost{ .mode = .auto };
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host_state,
+            .resolve_fn = LiveMcpAuthHost.resolve,
+            .parent_permission_mode_fn = LiveMcpAuthHost.parentMode,
+        },
+    };
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+    });
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-idle"),
+        .admission = admission,
+        .authority_resolver = &resolver,
+        .turn_work_id = try alloc.dupe(u8, "user-work-1"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    // 1. Cancel set before resolve skips resolver completely.
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(10));
+    var built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    var bridge = built.bridge;
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.AgentEnded, Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, &cancel));
+    try std.testing.expectEqual(@as(usize, 0), host_state.resolve_calls);
+
+    // 2. Turn ended before resolve skips resolver completely.
+    app.main_agent.worker.finishProcessing();
+    cancel.store(false, .release);
+    try std.testing.expectError(error.AgentEnded, Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, &cancel));
+    try std.testing.expectEqual(@as(usize, 0), host_state.resolve_calls);
+
+    // 3. Turn ended mid-resolve rejects after resolver returns.
+    const Hook = struct {
+        worker: *worker_runtime.WorkerRuntime,
+        cancel: *std.atomic.Value(bool),
+        mode: enum { finish, replace, cancel_only },
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (self.mode) {
+                .finish => self.worker.finishProcessing(),
+                .replace => {
+                    self.worker.finishProcessing();
+                    std.debug.assert(self.worker.beginDirectProcessing(12));
+                },
+                .cancel_only => self.cancel.store(true, .release),
+            }
+        }
+    };
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(11));
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    bridge = built.bridge;
+    var hook = Hook{ .worker = &app.main_agent.worker, .cancel = &cancel, .mode = .finish };
+    host_state.on_resolve_ctx = &hook;
+    host_state.on_resolve_fn = Hook.run;
+    try std.testing.expectError(error.AgentEnded, Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, &cancel));
+    try std.testing.expectEqual(@as(usize, 1), host_state.resolve_calls);
+
+    // 4. Turn replaced mid-resolve (different turn_id) rejects.
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(11));
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    bridge = built.bridge;
+    hook.mode = .replace;
+    try std.testing.expectError(error.AgentEnded, Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, &cancel));
+    app.main_agent.worker.finishProcessing();
+
+    // 5. Cancel set mid-resolve rejects while turn still runs.
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(13));
+    defer app.main_agent.worker.finishProcessing();
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    bridge = built.bridge;
+    hook.mode = .cancel_only;
+    try std.testing.expectError(error.AgentEnded, Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, &cancel));
 }

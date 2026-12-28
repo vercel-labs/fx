@@ -53,7 +53,8 @@ from scripts.binary_size_attribution import (
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "binary-size.yml"
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "pr.yml"
+NIGHTLY_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "nightly.yml"
 REPORT_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "binary-size-report" / "action.yml"
 
 
@@ -431,7 +432,7 @@ def keep_before_save(workflow: str) -> str:
     save. The save step must be there as its whole `uses:` line at its step
     key indent, so a save that is gone raises instead of ending the text at a
     comment of it. The text ends at the first other line that names a cache
-    save, in any form, so a second save before the copy cuts it short (R7.4);
+    save, in any form, so a second save before the copy cuts it short (RULES M2);
     a comment line is not a save."""
     keep = step_index(workflow, KEEP_STEP)
     step_index(workflow, SAVE_USES)
@@ -587,23 +588,26 @@ class NoShellTests(unittest.TestCase):
 
 class BinarySizeWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.assertTrue(WORKFLOW_PATH.is_file(), "binary-size workflow is missing")
+        self.assertTrue(WORKFLOW_PATH.is_file(), "pr workflow is missing")
+        self.assertTrue(NIGHTLY_WORKFLOW_PATH.is_file(), "nightly workflow is missing")
         self.assertTrue(REPORT_ACTION_PATH.is_file(), "binary-size-report action is missing")
         self.workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.nightly = NIGHTLY_WORKFLOW_PATH.read_text(encoding="utf-8")
         self.report = REPORT_ACTION_PATH.read_text(encoding="utf-8")
-        self.compare = workflow_job(self.workflow, "compare")
-        self.macos = workflow_job(self.workflow, "macos")
+        self.compare = workflow_job(self.workflow, "binary-size")
+        self.macos_build = workflow_job(self.nightly, "binary-size-macos-build")
+        self.macos = workflow_job(self.nightly, "binary-size-macos")
 
     def test_pull_request_measures_only_the_linux_targets(self) -> None:
-        self.assertEqual(LINUX_SIZE_JOBS, size_jobs(self.compare, "pull_request"))
-        self.assertTrue(has_line(self.macos, "if: ${{ !cancelled() && github.event_name == 'push' }}", "    "))
+        self.assertTrue(has_line(self.compare, "arch: [x86_64, aarch64]", "        "))
+        self.assertIn("TARGET: ${{ matrix.arch }}-linux", self.compare)
+        self.assertNotIn("macos", workflow_value(self.compare, "TARGET"))
 
-    def test_push_to_main_measures_every_release_target(self) -> None:
-        compare_rows = size_jobs(self.compare, "push")
-        self.assertEqual(LINUX_SIZE_JOBS, measured_on_linux(compare_rows))
-        self.assertEqual(MACOS_BUILD_JOBS, built_for_macos(compare_rows))
-        self.assertEqual(MACOS_SIZE_JOBS, size_jobs(self.macos, "push"))
-        self.assertTrue(has_line(self.macos, "needs: compare", "    "))
+    def test_nightly_measures_the_macos_targets(self) -> None:
+        self.assertTrue(has_line(self.macos_build, "arch: [x86_64, aarch64]", "        "))
+        self.assertIn("TARGET: ${{ matrix.arch }}-macos", self.macos_build)
+        self.assertTrue(has_line(self.macos, "needs: binary-size-macos-build", "    "))
+        self.assertTrue(has_line(self.macos, "arch: [x86_64, aarch64]", "        "))
 
     def test_expected_file_patterns_match_real_file_output(self) -> None:
         samples = {
@@ -612,8 +616,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
             "x86_64-macos": "fx: Mach-O 64-bit executable x86_64",
             "aarch64-macos": "fx: Mach-O 64-bit executable arm64",
         }
-        measuring = measured_on_linux(size_jobs(self.compare, "push")) + size_jobs(self.macos, "push")
-        self.assertEqual(LINUX_SIZE_JOBS + MACOS_SIZE_JOBS, measuring)
+        measuring = LINUX_SIZE_JOBS + MACOS_SIZE_JOBS
         for job in measuring:
             for target, sample in samples.items():
                 matches = re.search(job["EXPECTED_FILE"], sample) is not None
@@ -660,7 +663,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
     def test_a_pull_request_measures_against_the_merge_commits_first_parent(self) -> None:
         # The base the pull request recorded lags behind main once main moves,
         # so its delta would include main's own changes.
-        self.assertNotIn("pull_request.base.sha", self.workflow)
+        self.assertNotIn("pull_request.base.sha", self.compare)
         self.assertEqual([], re.findall(r"^      BASE_SHA:", self.compare, re.MULTILINE))
         step = workflow_step(self.compare, BASE_STEP)
         self.assertTrue(has_line(step, "PUSH_BEFORE: ${{ github.event.before }}"))
@@ -685,18 +688,15 @@ class BinarySizeWorkflowTests(unittest.TestCase):
 
     def test_head_is_the_measured_commit(self) -> None:
         self.assertEqual("${{ github.sha }}", workflow_value(self.compare, "HEAD_SHA"))
-        # The macos job runs only on a push to main.
-        self.assertEqual("${{ github.event.before }}", workflow_value(self.macos, "BASE_SHA"))
         self.assertEqual("${{ github.sha }}", workflow_value(self.macos, "HEAD_SHA"))
 
     def test_macos_measures_the_binaries_the_linux_build_uploads(self) -> None:
         self.assertEqual(
-            "${{ matrix.os }}-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}",
+            "linux-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}",
             workflow_value(self.compare, "EVIDENCE_NAME"),
         )
         self.assertEqual("macos-${{ matrix.arch }}-${{ github.sha }}", workflow_value(self.macos, "EVIDENCE_NAME"))
-        upload = workflow_step(self.compare, "      - name: Upload macOS binaries for the macOS runner\n")
-        self.assertTrue(has_line(upload, "if: matrix.os == 'macos'"))
+        upload = workflow_step(self.macos_build, "      - name: Upload macOS binaries for the macOS runner\n")
         self.assertTrue(has_line(upload, f"name: {MACOS_INPUT}"))
         self.assertIn("${{ runner.temp }}/fx-binary-size-evidence/head-fx", upload)
         self.assertIn("${{ runner.temp }}/fx-binary-size-evidence/base-fx", upload)
@@ -704,10 +704,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(download, f"name: {MACOS_INPUT}"))
         self.assertTrue(has_line(download, "path: ${{ runner.temp }}/fx-binary-size-evidence"))
         self.assertIn('chmod +x "$evidence_dir/head-fx"', self.macos)
-        # The compare job reports only the Linux targets; the macos job
-        # reports every macOS target.
         linux_report = workflow_step(self.compare, "      - name: Report Linux binary size\n")
-        self.assertTrue(has_line(linux_report, "if: matrix.os == 'linux'"))
         self.assertTrue(has_line(linux_report, REPORT_ACTION))
         self.assertTrue(has_line(linux_report, "has-base: ${{ steps.base-binary.outcome == 'success' }}"))
         macos_report = workflow_step(self.macos, "      - name: Report macOS binary size\n")
@@ -724,25 +721,27 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         self.assertNotIn("if:", smoke)
 
     def test_main_saves_its_binary_under_the_key_pull_requests_restore(self) -> None:
-        keys = re.findall(r"^ *key: (.+)$", self.workflow, re.MULTILINE)
+        keys = re.findall(r"^ *key: (binary-size-base-v1-.+)$", self.compare, re.MULTILINE)
         self.assertEqual(
             [
+                "binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}",
                 "binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}",
                 "binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}",
             ],
             keys,
         )
-        self.assertTrue(has_line(workflow_step(self.workflow, SAVE_STEP), GATE_LINES[0]))
+        self.assertIn("github.event_name == 'push'", workflow_step(self.compare, SAVE_STEP))
 
     def test_main_saves_from_the_path_pull_requests_restore(self) -> None:
         # actions/cache folds the path list into the cache version, so a save
         # and a restore with different paths never meet.
         cache_steps = re.findall(
-            r"uses: actions/cache/(save|restore)@v4\n\s+(?:id: [\w-]+\n\s+)?with:\n\s+path: (.+)\n",
-            self.workflow,
+            r"uses: actions/cache/(save|restore)@v4\n\s+with:\n\s+path: (.+)\n",
+            self.compare,
         )
         self.assertEqual(
             [
+                ("restore", "${{ runner.temp }}/fx-binary-size-base-bin"),
                 ("save", "${{ runner.temp }}/fx-binary-size-base-bin"),
                 ("restore", "${{ runner.temp }}/fx-binary-size-base-bin"),
             ],
@@ -750,73 +749,62 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         )
         self.assertNotIn("actions/cache", self.macos)
         self.assertNotIn("actions/cache", self.report)
-        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(self.workflow))
+        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(self.compare))
 
     def test_a_commented_out_cache_save_is_not_the_save(self) -> None:
-        broken = comment_out(self.workflow, SAVE_USES.strip())
+        broken = comment_out(self.compare, SAVE_USES.strip())
         with self.assertRaisesRegex(ValueError, "no step line"):
             keep_before_save(broken)
-        # A comment line in the keep step's script that names the save, before
-        # its copy, is no save, so it does not end the text there.
-        decoy = self.workflow.replace(
+        decoy = self.compare.replace(
             "          set -euo pipefail\n          mkdir -p",
             "          set -euo pipefail\n          # uses: actions/cache/save@v4\n          mkdir -p",
             1,
         )
-        self.assertNotEqual(self.workflow, decoy)
+        self.assertNotEqual(self.compare, decoy)
         self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(decoy))
 
     def test_a_second_cache_save_before_the_copy_is_found(self) -> None:
-        keep = step_index(self.workflow, KEEP_STEP)
+        keep = step_index(self.compare, KEEP_STEP)
         for early in (
             "      - uses: actions/cache/save@v4\n        with:\n          path: early\n          key: early\n",
             "      - name: Save early\n        uses: actions/cache/save@v4 # early\n        with:\n          path: early\n          key: early\n",
         ):
             with self.subTest(early=early):
-                broken = self.workflow[:keep] + early + self.workflow[keep:]
+                broken = self.compare[:keep] + early + self.compare[keep:]
                 self.assertNotIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(broken))
 
     def test_a_base_that_does_not_build_warns_and_skips_the_comparison(self) -> None:
-        self.assertIn("::warning title=Base commit does not build::", self.workflow)
-        self.assertIn('echo "built=false" >> "$GITHUB_OUTPUT"', self.workflow)
+        self.assertIn("::warning title=Base commit does not build::", self.compare)
+        self.assertIn('echo "built=false" >> "$GITHUB_OUTPUT"', self.compare)
         for gate in GATE_LINES[1:]:
-            self.assertTrue(has_line(self.workflow, gate), gate)
+            self.assertTrue(has_line(self.compare, gate), gate)
         for gate in REPORT_GATE_LINES:
             self.assertTrue(has_line(self.report, gate), gate)
 
     def test_a_commented_out_step_gate_is_not_a_gate(self) -> None:
-        save_step = workflow_step(self.workflow, SAVE_STEP)
-        broken = self.workflow.replace(save_step, comment_out(save_step, GATE_LINES[0]), 1)
-        self.assertFalse(has_line(workflow_step(broken, SAVE_STEP), GATE_LINES[0]))
         for gate in GATE_LINES[1:]:
             with self.subTest(gate):
-                self.assertFalse(has_line(comment_out(self.workflow, gate), gate))
+                self.assertFalse(has_line(comment_out(self.compare, gate), gate))
         for gate in REPORT_GATE_LINES:
             with self.subTest(gate):
                 self.assertFalse(has_line(comment_out(self.report, gate), gate))
 
     def test_the_full_history_check_sees_a_commented_out_depth(self) -> None:
-        self.assertFalse(checkout_fetches_full_history(self.workflow.replace("fetch-depth: 0", "# fetch-depth: 0")))
+        self.assertFalse(checkout_fetches_full_history(self.compare.replace("fetch-depth: 0", "# fetch-depth: 0")))
 
     def test_the_permissions_check_sees_a_commented_out_read_scope(self) -> None:
         self.assertTrue(reads_contents(self.workflow))
-        self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  # contents: read")))
-        self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  contents: write")))
+        self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  # contents: read", 1)))
+        self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  contents: write", 1)))
 
     def test_the_permissions_check_reads_only_the_workflows_whole_block(self) -> None:
-        # The check reads the whole block, not only a `contents: read` line
-        # right after a bare `permissions:` line: a comment after the header
-        # passes, and a block that YAML refuses, with the key twice or a
-        # second permissions: key, fails.
-        block = "permissions:\n  contents: read\n"
+        block = "permissions:\n  contents: read\n  actions: read\n"
         self.assertIn(f"\n{block}", self.workflow)
         self.assertTrue(reads_contents(self.workflow.replace(block, "permissions: # least\n  actions: read\n  contents: read # only\n", 1)))
         for bad in (
             "permissions:\n  contents: read\n  contents: write\n",
             "permissions:\n  contents: read\npermissions: write-all\n",
             "permissions:#least\n  contents: read\n",
-            # YAML refuses a block under a one-line value, so its
-            # `contents: read` does not count.
             "permissions: write-all\n  contents: read\n",
         ):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
@@ -835,8 +823,6 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(2, self.compare.count('-Dtarget="$TARGET"'))
         self.assertEqual(2, self.compare.count("-Doptimize=ReleaseSafe"))
-        self.assertEqual(2, workflow.count('-Dtarget="$TARGET"'))
-        self.assertEqual(2, workflow.count("-Doptimize=ReleaseSafe"))
         self.assertGreaterEqual(report.count("size -m"), 2)
         self.assertGreaterEqual(report.count("size -A -d"), 2)
         self.assertIn("python3 -m scripts.binary_size", report)
@@ -848,7 +834,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         self.assertIn("Binary size increase", report)
         self.assertIn("binary-size-evidence-${{ env.EVIDENCE_NAME }}", report)
         self.assertIn("binary-size-binaries-${{ env.EVIDENCE_NAME }}", report)
-        self.assertIn("Attribute Linux size growth", workflow)
+        self.assertIn("Attribute Linux size growth", self.compare)
         self.assertNotIn("pull-requests: write", workflow)
 
 
@@ -1650,7 +1636,7 @@ class WorkflowFollowUpTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.action = REPORT_ACTION_PATH.read_text(encoding="utf-8")
-        self.compare = workflow_job(self.workflow, "compare")
+        self.compare = workflow_job(self.workflow, "binary-size")
 
     def label_present(self, labels: str) -> str:
         step = workflow_step(self.compare, "      - name: Read the size growth label\n")
@@ -1679,8 +1665,8 @@ class WorkflowFollowUpTests(unittest.TestCase):
         step = workflow_step(self.compare, "      - name: Read the size growth label\n")
         self.assertTrue(has_line(step, "GH_TOKEN: ${{ github.token }}"))
         self.assertTrue(has_line(step, "PR_NUMBER: ${{ github.event.pull_request.number }}"))
-        self.assertTrue(has_line(step, "if: matrix.os == 'linux' && github.event_name == 'pull_request'"))
-        self.assertNotIn("github.event.pull_request.labels", self.workflow)
+        self.assertTrue(has_line(step, "if: github.event_name == 'pull_request'"))
+        self.assertNotIn("github.event.pull_request.labels", self.compare)
         self.assertIn(
             "growth-label: ${{ steps.growth-label.outputs.present == 'true' }}",
             workflow_step(self.compare, "      - name: Report Linux binary size\n"),

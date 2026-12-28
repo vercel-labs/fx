@@ -5,4 +5,7 @@
 # this script is the tests/tla/<area>/check.sh entry point that runs it.
 set -euo pipefail
 CDPATH='' cd -- "$(dirname -- "$0")/."
+if [ "$#" -gt 0 ]; then
+  exec bun run verify -- "$@"
+fi
 exec bun run verify

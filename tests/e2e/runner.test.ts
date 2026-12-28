@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -18,6 +18,7 @@ import {
 } from "./tmux-helpers";
 import { type FakeVercelFaults, type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
 import { endedLogLines, onlySessionId } from "./saved-sessions";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   expectRemoteLoginNeverSent,
   fakeApiToken,
@@ -47,13 +48,7 @@ const HAS_TMUX = tmuxAvailable();
 // (macRoots), so a command's mkdir and the push agree on one path.
 const testBase = realpathSync(mkdtempSync(join(tmpdir(), "fx-runner-e2e-")));
 
-// The built-in runner's login and setup go to one fake Vercel API for this file.
-let remoteSetup: RemoteSetupFixture;
-beforeAll(() => {
-  remoteSetup = startRemoteSetupFixture({ macRoots: [testBase] });
-});
 afterAll(() => {
-  remoteSetup?.stop();
   rmSync(testBase, { recursive: true, force: true });
 });
 
@@ -229,7 +224,7 @@ function toolTexts(gateway: Gateway): string {
 function runSessionId(body: string): string {
   for (const text of toolResultsIn(body)) {
     if (!text.startsWith("{")) continue;
-    const sessionId = (JSON.parse(text) as { session_id?: string }).session_id;
+    const sessionId = parseToolResultJson<{ session_id?: string }>(text).session_id;
     if (sessionId) return sessionId;
   }
   throw new Error("the shell result has no session_id");
@@ -815,7 +810,7 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
           action: "run",
           command: "sleep 2; echo done",
           runner: "remote",
-          yield_time_ms: 200,
+          yield_time_ms: 0,
         }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", {
@@ -1020,7 +1015,7 @@ async function acpRun(
 
 /// Closes the client's input and waits for `fx acp` to exit. Until it exits it
 /// holds the session's writer lock, and another `fx acp` that opens the session
-/// is told it is busy (R3.6).
+/// is told it is busy (RULES D2).
 async function endAcp(proc: ChildProcess): Promise<void> {
   const exited =
     proc.exitCode !== null || proc.signalCode !== null
@@ -1827,6 +1822,369 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
   }, TIMEOUT * 3);
 });
 
+describe("ACP session teardown after declining remote setup", () => {
+  const GUARD_MALLOC_LIB = "/usr/lib/libgmalloc.dylib";
+  const HAS_GUARD_MALLOC = process.platform === "darwin" && existsSync(GUARD_MALLOC_LIB);
+  const guardMallocEnv = (): Record<string, string> =>
+    HAS_GUARD_MALLOC ? { DYLD_INSERT_LIBRARIES: GUARD_MALLOC_LIB } : {};
+
+  type AcpExit = { code: number | null; signal: NodeJS.Signals | null };
+  type AcpReply =
+    | { kind: "result"; result: any }
+    | { kind: "error"; error: any }
+    | { kind: "exited"; exit: AcpExit };
+  type TeardownMode = "new" | "close" | "load" | "eof";
+
+  function openAcpServer(fixture: Fixture, answer: AcpAnswer, extraEnv: Record<string, string | undefined> = {}) {
+    const env: Record<string, string> = {};
+    const merged = {
+      ...gatewayEnv(fixture.home, fixture.gateway),
+      ...fixture.setup.env,
+      FX_PERMISSION_MODE: "full-access",
+      PATH: process.env.PATH,
+      ...extraEnv,
+    };
+    for (const [key, value] of Object.entries(merged)) if (value !== undefined) env[key] = value;
+    const proc = spawnFx(["acp"], { cwd: fixture.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+    children.push(proc);
+    proc.stdin!.on("error", () => {});
+
+    const pending = new Map<number, (reply: AcpReply) => void>();
+    const elicitations: Array<Record<string, any>> = [];
+    let stderr = "";
+    let buffer = "";
+    let nextId = 1;
+    let settledExit: AcpExit | undefined;
+
+    const exited = new Promise<AcpExit>((resolve) => {
+      proc.once("exit", (code, signal) => {
+        settledExit = { code, signal };
+        for (const [id, finish] of pending) {
+          pending.delete(id);
+          finish({ kind: "exited", exit: settledExit });
+        }
+        resolve(settledExit);
+      });
+    });
+
+    const send = (message: object) => {
+      if (settledExit || proc.stdin!.destroyed || proc.stdin!.writableEnded) return;
+      proc.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+    };
+
+    proc.stderr!.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+      if (stderr.length > 8_192) stderr = stderr.slice(-8_192);
+    });
+
+    proc.stdout!.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString();
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const message = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, any>; result?: any; error?: any };
+        if (message.method === undefined && typeof message.id === "number") {
+          const finish = pending.get(message.id);
+          if (!finish) continue;
+          pending.delete(message.id);
+          finish(message.error !== undefined ? { kind: "error", error: message.error } : { kind: "result", result: message.result });
+        } else if (message.method === "elicitation/create" && message.id !== undefined) {
+          const params = message.params ?? {};
+          elicitations.push(params);
+          send({ id: message.id, result: answer(params) });
+        } else if (message.method === "session/request_permission" && message.id !== undefined) {
+          send({ id: message.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+        }
+      }
+    });
+
+    const request = (method: string, params: object): Promise<AcpReply> => {
+      if (settledExit) return Promise.resolve({ kind: "exited", exit: settledExit });
+      const id = nextId++;
+      return new Promise<AcpReply>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`ACP ${method} timed out; elicitations=${elicitations.length}\nstderr: ${stderr}`));
+        }, TIMEOUT);
+        pending.set(id, (reply) => {
+          clearTimeout(timer);
+          resolve(reply);
+        });
+        send({ id, method, params });
+      });
+    };
+
+    const close = async (): Promise<AcpExit & { stderr: string }> => {
+      if (!settledExit && !proc.stdin!.destroyed && !proc.stdin!.writableEnded) proc.stdin!.end();
+      const exit = await new Promise<AcpExit>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          proc.kill("SIGKILL");
+          reject(new Error(`fx acp did not exit after stdin closed\nstderr: ${stderr}`));
+        }, TIMEOUT);
+        exited.then((result) => {
+          clearTimeout(timer);
+          resolve(result);
+        });
+      });
+      return { ...exit, stderr };
+    };
+
+    return { request, close, elicitations, stderr: () => stderr };
+  }
+
+  async function runTeardownCase(options: {
+    mode: TeardownMode;
+    hasSandboxProject: boolean;
+    command: string;
+    runner: "remote" | "local";
+    answer: AcpAnswer;
+    repoName?: string;
+    env?: Record<string, string>;
+    textOnly?: boolean;
+  }) {
+    const teams = options.hasSandboxProject ? [teamWithSandbox(fakeTeam)] : [fakeTeam];
+    const responses: GatewayResponse[] = [];
+    if (options.mode === "load") responses.push(fakeGatewayFinalText("seed\n"));
+    if (options.textOnly) {
+      responses.push(fakeGatewayFinalText("plain\n"));
+    } else {
+      responses.push(fakeGatewayToolCall("call-1", "shell", { command: options.command }), fakeGatewayFinalText("done\n"));
+    }
+    let outcome!: {
+      elicitations: number;
+      teardown: AcpReply | null;
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      stderr: string;
+    };
+    await withSetup({ teams, requireSandboxTools: false }, async (setup) => {
+      await withSandboxFixture(
+        responses,
+        async (fixture) => {
+          const acp = openAcpServer(fixture, options.answer, options.env);
+          const init = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
+          expect(init.kind, acp.stderr()).toBe("result");
+
+          let seedSessionId: string | undefined;
+          if (options.mode === "load") {
+            const seeded = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+            expect(seeded.kind, acp.stderr()).toBe("result");
+            seedSessionId = (seeded as { kind: "result"; result: { sessionId: string } }).result.sessionId;
+            const seedPrompt = await acp.request("session/prompt", {
+              sessionId: seedSessionId,
+              prompt: [{ type: "text", text: "Seed session." }],
+            });
+            expect(seedPrompt.kind, acp.stderr()).toBe("result");
+          }
+
+          const created = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+          expect(created.kind, acp.stderr()).toBe("result");
+          const sessionId = (created as { kind: "result"; result: { sessionId: string } }).result.sessionId;
+
+          const prompt = await acp.request("session/prompt", {
+            sessionId,
+            prompt: [{ type: "text", text: "Run the step." }],
+          });
+          expect(prompt.kind, acp.stderr()).toBe("result");
+
+          let teardown: AcpReply | null = null;
+          if (options.mode === "new") {
+            teardown = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+          } else if (options.mode === "close") {
+            teardown = await acp.request("session/close", { sessionId });
+          } else if (options.mode === "load") {
+            teardown = await acp.request("session/load", { sessionId: seedSessionId!, mcpServers: [] });
+          }
+
+          const exit = await acp.close();
+          outcome = {
+            elicitations: acp.elicitations.length,
+            teardown,
+            code: exit.code,
+            signal: exit.signal,
+            stderr: exit.stderr,
+          };
+        },
+        () => ({ remote: undefined, rules: options.textOnly ? [] : [{ command: options.command, runner: options.runner }] }),
+        true,
+        setup,
+        false,
+        "home",
+        options.repoName ?? "repo",
+      );
+    });
+    return outcome;
+  }
+
+  test("reloading a session after declining remote setup and replacing it prompts again and exits cleanly", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)], requireSandboxTools: false }, async (setup) => {
+      await withSandboxFixture(
+        [
+          fakeGatewayToolCall("call-1", "shell", { command: "echo first-reload", runner: "remote" }),
+          fakeGatewayFinalText("first done\n"),
+          fakeGatewayToolCall("call-2", "shell", { command: "echo second-reload", runner: "remote" }),
+          fakeGatewayFinalText("second done\n"),
+        ],
+        async (fixture) => {
+          const acp = openAcpServer(fixture, () => ({ action: "decline" }), guardMallocEnv());
+          const init = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
+          expect(init.kind, acp.stderr()).toBe("result");
+
+          const first = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+          expect(first.kind, acp.stderr()).toBe("result");
+          const sid1 = (first as { kind: "result"; result: { sessionId: string } }).result.sessionId;
+
+          const p1 = await acp.request("session/prompt", { sessionId: sid1, prompt: [{ type: "text", text: "First run." }] });
+          expect(p1.kind, acp.stderr()).toBe("result");
+          expect(acp.elicitations).toHaveLength(1);
+
+          // Replacing sid1 destroys it and forgets its remote-setup decline mark before freeing its id.
+          const second = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+          expect(second.kind, acp.stderr()).toBe("result");
+
+          const reloaded = await acp.request("session/load", { sessionId: sid1, mcpServers: [] });
+          expect(reloaded.kind, acp.stderr()).toBe("result");
+
+          const p2 = await acp.request("session/prompt", { sessionId: sid1, prompt: [{ type: "text", text: "Second run." }] });
+          expect(p2.kind, acp.stderr()).toBe("result");
+
+          const exit = await acp.close();
+          expect({ code: exit.code, signal: exit.signal }, exit.stderr).toEqual({ code: 0, signal: null });
+          expect(acp.elicitations.map((entry) => entry.message)).toEqual([
+            copyMessage(fakeTeam.name, "fx-sandbox"),
+            copyMessage(fakeTeam.name, "fx-sandbox"),
+          ]);
+          expect(callsWithResult(fixture.gateway, E8_DECLINED)).toBe(2);
+          expect(execEvents(fixture)).toEqual([]);
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 4);
+
+  test.skipIf(!HAS_GUARD_MALLOC)("ending an ACP session after declining remote setup exits cleanly under GuardMalloc", async () => {
+    const modes: TeardownMode[] = ["new", "close", "load", "eof"];
+    const failures: Array<Record<string, unknown>> = [];
+    for (const mode of modes) {
+      const outcome = await runTeardownCase({
+        mode,
+        hasSandboxProject: true,
+        command: "echo teardown-decline",
+        runner: "remote",
+        answer: () => ({ action: "decline" }),
+        env: guardMallocEnv(),
+      });
+      const teardownOk = mode === "eof" ? outcome.teardown === null : outcome.teardown?.kind === "result";
+      if (outcome.elicitations !== 1 || !teardownOk || outcome.code !== 0 || outcome.signal !== null) {
+        failures.push({
+          mode,
+          elicitations: outcome.elicitations,
+          teardownKind: outcome.teardown?.kind ?? null,
+          code: outcome.code,
+          signal: outcome.signal,
+          stderr: outcome.stderr.slice(-600),
+        });
+      }
+    }
+    expect(failures).toEqual([]);
+  }, TIMEOUT * 6);
+
+  test.skipIf(!HAS_GUARD_MALLOC)("ending an ACP session without a remote-setup decline mark exits cleanly under GuardMalloc", async () => {
+    const textOnly = await runTeardownCase({
+      mode: "new",
+      hasSandboxProject: true,
+      command: "echo unused",
+      runner: "remote",
+      answer: () => ({ action: "decline" }),
+      env: guardMallocEnv(),
+      textOnly: true,
+    });
+    expect(
+      { elicitations: textOnly.elicitations, teardown: textOnly.teardown?.kind, code: textOnly.code, signal: textOnly.signal },
+      textOnly.stderr,
+    ).toEqual({ elicitations: 0, teardown: "result", code: 0, signal: null });
+
+    const localRule = await runTeardownCase({
+      mode: "new",
+      hasSandboxProject: true,
+      command: "echo control-local",
+      runner: "local",
+      answer: () => ({ action: "decline" }),
+      env: guardMallocEnv(),
+    });
+    expect(
+      { elicitations: localRule.elicitations, teardown: localRule.teardown?.kind, code: localRule.code, signal: localRule.signal },
+      localRule.stderr,
+    ).toEqual({ elicitations: 0, teardown: "result", code: 0, signal: null });
+  }, TIMEOUT * 4);
+
+  test("seeded randomized ACP session teardowns after declining remote setup exit cleanly", async () => {
+    let state = 0x5eed1a2b >>> 0;
+    const nextU32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+    const token = (len: number): string => {
+      const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+      let out = "";
+      for (let i = 0; i < len; i += 1) out += alphabet[nextU32() % alphabet.length]!;
+      return out;
+    };
+
+    const allModes: readonly TeardownMode[] = ["new", "close", "load", "eof"];
+    const schedule: TeardownMode[] = [...allModes, pick(allModes), pick(allModes)];
+    for (let i = schedule.length - 1; i > 0; i -= 1) {
+      const j = nextU32() % (i + 1);
+      [schedule[i], schedule[j]] = [schedule[j]!, schedule[i]!];
+    }
+
+    const replyKinds: ReadonlyArray<{ label: string; answer: AcpAnswer }> = [
+      { label: "decline", answer: () => ({ action: "decline" }) },
+      { label: "cancel", answer: () => ({ action: "cancel" }) },
+      { label: "no-copy", answer: answerCopy("No") },
+    ];
+
+    const failures: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < schedule.length; i += 1) {
+      const mode = schedule[i]!;
+      const reply = pick(replyKinds);
+      const hasSandboxProject = (nextU32() & 1) === 0;
+      const command = `echo ${token(8)}`;
+      const repoName = `repo-${token(6)}`;
+      const outcome = await runTeardownCase({
+        mode,
+        hasSandboxProject,
+        command,
+        runner: "remote",
+        answer: reply.answer,
+        repoName,
+        env: guardMallocEnv(),
+      });
+      const teardownOk = mode === "eof" ? outcome.teardown === null : outcome.teardown?.kind === "result";
+      if (outcome.elicitations !== 1 || !teardownOk || outcome.code !== 0 || outcome.signal !== null) {
+        failures.push({
+          caseIndex: i,
+          mode,
+          reply: reply.label,
+          projectStatus: hasSandboxProject ? 200 : 404,
+          elicitations: outcome.elicitations,
+          teardownKind: outcome.teardown?.kind ?? null,
+          code: outcome.code,
+          signal: outcome.signal,
+          stderr: outcome.stderr.slice(-600),
+        });
+      }
+    }
+    expect(failures).toEqual([]);
+  }, TIMEOUT * 8);
+});
+
 describe("remote setup without a channel, and the login refusals (AC-7, AC-18, AC-30, E10)", () => {
   test("AC-7: plain fx ask and fx ask --json with no consent and no channel refuse with E7 within 5 s, ask nothing, and write no config", async () => {
     await withSetup({}, async (setup) => {
@@ -2210,10 +2568,7 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
           if (body.includes("Run on new team.")) {
             return fakeGatewayToolCall("tui-switched-call", "shell", { command: "printf 'tui-switched\\n'", runner: "remote" });
           }
-          if (body.includes("config-set-call")) return fakeGatewayFinalText("Team set to fx-second-team.\n");
-          return fakeGatewayToolCall("config-set-call", "shell", {
-            command: `${shellQuote(FX_BIN)} config set sandbox_team ${fakeSecondTeam.slug}`,
-          });
+          return fakeGatewayFinalText("Please set sandbox_team in your terminal.\n");
         },
         async (fixture) => {
           rmSync(join(fixture.home, ".fx", "sandbox"), { recursive: true, force: true });
@@ -2226,8 +2581,15 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
           sessions.push(session);
           await session.waitForComposer(TIMEOUT);
           await session.sendText("/sandbox setup");
-          await session.waitForText("Team set to fx-second-team.", TIMEOUT);
+          await session.waitForText("Please set sandbox_team in your terminal.", TIMEOUT);
           await session.waitForStableComposer(TIMEOUT);
+
+          const setRes = await runFx(["config", "set", "sandbox_team", fakeSecondTeam.slug], {
+            cwd: fixture.workspace,
+            env: { HOME: fixture.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1" },
+            timeoutMs: TIMEOUT,
+          });
+          expect(setRes.code, setRes.stderr).toBe(0);
 
           await session.sendText("Run on new team.");
           await session.waitForText(`Copy this repository to Vercel team ${fakeSecondTeam.name}, project fx-sandbox?`, TIMEOUT);
@@ -2284,7 +2646,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = (JSON.parse(raw) as { output_delta?: string }).output_delta ?? "";
+            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],
@@ -2347,7 +2709,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = (JSON.parse(raw) as { output_delta?: string }).output_delta ?? "";
+            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],
@@ -3787,7 +4149,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expectIsolatedRan(result.stderr, 1);
   }, TIMEOUT * 2);
 
-  test("AC-16: a core.fsmonitor in the repository's config never runs, in a remote run or an isolated one (V9, R4.4)", async () => {
+  test("AC-16: a core.fsmonitor in the repository's config never runs, in a remote run or an isolated one (V9, RULES S2)", async () => {
     const repo = makeRepo("fsmonitor");
     git(repo, ["init", "-q"]);
     const marker = join(runRoot, "fsmonitor-marker");
@@ -4200,13 +4562,15 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
 
   test("a pending name whose folder became a link in the sandbox brings back nothing from outside the repository (V9)", async () => {
     const repo = makeRepo("pending-link");
+    const linkTarget = join(runRoot, "pending-link-target");
+    const quotedTarget = shellQuote(linkTarget);
     try {
       expect((await runRemote(repo, "mkdir -p d && for i in $(seq 1 2100); do : > d/f$i; done")).code).toBe(0);
       const manifest = JSON.parse(readFileSync(join(stateOf(repo), "manifest.json"), "utf8")) as { pending_back: string[] };
       expect(manifest.pending_back.length).toBeGreaterThan(0);
       const second = await runRemote(
         repo,
-        "rm -rf d && mkdir -p /tmp/fx-link-target && for i in $(seq 1 2100); do echo leak > /tmp/fx-link-target/f$i; done && ln -s /tmp/fx-link-target d",
+        `rm -rf d && mkdir -p ${quotedTarget} && for i in $(seq 1 2100); do echo leak > ${quotedTarget}/f$i; done && ln -s ${quotedTarget} d`,
       );
       expect(second.code).toBe(0);
       // The link `d` is itself a walked entry that is not a regular file, so it counts once more.
@@ -4219,7 +4583,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       }
     } finally {
       discardRepo(repo);
-      rmSync("/tmp/fx-link-target", { recursive: true, force: true });
+      rmSync(linkTarget, { recursive: true, force: true });
     }
   }, TIMEOUT * 4);
 
@@ -4348,7 +4712,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a placed background run that times out gives N7 once, in the notice of the call that reports its end", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
         (body: string) =>
@@ -4370,7 +4734,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a force stop of a placed background run gives N6 once, and a second force stop gives none", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         (body: string) =>
@@ -4387,10 +4751,10 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a local background run gets neither N7 nor N6: its own timeout and force stop print no host line", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
-        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-4", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         fakeGatewayFinalText("done\n"),

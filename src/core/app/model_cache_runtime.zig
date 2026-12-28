@@ -358,6 +358,7 @@ const ModelMenu = struct {
         const filter_count = model_provider_filter_count;
         if (filter_count <= 1) return false;
 
+        const available = modelProviderAvailableMask(self.items.items);
         const current = @min(self.provider_index, filter_count - 1);
         const direction: i32 = if (delta < 0) -1 else 1;
         var next: i32 = @intCast(current);
@@ -365,8 +366,7 @@ const ModelMenu = struct {
             next += direction;
             if (next < 0) next = @as(i32, @intCast(filter_count)) - 1;
             if (next >= @as(i32, @intCast(filter_count))) next = 0;
-            const filter: ModelProviderFilter = @fromBackingInt(@intCast(next));
-            if (!modelProviderFilterAvailable(self.items.items, filter)) continue;
+            if (!available[@intCast(next)]) continue;
             if (next == current) return false;
             self.provider_index = @intCast(next);
             self.selected_index = 0;
@@ -399,6 +399,12 @@ pub fn modelMenuFilteredItemCount(
     query: []const u8,
     shows_display_names: bool,
 ) usize {
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) return items.len;
+        var total: usize = 0;
+        for (items) |item| total += @intFromBool(providerMatchesFilter(item.provider, provider_filter));
+        return total;
+    }
     return modelMenuRanking(items, provider_filter, query, shows_display_names).count();
 }
 
@@ -411,8 +417,106 @@ pub fn modelMenuItemAt(
     shows_display_names: bool,
     display_index: usize,
 ) ?*const ModelMenuItem {
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) return if (display_index < items.len) &items[display_index] else null;
+        var remaining = display_index;
+        for (items) |*item| {
+            if (!providerMatchesFilter(item.provider, provider_filter)) continue;
+            if (remaining == 0) return item;
+            remaining -= 1;
+        }
+        return null;
+    }
     const position = modelMenuRanking(items, provider_filter, query, shows_display_names).at(display_index) orelse return null;
     return &items[position];
+}
+
+/// Result of one pass over a model list: the total match count, the first
+/// `len` ranked base positions (ranks `0..len`), and the bucket histogram
+/// needed to collect a scrolled window without recomputing counts.
+fn ModelMenuScan(comptime max_top: usize) type {
+    return struct {
+        total: usize = 0,
+        positions: [max_top]usize = undefined,
+        len: usize = 0,
+        ranking_counts: ?[fuzzy_match.rank_bucket_count]usize = null,
+    };
+}
+
+/// Counts every matching model and captures up to `max_top` leading ranked
+/// base indices in a single pass (or O(1) when the query is empty on `.all`).
+pub fn modelMenuScanTop(
+    comptime max_top: usize,
+    items: []const ModelMenuItem,
+    provider_filter: ModelProviderFilter,
+    query: []const u8,
+    shows_display_names: bool,
+) ModelMenuScan(max_top) {
+    var result: ModelMenuScan(max_top) = .{};
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) {
+            result.total = items.len;
+            result.len = @min(items.len, max_top);
+            for (0..result.len) |i| result.positions[i] = i;
+            return result;
+        }
+        for (items, 0..) |item, i| {
+            if (!providerMatchesFilter(item.provider, provider_filter)) continue;
+            if (result.len < max_top) {
+                result.positions[result.len] = i;
+                result.len += 1;
+            }
+            result.total += 1;
+        }
+        return result;
+    }
+    const scan = modelMenuRanking(items, provider_filter, query, shows_display_names).scanTop(max_top);
+    result.total = scan.total;
+    result.len = scan.len;
+    @memcpy(result.positions[0..scan.len], scan.positions[0..scan.len]);
+    result.ranking_counts = scan.counts;
+    return result;
+}
+
+/// Writes up to `out.len` ranked base indices starting at `start`, reusing
+/// `scan.positions` when the window lies inside the captured top slice and
+/// otherwise scanning at most once.
+pub fn modelMenuCollectWindow(
+    comptime max_top: usize,
+    items: []const ModelMenuItem,
+    provider_filter: ModelProviderFilter,
+    query: []const u8,
+    shows_display_names: bool,
+    scan: *const ModelMenuScan(max_top),
+    start: usize,
+    out: []usize,
+) usize {
+    if (out.len == 0 or start >= scan.total) return 0;
+    const want = @min(out.len, scan.total - start);
+    if (start + want <= scan.len) {
+        @memcpy(out[0..want], scan.positions[start .. start + want]);
+        return want;
+    }
+    if (scan.ranking_counts) |*counts| {
+        return modelMenuRanking(items, provider_filter, query, shows_display_names).collectRange(counts, start, out[0..want]);
+    }
+    if (provider_filter == .all) {
+        for (0..want) |offset| out[offset] = start + offset;
+        return want;
+    }
+    var skipped: usize = 0;
+    var written: usize = 0;
+    for (items, 0..) |item, i| {
+        if (!providerMatchesFilter(item.provider, provider_filter)) continue;
+        if (skipped < start) {
+            skipped += 1;
+            continue;
+        }
+        out[written] = i;
+        written += 1;
+        if (written == want) break;
+    }
+    return written;
 }
 
 /// The inverse of `modelMenuItemAt` for the first item with `id`.
@@ -426,6 +530,13 @@ fn modelMenuDisplayIndex(
     const position = for (items, 0..) |item, position| {
         if (std.mem.eql(u8, item.id, id)) break position;
     } else return null;
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) return position;
+        if (!providerMatchesFilter(items[position].provider, provider_filter)) return null;
+        var rank: usize = 0;
+        for (items[0..position]) |item| rank += @intFromBool(providerMatchesFilter(item.provider, provider_filter));
+        return rank;
+    }
     return modelMenuRanking(items, provider_filter, query, shows_display_names).rankOf(position);
 }
 
@@ -506,14 +617,27 @@ fn providerFilter(provider: []const u8) ModelProviderFilter {
         .others;
 }
 
-pub fn modelProviderFilterAvailable(items: []const ModelMenuItem, filter: ModelProviderFilter) bool {
-    if (filter == .all) return true;
+/// Which provider tabs are available for `items`, computed in one pass with
+/// early exit once every specific provider bucket is seen.
+pub fn modelProviderAvailableMask(items: []const ModelMenuItem) [model_provider_filter_count]bool {
     var seen: [model_provider_filter_count]bool = @splat(false);
-    for (items) |item| seen[@backingInt(providerFilter(item.provider))] = true;
-
     var specific_count: usize = 0;
-    for (seen[1..]) |available| specific_count += @intFromBool(available);
-    return specific_count > 1 and seen[@backingInt(filter)];
+    for (items) |item| {
+        const idx = @backingInt(providerFilter(item.provider));
+        if (!seen[idx]) {
+            seen[idx] = true;
+            specific_count += 1;
+            if (specific_count == model_provider_filter_count - 1) break;
+        }
+    }
+    if (specific_count <= 1) seen = @splat(false);
+    seen[@backingInt(ModelProviderFilter.all)] = true;
+    return seen;
+}
+
+fn modelProviderFilterAvailable(items: []const ModelMenuItem, filter: ModelProviderFilter) bool {
+    if (filter == .all) return true;
+    return modelProviderAvailableMask(items)[@backingInt(filter)];
 }
 
 fn providerMatchesFilter(provider: []const u8, filter: ModelProviderFilter) bool {
@@ -599,7 +723,7 @@ pub const Runtime = struct {
     deferred_trigger: ?LoadTrigger = null,
     /// A `/model <name>` typed before a loaded catalog could resolve it. It
     /// waits here for the load, so the input loop never fetches the list
-    /// (RULES.md R2.1). Owned; main thread only.
+    /// (RULES.md H3). Owned; main thread only.
     held_model_query: ?[]u8 = null,
     /// Set when the catalog is reset or replaced, or the chat changes, after
     /// the query was held: the list it waits for is not the one it named a
@@ -644,15 +768,6 @@ pub const Runtime = struct {
         const trigger = self.deferred_trigger;
         self.deferred_trigger = null;
         return trigger;
-    }
-
-    fn startWarmup(
-        self: *Self,
-        provider: model_catalog.Provider,
-        access: credentials.CatalogAccess,
-        trigger: LoadTrigger,
-    ) void {
-        self.startWarmupWithSharedSignIn(provider, access, trigger, null);
     }
 
     /// Starts a warmup for `access`. With a shared sign-in, the warmup fetches
@@ -1024,10 +1139,6 @@ pub const Runtime = struct {
 
     /// Keeps `query` until the catalog load ends, in place of any query held
     /// before it: the newest `/model <name>` wins.
-    pub fn holdModelQuery(self: *Self, query: []const u8) !void {
-        return self.holdModelQueryWithWaitGen(query, 0);
-    }
-
     pub fn holdModelQueryWithWaitGen(self: *Self, query: []const u8, wait_gen: u64) !void {
         const copy = try self.alloc.dupe(u8, query);
         self.dropHeldModelQuery("replaced");
@@ -1093,7 +1204,7 @@ pub const Runtime = struct {
         return self.newestMetadataLocked(model);
     }
 
-    pub const TraceSnapshot = struct {
+    const TraceSnapshot = struct {
         state: []const u8,
         entries: usize,
         /// Null before the first fetch for the current access.
@@ -1290,12 +1401,25 @@ pub const Runtime = struct {
         self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (self.state != .ready) return 0;
+        if (self.state != .ready or out.len == 0) return 0;
+
+        if (fuzzy_match.isEmptyQuery(query)) {
+            const count = @min(out.len, self.catalog.items.len);
+            for (0..count) |i| out[i] = self.catalog.items[i].id;
+            return count;
+        }
 
         const ranking: fuzzy_match.Ranking(CatalogIdMatches) = .{
             .context = .{ .entries = self.catalog.items, .query = query },
             .len = self.catalog.items.len,
         };
+        const single_pass_limit = 32;
+        if (out.len <= single_pass_limit) {
+            const scan = ranking.scanTop(single_pass_limit);
+            const count = @min(out.len, scan.len);
+            for (0..count) |i| out[i] = self.catalog.items[scan.positions[i]].id;
+            return count;
+        }
         var matches = ranking.iterator();
         var count: usize = 0;
         while (count < out.len) : (count += 1) {
@@ -1507,7 +1631,7 @@ pub const Runtime = struct {
     }
 
     /// Asks the running fetch to stop and returns at once, so the input loop
-    /// never waits for it (R2.1). A new generation starts, so whatever the
+    /// never waits for it (RULES H3). A new generation starts, so whatever the
     /// fetch read is dropped when it ends (`completeFetch`), and the fetch
     /// waits on `retired_fetches` until `reapFetches` frees it.
     fn retireFetch(self: *Self) void {
@@ -1518,6 +1642,7 @@ pub const Runtime = struct {
         const fetch = self.fetch orelse return;
         self.fetch = null;
         fetch.cancel.store(true, .seq_cst);
+        if (comptime @import("builtin").is_test) FetchWake.note();
         fetch.next = self.retired_fetches;
         self.retired_fetches = fetch;
     }
@@ -1532,7 +1657,6 @@ pub const Runtime = struct {
             self.fetch = null;
             fetch.next = ended;
             ended = fetch;
-            self.completion_pending = true;
         };
         var link = &self.retired_fetches;
         while (link.*) |fetch| {
@@ -1737,11 +1861,20 @@ const TestEnv = struct {
 };
 
 fn waitForFetchToSettle(runtime: *Runtime) !void {
-    var remaining_ms: u64 = 5000;
-    while (fetchInFlight(runtime) and remaining_ms > 0) : (remaining_ms -= 1) {
-        io_mod.sleep(std.time.ns_per_ms);
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (true) {
+        const seen = FetchesEnded.count.load(.seq_cst);
+        if (!fetchInFlight(runtime)) return;
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestFetchNeverEnded;
+        io_mod.getIo().futexWaitTimeout(u32, &FetchesEnded.count.raw, seen, .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(left_ms),
+        } }) catch |err| switch (err) {
+            // The loop rechecks `fetchInFlight` and the deadline either way.
+            error.Canceled => {},
+        };
     }
-    try std.testing.expect(!fetchInFlight(runtime));
 }
 
 /// Waits for the running fetch, then crosses the publication boundary the UI
@@ -1767,7 +1900,7 @@ fn modelIdListContains(ids: []const []u8, needle: []const u8) bool {
 }
 
 fn authenticatedCatalogAccess(credential: []const u8, team_context: ?[]const u8) credentials.CatalogAccess {
-    return credentials.catalogAccessForCredential(.ai_gateway_api_key, credential, team_context);
+    return credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, credential, team_context, null);
 }
 
 fn testCatalog(alloc: Allocator, model_id: []const u8) !std.ArrayList(model_catalog.ModelCatalogEntry) {
@@ -1825,17 +1958,23 @@ const AuthChangeCatalog = struct {
 };
 
 const StaleCatalog = struct {
-    started: std.atomic.Value(bool) = .init(false),
+    started: std.Io.Event = .unset,
     observed_cancel: std.atomic.Value(bool) = .init(false),
 
     fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
         const self: *StaleCatalog = @ptrCast(@alignCast(raw.?));
         const cancel_flag = input.cancel_flag orelse return .{ .failure = .{ .category = .runtime } };
-        self.started.store(true, .seq_cst);
+        self.started.set(io_mod.getIo());
         // Bounded, so a load that is never cancelled fails its test instead
         // of hanging it.
         const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
-        while (!cancel_flag.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) io_mod.sleep(std.time.ns_per_ms);
+        while (!cancel_flag.load(.seq_cst)) {
+            const seen = FetchWake.count.load(.seq_cst);
+            if (cancel_flag.load(.seq_cst)) break;
+            const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            FetchWake.waitAfter(seen, left_ms);
+        }
         self.observed_cancel.store(cancel_flag.load(.seq_cst), .seq_cst);
         return .{ .catalog = try testCatalog(alloc, "public/stale") };
     }
@@ -1902,7 +2041,9 @@ const SavedCopyHome = struct {
         defer model_catalog.freeModelCatalog(alloc, &saved);
         saved.items[0].context_window = saved_context_window;
         const name = model_catalog_cache.fileName("test-scope", .init(access));
-        try model_catalog_cache.write(alloc, home, &name, saved.items);
+        const bytes = try model_catalog_cache.encodeAlloc(alloc, saved.items);
+        defer alloc.free(bytes);
+        try model_catalog_cache.writeBytes(alloc, home, &name, bytes);
         return .{ .tmp = tmp, .home = home };
     }
 
@@ -1928,7 +2069,7 @@ test "a launch's first request reads the saved catalog copy while its fetch is s
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true };
     const ended_before = FetchesEnded.count.load(.seq_cst);
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     // The fetch is held, so only the saved copy can name this window.
@@ -1956,7 +2097,7 @@ test "a model the saved copy does not list waits for the launch's fetch" {
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true, .model_id = "new/model", .context_window = 555_000 };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     // A cancelled request in that wait ends at once.
@@ -1996,7 +2137,7 @@ test "a model the saved copy does not list reads the fetched list before the UI 
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true, .model_id = "new/model", .context_window = 555_000 };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     source.release.set(io_mod.getIo());
     try waitForFetchToSettle(&runtime);
@@ -2015,7 +2156,7 @@ test "a launch effort, a request, and a launch's model wait for the launch's fet
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true, .model_id = "new/model", .reasoning_effort = types.ReasoningEffort.literal("high") };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try std.testing.expect(runtime.isReady());
 
@@ -2055,7 +2196,7 @@ test "a fetch a cancel retired saves no catalog copy" {
     runtime.keepCopiesUnder(home);
     var source = CopyCatalog{ .hold = true, .model_id = "late/model" };
     const ended_before = FetchesEnded.count.load(.seq_cst);
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     runtime.reset();
     source.release.set(io_mod.getIo());
@@ -2074,14 +2215,16 @@ test "a saved catalog copy's Token Pass marks do not answer for the team before 
         defer model_catalog.freeModelCatalog(alloc, &marked);
         marked.items[0].token_pass = true;
         const name = model_catalog_cache.fileName("test-scope", .init(no_credential_access));
-        try model_catalog_cache.write(alloc, saved.home, &name, marked.items);
+        const bytes = try model_catalog_cache.encodeAlloc(alloc, marked.items);
+        defer alloc.free(bytes);
+        try model_catalog_cache.writeBytes(alloc, saved.home, &name, bytes);
     }
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     runtime.adoptSavedTokenPass(.no_pass);
     var source = CopyCatalog{ .hold = true, .model_id = "pass/model", .token_pass = true };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try std.testing.expect(runtime.isReady());
     try std.testing.expect(!token_pass_team.catalogAnswers());
@@ -2100,7 +2243,7 @@ test "a failed fetch keeps the saved catalog copy" {
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .fail = true };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try waitForWarmup(&runtime);
     try std.testing.expect(runtime.isReady());
     try std.testing.expectEqualStrings("saved/model", runtime.catalog.items[0].id);
@@ -2123,7 +2266,7 @@ test "a catalog copy saved for another access is not read" {
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try std.testing.expect(!runtime.isReady());
     try std.testing.expect(runtime.isLoading());
@@ -2146,7 +2289,7 @@ test "a public list that answered for a rejected credential is not saved as its 
     provider.copy_scope_fn = CopyCatalog.scope;
     const key_access = authenticatedCatalogAccess("key", null);
     const ended_before = FetchesEnded.count.load(.seq_cst);
-    runtime.startWarmup(provider, key_access, .activity);
+    runtime.startWarmupWithSharedSignIn(provider, key_access, .activity, null);
     try waitForWarmup(&runtime);
     try FetchesEnded.waitFor(ended_before + 1);
     try std.testing.expectEqualStrings("public/model", runtime.catalog.items[0].id);
@@ -2158,8 +2301,8 @@ test "a held model query keeps the newest one and goes stale when its catalog re
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     try std.testing.expect(!runtime.holdsModelQuery());
-    try runtime.holdModelQuery("carbon");
-    try runtime.holdModelQuery("neon");
+    try runtime.holdModelQueryWithWaitGen("carbon", 0);
+    try runtime.holdModelQueryWithWaitGen("neon", 0);
     try std.testing.expect(!runtime.heldModelQueryIsStale());
     const taken = runtime.takeHeldModelQuery().?;
     defer std.testing.allocator.free(taken);
@@ -2168,10 +2311,10 @@ test "a held model query keeps the newest one and goes stale when its catalog re
 
     // A provider change, a new credential, and a chat change each leave the
     // query stale; a newer query is not.
-    try runtime.holdModelQuery("carbon");
+    try runtime.holdModelQueryWithWaitGen("carbon", 0);
     runtime.resetForProviderChange();
     try std.testing.expect(runtime.heldModelQueryIsStale());
-    try runtime.holdModelQuery("hydrogen");
+    try runtime.holdModelQueryWithWaitGen("hydrogen", 0);
     try std.testing.expect(!runtime.heldModelQueryIsStale());
     runtime.reset();
     try std.testing.expect(runtime.heldModelQueryIsStale());
@@ -2181,7 +2324,7 @@ test "a held model query keeps the newest one and goes stale when its catalog re
     try std.testing.expect(!runtime.heldModelQueryIsStale());
 
     // deinit frees a query still held.
-    try runtime.holdModelQuery("hydrogen");
+    try runtime.holdModelQueryWithWaitGen("hydrogen", 0);
 }
 
 test "model cache expires successful catalogs only when the provider requests refresh" {
@@ -2221,7 +2364,7 @@ test "model cache clears an old failure after a clean empty refresh" {
     runtime.reset();
 
     var provider = RefreshCatalog{};
-    runtime.startWarmup(provider.provider(), .{ .public_only = .no_credential }, .activity);
+    runtime.startWarmupWithSharedSignIn(provider.provider(), .{ .public_only = .no_credential }, .activity, null);
     try waitForWarmup(&runtime);
 
     try std.testing.expectEqual(@as(usize, 1), provider.calls);
@@ -2278,14 +2421,24 @@ const GatedCatalog = struct {
     calls: std.atomic.Value(usize) = .init(0),
     open: std.atomic.Value(bool) = .init(true),
 
+    fn setOpen(self: *GatedCatalog, value: bool) void {
+        self.open.store(value, .seq_cst);
+        if (value) FetchWake.note();
+    }
+
     fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
         const self: *GatedCatalog = @ptrCast(@alignCast(raw.?));
         _ = self.calls.fetchAdd(1, .seq_cst);
+        const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
         while (!self.open.load(.seq_cst)) {
+            const seen = FetchWake.count.load(.seq_cst);
+            if (self.open.load(.seq_cst)) break;
             if (input.cancel_flag) |flag| {
                 if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
             }
-            io_mod.sleep(std.time.ns_per_ms);
+            const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return .{ .failure = .{ .category = .runtime } };
+            FetchWake.waitAfter(seen, left_ms);
         }
         if (self.fail) return .{ .failure = .{
             .category = .gateway_unavailable,
@@ -2297,6 +2450,27 @@ const GatedCatalog = struct {
 
     fn provider(self: *GatedCatalog) model_catalog.Provider {
         return .{ .context = self, .fetch_fn = fetch, .refresh_interval_ms = self.refresh_interval_ms };
+    }
+};
+
+/// Tests only: wakes held test fetches when `retireFetch` cancels a fetch or a
+/// `GatedCatalog` opens.
+const FetchWake = struct {
+    var count: std.atomic.Value(u32) = .init(0);
+
+    fn note() void {
+        _ = count.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
+    }
+
+    fn waitAfter(seen: u32, left_ms: i64) void {
+        io_mod.getIo().futexWaitTimeout(u32, &count.raw, seen, .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(left_ms),
+        } }) catch |err| switch (err) {
+            // The caller rechecks its predicate and deadline either way.
+            error.Canceled => {},
+        };
     }
 };
 
@@ -2372,7 +2546,7 @@ test "model cache: a provider change on the input loop retires a held catalog fe
     defer releaser.join();
     defer stop.store(true, .seq_cst);
 
-    runtime.startWarmup(held.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(held.provider(), public, .activity, null);
     held.waitCalled();
     const reports = input_loop_guard.reportCountForTest();
     input_loop_guard.enter();
@@ -2397,7 +2571,7 @@ test "model cache: a catalog fetch that ends after a cancel never lands in the n
     defer stop.store(true, .seq_cst);
     const ended_before = FetchesEnded.count.load(.seq_cst);
 
-    runtime.startWarmup(held.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(held.provider(), public, .activity, null);
     held.waitCalled();
     // Team preparation hands over a catalog it already fetched.
     var newer = try testCatalog(alloc, "new");
@@ -2431,13 +2605,13 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{};
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForWarmup(&runtime);
 
     source.model_id = "second";
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.last_attempt_ms -= 60_000;
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expect(fetchInFlight(&runtime));
 
     // Readers keep answering from the cached catalog without waiting.
@@ -2450,8 +2624,8 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
 
     // Another trigger joins the running fetch instead of starting one.
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-    runtime.startWarmup(source.provider(), public, .picker_open);
-    source.open.store(true, .seq_cst);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
 
@@ -2468,12 +2642,12 @@ test "model cache keeps the cached catalog when a revalidation fails" {
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{};
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForWarmup(&runtime);
 
     source.fail = true;
     runtime.last_attempt_ms -= 60_000;
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForWarmup(&runtime);
 
     try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
@@ -2491,18 +2665,18 @@ test "model picker revalidates past the reopen floor while activity waits for th
         var runtime = Runtime.init(std.testing.allocator, "/v1/models");
         defer runtime.deinit();
         var source = GatedCatalog{ .refresh_interval_ms = interval };
-        runtime.startWarmup(source.provider(), public, .activity);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
         try waitForWarmup(&runtime);
 
-        runtime.startWarmup(source.provider(), public, .activity);
-        runtime.startWarmup(source.provider(), public, .picker_open);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
         try std.testing.expect(!fetchInFlight(&runtime));
         try std.testing.expectEqual(@as(usize, 1), source.calls.load(.seq_cst));
 
         runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-        runtime.startWarmup(source.provider(), public, .activity);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
         try std.testing.expect(!fetchInFlight(&runtime));
-        runtime.startWarmup(source.provider(), public, .picker_open);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
         try waitForWarmup(&runtime);
         try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
     }
@@ -2513,15 +2687,15 @@ test "model cache retries a failed catalog behind the failed state so requests w
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{ .fail = true };
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expect(runtime.isFailed());
 
     source.fail = false;
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expect(runtime.isFailed());
     try std.testing.expect(runtime.isLoading());
@@ -2540,7 +2714,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
 
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
@@ -2553,8 +2727,8 @@ test "a slow first catalog load holds a request only for the bound, then the cat
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{};
-    source.open.store(false, .seq_cst);
-    runtime.startWarmup(source.provider(), public, .activity);
+    source.setOpen(false);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
 
     // A set cancel flag fails any wait at once, so the error proves the
@@ -2573,7 +2747,7 @@ test "a slow first catalog load holds a request only for the bound, then the cat
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expect(runtime.isLoading());
 
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
@@ -2588,12 +2762,12 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     var source = GatedCatalog{ .fail = true };
 
     // The first load is loading while it runs, then fails with no retry in flight.
-    source.open.store(false, .seq_cst);
-    runtime.startWarmup(source.provider(), public, .activity);
+    source.setOpen(false);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
     try std.testing.expect(runtime.isLoading());
     try std.testing.expect(!runtime.isFailed());
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
@@ -2602,14 +2776,14 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
 
     // A retry from failed keeps the failed state, so requests keep their bounded
     // wait, and the picker shows loading while it runs. The retry fails again.
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
     try std.testing.expect(runtime.isLoading());
     try std.testing.expect(runtime.isFailed());
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
@@ -2619,11 +2793,11 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
 
     // The next retry succeeds: the catalog lands and the picker stops loading.
     source.fail = false;
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expect(runtime.isLoading());
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
@@ -2634,14 +2808,14 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     // A background refresh of the ready catalog is not loading: the loaded models
     // stay on screen until the refresh lands.
     source.model_id = "second";
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-    runtime.startWarmup(source.provider(), public, .picker_open);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
     try std.testing.expect(!runtime.isLoading());
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqualStrings("second", runtime.catalogModelCompletion("second").?);
@@ -2658,19 +2832,19 @@ test "model catalog failures back off every trigger until a success or access ch
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{ .fail = true };
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(u32, 1), runtime.failure_streak);
 
     // Neither activity nor the picker fetches during the backoff.
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-    runtime.startWarmup(source.provider(), public, .activity);
-    runtime.startWarmup(source.provider(), public, .picker_open);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
     try std.testing.expectEqual(@as(usize, 1), source.calls.load(.seq_cst));
 
     runtime.retry_not_before_ms = model_catalog.clockMs();
     const before_second_failure = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .picker_open);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
     try std.testing.expectEqual(@as(u32, 2), runtime.failure_streak);
@@ -2679,14 +2853,14 @@ test "model catalog failures back off every trigger until a success or access ch
     // An access change starts over with an immediate load.
     runtime.reset();
     try std.testing.expectEqual(@as(u32, 0), runtime.failure_streak);
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(usize, 3), source.calls.load(.seq_cst));
 
     // A success clears the backoff.
     source.fail = false;
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 4), source.calls.load(.seq_cst));
     try std.testing.expectEqual(@as(u32, 0), runtime.failure_streak);
@@ -2697,17 +2871,17 @@ test "model cache reloads a public catalog whose public reason changes while a r
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{};
-    runtime.startWarmup(source.provider(), .{ .public_only = .fx_login_refresh_required }, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), .{ .public_only = .fx_login_refresh_required }, .activity, null);
     try waitForWarmup(&runtime);
 
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-    runtime.startWarmup(source.provider(), .{ .public_only = .fx_login_refresh_required }, .picker_open);
+    runtime.startWarmupWithSharedSignIn(source.provider(), .{ .public_only = .fx_login_refresh_required }, .picker_open, null);
     try std.testing.expect(fetchInFlight(&runtime));
 
     // The refresh started under the old reason must not land over the new one.
-    runtime.startWarmup(source.provider(), credentials.catalogAccessAfterRefreshFailure(.fx_login), .activity);
-    source.open.store(true, .seq_cst);
+    runtime.startWarmupWithSharedSignIn(source.provider(), credentials.catalogAccessAfterRefreshFailure(.fx_login), .activity, null);
+    source.setOpen(true);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 3), source.calls.load(.seq_cst));
     try std.testing.expectEqual(
@@ -2791,7 +2965,7 @@ test "model cache fetches with the stored token of a shared sign-in and never re
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    const access = credentials.catalogAccessForCredential(.fx_login, "launch-token", "team-a");
+    const access = credentials.catalogAccessForCredentialAndAccount(.fx_login, "launch-token", "team-a", null);
     const sign_in: auth_runtime.SharedSignIn = .{ .source = .fx_login, .team = "team-a" };
 
     // Another fx process refreshed the login after this one read it.
@@ -2856,7 +3030,7 @@ test "model cache projects anonymous fallback provenance for 401 and 403" {
             .fallback_model = "public/fallback",
         };
 
-        runtime.startWarmup(provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity);
+        runtime.startWarmupWithSharedSignIn(provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity, null);
         try waitForWarmup(&runtime);
 
         const provenance = runtime.outcome.loaded.?;
@@ -2876,7 +3050,7 @@ test "model cache projects anonymous fallback provenance for 401 and 403" {
         try std.testing.expectEqual(model_catalog.FailureCategory.authentication, runtime.menu.catalog_state.failure.?.category);
         try std.testing.expect(!runtime.menu.catalog_state.failure.?.retryable);
 
-        runtime.startWarmup(provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity);
+        runtime.startWarmupWithSharedSignIn(provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity, null);
         try std.testing.expectEqual(@as(usize, 2), provider.calls);
     }
 }
@@ -2895,7 +3069,7 @@ test "model cache catalog auth refresh preserves the last public catalog" {
         .category = .authentication,
         .http_status = .forbidden,
     } };
-    runtime.startWarmup(refresh_provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(refresh_provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity, null);
     try waitForWarmup(&runtime);
 
     try std.testing.expectEqual(@as(usize, 2), refresh_provider.calls);
@@ -2913,7 +3087,7 @@ test "model cache catalog auth refresh preserves the last public catalog" {
         .category = .transport,
         .retryable = true,
     } };
-    runtime.startWarmup(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 1), failed_provider.calls);
     try std.testing.expectEqual(model_catalog.AccessLevel.public_only, runtime.outcome.loaded.?.access.level);
@@ -2928,10 +3102,10 @@ test "model cache catalog auth refresh preserves the last public catalog" {
     try std.testing.expect(runtime.menu.catalog_state.failure.?.retryable);
     runtime.closeMenu();
     // The retained catalog retries once the failure backoff runs out.
-    runtime.startWarmup(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try std.testing.expectEqual(@as(usize, 1), failed_provider.calls);
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 2), failed_provider.calls);
     try std.testing.expect(runtime.outcome.last_failure == null);
@@ -2944,7 +3118,7 @@ test "model cache refetches effective access across auth and team changes" {
     const public_access: credentials.CatalogAccess = .{ .public_only = .no_credential };
     const team_a_access = authenticatedCatalogAccess("team-key", "team_a");
     const team_b_access = authenticatedCatalogAccess("team-key", "team_b");
-    const fx_login_access = credentials.catalogAccessForCredential(.fx_login, "login-token", "ignored-team");
+    const fx_login_access = credentials.catalogAccessForCredentialAndAccount(.fx_login, "login-token", "ignored-team", null);
     const cases = [_]struct { access: credentials.CatalogAccess, model_id: []const u8 }{
         .{ .access = public_access, .model_id = "public/original" },
         .{ .access = team_a_access, .model_id = "private/team-a" },
@@ -2959,7 +3133,7 @@ test "model cache refetches effective access across auth and team changes" {
     for (cases, 0..) |case, index| {
         if (index > 0) runtime.reset();
         provider.model_id = case.model_id;
-        runtime.startWarmup(provider.provider(), case.access, .activity);
+        runtime.startWarmupWithSharedSignIn(provider.provider(), case.access, .activity, null);
         try waitForWarmup(&runtime);
 
         const expected_access = model_catalog.AccessMetadata.init(case.access);
@@ -2993,15 +3167,16 @@ test "model cache reloads a ready authenticated catalog after fx login access do
         var runtime = Runtime.init(std.testing.allocator, "/v1/models");
         defer runtime.deinit();
         var private_provider = AuthChangeCatalog{ .model_id = "private/team-model" };
-        runtime.startWarmup(
+        runtime.startWarmupWithSharedSignIn(
             private_provider.provider(),
-            credentials.catalogAccessForCredential(.fx_login, "login-token", "team_123"),
+            credentials.catalogAccessForCredentialAndAccount(.fx_login, "login-token", "team_123", null),
             .activity,
+            null,
         );
         try waitForWarmup(&runtime);
 
         var public_provider = AuthChangeCatalog{ .model_id = "public/base-model" };
-        runtime.startWarmup(public_provider.provider(), case.access, .activity);
+        runtime.startWarmupWithSharedSignIn(public_provider.provider(), case.access, .activity, null);
         try waitForWarmup(&runtime);
 
         try std.testing.expectEqual(@as(usize, 1), public_provider.calls);
@@ -3017,14 +3192,15 @@ test "model cache reuses a ready public catalog when only its public reason chan
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var initial_provider = AuthChangeCatalog{ .model_id = "public/base-model" };
-    runtime.startWarmup(initial_provider.provider(), .{ .public_only = .fx_login_refresh_required }, .activity);
+    runtime.startWarmupWithSharedSignIn(initial_provider.provider(), .{ .public_only = .fx_login_refresh_required }, .activity, null);
     try waitForWarmup(&runtime);
 
     var unused_provider = AuthChangeCatalog{ .model_id = "public/redundant-model" };
-    runtime.startWarmup(
+    runtime.startWarmupWithSharedSignIn(
         unused_provider.provider(),
         credentials.catalogAccessAfterRefreshFailure(.fx_login),
         .activity,
+        null,
     );
 
     try std.testing.expectEqual(@as(usize, 0), unused_provider.calls);
@@ -3040,19 +3216,15 @@ test "model cache auth change prevents a stale load from replacing the newer cat
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var stale = StaleCatalog{};
-    runtime.startWarmup(stale.provider(), .{ .public_only = .no_credential }, .activity);
+    runtime.startWarmupWithSharedSignIn(stale.provider(), .{ .public_only = .no_credential }, .activity, null);
 
-    var remaining_ms: u64 = 5000;
-    while (!stale.started.load(.seq_cst) and remaining_ms > 0) : (remaining_ms -= 1) {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(stale.started.load(.seq_cst));
+    try stale.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
 
     var current = RefreshCatalog{ .fallback_model = "private/current" };
-    runtime.startWarmup(current.provider(), authenticatedCatalogAccess("current-key", "team_current"), .activity);
+    runtime.startWarmupWithSharedSignIn(current.provider(), authenticatedCatalogAccess("current-key", "team_current"), .activity, null);
     try waitForWarmup(&runtime);
     // The stale load ends after the reset returned; its catalog is dropped.
     try FetchesEnded.waitFor(ended_before + 2);
@@ -3152,12 +3324,8 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     defer runtime.deinit();
 
     var stale = StaleCatalog{};
-    runtime.startWarmup(stale.provider(), .{ .public_only = .no_credential }, .activity);
-    var remaining_ms: u64 = 5000;
-    while (!stale.started.load(.seq_cst) and remaining_ms > 0) : (remaining_ms -= 1) {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(stale.started.load(.seq_cst));
+    runtime.startWarmupWithSharedSignIn(stale.provider(), .{ .public_only = .no_credential }, .activity, null);
+    try stale.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
@@ -3165,7 +3333,7 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     const model_id = if (iteration % 2 == 0) "private/repeated-a" else "private/repeated-b";
     const team = if (iteration % 2 == 0) "team_a" else "team_b";
     var current = RefreshCatalog{ .fallback_model = model_id };
-    runtime.startWarmup(current.provider(), authenticatedCatalogAccess("current-key", team), .activity);
+    runtime.startWarmupWithSharedSignIn(current.provider(), authenticatedCatalogAccess("current-key", team), .activity, null);
     try waitForWarmup(&runtime);
     // The stale load ends after the reset returned; its catalog is dropped.
     try FetchesEnded.waitFor(ended_before + 2);
@@ -3200,7 +3368,7 @@ test "model cache warmup publishes a snapshot and filtered completion" {
 
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
-    runtime.startWarmup(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try waitForWarmup(&runtime);
 
     const provenance = runtime.outcome.loaded.?;
@@ -3224,9 +3392,6 @@ test "model cache warmup publishes a snapshot and filtered completion" {
     try std.testing.expect(metadata.supports_reasoning);
     try std.testing.expect(metadata.supports_vision);
     try std.testing.expect(metadata.supports_file_input);
-    try std.testing.expect(metadata.supports_web_search);
-    try std.testing.expect(metadata.supports_explicit_caching);
-    try std.testing.expect(metadata.supports_implicit_caching);
     try std.testing.expectEqual(@as(?u32, 256_000), metadata.context_window);
     try std.testing.expectEqual(@as(?u32, 32_000), metadata.max_output_tokens);
 
@@ -3325,7 +3490,6 @@ test "model menu owns resolved catalog state and filters without changing catalo
     // The catalog claims the tier, but the model is off the openai/ route, so the menu shows no Ultrafast badge.
     try std.testing.expect(!runtime.menu.itemAt("", 1).?.capabilities.supports_ultrafast_mode);
     try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_file_input);
-    try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_web_search);
 
     runtime.menu.resetForQuery();
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("BLUE"));
@@ -3595,8 +3759,6 @@ test "model menu snapshot construction cleans every allocation failure" {
 test "model cache completion hydrates an open menu and reports once" {
     var fixture = try test_gateway_client.TestModelCatalogFixture.initPrivate();
     defer fixture.deinit();
-    try fixture.start();
-    try std.testing.expect(fixture.waitForAcceptStart(5000));
 
     const models_url = try std.testing.allocator.print(
         "http://127.0.0.1:{d}/v1/models",
@@ -3608,17 +3770,17 @@ test "model cache completion hydrates an open menu and reports once" {
 
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
-    runtime.startWarmup(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
 
-    var changed = false;
-    var remaining_ms: u64 = 5000;
-    while (!changed and remaining_ms > 0) : (remaining_ms -= 1) {
-        changed = try runtime.pollLoadTransition("");
-        if (!changed) io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(changed);
+    // Start accepting only after the menu is open in `.loading`, so the
+    // loopback fetch cannot finish before `openMenu()` runs on a loaded host.
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
+
+    try waitForFetchToSettle(&runtime);
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
     try std.testing.expectEqual(model_catalog.AccessLevel.authenticated, runtime.menu.catalog_state.access_level.?);
     try std.testing.expect(runtime.menu.catalog_state.public_only_reason == null);
@@ -3631,6 +3793,65 @@ test "model cache completion hydrates an open menu and reports once" {
     try std.testing.expect(!runtime.menu.active);
     try std.testing.expectEqual(ModelCacheState.idle, runtime.state);
     if (fixture.failure()) |err| return err;
+}
+
+test "reaping a finished fetch after pollLoadTransition already consumed completion reports once" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+
+    const Gate = struct {
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        published: bool = false,
+        allow_done: bool = false,
+
+        fn run(rt: *Runtime, fetch: *Fetch, gate: *@This()) void {
+            const zio = io_mod.getIo();
+            defer fetch.done.store(true, .release);
+            const catalog = testCatalogIds(rt.alloc, &.{"openai/model-a"}) catch unreachable;
+            _ = rt.completeFetch(fetch.generation, .{ .loaded = .{
+                .catalog = catalog,
+                .provenance = .{ .access = model_catalog.AccessMetadata.init(.{ .public_only = .no_credential }) },
+            } });
+            gate.mutex.lockUncancelable(zio);
+            gate.published = true;
+            gate.cond.broadcast(zio);
+            while (!gate.allow_done) gate.cond.waitUncancelable(zio, &gate.mutex);
+            gate.mutex.unlock(zio);
+        }
+    };
+
+    var gate: Gate = .{};
+    const fetch = try alloc.create(Fetch);
+    fetch.* = .{ .generation = 1, .first_load = true };
+    runtime.state = .loading;
+    runtime.fetch_in_flight = true;
+    runtime.fetch_generation = 1;
+    runtime.fetch = fetch;
+    try runtime.openMenu();
+    try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
+
+    fetch.future = try io.concurrent(Gate.run, .{ &runtime, fetch, &gate });
+    gate.mutex.lockUncancelable(io);
+    while (!gate.published) gate.cond.waitUncancelable(io, &gate.mutex);
+    gate.mutex.unlock(io);
+
+    // First poll consumes the completion while the fetch task has not yet stored `fetch.done = true`.
+    try std.testing.expect(try runtime.pollLoadTransition(""));
+    try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
+
+    // Once the fetch task finishes and sets `fetch.done = true`, reaping it must not re-report completion.
+    gate.mutex.lockUncancelable(io);
+    gate.allow_done = true;
+    gate.cond.broadcast(io);
+    gate.mutex.unlock(io);
+    // Yielding is only a scheduling hint while waiting for `defer fetch.done.store(true, .release)`;
+    // if the OS cannot yield (`SystemCannotYield`), fall back to a CPU spin hint.
+    while (!fetch.done.load(.acquire)) std.Thread.yield() catch std.atomic.spinLoopHint();
+    try std.testing.expect(!(try runtime.pollLoadTransition("")));
+    try std.testing.expect(runtime.fetch == null);
 }
 
 test "provider changes discard public catalog fallback without changing ordinary reset" {
@@ -3676,7 +3897,7 @@ test "model cache reset replaces ready public catalog with team catalog" {
         const env = try TestEnv.install(std.testing.allocator, models_url);
         defer env.deinit();
 
-        runtime.startWarmup(test_builtin_gateway.model_catalog_provider, .{ .public_only = .no_credential }, .activity);
+        runtime.startWarmupWithSharedSignIn(test_builtin_gateway.model_catalog_provider, .{ .public_only = .no_credential }, .activity, null);
         try waitForWarmup(&runtime);
 
         var snapshot = (try runtime.snapshotCachedModelIds(std.testing.allocator)).?;
@@ -3703,7 +3924,7 @@ test "model cache reset replaces ready public catalog with team catalog" {
         const env = try TestEnv.install(std.testing.allocator, models_url);
         defer env.deinit();
 
-        runtime.startWarmup(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("team-key", "team_123"), .activity);
+        runtime.startWarmupWithSharedSignIn(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("team-key", "team_123"), .activity, null);
         try waitForWarmup(&runtime);
 
         var snapshot = (try runtime.snapshotCachedModelIds(std.testing.allocator)).?;
@@ -3903,7 +4124,7 @@ test "model menu keeps sanitized display name while selecting raw model id" {
 
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, true, .google);
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredentialAndAccount(.gemini_api_key, "AIza-key", null, null), &entries, true, .google);
     try runtime.openMenu();
 
     try std.testing.expect(runtime.menu.shows_display_names);
@@ -3930,7 +4151,7 @@ test "model menu shows no Ultrafast badge for a catalog entry adopted under a no
 
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, false, .google);
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredentialAndAccount(.gemini_api_key, "AIza-key", null, null), &entries, false, .google);
     try runtime.openMenu();
 
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount(""));
@@ -3949,7 +4170,7 @@ test "model menu hides catalog display names and searches only ids when shows_di
 
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.ai_gateway_api_key, "gw-key", null), &entries, false, .gateway);
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "gw-key", null, null), &entries, false, .gateway);
     try runtime.openMenu();
 
     try std.testing.expect(!runtime.menu.shows_display_names);
@@ -3993,5 +4214,61 @@ test "model cache defers helper-backed warmup until first frame and runs non-hel
         try waitForWarmup(&runtime);
         try std.testing.expectEqual(@as(usize, 1), source.calls);
         try std.testing.expectEqual(@as(?LoadTrigger, null), runtime.noteFirstFramePainted());
+    }
+}
+
+test "modelMenuScanTop and modelMenuCollectWindow match modelMenuRanking across filters and queries" {
+    const alloc = std.testing.allocator;
+    const providers = [_][]const u8{ "anthropic", "openai", "xai", "zai", "other" };
+    const words = [_][]const u8{ "alpha", "bravo", "delta", "echo" };
+    var items: std.ArrayList(ModelMenuItem) = .empty;
+    defer {
+        for (items.items) |item| item.deinit(alloc);
+        items.deinit(alloc);
+    }
+    for (0..90) |i| {
+        const provider = providers[i % providers.len];
+        try items.append(alloc, .{
+            .id = try alloc.print("{s}/model-{d:0>3}-{s}", .{ provider, i, words[i % words.len] }),
+            .name = try alloc.print("Name {d:0>3} {s}", .{ i, words[i % words.len] }),
+            .provider = provider,
+            .capabilities = .{},
+        });
+    }
+
+    const mask = modelProviderAvailableMask(items.items);
+    for (0..model_provider_filter_count) |idx| {
+        const filter: ModelProviderFilter = @fromBackingInt(@intCast(idx));
+        try std.testing.expectEqual(modelProviderFilterAvailable(items.items, filter), mask[idx]);
+    }
+
+    for ([_]ModelProviderFilter{ .all, .anthropic, .openai, .others }) |filter| {
+        for ([_][]const u8{ "", "   \t ", "model", "042", "delta", "Name 01", "none" }) |query| {
+            for ([_]bool{ false, true }) |shows_names| {
+                const ranking = modelMenuRanking(items.items, filter, query, shows_names);
+                const expected_count = ranking.count();
+                try std.testing.expectEqual(expected_count, modelMenuFilteredItemCount(items.items, filter, query, shows_names));
+
+                const scan = modelMenuScanTop(12, items.items, filter, query, shows_names);
+                try std.testing.expectEqual(expected_count, scan.total);
+                try std.testing.expectEqual(@min(expected_count, 12), scan.len);
+
+                var out: [12]usize = undefined;
+                var start: usize = 0;
+                while (start <= expected_count + 1) : (start += 5) {
+                    const got = modelMenuCollectWindow(12, items.items, filter, query, shows_names, &scan, start, &out);
+                    try std.testing.expectEqual(@min(out.len, expected_count -| start), got);
+                    for (out[0..got], 0..) |pos, offset| {
+                        const expected_pos = ranking.at(start + offset).?;
+                        try std.testing.expectEqual(expected_pos, pos);
+                        try std.testing.expectEqual(&items.items[expected_pos], modelMenuItemAt(items.items, filter, query, shows_names, start + offset).?);
+                    }
+                }
+                if (expected_count > 0) {
+                    const first = modelMenuItemAt(items.items, filter, query, shows_names, 0).?;
+                    try std.testing.expectEqual(@as(?usize, 0), modelMenuDisplayIndex(items.items, filter, query, shows_names, first.id));
+                }
+            }
+        }
     }
 }

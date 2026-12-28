@@ -300,7 +300,7 @@ fn ignoreEvent(_: *anyopaque, _: stream_provider.Event) void {}
 /// the endpoint, protocol, and auth its session is bound to, as credential
 /// preparation checks for the main agent (`credentials.resolveForProvider`).
 /// fx keeps sending to the connections it launched with, so an edit of the
-/// settings file or a mod update since then, or the connection's removal,
+/// settings file since then, or the connection's removal,
 /// sends nothing, and an id with no binding has none to keep
 /// (`tests/tla/talker/TalkerCustom.tla` BindingAtSend). fx's own providers
 /// have no binding to change.
@@ -340,8 +340,8 @@ pub const Sink = struct {
 
 /// The Talker attempts of one conversation, each its own task. Every method
 /// returns without waiting for a provider, so a host calls them from its
-/// input path (RULES.md R2.1). `destroy` cancels every attempt and waits for
-/// each task to end (R3.9).
+/// input path (RULES.md H3). `destroy` cancels every attempt and waits for
+/// each task to end (RULES D7).
 pub const Attempts = struct {
     alloc: Allocator,
     io: std.Io,

@@ -8,7 +8,7 @@
 //! time. The kinds and reasons are closed sets, and the reasons reuse the sets
 //! that already exist: `login_words.Reason.Kind` and the engine's
 //! `auth.client.Failure`. No text a server sent, no token, code, address, or
-//! header ever goes in (RULES.md R4.8): a reason is a fixed word.
+//! header ever goes in (RULES.md S3): a reason is a fixed word.
 //!
 //! The runtime writes the events (`Runtime.signInEnded`) and `/trace` reads
 //! them. A login has one end, the host's first: the engine's late failure after the host's
@@ -16,6 +16,7 @@
 //! `OneEndOneEvent` and `ProblemNamesTheEnd`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mcp = @import("../../mcp/mcp.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -100,7 +101,7 @@ pub const Log = struct {
     }
 
     /// The events the ring let go to make room.
-    pub fn dropped(log: *const Log) u64 {
+    fn dropped(log: *const Log) u64 {
         return log.total - log.stored;
     }
 
@@ -111,12 +112,6 @@ pub const Log = struct {
             event.* = log.events[(log.head + capacity - count + index) % capacity];
         }
         return count;
-    }
-
-    pub fn clear(log: *Log) void {
-        log.head = 0;
-        log.stored = 0;
-        log.total = 0;
     }
 };
 
@@ -162,11 +157,13 @@ pub fn snapshot(alloc: Allocator) Allocator.Error!Snapshot {
     return .{ .events = events[0..count], .dropped = process_log.dropped() };
 }
 
+/// Test only: clears the process-wide ring between tests.
 pub fn reset() void {
+    if (!builtin.is_test) @compileError("reset is for tests");
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    process_log.clear();
+    process_log = .{};
 }
 
 const testing = std.testing;
@@ -184,9 +181,6 @@ test "the ring keeps the newest events, drops the oldest, and counts the drops" 
     var tail: [2]Event = undefined;
     try testing.expectEqual(@as(usize, 2), log.snapshot(&tail));
     try testing.expectEqual(@as(u64, capacity + 4), tail[0].sequence);
-    log.clear();
-    try testing.expectEqual(@as(usize, 0), log.snapshot(&out));
-    try testing.expectEqual(@as(u64, 0), log.dropped());
 }
 
 test "a ring that has not filled drops nothing and keeps each event as it was written" {

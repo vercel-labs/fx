@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import platform
 import random
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -1211,6 +1213,1512 @@ class OutlinerSuffixPipelineFollowUpTests(unittest.TestCase):
                 tc, paths, require_release_safe_evidence=False, production_flags=True, enable_outliner_suffix=False,
             )
             self.assertEqual([("staged", False)], calls)
+
+
+class OutlinerSuffixQuotedSymbolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="fx-pgso-osfx-quote-")
+        self.root = pathlib.Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def rewrite(self, asm: str, *, is_macos: bool, **kwargs: object) -> tuple[dict[str, object], str]:
+        in_asm = self.root / "in.s"
+        out_asm = self.root / "out.s"
+        in_asm.write_text(asm, encoding="utf-8")
+        summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=is_macos, **kwargs)
+        return summary, out_asm.read_text(encoding="utf-8")
+
+    def test_quoted_symbols_with_slashes_semicolons_or_spaces_never_collide(self) -> None:
+        for is_macos in (True, False):
+            prefix = "_" if is_macos else ""
+            page = "@PAGE" if is_macos else ""
+            pageoff = "@PAGEOFF" if is_macos else ":lo12:"
+            end_marker = "\t; -- End function" if is_macos else "\t// -- End function"
+            section = (
+                "\t.section __TEXT,__text,regular,pure_instructions"
+                if is_macos
+                else '\t.section .text,"ax",@progbits'
+            )
+            asm = f"""\
+{section}
+{prefix}caller:
+\tbl {prefix}OUTLINED_FUNCTION_1
+\tbl {prefix}OUTLINED_FUNCTION_3
+\tbl {prefix}OUTLINED_FUNCTION_5
+\tret
+{prefix}OUTLINED_FUNCTION_0:
+\tadd x1, x1, #1
+\tadrp x0, "l_mod.LazyBlob(//themes.state)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(//themes.state)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_1:
+\tadrp x0, "l_mod.LazyBlob(//themes.storage)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(//themes.storage)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_2:
+\tadd x1, x1, #2
+\tadrp x0, "l_mod.LazyBlob(review;state)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(review;state)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_3:
+\tadrp x0, "l_mod.LazyBlob(review;storage)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(review;storage)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_4:
+\tadd x1, x1, #3
+\tadrp x0, "l_mod.LazyBlob(a  b)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(a  b)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_5:
+\tadrp x0, "l_mod.LazyBlob(a b)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(a b)"
+\tret
+{end_marker}
+"""
+            with self.subTest(is_macos=is_macos):
+                summary, rewritten = self.rewrite(asm, is_macos=is_macos)
+                self.assertEqual(0, summary["rewritten_helpers"])
+                for idx in (1, 3, 5):
+                    self.assertIn(f"\tbl {prefix}OUTLINED_FUNCTION_{idx}\n", rewritten)
+
+    def test_identical_quoted_symbols_with_comment_chars_and_escapes_still_share(self) -> None:
+        for is_macos in (True, False):
+            prefix = "_" if is_macos else ""
+            comment_char = ";" if is_macos else "//"
+            asm = f"""\
+{prefix}caller:
+\tbl {prefix}OUTLINED_FUNCTION_1
+\tbl {prefix}OUTLINED_FUNCTION_3
+\tbl {prefix}OUTLINED_FUNCTION_5
+\tret
+{prefix}OUTLINED_FUNCTION_0:
+\tadd x1, x1, #1
+\tadrp x0, "l_mod.LazyBlob(//a;b)"@PAGE {comment_char} host comment
+\tadd x0, x0, "l_mod.LazyBlob(//a;b)"@PAGEOFF // another comment
+\tret
+{prefix}OUTLINED_FUNCTION_1:
+\tadrp x0, "l_mod.LazyBlob(//a;b)"@PAGE {comment_char} small comment
+\tadd x0, x0, "l_mod.LazyBlob(//a;b)"@PAGEOFF
+\tret
+{prefix}OUTLINED_FUNCTION_2:
+\tadd x1, x1, #2
+\tadrp x0, "l_mod.\\\\"@PAGE // ends after escaped backslash
+\tadd x0, x0, "l_mod.\\\\"@PAGEOFF
+\tret
+{prefix}OUTLINED_FUNCTION_3:
+\tadrp x0, "l_mod.\\\\"@PAGE
+\tadd x0, x0, "l_mod.\\\\"@PAGEOFF
+\tret
+{prefix}OUTLINED_FUNCTION_4:
+\tadd x1, x1, #3
+\tadrp x0, "l_mod.\\"//\\".state"@PAGE
+\tadd x0, x0, "l_mod.\\"//\\".state"@PAGEOFF
+\tret
+{prefix}OUTLINED_FUNCTION_5:
+\tadrp x0, "l_mod.\\"//\\".storage"@PAGE
+\tadd x0, x0, "l_mod.\\"//\\".storage"@PAGEOFF
+\tret
+"""
+            with self.subTest(is_macos=is_macos):
+                summary, rewritten = self.rewrite(asm, is_macos=is_macos)
+                self.assertEqual(2, summary["rewritten_helpers"])
+                self.assertIn(f"\tbl {prefix}OUTLINED_FUNCTION_0+4\n", rewritten)
+                self.assertIn(f"\tbl {prefix}OUTLINED_FUNCTION_2+4\n", rewritten)
+                self.assertIn(f"\tbl {prefix}OUTLINED_FUNCTION_5\n", rewritten)
+
+    def test_quoted_aliases_and_references_with_comment_chars_are_not_truncated(self) -> None:
+        ir_path = self.root / "alias_comment.ll"
+        ir_path.write_text(
+            'define private void @"mod.Target(//c;d)"() #0 {\n  ret void\n}\nattributes #0 = { cold }\n',
+            encoding="utf-8",
+        )
+        asm = """\
+\t.section __TEXT,__text,regular,pure_instructions
+"l_mod.Target(//c;d)":
+\tret
+.set "l_mod.Alias(//a;b)", "l_mod.Target(//c;d)" ; trailing comment
+"l_mod.Eq(//a;b)" = "l_mod.Target(//c;d)" // trailing comment
+_caller:
+\tbl _OUTLINED_FUNCTION_1
+\tbl _OUTLINED_FUNCTION_3
+\tret
+_OUTLINED_FUNCTION_0:
+\tadd x0, x0, #1
+\tmov x1, #5
+\tret
+_OUTLINED_FUNCTION_1:
+\tmov x1, #5
+\tret
+_OUTLINED_FUNCTION_2:
+\tadd x0, x0, #2
+\tmov x1, #6
+\tret
+_OUTLINED_FUNCTION_3:
+\tmov x1, #6
+\tret
+.set "l_mod.Ref(//x)", _OUTLINED_FUNCTION_1
+.set "l_mod.Ref(x;y)", _OUTLINED_FUNCTION_3
+.subsections_via_symbols
+"""
+        summary, rewritten = self.rewrite(asm, is_macos=True, ir_path=ir_path)
+        self.assertEqual(
+            ["l_mod.Alias(//a;b)", "l_mod.Eq(//a;b)", "l_mod.Target(//c;d)"],
+            summary["expected_cold_symbols"],
+        )
+        self.assertEqual(0, summary["rewritten_helpers"])
+        self.assertIn("\tbl _OUTLINED_FUNCTION_1\n", rewritten)
+        self.assertIn("\tbl _OUTLINED_FUNCTION_3\n", rewritten)
+
+    def test_quoted_end_marker_literal_bracket_and_unclosed_quote_fail_closed(self) -> None:
+        asm = """\
+\t.section __TEXT,__text,regular,pure_instructions
+_caller:
+\tbl _OUTLINED_FUNCTION_1
+\tbl _OUTLINED_FUNCTION_3
+\tbl _OUTLINED_FUNCTION_5
+\tret
+_OUTLINED_FUNCTION_0:
+\tadrp x0, "l_mod.Tag(-- End function)"@PAGE
+\tmov x1, #7
+\tret
+\tunknown_bad_op
+\t; -- End function
+_OUTLINED_FUNCTION_1:
+\tmov x1, #7
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_2:
+\tadd x1, x1, #1
+\tldr x0, "l_mod.Literal[0]"
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_3:
+\tldr x0, "l_mod.Literal[0]"
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_4:
+\tadd x1, x1, #2
+\tmov x2, #9
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_5:
+\tmov x2, #9
+\tret
+\t; -- End function
+\t.quad "unclosed _OUTLINED_FUNCTION_5
+.subsections_via_symbols
+"""
+        summary, rewritten = self.rewrite(asm, is_macos=True)
+        self.assertEqual(0, summary["rewritten_helpers"])
+        for idx in (1, 3, 5):
+            self.assertIn(f"\tbl _OUTLINED_FUNCTION_{idx}\n", rewritten)
+
+    @unittest.skipUnless(
+        LLVM_BIN is not None and sys.platform == "darwin" and platform.machine() == "arm64",
+        "arm64 macOS with LLVM 22 llvm-mc is required",
+    )
+    def test_macos_quoted_slash_and_semicolon_symbols_execute_correct_target(self) -> None:
+        cc = shutil.which("cc")
+        if cc is None:
+            self.skipTest("cc linker not installed")
+        for label, bad_sym, good_sym in (
+            ("slash", "l_mod.LazyBlob(//themes.state)", "l_mod.LazyBlob(//themes.storage)"),
+            ("semicolon", "l_mod.LazyBlob(review;state)", "l_mod.LazyBlob(review;storage)"),
+        ):
+            with self.subTest(label=label):
+                ir = (
+                    'target triple = "aarch64-apple-macosx15.0.0-unknown"\n'
+                    'define internal void @cold_helper() #0 {\n  ret void\n}\n'
+                    'attributes #0 = { cold minsize "target-cpu"="apple-m1" }\n'
+                )
+                asm = f"""\
+\t.section __TEXT,__text,regular,pure_instructions
+\t.globl _main
+_main:
+\tstp x29, x30, [sp, #-16]!
+\tbl _OUTLINED_FUNCTION_1
+\tldp x29, x30, [sp], #16
+\tret
+_cold_helper:
+\tret
+_OUTLINED_FUNCTION_0:
+\tadd x1, x1, #1
+\tadrp x0, "{bad_sym}"@PAGE
+\tadd x0, x0, "{bad_sym}"@PAGEOFF
+\tldr w0, [x0]
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_1:
+\tadrp x0, "{good_sym}"@PAGE
+\tadd x0, x0, "{good_sym}"@PAGEOFF
+\tldr w0, [x0]
+\tret
+\t; -- End function
+\t.section __DATA,__data
+\t.p2align 2
+"{bad_sym}":
+\t.long 99
+"{good_sym}":
+\t.long 11
+.subsections_via_symbols
+"""
+                ir_path = self.root / f"{label}.ll"
+                in_asm = self.root / f"{label}_in.s"
+                out_asm = self.root / f"{label}_out.s"
+                out_obj = self.root / f"{label}.o"
+                out_bin = self.root / f"{label}_bin"
+                ir_path.write_text(ir, encoding="utf-8")
+                in_asm.write_text(asm, encoding="utf-8")
+
+                summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=True, ir_path=ir_path)
+                subprocess.run(
+                    [
+                        str(LLVM_BIN / "llvm-mc"),
+                        "-triple=aarch64-apple-macosx15.0.0",
+                        "-mcpu=apple-m1",
+                        "-filetype=obj",
+                        str(out_asm),
+                        "-o",
+                        str(out_obj),
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                outliner_suffix.verify_macho_cold_symbols(out_obj, expected=set(summary["expected_cold_symbols"]))
+                subprocess.run([cc, "-arch", "arm64", str(out_obj), "-o", str(out_bin)], check=True, capture_output=True)
+                result = subprocess.run([str(out_bin)], capture_output=True)
+                self.assertEqual(11, result.returncode)
+                self.assertEqual(0, summary["rewritten_helpers"])
+
+    def test_quote_free_fast_paths_match_quoted_scanner_edge_cases(self) -> None:
+        self.assertEqual(
+            outliner_suffix._split_comment("  add x0, x0, #1 // c1 ; c2", is_macos=True),
+            ("add x0, x0, #1", "// c1 ; c2", False),
+        )
+        self.assertEqual(
+            outliner_suffix._split_comment("  add x0, x0, #1 ; c1 // c2", is_macos=True),
+            ("add x0, x0, #1", "; c1 // c2", False),
+        )
+        self.assertEqual(
+            outliner_suffix._split_comment("  add x0, x0, #1 ; ret // c", is_macos=False),
+            ("add x0, x0, #1 ; ret", "// c", False),
+        )
+        self.assertEqual(
+            outliner_suffix._split_comment("  mov x0, #0\n", is_macos=True),
+            ("mov x0, #0", "", False),
+        )
+        self.assertTrue(outliner_suffix._contains_outside_quotes("ldr x0, [x1]", "["))
+        self.assertFalse(outliner_suffix._contains_outside_quotes("add x0, x1, #1", "["))
+        self.assertEqual(outliner_suffix._split_outside_quotes("  a , b  ", ","), ("a", "b"))
+        self.assertIsNone(outliner_suffix._split_outside_quotes("no separator", ","))
+        self.assertEqual(outliner_suffix._normalize_ws_outside_quotes("x0,\t  x1,   #4"), "x0, x1, #4")
+        self.assertIsNone(outliner_suffix._parse_alias("\tadd\tx0, x0, #1\n"))
+        self.assertEqual(outliner_suffix._parse_alias("\t.set\t_a, _b ; comment\n"), ("_a", "_b"))
+        self.assertEqual(outliner_suffix._parse_alias("_a = _b // comment\n"), ("_a", "_b"))
+
+
+class OutlinerSuffixAArch64WinTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="fx-pgso-osfx-a64-")
+        self.root = pathlib.Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def rewrite(self, asm: str, *, is_macos: bool, **kwargs: object) -> tuple[dict[str, object], str]:
+        in_asm = self.root / "in.s"
+        out_asm = self.root / "out.s"
+        in_asm.write_text(asm, encoding="utf-8")
+        summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=is_macos, **kwargs)
+        return summary, out_asm.read_text(encoding="utf-8")
+
+    def test_suffix_merging_supports_br_quoted_b_and_cmhi_2d(self) -> None:
+        for is_macos in (True, False):
+            p = "_" if is_macos else ""
+            sec = (
+                "\t.section\t__TEXT,__text,regular,pure_instructions"
+                if is_macos
+                else '\t.section\t.text,"ax",@progbits'
+            )
+            asm = f"""\
+{sec}
+{p}caller:
+\tbl {p}OUTLINED_FUNCTION_1
+\tbl {p}OUTLINED_FUNCTION_2
+\tbl {p}OUTLINED_FUNCTION_4
+\tbl {p}OUTLINED_FUNCTION_6
+\tbl {p}OUTLINED_FUNCTION_8
+\tbl {p}OUTLINED_FUNCTION_10
+\tbl {p}OUTLINED_FUNCTION_12
+\tbl {p}OUTLINED_FUNCTION_14
+\tbl {p}OUTLINED_FUNCTION_16
+\tbl {p}OUTLINED_FUNCTION_18
+\tbl {p}OUTLINED_FUNCTION_20
+\tret
+{p}OUTLINED_FUNCTION_0:
+\tmov x0, #1
+\tmov x1, #2
+\tmov w2, #3
+\tbr x8
+{p}OUTLINED_FUNCTION_1:
+\tmov x1, #2
+\tmov w2, #3
+\tbr x8
+{p}OUTLINED_FUNCTION_2:
+\tmov w2, #3
+\tbr x8
+{p}OUTLINED_FUNCTION_3:
+\tmov x0, #1
+\tmov w2, #9
+\tb "l_array_list.Aligned(u8,null).append"
+{p}OUTLINED_FUNCTION_4:
+\tmov w2, #9
+\tb "l_array_list.Aligned(u8,null).append"
+{p}OUTLINED_FUNCTION_5:
+\tmov x0, #1
+\tmov w2, #4
+\tb "l_fn(a  b)"
+{p}OUTLINED_FUNCTION_6:
+\tmov w2, #4
+\tb "l_fn(a b)"
+{p}OUTLINED_FUNCTION_7:
+\tdup.2d v1, x8
+\tcmhi.2d v2, v1, v0
+\tbif.16b v0, v1, v2
+\tret
+{p}OUTLINED_FUNCTION_8:
+\tcmhi.2d v2, v1, v0
+\tbif.16b v0, v1, v2
+\tret
+{p}OUTLINED_FUNCTION_9:
+\tmov x0, #1
+\tmov w2, #5
+\tbr sp
+{p}OUTLINED_FUNCTION_10:
+\tmov w2, #5
+\tbr sp
+{p}OUTLINED_FUNCTION_11:
+\tmov x0, #1
+\tmov w2, #6
+\tbr x8
+\tnop
+{p}OUTLINED_FUNCTION_12:
+\tmov w2, #6
+\tbr x8
+{p}OUTLINED_FUNCTION_13:
+\tmov x0, #1
+\tmov w2, #7
+\tb .Llocal_target
+{p}OUTLINED_FUNCTION_14:
+\tmov w2, #7
+\tb .Llocal_target
+{p}OUTLINED_FUNCTION_15:
+\tmov x0, #1
+\tmov w2, #8
+\tb ".Lquoted_local"
+{p}OUTLINED_FUNCTION_16:
+\tmov w2, #8
+\tb ".Lquoted_local"
+{p}OUTLINED_FUNCTION_17:
+\tmov x0, #1
+\tmov w2, #10
+\tb .
+{p}OUTLINED_FUNCTION_18:
+\tmov w2, #10
+\tb .
+{p}OUTLINED_FUNCTION_19:
+\tmov x0, #1
+\tmov w2, #11
+\tb l_private_target
+{p}OUTLINED_FUNCTION_20:
+\tmov w2, #11
+\tb l_private_target
+"""
+            with self.subTest(is_macos=is_macos):
+                summary, rewritten = self.rewrite(
+                    asm,
+                    is_macos=is_macos,
+                    order_symbols={f"{p}OUTLINED_FUNCTION_2"},
+                )
+                self.assertEqual(4, summary["rewritten_helpers"])
+                self.assertIn(f"\tbl {p}OUTLINED_FUNCTION_0+4\n", rewritten)
+                self.assertIn(f"\tbl {p}OUTLINED_FUNCTION_3+4\n", rewritten)
+                self.assertIn(f"\tbl {p}OUTLINED_FUNCTION_7+4\n", rewritten)
+                self.assertIn(f"\tbl {p}OUTLINED_FUNCTION_19+4\n", rewritten)
+                for blocked in (2, 6, 10, 12, 14, 16, 18):
+                    self.assertIn(f"\tbl {p}OUTLINED_FUNCTION_{blocked}\n", rewritten)
+
+    def test_suffix_merging_rejects_macos_local_b_and_invalid_br_regs(self) -> None:
+        asm = """\
+\t.section\t__TEXT,__text,regular,pure_instructions
+_caller:
+\tbl _OUTLINED_FUNCTION_1
+\tbl _OUTLINED_FUNCTION_3
+\tbl _OUTLINED_FUNCTION_5
+\tbl _OUTLINED_FUNCTION_7
+\tret
+_OUTLINED_FUNCTION_0:
+\tmov x0, #1
+\tmov w2, #2
+\tb Lmac_local
+_OUTLINED_FUNCTION_1:
+\tmov w2, #2
+\tb Lmac_local
+_OUTLINED_FUNCTION_2:
+\tmov x0, #1
+\tmov w2, #3
+\tb "Lmac_quoted_local"
+_OUTLINED_FUNCTION_3:
+\tmov w2, #3
+\tb "Lmac_quoted_local"
+_OUTLINED_FUNCTION_4:
+\tmov x0, #1
+\tmov w2, #4
+\tbr x31
+_OUTLINED_FUNCTION_5:
+\tmov w2, #4
+\tbr x31
+_OUTLINED_FUNCTION_6:
+\tmov x0, #1
+\tmov w2, #5
+\tb "a" "b"
+_OUTLINED_FUNCTION_7:
+\tmov w2, #5
+\tb "a" "b"
+.subsections_via_symbols
+"""
+        summary, rewritten = self.rewrite(asm, is_macos=True)
+        self.assertEqual(0, summary["rewritten_helpers"])
+        for idx in (1, 3, 5, 7):
+            self.assertIn(f"\tbl _OUTLINED_FUNCTION_{idx}\n", rewritten)
+
+    def test_jump_table_outlining_macos_cold_only_and_safety_guards(self) -> None:
+        ir = """\
+target triple = "aarch64-apple-macosx15.0.0"
+define internal void @c1() #0 { ret void }
+define internal void @c2() #0 { ret void }
+define internal void @c3() #0 { ret void }
+define internal void @hot1() #1 { ret void }
+define internal void @hot2() #1 { ret void }
+define internal void @noout() #2 { ret void }
+define internal void @hot_alias() #1 { ret void }
+define internal void @cold_stacked() #0 { ret void }
+define internal void @pinned() #0 { ret void }
+attributes #0 = { cold minsize }
+attributes #1 = { }
+attributes #2 = { cold minsize "nooutline" }
+"""
+        ir_path = self.root / "jt.ll"
+        ir_path.write_text(ir, encoding="utf-8")
+        asm = """\
+\t.section\t__TEXT,__text,regular,pure_instructions
+_pgso_osfx_jt_0:
+\tret
+_c1:
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+LBB0_1:
+\tldrh\tw12, [x13, x14, lsl #1]
+\tadd\tx15, x15, x12, lsl #2
+\tbr\tx15
+\tldrb\tw1, [x2, x3]
+\tadd\tx4, x4, x1, lsl #2
+\tbr\tx4
+\tret
+\t.section\t__TEXT,__const
+\t.byte\t0
+\t.section\t__TEXT,__text,regular,pure_instructions
+_c2:
+\tldrb\tw0, [x1, x2]
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\tldrh\tw12, [x13, x14, lsl #0x1]
+\tadd\tx15, x15, x12, lsl #0x2
+\tbr\tx15
+\tldrb\tw11, [x9, x8]
+LBB1_mid:
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\tldrb\tw11, [x9, x8]
+\t.p2align 2
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x12, lsl #2
+\tbr\tx10
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx9
+Lloh0:
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\t.loh AdrpLdr Lloh0, Lloh0
+\tret
+_c3:
+\tldrh\tw12, [x13, x14, lsl #1]
+\tadd\tx15, x15, x12, lsl #2
+\tbr\tx15
+\tldrb\tw5, [x6, x7]
+\tadd\tx1, x1, x5, lsl #2
+\tbr\tx1
+\tret
+_hot1:
+\tldrb\tw5, [x6, x7]
+\tadd\tx1, x1, x5, lsl #2
+\tbr\tx1
+\tldrb\tw2, [x3, x4]
+\tadd\tx5, x5, x2, lsl #2
+\tbr\tx5
+_hot2:
+\tldrb\tw2, [x3, x4]
+\tadd\tx5, x5, x2, lsl #2
+\tbr\tx5
+_noout:
+\tldrb\tw1, [x2, x3]
+\tadd\tx4, x4, x1, lsl #2
+\tbr\tx4
+_hot_alias:
+_cold_stacked:
+\tldrb\tw1, [x2, x3]
+\tadd\tx4, x4, x1, lsl #2
+\tbr\tx4
+_pinned:
+\tldrb\tw1, [x2, x3]
+\tadd\tx4, x4, x1, lsl #2
+\tbr\tx4
+.subsections_via_symbols
+"""
+        summary, rewritten = self.rewrite(
+            asm, is_macos=True, ir_path=ir_path, order_symbols={"_pinned"},
+        )
+        self.assertTrue(summary["applied"])
+        self.assertEqual(2, summary["jt_helpers"])
+        self.assertEqual(5, summary["jt_rewritten_sites"])
+        # ldrh tuple: 3 sites -> (6 - 3) * 4 = 12 B; ldrb tuple: 2 sites -> (4 - 3) * 4 = 4 B.
+        self.assertEqual(16, summary["jt_saved_bytes_estimate"])
+        self.assertEqual(16, summary["saved_text_bytes_estimate"])
+        # Pre-existing _pgso_osfx_jt_0 forces _pgso_osfx_jt_1 and _pgso_osfx_jt_2.
+        self.assertIn("_pgso_osfx_jt_1:\n\tldrh\tw12, [x13, x14, lsl #1]\n", rewritten)
+        self.assertIn("_pgso_osfx_jt_2:\n\tldrb\tw11, [x9, x8]\n", rewritten)
+        self.assertEqual(3, rewritten.count("\tb\t_pgso_osfx_jt_1\n"))
+        self.assertEqual(2, rewritten.count("\tb\t_pgso_osfx_jt_2\n"))
+        self.assertTrue(rewritten.endswith(".subsections_via_symbols\n"))
+        # Synthesized helpers must not receive N_COLD_FUNC .desc entries.
+        self.assertNotIn("_pgso_osfx_jt_1", summary["expected_cold_symbols"])
+        self.assertNotIn("_pgso_osfx_jt_2", summary["expected_cold_symbols"])
+        # Hot, nooutline, stacked, pinned, and single-site cold remain inline.
+        self.assertIn("_hot1:\n\tldrb\tw5, [x6, x7]\n", rewritten)
+        self.assertIn("_noout:\n\tldrb\tw1, [x2, x3]\n", rewritten)
+        self.assertIn("_cold_stacked:\n\tldrb\tw1, [x2, x3]\n", rewritten)
+        self.assertIn("_pinned:\n\tldrb\tw1, [x2, x3]\n", rewritten)
+
+        # Without ir_path on macOS, jump-table outlining fails closed.
+        summary_no_ir, rewritten_no_ir = self.rewrite(asm, is_macos=True)
+        self.assertEqual(0, summary_no_ir["jt_helpers"])
+        self.assertEqual(asm, rewritten_no_ir)
+
+    def test_jump_table_outlining_elf_unlikely_only(self) -> None:
+        asm = """\
+\t.section\t.text.unlikely.c1,"ax",@progbits
+c1:
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\t.size\tc1, .-c1
+\t.section\t".text.unlikely.Mod(a,b)","ax",@progbits
+"Mod(a,b)":
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\tldrb\tw11, [x9, x8]
+.Lmid:
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\tldrb\tw11, [x9, x8] ; nop
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\t.size\t"Mod(a,b)", .-"Mod(a,b)"
+\t.section\t.text.hot.h1,"ax",@progbits
+h1:
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\t.section\t.text.w1,"ax",@progbits
+w1:
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\t.section\t.text.unlikely.comdat,"axG",@progbits,grp,comdat
+cg:
+\tldrb\tw11, [x9, x8]
+\tadd\tx10, x10, x11, lsl #2
+\tbr\tx10
+\t.section\t.rodata.unlikely.d,"a",@progbits
+d:
+\t.byte\t0
+\t.section\t".note.GNU-stack","",@progbits
+\t.addrsig
+"""
+        summary, rewritten = self.rewrite(asm, is_macos=False)
+        self.assertEqual(1, summary["jt_helpers"])
+        self.assertEqual(2, summary["jt_rewritten_sites"])
+        self.assertEqual(4, summary["jt_saved_bytes_estimate"])
+        self.assertEqual(2, rewritten.count("\tb\tpgso_osfx_jt_0\n"))
+        helper_pos = rewritten.index('.section\t.text.unlikely.pgso_osfx_jt_0,"ax",@progbits\n')
+        note_pos = rewritten.index('.section\t".note.GNU-stack","",@progbits\n')
+        self.assertLess(helper_pos, note_pos)
+        self.assertIn("\t.type\tpgso_osfx_jt_0,@function\n", rewritten)
+        self.assertIn("\t.size\tpgso_osfx_jt_0, .-pgso_osfx_jt_0\n", rewritten)
+        self.assertIn("h1:\n\tldrb\tw11, [x9, x8]\n", rewritten)
+        self.assertIn("w1:\n\tldrb\tw11, [x9, x8]\n", rewritten)
+        self.assertIn("cg:\n\tldrb\tw11, [x9, x8]\n", rewritten)
+
+    def test_prolog_fusion_macos_and_negative_cases(self) -> None:
+        cold_defs = "\n".join(
+            f"define internal void @c{i}() #0 {{ ret void }}" for i in range(18)
+        )
+        ir = f"""\
+target triple = "aarch64-apple-macosx15.0.0"
+{cold_defs}
+define internal void @hot0() #1 {{ ret void }}
+define internal void @cfi_fn() #0 {{ ret void }}
+define internal void @x30_fn() #0 {{ ret void }}
+define internal void @nonentry_fn() #0 {{ ret void }}
+define internal void @midlabel_fn() #0 {{ ret void }}
+define internal void @unsafe_prolog_fn() #0 {{ ret void }}
+define internal void @noout_fn() #2 {{ ret void }}
+attributes #0 = {{ cold minsize }}
+attributes #1 = {{ }}
+attributes #2 = {{ cold minsize "nooutline" }}
+"""
+        ir_path = self.root / "prolog.ll"
+        ir_path.write_text(ir, encoding="utf-8")
+        parts = ["\t.section\t__TEXT,__text,regular,pure_instructions\n"]
+        # 5 sites for (P1, #32) mixing decimal and hex, plus a #0x30 stack offset (not x30).
+        for i in range(5):
+            imm = "#0x20" if i == 4 else "#32"
+            parts.append(
+                f"_c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+                f"\tsub\tsp, sp, {imm}\n"
+                "\tldr\tx8, [sp, #0x30]\n"
+                "\tadd\tsp, sp, #32\n"
+                "\tb\t_epilog\n"
+            )
+        # 6 sites for (P1, #2, lsl #12) with a second sub sp that must stay intact.
+        for i in range(5, 11):
+            parts.append(
+                f"_c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+                "\tsub\tsp, sp, #2, lsl #12 ; =8192\n"
+                "\tsub\tsp, sp, #64\n"
+                "\tb\t_epilog\n"
+            )
+        # 4 sites for (P1, #48): break-even, must NOT be fused.
+        for i in range(11, 15):
+            parts.append(
+                f"_c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+                "\tsub\tsp, sp, #48\n"
+                "\tb\t_epilog\n"
+            )
+        # 3 more sites for (P_UNSAFE, #16): plus 3 copies below still blocked by x16 in P_UNSAFE.
+        for i in range(15, 18):
+            parts.append(
+                f"_c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20_bad\n"
+                "\tsub\tsp, sp, #16\n"
+                "\tb\t_epilog\n"
+            )
+        parts.append(
+            "_hot0:\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #48\n"
+            "\tb\t_epilog\n"
+            "_cfi_fn:\n"
+            "\t.cfi_startproc\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #48\n"
+            "\t.cfi_def_cfa_offset 96\n"
+            "\tb\t_epilog\n"
+            "\t.cfi_endproc\n"
+            "_x30_fn:\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #48\n"
+            "\tstr\tx30, [sp, #8]\n"
+            "\tb\t_epilog\n"
+            "_nonentry_fn:\n"
+            "\tcbz\tx0, Ldone\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #48\n"
+            "Ldone:\n"
+            "\tb\t_epilog\n"
+            "_midlabel_fn:\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+            "Lmid:\n"
+            "\tsub\tsp, sp, #48\n"
+            "\tb\t_epilog\n"
+            "_unsafe_prolog_fn:\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20_bad\n"
+            "\tsub\tsp, sp, #16\n"
+            "\tb\t_epilog\n"
+            "_noout_fn:\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #48\n"
+            "\tb\t_epilog\n"
+            "_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22:\n"
+            "\tstp\tx22, x21, [sp, #-32]!\n"
+            "\tstp\tx20, x19, [sp, #16]\n"
+            "\tret\n"
+            "_OUTLINED_FUNCTION_PROLOG_x30x29x19x20_bad:\n"
+            "\tmov\tx16, x0\n"
+            "\tstp\tx20, x19, [sp, #-16]!\n"
+            "\tret\n"
+            ".subsections_via_symbols\n"
+        )
+        summary, rewritten = self.rewrite("".join(parts), is_macos=True, ir_path=ir_path)
+        self.assertEqual(2, summary["prolog_helpers"])
+        self.assertEqual(11, summary["prolog_rewritten_sites"])
+        # (6 - 4) * 4 + (5 - 4) * 4 = 12 B.
+        self.assertEqual(12, summary["prolog_saved_bytes_estimate"])
+        self.assertEqual(6, rewritten.count("\tbl\t_pgso_osfx_prolog_0\n"))
+        self.assertEqual(5, rewritten.count("\tbl\t_pgso_osfx_prolog_1\n"))
+        self.assertIn(
+            "_pgso_osfx_prolog_0:\n"
+            "\tmov\tx16, x30\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #2, lsl #12\n"
+            "\tret\tx16\n",
+            rewritten,
+        )
+        self.assertIn(
+            "_pgso_osfx_prolog_1:\n"
+            "\tmov\tx16, x30\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #32\n"
+            "\tret\tx16\n",
+            rewritten,
+        )
+        # Second sub sp in _c5 stays intact.
+        self.assertIn("_c5:\n\tstp\tx29, x30, [sp, #-16]!\n\tbl\t_pgso_osfx_prolog_0\n\tsub\tsp, sp, #64\n", rewritten)
+        # Break-even #48 (4 eligible + blocked negative cases) stays intact.
+        self.assertIn("_c11:\n\tstp\tx29, x30, [sp, #-16]!\n\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n\tsub\tsp, sp, #48\n", rewritten)
+        self.assertNotIn("_pgso_osfx_prolog_0", summary["expected_cold_symbols"])
+
+    def test_prolog_fusion_elf_large_preindex_stp(self) -> None:
+        parts = []
+        for i in range(5):
+            parts.append(
+                f'\t.section\t.text.unlikely.c{i},"ax",@progbits\n'
+                f"c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-48]!\n"
+                "\tbl\tOUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29\n"
+                "\tsub\tsp, sp, #64\n"
+                "\tb\tepilog\n"
+                f"\t.size\tc{i}, .-c{i}\n"
+            )
+        # Hot section must be ignored.
+        parts.append(
+            '\t.section\t.text.hot.h0,"ax",@progbits\n'
+            "h0:\n"
+            "\tstp\tx29, x30, [sp, #-48]!\n"
+            "\tbl\tOUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29\n"
+            "\tsub\tsp, sp, #64\n"
+            "\tb\tepilog\n"
+            '\t.section\t.text.OUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29,"ax",@progbits\n'
+            "OUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29:\n"
+            "\tstp\tx22, x21, [sp, #16]\n"
+            "\tstp\tx20, x19, [sp, #32]\n"
+            "\tret\n"
+            '\t.section\t".note.GNU-stack","",@progbits\n'
+            "\t.addrsig\n"
+        )
+        summary, rewritten = self.rewrite("".join(parts), is_macos=False)
+        self.assertEqual(1, summary["prolog_helpers"])
+        self.assertEqual(5, summary["prolog_rewritten_sites"])
+        self.assertEqual(4, summary["prolog_saved_bytes_estimate"])
+        self.assertEqual(5, rewritten.count("\tbl\tpgso_osfx_prolog_0\n"))
+        self.assertIn("h0:\n\tstp\tx29, x30, [sp, #-48]!\n\tbl\tOUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29\n", rewritten)
+
+    def test_non_aarch64_assembly_is_strictly_noop(self) -> None:
+        x86_att = (
+            '\t.section\t.text.unlikely.f,"ax",@progbits\n'
+            "f:\n\tpushq\t%rbp\n\tmovq\t%rsp, %rbp\n\tpopq\t%rbp\n\tretq\n"
+        )
+        x86_intel = (
+            "\t.intel_syntax noprefix\n"
+            "OUTLINED_FUNCTION_0:\n\tmov eax, 1\n\tmov ebx, 2\n\tret\n"
+            "OUTLINED_FUNCTION_1:\n\tmov ebx, 2\n\tret\n"
+        )
+        for label, text in (("att", x86_att), ("intel", x86_intel)):
+            with self.subTest(label=label):
+                summary, rewritten = self.rewrite(text, is_macos=False)
+                self.assertFalse(summary["applied"])
+                self.assertEqual(0, summary["saved_text_bytes_estimate"])
+                self.assertEqual(text, rewritten)
+
+        ir_path = self.root / "x86.ll"
+        ir_path.write_text(
+            'target triple = "x86_64-apple-macosx15.0.0"\n'
+            "define internal void @f() #0 { ret void }\n"
+            "attributes #0 = { cold }\n",
+            encoding="utf-8",
+        )
+        mac_asm = "\t.section\t__TEXT,__text,regular,pure_instructions\n_f:\n\tret\n.subsections_via_symbols\n"
+        summary, rewritten = self.rewrite(mac_asm, is_macos=True, ir_path=ir_path)
+        self.assertFalse(summary["applied"])
+        self.assertEqual(0, summary["cold_func_descs"])
+        self.assertEqual(mac_asm, rewritten)
+
+    @unittest.skipUnless(LLVM_BIN is not None, "llvm-mc not installed")
+    def test_emitted_assembly_assembles_with_llvm_mc_on_macos_and_elf(self) -> None:
+        ir = (
+            'target triple = "aarch64-apple-macosx15.0.0"\n'
+            + "".join(f"define internal void @f{i}() #0 {{ ret void }}\n" for i in range(5))
+            + "attributes #0 = { cold minsize }\n"
+        )
+        ir_path = self.root / "mc.ll"
+        ir_path.write_text(ir, encoding="utf-8")
+        mac_fns = "".join(
+            f"_f{i}:\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #32\n"
+            f"\tstr\tx0, [sp, #16]\n"
+            f"\tldr\tx8, [sp, #16]\n"
+            f"\tadrp\tx9, LJTI_{i}@PAGE\n"
+            f"\tadd\tx9, x9, LJTI_{i}@PAGEOFF\n"
+            f"\tadr\tx10, LBB_{i}_0\n"
+            "\tldrb\tw11, [x9, x8]\n"
+            "\tadd\tx10, x10, x11, lsl #2\n"
+            "\tbr\tx10\n"
+            f"LBB_{i}_0:\n"
+            "\tmov\tw0, #10\n"
+            f"\tb\tLBB_{i}_end\n"
+            f"LBB_{i}_1:\n"
+            "\tmov\tw0, #25\n"
+            f"LBB_{i}_end:\n"
+            "\tadd\tsp, sp, #32\n"
+            "\tb\t_OUTLINED_FUNCTION_EPILOG_TAIL_x30x29x19x20x21x22\n"
+            for i in range(5)
+        )
+        mac_jts = "".join(
+            f"LJTI_{i}:\n\t.byte\t(LBB_{i}_0-LBB_{i}_0)>>2\n\t.byte\t(LBB_{i}_1-LBB_{i}_0)>>2\n"
+            for i in range(5)
+        )
+        mac_asm = f"""\
+\t.section\t__TEXT,__text,regular,pure_instructions
+\t.globl\t_main
+_main:
+\tstp\tx20, x19, [sp, #-32]!
+\tstp\tx29, x30, [sp, #16]
+\tmov\tw0, #1
+\tbl\t_f0
+\tmov\tw19, w0
+\tadrp\tx8, _add_seven@PAGE
+\tadd\tx8, x8, _add_seven@PAGEOFF
+\tbl\t_OUTLINED_FUNCTION_1
+\tadd\tw0, w0, w19
+\tldp\tx29, x30, [sp, #16]
+\tldp\tx20, x19, [sp], #32
+\tret
+_add_seven:
+\tadd\tw0, w0, w2
+\tret
+{mac_fns}_OUTLINED_FUNCTION_0:
+\tmov\tw1, #1
+\tmov\tw2, #7
+\tbr\tx8
+_OUTLINED_FUNCTION_1:
+\tmov\tw2, #7
+\tbr\tx8
+_OUTLINED_FUNCTION_PROLOG_x30x29x19x20x21x22:
+\tstp\tx22, x21, [sp, #-32]!
+\tstp\tx20, x19, [sp, #16]
+\tret
+_OUTLINED_FUNCTION_EPILOG_TAIL_x30x29x19x20x21x22:
+\tldp\tx29, x30, [sp, #32]
+\tldp\tx20, x19, [sp, #16]
+\tldp\tx22, x21, [sp], #48
+\tret
+\t.section\t__TEXT,__const
+{mac_jts}.subsections_via_symbols
+"""
+        mac_in = self.root / "mac_mc.s"
+        mac_out = self.root / "mac_mc_out.s"
+        mac_obj = self.root / "mac_mc.o"
+        mac_in.write_text(mac_asm, encoding="utf-8")
+        mac_summary = outliner_suffix.rewrite_assembly(mac_in, mac_out, is_macos=True, ir_path=ir_path)
+        self.assertEqual(1, mac_summary["rewritten_helpers"])
+        self.assertEqual(1, mac_summary["jt_helpers"])
+        self.assertEqual(1, mac_summary["prolog_helpers"])
+        subprocess.run(
+            [
+                str(LLVM_BIN / "llvm-mc"),
+                "-triple=arm64-apple-macosx15.0.0",
+                "-mcpu=apple-m1",
+                "-filetype=obj",
+                str(mac_out),
+                "-o",
+                str(mac_obj),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        outliner_suffix.verify_macho_cold_symbols(mac_obj, expected=set(mac_summary["expected_cold_symbols"]))
+
+        cc = shutil.which("cc")
+        if sys.platform == "darwin" and platform.machine() == "arm64" and cc is not None:
+            mac_bin = self.root / "mac_mc_bin"
+            subprocess.run([cc, "-arch", "arm64", str(mac_obj), "-o", str(mac_bin)], check=True, capture_output=True)
+            res = subprocess.run([str(mac_bin)], capture_output=True)
+            # _f0(1) = 25; _add_seven(25, 7) = 32; 32 + 25 = 57.
+            self.assertEqual(57, res.returncode)
+
+        elf_fns = "".join(
+            f'\t.section\t.text.unlikely.f{i},"ax",@progbits\n'
+            f"\t.p2align\t2\n"
+            f"\t.type\tf{i},@function\n"
+            f"f{i}:\n"
+            "\tstp\tx29, x30, [sp, #-48]!\n"
+            "\tbl\tOUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29\n"
+            "\tsub\tsp, sp, #32\n"
+            f"\tadrp\tx9, .LJTI_{i}\n"
+            f"\tadd\tx9, x9, :lo12:.LJTI_{i}\n"
+            f"\tadr\tx10, .LBB_{i}_0\n"
+            "\tldrh\tw11, [x9, x0, lsl #1]\n"
+            "\tadd\tx10, x10, x11, lsl #2\n"
+            "\tbr\tx10\n"
+            f".LBB_{i}_0:\n"
+            "\tmov\tw0, #1\n"
+            f"\tb\t.LBB_{i}_end\n"
+            f".LBB_{i}_1:\n"
+            "\tmov\tw0, #2\n"
+            f".LBB_{i}_end:\n"
+            "\tadd\tsp, sp, #32\n"
+            "\tb\tOUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29\n"
+            f".Lfunc_end_{i}:\n"
+            f"\t.size\tf{i}, .Lfunc_end_{i}-f{i}\n"
+            f'\t.section\t.rodata.unlikely.f{i},"a",@progbits\n'
+            f".LJTI_{i}:\n\t.hword\t(.LBB_{i}_0-.LBB_{i}_0)>>2\n\t.hword\t(.LBB_{i}_1-.LBB_{i}_0)>>2\n"
+            for i in range(5)
+        )
+        elf_asm = f"""\
+{elf_fns}\t.section\t.text.caller,"ax",@progbits
+caller:
+\tbl\tOUTLINED_FUNCTION_1
+\tret
+\t.section\t.text.OUTLINED_FUNCTION_0,"ax",@progbits
+OUTLINED_FUNCTION_0:
+\tmov\tw1, #1
+\tmov\tw2, #7
+\tbr\tx8
+\t.size\tOUTLINED_FUNCTION_0, .-OUTLINED_FUNCTION_0
+\t.section\t.text.OUTLINED_FUNCTION_1,"ax",@progbits
+OUTLINED_FUNCTION_1:
+\tmov\tw2, #7
+\tbr\tx8
+\t.size\tOUTLINED_FUNCTION_1, .-OUTLINED_FUNCTION_1
+\t.section\t.text.OUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29,"ax",@progbits
+OUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29:
+\tstp\tx22, x21, [sp, #16]
+\tstp\tx20, x19, [sp, #32]
+\tret
+\t.size\tOUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29, .-OUTLINED_FUNCTION_PROLOG_x19x20x21x22x30x29
+\t.section\t.text.OUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29,"ax",@progbits
+OUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29:
+\tldp\tx20, x19, [sp, #32]
+\tldp\tx22, x21, [sp, #16]
+\tldp\tx29, x30, [sp], #48
+\tret
+\t.size\tOUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29, .-OUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29
+\t.section\t".note.GNU-stack","",@progbits
+\t.addrsig
+"""
+        elf_in = self.root / "elf_mc.s"
+        elf_out = self.root / "elf_mc_out.s"
+        elf_in.write_text(elf_asm, encoding="utf-8")
+        elf_summary = outliner_suffix.rewrite_assembly(elf_in, elf_out, is_macos=False)
+        self.assertEqual(1, elf_summary["rewritten_helpers"])
+        self.assertEqual(1, elf_summary["jt_helpers"])
+        self.assertEqual(1, elf_summary["prolog_helpers"])
+        subprocess.run(
+            [
+                str(LLVM_BIN / "llvm-mc"),
+                "-triple=aarch64-linux-musl",
+                "-filetype=obj",
+                str(elf_out),
+                "-o",
+                os.devnull,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def _run_prolog_case(self, body: str, *, prolog_body: str | None = None, is_macos: bool = False) -> dict[str, object]:
+        pbody = prolog_body or "\tstp\tx20, x19, [sp, #16]\n\tret\n"
+        funcs = []
+        for i in range(6):
+            funcs.append(
+                f"c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\tOUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                f"{body}"
+                "\tadd\tsp, sp, #32\n"
+                "\tb\tepilog\n"
+                f"\t.size\tc{i}, .-c{i}\n"
+            )
+        asm = (
+            "\t.section\t.text.unlikely,\"ax\",@progbits\n"
+            + "".join(funcs)
+            + "OUTLINED_FUNCTION_PROLOG_safe:\n"
+            + pbody
+            + "\t.size\tOUTLINED_FUNCTION_PROLOG_safe, .-OUTLINED_FUNCTION_PROLOG_safe\n"
+        )
+        in_asm = self.root / "case.s"
+        out_asm = self.root / "case.out.s"
+        in_asm.write_text(asm, encoding="utf-8")
+        return outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=is_macos)
+
+    def test_x16_outlining_disabled_above_64_mib_text_limit(self) -> None:
+        self.assertEqual(64 * 1024 * 1024, outliner_suffix.MAX_X16_OUTLINING_TEXT_BYTES)
+
+        def build_asm(extra_text: str, extra_rodata: str = "") -> pathlib.Path:
+            jt = "".join(
+                f"j{i}:\n"
+                "\tldrb\tw8, [x16, x17]\n"
+                "\tadd\tx10, x10, x8, lsl #2\n"
+                "\tbr\tx10\n"
+                f"\t.size\tj{i}, .-j{i}\n"
+                for i in range(4)
+            )
+            prologs = "".join(
+                f"p{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\tOUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                "\tb\tepilog\n"
+                f"\t.size\tp{i}, .-p{i}\n"
+                for i in range(6)
+            )
+            asm = (
+                "\t.section\t.text.unlikely,\"ax\",@progbits\n"
+                + jt
+                + prologs
+                + "OUTLINED_FUNCTION_PROLOG_safe:\n"
+                "\tstp\tx20, x19, [sp, #16]\n"
+                "\tret\n"
+                "\t.text\n"
+                "pad:\n"
+                + extra_text
+                + "\t.rodata\n"
+                + extra_rodata
+            )
+            p = self.root / "range.s"
+            p.write_text(asm, encoding="utf-8")
+            return p
+
+        out = self.root / "range.out.s"
+        # Under 64 MiB (even with >64 MiB in non-executable .rodata): enabled.
+        ok_summary = outliner_suffix.rewrite_assembly(
+            build_asm("\t.space\t67000000\n", "\t.space\t80000000\n"),
+            out,
+            is_macos=False,
+        )
+        self.assertEqual(1, ok_summary["jt_helpers"])
+        self.assertEqual(1, ok_summary["prolog_helpers"])
+
+        # Over 64 MiB, non-constant .space, or .org in .text: fail closed.
+        for label, directive in (
+            ("over_64m_space", "\t.space\t67108864\n"),
+            ("over_64m_zero", "\t.zero\t67108868\n"),
+            ("over_64m_fill", "\t.fill\t16777216, 4, 0\n"),
+            ("over_64m_p2align", "\t.p2align\t27\n"),
+            ("over_64m_p2alignw", "\t.p2alignw\t27\n"),
+            ("over_64m_p2alignl", "\t.p2alignl\t27\n"),
+            ("nonconst_space", "\t.space\t.Lend - .Lstart\n"),
+            ("org_directive", "\t.org\t0x100\n"),
+            ("rept_directive", "\t.rept\t35000000\n\tnop\n\t.endr\n"),
+            ("irp_directive", "\t.irp\tx, 1, 2\n\tnop\n\t.endr\n"),
+            ("irpc_directive", "\t.irpc\tc, 0123\n\tnop\n\t.endr\n"),
+            ("macro_directive", "\t.macro\tbigpad\n\tnop\n\t.endm\n"),
+            ("upper_rept_directive", "\t.REPT\t4\n\tnop\n\t.endr\n"),
+        ):
+            with self.subTest(case=label):
+                blocked = outliner_suffix.rewrite_assembly(build_asm(directive), out, is_macos=False)
+                self.assertEqual(0, blocked["jt_helpers"], label)
+                self.assertEqual(0, blocked["prolog_helpers"], label)
+
+        # .macro defined in a non-executable section can still be invoked in .text: fail closed.
+        macro_ro = outliner_suffix.rewrite_assembly(
+            build_asm("", "\t.macro\tbigpad\n\tnop\n\t.endm\n"),
+            out,
+            is_macos=False,
+        )
+        self.assertEqual(0, macro_ro["jt_helpers"])
+        self.assertEqual(0, macro_ro["prolog_helpers"])
+
+        # .int (4 B) and .octa (16 B) count toward the 64 MiB executable limit.
+        self.assertEqual(4, outliner_suffix._estimate_directive_bytes(".int", "0"))
+        self.assertEqual(12, outliner_suffix._estimate_directive_bytes(".INT", "1, 2, 3"))
+        self.assertEqual(16, outliner_suffix._estimate_directive_bytes(".octa", "0"))
+        self.assertEqual(32, outliner_suffix._estimate_directive_bytes(".OCTA", "0, 1"))
+        int_pad = "\t.space\t67108000\n" + "\t.int\t" + ", ".join(["0"] * 256) + "\n"
+        octa_pad = "\t.space\t67108000\n" + "\t.octa\t" + ", ".join(["0"] * 64) + "\n"
+        for label, extra in (("over_64m_int", int_pad), ("over_64m_octa", octa_pad)):
+            with self.subTest(case=label):
+                blocked = outliner_suffix.rewrite_assembly(build_asm(extra), out, is_macos=False)
+                self.assertEqual(0, blocked["jt_helpers"], label)
+                self.assertEqual(0, blocked["prolog_helpers"], label)
+
+    def test_prolog_fusion_rejects_lr_uppercase_x30_bare_ret_pac_and_unsafe_helpers(self) -> None:
+        # Baseline clean helper + body must fuse.
+        self.assertEqual(1, self._run_prolog_case("\tadd\tx0, x0, #1\n")["prolog_helpers"])
+
+        for label, body in (
+            ("lr_read", "\tstr\tlr, [sp, #8]\n"),
+            ("LR_read", "\tstr\tLR, [sp, #8]\n"),
+            ("X30_read", "\tstr\tX30, [sp, #8]\n"),
+            ("W30_read", "\tmov\tw0, W30\n"),
+            ("bare_ret", "\tret\n"),
+            ("upper_RET", "\tRET\n"),
+            ("autiasp", "\tautiasp\n"),
+            ("autib1716", "\tautib1716\n"),
+            ("paciasp", "\tpaciasp\n"),
+            ("retaa", "\tretaa\n"),
+            ("retab", "\tretab\n"),
+            ("braaz", "\tbraaz\tx8\n"),
+            ("xpaci", "\txpaci\tx0\n"),
+            ("hint_autiasp", "\thint\t#29\n"),
+            ("hint_paciasp_hex", "\thint\t#0x19\n"),
+        ):
+            with self.subTest(body=label):
+                self.assertEqual(0, self._run_prolog_case(body)["prolog_helpers"], label)
+
+        for label, pbody in (
+            ("helper_x30", "\tstp\tx29, x30, [sp, #16]\n\tret\n"),
+            ("helper_X30", "\tstp\tx29, X30, [sp, #16]\n\tret\n"),
+            ("helper_lr", "\tstp\tx29, lr, [sp, #16]\n\tret\n"),
+            ("helper_LR", "\tstp\tx29, LR, [sp, #16]\n\tret\n"),
+            ("helper_X16", "\tstp\tX16, x19, [sp, #16]\n\tret\n"),
+            ("helper_W16", "\tstr\tW16, [sp, #16]\n\tret\n"),
+            ("helper_paciasp", "\tpaciasp\n\tstp\tx20, x19, [sp, #16]\n\tret\n"),
+        ):
+            with self.subTest(helper=label):
+                self.assertEqual(
+                    0,
+                    self._run_prolog_case("\tnop\n", prolog_body=pbody)["prolog_helpers"],
+                    label,
+                )
+
+    def test_prolog_fusion_rejects_x16_read_before_write_and_allows_write_first(self) -> None:
+        for label, body in (
+            ("mov_from_x16", "\tmov\tx0, x16\n"),
+            ("mov_from_X16", "\tmov\tx0, X16\n"),
+            ("mov_from_w16", "\tmov\tw0, w16\n"),
+            ("mov_from_W16", "\tmov\tw0, W16\n"),
+            ("str_x16", "\tstr\tx16, [sp, #8]\n"),
+            ("add_x16_rmw", "\tadd\tx16, x16, #1\n"),
+            ("mov_x16_self", "\tmov\tx16, x16\n"),
+            ("movk_x16", "\tmovk\tx16, #1, lsl #16\n"),
+            ("ldr_from_x16_base", "\tldr\tx0, [x16]\n"),
+            ("ldr_x16_from_x16_base", "\tldr\tx16, [x16, #8]\n"),
+            ("ldp_x16_base", "\tldp\tx16, x0, [x16]\n"),
+            ("cbz_x16", "\tcbz\tx16, .Lskip\n.Lskip:\n"),
+            ("branch_bypass_def", "\tcbz\tx0, .Lread\n\tmov\tx16, #1\n.Lread:\n\tmov\tx0, x16\n"),
+        ):
+            with self.subTest(reject=label):
+                self.assertEqual(0, self._run_prolog_case(body)["prolog_helpers"], label)
+
+        for label, body in (
+            ("adrp_then_add", "\tadrp\tx16, g\n\tadd\tx16, x16, :lo12:g\n"),
+            ("mov_w16_then_read", "\tmov\tw16, #5\n\tmov\tw0, w16\n"),
+            ("entry_def_across_label", "\tMOV\tX16, x0\n\tcbz\tx0, .Luse\n.Luse:\n\tmov\tx0, x16\n"),
+            ("ldp_def_then_read", "\tldp\tx0, x16, [sp]\n\tmov\tx0, x16\n"),
+        ):
+            with self.subTest(allow=label):
+                self.assertEqual(1, self._run_prolog_case(body)["prolog_helpers"], label)
+
+    def test_prolog_fusion_rejects_svc_hvc_smc_and_mid_function_nonlocal_labels(self) -> None:
+        for label, body in (
+            ("svc", "\tsvc\t#0\n"),
+            ("SVC_upper", "\tSVC\t#0x80\n"),
+            ("hvc", "\thvc\t#0\n"),
+            ("smc", "\tsmc\t#0\n"),
+        ):
+            with self.subTest(body=label):
+                self.assertEqual(0, self._run_prolog_case(body)["prolog_helpers"], label)
+            with self.subTest(helper=label):
+                self.assertEqual(
+                    0,
+                    self._run_prolog_case("\tnop\n", prolog_body=f"{body}\tret\n")["prolog_helpers"],
+                    label,
+                )
+
+        # Mid-function non-local label on ELF before `.size`: must not flush
+        # `prolog_candidate` early before scanning the remainder of the function.
+        elf_mid = (
+            "\tadd\tx0, x0, #1\n"
+            "mid_inline_label:\n"
+            "\tstr\tx30, [sp, #8]\n"
+        )
+        elf_funcs = []
+        for i in range(6):
+            elf_funcs.append(
+                f"c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\tOUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                f"{elf_mid.replace('mid_inline_label', f'mid_inline_label_{i}')}"
+                "\tadd\tsp, sp, #32\n"
+                "\tb\tepilog\n"
+                f"\t.size\tc{i}, .-c{i}\n"
+            )
+        elf_asm = (
+            '\t.section\t.text.unlikely,"ax",@progbits\n'
+            + "".join(elf_funcs)
+            + "OUTLINED_FUNCTION_PROLOG_safe:\n\tstp\tx20, x19, [sp, #16]\n\tret\n"
+            + "\t.size\tOUTLINED_FUNCTION_PROLOG_safe, .-OUTLINED_FUNCTION_PROLOG_safe\n"
+        )
+        in_elf = self.root / "mid_elf.s"
+        out_elf = self.root / "mid_elf.out.s"
+        in_elf.write_text(elf_asm, encoding="utf-8")
+        self.assertEqual(
+            0,
+            outliner_suffix.rewrite_assembly(in_elf, out_elf, is_macos=False)["prolog_helpers"],
+        )
+
+        # Mid-function non-local label on Mach-O (fallthrough before next symbol):
+        # must also reject prolog fusion fail-closed.
+        mac_ir = self.root / "mid_mac.ll"
+        mac_ir.write_text(
+            'target triple = "arm64-apple-macosx15.0.0"\n'
+            + "".join(f"define internal void @c{i}() #0 {{ ret void }}\n" for i in range(6))
+            + "attributes #0 = { cold minsize }\n",
+            encoding="utf-8",
+        )
+        mac_funcs = []
+        for i in range(6):
+            mac_funcs.append(
+                f"_c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\t_OUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                "\tadd\tx0, x0, #1\n"
+                f"_mid_inline_label_{i}:\n"
+                "\tstr\tx30, [sp, #8]\n"
+                "\tadd\tsp, sp, #32\n"
+                "\tb\t_epilog\n"
+            )
+        mac_asm = (
+            "\t.section\t__TEXT,__text,regular,pure_instructions\n"
+            + "".join(mac_funcs)
+            + "_OUTLINED_FUNCTION_PROLOG_safe:\n\tstp\tx20, x19, [sp, #16]\n\tret\n"
+            + ".subsections_via_symbols\n"
+        )
+        in_mac = self.root / "mid_mac.s"
+        out_mac = self.root / "mid_mac.out.s"
+        in_mac.write_text(mac_asm, encoding="utf-8")
+        self.assertEqual(
+            0,
+            outliner_suffix.rewrite_assembly(
+                in_mac, out_mac, is_macos=True, ir_path=mac_ir
+            )["prolog_helpers"],
+        )
+
+        # Mach-O mid-function non-local label preceded by conditional `b.<cond>`
+        # or unconditional terminators (`b`, `br`, `brk`, `udf`) inside the same
+        # function before `; -- End function` must fail closed.
+        for label, before_label in (
+            ("b.eq", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n"),
+            ("b.ne", "\tcmp\tx0, #0\n\tb.ne\t_mid_inline_label_{i}\n"),
+            ("b", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n\tadd\tsp, sp, #32\n\tb\t_epilog\n"),
+            ("br", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n\tbr\tx8\n"),
+            ("brk", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n\tbrk\t#1\n"),
+            ("udf", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n\tudf\t#0\n"),
+        ):
+            with self.subTest(macos_mid_label=label):
+                case_funcs = []
+                for i in range(6):
+                    case_funcs.append(
+                        f"_c{i}:\n"
+                        "\tstp\tx29, x30, [sp, #-16]!\n"
+                        "\tbl\t_OUTLINED_FUNCTION_PROLOG_safe\n"
+                        "\tsub\tsp, sp, #32\n"
+                        + before_label.format(i=i)
+                        + f"_mid_inline_label_{i}:\n"
+                        "\tstr\tx30, [sp, #8]\n"
+                        "\tadd\tsp, sp, #32\n"
+                        "\tb\t_epilog\n"
+                        "\t; -- End function\n"
+                    )
+                case_asm = (
+                    "\t.section\t__TEXT,__text,regular,pure_instructions\n"
+                    + "".join(case_funcs)
+                    + "_OUTLINED_FUNCTION_PROLOG_safe:\n\tstp\tx20, x19, [sp, #16]\n\tret\n"
+                    + "\t; -- End function\n"
+                    + ".subsections_via_symbols\n"
+                )
+                in_case = self.root / f"mid_mac_{label.replace('.', '_')}.s"
+                out_case = self.root / f"mid_mac_{label.replace('.', '_')}.out.s"
+                in_case.write_text(case_asm, encoding="utf-8")
+                summary = outliner_suffix.rewrite_assembly(
+                    in_case, out_case, is_macos=True, ir_path=mac_ir
+                )
+                self.assertEqual(0, summary["prolog_helpers"], label)
+                self.assertEqual(0, summary["prolog_rewritten_sites"], label)
+
+        # Conditional `b.eq` directly before a known IR function symbol without
+        # `; -- End function` falls through into the next symbol and must fail closed.
+        fallthrough_funcs = []
+        for i in range(6):
+            fallthrough_funcs.append(
+                f"_c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\t_OUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                "\tcmp\tx0, #0\n"
+                "\tb.eq\t_epilog\n"
+            )
+        fallthrough_asm = (
+            "\t.section\t__TEXT,__text,regular,pure_instructions\n"
+            + "".join(fallthrough_funcs)
+            + "_OUTLINED_FUNCTION_PROLOG_safe:\n\tstp\tx20, x19, [sp, #16]\n\tret\n"
+            + ".subsections_via_symbols\n"
+        )
+        in_ft = self.root / "mid_mac_beq_fallthrough.s"
+        out_ft = self.root / "mid_mac_beq_fallthrough.out.s"
+        in_ft.write_text(fallthrough_asm, encoding="utf-8")
+        with self.subTest(macos_beq_fallthrough=True):
+            self.assertEqual(
+                0,
+                outliner_suffix.rewrite_assembly(
+                    in_ft, out_ft, is_macos=True, ir_path=mac_ir
+                )["prolog_helpers"],
+            )
+
+        # PAC HINT encodings for pacia1716/pacib1716/autia1716/autib1716 read/write x16/x17.
+        for label, insn in (
+            ("hint_8", "\thint\t#8\n"),
+            ("hint_10", "\thint\t#10\n"),
+            ("hint_12", "\thint\t#12\n"),
+            ("hint_14", "\thint\t#14\n"),
+            ("hint_0x8", "\thint\t#0x8\n"),
+            ("hint_0xa", "\thint\t#0xa\n"),
+            ("hint_0xc", "\thint\t#0xc\n"),
+            ("hint_0xe", "\thint\t#0xe\n"),
+            ("hint_0xA", "\thint\t#0xA\n"),
+        ):
+            with self.subTest(pac_hint_body=label):
+                self.assertEqual(0, self._run_prolog_case(insn)["prolog_helpers"], label)
+            with self.subTest(pac_hint_helper=label):
+                self.assertEqual(
+                    0,
+                    self._run_prolog_case("\tnop\n", prolog_body=f"{insn}\tret\n")["prolog_helpers"],
+                    label,
+                )
+
+    def test_emit_candidate_object_passes_ir_path_on_aarch64_linux_for_guarded_symbols(self) -> None:
+        from scripts.pgso import linux
+
+        paths = PipelinePaths.create(self.root / "linux-guarded", selector="fx")
+        paths.profile_use_ir.write_text(
+            'target triple = "aarch64-unknown-linux-musl"\n'
+            'define internal void @guarded_nooutline_fn() cold nooutline { ret void }\n'
+            'define internal void @guarded_naked_fn() cold naked { ret void }\n'
+            'define internal void @normal_cold_fn() cold { ret void }\n',
+            encoding="utf-8",
+        )
+        asm_text = (
+            '\t.section\t.text.unlikely.guarded_nooutline_fn,"ax",@progbits\n'
+            'guarded_nooutline_fn:\n'
+            '\tldrb\tw10, [x9, x0]\n'
+            '\tadd\tx11, x11, x10, lsl #2\n'
+            '\tbr\tx11\n'
+            '\t.size\tguarded_nooutline_fn, .-guarded_nooutline_fn\n'
+            '\t.section\t.text.unlikely.guarded_naked_fn,"ax",@progbits\n'
+            'guarded_naked_fn:\n'
+            '\tldrb\tw10, [x9, x0]\n'
+            '\tadd\tx11, x11, x10, lsl #2\n'
+            '\tbr\tx11\n'
+            '\t.size\tguarded_naked_fn, .-guarded_naked_fn\n'
+            '\t.section\t.text.unlikely.normal_cold_fn,"ax",@progbits\n'
+            'normal_cold_fn:\n'
+            '\tldrb\tw10, [x9, x0]\n'
+            '\tadd\tx11, x11, x10, lsl #2\n'
+            '\tbr\tx11\n'
+            '\t.size\tnormal_cold_fn, .-normal_cold_fn\n'
+            '\t.section\t.text.OUTLINED_FUNCTION_0,"ax",@progbits\n'
+            'OUTLINED_FUNCTION_0:\n'
+            '\tadd\tx0, x0, #1\n'
+            '\tadd\tx0, x0, #2\n'
+            '\tret\n'
+            '\t.size\tOUTLINED_FUNCTION_0, .-OUTLINED_FUNCTION_0\n'
+            '\t.section\t.text.OUTLINED_FUNCTION_1,"ax",@progbits\n'
+            'OUTLINED_FUNCTION_1:\n'
+            '\tadd\tx0, x0, #2\n'
+            '\tret\n'
+            '\t.size\tOUTLINED_FUNCTION_1, .-OUTLINED_FUNCTION_1\n'
+            '\t.section\t.text.caller,"ax",@progbits\n'
+            'caller:\n'
+            '\tbl\tOUTLINED_FUNCTION_1\n'
+            '\tret\n'
+            '\t.size\tcaller, .-caller\n'
+        )
+        tc = types.SimpleNamespace(
+            target="aarch64-linux",
+            llc=pathlib.Path("/usr/bin/llc"),
+            llvm_mc=pathlib.Path("/usr/bin/llvm-mc"),
+            platform=linux.ARM64,
+        )
+        seen_ir_paths: list[pathlib.Path | None] = []
+        real_rewrite = outliner_suffix.rewrite_assembly
+
+        def spy_rewrite(*args, **kwargs):
+            seen_ir_paths.append(kwargs.get("ir_path"))
+            return real_rewrite(*args, **kwargs)
+
+        def fake_run(argv: tuple[str, ...], **_kwargs: object) -> None:
+            out_path = pathlib.Path(argv[-1])
+            if "-filetype=asm" in argv:
+                out_path.write_text(asm_text, encoding="utf-8")
+            else:
+                out_path.write_bytes(b"object")
+
+        with (
+            mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run),
+            mock.patch("scripts.pgso.outliner_suffix.rewrite_assembly", side_effect=spy_rewrite),
+        ):
+            emit_candidate_object(tc, paths)
+
+        self.assertEqual([paths.profile_use_ir], seen_ir_paths)
+        summary = json.loads((paths.logs / "outliner-suffix.json").read_text(encoding="utf-8"))
+        self.assertEqual(0, summary["jt_helpers"], summary)
+        self.assertEqual(0, summary["jt_rewritten_sites"], summary)
 
 
 if __name__ == "__main__":

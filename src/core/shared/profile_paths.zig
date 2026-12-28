@@ -28,14 +28,12 @@ pub const model_catalog_dir_name = "model-catalog";
 pub const mcp_credentials_dir_name = "mcp-credentials";
 /// The names of each MCP server's tools from its last list, one `<sha256>.json` per launch config.
 const mcp_tool_names_dir_name = "mcp-tools";
-pub const mcp_credentials_file_name = "credentials.json";
 
 const settings_file_name = "settings.json";
 /// The lock a settings save holds, beside the settings file.
 pub const settings_lock_file_name = "settings.lock";
 const mcp_config_file_name = "mcp.json";
 const managed_skills_dir_name = "skills";
-const mods_dir_name = "mods";
 const logs_dir_name = "logs";
 const trace_log_file_name = "trace.log";
 const recordings_dir_name = "recordings";
@@ -166,31 +164,12 @@ pub fn mcpConfigPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{mcp_config_file_name});
 }
 
-fn mcpCredentialsDir(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{mcp_credentials_dir_name});
-}
-
-fn mcpCredentialsPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{ mcp_credentials_dir_name, mcp_credentials_file_name });
-}
-
 pub fn mcpToolNamesDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{mcp_tool_names_dir_name});
 }
 
 pub fn managedSkillsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{managed_skills_dir_name});
-}
-
-pub fn modsDir(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{mods_dir_name});
-}
-
-/// The mods folder that sits beside a managed skills folder under the same
-/// fx folder (`rootPath` joins both). Null when the path has no parent.
-pub fn modsDirBesideSkills(alloc: Allocator, managed_skills_dir: []const u8) !?[]u8 {
-    const fx_folder = std.Io.Dir.path.dirname(managed_skills_dir) orelse return null;
-    return try std.Io.Dir.path.join(alloc, &.{ fx_folder, mods_dir_name });
 }
 
 /// `managedSkillsDir` inside `root_parent`, the folder that holds fx's
@@ -207,26 +186,6 @@ pub fn agentsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{agents_dir_name});
 }
 
-pub fn authPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{auth_file_name});
-}
-
-fn chatgptAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{chatgpt_auth_file_name});
-}
-
-fn googleAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{google_auth_file_name});
-}
-
-fn apiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{api_key_file_name});
-}
-
-fn geminiApiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{gemini_api_key_file_name});
-}
-
 pub fn sessionsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{sessions_dir_name});
 }
@@ -239,10 +198,6 @@ pub fn hostsDir(alloc: Allocator, home: []const u8) ![]u8 {
 
 pub fn promptHistoryPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{prompt_history_file_name});
-}
-
-fn backupsDir(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{backups_dir_name});
 }
 
 /// Workspace file index snapshots. Follows `FX_HOME` like every fx folder.
@@ -295,47 +250,9 @@ test "profile path helpers preserve current default locations" {
     defer alloc.free(mcp);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/mcp.json", mcp);
 
-    const mcp_credentials_dir = try mcpCredentialsDir(alloc, "/tmp/fake-home");
-    defer alloc.free(mcp_credentials_dir);
-    try std.testing.expectEqualStrings(
-        "/tmp/fake-home/.fx/mcp-credentials",
-        mcp_credentials_dir,
-    );
-
-    const mcp_credentials = try mcpCredentialsPath(alloc, "/tmp/fake-home");
-    defer alloc.free(mcp_credentials);
-    try std.testing.expectEqualStrings(
-        "/tmp/fake-home/.fx/mcp-credentials/credentials.json",
-        mcp_credentials,
-    );
-
     const skills = try managedSkillsDir(alloc, "/tmp/fake-home");
     defer alloc.free(skills);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/skills", skills);
-
-    const mods = try modsDir(alloc, "/tmp/fake-home");
-    defer alloc.free(mods);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/mods", mods);
-
-    const auth = try authPath(alloc, "/tmp/fake-home");
-    defer alloc.free(auth);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/auth.json", auth);
-
-    const chatgpt_auth = try chatgptAuthPath(alloc, "/tmp/fake-home");
-    defer alloc.free(chatgpt_auth);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/chatgpt-auth.json", chatgpt_auth);
-
-    const google_auth = try googleAuthPath(alloc, "/tmp/fake-home");
-    defer alloc.free(google_auth);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/google-auth.json", google_auth);
-
-    const api_key = try apiKeyPath(alloc, "/tmp/fake-home");
-    defer alloc.free(api_key);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/api-key", api_key);
-
-    const gemini_api_key = try geminiApiKeyPath(alloc, "/tmp/fake-home");
-    defer alloc.free(gemini_api_key);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/gemini-api-key", gemini_api_key);
 
     const sessions = try sessionsDir(alloc, "/tmp/fake-home");
     defer alloc.free(sessions);
@@ -344,10 +261,6 @@ test "profile path helpers preserve current default locations" {
     const history = try promptHistoryPath(alloc, "/tmp/fake-home");
     defer alloc.free(history);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/history.jsonl", history);
-
-    const backups = try backupsDir(alloc, "/tmp/fake-home");
-    defer alloc.free(backups);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/backups", backups);
 
     const logs = try logsDir(alloc, "/tmp/fake-home");
     defer alloc.free(logs);
@@ -405,9 +318,6 @@ test "FX_HOME moves every profile path and how messages name it" {
     const trace = try traceLogPath(alloc, "/tmp/fake-home");
     defer alloc.free(trace);
     try std.testing.expectEqualStrings("/tmp/fx-profile/logs/trace.log", trace);
-    const mods = try modsDir(alloc, "/tmp/fake-home");
-    defer alloc.free(mods);
-    try std.testing.expectEqualStrings("/tmp/fx-profile/mods", mods);
 
     try useFxHome("/fx", null);
     try std.testing.expectEqualStrings("/", rootParent("/tmp/fake-home"));

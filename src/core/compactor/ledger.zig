@@ -38,14 +38,21 @@ pub const Heading = struct {
     /// line naming each tool call, like `T12 shell: zig build test`.
     begins: []const u8 = "",
     tools: []const []const u8 = &.{},
+    /// Another agent's report or message opened the turn: its notes say
+    /// what it reported, since the compacted text keeps only its start.
+    from_agent: bool = false,
 };
 
 /// What one request asks notes for.
-pub const Asked = struct {
+const Asked = struct {
     /// The complete turns to note, in order.
     turns: []const Heading = &.{},
     /// A turn still in progress follows them; its number is not used.
     open: ?Heading = null,
+    /// Tool calls of the turn in progress stay in the conversation after the
+    /// ones `open` lists. Without them, the model has not answered the
+    /// results of the last calls listed yet.
+    open_calls_stay: bool = false,
     /// The highest number of each kind of entry so far, in `entry_kinds`
     /// order; new entries are numbered above them.
     highest: [entry_kinds.len]usize = @splat(0),
@@ -83,10 +90,12 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
         try text.appendSlice(alloc, "\nUnder each heading:\n" ++ in_between_label ++
             " one to three sentences on what the assistant did before its final reply: what it looked at, what it found, what it changed or decided. Leave out what the final reply already says. Write \"none\" when there was nothing.\n" ++
             "Then one line for every tool call of the turn, starting with its ID like `T<number>:`, at most 15 words: why it was used and what it showed that matters. Calls with one purpose may share a line that starts `T<first>\u{2013}T<last>:`.\n");
-        if (asked.open != null) try text.appendSlice(alloc, if (asked.after_conversation)
+        if (asked.open != null) try text.appendSlice(alloc, if (!asked.after_conversation)
+            "For the turn in progress, give its notes so far.\n"
+        else if (asked.open_calls_stay)
             "For the turn in progress, give its notes so far, through the last tool call listed under its heading; the calls after it stay in the conversation.\n"
         else
-            "For the turn in progress, give its notes so far.\n");
+            "For the turn in progress, give its notes so far, through the last tool call listed under its heading. None of its calls stay in the conversation, and the assistant has not yet read the results of the last ones listed: note what they returned.\n");
         try text.append(alloc, '\n');
     } else {
         try text.appendSlice(alloc, "\n\n");
@@ -98,7 +107,7 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
     });
     try text.appendSlice(alloc, "Facts:\nF1, F2, ...: facts the work depends on, from these turns: names, paths, values, results, causes.\n\n" ++
         "Decisions:\nD1, D2, ...: each decision and why. When it changes an earlier entry, end with \"replaces\" and that entry's ID.\n\n" ++
-        "Status:\nS1, S2, ...: where each part of the work stands now. When it updates an earlier entry, or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.\n\n" ++
+        "Status:\nS1, S2, ...: where each part of the work stands as of the last tool call listed above, as its results show. A call whose results the assistant has not acted on yet is not done: say what it returned, and put what is left under Open. When it updates an earlier entry, or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.\n\n" ++
         "Open:\nO1, O2, ...: questions waiting on the user, and next steps the user asked for.\n\n");
     if (asked.fold > 0) try writeEarlierSection(alloc, text, asked.fold, asked.after_conversation);
     try text.appendSlice(alloc, "Never repeat or rewrite an entry that already exists; add a new one that replaces it. Write \"none\" under a section with nothing new.");
@@ -107,9 +116,11 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
 }
 
 /// The section for the summary that stands in for the previous compaction,
-/// saved whole as L<fold>.
+/// saved whole as L<fold>. Its rules stay in view; its status and open
+/// entries leave with it (`summarize.zig` foldPrevious), so the model writes
+/// again those still in force.
 fn writeEarlierSection(alloc: Allocator, text: *std.ArrayList(u8), fold: usize, after_conversation: bool) Allocator.Error!void {
-    try text.print(alloc, "Earlier:\nthree to five sentences that stand in for the earlier compacted conversation {s}, which is saved whole as L{d} and leaves what the next assistant sees: what the user wanted, what was done and found, the decisions still in force, and where the work stood when it ended. Cover only that conversation; the turns after it and any turn in progress stay in view with the user's messages word for word, so leave them out. Its rules, status and open entries stay as they are, so do not repeat them.\n\n", .{
+    try text.print(alloc, "Earlier:\nthree to five sentences that stand in for the earlier compacted conversation {s}, which is saved whole as L{d} and leaves what the next assistant sees: what the user wanted, what was done and found, the decisions still in force, and where the work stood when it ended. Cover only that conversation; the turns after it and any turn in progress stay in view with the user's messages word for word, so leave them out. Its rules stay as they are, so do not repeat them. Its status and open entries leave with it: write again, as new Status and Open entries, each one still in force after the turns that follow it, and leave out those they answered or finished.\n\n", .{
         if (after_conversation) "at the start of the conversation above" else "shown above",
         fold,
     });
@@ -123,9 +134,11 @@ const entry_kinds = checkpoint.entry_kinds;
 /// the first reply's too.
 pub fn writeFollowUp(alloc: Allocator, text: *std.ArrayList(u8), missing: []const Heading, highest: [entry_kinds.len]usize, after_conversation: bool, fold: usize) Allocator.Error!void {
     if (missing.len == 0) {
-        try text.appendSlice(alloc, "Your notes left out the summary of the earlier compacted conversation. Write only that now, under this heading:\n\n");
+        try text.appendSlice(alloc, "Your notes left out the summary of the earlier compacted conversation. Write it now, under this heading:\n\n");
         try writeEarlierSection(alloc, text, fold, after_conversation);
-        if (after_conversation) try text.appendSlice(alloc, "Answer with text only and call no tools." ++ from_fx);
+        try text.appendSlice(alloc, "Write those Status and Open entries after it, unless your notes above already have them, each starting with its ID and where it comes from.");
+        try writeHighestIds(alloc, text, highest);
+        try text.appendSlice(alloc, if (after_conversation) " Answer with text only and call no tools." ++ from_fx else " Write only these notes.");
         return;
     }
     try text.appendSlice(alloc, "Your notes on the turns above left some out. Write the notes for only these turns now, each heading followed by its notes:\n\n");
@@ -165,6 +178,7 @@ fn writeHeadingRest(alloc: Allocator, text: *std.ArrayList(u8), turn: Heading) A
         try text.print(alloc, " (T{d}\u{2013}T{d})", .{ turn.first_tool, turn.last_tool });
     }
     if (turn.begins.len > 0) try text.print(alloc, ", which begins \u{201c}{s}\u{201d}", .{turn.begins});
+    if (turn.from_agent) try text.appendSlice(alloc, "; another agent's report or message opened it: its In between says what that reported");
     try text.append(alloc, '\n');
     for (turn.tools) |line| try text.print(alloc, "  {s}\n", .{line});
 }
@@ -382,6 +396,9 @@ pub const Written = struct {
     earlier: []const u8 = "",
     /// Entries left out because they repeat an existing entry word for word.
     repeated: usize = 0,
+    /// The IDs of the earlier entries those repeated: the model still holds
+    /// them in force, so they count as current (`summarize.zig` fitWithin).
+    reasserted: []const []const u8 = &.{},
     /// Entries kept under the next free ID because theirs was taken.
     renumbered: usize = 0,
     /// Notes left out because this request has no such turn or tool call.
@@ -548,6 +565,7 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
     const fates = try arena.alloc(Fate, found.len);
     const before = checkpoint.highestIds(.{ .entries = earlier, .highest = highest });
     var next = before;
+    var reasserted: std.ArrayList([]const u8) = .empty;
     // An entry another one replaced is no longer in force, so the same words
     // under a new ID state it again rather than repeat it.
     var replaced: std.ArrayList([]const u8) = .empty;
@@ -557,15 +575,16 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
         // The request asks for new entries numbered after the highest, so a
         // model that files an entry again gives it a new ID: the same words
         // in the same section repeat it, whatever the ID.
-        const repeats_earlier = for (earlier) |entry| {
-            if (std.mem.eql(u8, entry.id, item.id) and std.mem.eql(u8, entry.text[entry.id.len..], rest)) break true;
+        const repeated: ?[]const u8 = for (earlier) |entry| {
             if (entry.id.len == 0 or entry.id[0] != item.id[0] or !std.mem.startsWith(u8, entry.text, entry.id)) continue;
-            if (sameWords(entry.text[entry.id.len..], rest) and !isReplaced(replaced.items, entry.id)) break true;
-        } else false;
+            if (std.mem.eql(u8, entry.id, item.id) and std.mem.eql(u8, entry.text[entry.id.len..], rest)) break entry.id;
+            if (sameWords(entry.text[entry.id.len..], rest) and !isReplaced(replaced.items, entry.id)) break entry.id;
+        } else null;
+        if (repeated) |id| try reasserted.append(arena, id);
         const repeats_reply = for (found[0..index], fates[0..index]) |other, other_fate| {
             if (other_fate != .repeat and other.id[0] == item.id[0] and sameWords(entryRest(other), rest)) break true;
         } else false;
-        if (repeats_earlier or repeats_reply or copiesReplaced(rest)) {
+        if (repeated != null or repeats_reply or copiesReplaced(rest)) {
             fate.* = .repeat;
             written.repeated += 1;
             continue;
@@ -600,6 +619,7 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
     }
     if (written.renumbered > 0) trace.log(false, "compaction entries renumbered because their IDs were taken or far above the highest count={d}", .{written.renumbered});
     written.entries = entries.items;
+    written.reasserted = reasserted.items;
     return written;
 }
 
@@ -887,12 +907,25 @@ pub const Call = struct {
     number: usize,
     name: []const u8,
     arguments: []const u8,
+    /// The call's result as the model read it, or empty when none was
+    /// recorded.
+    result: []const u8 = "",
+};
+
+/// What fx's toolbox tool is in this build, as the list of skills and MCP
+/// tools reads its calls.
+const Toolbox = struct {
+    /// The name its calls have (`compactor.Request.toolbox_name`).
+    name: []const u8,
+    /// What an open's result shows it opened, or null when it can't tell
+    /// (`compactor.Request.toolbox_opened`).
+    opened: ?*const fn (result: []const u8) ?types.ToolboxEntryKind = null,
 };
 
 /// `earlier` with the skills and MCP tools that `calls` used added, each
-/// counted, in the order first used. `toolbox_name` names a call to fx's
-/// toolbox tool, or is null where there is none. `arena` owns the result.
-pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call, toolbox_name: ?[]const u8) Allocator.Error![]const checkpoint.Used {
+/// counted, in the order first used. `toolbox` is fx's toolbox tool, or null
+/// where there is none. `arena` owns the result.
+pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call, toolbox: ?Toolbox) Allocator.Error![]const checkpoint.Used {
     var list: std.ArrayList(checkpoint.Used) = .empty;
     for (earlier) |entry| {
         var copy = entry;
@@ -900,7 +933,7 @@ pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []cons
         try list.append(arena, copy);
     }
     for (calls) |call| {
-        const found = try usedBy(arena, call, toolbox_name) orelse continue;
+        const found = try usedBy(arena, call, toolbox) orelse continue;
         const entry = for (list.items) |*existing| {
             if (existing.kind == found.kind and std.mem.eql(u8, existing.name, found.name)) break existing;
         } else {
@@ -917,18 +950,24 @@ const Found = struct { kind: checkpoint.Used.Kind, name: []const u8 };
 
 /// The skill or MCP tool a call used: a `skill` call's location (and
 /// resource), an MCP tool by its name, an `mcp_features` call by its server
-/// and action, or what a call to fx's toolbox tool, named `toolbox_name`,
-/// opened or ran.
-fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Error!?Found {
-    if (toolbox_name != null and std.mem.eql(u8, call.name, toolbox_name.?)) {
+/// and action, or what a call to fx's `toolbox` tool opened or ran.
+fn usedBy(arena: Allocator, call: Call, toolbox: ?Toolbox) Allocator.Error!?Found {
+    if (toolbox != null and std.mem.eql(u8, call.name, toolbox.?.name)) {
         if (try stringArgument(arena, call.arguments, "run")) |tool| {
             return if (types.isMcpToolName(tool)) .{ .kind = .mcp, .name = tool } else null;
         }
         const opened = try stringArgument(arena, call.arguments, "open") orelse return null;
-        // An MCP tool's definition isn't a use of it. Any other open is
-        // counted as the skill it most often is; a server's name can't be
-        // told apart from a skill's here.
+        // An MCP tool's definition isn't a use of it.
         if (types.isMcpToolName(opened)) return null;
+        // An MCP server is listed by its name, which no MCP tool's name is
+        // (`checkpoint.Used.name`). The open's own kind decides, then what
+        // its result shows it opened. Any other open is counted as the
+        // skill it most often is.
+        const named: ?types.ToolboxEntryKind = if (try stringArgument(arena, call.arguments, "kind")) |kind| std.meta.stringToEnum(types.ToolboxEntryKind, kind) else null;
+        const kind = named orelse if (toolbox.?.opened) |opened_by| opened_by(call.result) else null;
+        if (kind == .mcp_server) return .{ .kind = .mcp, .name = opened };
+        // A built-in tool's definition isn't a use either.
+        if (kind == .tool) return null;
         const resource = try stringArgument(arena, call.arguments, "resource") orelse "";
         const name = if (resource.len == 0) opened else try arena.print("{s} {s}", .{ opened, resource });
         return .{ .kind = .skill, .name = name };
@@ -941,7 +980,7 @@ fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Err
     }
     // The v1 client's `mcp_features` tool is gone, but sessions saved
     // before it was removed still hold its calls, and a compaction of one must
-    // keep counting them as MCP use (R3.5).
+    // keep counting them as MCP use (RULES H2).
     if (std.mem.eql(u8, call.name, "mcp_features")) {
         const server = try stringArgument(arena, call.arguments, "server") orelse "";
         const action = try stringArgument(arena, call.arguments, "action") orelse "";
@@ -970,14 +1009,14 @@ test "a toolbox call is used as the skill it opened or the MCP tool it ran" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const opened = (try usedBy(arena, .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"fx-commit\",\"resource\":\"ship.md\"}" }, "toolbox")).?;
+    const opened = (try usedBy(arena, .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"fx-commit\",\"resource\":\"ship.md\"}" }, .{ .name = "toolbox" })).?;
     try std.testing.expectEqual(checkpoint.Used.Kind.skill, opened.kind);
     try std.testing.expectEqualStrings("fx-commit ship.md", opened.name);
-    const ran = (try usedBy(arena, .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_linear_get_issue\",\"arguments\":{}}" }, "toolbox")).?;
+    const ran = (try usedBy(arena, .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_linear_get_issue\",\"arguments\":{}}" }, .{ .name = "toolbox" })).?;
     try std.testing.expectEqual(checkpoint.Used.Kind.mcp, ran.kind);
     try std.testing.expectEqualStrings("mcp_linear_get_issue", ran.name);
-    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 3, .name = "toolbox", .arguments = "{\"open\":\"mcp_linear_get_issue\"}" }, "toolbox"));
-    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 4, .name = "toolbox", .arguments = "{\"run\":\"install_skill\",\"arguments\":{}}" }, "toolbox"));
+    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 3, .name = "toolbox", .arguments = "{\"open\":\"mcp_linear_get_issue\"}" }, .{ .name = "toolbox" }));
+    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 4, .name = "toolbox", .arguments = "{\"run\":\"install_skill\",\"arguments\":{}}" }, .{ .name = "toolbox" }));
 }
 
 test "where fx has no toolbox, a host's own tool named toolbox opens and runs nothing" {
@@ -991,7 +1030,7 @@ test "where fx has no toolbox, a host's own tool named toolbox opens and runs no
         .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_host_echo\",\"arguments\":{}}" },
     };
     try std.testing.expectEqual(@as(usize, 0), (try addUsed(arena, &.{}, &calls, null)).len);
-    try std.testing.expectEqual(@as(usize, 2), (try addUsed(arena, &.{}, &calls, "toolbox")).len);
+    try std.testing.expectEqual(@as(usize, 2), (try addUsed(arena, &.{}, &calls, .{ .name = "toolbox" })).len);
 }
 
 test "a saved entry with an empty ID is skipped when new IDs are numbered" {
@@ -1215,7 +1254,7 @@ test "skills and MCP tools are listed from their calls, counted in the order fir
         .{ .number = 13, .name = "skill", .arguments = "{\"location\":\"skill:ab:4/zig\",\"resource\":\"references/io.md\"}" },
         .{ .number = 14, .name = "skill", .arguments = "not json" },
     };
-    const used = try addUsed(arena, &earlier, &calls, "toolbox");
+    const used = try addUsed(arena, &earlier, &calls, .{ .name = "toolbox" });
     try testing.expectEqual(@as(usize, 4), used.len);
     try testing.expectEqual(@as(usize, 2), used[0].calls);
     try testing.expectEqual(@as(usize, 9), used[0].last_tool);
@@ -1305,6 +1344,22 @@ test "the request asks only for the new turns and numbers entries after the high
     try testing.expect(std.mem.find(u8, text.items, "Under each heading") == null);
 }
 
+test "the request asks for status as of the last tool call listed, and a call not acted on yet is not done" {
+    // A summary that wrote a read file as processed made the model skip it:
+    // the assistant had not yet acted on the read when the turn was compacted.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    const turns = [_]Heading{.{ .number = 1, .first_tool = 1, .last_tool = 2 }};
+    for ([_]bool{ true, false }) |after_conversation| {
+        text.clearRetainingCapacity();
+        try writeRequest(testing.allocator, &text, .{ .turns = &turns, .open = .{ .number = 0, .first_tool = 3, .last_tool = 4 }, .saved = true, .after_conversation = after_conversation });
+        try testing.expect(std.mem.find(u8, text.items, "\nStatus:\nS1, S2, ...: where each part of the work stands as of the last tool call listed above, as its results show. A call whose results the assistant has not acted on yet is not done: say what it returned, and put what is left under Open.") != null);
+        try testing.expect(std.mem.find(u8, text.items, "stands now") == null);
+        // An update still closes the entry it replaces.
+        try testing.expect(std.mem.find(u8, text.items, "or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.") != null);
+    }
+}
+
 test "a heading counts with its tool calls or a title after it, but not inside a sentence" {
     for ([_][]const u8{ "Turn 12", "[Turn 12]:", "Turn 12 (T40\u{2013}T45)", "Turn 12: fixing the loader", "Turn 12 \u{2013} fixing the loader", "Turn 12 - build" }) |line| {
         try testing.expectEqual(@as(?usize, 12), turnNumber(line));
@@ -1313,4 +1368,84 @@ test "a heading counts with its tool calls or a title after it, but not inside a
     for ([_][]const u8{ "Turn 12 was slow", "Turn 12a", "Turn in progressive", "Turn 0", "Turns 1 to 3" }) |line| {
         try testing.expectEqual(@as(?usize, null), turnNumber(line));
     }
+}
+
+test "read ignores earlier entries whose text does not start with their ID" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zero_highest: [entry_kinds.len]usize = @splat(0);
+
+    const empty_known: Known = .{ .turns = &.{}, .tools = &.{} };
+    const shorter = [_]checkpoint.Entry{.{ .id = "D10", .text = "x" }};
+    const r1 = try read(arena, "Decisions:\n- D10: keep", empty_known, &shorter, zero_highest);
+    try testing.expectEqual(@as(usize, 0), r1.repeated);
+    try testing.expectEqual(@as(usize, 1), r1.entries.len);
+    try testing.expectEqualStrings("D11", r1.entries[0].id);
+
+    const empty_text = [_]checkpoint.Entry{.{ .id = "D1", .text = "" }};
+    const r2 = try read(arena, "Decisions:\n- D1: keep", empty_known, &empty_text, zero_highest);
+    try testing.expectEqual(@as(usize, 0), r2.repeated);
+    try testing.expectEqual(@as(usize, 1), r2.entries.len);
+
+    const wrong_prefix = [_]checkpoint.Entry{.{ .id = "D1", .text = "XX: keep" }};
+    const r3 = try read(arena, "Decisions:\n- D1: keep", empty_known, &wrong_prefix, zero_highest);
+    try testing.expectEqual(@as(usize, 0), r3.repeated);
+    try testing.expectEqual(@as(usize, 1), r3.entries.len);
+
+    const exact = [_]checkpoint.Entry{.{ .id = "D1", .text = "D1: keep" }};
+    const r4 = try read(arena, "Decisions:\n- D1: keep", empty_known, &exact, zero_highest);
+    try testing.expectEqual(@as(usize, 1), r4.repeated);
+    try testing.expectEqual(@as(usize, 0), r4.entries.len);
+}
+
+const compactor_ledger_read_buffer_bytes = 2048;
+
+fn fuzzCompactorLedgerRead(_: void, smith: *std.testing.Smith) !void {
+    var input: [compactor_ledger_read_buffer_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    const bytes = input[0..len];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Split bytes on 0x00 into (earlier id, earlier text) pairs, ending with reply.
+    var parts: [17][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, bytes, 0);
+    while (it.next()) |part| {
+        if (count == parts.len) break;
+        parts[count] = part;
+        count += 1;
+    }
+    var earlier: [8]checkpoint.Entry = undefined;
+    const pair_count = if (count >= 3) @min((count - 1) / 2, earlier.len) else 0;
+    for (0..pair_count) |i| {
+        earlier[i] = .{ .id = parts[i * 2], .text = parts[i * 2 + 1] };
+    }
+    const reply = if (count > 0) parts[count - 1] else "";
+    const zero_highest: [entry_kinds.len]usize = @splat(0);
+    const written = try read(arena, reply, .{ .turns = &.{ 1, 2 }, .tools = &.{ 1, 2 }, .open = true }, earlier[0..pair_count], zero_highest);
+    for (written.entries) |entry| {
+        try testing.expect(std.mem.startsWith(u8, entry.text, entry.id));
+    }
+}
+
+test "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking" {
+    try std.testing.fuzz({}, fuzzCompactorLedgerRead, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "D10\x00x\x00Decisions:\n- D10: keep",
+            "D1\x00\x00Decisions:\n- D1: keep",
+            "D1\x00XX: keep\x00Decisions:\n- D1: keep",
+            "D1\x00D1: keep\x00Decisions:\n- D1: keep",
+            "\x00abc\x00Rules:\n- R1: rule",
+            "R99\x00short\x00F2\x00F2: ok\x00Rules:\n- R99: one\nFacts:\n- F2: ok",
+        }) ++ @import("fuzz_corpus").compactor_ledger_read.*),
+    });
+}
+
+test "every saved input of the compactor_ledger_read fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").compactor_ledger_read, compactor_ledger_read_buffer_bytes);
 }

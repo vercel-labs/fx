@@ -18,7 +18,6 @@ const types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const quiesce = @import("../quiesce/quiesce.zig");
 const continuation = @import("../continuation/continuation.zig");
-const session_adapter = @import("session_adapter.zig");
 const checkpoint_codec = @import("../agent/runtime/checkpoint.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
@@ -26,7 +25,7 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const Allocator = std.mem.Allocator;
 const Unstored = session_sink.Unstored;
 
-pub const Event = journal.Event;
+const Event = journal.Event;
 pub const max_load_bytes = journal.max_load_bytes;
 /// What a save of the running turn is for (`Journal.yieldsAt`).
 pub const QuiesceKind = quiesce.Boundary.Kind;
@@ -419,7 +418,7 @@ pub const Journal = struct {
     }
 
     /// The images events and snapshots name, when the host keeps a store.
-    pub fn storedImages(self: *const Journal) ?*const session_codec.StoredImages {
+    fn storedImages(self: *const Journal) ?*const session_codec.StoredImages {
         return if (self.image_store) &self.stored_images else null;
     }
 
@@ -520,7 +519,7 @@ pub const Journal = struct {
     /// Whether the session is at a turn that yielded and nothing else waits:
     /// no call a crash left running, no input for the turn, no follow-up. A
     /// snapshot can stand for it with the open turn in it.
-    pub fn yieldedQuiet(self: *const Journal) bool {
+    fn yieldedQuiet(self: *const Journal) bool {
         return self.progress_open and self.pending_resume != null and self.pending_resume_yielded and
             !self.cancel_marked and self.pending_resume_answered == null and self.pending_inputs.len == 0 and
             self.steers_waiting == 0 and self.follow_ups_waiting == 0;
@@ -582,7 +581,9 @@ pub const Journal = struct {
                 open_turn_names_images = session_codec.checkpointNamesImages(self.pending_resume.?, null, null);
             }
         }
-        const snapshot_bytes = if (yielded and session_codec.executionUsesNotesSchema(self.pending_resume.?.execution))
+        const snapshot_bytes = if (yielded and session_codec.executionHasPersistedProvenance(self.pending_resume.?.execution, 0))
+            journal.encodeSnapshotWithProvenance(alloc, at_seq, self.cursor.turn, self.last_turn_id.slice(), open_turn.written(), checkpoint)
+        else if (yielded and session_codec.executionUsesNotesSchema(self.pending_resume.?.execution))
             journal.encodeSnapshotWithNotes(alloc, at_seq, self.cursor.turn, self.last_turn_id.slice(), open_turn.written(), checkpoint)
         else if (open_turn_names_images)
             journal.encodeSnapshotNamingImages(alloc, at_seq, self.cursor.turn, self.last_turn_id.slice(), open_turn.written(), checkpoint)
@@ -1586,6 +1587,7 @@ test "a resumed turn that stopped between steps carries no confirmed-tool prompt
 
 test "a resumed turn runs again the calls the host asks for and leaves the rest to the model" {
     const alloc = std.testing.allocator;
+    const session_adapter = @import("session_adapter.zig");
     var calls = [_]types.ToolCall{
         .{ .id = "call-1", .name = "read", .arguments_json = "{}" },
         .{ .id = "call-2", .name = "send", .arguments_json = "{}" },
@@ -1612,6 +1614,7 @@ test "a resumed turn runs again the calls the host asks for and leaves the rest 
 
 test "a resume cancelled during a rerun keeps that call and the later ones answered" {
     const alloc = std.testing.allocator;
+    const session_adapter = @import("session_adapter.zig");
     var calls = [_]types.ToolCall{
         .{ .id = "call-1", .name = "read", .arguments_json = "{}" },
         .{ .id = "call-2", .name = "read", .arguments_json = "{}" },

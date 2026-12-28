@@ -15,7 +15,6 @@ const FileOperation = struct {
     kind: OperationKind,
     path: []u8,
     previous_content: ?[]u8,
-    timestamp_ms: i64,
 };
 
 const UndoResult = union(enum) {
@@ -278,7 +277,7 @@ test "lockPaths lists the tracked paths oldest first" {
     var tracker: ChangeTracker = .{};
     defer tracker.deinit(alloc);
     for ([_][]const u8{ "/w/a.zig", "/w/b.zig" }) |path| {
-        try tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, path), .previous_content = null, .timestamp_ms = 1 });
+        try tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, path), .previous_content = null });
     }
 
     var storage: [ChangeTracker.max_listed_paths][]const u8 = undefined;
@@ -297,7 +296,7 @@ test "lockPaths lists resumed edits before tracked ones, and clear drops both" {
         var buffer: [32]u8 = undefined;
         try tracker.recordResumedEdit(alloc, try std.mem.print(&buffer, "old-{d}.zig", .{number}));
     }
-    try tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/new.zig"), .previous_content = null, .timestamp_ms = 1 });
+    try tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/new.zig"), .previous_content = null });
 
     var storage: [ChangeTracker.max_listed_paths][]const u8 = undefined;
     {
@@ -345,7 +344,7 @@ test "lockPaths reads whole paths while another thread pushes past the cap" {
             var buffer: [32]u8 = undefined;
             for (0..push_count) |number| {
                 const path = try std.mem.print(&buffer, "/w/file-{d}.zig", .{number});
-                try target.pushOperation(alloc, .{ .kind = .write, .path = try alloc.dupe(u8, path), .previous_content = null, .timestamp_ms = 1 });
+                try target.pushOperation(alloc, .{ .kind = .write, .path = try alloc.dupe(u8, path), .previous_content = null });
             }
         }
     };
@@ -385,7 +384,6 @@ test "clear releases operations and leaves the tracker empty" {
         .kind = .edit,
         .path = try alloc.dupe(u8, "/workspace/a.txt"),
         .previous_content = try alloc.dupe(u8, "before"),
-        .timestamp_ms = 1,
     });
 
     tracker.clear(alloc);
@@ -397,7 +395,6 @@ test "clear releases operations and leaves the tracker empty" {
         .kind = .write,
         .path = try alloc.dupe(u8, "/workspace/reused.txt"),
         .previous_content = null,
-        .timestamp_ms = 2,
     });
     try std.testing.expectEqual(@as(usize, 1), tracker.stack.items.len);
     try std.testing.expectEqualStrings("/workspace/reused.txt", tracker.stack.items[0].path);
@@ -413,7 +410,6 @@ test "pushOperation evicts the oldest operation with stable ordering" {
             .kind = .write,
             .path = try alloc.print("/tracked/file-{d}", .{i}),
             .previous_content = null,
-            .timestamp_ms = @intCast(i),
         });
     }
 
@@ -438,7 +434,6 @@ test "undoLast restores previous content for write and edit operations" {
         .kind = .write,
         .path = try alloc.dupe(u8, path),
         .previous_content = try alloc.dupe(u8, "original"),
-        .timestamp_ms = 1,
     });
 
     const result = tracker.undoLast(alloc);
@@ -471,7 +466,6 @@ test "undoLast deletes new write and edit operations" {
         .kind = .edit,
         .path = try alloc.dupe(u8, path),
         .previous_content = null,
-        .timestamp_ms = 1,
     });
 
     const result = tracker.undoLast(alloc);
@@ -500,7 +494,6 @@ test "undoLast reports deleted for a new write when the file is already absent" 
         .kind = .write,
         .path = try alloc.dupe(u8, path),
         .previous_content = null,
-        .timestamp_ms = 1,
     });
 
     const result = tracker.undoLast(alloc);
@@ -529,6 +522,8 @@ test "undoLast reports unavailable when a new file cannot be deleted" {
     defer alloc.free(dir_path);
     const dir_path_z = try alloc.dupeSentinel(u8, dir_path, 0);
     defer alloc.free(dir_path_z);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     if (std.c.chmod(dir_path_z.ptr, 0o500) != 0) return error.SkipZigTest;
     defer _ = std.c.chmod(dir_path_z.ptr, 0o700);
 
@@ -538,7 +533,6 @@ test "undoLast reports unavailable when a new file cannot be deleted" {
         .kind = .write,
         .path = try alloc.dupe(u8, path),
         .previous_content = null,
-        .timestamp_ms = 1,
     });
 
     switch (tracker.undoLast(alloc)) {
@@ -568,7 +562,6 @@ test "undoLast pops before filesystem restore failures, reports them, and does n
         .kind = .write,
         .path = try alloc.dupe(u8, path),
         .previous_content = try alloc.dupe(u8, "content"),
-        .timestamp_ms = 1,
     });
 
     switch (tracker.undoLast(alloc)) {
@@ -603,7 +596,6 @@ test "undoLast leaves the original file intact when the restore write fails" {
         .kind = .write,
         .path = try alloc.dupe(u8, path),
         .previous_content = try alloc.dupe(u8, preimage),
-        .timestamp_ms = 1,
     });
 
     // Fail every write past 4 KiB, without the file-size signal killing the test process.
@@ -634,6 +626,8 @@ test "undo refuses a file whose directory denies writes and leaves it intact" {
     defer alloc.free(dir_path);
     const dir_path_z = try alloc.dupeSentinel(u8, dir_path, 0);
     defer alloc.free(dir_path_z);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     if (std.c.chmod(dir_path_z.ptr, 0o500) != 0) return error.SkipZigTest;
     defer _ = std.c.chmod(dir_path_z.ptr, 0o700);
 
@@ -643,7 +637,6 @@ test "undo refuses a file whose directory denies writes and leaves it intact" {
         .kind = .edit,
         .path = try alloc.dupe(u8, path),
         .previous_content = try alloc.dupe(u8, "preimage bytes"),
-        .timestamp_ms = 1,
     });
 
     // The file cannot be replaced atomically here, and a direct overwrite could
@@ -674,7 +667,6 @@ test "undo restore cannot be redirected by a symlink introduced after capture" {
         .kind = .edit,
         .path = try alloc.dupe(u8, recorded_path),
         .previous_content = try alloc.dupe(u8, "preimage bytes"),
-        .timestamp_ms = 1,
     });
 
     try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), recorded_path);
@@ -697,6 +689,8 @@ test "undo restore cannot be redirected by a symlink introduced after capture" {
 
 test "a locked directory plus a failing write never leaves a half-replaced file" {
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -719,7 +713,6 @@ test "a locked directory plus a failing write never leaves a half-replaced file"
         .kind = .edit,
         .path = try alloc.dupe(u8, path),
         .previous_content = try alloc.dupe(u8, preimage),
-        .timestamp_ms = 1,
     });
 
     const dir_path = try tmpPath(alloc, tmp.dir, "locked");

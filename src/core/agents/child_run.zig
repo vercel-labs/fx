@@ -24,9 +24,12 @@ pub const ChildRun = struct {
     /// Resolves the child's live tool authority on every tool call. Borrowed
     /// from the subagent host, which outlives every child agent.
     authority_resolver: *subagent_authority.Resolver,
-    /// The system prompt with the run's `<subagent_instructions>` overlay, or
-    /// empty to use the app's own. Owned.
+    /// The child's profile-resolved base system prompt, or empty to use the
+    /// app's own. Owned.
     system_prompt: []u8 = &.{},
+    /// The child's `<subagent_role>` and optional `<subagent_instructions>`
+    /// overlay, placed after breakpoint 2. Owned.
+    subagent_context: []u8 = &.{},
     /// The credential for the admission's provider when main's credential
     /// does not authorize it. Prepared off the main loop before the run is
     /// handed over. Owned.
@@ -53,6 +56,8 @@ pub const ChildRun = struct {
     /// Its turn was interrupted only to hand off to the user's image or
     /// `$skill`, so the work ends done rather than cancelled.
     handed_off: bool = false,
+    /// True when the run's completed turn recovered from an automatic retry.
+    recovered_from_retry: bool = false,
     /// How often the run's request waited for the user. Only the first
     /// wait lets the parent's message send it again, so a request that
     /// fails the same way can't go back and forth between them.
@@ -94,10 +99,20 @@ pub const ChildRun = struct {
         return self.work_id.len > 0;
     }
 
+    /// Clears per-turn state before or after a turn so stale values cannot
+    /// leak when the same `ChildRun` handles a subsequent turn.
+    pub fn resetTurnState(self: *ChildRun) void {
+        self.ended_as = null;
+        self.handed_off = false;
+        self.failure = null;
+        self.recovered_from_retry = false;
+    }
+
     pub fn finish(self: *ChildRun, outcome: Completion.Outcome) void {
         const completion = self.completion orelse return;
         self.turn = null;
         self.completion = null;
+        self.resetTurnState();
         completion.finish(outcome);
     }
 
@@ -110,6 +125,7 @@ pub const ChildRun = struct {
         alloc.free(self.program_agent_path);
         self.admission.deinit(alloc);
         alloc.free(self.system_prompt);
+        alloc.free(self.subagent_context);
         if (self.credential) |*credential| credential.deinit(alloc);
         alloc.free(self.root_user_intent_context);
         for (self.root_user_messages) |message| alloc.free(message);
@@ -181,4 +197,29 @@ test "freeing a child's run still in flight ends it as cancelled" {
     var run = try testRun(alloc, &completion);
     run.deinit(alloc);
     try std.testing.expectEqual(@as(?Completion.Outcome, .cancelled), completion.result());
+}
+
+test "freeing a child's run frees its owned subagent_context" {
+    const alloc = std.testing.allocator;
+    var completion: Completion = .{};
+    var run = try testRun(alloc, &completion);
+    run.system_prompt = try alloc.dupe(u8, "base");
+    run.subagent_context = try alloc.dupe(u8, "<subagent_role>worker</subagent_role>");
+    run.deinit(alloc);
+}
+
+test "ChildRun resetTurnState clears per-turn failure and recovery flags" {
+    const alloc = std.testing.allocator;
+    var completion: Completion = .{};
+    var run = try testRun(alloc, &completion);
+    defer run.deinit(alloc);
+    run.ended_as = .failed;
+    run.handed_off = true;
+    run.failure = types.ModelFailureDiagnostic.init("HTTP 401");
+    run.recovered_from_retry = true;
+    run.finish(.failed);
+    try std.testing.expect(run.ended_as == null);
+    try std.testing.expect(!run.handed_off);
+    try std.testing.expect(run.failure == null);
+    try std.testing.expect(!run.recovered_from_retry);
 }

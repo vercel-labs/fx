@@ -39,7 +39,6 @@ const info_panel = @import("../input/info_panel.zig");
 const status_note = @import("../output/status_note.zig");
 
 const freeStringList = collections.freeStringList;
-const containsIgnoreCase = text_utils.containsIgnoreCase;
 const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n       /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>";
 
 /// The Gateway endpoint's address for `/status` while the setting is on.
@@ -178,12 +177,7 @@ fn postCommitResolutionError(
             .durable_path_unsafe => return error.DurablePathUnsafe,
             .private_state_permissions_unsupported => return error.PrivateStatePermissionsUnsupported,
             .invalid_model_id => return error.InvalidModelValue,
-            .retired_skill_match_fuzzy => return error.InvalidSettingsFormat,
-            .invalid_context_limits => return error.InvalidSettingsFormat,
-            .invalid_tool_placement => return error.InvalidSettingsFormat,
-            .invalid_additional_directories => return error.InvalidSettingsFormat,
-            .invalid_skill_symlink_authorities,
-            .invalid_env_allow,
+            .invalid_additional_directories,
             .invalid_ultrafast_mode_override,
             .invalid_provider_order_override,
             .invalid_provider_strict_override,
@@ -192,6 +186,11 @@ fn postCommitResolutionError(
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
+            .retired_skill_match_fuzzy,
+            .invalid_context_limits,
+            .invalid_tool_placement,
+            .invalid_skill_symlink_authorities,
+            .invalid_env_allow,
             .invalid_shortcuts,
             .invalid_intercom,
             .older_tool_placement_words,
@@ -200,7 +199,6 @@ fn postCommitResolutionError(
             .manual_backup_available,
             .private_state_permissions_tightened,
             .reserved_provider_id,
-            .mod_provider_problem,
             .unsupported_proxy,
             .refused_gateway_base_url,
             => {},
@@ -347,7 +345,7 @@ pub fn Commands(comptime App: type) type {
         fn statusSnapshot(app: *App, agent: *AppAgent, preferred: ?types.CredentialSource, settings_error: ?[]const u8) !info_panel.Snapshot {
             const provider = provider_runtime.providerOf(app, agent);
             const auth = app.auth.statusSnapshot(provider, preferred);
-            const auth_help = try auth.missingHelpFor(app.alloc, .interactive, provider_runtime.configuredDefinition(app, provider));
+            const auth_help = try auth.missingHelpFor(app.alloc, .interactive);
             defer if (auth_help) |text| app.alloc.free(text);
             const fx_home = try profile_paths.activeRoot(app.alloc, io_mod.homeDir());
             defer if (fx_home) |path| app.alloc.free(path);
@@ -477,7 +475,7 @@ pub fn Commands(comptime App: type) type {
 
         pub fn handleModel(app: *App, agent: *AppAgent, query: []const u8) !void {
             if (query.len == 0) {
-                // A catalog's model id is outside text (R4.6).
+                // A catalog's model id is outside text (RULES S8).
                 const body = try app.alloc.print("{f}", .{text_utils.terminalSafe(provider_runtime.modelOf(app, agent))});
                 defer app.alloc.free(body);
                 try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = body }, true);
@@ -701,11 +699,14 @@ pub fn Commands(comptime App: type) type {
                 target.pattern,
                 .allow,
             ) catch |err| {
-                const notice_rule_write_fail = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "failed to add rule to settings (scope={s}, error={s})",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
-                );
+                const notice_rule_write_fail = if (err == error.PermissionRuleNotAllow)
+                    try fmt_rt.allocPrint(app.alloc, "cannot overwrite an existing deny or ask rule (scope={s}); edit settings.json directly", .{allowlistScopeWord(permission_scope)})
+                else
+                    try fmt_rt.allocPrint(
+                        app.alloc,
+                        "failed to add rule to settings (scope={s}, error={s})",
+                        .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                    );
                 defer app.alloc.free(notice_rule_write_fail);
                 try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_rule_write_fail }, true);
                 debug_trace.logf(
@@ -716,8 +717,14 @@ pub fn Commands(comptime App: type) type {
                 return;
             };
             defer outcome.deinit(app.alloc);
-
-            try finishAllowlistMutation(app, permission_scope, "added", target);
+            switch (outcome) {
+                .unchanged => {
+                    const msg = try formatAllowlistChange(app.alloc, "already allowed", target, permission_scope, "");
+                    defer app.alloc.free(msg);
+                    try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
+                },
+                .committed => try finishAllowlistMutation(app, permission_scope, "added", target),
+            }
         }
 
         fn handleAllowlistRemove(
@@ -758,14 +765,14 @@ pub fn Commands(comptime App: type) type {
                 return;
             };
             defer outcome.deinit(app.alloc);
-            if (outcome == .unchanged) {
-                const msg = try formatAllowlistChange(app.alloc, "no matching rule for", target, permission_scope, "");
-                defer app.alloc.free(msg);
-                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
-                return;
+            switch (outcome) {
+                .unchanged => {
+                    const msg = try formatAllowlistChange(app.alloc, "no matching rule for", target, permission_scope, "");
+                    defer app.alloc.free(msg);
+                    try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
+                },
+                .committed => try finishAllowlistMutation(app, permission_scope, "removed", target),
             }
-
-            try finishAllowlistMutation(app, permission_scope, "removed", target);
         }
 
         fn handleAllowlistReset(
@@ -804,7 +811,12 @@ pub fn Commands(comptime App: type) type {
             };
             defer outcome.deinit(app.alloc);
             const removed: usize = switch (outcome) {
-                .unchanged => 0,
+                .unchanged => {
+                    const msg = try fmt_rt.allocPrint(app.alloc, "reset {s}: removed 0 rules (scope={s})", .{ allowlistResetScopeLabel(reset_scope), allowlistScopeWord(permission_scope) });
+                    defer app.alloc.free(msg);
+                    try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
+                    return;
+                },
                 .committed => |committed| committed.permission_rules_removed,
             };
 
@@ -852,7 +864,7 @@ pub fn Commands(comptime App: type) type {
                     removed,
                     if (removed == 1) "" else "s",
                     allowlistScopeWord(permission_scope),
-                    if (shadow.len > 0) "; global rules shadowed by " else "",
+                    if (shadow.len > 0) "; global allow rules shadowed by " else "",
                     shadow,
                 },
             );
@@ -860,7 +872,7 @@ pub fn Commands(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
         }
 
-        pub fn toggleFast(app: *App, agent: *AppAgent) !void {
+        fn toggleFast(app: *App, agent: *AppAgent) !void {
             try setFastMode(app, agent, !fastModeOf(app, agent));
         }
 
@@ -945,7 +957,7 @@ pub fn Commands(comptime App: type) type {
             };
         }
 
-        /// Sets fast mode as `/fast` does. A change asks ConfigChange first (R2.1), and turning fast mode on needs a model
+        /// Sets fast mode as `/fast` does. A change asks ConfigChange first (RULES H3), and turning fast mode on needs a model
         /// that supports it. A value that already matches applies at once, as before.
         pub fn setFastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
             if (enabled == fastModeOf(app, agent)) return applyFastMode(app, agent, enabled, true, true);
@@ -988,7 +1000,7 @@ pub fn Commands(comptime App: type) type {
             return false;
         }
 
-        /// Sets ultrafast mode as `/ultrafast on|off` does. A change asks ConfigChange first (R2.1). A model without
+        /// Sets ultrafast mode as `/ultrafast on|off` does. A change asks ConfigChange first (RULES H3). A model without
         /// ultrafast mode gets the refusal notice and no check, because nothing changes. One availability read
         /// decides both, so a catalog that lands between them cannot turn Ultrafast on unchecked.
         pub fn setUltrafastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
@@ -1031,6 +1043,12 @@ pub fn Commands(comptime App: type) type {
             try changeFastModeFrom(app, agent, enabled, availability, announce, persist);
         }
 
+        fn invalidateCacheWarming(agent: *AppAgent, why: []const u8) void {
+            if (comptime !agents.hasAgentField(App, "session")) return;
+            if (comptime !@hasDecl(@FieldType(AppAgent, "session"), "invalidateCacheWarming")) return;
+            agent.session.invalidateCacheWarming(why, false);
+        }
+
         /// Changes fast mode from `availability` without taking it as the
         /// person's choice, as for the start model fx picks for the person
         /// (`adoptStartModel`): the launch's `--fast` and `--ultrafast` stay.
@@ -1040,7 +1058,11 @@ pub fn Commands(comptime App: type) type {
             // Fast mode on turns ultrafast off.
             const ultrafast = previous_ultrafast and !enabled;
             storeFastMode(app, agent, enabled);
-            agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
+            const next_fast = fastModeOf(app, agent);
+            if (previous != next_fast or previous_ultrafast != ultrafast) {
+                invalidateCacheWarming(agent, if (previous != next_fast) "fast" else "ultrafast");
+            }
+            agent.worker.syncQueuedPromptFastMode(next_fast);
             if (previous_ultrafast != ultrafast) agent.worker.syncQueuedPromptUltrafastMode(ultrafast);
             debug_trace.logf(
                 "session",
@@ -1116,8 +1138,12 @@ pub fn Commands(comptime App: type) type {
                 storeFastMode(app, agent, false);
                 personChose(app, agent, .fast_mode);
             }
+            const next_fast = fastModeOf(app, agent);
+            if (previous_ultrafast != enabled or previous_fast != next_fast) {
+                invalidateCacheWarming(agent, if (previous_ultrafast != enabled) "ultrafast" else "fast");
+            }
             agent.worker.syncQueuedPromptUltrafastMode(enabled);
-            if (previous_fast != fastModeOf(app, agent)) agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
+            if (previous_fast != next_fast) agent.worker.syncQueuedPromptFastMode(next_fast);
             debug_trace.logf(
                 "session",
                 "ultrafast mode changed old={s} new={s} fast_old={s} fast_new={s} model={s} availability={s}",
@@ -1168,7 +1194,7 @@ pub fn Commands(comptime App: type) type {
             none,
         };
 
-        /// Holds an effort change for its ConfigChange hooks (R2.1). True when it must not apply now: a hook refused it or
+        /// Holds an effort change for its ConfigChange hooks (RULES H3). True when it must not apply now: a hook refused it or
         /// its check waits, or the check could not start. Compares labels, since a ReasoningEffort holds a name. `pick` is a
         /// model pick whose model changes once the effort is allowed.
         fn holdEffortChange(
@@ -1199,8 +1225,10 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
+            const previous = agent.effort;
             agent.effort = effort;
             personChose(app, agent, .effort);
+            if (!std.mem.eql(u8, previous.label(), effort.label())) invalidateCacheWarming(agent, "effort");
             agent.worker.syncQueuedPromptEffort(agent.effort);
 
             if (persist) {
@@ -1213,16 +1241,38 @@ pub fn Commands(comptime App: type) type {
                 );
             }
 
-            if (report == .named) try announceEffortSelection(app, agent);
+            if (report == .named) try announceEffortSelection(app, agent, previous);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Whether changing `agent` on `model` from `previous` may reset a
+        /// cached prompt prefix: prior completed history exists, the provider
+        /// does not deliver effort changes as conversation updates
+        /// (`effortUpdates`), and the effective level
+        /// (`model_capabilities.effectiveEffort`) changed.
+        fn mayResetPromptCache(app: *App, agent: *AppAgent, model: []const u8, previous: types.ReasoningEffort) bool {
+            const has_history = if (comptime agents.hasAgentField(App, "session") and @hasDecl(@FieldType(AppAgent, "session"), "historyLen"))
+                agent.session.historyLen() > 0
+            else
+                false;
+            if (!has_history or previous.eql(agent.effort)) return false;
+            const takes_updates = if (comptime @hasDecl(App, "agentStreamProvider"))
+                app.agentStreamProvider(agent).effortUpdates(model)
+            else
+                false;
+            if (takes_updates) return false;
+            const capabilities = model_capabilities.resolveForApp(App, app, model);
+            return !model_capabilities.effectiveEffort(capabilities, previous).eql(model_capabilities.effectiveEffort(capabilities, agent.effort));
         }
 
         /// Names the effort now in use, as `/model` names the model it
         /// switched to. A running turn keeps the effort it started with.
-        fn announceEffortSelection(app: *App, agent: *AppAgent) !void {
+        fn announceEffortSelection(app: *App, agent: *AppAgent, previous: types.ReasoningEffort) !void {
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use reasoning effort " else "Reasoning effort set to ";
-            const line = try app.alloc.print("{s}{s} for {f}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) });
+            const model = provider_runtime.modelOf(app, agent);
+            const suffix: []const u8 = if (mayResetPromptCache(app, agent, model, previous)) " (may reset prompt cache)" else "";
+            const line = try app.alloc.print("{s}{s} for {f}{s}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(model), suffix });
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
@@ -1376,13 +1426,13 @@ pub fn Commands(comptime App: type) type {
             // never drops it and its end never touches a newer picker.
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
-            // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
+            // model changes with it: from the effort's finish when a hook asks, or here when none does (RULES H3).
             const sets_effort = picked.reasoning_efforts.len > 0 or stamped_pick.effort_stands;
             if (sets_effort and try holdEffortChange(app, target, effort, .none, stamped_pick)) return;
             try continuePickedModel(app, target, stamped_pick, effort, picked);
         }
 
-        /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
+        /// The speed a picker pick sets, as `finishPickerChoiceFrom` applies it: ultrafast wins over fast, and only a model that
         /// offers a speed gets it.
         /// `capabilities` is `model`'s, read once by the caller.
         fn pickedSpeed(app: *App, agent: *AppAgent, model: []const u8, capabilities: model_capabilities.Capabilities, fast_mode: bool, ultrafast_mode: bool) struct { fast: bool, ultrafast: bool } {
@@ -1405,7 +1455,7 @@ pub fn Commands(comptime App: type) type {
             return null;
         }
 
-        /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
+        /// Holds a picker pick's speed change for its ConfigChange check (RULES H3). True when the pick must wait.
         /// `capabilities` is the picked model's, read once by `continuePickedModel`.
         fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, capabilities: model_capabilities.Capabilities) !bool {
             const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
@@ -1416,7 +1466,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
-        /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
+        /// then the model (RULES H3). A half-applied pick never shows: the speed and the effort apply with the model.
         pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
             const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
             if (try holdPickedSpeed(app, agent, pick, effort, capabilities)) return;
@@ -1519,7 +1569,7 @@ pub fn Commands(comptime App: type) type {
 
             const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
             const detail = if (shadow.len > 0)
-                try fmt_rt.allocPrint(app.alloc, "global rules shadowed by {s}", .{shadow})
+                try fmt_rt.allocPrint(app.alloc, "global allow rules shadowed by {s}", .{shadow})
             else
                 try app.alloc.dupe(u8, "");
             defer app.alloc.free(detail);
@@ -1529,63 +1579,23 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn writeAllowlistStatus(app: *App, view: AllowlistView) !void {
-            var detailed = loadDetailedSettingsForNotice(app) catch |err| {
-                try writeSettingsLoadError(app, err);
-                return;
+            const default_provider: config_runtime.DefaultProvider = if (comptime @hasField(App, "instances"))
+                if (app.instances.seed.provider_process_override != null) .chosen_by_caller else .resolve
+            else
+                .resolve;
+            var loaded = try config_runtime.loadProfilePermissionsReadOnly(app.alloc, io_mod.homeDir(), app.workspace_root, default_provider);
+            defer loaded.deinit(app.alloc);
+            const has_drift = switch (loaded) {
+                .ok => |snap| blk: {
+                    app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                    defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                    break :blk !snap.effective.eql(app.permission_engine.rules);
+                },
+                .rejected, .writable_by_others => false,
             };
-            defer detailed.deinit(app.alloc);
-            for (detailed.diagnostics) |diagnostic| {
-                switch (diagnostic.cause) {
-                    .durable_path_unsafe => {
-                        try writeSettingsLoadError(app, error.DurablePathUnsafe);
-                        return;
-                    },
-                    .private_state_permissions_unsupported => {
-                        try writeSettingsLoadError(app, error.PrivateStatePermissionsUnsupported);
-                        return;
-                    },
-                    else => {},
-                }
-            }
-            replaceEffectivePermissionRules(app, &detailed);
-
-            const rules = switch (view) {
-                .effective => app.permission_engine.rules.rules,
-                .local => detailed.permission_sources.local.rules,
-                .user => detailed.permission_sources.user.rules,
-            };
-
-            var out: std.Io.Writer.Allocating = .init(app.alloc);
-            defer out.deinit();
-
-            if (hasAllowlistRules(rules)) {
-                try fmt_rt.print(&out.writer, "{s} persistent allow rules:\n", .{allowlistViewWord(view)});
-                try writeAllowlistRuleGroups(&out.writer, rules);
-            } else {
-                try fmt_rt.print(&out.writer, "{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
-            }
-            const shadow = permissionShadowLabel(detailed.permission_sources, .user);
-            if ((view == .effective or view == .user) and
-                detailed.permission_sources.user.rules.len > 0 and
-                shadow.len > 0)
-            {
-                try fmt_rt.print(&out.writer, "global rules are shadowed by {s}\n", .{shadow});
-            }
-            const web_fetch_warning_count = permissions.webFetchRuleWarningCount(rules);
-            if (web_fetch_warning_count > 0) {
-                try fmt_rt.print(&out.writer, "ignored {d} malformed web_fetch rule{s}; expected domain:<canonical-hostname>\n", .{
-                    web_fetch_warning_count,
-                    if (web_fetch_warning_count == 1) "" else "s",
-                });
-            }
-
-            const text = try out.toOwnedSlice();
-            defer app.alloc.free(text);
-            try app.writeDomainNotice(.{
-                .topic = "allowlist",
-                .tone = if (web_fetch_warning_count == 0) .neutral else .warning,
-                .body = std.mem.trimEnd(u8, text, "\n"),
-            }, true);
+            const notice = try renderAllowlistStatus(app.alloc, view, &loaded, has_drift);
+            defer app.alloc.free(notice.body);
+            try app.writeDomainNotice(.{ .topic = "allowlist", .tone = notice.tone, .body = notice.body }, true);
         }
 
         fn writeSettingsStatus(app: *App) !void {
@@ -1634,7 +1644,7 @@ pub fn Commands(comptime App: type) type {
 
         /// The model `query` names, or null when it must wait for the catalog
         /// to load. An app that can hold the query never fetches the list here,
-        /// on the input loop (RULES.md R2.1). Caller owns the returned text.
+        /// on the input loop (RULES.md H3). Caller owns the returned text.
         fn resolveModelQuery(app: *App, query: []const u8) !?[]u8 {
             if (comptime @hasDecl(App, "holdModelQueryForCatalog")) return resolveModelQueryFromCache(app, query);
             if (try app.snapshotCachedModelIds(app.alloc)) |snapshot| {
@@ -1758,7 +1768,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
-        /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
+        /// the tick finishes (RULES H3). A busy gate, or a gate that cannot start, refuses the change with a notice (RULES S1).
         /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
         /// now; a change that a hook holds reads them again when it finishes.
         fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
@@ -1873,11 +1883,6 @@ pub fn Commands(comptime App: type) type {
             );
         }
 
-        /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
-        fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice) !void {
-            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model), 0);
-        }
-
         /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved
         /// choice. `capabilities` is `model`'s, read once by the caller and decides all three.
         fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities, expected_wait_gen: u64) !void {
@@ -1916,7 +1921,7 @@ pub fn Commands(comptime App: type) type {
             agent.worker.requestRecoveryModelPick();
         }
 
-        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the change still reaches
+        /// Applies or shows a finished PreModelSwitch check (RULES H3). The model changes only when the change still reaches
         /// the agent it was made for (`gatedTarget`), and no hook refused it; a drop names its cause.
         pub fn finishGatedModelChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
             const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
@@ -1942,7 +1947,7 @@ pub fn Commands(comptime App: type) type {
             }
         }
 
-        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the next turn of the session
+        /// Shows a finished PostModelSwitch check (RULES H3): its notices, and its context for the next turn of the session
         /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
         /// trace that names the cause. A cancelled check keeps no context.
         pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
@@ -1968,6 +1973,7 @@ pub fn Commands(comptime App: type) type {
         fn applyResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8) !void {
             if (!std.mem.eql(u8, provider_runtime.modelOf(app, agent), resolved)) {
                 try provider_runtime.replaceModelFor(app, agent, resolved);
+                invalidateCacheWarming(agent, "model");
             }
             const selected = provider_runtime.modelOf(app, agent);
             try agent.worker.syncQueuedPromptModel(std.heap.c_allocator, selected);
@@ -1998,6 +2004,7 @@ pub fn Commands(comptime App: type) type {
             app_session_runtime.Runtime(App).saveStartModel(app, agent, model);
             if (fastModeOf(app, agent) != speeds.fast_mode) try changeFastModeFrom(app, agent, speeds.fast_mode, fastAvailabilityOf(app, agent), false, false);
             if (agent.worker.ultrafastMode() != speeds.ultrafast_mode) {
+                invalidateCacheWarming(agent, "ultrafast");
                 agent.worker.syncQueuedPromptUltrafastMode(speeds.ultrafast_mode);
                 app.shell.render_requests.request(.footer);
             }
@@ -2023,7 +2030,7 @@ pub fn Commands(comptime App: type) type {
             const runs_at = if (effort_stands) agent.effort else model_capabilities.effectiveEffort(capabilities, agent.effort);
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             // A catalog's model id and a subagent's name are outside text, so
-            // their escapes show as text (R4.6).
+            // their escapes show as text (RULES S8).
             if (agent != agents.screenAgentOf(app)) {
                 var name_buf: [32]u8 = undefined;
                 const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else true;
@@ -2125,12 +2132,6 @@ const ModelIdMatches = struct {
         return model_cache_runtime.modelIdMatch(self.query, self.ids[position]);
     }
 };
-
-fn startsWithWord(text: []const u8, word: []const u8) bool {
-    if (!std.ascii.startsWithIgnoreCase(text, word)) return false;
-    if (text.len == word.len) return true;
-    return text[word.len] == ' ' or text[word.len] == '\t';
-}
 
 const AllowlistKind = enum {
     command,
@@ -2260,6 +2261,57 @@ const AllowlistView = enum {
     user,
 };
 
+const AllowlistNotice = struct { tone: types.NoticeTone, body: []u8 };
+const allowlist_drift_notice = "this session still uses its active rules; restart fx to apply the saved rules";
+
+/// Renders an allowlist view notice without touching app state. Caller owns `body`.
+fn renderAllowlistStatus(alloc: std.mem.Allocator, view: AllowlistView, loaded: *const config_runtime.ProfilePermissionLoad, has_drift: bool) !AllowlistNotice {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+
+    switch (loaded.*) {
+        .rejected => |cause| {
+            try config_runtime.writeDiagnosticLine(&out.writer, .{ .layer = .user, .cause = cause });
+            const body = try out.toOwnedSlice();
+            return .{ .tone = .@"error", .body = body };
+        },
+        .writable_by_others => {
+            const body = try fmt_rt.allocPrint(alloc, "{s} is ignored: other users can change it or its folder; restart fx to repair it", .{config_runtime.diagnosticFile(.user)});
+            return .{ .tone = .@"error", .body = body };
+        },
+        .ok => |snap| {
+            const rules = switch (view) {
+                .effective => snap.effective.rules,
+                .local => snap.sources.local.rules,
+                .user => snap.sources.user.rules,
+            };
+            if (hasAllowlistRules(rules)) {
+                try fmt_rt.print(&out.writer, "{s} persistent allow rules:\n", .{allowlistViewWord(view)});
+                try writeAllowlistRuleGroups(&out.writer, rules);
+            } else {
+                try fmt_rt.print(&out.writer, "{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
+            }
+            const shadow = permissionShadowLabel(snap.sources, .user);
+            if ((view == .effective or view == .user) and shadow.len > 0) {
+                try fmt_rt.print(&out.writer, "global allow rules are shadowed by {s}\n", .{shadow});
+            }
+            const web_fetch_warning_count = permissions.webFetchRuleWarningCount(rules);
+            if (web_fetch_warning_count > 0) {
+                try fmt_rt.print(&out.writer, "ignored {d} malformed web_fetch rule{s}; expected domain:<canonical-hostname>\n", .{
+                    web_fetch_warning_count,
+                    if (web_fetch_warning_count == 1) "" else "s",
+                });
+            }
+            if (has_drift) try out.writer.writeAll(allowlist_drift_notice ++ "\n");
+            const body = try alloc.dupe(u8, std.mem.trimEnd(u8, out.written(), "\n"));
+            return .{
+                .tone = if (web_fetch_warning_count == 0) .neutral else .warning,
+                .body = body,
+            };
+        },
+    }
+}
+
 fn parseAllowlistView(raw: []const u8) ?AllowlistView {
     const trimmed = std.mem.trim(u8, raw, " \t");
     if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "effective")) return .effective;
@@ -2298,7 +2350,7 @@ fn permissionShadowLabel(
     views: config_runtime.PermissionSourceViews,
     permission_scope: config_runtime.PermissionScope,
 ) []const u8 {
-    if (permission_scope != .user or views.user.rules.len == 0) return "";
+    if (permission_scope != .user or !hasAllowlistRules(views.user.rules)) return "";
     if (views.user_shadowed_by_local) return "workspace settings";
     return "";
 }
@@ -2494,9 +2546,16 @@ test "allowlist notices draw escapes in rule names and patterns as text" {
 
 const FakeSession = struct {
     history_len: usize = 0,
+    warming_invalidations: usize = 0,
+    warming_cancels: usize = 0,
 
-    fn historyLen(self: *FakeSession) usize {
+    pub fn historyLen(self: *FakeSession) usize {
         return self.history_len;
+    }
+
+    pub fn invalidateCacheWarming(self: *FakeSession, _: []const u8, cancel_in_flight: bool) void {
+        self.warming_invalidations += 1;
+        if (cancel_in_flight) self.warming_cancels += 1;
     }
 };
 
@@ -2630,9 +2689,11 @@ const FakeApp = struct {
     main_agent: struct {
         effort: types.ReasoningEffort = .auto,
         session: FakeSession = .{},
+        stream: struct { active: bool = false } = .{},
         worker: FakeWorker = .{},
         session_persistence: session_persistence.Persistence = .{},
     } = .{},
+    effort_updates: bool = false,
     cached_ids: ?[]const []const u8 = null,
     gateway_metadata_model: ?[]const u8 = null,
     gateway_metadata: model_capabilities.GatewayMetadata = .{},
@@ -2854,6 +2915,18 @@ const FakeApp = struct {
             .settings_failure_cleanup = cleanup,
             .session_error = self.preference_session_error,
         };
+    }
+
+    const FakeStreamProvider = struct {
+        takes_effort_updates: bool,
+
+        pub fn effortUpdates(self: FakeStreamProvider, _: []const u8) bool {
+            return self.takes_effort_updates;
+        }
+    };
+
+    pub fn agentStreamProvider(self: *const FakeApp, _: anytype) FakeStreamProvider {
+        return .{ .takes_effort_updates = self.effort_updates };
     }
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
@@ -3449,7 +3522,7 @@ test "session_commands allowlist scopes expose and mutate hidden user rules inde
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
     try expectTranscriptContains(&app, "» allowlist: global persistent allow rules:");
     try expectTranscriptContains(&app, "user *");
-    try expectTranscriptContains(&app, "global rules are shadowed by workspace settings");
+    try expectTranscriptContains(&app, "global allow rules are shadowed by workspace settings");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
@@ -3518,7 +3591,7 @@ test "session_commands allowlist view reports unsafe settings without returning 
     defer app.deinit();
 
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "Failed to load settings: DurablePathUnsafe");
+    try expectTranscriptContains(&app, "✗ allowlist: ~/.fx/settings.json is ignored: it is not a regular file");
 }
 
 test "web_fetch allowlist add remove view and reset persist exact canonical domains" {
@@ -3996,7 +4069,7 @@ test "session_commands picker choice for a hidden subagent warns about Token Pas
     app.hidden_fast_mode = true;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false }, model_capabilities.resolveForApp(FakeApp, &app, "zai/glm-5.3"), 0);
 
     try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
 }
@@ -4018,7 +4091,7 @@ test "session_commands picker choice for a hidden subagent does not warn from th
     app.hidden_fast_mode = false;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false }, model_capabilities.resolveForApp(FakeApp, &app, "zai/glm-5.3"), 0);
 
     try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode bills AI Gateway credits, not Token Pass.") == null);
 }
@@ -4160,7 +4233,7 @@ test "session_commands picker choice for fast mode and a Token Pass model reads 
     defer app.deinit();
     app.setGatewayControls("zai/glm-5.3", &.{}, true);
 
-    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, (&app).agent(), "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false }, model_capabilities.resolveForApp(FakeApp, &app, "zai/glm-5.3"), 0);
 
     try std.testing.expect(app.fast_mode);
     try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
@@ -4174,7 +4247,7 @@ test "session_commands picker choice for Ultrafast reads capabilities once" {
     app.setGatewayControls("openai/gpt-6-astra", &.{}, false);
     app.gateway_metadata.supports_ultrafast_mode = true;
 
-    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "openai/gpt-6-astra", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = true });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, (&app).agent(), "openai/gpt-6-astra", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = true }, model_capabilities.resolveForApp(FakeApp, &app, "openai/gpt-6-astra"), 0);
 
     try std.testing.expect(app.agent().worker.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
@@ -4436,6 +4509,111 @@ test "session_commands cycleEffort steps through default and the model's levels,
     try std.testing.expectEqualStrings(model, app.selected_model.items);
     try std.testing.expectEqualStrings("", app.last_preference_model.items);
     try std.testing.expect(app.agent().worker.synced_model == null);
+}
+
+test "session_commands /effort appends cache-reset hint only when effective level changes with history on a model without effort updates" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const home = try SessionCommandTestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    const model = "acme/thinker";
+    var app = try FakeApp.init(alloc, workspace_root, model);
+    defer app.deinit();
+    const three = [_]types.ReasoningEffort{
+        .literal("low"),
+        .literal("medium"),
+        .literal("high"),
+    };
+    app.setGatewayControls(model, &three, false);
+
+    // Empty session: omit hint both idle and mid-turn.
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker\n", app.text());
+    app.agent().stream.active = true;
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "low") == .done);
+    try std.testing.expectEqualStrings("» Next turn will use reasoning effort low for acme/thinker\n", app.text());
+
+    // With history and effortUpdates == false: append hint on idle and active changes.
+    app.agent().session.history_len = 1;
+    app.agent().stream.active = false;
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker (may reset prompt cache)\n", app.text());
+    app.agent().stream.active = true;
+    app.clearTranscript();
+    try Commands(FakeApp).selectEffort(&app, app.agent(), .literal("low"));
+    try std.testing.expectEqualStrings("» Next turn will use reasoning effort low for acme/thinker (may reset prompt cache)\n", app.text());
+    app.agent().stream.active = false;
+
+    // Deferred hook approval preserves `.named` and appends the hint when changed.
+    app.clearTranscript();
+    try Commands(FakeApp).applyEffortChange(&app, app.agent(), .literal("high"), .named);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker (may reset prompt cache)\n", app.text());
+
+    // Same-level change and `.auto` aliases omit the hint.
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker\n", app.text());
+    app.agent().effort = .auto;
+    for ([_][]const u8{ "default", "auto", "adaptive" }) |alias| {
+        app.clearTranscript();
+        try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), alias) == .done);
+        try std.testing.expectEqualStrings("» Reasoning effort set to default for acme/thinker\n", app.text());
+    }
+
+    // `.auto` <-> `medium` changes wire `reasoning` on non-effortUpdates models.
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "medium") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to medium for acme/thinker (may reset prompt cache)\n", app.text());
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "default") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to default for acme/thinker (may reset prompt cache)\n", app.text());
+
+    // `effortUpdates == true`: omit hint both idle and active.
+    app.effort_updates = true;
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker\n", app.text());
+    app.agent().stream.active = true;
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "low") == .done);
+    try std.testing.expectEqualStrings("» Next turn will use reasoning effort low for acme/thinker\n", app.text());
+    app.agent().stream.active = false;
+    app.effort_updates = false;
+
+    // Cross-model clamped levels: `max` -> `high` and `minimal` -> `low` are unchanged on `[low, high]`.
+    const two = [_]types.ReasoningEffort{ .literal("low"), .literal("high") };
+    app.setGatewayControls(model, &two, false);
+    app.agent().effort = .literal("max");
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker\n", app.text());
+    app.agent().effort = .literal("max");
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "low") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to low for acme/thinker (may reset prompt cache)\n", app.text());
+    app.agent().effort = .literal("minimal");
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "low") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to low for acme/thinker\n", app.text());
+
+    // Excluded paths: Ctrl+T stays off-transcript, `/settings` emits only its saved notice.
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, app.agent());
+    try std.testing.expectEqualStrings("", app.text());
+    app.clearTranscript();
+    try Commands(FakeApp).selectEffortFromSettings(&app, app.agent(), .literal("low"));
+    try std.testing.expectEqualStrings("» effort: saved to global settings (scope=global)\n", app.text());
 }
 
 test "session_commands model selection clears fast mode when the selected model has no fast control" {
@@ -4846,16 +5024,6 @@ test "session_commands model controls remain catalog validated and clear unsuppo
     try std.testing.expect(supported_options.fast);
 }
 
-test "session_commands startsWithWord matches word boundary" {
-    try std.testing.expect(startsWithWord("add bash gh", "add"));
-    try std.testing.expect(startsWithWord("remove bash gh", "remove"));
-    try std.testing.expect(startsWithWord("add\tbash", "add"));
-    try std.testing.expect(!startsWithWord("addition", "add"));
-    try std.testing.expect(!startsWithWord("ad", "add"));
-    try std.testing.expect(startsWithWord("add", "add"));
-    try std.testing.expect(startsWithWord("Add bash", "add"));
-}
-
 /// Just what dropping a waiting `/model <name>` reads: the agent on screen.
 const HeldQueryFakeApp = struct {
     main_agent: agents.Agent = .{},
@@ -5139,4 +5307,663 @@ test "a model choice for another instance or a subagent leaves the first instanc
     try std.testing.expect(!app.token_pass_check.start_settled);
     Commands(SettleFakeApp).settleStartModel(&app, &app.main_agent);
     try std.testing.expect(app.token_pass_check.start_settled);
+}
+
+test "cache warming stop: session commands invalidate warming only on actual change" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(ws);
+    var app = try FakeApp.init(alloc, ws, "anthropic/claude-opus-5.5");
+    defer app.deinit();
+    const C = Commands(FakeApp);
+    const agent = &app.main_agent;
+
+    try C.applyResolvedModel(&app, agent, "anthropic/claude-opus-5.5");
+    try std.testing.expectEqual(@as(usize, 0), agent.session.warming_invalidations);
+    try C.applyResolvedModel(&app, agent, "anthropic/claude-sonnet-5.5");
+    try std.testing.expectEqual(@as(usize, 1), agent.session.warming_invalidations);
+
+    try C.applyEffort(&app, agent, .auto, .none, false);
+    try std.testing.expectEqual(@as(usize, 1), agent.session.warming_invalidations);
+    try C.applyEffort(&app, agent, .literal("high"), .none, false);
+    try std.testing.expectEqual(@as(usize, 2), agent.session.warming_invalidations);
+
+    try C.changeFastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 2), agent.session.warming_invalidations);
+    try C.changeFastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 3), agent.session.warming_invalidations);
+    try C.changeFastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 4), agent.session.warming_invalidations);
+
+    try C.applyUltrafastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 4), agent.session.warming_invalidations);
+    try C.applyUltrafastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 5), agent.session.warming_invalidations);
+    try C.applyUltrafastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 6), agent.session.warming_invalidations);
+
+    // Same-model picker follow-up: unchanged model does not bump, effort/fast do.
+    try C.applyResolvedModel(&app, agent, "anthropic/claude-sonnet-5.5");
+    try C.applyEffort(&app, agent, .literal("low"), .none, false);
+    try C.changeFastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 8), agent.session.warming_invalidations);
+
+    // Turning ultrafast on clears fast with a single invalidation.
+    try C.applyUltrafastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 9), agent.session.warming_invalidations);
+    try std.testing.expect(!app.fast_mode);
+
+    // adoptStartModel ultrafast branch invalidates when changing ultrafast off.
+    try C.adoptStartModel(&app, agent, "anthropic/claude-sonnet-5.5", .{ .fast_mode = false, .ultrafast_mode = false });
+    try std.testing.expectEqual(@as(usize, 10), agent.session.warming_invalidations);
+    try std.testing.expectEqual(@as(usize, 0), agent.session.warming_cancels);
+}
+
+const allowlist_view_forms = [_][]const u8{
+    "",
+    "view",
+    "view effective",
+    "view workspace",
+    "view global",
+};
+
+const AllowlistTestFixture = struct {
+    tmp: std.testing.TmpDir,
+    home_root: []u8,
+    workspace_root: []u8,
+    env: *SessionCommandTestHome,
+    app: FakeApp,
+
+    fn init(alloc: std.mem.Allocator) !AllowlistTestFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const io = io_mod.getIo();
+        try tmp.dir.createDirPath(io, "home/.fx");
+        try tmp.dir.createDirPath(io, "workspace");
+        try tmp.dir.setFilePermissions(io, "home/.fx", .fromMode(0o700), .{});
+
+        const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        errdefer alloc.free(home_root);
+        const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        errdefer alloc.free(workspace_root);
+        const env = try SessionCommandTestHome.install(alloc, home_root);
+        errdefer env.deinit();
+        var app = try FakeApp.init(alloc, workspace_root, "anthropic/claude-opus-4.6");
+        errdefer app.deinit();
+
+        var baseline = [_]types.PermissionRule{
+            .{ .permission = @constCast("edit"), .pattern = @constCast("*"), .action = .deny },
+            .{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow },
+        };
+        app.permission_engine.replaceRules(alloc, try types.dupePermissionRuleSet(alloc, .{ .rules = &baseline }));
+
+        return .{
+            .tmp = tmp,
+            .home_root = home_root,
+            .workspace_root = workspace_root,
+            .env = env,
+            .app = app,
+        };
+    }
+
+    fn deinit(self: *AllowlistTestFixture, alloc: std.mem.Allocator) void {
+        const io = io_mod.getIo();
+        self.tmp.dir.setFilePermissions(io, "home/.fx", .fromMode(0o700), .{}) catch {};
+        self.tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o600), .{}) catch {};
+        self.app.deinit();
+        self.env.deinit();
+        alloc.free(self.workspace_root);
+        alloc.free(self.home_root);
+        self.tmp.cleanup();
+    }
+
+    fn writeSettings(self: *AllowlistTestFixture, bytes: []const u8) !void {
+        const io = io_mod.getIo();
+        try self.tmp.dir.setFilePermissions(io, "home/.fx", .fromMode(0o700), .{});
+        self.tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o600), .{}) catch {};
+        try writeFixtureFile(self.tmp.dir, "home/.fx/settings.json", bytes);
+        try self.tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o600), .{});
+    }
+};
+
+fn expectBaselineRules(app: *const FakeApp) !void {
+    try std.testing.expectEqual(@as(usize, 2), app.permission_engine.rules.rules.len);
+    try expectRule(app.permission_engine.rules.rules[0], "edit", "*", .deny);
+    try expectRule(app.permission_engine.rules.rules[1], "bash", "echo ok", .allow);
+}
+
+fn expectAllowlistErrorNotice(app: *const FakeApp, file_label: []const u8, reason: []const u8) !void {
+    const error_words = @import("../shared/error_words.zig");
+    try std.testing.expectEqual(@as(?types.NoticeTone, .@"error"), app.last_tone);
+    const rendered = std.mem.trimEnd(u8, app.text(), "\n");
+    const prefix = "✗ allowlist: ";
+    try std.testing.expect(std.mem.startsWith(u8, rendered, prefix));
+    const body = rendered[prefix.len..];
+    try std.testing.expect(std.mem.startsWith(u8, body, file_label));
+    try std.testing.expect(std.mem.find(u8, body, reason) != null);
+    try std.testing.expect(std.mem.find(u8, body, "(none)") == null);
+    try error_words.expectNoErrorName(body);
+}
+
+fn paddedSettingsAlloc(alloc: std.mem.Allocator, prefix_json: []const u8, total_bytes: usize) ![]u8 {
+    try std.testing.expect(total_bytes > prefix_json.len);
+    const buf = try alloc.alloc(u8, total_bytes);
+    @memcpy(buf[0..prefix_json.len], prefix_json);
+    @memset(buf[prefix_json.len .. total_bytes - 1], ' ');
+    buf[total_bytes - 1] = '\n';
+    return buf;
+}
+
+test "allowlist view rejects unreadable, invalid, and oversized settings without mutating rules" {
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    const exact_limit = try paddedSettingsAlloc(alloc, "{\"permission\":{\"bash\":{\"echo ok\":\"allow\"}}}", config_runtime.max_settings_bytes);
+    defer alloc.free(exact_limit);
+    try fx.writeSettings(exact_limit);
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try std.testing.expectEqual(@as(?types.NoticeTone, .neutral), fx.app.last_tone);
+    try expectTranscriptContains(&fx.app, "» allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&fx.app, "echo ok");
+    try expectBaselineRules(&fx.app);
+
+    const over_limit = try paddedSettingsAlloc(alloc, "{\"permission\":{}}", config_runtime.max_settings_bytes + 1);
+    defer alloc.free(over_limit);
+    try fx.writeSettings(over_limit);
+    for (allowlist_view_forms) |form| {
+        fx.app.clearTranscript();
+        try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), form);
+        try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "too large");
+        try expectBaselineRules(&fx.app);
+    }
+
+    const cases = [_]struct { payload: []const u8, reason: []const u8 }{
+        .{ .payload = "{\"permission\":{\"edit\":\"deny\"", .reason = "can't read it as settings" },
+        .{ .payload = "[]", .reason = "can't read it as settings" },
+        .{ .payload = "{\"permission\":123}", .reason = "can't read it as settings" },
+        .{ .payload = "{\"provider\":123}", .reason = "can't read it as settings" },
+        .{ .payload = "{\"models\":\"bad\"}", .reason = "can't read it as settings" },
+        .{ .payload = "{\"provider\":\"no-such-provider\"}", .reason = "can't read it as settings" },
+        .{ .payload = "{\"model\":\"\"}", .reason = "not a model id" },
+    };
+    for (cases) |case| {
+        try fx.writeSettings(case.payload);
+        fx.app.clearTranscript();
+        try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+        try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", case.reason);
+        try expectBaselineRules(&fx.app);
+    }
+}
+
+test "allowlist view rejects unreadable file permissions without mutating rules" {
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
+
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    try fx.writeSettings("{\"permission\":{\"bash\":{\"echo ok\":\"allow\"}}}");
+    fx.tmp.dir.setFilePermissions(io_mod.getIo(), "home/.fx/settings.json", .fromMode(0o000), .{}) catch return error.SkipZigTest;
+    defer fx.tmp.dir.setFilePermissions(io_mod.getIo(), "home/.fx/settings.json", .fromMode(0o600), .{}) catch {};
+
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "can't read it as settings");
+    try expectBaselineRules(&fx.app);
+}
+
+test "allowlist view rejects broken workspaces entries across all views without falling back" {
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    const bad_root = "{\"permission\":{\"bash\":{\"echo global\":\"allow\"}},\"workspaces\":\"bad\"}";
+    const bad_entry = try alloc.print(
+        "{{\"permission\":{{\"bash\":{{\"echo global\":\"allow\"}}}},\"workspaces\":{{\"{s}\":\"bad\"}}}}",
+        .{fx.workspace_root},
+    );
+    defer alloc.free(bad_entry);
+    const bad_field = try alloc.print(
+        "{{\"permission\":{{\"bash\":{{\"echo global\":\"allow\"}}}},\"workspaces\":{{\"{s}\":{{\"max_agent_steps\":\"bad\"}}}}}}",
+        .{fx.workspace_root},
+    );
+    defer alloc.free(bad_field);
+
+    for ([_][]const u8{ bad_root, bad_entry, bad_field }) |payload| {
+        try fx.writeSettings(payload);
+        for (allowlist_view_forms) |form| {
+            fx.app.clearTranscript();
+            try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), form);
+            try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "can't read it as settings");
+            try std.testing.expect(std.mem.find(u8, fx.app.text(), "echo global") == null);
+            try expectBaselineRules(&fx.app);
+        }
+    }
+}
+
+test "allowlist view ignores symlink project file and uses FX_HOME label" {
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    try fx.writeSettings("{\"permission\":{\"edit\":\"deny\",\"bash\":{\"echo ok\":\"allow\"}}}");
+    fx.tmp.dir.symLink(io_mod.getIo(), "../home/.fx/settings.json", "workspace/.fx.json", .{}) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try std.testing.expectEqual(@as(?types.NoticeTone, .neutral), fx.app.last_tone);
+    try expectTranscriptContains(&fx.app, "echo ok");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), allowlist_drift_notice) == null);
+    try expectBaselineRules(&fx.app);
+
+    try fx.tmp.dir.createDirPath(io_mod.getIo(), "custom-profile");
+    try fx.tmp.dir.setFilePermissions(io_mod.getIo(), "custom-profile", .fromMode(0o700), .{});
+    const custom_dir = try io_mod.dirRealpathAlloc(alloc, fx.tmp.dir, "custom-profile");
+    defer alloc.free(custom_dir);
+    try writeFixtureFile(fx.tmp.dir, "custom-profile/settings.json", "{broken");
+    try fx.tmp.dir.setFilePermissions(io_mod.getIo(), "custom-profile/settings.json", .fromMode(0o600), .{});
+
+    try profile_paths.useFxHome(custom_dir, fx.home_root);
+    defer profile_paths.resetFxHomeForTest();
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try expectAllowlistErrorNotice(&fx.app, "$FX_HOME/settings.json", "can't read it as settings");
+    try expectBaselineRules(&fx.app);
+}
+
+test "allowlist view refuses loose permissions without stripping write bits" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    try fx.writeSettings("{\"permission\":{\"bash\":{\"echo loose\":\"allow\"}}}");
+    try fx.tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o664), .{});
+    const file_mode_before = (try fx.tmp.dir.statFile(io, "home/.fx/settings.json", .{})).permissions.toMode() & 0o777;
+    if (file_mode_before & 0o022 == 0) return error.SkipZigTest;
+
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "other users can change it or its folder; restart fx to repair it");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), "file system") == null);
+    const file_mode_after = (try fx.tmp.dir.statFile(io, "home/.fx/settings.json", .{})).permissions.toMode() & 0o777;
+    try std.testing.expectEqual(file_mode_before, file_mode_after);
+    try expectBaselineRules(&fx.app);
+
+    try fx.tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o600), .{});
+    try fx.tmp.dir.setFilePermissions(io, "home/.fx", .fromMode(0o775), .{});
+    const dir_mode_before = (try fx.tmp.dir.statFile(io, "home/.fx", .{})).permissions.toMode() & 0o777;
+    if (dir_mode_before & 0o022 == 0) return error.SkipZigTest;
+
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "other users can change it or its folder; restart fx to repair it");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), "file system") == null);
+    const dir_mode_after = (try fx.tmp.dir.statFile(io, "home/.fx", .{})).permissions.toMode() & 0o777;
+    try std.testing.expectEqual(dir_mode_before, dir_mode_after);
+    try expectBaselineRules(&fx.app);
+}
+
+test "allowlist status render distinguishes unsupported file system permissions and honors FX_HOME" {
+    const alloc = std.testing.allocator;
+    const unsupported: config_runtime.ProfilePermissionLoad = .{ .rejected = .private_state_permissions_unsupported };
+    const writable: config_runtime.ProfilePermissionLoad = .writable_by_others;
+
+    for ([_]AllowlistView{ .effective, .local, .user }) |view| {
+        const notice = try renderAllowlistStatus(alloc, view, &unsupported, false);
+        defer alloc.free(notice.body);
+        try std.testing.expectEqual(types.NoticeTone.@"error", notice.tone);
+        try std.testing.expectEqualStrings(
+            "~/.fx/settings.json is ignored: fx can't keep it private to you on this file system",
+            notice.body,
+        );
+    }
+
+    try profile_paths.useFxHome("/Users/example/custom-fx", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    for ([_]AllowlistView{ .effective, .local, .user }) |view| {
+        const notice = try renderAllowlistStatus(alloc, view, &unsupported, false);
+        defer alloc.free(notice.body);
+        try std.testing.expectEqual(types.NoticeTone.@"error", notice.tone);
+        try std.testing.expectEqualStrings(
+            "$FX_HOME/settings.json is ignored: fx can't keep it private to you on this file system",
+            notice.body,
+        );
+
+        const loose_notice = try renderAllowlistStatus(alloc, view, &writable, false);
+        defer alloc.free(loose_notice.body);
+        try std.testing.expectEqual(types.NoticeTone.@"error", loose_notice.tone);
+        try std.testing.expectEqualStrings(
+            "$FX_HOME/settings.json is ignored: other users can change it or its folder; restart fx to repair it",
+            loose_notice.body,
+        );
+    }
+}
+
+test "allowlist view emits drift line only when saved effective rules differ" {
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    const matching = "{\"permission\":{\"edit\":\"deny\",\"bash\":{\"echo ok\":\"allow\"}}}";
+    try fx.writeSettings(matching);
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), allowlist_drift_notice) == null);
+    try expectBaselineRules(&fx.app);
+
+    const drifted = [_][]const u8{
+        "{\"permission\":{\"edit\":\"deny\",\"bash\":{\"echo ok\":\"allow\",\"echo new\":\"allow\"}}}",
+        "{\"permission\":{\"edit\":\"deny\",\"bash\":{\"echo ok\":\"allow\",\"rm *\":\"deny\"}}}",
+        "{\"permission\":{\"edit\":\"deny\",\"bash\":{\"echo ok\":\"allow\",\"ls\":\"ask\"}}}",
+        "{\"permission\":{\"bash\":{\"echo ok\":\"allow\"},\"edit\":\"deny\"}}",
+    };
+    for (drifted) |payload| {
+        try fx.writeSettings(payload);
+        fx.app.clearTranscript();
+        try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view effective");
+        try std.testing.expectEqual(@as(?types.NoticeTone, .neutral), fx.app.last_tone);
+        try expectTranscriptContains(&fx.app, allowlist_drift_notice);
+        try expectBaselineRules(&fx.app);
+    }
+
+    try fx.tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try expectTranscriptContains(&fx.app, "(none)");
+    try expectTranscriptContains(&fx.app, allowlist_drift_notice);
+    try expectBaselineRules(&fx.app);
+
+    try fx.writeSettings("{broken");
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "can't read it as settings");
+
+    try fx.writeSettings(drifted[0]);
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try expectTranscriptContains(&fx.app, allowlist_drift_notice);
+
+    try fx.writeSettings(matching);
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), allowlist_drift_notice) == null);
+    try expectBaselineRules(&fx.app);
+}
+
+test "allowlist view preserves unchanged reset and duplicate add without reloading" {
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    fx.tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json") catch {};
+    fx.app.post_commit_resolution_count = 0;
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "reset all");
+    try std.testing.expectEqual(@as(usize, 0), fx.app.post_commit_resolution_count);
+    try std.testing.expectEqual(@as(?types.NoticeTone, .neutral), fx.app.last_tone);
+    try expectTranscriptContains(&fx.app, "reset all: removed 0 rules (scope=workspace)");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), "saved") == null);
+    try expectBaselineRules(&fx.app);
+
+    for ([_][]const u8{
+        "{\"permission\":{\"bash\":{\"echo ok\":\"allow\"}}}",
+        "{\"skill_match_fuzzy\":true,\"permission\":{\"bash\":{\"echo ok\":\"allow\"}}}",
+    }) |payload| {
+        try fx.writeSettings(payload);
+        fx.app.post_commit_resolution_count = 0;
+        fx.app.clearTranscript();
+        try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global add command \"echo ok\"");
+        try std.testing.expectEqual(@as(usize, 0), fx.app.post_commit_resolution_count);
+        try std.testing.expectEqual(@as(?types.NoticeTone, .neutral), fx.app.last_tone);
+        try expectTranscriptContains(&fx.app, "already allowed command: \"echo ok\" (scope=global)");
+        try std.testing.expect(std.mem.find(u8, fx.app.text(), "saved") == null);
+        try expectBaselineRules(&fx.app);
+    }
+}
+
+test "allowlist view change leaves settings status error text intact" {
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    try fx.writeSettings("{\"provider\":123}");
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleSettings(&fx.app, "");
+    try std.testing.expectEqual(@as(?types.NoticeTone, .@"error"), fx.app.last_tone);
+    try expectTranscriptContains(&fx.app, "✗ settings: Failed to load settings: InvalidProviderType");
+}
+
+const allowlist_view_fuzz_max_bytes = config_runtime.max_settings_bytes + 1;
+
+fn fuzzAllowlistViewSettings(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    const error_words = @import("../shared/error_words.zig");
+    const buf = try alloc.alloc(u8, allowlist_view_fuzz_max_bytes);
+    defer alloc.free(buf);
+    const input = buf[0..smith.slice(buf)];
+
+    var sentinel_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const sentinel: types.PermissionRuleSet = .{ .rules = &sentinel_rules };
+    var active = try types.dupePermissionRuleSet(alloc, sentinel);
+    defer active.deinit(alloc);
+
+    var loaded = try config_runtime.parseProfilePermissions(alloc, input, "/workspace", .resolve, null);
+    defer loaded.deinit(alloc);
+    const has_drift = switch (loaded) {
+        .ok => |snap| !snap.effective.eql(active),
+        .rejected, .writable_by_others => false,
+    };
+    for ([_]AllowlistView{ .effective, .local, .user }) |view| {
+        const notice = try renderAllowlistStatus(alloc, view, &loaded, has_drift);
+        defer alloc.free(notice.body);
+        switch (loaded) {
+            .rejected, .writable_by_others => {
+                try std.testing.expectEqual(types.NoticeTone.@"error", notice.tone);
+                try std.testing.expect(std.mem.find(u8, notice.body, "settings.json") != null);
+                try std.testing.expect(std.mem.find(u8, notice.body, "(none)") == null);
+                try error_words.expectNoErrorName(notice.body);
+            },
+            .ok => {
+                const ends_with_drift = std.mem.endsWith(u8, notice.body, "\n" ++ allowlist_drift_notice);
+                try std.testing.expectEqual(has_drift, ends_with_drift);
+            },
+        }
+    }
+    try std.testing.expect(active.eql(sentinel));
+}
+
+test "fuzz allowlist view settings" {
+    try std.testing.fuzz({}, fuzzAllowlistViewSettings, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{}",
+            "{\"permission\":\"allow\"}",
+            "{\"permission\":{\"edit\":\"deny\"}}",
+            "{broken",
+        }) ++ @import("fuzz_corpus").allowlist_view.*),
+    });
+}
+
+test "every saved input of the allowlist_view fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").allowlist_view, allowlist_view_fuzz_max_bytes);
+}
+
+test "allowlist keeps global deny and ask rules active and refuses non-allow changes" {
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    try fx.writeSettings(
+        "{\"permission\":{\"bash\":{\"git push *\":\"deny\",\"curl *\":\"ask\"},\"edit\":{\".env\":\"deny\"}}}\n",
+    );
+
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "add command \"git *\"");
+    try expectTranscriptContains(&fx.app, "(scope=workspace)");
+    try std.testing.expectEqual(
+        types.RuleDecision.allow,
+        permissions.ruleDecisionForPermissionPattern(fx.app.permission_engine.rules, "bash", "git status", .none),
+    );
+    try std.testing.expectEqual(
+        types.RuleDecision.deny,
+        permissions.ruleDecisionForPermissionPattern(fx.app.permission_engine.rules, "bash", "git push origin main", .none),
+    );
+    try std.testing.expectEqual(
+        types.RuleDecision.ask,
+        permissions.ruleDecisionForPermissionPattern(fx.app.permission_engine.rules, "bash", "curl https://example.com", .none),
+    );
+
+    // No global allow rules exist, so view does not claim global rules are shadowed.
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view global");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), "shadowed") == null);
+
+    // Removing or overwriting global deny/ask rules leaves them unchanged.
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global remove command \"git push *\"");
+    try expectTranscriptContains(&fx.app, "no matching rule");
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global remove command \"curl *\"");
+    try expectTranscriptContains(&fx.app, "no matching rule");
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global add command \"git push *\"");
+    try std.testing.expectEqual(@as(?types.NoticeTone, .@"error"), fx.app.last_tone);
+
+    // Workspace deny is not weakened by a broader global ask rule.
+    const ws_deny_raw = try alloc.print(
+        "{{\"permission\":{{\"*\":\"ask\"}},\"workspaces\":{{\"{s}\":{{\"permission\":{{\"bash\":{{\"rm *\":\"deny\"}}}}}}}}}}\n",
+        .{fx.workspace_root},
+    );
+    defer alloc.free(ws_deny_raw);
+    var loaded = try config_runtime.parseProfilePermissions(alloc, ws_deny_raw, fx.workspace_root, .resolve, null);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(
+        types.RuleDecision.deny,
+        permissions.ruleDecisionForPermissionPattern(loaded.ok.effective, "bash", "rm file", .none),
+    );
+    try std.testing.expectEqual(
+        types.RuleDecision.ask,
+        permissions.ruleDecisionForPermissionPattern(loaded.ok.effective, "bash", "ls", .none),
+    );
+}
+
+test "fixed-seed permission evaluation matches stricter of workspace and global restrictions" {
+    const alloc = std.testing.allocator;
+    const tools = [_][]const u8{ "*", "bash", "edit", "web_fetch", "mcp_files_read" };
+    const patterns = [_][]const u8{ "*", "git *", "git push *", "docs/*", "domain:a.example" };
+    const actions = [_][]const u8{ "allow", "ask", "deny" };
+    const probes = [_]struct { []const u8, []const u8 }{
+        .{ "bash", "git status" },
+        .{ "bash", "git push main" },
+        .{ "edit", "docs/a" },
+        .{ "edit", "src/a" },
+        .{ "web_fetch", "domain:a.example" },
+    };
+    const rank = struct {
+        fn of(d: types.RuleDecision) u2 {
+            return switch (d) {
+                .none => 0,
+                .allow => 1,
+                .ask => 2,
+                .deny => 3,
+            };
+        }
+    }.of;
+    const writePermJson = struct {
+        fn write(w: *std.Io.Writer, only_non_allow: bool, entries: []const [3]usize) !void {
+            try w.writeByte('{');
+            var first = true;
+            for (entries) |e| {
+                if (only_non_allow and e[2] == 0) continue;
+                if (!first) try w.writeByte(',');
+                first = false;
+                try w.print("\"{s}\":{{\"{s}\":\"{s}\"}}", .{ tools[e[0]], patterns[e[1]], actions[e[2]] });
+            }
+            try w.writeByte('}');
+        }
+    }.write;
+
+    var prng: std.Random.DefaultPrng = .init(0x7A14_0703);
+    const rng = prng.random();
+    const mcp_names: permissions.McpNames = .{ .alias = "mcp_files_read", .permission = "mcp_files_read" };
+
+    for (0..400) |_| {
+        var g_buf: [5][3]usize = undefined;
+        var w_buf: [5][3]usize = undefined;
+        const g_len = rng.uintLessThan(usize, 6);
+        const w_len = rng.uintLessThan(usize, 6);
+        var g_used: [5]bool = @splat(false);
+        var g_n: usize = 0;
+        for (0..g_len) |_| {
+            const t = rng.uintLessThan(usize, tools.len);
+            if (g_used[t]) continue;
+            g_used[t] = true;
+            g_buf[g_n] = .{ t, rng.uintLessThan(usize, patterns.len), rng.uintLessThan(usize, actions.len) };
+            g_n += 1;
+        }
+        var w_used: [5]bool = @splat(false);
+        var w_n: usize = 0;
+        for (0..w_len) |_| {
+            const t = rng.uintLessThan(usize, tools.len);
+            if (w_used[t]) continue;
+            w_used[t] = true;
+            w_buf[w_n] = .{ t, rng.uintLessThan(usize, patterns.len), rng.uintLessThan(usize, actions.len) };
+            w_n += 1;
+        }
+        var combined_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer combined_buf.deinit();
+        try combined_buf.writer.writeAll("{\"permission\":");
+        try writePermJson(&combined_buf.writer, false, g_buf[0..g_n]);
+        try combined_buf.writer.writeAll(",\"workspaces\":{\"/w\":{\"permission\":");
+        try writePermJson(&combined_buf.writer, false, w_buf[0..w_n]);
+        try combined_buf.writer.writeAll("}}}");
+
+        var g_only_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer g_only_buf.deinit();
+        try g_only_buf.writer.writeAll("{\"permission\":");
+        try writePermJson(&g_only_buf.writer, true, g_buf[0..g_n]);
+        try g_only_buf.writer.writeByte('}');
+
+        var w_only_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer w_only_buf.deinit();
+        try w_only_buf.writer.writeAll("{\"permission\":");
+        try writePermJson(&w_only_buf.writer, false, w_buf[0..w_n]);
+        try w_only_buf.writer.writeByte('}');
+
+        var c_res = try config_runtime.parseProfilePermissions(alloc, combined_buf.written(), "/w", .resolve, null);
+        defer c_res.deinit(alloc);
+        var g_res = try config_runtime.parseProfilePermissions(alloc, g_only_buf.written(), "/w", .resolve, null);
+        defer g_res.deinit(alloc);
+        var w_res = try config_runtime.parseProfilePermissions(alloc, w_only_buf.written(), "/w", .resolve, null);
+        defer w_res.deinit(alloc);
+
+        for (probes) |p| {
+            const gd = permissions.ruleDecisionForPermissionPattern(g_res.ok.effective, p[0], p[1], .none);
+            const wd = permissions.ruleDecisionForPermissionPattern(w_res.ok.effective, p[0], p[1], .none);
+            const expected = if (rank(gd) > rank(wd)) gd else wd;
+            try std.testing.expectEqual(expected, permissions.ruleDecisionForPermissionPattern(c_res.ok.effective, p[0], p[1], .none));
+        }
+        const gm = permissions.mcpRuleDecision(g_res.ok.effective, null, mcp_names);
+        const wm = permissions.mcpRuleDecision(w_res.ok.effective, null, mcp_names);
+        const expected_m = if (rank(gm) > rank(wm)) gm else wm;
+        try std.testing.expectEqual(expected_m, permissions.mcpRuleDecision(c_res.ok.effective, null, mcp_names));
+        try std.testing.expectEqual(
+            permissions.mcpRulesHide(g_res.ok.effective, mcp_names) or permissions.mcpRulesHide(w_res.ok.effective, mcp_names),
+            permissions.mcpRulesHide(c_res.ok.effective, mcp_names),
+        );
+        try std.testing.expectEqual(
+            permissions.rulesHideTool(g_res.ok.effective, "edit_file") or permissions.rulesHideTool(w_res.ok.effective, "edit_file"),
+            permissions.rulesHideTool(c_res.ok.effective, "edit_file"),
+        );
+    }
 }

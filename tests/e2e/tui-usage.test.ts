@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
   isComposerLine,
@@ -87,8 +87,8 @@ async function composerAfterDown(active: TmuxSession): Promise<string> {
 }
 
 /** `chat` answers model requests; without it, a model request fails. */
-function start(prefix: string, options: UsageFakeOptions, chat?: (body: string) => Response | Promise<Response>) {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function start(_prefix: string, options: UsageFakeOptions, chat?: (body: string) => Response | Promise<Response>) {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   mkdirSync(home);
   const clock = join(root, "clock");
@@ -126,10 +126,10 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       // The header says "updated" only once the report and the Token Pass
       // credits have both answered; the report's rows can show first.
       const month = await session.waitForPane(
-        (pane) => pane.includes("Usage 2  today  7d  [month]") && pane.includes("API key (AI_GATEWAY_API_KEY) · updated"),
+        (pane) => pane.includes("Usage 2  today  7d  [month]") && pane.includes("API key (AI_GATEWAY_API_KEY) · Updated"),
         TIMEOUT,
       );
-      expect(month).toContain("  model");
+      expect(month).toContain("  Model");
       expect(month).toMatch(/today\s+\$0\.5000\s+2\s/);
       expect(month).toMatch(/month\s+\$2\.50\s+6\s/);
       expect(month.indexOf("provider/month")).toBeLessThan(month.indexOf("provider/today"));
@@ -227,7 +227,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       rotateFxLogin(home, "rotated-token");
       await session.sendText("/usage");
       const month = await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
-      expect(month).toContain("(fx login) · updated");
+      expect(month).toContain("(fx login) · Updated");
       expect(month).toMatch(/month\s+\$2\.50\s+6\s/);
       expect(fake.requests.filter((request) => request.path === "/v1/report").map((request) => request.authorization)).toEqual([
         "Bearer launch-token",
@@ -261,7 +261,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       // Another fx renews the shared login, so a retry would have a newer token to send.
       rotateFxLogin(home, "rotated-token");
       await session.sendText("/usage");
-      const pane = await session.waitForText("usage reports aren't available for this team", TIMEOUT);
+      const pane = await session.waitForText("Usage reports aren't available for this team", TIMEOUT);
       expect(pane).toContain("(fx login)");
       expect(pane).not.toContain("refused this sign-in");
       // A newer token cannot change what the plan allows, so fx asks once.
@@ -289,7 +289,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendText("/usage");
       const pane = await session.waitForText("gpt-e2e-large", TIMEOUT);
       expect(pane).toContain("Usage 2  today  7d  [month]");
-      expect(pane).toContain("codex (ChatGPT), samdoe · updated");
+      expect(pane).toContain("codex (ChatGPT), samdoe · Updated");
       expect(pane).toContain("42%");
       expect(pane).toContain("pro");
       expect(pane).toContain("12.40");
@@ -314,7 +314,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendText("/usage");
       const pane = await session.waitForText("SuperGrok Heavy", TIMEOUT);
       expect(pane).toContain("Usage 2");
-      expect(pane).toContain("grok (xAI) · updated");
+      expect(pane).toContain("grok (xAI) · Updated");
       expect(pane).toMatch(/63%\s+in 2d 5h/);
       expect(pane).toContain("$12.50");
       expect(pane).toContain("$3.00 of $100.00");
@@ -425,12 +425,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("/usage");
         await weekStarted;
-        const partial = await session.waitForText("fetching month usage…", 5_000);
-        expect(partial).toContain("updating…");
+        const partial = await session.waitForText("Fetching month usage…", 5_000);
+        expect(partial).toContain("Updating…");
         expect(partial).toMatch(/today\s+\$0\.5000\s+2\s/);
         expect(partial).toMatch(/7d\s+-\s+-\s+-/);
         expect(partial).toMatch(/month\s+-\s+-\s+-/);
-        expect(partial).not.toContain("fetching usage from AI Gateway");
+        expect(partial).not.toContain("Fetching usage from AI Gateway");
         expect(partial).not.toContain("provider/month");
 
         await session.sendKeys("Tab");
@@ -438,7 +438,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         expect(todayTab).toContain("[today]");
 
         await session.sendKeys("Tab");
-        const weekTab = await session.waitForText("fetching 7d usage…", 5_000);
+        const weekTab = await session.waitForText("Fetching 7d usage…", 5_000);
         expect(weekTab).toContain("[7d]");
 
         await session.sendKeys("Tab");
@@ -446,7 +446,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
         release7d();
         const ready = await session.waitForText("provider/month", TIMEOUT);
-        expect(ready).toContain("updated just now");
+        expect(ready).toContain("Updated just now");
         expect(ready).toMatch(/month\s+\$2\.50\s+6\s/);
       } finally {
         release7d();
@@ -494,7 +494,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/usage");
       const pane80 = await session.waitForText("Usage 14  today  7d  [month]", TIMEOUT);
-      expect(pane80).toContain("Usage 14  today  7d  [month]     API key (AI_GATEWAY_API_KEY) · updated just now");
+      expect(pane80).toContain("Usage 14  today  7d  [month]     API key (AI_GATEWAY_API_KEY) · Updated just now");
       expect(pane80).toContain("4 more");
       expect(pane80).toContain("↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close");
       expect(pane80).not.toContain("❯");
@@ -517,7 +517,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       const detail = await session.waitForText("model 3 of 4", TIMEOUT);
-      expect(detail).toContain("perf");
+      expect(detail).toContain("Perf");
 
       const beforeReload = fake.reportRanges().length;
       await session.sendHexBytes(["12"]);
@@ -565,15 +565,15 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("/usage");
         await monthStarted;
-        const loading = await session.waitForText("fetching month usage…", 5_000);
-        expect(loading).toContain("updating…");
+        const loading = await session.waitForText("Fetching month usage…", 5_000);
+        expect(loading).toContain("Updating…");
         expect(loading).toMatch(/today\s+\$0\.5000\s+2\s/);
         expect(loading).toMatch(/7d\s+\$0\.7500\s+3\s/);
         expect(loading).toMatch(/month\s+-\s+-\s+-/);
         expect(loading).not.toContain("provider/today");
 
         releaseMonth();
-        const failed = await session.waitForText("month usage unavailable", TIMEOUT);
+        const failed = await session.waitForText("Month usage unavailable", TIMEOUT);
         expect(failed).toContain("AI Gateway error, last updated just now");
         expect(failed).toMatch(/today\s+\$0\.5000\s+2\s/);
         expect(failed).toMatch(/7d\s+\$0\.7500\s+3\s/);
@@ -1229,7 +1229,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(pane).toMatch(/7d\s+\$10\.00\s+5\s/);
       expect(pane).toMatch(/month\s+\$30\.00\s+15\s/);
       expect(pane).toContain("provider/month-cached");
-      expect(pane).not.toContain("month usage unavailable");
+      expect(pane).not.toContain("Month usage unavailable");
     },
     TIMEOUT * 2,
   );
@@ -1348,7 +1348,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       // Release Day 2 7d (month still fails so cache stays uncached in memory).
       releaseDay2Week();
       const day2Ready = await session.waitForPane(
-        (pane) => monthCalls >= 2 && pane.includes("provider/week-d2") && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        (pane) => monthCalls >= 2 && pane.includes("provider/week-d2") && pane.includes("AI Gateway error") && !pane.includes("Updating"),
         TIMEOUT,
       );
       expect(day2Ready).toMatch(/7d\s+\$23\.00/);
@@ -1361,12 +1361,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       releaseStraddleWeek();
 
       const afterStraddle = await session.waitForPane(
-        (pane) => monthCalls >= 3 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        (pane) => monthCalls >= 3 && pane.includes("AI Gateway error") && !pane.includes("Updating"),
         TIMEOUT,
       );
       expect(afterStraddle).toContain("provider/week-d2");
       expect(afterStraddle).toMatch(/7d\s+\$22\.50/);
-      expect(afterStraddle).not.toContain("press ctrl+r to retry");
+      expect(afterStraddle).not.toContain("Press ctrl+r to retry");
     },
     TIMEOUT * 2,
   );
@@ -1469,7 +1469,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       releaseDay2Week();
 
       const afterBackJump = await session.waitForPane(
-        (pane) => monthCalls >= 2 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        (pane) => monthCalls >= 2 && pane.includes("AI Gateway error") && !pane.includes("Updating"),
         TIMEOUT,
       );
       expect(afterBackJump).toContain("provider/week-d1");
@@ -1481,7 +1481,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       writeUsageClock(clock, USAGE_NOW_MS);
       await session.sendHexBytes(["12"]);
       const recovered = await session.waitForPane(
-        (pane) => monthCalls >= 3 && pane.includes("provider/week-d2") && !pane.includes("updating"),
+        (pane) => monthCalls >= 3 && pane.includes("provider/week-d2") && !pane.includes("Updating"),
         TIMEOUT,
       );
       expect(recovered).toMatch(/7d\s+\$23\.00/);
@@ -1588,7 +1588,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/usage");
       const day2Pane = await session.waitForPane(
-        (pane) => monthCalls >= 1 && pane.includes("provider/month-d2") && !pane.includes("updating"),
+        (pane) => monthCalls >= 1 && pane.includes("provider/month-d2") && !pane.includes("Updating"),
         TIMEOUT,
       );
       expect(day2Pane).toMatch(/month\s+\$40\.50/);
@@ -1599,7 +1599,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["12"]);
 
       const day1Pane = await session.waitForPane(
-        (pane) => monthCalls >= 2 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        (pane) => monthCalls >= 2 && pane.includes("AI Gateway error") && !pane.includes("Updating"),
         TIMEOUT,
       );
       expect(day1Pane).toMatch(/7d\s+\$11\.00/);
@@ -1664,7 +1664,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/usage");
       await session.waitForPane(
-        (pane) => pane.includes("AI Gateway error") && !pane.includes("updating"),
+        (pane) => pane.includes("AI Gateway error") && !pane.includes("Updating"),
         TIMEOUT,
       );
       await session.sendKeys("Escape");
@@ -1691,12 +1691,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendText("/usage");
       const reopened = await session.waitForPane(
         (pane) =>
-          (pane.includes("(press ctrl+r to retry)") || pane.includes("period")) &&
+          (pane.includes("(Press ctrl+r to retry)") || pane.includes("Period")) &&
           pane.includes("AI Gateway error") &&
-          !pane.includes("updating"),
+          !pane.includes("Updating"),
         TIMEOUT,
       );
-      expect(reopened).toContain("(press ctrl+r to retry)");
+      expect(reopened).toContain("(Press ctrl+r to retry)");
       expect(reopened).not.toContain("provider/month-d2");
       expect(reopened).not.toContain("provider/week-d2");
       expect(reopened).not.toContain("$40.50");
@@ -1758,7 +1758,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/usage");
       const day2Pane = await session.waitForPane(
-        (pane) => pane.includes("provider/month-d2") && !pane.includes("updating"),
+        (pane) => pane.includes("provider/month-d2") && !pane.includes("Updating"),
         TIMEOUT,
       );
       expect(day2Pane).toMatch(/month\s+\$40\.50/);
@@ -1769,10 +1769,10 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["12"]);
 
       const day1Pane = await session.waitForPane(
-        (pane) => day1TodayCalls >= 1 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        (pane) => day1TodayCalls >= 1 && pane.includes("AI Gateway error") && !pane.includes("Updating"),
         TIMEOUT,
       );
-      expect(day1Pane).toContain("(press ctrl+r to retry)");
+      expect(day1Pane).toContain("(Press ctrl+r to retry)");
       expect(day1Pane).not.toContain("provider/month-d2");
       expect(day1Pane).not.toContain("provider/week-d2");
       expect(day1Pane).not.toContain("$40.50");

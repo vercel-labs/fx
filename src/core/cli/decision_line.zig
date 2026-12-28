@@ -192,15 +192,15 @@ pub fn pasteModeTerminal() ?std.posix.fd_t {
     return null;
 }
 
-/// One `[y/N]` decision outside fx ask, such as `fx mod add`'s install
+/// One `[y/N]` decision outside fx ask, such as `fx login google`'s retry
 /// question. Call `begin` before the prompt is written, `readYes` after,
 /// and `end` on every path. On a terminal, `begin` drops what waited and
 /// turns bracketed paste mode on, with Ctrl+Z and the close signals turning
 /// it off again (`ask_presentation.beginPasteMode`); on a pipe it does
 /// nothing, so a scripted answer still answers.
 ///
-/// A command that prepares before it asks, such as `fx mod add` with its
-/// fetch, calls `beginSpan` when it starts and `endSpan` on every path:
+/// A command that prepares before it asks, such as `fx login google` while
+/// waiting on sign-in, calls `beginSpan` when it starts and `endSpan` on every path:
 /// paste mode is on for the whole time input can come before the question,
 /// so a paste in that time has markers, and each question's `begin` only
 /// drops.
@@ -229,9 +229,6 @@ pub const OneShot = struct {
     line_open: bool = false,
     /// The terminal the prompt reads.
     fd: std.posix.fd_t = std.posix.STDIN_FILENO,
-    /// Whether `beginSpan` ran, so `endSpan` must run on every path; a test
-    /// fails when one does not (`test_open_spans`).
-    span_begun: bool = false,
     /// Whether `beginSpan` holds paste mode until `endSpan`.
     span: bool = false,
     /// Whether this prompt turned paste mode on, and so turns it off.
@@ -255,11 +252,6 @@ pub const OneShot = struct {
     /// markers, as before. With no terminal, or one
     /// that hung up, it does nothing, and each `begin` works alone.
     pub fn beginSpan(self: *OneShot) void {
-        if (builtin.is_test and !self.span_begun) {
-            test_open_spans += 1;
-            test_spans_begun += 1;
-        }
-        self.span_begun = true;
         if (comptime !has_terminal) return;
         if (!self.readsTerminal()) return;
         if (terminal_hangup.terminalHungUp(self.fd)) return;
@@ -389,8 +381,6 @@ pub const OneShot = struct {
 
     /// Ends the span `beginSpan` began, and turns paste mode off.
     pub fn endSpan(self: *OneShot) void {
-        if (builtin.is_test and self.span_begun) test_open_spans -= 1;
-        self.span_begun = false;
         self.span = false;
         self.settle();
         self.endPasteMode();
@@ -404,19 +394,13 @@ pub const OneShot = struct {
     }
 };
 
-/// Spans that began and have not ended, in a test: a way out of a command
-/// that skips `endSpan` leaves it above 0.
-pub var test_open_spans: usize = 0;
-/// Spans that began, in a test.
-pub var test_spans_begun: usize = 0;
-
 /// While a `OneShot` holds paste mode, a close signal or Ctrl+C turns it off
 /// before the signal does what it did before. One prompt at a time holds it.
 const close_signals = if (has_terminal) struct {
     const signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
     var old: [signals.len]?std.posix.Sigaction = @splat(null);
     /// Set while a prompt reads an open paste to its end: a close signal
-    /// does not wait for it (R2.5) and drops its queued rest, so the shell
+    /// does not wait for it (RULES P2) and drops its queued rest, so the shell
     /// runs none of it. A Ctrl+C's own flush drops it too.
     var drops_input: std.atomic.Value(bool) = .init(false);
 
@@ -660,15 +644,6 @@ test "bytes another reader in the span took count for its end: a paste start ope
     try std.testing.expect(span.line_open);
     span.noteRead("c\n");
     try std.testing.expect(!span.line_open);
-}
-
-test "a span counts as open from beginSpan to endSpan, also with no terminal" {
-    const before = test_open_spans;
-    var question: OneShot = .{};
-    question.beginSpan();
-    try std.testing.expectEqual(before + 1, test_open_spans);
-    question.endSpan();
-    try std.testing.expectEqual(before, test_open_spans);
 }
 
 test "inside a span, a question's end keeps paste mode, and only the span's end turns it off" {

@@ -2,6 +2,7 @@ const std = @import("std");
 const base64_decode = @import("../shared/base64_decode.zig");
 const credentials = @import("credentials.zig");
 const browser_callback = @import("browser_callback.zig");
+const chatgpt_oauth = @import("chatgpt_oauth.zig");
 const grok_session = @import("grok_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
@@ -17,7 +18,6 @@ const terminal_hangup = @import("../shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
-const isLoopbackHttpUrl = oauth.isLoopbackHttpUrl;
 const pkceChallengeAlloc = oauth.pkceChallengeAlloc;
 const randomUrlSafeSecret = oauth.randomUrlSafeSecret;
 
@@ -492,41 +492,7 @@ pub fn loadAccess(
     transport: oauth_transport.Provider,
     mode: RefreshMode,
 ) !?Access {
-    if (mode == .stored) {
-        var session = (try grok_session.load(alloc)) orelse return null;
-        defer session.deinit(alloc);
-        return takeAccess(&session);
-    }
-
-    var mutation = (try grok_session.beginExistingMutation()) orelse return null;
-    defer mutation.deinit();
-    var session = (try mutation.load(alloc)) orelse return null;
-    defer session.deinit(alloc);
-
-    const expired = session.expired(io_mod.milliTimestamp());
-    const rotate = switch (mode) {
-        .if_needed, .stored => expired,
-        .force => true,
-        .replace_rejected => |rejected| oauth.rejectedLoginRotates(session.access_token, rejected, expired),
-    };
-    if (rotate) {
-        try refreshSession(alloc, transport, &mutation, &session);
-    } else if (mode == .replace_rejected) {
-        debug_trace.logf("auth", "Grok refresh skipped reason=saved_login_replaced", .{});
-    }
-    return takeAccess(&session);
-}
-
-fn takeAccess(session: *grok_session.Session) Access {
-    const access_token = session.access_token;
-    session.access_token = &.{};
-    const account_id = session.account_id;
-    session.account_id = &.{};
-    return .{
-        .access_token = access_token,
-        .account_id = account_id,
-        .refresh_after_ms = grok_session.refreshDeadlineMs(session.expires_at_ms),
-    };
+    return chatgpt_oauth.loadSessionAccess(Access, grok_session, "Grok", refreshSession, alloc, transport, mode);
 }
 
 fn refreshSession(
@@ -607,23 +573,7 @@ fn settleFailedRefresh(
     failure: login_plan.RefreshFailure,
     rotated: ?[]u8,
 ) !login_plan.SavedLoginPlan {
-    const saved_login = login_plan.afterFailedRefresh(failure, rotated != null);
-    debug_trace.logf("auth", "Grok refresh failed reason={t} saved_login={t}", .{ failure, saved_login });
-    switch (saved_login) {
-        .clear => try retireRefreshSession(mutation),
-        .keep => {},
-        // The new access token's account is unconfirmed, so the login keeps
-        // the old one and refreshes again when it is due.
-        .keep_with_rotated_token => {
-            var kept = saved;
-            kept.refresh_token = rotated.?;
-            mutation.save(alloc, kept) catch |err| {
-                debug_trace.logf("auth", "Grok rotated refresh token not saved err={s}", .{@errorName(err)});
-                return error.CredentialRefreshPersistenceUncertain;
-            };
-        },
-    }
-    return saved_login;
+    return chatgpt_oauth.settleFailedSessionRefresh(grok_session, "Grok", retireRefreshSession, alloc, mutation, saved, failure, rotated);
 }
 
 fn refreshReplacement(
@@ -701,7 +651,7 @@ fn requestRefreshToken(
     });
     defer response.deinit(alloc);
     // A redirect's body is not the token endpoint's answer, so its
-    // `invalid_grant` must not end the saved login (RULES.md R4.8).
+    // `invalid_grant` must not end the saved login (RULES.md S3).
     if (response.redirected()) {
         debug_trace.logf("auth", "Grok refresh request redirected status={d}", .{response.status});
         return error.GrokOAuthRequestFailed;
@@ -720,7 +670,9 @@ fn requestRefreshToken(
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGrokOAuthResponse;
     const object = parsed.value.object;
-    const access_token = try dupeRequiredString(alloc, object, "access_token");
+    const access_token_val = object.get("access_token") orelse return error.InvalidGrokOAuthResponse;
+    if (access_token_val != .string or !oauth.isValidBearerToken(access_token_val.string)) return error.InvalidGrokOAuthResponse;
+    const access_token = try alloc.dupe(u8, access_token_val.string);
     errdefer secret.zeroAndFree(alloc, access_token);
     const refresh_token = if (object.get("refresh_token")) |value| blk: {
         if (value != .string or value.string.len == 0) return error.InvalidGrokOAuthResponse;
@@ -750,40 +702,20 @@ fn exchangeAuthorizationCodeForRedirectWithBounds(
     cancel_flag: ?*std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
 ) !TokenSet {
-    var form: FormBody = .{};
-    var wiping: secret.Wiping = .init(alloc);
-    var body: std.Io.Writer.Allocating = .init(wiping.allocator());
-    defer body.deinit();
-    try form.append(&body.writer, "grant_type", "authorization_code");
-    try form.append(&body.writer, "client_id", client_id);
-    try form.append(&body.writer, "code", authorization_code);
-    try form.append(&body.writer, "code_verifier", code_verifier);
-    try form.append(&body.writer, "redirect_uri", redirect_uri);
-    return requestTokenAtWithBounds(alloc, transport, endpoint_url, body.written(), cancel_flag, deadline);
-}
-
-fn requestTokenAtWithBounds(
-    alloc: Allocator,
-    transport: oauth_transport.Provider,
-    endpoint_url: []const u8,
-    payload: []const u8,
-    cancel_flag: ?*std.atomic.Value(bool),
-    deadline: ?std.Io.Clock.Timestamp,
-) !TokenSet {
-    const bytes = try requestAcceptedWithBounds(
+    return chatgpt_oauth.exchangeAuthCodeWithBounds(
         alloc,
         transport,
-        .post_form,
         endpoint_url,
-        payload,
+        client_id,
+        authorization_code,
+        code_verifier,
+        redirect_uri,
         cancel_flag,
         deadline,
+        "Grok",
+        error.GrokOAuthRequestFailed,
+        error.InvalidGrokOAuthResponse,
     );
-    defer secret.zeroAndFree(alloc, bytes);
-    return oauth.parseBrowserTokenSet(alloc, bytes) catch |err| switch (err) {
-        error.InvalidOAuthResponse => return error.InvalidGrokOAuthResponse,
-        else => return err,
-    };
 }
 
 fn configuredEndpoint(alloc: Allocator, env_name: []const u8, default_url: []const u8) ![]u8 {
@@ -817,7 +749,7 @@ fn fetchAccountId(
     });
     defer response.deinit(alloc);
     if (response.disposition != .accepted) return error.GrokUserInfoRequestFailed;
-    // The reply can quote the access token, so every block the parse gives back is wiped (R4.8).
+    // The reply can quote the access token, so every block the parse gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch
         return error.InvalidGrokUserInfoResponse;
@@ -892,31 +824,6 @@ pub fn revokeToken(
     const endpoint_url = try configuredEndpoint(alloc, e2e_revoke_url_env, revoke_url);
     defer alloc.free(endpoint_url);
     try oauth.revokeToken(alloc, transport, endpoint_url, client_id, token, null);
-}
-
-fn requestAcceptedWithBounds(
-    alloc: Allocator,
-    transport: oauth_transport.Provider,
-    method: oauth_transport.Method,
-    url: []const u8,
-    payload: []const u8,
-    cancel_flag: ?*std.atomic.Value(bool),
-    deadline: ?std.Io.Clock.Timestamp,
-) ![]u8 {
-    if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
-    var response = try transport.execute(alloc, .{
-        .method = method,
-        .url = url,
-        .payload = payload,
-        .cancel_flag = cancel_flag,
-        .deadline = deadline,
-    });
-    defer response.deinit(alloc);
-    if (response.disposition != .accepted) {
-        debug_trace.logf("auth", "Grok OAuth request rejected url={s}", .{url});
-        return error.GrokOAuthRequestFailed;
-    }
-    return response.takeBody();
 }
 
 fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) ![]u8 {
@@ -1024,10 +931,10 @@ test "a Grok sign-in asks for its account through the sign-in's own transport, w
 }
 
 test "Grok E2E OAuth endpoint overrides accept only loopback HTTP" {
-    try std.testing.expect(isLoopbackHttpUrl("http://127.0.0.1:1234/token"));
-    try std.testing.expect(isLoopbackHttpUrl("http://localhost:1234/token"));
-    try std.testing.expect(!isLoopbackHttpUrl("https://127.0.0.1:1234/token"));
-    try std.testing.expect(!isLoopbackHttpUrl("http://example.com:1234/token"));
+    try std.testing.expect(oauth.isLoopbackHttpUrl("http://127.0.0.1:1234/token"));
+    try std.testing.expect(oauth.isLoopbackHttpUrl("http://localhost:1234/token"));
+    try std.testing.expect(!oauth.isLoopbackHttpUrl("https://127.0.0.1:1234/token"));
+    try std.testing.expect(!oauth.isLoopbackHttpUrl("http://example.com:1234/token"));
 }
 
 test "Grok account identity comes from authenticated userinfo" {
@@ -1766,12 +1673,12 @@ const ExpiredGrokLogin = struct {
         try self.env.put("FX_DISABLE_KEYCHAIN", "1");
         io_mod.setEnvironMap(&self.env);
         errdefer io_mod.resetEnvironForTest();
-        try grok_session.saveNewSession(alloc, .{
+        try grok_session.saveNewSessionGated(alloc, .{
             .access_token = @constCast(saved_access),
             .refresh_token = @constCast(saved_refresh),
             .expires_at_ms = 0,
             .account_id = @constCast(account),
-        });
+        }, @import("save_gate.zig").open);
     }
 
     /// The saved login, owned by the caller, or null when it was deleted.

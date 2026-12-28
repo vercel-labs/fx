@@ -1,5 +1,6 @@
 import { describe, expect, test } from "./e2e-part";
 import { processAlive } from "./process-alive";
+import { parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -25,7 +26,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { waitForPath, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
 import { catalogMenuItemCount, findFooterBlocks } from "./tui-render-assertions";
@@ -59,8 +60,7 @@ import { readTapeFrames } from "./render-lab/tape";
 import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
-import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, writeListedSessions } from "./saved-sessions";
-import { endedLogLines, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog } from "./saved-sessions";
+import { commandReplays, endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, writeListedSessions } from "./saved-sessions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 
@@ -244,24 +244,6 @@ test("tapesShowed finds a text that two writes split and the second one erased",
   }
 });
 
-async function waitForScrollbackOccurrences(
-  session: TmuxSession,
-  marker: string,
-  expectedCount: number,
-  timeout = TIMEOUT,
-): Promise<string> {
-  const deadline = Date.now() + timeout;
-  let latest = "";
-  while (Date.now() < deadline) {
-    latest = await session.captureFullScrollback();
-    if (countOccurrences(latest, marker) >= expectedCount) return latest;
-    await Bun.sleep(100);
-  }
-  throw new Error(
-    `Timed out waiting for ${expectedCount} occurrences of ${marker}.\nScrollback:\n${latest}`,
-  );
-}
-
 type HoldState = {
   started: boolean;
   cancelled: boolean;
@@ -411,11 +393,15 @@ test.skipIf(!tmuxAvailable())("suspended sessions retain exclusive writer owners
     await tui.sendKeys("Enter");
     await tui.waitForText("AFTER_FOREGROUND_TURN", TIMEOUT);
     await tui.waitForStableComposer(TIMEOUT);
-    // Coming back from the suspend clears the screen, and the trace says so.
-    expect(readFileSync(trace, "utf8")).toContain("event=job_control_resume_redraw dropped=terminal_screen_and_scrollback");
+    // Coming back from the suspend reanchors inline below the shell cursor without clearing scrollback.
+    const resumeTrace = readFileSync(trace, "utf8");
+    expect(resumeTrace).toContain("event=job_control_resume_redraw");
+    expect(resumeTrace).not.toContain("dropped=terminal_screen_and_scrollback");
     expect(gateway.requests.at(-1)?.body).toContain("DRAFT_SURVIVES_SUSPENSION");
     expect(readFileSync(events).subarray(0, accepted.length).equals(accepted)).toBe(true);
-    expect(await tui.captureFullScrollback()).not.toContain("InvalidTranscriptTransition");
+    const fullScrollback = await tui.captureFullScrollback();
+    expect(fullScrollback).toContain("SESSION_SHELL>");
+    expect(fullScrollback).not.toContain("InvalidTranscriptTransition");
     await tui.sendText("/quit");
     // The shell creates the file before printf writes the status, so the test
     // waits for the status, not the file.
@@ -507,6 +493,436 @@ for (const mode of ["job control", "own session", "ignored"] as const) {
       }
     },
     TIMEOUT * 2,
+  );
+}
+
+for (const scenario of [
+  { name: "inline", view: "inline" as const, resize: false },
+  { name: "inline after resize", view: "inline" as const, resize: true },
+  { name: "Ctrl+O", view: "ctrlo" as const, resize: false },
+  { name: "Ctrl+O after resize", view: "ctrlo" as const, resize: true },
+  { name: "file approval", view: "approval" as const, resize: false },
+  { name: "file approval after resize", view: "approval" as const, resize: true },
+]) {
+  test.skipIf(!tmuxAvailable())(
+    `Ctrl+Z then fg restores ${scenario.name} and keeps shell output above fx`,
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-ctrlz-restore-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(home, { mode: 0o700 });
+      mkdirSync(workspace, { mode: 0o700 });
+      const stderr = join(root, "stderr.log");
+      const trace = join(root, "trace.log");
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("SUSPEND_REPLY_ONE\nSUSPEND_REPLY_TWO"),
+        fakeGatewayToolCall("suspend_write", "write_file", {
+          path: "suspend-demo.txt",
+          content: "line 1\nline 2\nline 3\n",
+        }),
+        fakeGatewayFinalText("SUSPEND_AFTER_APPROVAL"),
+      ]);
+      const env = {
+        ...gatewayEnv(home, gateway),
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_E2E_DISABLE_DOTENV: "1",
+        FX_TRACE_LOG: trace,
+      };
+      let tui: TmuxSession | undefined;
+      try {
+        tui = await TmuxSession.create({
+          cmd: "/bin/sh -i",
+          cwd: workspace,
+          isolated: true,
+          remainOnExit: true,
+          width: 80,
+          height: 24,
+          env: { ...env, PS1: "FG_SHELL> " },
+        });
+        const paneModes = () =>
+          tui!.run(
+            ["display-message", "-t", tui!.name, "-p", "#{alternate_on}:#{mouse_any_flag}:#{mouse_sgr_flag}"],
+            { encoding: "utf8" },
+          ).trim();
+        await tui.waitForText("FG_SHELL>", TIMEOUT);
+        await tui.sendText("echo SHELL_BEFORE_FX_1; echo SHELL_BEFORE_FX_2");
+        await tui.waitForText("SHELL_BEFORE_FX_2", TIMEOUT);
+        await tui.sendText(`${shellQuote(FX_BIN)} --permission-mode ask 2>${shellQuote(stderr)}`);
+        await tui.waitForStableComposer(TIMEOUT);
+        await tui.sendText("first suspend turn");
+        await tui.waitForText("SUSPEND_REPLY_TWO", TIMEOUT);
+        await tui.waitForStableComposer(TIMEOUT);
+
+        if (scenario.view === "ctrlo") {
+          await tui.sendKeys("C-o");
+          await tui.waitForText("esc close", TIMEOUT);
+        } else if (scenario.view === "approval") {
+          await tui.sendText("write suspend-demo.txt");
+          await tui.waitForText("suspend-demo.txt", TIMEOUT);
+          await tui.waitForText("Apply this change?", TIMEOUT);
+        }
+
+        const modesBefore = paneModes();
+        expect(modesBefore.startsWith(scenario.view === "inline" ? "0:" : "1:")).toBe(true);
+        const traceBefore = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
+
+        await tui.sendKeys("C-z");
+        await tui.waitForPane((pane) => pane.trimEnd().endsWith("FG_SHELL>"), TIMEOUT);
+        expect(paneModes()).toBe("0:0:0");
+
+        await tui.sendText("echo SHELL_DURING_SUSPEND");
+        await tui.waitForText("SHELL_DURING_SUSPEND", TIMEOUT);
+        if (scenario.resize) {
+          await tui.resizeWindow(100, 30);
+        }
+
+        await tui.sendText("fg");
+        await waitForCondition(
+          () => existsSync(trace) && readFileSync(trace, "utf8").slice(traceBefore).includes("event=job_control_resume_redraw"),
+          "job-control resume redraw",
+          TIMEOUT,
+        );
+
+        if (scenario.view === "inline") {
+          await tui.waitForStableComposer(TIMEOUT);
+          expect(paneModes()).toBe(modesBefore);
+          const scrollback = await tui.captureFullScrollback();
+          expect(scrollback).toContain("SHELL_BEFORE_FX_1");
+          expect(scrollback).toContain("SHELL_DURING_SUSPEND");
+          expect(scrollback).toContain("SUSPEND_REPLY_TWO");
+        } else if (scenario.view === "ctrlo") {
+          await tui.waitForText("esc close", TIMEOUT);
+          await tui.waitForText("SUSPEND_REPLY_TWO", TIMEOUT);
+          expect(paneModes()).toBe(modesBefore);
+          await tui.sendKeys("Escape");
+          await tui.waitForStableComposer(TIMEOUT);
+          expect(paneModes()).toBe("0:0:0");
+          const scrollback = await tui.captureFullScrollback();
+          expect(scrollback).toContain("SHELL_BEFORE_FX_1");
+          expect(scrollback).toContain("SHELL_DURING_SUSPEND");
+          expect(scrollback).toContain("SUSPEND_REPLY_TWO");
+        } else {
+          await tui.waitForText("suspend-demo.txt", TIMEOUT);
+          await tui.waitForText("Apply this change?", TIMEOUT);
+          expect(paneModes()).toBe(modesBefore);
+          await tui.sendKeys("3");
+          await tui.waitForText("SUSPEND_AFTER_APPROVAL", TIMEOUT);
+          await tui.waitForStableComposer(TIMEOUT);
+          expect(paneModes()).toBe("0:0:0");
+          const scrollback = await tui.captureFullScrollback();
+          expect(scrollback).toContain("SHELL_BEFORE_FX_1");
+          expect(scrollback).toContain("SHELL_DURING_SUSPEND");
+          expect(scrollback).toContain("SUSPEND_REPLY_TWO");
+        }
+
+        await tui.sendText("/quit");
+        await tui.waitForPane((pane) => pane.trimEnd().endsWith("FG_SHELL>"), TIMEOUT);
+        expect(readFileSync(stderr, "utf8")).toBe("");
+      } finally {
+        await tui?.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+}
+
+for (const closeKey of ["Escape", "q"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `closing Ctrl+O with ${closeKey} after streaming across Ctrl+Z and fg keeps every line once in order`,
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-ctrlz-stream-ctrlo-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(home, { mode: 0o700 });
+      mkdirSync(workspace, { mode: 0o700 });
+      const stderr = join(root, "stderr.log");
+      const trace = join(root, "trace.log");
+      const totalLines = 40;
+      const encoder = new TextEncoder();
+      let releaseStream!: () => void;
+      const streamReleased = new Promise<void>((resolve) => {
+        releaseStream = resolve;
+      });
+      const gateway = startFakeGateway([
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ type: "text-delta", id: "stream_1", delta: "STREAM_CTRLZ_01\n" })}\n\n`,
+                  ),
+                );
+                await streamReleased;
+                const rest = Array.from(
+                  { length: totalLines - 1 },
+                  (_, idx) => `STREAM_CTRLZ_${String(idx + 2).padStart(2, "0")}`,
+                ).join("\n");
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ type: "text-delta", id: "stream_1", delta: rest })}\n\n`,
+                  ),
+                );
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({
+                      type: "finish",
+                      finishReason: { unified: "stop", raw: "stop" },
+                      usage: {
+                        inputTokens: { total: 4 },
+                        outputTokens: { total: 40 },
+                      },
+                    })}\n\n`,
+                  ),
+                );
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+      ]);
+      const env = {
+        ...gatewayEnv(home, gateway),
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_E2E_DISABLE_DOTENV: "1",
+        FX_TRACE_LOG: trace,
+      };
+      let tui: TmuxSession | undefined;
+      try {
+        tui = await TmuxSession.create({
+          cmd: "/bin/sh -i",
+          cwd: workspace,
+          isolated: true,
+          remainOnExit: true,
+          width: 80,
+          height: 24,
+          env: { ...env, PS1: "FG_SHELL> " },
+        });
+        const altOn = () =>
+          tui!.run(["display-message", "-t", tui!.name, "-p", "#{alternate_on}"], { encoding: "utf8" }).trim();
+        await tui.waitForText("FG_SHELL>", TIMEOUT);
+        await tui.sendText("echo SHELL_BEFORE_FX_1; echo SHELL_BEFORE_FX_2");
+        await tui.waitForText("SHELL_BEFORE_FX_2", TIMEOUT);
+        await tui.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderr)}`);
+        await tui.waitForStableComposer(TIMEOUT);
+
+        await tui.sendText("stream while ctrl-o is suspended");
+        await tui.waitForText("STREAM_CTRLZ_01", TIMEOUT);
+        await tui.sendKeys("C-o");
+        await tui.waitForText("esc close", TIMEOUT);
+        expect(altOn()).toBe("1");
+
+        const traceBefore = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
+        await tui.sendKeys("C-z");
+        await tui.waitForPane((pane) => pane.trimEnd().endsWith("FG_SHELL>"), TIMEOUT);
+        expect(altOn()).toBe("0");
+
+        await tui.sendText("echo SHELL_DURING_SUSPEND");
+        await tui.waitForText("SHELL_DURING_SUSPEND", TIMEOUT);
+        await tui.sendText("fg");
+        await waitForCondition(
+          () => existsSync(trace) && readFileSync(trace, "utf8").slice(traceBefore).includes("event=job_control_resume_redraw"),
+          "job-control resume redraw",
+          TIMEOUT,
+        );
+        await tui.waitForText("esc close", TIMEOUT);
+        expect(altOn()).toBe("1");
+
+        // Release lines 2..40 while the restored Ctrl+O stays open.
+        releaseStream();
+        await tui.waitForText("STREAM_CTRLZ_40", TIMEOUT);
+
+        if (closeKey === "Escape") {
+          await tui.sendKeys("Escape");
+        } else {
+          await tui.sendLiteral("q");
+        }
+        await tui.waitForStableComposer(TIMEOUT);
+        expect(altOn()).toBe("0");
+
+        // Wait for history catch-up to write every owed line into scrollback.
+        await waitForCondition(
+          async () => {
+            const full = await tui!.captureFullScrollback();
+            const marker = full.lastIndexOf("SHELL_DURING_SUSPEND");
+            return marker !== -1 && full.slice(marker).includes("STREAM_CTRLZ_02");
+          },
+          "history catch-up to fill STREAM_CTRLZ_02..40 after closing restored Ctrl+O",
+          TIMEOUT,
+        );
+
+        const full = await tui.captureFullScrollback();
+        expect(full).toContain("SHELL_BEFORE_FX_1");
+        expect(full).toContain("SHELL_BEFORE_FX_2");
+        expect(full).toContain("SHELL_DURING_SUSPEND");
+        const afterSuspend = full.slice(full.lastIndexOf("SHELL_DURING_SUSPEND"));
+        const matches = [...afterSuspend.matchAll(/STREAM_CTRLZ_(\d{2})/g)].map((m) => Number(m[1]));
+        const expected = Array.from({ length: totalLines }, (_, idx) => idx + 1);
+        expect(matches).toEqual(expected);
+
+        await tui.sendText("/quit");
+        await tui.waitForPane((pane) => pane.trimEnd().endsWith("FG_SHELL>"), TIMEOUT);
+        expect(readFileSync(stderr, "utf8")).toBe("");
+      } finally {
+        releaseStream();
+        await tui?.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+}
+
+for (const withSuspend of [false, true]) {
+  test.skipIf(!tmuxAvailable())(
+    `Ctrl+D from ${withSuspend ? "restored " : ""}Ctrl+O after streaming keeps every line once in order before the resume hint`,
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-ctrld-stream-ctrlo-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(home, { mode: 0o700 });
+      mkdirSync(workspace, { mode: 0o700 });
+      const stderr = join(root, "stderr.log");
+      const trace = join(root, "trace.log");
+      const totalLines = 40;
+      const encoder = new TextEncoder();
+      let releaseStream!: () => void;
+      const streamReleased = new Promise<void>((resolve) => {
+        releaseStream = resolve;
+      });
+      const gateway = startFakeGateway([
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ type: "text-delta", id: "stream_cd", delta: "CTRLD_LINE_01\n" })}\n\n`,
+                  ),
+                );
+                await streamReleased;
+                const rest = Array.from(
+                  { length: totalLines - 1 },
+                  (_, idx) => `CTRLD_LINE_${String(idx + 2).padStart(2, "0")}`,
+                ).join("\n");
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ type: "text-delta", id: "stream_cd", delta: rest })}\n\n`,
+                  ),
+                );
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({
+                      type: "finish",
+                      finishReason: { unified: "stop", raw: "stop" },
+                      usage: {
+                        inputTokens: { total: 4 },
+                        outputTokens: { total: 40 },
+                      },
+                    })}\n\n`,
+                  ),
+                );
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+      ]);
+      const env = {
+        ...gatewayEnv(home, gateway),
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_E2E_DISABLE_DOTENV: "1",
+        FX_TRACE_LOG: trace,
+      };
+      let tui: TmuxSession | undefined;
+      try {
+        tui = await TmuxSession.create({
+          cmd: "/bin/sh -i",
+          cwd: workspace,
+          isolated: true,
+          remainOnExit: true,
+          width: 80,
+          height: 24,
+          env: { ...env, PS1: "FG_SHELL> " },
+        });
+        const altOn = () =>
+          tui!.run(["display-message", "-t", tui!.name, "-p", "#{alternate_on}"], { encoding: "utf8" }).trim();
+        await tui.waitForText("FG_SHELL>", TIMEOUT);
+        await tui.sendText("echo SHELL_BEFORE_FX_1; echo SHELL_BEFORE_FX_2");
+        await tui.waitForText("SHELL_BEFORE_FX_2", TIMEOUT);
+        await tui.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderr)}`);
+        await tui.waitForStableComposer(TIMEOUT);
+
+        await tui.sendText("stream then ctrl-d from ctrl-o");
+        await tui.waitForText("CTRLD_LINE_01", TIMEOUT);
+        await tui.sendKeys("C-o");
+        await tui.waitForText("esc close", TIMEOUT);
+        expect(altOn()).toBe("1");
+
+        if (withSuspend) {
+          const traceBefore = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
+          await tui.sendKeys("C-z");
+          await tui.waitForPane((pane) => pane.trimEnd().endsWith("FG_SHELL>"), TIMEOUT);
+          expect(altOn()).toBe("0");
+
+          await tui.sendText("echo SHELL_DURING_SUSPEND");
+          await tui.waitForText("SHELL_DURING_SUSPEND", TIMEOUT);
+          await tui.sendText("fg");
+          await waitForCondition(
+            () => existsSync(trace) && readFileSync(trace, "utf8").slice(traceBefore).includes("event=job_control_resume_redraw"),
+            "job-control resume redraw",
+            TIMEOUT,
+          );
+          await tui.waitForText("esc close", TIMEOUT);
+          expect(altOn()).toBe("1");
+        }
+
+        // Release lines 2..40 and wait for the turn to settle while Ctrl+O stays open.
+        releaseStream();
+        await tui.waitForText("CTRLD_LINE_40", TIMEOUT);
+        await waitForCondition(
+          () => tui!.capturePane().then((pane) => pane.includes("Turn ·")),
+          "turn completion summary in Ctrl+O",
+          TIMEOUT,
+        );
+
+        await tui.sendKeys("C-d");
+        await tui.waitForPane((pane) => pane.trimEnd().endsWith("FG_SHELL>"), TIMEOUT);
+        expect(altOn()).toBe("0");
+
+        const full = await tui.captureFullScrollback();
+        expect(full).toContain("SHELL_BEFORE_FX_1");
+        expect(full).toContain("SHELL_BEFORE_FX_2");
+        expect(full).toContain("fx --resume ");
+        const region = withSuspend
+          ? (() => {
+              expect(full).toContain("SHELL_DURING_SUSPEND");
+              return full.slice(full.lastIndexOf("SHELL_DURING_SUSPEND"));
+            })()
+          : full;
+        const resumeIdx = region.lastIndexOf("fx --resume ");
+        expect(resumeIdx).toBeGreaterThan(-1);
+        const beforeHint = region.slice(0, resumeIdx);
+        const matches = [...beforeHint.matchAll(/CTRLD_LINE_(\d{2})/g)].map((m) => Number(m[1]));
+        const expected = Array.from({ length: totalLines }, (_, idx) => idx + 1);
+        expect(matches).toEqual(expected);
+        expect(readFileSync(stderr, "utf8")).toBe("");
+      } finally {
+        releaseStream();
+        await tui?.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
   );
 }
 
@@ -2045,7 +2461,7 @@ test.skipIf(!tmuxAvailable())(
 
     const command = "cat <<'EOF'\nlaunch marker line\nEOF\nsleep 300";
     const gateway = startFakeGateway([
-      fakeShellRun("call-run", command, { yield_time_ms: 1_000 }),
+      fakeShellRun("call-run", command, { yield_time_ms: 0 }),
       fakeShellObserve("call-observe", "shell-1"),
       fakeShellStop("call-stop", "shell-1"),
       fakeGatewayFinalText("SESSION_LABEL_DONE"),
@@ -2063,7 +2479,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Run the prepared watcher and stop it.");
-      await active.waitForReplyAndTurnEnd("SESSION_LABEL_DONE", TIMEOUT);
+      await active.waitForReplyAndTurnEnd("SESSION_LABEL_DONE", TIMEOUT * 2);
       const live = await active.captureFullScrollback();
       // The launch returned while its command ran on, and the session's input
       // and its stop join its row, which shows the latest state.
@@ -2103,7 +2519,7 @@ test.skipIf(!tmuxAvailable())(
       rmSync(root, { recursive: true, force: true });
     }
   },
-  60_000,
+  90_000,
 );
 
 const STALE_HANDLE_NOTE = "earlier shell session_id handles no longer exist";
@@ -2136,7 +2552,7 @@ test.skipIf(!tmuxAvailable())(
     );
 
     const gateway = startFakeGateway([
-      fakeShellRun("call-run", "sleep 300", { yield_time_ms: 1_000 }),
+      fakeShellRun("call-run", "sleep 300", { yield_time_ms: 0 }),
       fakeGatewayFinalText("STALE_NOTE_PHASE1_DONE"),
     ]);
     let active: TmuxSession | null = null;
@@ -2267,7 +2683,7 @@ test.skipIf(!tmuxAvailable())(
     );
 
     const gateway = startFakeGateway([
-      fakeShellRun("call-run", "sleep 300", { yield_time_ms: 1_000 }),
+      fakeShellRun("call-run", "sleep 300", { yield_time_ms: 0 }),
       fakeGatewayFinalText("LIVE_HANDLE_S1_DONE"),
       fakeGatewayFinalText("LIVE_HANDLE_FOLLOWUP_DONE"),
     ]);
@@ -2586,7 +3002,7 @@ test.skipIf(!tmuxAvailable())(
     const continuedMarker = "ACTIVE_OVERFLOW_LIVE_CONTINUATION";
     const tailMarker = "ACTIVE_OVERFLOW_TAIL";
     const doneMarker = "ACTIVE_OVERFLOW_DONE";
-    const futureMarker = "    … full output available when command finishes";
+    const futureMarker = "    … Full output available when command finishes";
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(
@@ -3603,7 +4019,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
 
       await active.sendKeys("C-o");
-      await Bun.sleep(250);
+      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await active.sendHexBytes(["18"]);
       await active.sendHexBytes(["1b", "5b", "31", "32", "30", "3b", "35", "75"]);
       await active.sendLiteralText(fullViewDraft);
@@ -3627,12 +4043,11 @@ test.skipIf(!tmuxAvailable())(
       const afterSubmit = await active.capturePane();
       expect(afterSubmit).toContain(firstDone);
       expect(afterSubmit).toContain(followUpDone);
-      await Bun.sleep(250);
+      await active.waitForStableComposer(TIMEOUT);
       const settledGrid = await active.capturePaneGrid();
       expect(
         settledGrid.filter((line) => line.trimStart().startsWith("auto · ")),
       ).toHaveLength(1);
-      await active.waitForComposer(TIMEOUT);
       expect(active.isPaneAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
     } finally {
@@ -4297,7 +4712,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForReplyAndTurnEnd(doneMarker, TIMEOUT);
 
       await active.sendKeys("C-o");
-      await Bun.sleep(250);
+      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       for (let index = 0; index < 12; index += 1) {
         await active.sendHexBytes(["1b", "5b", "3c", "36", "35", "3b", "31", "3b", "31", "4d"]);
       }
@@ -4587,6 +5002,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-handoff-write",
@@ -4630,8 +5049,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared command and then write the file.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForText("Running", TIMEOUT);
       await active.sendKeys("C-o");
       await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
@@ -4878,7 +5297,6 @@ test.skipIf(!tmuxAvailable())(
       await waitForScrollback(active, "CTRL_O_SCROLLBACK_BULLET_004");
 
       await active.sendKeys("C-o");
-      await Bun.sleep(150);
       await active.waitForText("esc close · pgup/pgdn scroll", actionTimeout);
       await active.sendHexBytes(
         Array.from({ length: 20 }, () => ["1b", "5b", "36", "7e"]).flat(),
@@ -4897,7 +5315,6 @@ test.skipIf(!tmuxAvailable())(
       expect(countOccurrences(beforeHandoff, codeMarker)).toBe(1);
 
       await active.sendKeys("C-o");
-      await Bun.sleep(150);
       await active.waitForText("Would you like to run the following command?", actionTimeout);
       await active.sendKeys("1");
       await active.sendKeys("Enter");
@@ -5017,6 +5434,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-pressure-write",
@@ -5086,8 +5507,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared streaming command and file review.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForPane(
         (pane) =>
           pane.includes("Running printf, sleep, printf") &&
@@ -5241,7 +5662,7 @@ test.skipIf(!tmuxAvailable())(
       expect(finalPane).not.toContain("Apply this change?");
       expect(finalPane).not.toContain(questionAnswerInstruction);
       expect(finalPane).not.toContain(questionCancelInstruction);
-      expect(gateway.requests).toHaveLength(5);
+      expect(gateway.requests).toHaveLength(6);
 
       await active.sendLiteralText(composerProbe);
       await active.waitForText(composerProbe, TIMEOUT);
@@ -5728,7 +6149,7 @@ test.skipIf(!tmuxAvailable())(
 
     function expectDeferredPresentation(scrollback: string): void {
       // The failure control ran last, and the deferred call does not count.
-      expect(scrollback).toContain("● Ran commands, read a file ✗");
+      expect(scrollback).toContain("● Ran commands, read a file ✗ · 1 failed");
       expect(scrollback).not.toContain("command not run");
       expect(scrollback).not.toContain("1 deferred");
       // The hold for project instructions gets no row in the compact view.
@@ -5744,7 +6165,7 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).toContain(`Ran ${command}`);
       // The failure control's steps show in short form; `exit` drops out.
       expect(scrollback).toContain("Exited 7 printf");
-      expect(scrollback).not.toContain("│ exit code 7");
+      expect(scrollback).not.toContain("│ Exit code 7");
     }
 
     try {
@@ -6750,7 +7171,7 @@ test.skipIf(!tmuxAvailable())(
       expectExpandedCodeColors(await active.captureFullScrollbackEscapes());
       await active.resizeWindow(42, 32);
       await active.sendKeys("C-o");
-      await Bun.sleep(250);
+      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       const narrowFullTranscript = await collectFullTranscriptPages(active);
       expectSemanticTableRows(narrowFullTranscript, "tmux");
       expectAlignedWrappedSemanticTable(narrowFullTranscript, "tmux");
@@ -6795,7 +7216,7 @@ test.skipIf(!tmuxAvailable())(
       expectInferredTypeScriptColors(await active.captureFullScrollbackEscapes());
       expectExpandedCodeColors(await active.captureFullScrollbackEscapes());
       await active.sendKeys("C-o");
-      await Bun.sleep(250);
+      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       const resumedFullTranscript = await collectFullTranscriptPages(active);
       expectRenderedMarkdown(resumedFullTranscript, "tmux");
       expectInferredTypeScriptCodeBlock(resumedFullTranscript);
@@ -6975,7 +7396,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("FIRST_PROMPT run the command");
       await firstAsked.fired;
@@ -6985,7 +7406,7 @@ test.skipIf(!tmuxAvailable())(
 
       // The queue does not hold the restart: the turn stops at its next step.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending", TIMEOUT);
+      await active.waitForText("Restart pending", TIMEOUT);
       expect(await active.capturePane()).not.toContain("restarts when idle");
 
       // The command ends, the turn stops before its next request, and fx
@@ -7092,7 +7513,7 @@ for (const blocker of ["queued", "draft", "image"] as const) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
         if (blocker !== "draft") {
           await active.sendText("FIRST_PROMPT run the command");
@@ -7119,7 +7540,7 @@ for (const blocker of ["queued", "draft", "image"] as const) {
         await active.sendHexBytes(["07"]);
         const pressed = await active.waitForPane(
           (pane) =>
-            pane.includes(blocker === "queued" ? "restart pending" : "restarts when idle") ||
+            pane.includes(blocker === "queued" ? "Restart pending" : "restarts when idle") ||
             pane.includes("unavailable") ||
             pane.includes("before updating"),
           TIMEOUT,
@@ -7234,7 +7655,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
         // Main's turn ends while its subagent still works, so Ctrl+G waits.
         await active.sendText("UPGRADE_MAIN start solo");
@@ -7242,7 +7663,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
         await soloAskedModel;
         await active.waitForComposer(TIMEOUT);
         await active.sendHexBytes(["07"]);
-        await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+        await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
         if (sent !== "/new") {
           // A prompt sent now goes out at once: the pending restart never holds it.
@@ -7257,7 +7678,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
 
           // The footer shows the pending restart, and the subagent still
           // works, so fx does not restart yet.
-          await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
+          await active.waitForText("Update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
           expect(relaunched()).toBe(false);
 
           if (sent === "/launch") {
@@ -7367,14 +7788,14 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main waits on the subagent while its shell loop runs.
       await active.sendText("UPGRADE_MAIN start app");
       await waitForPath(loopStarted, TIMEOUT, 50);
       await active.waitForText("Waiting for app", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Each prompt goes out at once while the loop still runs.
       for (const [prompt, answer] of [["LOOP_PROMPT_ONE", "ANSWER_ONE"], ["LOOP_PROMPT_TWO", "ANSWER_TWO"]] as const) {
@@ -7383,7 +7804,7 @@ test.skipIf(!tmuxAvailable())(
         expect(heldPromptNotices(pane)).toEqual([]);
         await active.waitForPane((text) => text.includes(answer) && hasEmptyComposer(text) && turnSettled(text), TIMEOUT);
       }
-      await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
       expect(existsSync(loopDone)).toBe(false);
       expect(relaunched()).toBe(false);
 
@@ -7442,6 +7863,8 @@ test.skipIf(!tmuxAvailable())(
     const counterAskedModel = new Promise<void>((resolve) => { counterAsked = resolve; });
     let releaseCounter = () => {};
     const counterReleased = new Promise<void>((resolve) => { releaseCounter = resolve; });
+    let releaseMain = () => {};
+    const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
       // The subagent's own request carries its task but not main's call.
       if (body.includes("COUNTER_TASK") && !body.includes('"main_counter"')) {
@@ -7453,13 +7876,14 @@ test.skipIf(!tmuxAvailable())(
       if (!body.includes('"main_counter"')) {
         return fakeGatewayToolCall("main_counter", "subagent", { request: { action: "message", agent: "counter", message: "COUNTER_TASK" } });
       }
+      await mainReleased;
       return fakeGatewayFinalText("MAIN_COUNTER_STARTED");
     });
     const release = startUpgradeServer(root, argvLogPath);
-    const footerRow = (pane: string) => pane.split("\n").find((line) => line.includes("update ready: ctrl+g to reload")) ?? "";
-    const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
-    const shortCount = "update ready: ctrl+g to reload · 1 subagent · main ↓";
-    const noticeOnly = "update ready: ctrl+g to reload · main ↓";
+    const footerRow = (pane: string) => pane.split("\n").find((line) => line.includes("Update ready: ctrl+g to reload")) ?? "";
+    const both = "Update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const shortCount = "Update ready: ctrl+g to reload · 1 subagent · main ↓";
+    const noticeOnly = "Update ready: ctrl+g to reload · main ↓";
 
     try {
       writeFileSync(stderrPath, "");
@@ -7472,11 +7896,10 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main's turn ends while its subagent still works.
+      // Main's turn stays active while its subagent works so the footer hosts the count.
       await active.sendText("UPGRADE_MAIN start counter");
-      await active.waitForPane((pane) => pane.includes("MAIN_COUNTER_STARTED") && turnSettled(pane), TIMEOUT);
       await counterAskedModel;
       const wide = await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
       expect(footerRow(wide)).toContain("gpt-5");
@@ -7497,12 +7920,14 @@ test.skipIf(!tmuxAvailable())(
       await active.resizeWindow(140, 32);
       await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
 
-      // When the subagent is done, the notice shows alone.
+      // When the subagent and main are done, the notice shows alone.
       releaseCounter();
-      await active.waitForPane((pane) => pane.includes("MAIN_SAW_COUNTER") && footerRow(pane).endsWith(noticeOnly), TIMEOUT);
+      releaseMain();
+      await active.waitForPane((pane) => (pane.includes("MAIN_SAW_COUNTER") || pane.includes("MAIN_COUNTER_STARTED")) && footerRow(pane).endsWith(noticeOnly) && turnSettled(pane), TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
       releaseCounter();
+      releaseMain();
       if (active) await active.kill();
       release.stop();
       gateway.stop();
@@ -7565,7 +7990,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
         if (closed !== "pristine /close") {
           await active.sendText("FIRST_INSTANCE_TURN");
@@ -7593,7 +8018,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
         await active.sendKeys("Enter");
         await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("SECOND_INSTANCE_WORK"), TIMEOUT);
         await active.sendHexBytes(["07"]);
-        await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+        await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
         if (closed.endsWith("delete")) {
           await active.sendKeys("C-x");
@@ -7609,7 +8034,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           );
           await active.sendKeys("Escape");
           await active.waitForPane((pane) => !pane.includes("esc back"), TIMEOUT);
-          await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+          await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
         } else {
           await active.sendText("/close");
           await active.waitForText("restarts when idle", TIMEOUT);
@@ -7697,7 +8122,7 @@ test.skipIf(!tmuxAvailable())(
         remainOnExit: true,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // fx 2 saves a turn that keeps working; fx 3 stays empty.
       await active.sendText("/launch");
@@ -7709,7 +8134,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G on fx 3 waits for fx 2's turn.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Back on fx 2, /quit skips the update.
       await active.sendKeys("C-x");
@@ -7811,7 +8236,7 @@ test("manual upgrade output links stable notes and dev changes", async () => {
     expect(devStdout).toContain(
       `changes: https://github.com/vercel-labs/fx/compare/${buildRevision}...${revision}`,
     );
-    expect(devStdout.startsWith("Release channel set to dev in ~/.fx/settings.json.\n")).toBe(true);
+    expect(devStdout.startsWith("release channel set to dev in ~/.fx/settings.json.\n")).toBe(true);
     expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).update_channel).toBe("dev");
   } finally {
     release.stop();
@@ -7885,7 +8310,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(readFileSync(installedFx, "utf8")).toContain(`# fake fx release ${firstRevision}`);
 
       // A second dev release comes out while the first waits for Ctrl+G. The
@@ -7899,7 +8324,7 @@ test.skipIf(!tmuxAvailable())(
         }
         await Bun.sleep(100);
       }
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
 
       await active.sendHexBytes(["07"]);
       await active.waitForText("fx has been updated to", UPGRADE_TIMEOUT);
@@ -7963,7 +8388,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(installed()).toContain(`# fake fx release ${firstRevision}`);
 
       // A stale manifest names an older build with another commit. Three more
@@ -7983,7 +8408,7 @@ test.skipIf(!tmuxAvailable())(
         if (Date.now() > deadline) throw new Error(`the newer dev release was never installed:\n${installed().slice(0, 200)}`);
         await Bun.sleep(100);
       }
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -8110,7 +8535,7 @@ test.skipIf(!tmuxAvailable())(
       }
 
       await active.waitForText(
-        "update ready: ctrl+g to reload",
+        "Update ready: ctrl+g to reload",
         UPGRADE_TIMEOUT,
       );
       expect(readFileSync(installedFx, "utf8")).toContain(argvLogPath);
@@ -8128,7 +8553,7 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(argvLogPath, "utf8").trim().split("\n")).toEqual([
         installedFx,
       ]);
-      expect(await fresh.capturePane()).not.toContain("update ready: ctrl+g to reload");
+      expect(await fresh.capturePane()).not.toContain("Update ready: ctrl+g to reload");
       await fresh.sendText("/quit");
       expect(await fresh.waitForSessionEnd()).toBe(true);
       await fresh.kill();
@@ -8268,7 +8693,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Save a turn before the open-files check.");
       await active.waitForText("UPGRADE_FDS_DONE", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // The relaunch execs in place, so the fx process keeps its PID.
       const pid = active.processPid();
@@ -8376,7 +8801,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -8534,7 +8959,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendText("Answer at once.");
       await asked.fired;
       await active.sendHexBytes(["07"]);
@@ -8626,7 +9051,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -8637,7 +9062,7 @@ test.skipIf(!tmuxAvailable())(
         "fx restarts for the update when the turn pauses; Ctrl+G cancels",
         TIMEOUT,
       );
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
       await active.sendLiteralText("HOLD");
       await active.waitForPane((pane) => composerContains(pane, "HOLD"), TIMEOUT);
       releaseFirst();
@@ -8651,7 +9076,7 @@ test.skipIf(!tmuxAvailable())(
       await secondAsked.fired;
       expect(gateway.requests.length).toBe(2);
       expect(relaunched()).toBe(false);
-      await active.waitForText("update ready: ctrl+g to reload", TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", TIMEOUT);
 
       releaseSecond();
       await active.waitForText("CANCEL_CONTINUED_DONE", TIMEOUT);
@@ -8764,7 +9189,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -8928,7 +9353,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -8960,7 +9385,7 @@ test.skipIf(!tmuxAvailable())(
       expect(second.filter((message) => message.role === "system").length).toBe(first.filter((message) => message.role === "system").length);
       // The resume starts once the resumed session's first frame is on
       // screen, so nothing reads the project instructions before the first
-      // paint (RULES.md R2.2).
+      // paint (RULES.md P1).
       const trace = readFileSync(tracePath, "utf8");
       const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
@@ -9069,7 +9494,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendText("Read notes.txt through four steps.");
       await killedAsked.fired;
       expect(gateway.requests.length).toBe(3);
@@ -9176,7 +9601,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(countOccurrences(await active.captureFullScrollback(), welcome)).toBe(1);
 
       const updatedNotice = `✓ fx has been updated to ${expectedBuild().upgrade}`;
@@ -9342,7 +9767,7 @@ async function captureCtrlGRelaunch(options: {
       await active.sendText(prompt);
       await active.waitForPane((pane) => pane.includes(options.reply.split("\n").at(-1)!) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
     }
-    await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+    await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
     await active.waitForStableComposer(TIMEOUT, 250);
     const beforeLength = await settledCaptureLength(capturePath);
 
@@ -9969,7 +10394,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10131,7 +10556,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10242,7 +10667,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10331,7 +10756,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // A second instance, shown once it starts.
       await active.sendText("/launch");
@@ -10468,7 +10893,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main starts the subagent, which answers its task.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10599,7 +11024,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main starts the subagent before Ctrl+G: fx takes no message for a
       // subagent while it waits to restart.
@@ -10713,7 +11138,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await mainAsked.fired;
@@ -10821,7 +11246,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
@@ -10936,7 +11361,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
@@ -11054,7 +11479,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11164,7 +11589,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11261,7 +11686,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11381,7 +11806,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11485,7 +11910,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("Read notes.txt and report.");
       await firstAsked.fired;
@@ -11593,19 +12018,19 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main waits on the subagent, whose model request is still out.
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAskedModel;
       await active.waitForText("Waiting for solo", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // The prompt puts the restart off, and main's turn goes on.
       await active.sendText("PUT_OFF_PROMPT");
       await active.waitForPane((pane) => pane.includes("PUT_OFF_ANSWER") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
-      await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
       expect(afterWait().length).toBeGreaterThan(0);
       for (const request of afterWait()) {
         expect(request.body).not.toContain("fx is restarting for an upgrade");
@@ -11725,13 +12150,13 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Every turn has a model request out when Ctrl+G asks them to stop.
       await active.sendText("UPGRADE_MAIN start anchor and solo");
       await Promise.all([anchorAsked.fired, soloAsked.fired, mainAsked.fired]);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Main messages solo and solo messages main: both are refused, and
       // both turns then hold at their next step.
@@ -11848,13 +12273,13 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Solo's message waits in the hand-off while main's request is out.
       await active.sendText("UPGRADE_MAIN start solo");
       await Promise.all([mainAsked.fired, soloPosted.fired, waitForPath(`${deliveryHeld}.1`, TIMEOUT, 50)]);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // The message reaches main, which is asked to stop: it is dropped. The
       // release without a number lets solo's later report through too.
@@ -11960,7 +12385,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11977,6 +12402,22 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
       // Held before its second request: that request has not gone out yet.
       expect(soloBodies()).toHaveLength(1);
+      // Wait for `draft_saver` (`quiet_ms = 300`) to persist `"draft held"` so
+      // `kill -9` always lands in one deterministic state and `-c` restores it.
+      const draftSaved = () => {
+        const sessionsRoot = join(home, ".fx", "sessions", "v2");
+        if (!existsSync(sessionsRoot)) return false;
+        return readdirSync(sessionsRoot).some((id) => {
+          const path = join(sessionsRoot, id, "draft.json");
+          if (!existsSync(path)) return false;
+          try {
+            return JSON.parse(readFileSync(path, "utf8")).text === "draft held";
+          } catch {
+            return false;
+          }
+        });
+      };
+      await waitForCondition(draftSaved, "draft.json to hold the saved draft before kill -9", UPGRADE_TIMEOUT);
 
       const pid = active.processPid();
       const requestsAtKill = gateway.requests.length;
@@ -12000,7 +12441,11 @@ test.skipIf(!tmuxAvailable())(
         width: 110,
         height: 32,
       });
-      await active.waitForPane((pane) => pane.includes("MAIN_SAW_REPORT") && hasEmptyComposer(pane) && turnSettled(pane), UPGRADE_TIMEOUT);
+      const resumedPane = await active.waitForPane(
+        (pane) => pane.includes("MAIN_SAW_REPORT") && composerText(pane) === "draft held" && turnSettled(pane),
+        UPGRADE_TIMEOUT,
+      );
+      expect(composerBlockLines(resumedPane)).toEqual(["draft held"]);
 
       const solo = soloBodies();
       const soloAfterKill = gateway.requests.slice(requestsAtKill).map((request) => request.body).filter(isSoloSubagentRequest);
@@ -12070,9 +12515,9 @@ for (const mode of ["idle", "ctrl+g", "missing executable"] as const) {
         await session.sendText("BEFORE_RESTART");
         if (mode === "ctrl+g") {
           await waitForPath(ran, TIMEOUT, 50);
-          await session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+          await session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
           await session.sendHexBytes(["07"]);
-          await session.waitForText("restart pending", TIMEOUT);
+          await session.waitForText("Restart pending", TIMEOUT);
           writeFileSync(done, "");
         } else {
           await session.waitForReplyAndTurnEnd("SAVED_BEFORE_UPDATE", TIMEOUT);
@@ -12282,14 +12727,14 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("HOLD_DRAFT");
       await active.waitForPane((pane) => composerContains(pane, "HOLD_DRAFT"), TIMEOUT);
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload") && composerContains(scrollback, "HOLD_DRAFT"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload") && composerContains(scrollback, "HOLD_DRAFT"),
         TIMEOUT,
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
 
       await active.sendKeys(Array.from({ length: "HOLD_DRAFT".length }, () => "BSpace").join(" "));
       await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
@@ -12378,9 +12823,9 @@ test.skipIf(!tmuxAvailable())(
       await soloAsked.fired;
       await active.waitForComposer(TIMEOUT);
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         250,
       );
@@ -12431,7 +12876,7 @@ test.skipIf(!tmuxAvailable())(
     chmodSync(installedFx, 0o755);
 
     const gateway = startFakeGateway([
-      fakeShellRun("call_bg_shell", `cat ${shellQuote(releaseFifo)}`, { yield_time_ms: 50 }),
+      fakeShellRun("call_bg_shell", `cat ${shellQuote(releaseFifo)}`, { yield_time_ms: 0 }),
       fakeGatewayFinalText("BG_SHELL_STARTED"),
     ]);
     const release = startUpgradeServer(root, argvLogPath);
@@ -12460,14 +12905,14 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Start a background shell.");
       await active.waitForPane((pane) => pane.includes("BG_SHELL_STARTED") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload") && scrollback.includes("BG_SHELL_STARTED"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload") && scrollback.includes("BG_SHELL_STARTED"),
         TIMEOUT,
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
 
       writeFileSync(releaseFifo, "done\n");
       await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
@@ -12547,9 +12992,9 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Hold this running turn until the update is ready.");
       await turnAsked.fired;
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         250,
       );
@@ -12624,7 +13069,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("PICKER_DRAFT");
       await active.waitForPane((pane) => composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary with the release wrapper while the picker stays open.
       await waitForCondition(
@@ -12639,21 +13084,21 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null && !composerContains(scrollback, "PICKER_DRAFT"),
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "Models") !== null && !composerContains(scrollback, "PICKER_DRAFT"),
         TIMEOUT,
         300,
       );
       expect(relaunched()).toBe(false);
-      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "Models")).not.toBeNull();
 
       // Closing the picker restores the draft to the composer, which keeps holding the restart.
       await active.sendKeys("Escape");
       await active.waitForPane(
-        (pane) => composerContains(pane, "PICKER_DRAFT") && pane.includes("update ready: ctrl+g to reload"),
+        (pane) => composerContains(pane, "PICKER_DRAFT") && pane.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => composerContains(scrollback, "PICKER_DRAFT") && scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => composerContains(scrollback, "PICKER_DRAFT") && scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         300,
       );
@@ -12723,7 +13168,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null, TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary while the picker stays open.
       await waitForCondition(
@@ -12738,12 +13183,12 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null,
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "Models") !== null,
         TIMEOUT,
         1_500,
       );
       expect(relaunched()).toBe(false);
-      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "Models")).not.toBeNull();
 
       // Closing the picker leaves an empty idle composer, so auto-restart happens right away.
       await active.sendKeys("Escape");
@@ -12824,9 +13269,9 @@ test.skipIf(!tmuxAvailable())(
 
       // Update becomes ready and quiet time elapses; off-screen instance 1's pending image must hold auto-restart,
       // and manual Ctrl+G on instance 2 must refuse instead of dropping instance 1's image.
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         300,
       );
@@ -12901,7 +13346,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendLiteralText("keep this draft");
       await active.waitForText("keep this draft", TIMEOUT);
@@ -12988,7 +13433,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendText("BROWSED_PRIOR_PROMPT");
       await active.waitForText("BROWSED_PRIOR_DONE", TIMEOUT);
       await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
@@ -13020,6 +13465,441 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart preserves launch flags and permission mode",
+  async () => {
+    const runUpgradeCase = async (opts: {
+      name: string;
+      cliArgs: string[];
+      sendBefore?: string;
+      switchToAsk?: boolean;
+      expectedFlags: (workspaceRoot: string) => string[];
+      targetFile: string;
+    }) => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-upd-flags-${opts.name}-`)));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const extraDir = join(workspace, "rel-extra");
+      const installDir = join(root, "install");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(extraDir, { recursive: true });
+      mkdirSync(installDir, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "full-access" }));
+      writeFileSync(stderrPath, "");
+      writeFileSync(tracePath, "");
+      const workspaceRoot = realpathSync(workspace);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("WRITE_AFTER_UPDATE")) {
+          if (body.includes(`"write_${opts.name}"`)) return fakeGatewayFinalText("AFTER_WRITE_DONE");
+          return fakeGatewayToolCall(`write_${opts.name}`, "write_file", {
+            path: opts.targetFile,
+            content: "should-wait-for-approval\n",
+          });
+        }
+        return fakeGatewayFinalText("BEFORE_UPDATE_DONE");
+      });
+      const release = startUpgradeServer(root, argvLogPath);
+      let active: TmuxSession | null = null;
+      let passed = false;
+      try {
+        active = await TmuxSession.create({
+          cmd: [installedFx, ...opts.cliArgs].map(shellQuote).join(" "),
+          cwd: workspaceRoot,
+          env: {
+            ...manualUpgradeEnv(home, gateway, release),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "core,session,upgrade",
+          },
+          stderrPath,
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        if (opts.sendBefore) {
+          await active.sendText(opts.sendBefore);
+          await active.waitForReplyAndTurnEnd("BEFORE_UPDATE_DONE", TIMEOUT);
+        }
+        if (opts.switchToAsk) {
+          await active.sendText("/permissions ask");
+          await active.waitForPane((pane) => stripAnsi(pane).includes("ask · "), TIMEOUT);
+        }
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        await waitForCondition(
+          () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch"),
+          `${opts.name} relaunch argv`,
+          UPGRADE_TIMEOUT,
+        );
+        await active.waitForComposer(TIMEOUT);
+
+        const relaunchLine = readFileSync(argvLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split("\t"))
+          .find((parts) => parts[0] === installedFx && parts.includes("--upgrade-relaunch"));
+        expect(relaunchLine).toBeDefined();
+        const resumeIndex = relaunchLine!.indexOf("resume");
+        expect(resumeIndex).toBeGreaterThan(0);
+        expect(relaunchLine![resumeIndex + 2]).toBe("--upgrade-relaunch");
+        const passedFlags = relaunchLine!.slice(1, resumeIndex);
+        expect([opts.name, passedFlags]).toEqual([opts.name, opts.expectedFlags(workspaceRoot)]);
+
+        await active.sendText("WRITE_AFTER_UPDATE");
+        await active.waitForText("Apply this change?", TIMEOUT);
+        expect(existsSync(join(workspaceRoot, opts.targetFile))).toBe(false);
+        await active.sendKeys("3");
+        await active.waitForReplyAndTurnEnd("AFTER_WRITE_DONE", TIMEOUT);
+        expect(existsSync(join(workspaceRoot, opts.targetFile))).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        passed = true;
+      } finally {
+        await active?.kill();
+        release.stop();
+        gateway.stop();
+        if (passed) rmSync(root, { recursive: true, force: true });
+        else console.error(`retained ${opts.name} trace at ${tracePath}`);
+      }
+    };
+
+    await runUpgradeCase({
+      name: "flags",
+      cliArgs: [
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit",
+        "skill_file_bytes=123",
+        "--tool-placement",
+        "shell=on_demand",
+        "--provider-strict",
+        "--model",
+        FAKE_GATEWAY_MODEL,
+        "--effort",
+        "low",
+        "--add-dir",
+        "rel-extra",
+      ],
+      sendBefore: "Initial turn before update",
+      expectedFlags: (ws) => [
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit=skill_file_bytes=123",
+        "--tool-placement=shell=on_demand",
+        "--provider-strict",
+        `--model=${FAKE_GATEWAY_MODEL}`,
+        "--effort=low",
+        `--add-dir=${join(ws, "rel-extra")}`,
+      ],
+      targetFile: "after-flags.txt",
+    });
+
+    await runUpgradeCase({
+      name: "chosen-mode",
+      cliArgs: ["--full-access", "--model", FAKE_GATEWAY_MODEL],
+      sendBefore: "Turn before mode switch",
+      switchToAsk: true,
+      expectedFlags: () => ["--full-access", `--model=${FAKE_GATEWAY_MODEL}`, "--permission-mode=ask"],
+      targetFile: "after-chosen.txt",
+    });
+
+    await runUpgradeCase({
+      name: "pristine",
+      cliArgs: ["--ask"],
+      expectedFlags: () => ["--ask"],
+      targetFile: "after-pristine.txt",
+    });
+  },
+  UPGRADE_TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart preserves random launch flag combinations (fixed seed)",
+  async () => {
+    // Deterministic Mulberry32 PRNG (fixed seed 0x2b8e54f1).
+    let state = 0x2b8e54f1;
+    const next = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+    };
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+    type FlagSpec = { cli: string[]; canonical: (ws: string) => string };
+    const perms: readonly FlagSpec[] = [
+      { cli: ["--ask"], canonical: () => "--ask" },
+      { cli: ["--permission-mode", "ask"], canonical: () => "--permission-mode=ask" },
+      { cli: ["--permission-mode=auto"], canonical: () => "--permission-mode=auto" },
+      { cli: ["--full-access"], canonical: () => "--full-access" },
+    ];
+    const extras: readonly FlagSpec[] = [
+      { cli: ["--no-additional-dirs"], canonical: () => "--no-additional-dirs" },
+      { cli: ["--context-limit", "skill_file_bytes=256"], canonical: () => "--context-limit=skill_file_bytes=256" },
+      { cli: ["--tool-placement", "shell=on_demand"], canonical: () => "--tool-placement=shell=on_demand" },
+      { cli: ["--provider-strict"], canonical: () => "--provider-strict" },
+      { cli: ["--no-provider-strict"], canonical: () => "--no-provider-strict" },
+      { cli: ["--effort", "low"], canonical: () => "--effort=low" },
+      { cli: ["--add-dir", "rel-extra"], canonical: (ws) => `--add-dir=${join(ws, "rel-extra")}` },
+    ];
+
+    for (let i = 0; i < 3; i++) {
+      const chosen: FlagSpec[] = [pick(perms)];
+      const count = 1 + Math.floor(next() * 3);
+      for (let j = 0; j < count; j++) chosen.push(pick(extras));
+      for (let j = chosen.length - 1; j > 0; j--) {
+        const k = Math.floor(next() * (j + 1));
+        [chosen[j], chosen[k]] = [chosen[k]!, chosen[j]!];
+      }
+      const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-upd-fuzz-${i}-`)));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const installDir = join(root, "install");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      const tracePath = join(root, "trace.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(join(workspace, "rel-extra"), { recursive: true });
+      mkdirSync(installDir, { recursive: true });
+      writeFileSync(tracePath, "");
+      const workspaceRoot = realpathSync(workspace);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      const gateway = startFakeGateway([]);
+      const release = startUpgradeServer(root, argvLogPath);
+      let active: TmuxSession | null = null;
+      let passed = false;
+      try {
+        active = await TmuxSession.create({
+          cmd: [installedFx, ...chosen.flatMap((f) => f.cli)].map(shellQuote).join(" "),
+          cwd: workspaceRoot,
+          env: { ...manualUpgradeEnv(home, gateway, release), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,session,upgrade" },
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        await waitForCondition(
+          () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch"),
+          `fuzz-${i} relaunch argv`,
+          UPGRADE_TIMEOUT,
+        );
+        const relaunchLine = readFileSync(argvLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split("\t"))
+          .find((parts) => parts[0] === installedFx && parts.includes("--upgrade-relaunch"));
+        expect(relaunchLine).toBeDefined();
+        const resumeIndex = relaunchLine!.indexOf("resume");
+        expect([i, relaunchLine!.slice(1, resumeIndex)]).toEqual([
+          i,
+          chosen.map((f) => f.canonical(workspaceRoot)),
+        ]);
+        passed = true;
+      } finally {
+        await active?.kill();
+        release.stop();
+        gateway.stop();
+        if (passed) rmSync(root, { recursive: true, force: true });
+        else console.error(`retained fuzz-${i} trace at ${tracePath}`);
+      }
+    }
+  },
+  UPGRADE_TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart skips relaunch when an open sibling instance uses a stricter permission mode",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upd-mixed-mode-")));
+    const home = join(root, "home");
+    const workspace = join(root, "ws");
+    const installDir = join(root, "install");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(installDir, { recursive: true });
+    writeFileSync(stderrPath, "");
+    writeFileSync(tracePath, "");
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+    const gateway = startFakeGateway([fakeGatewayFinalText("MAIN_SAVED_OK")]);
+    const release = startUpgradeServer(root, argvLogPath);
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: [installedFx, "--full-access"].map(shellQuote).join(" "),
+        cwd: workspace,
+        remainOnExit: true,
+        env: { ...manualUpgradeEnv(home, gateway, release), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,session,upgrade,host" },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("Save main turn");
+      await active.waitForReplyAndTurnEnd("MAIN_SAVED_OK", TIMEOUT);
+      // Open a second unsaved instance and switch it to ask mode, then trigger
+      // Ctrl+G from fx 2: liftResumeIntent targets saved main (full-access),
+      // which is looser than fx 2 (ask), so fx quits instead of restarting.
+      await active.sendText("/launch");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/permissions ask");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("ask · "), TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.sendHexBytes(["07"]);
+      await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
+      expect(existsSync(argvLogPath)).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toContain("permission modes, profile, or workspace folders changed from the restart flags");
+      passed = true;
+    } finally {
+      await active?.kill();
+      release.stop();
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else console.error(`retained mixed-mode trace at ${tracePath}`);
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart skips relaunch when a launch --add-dir folder was removed",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upd-add-dir-rm-")));
+    const home = join(root, "home");
+    const workspace = join(root, "ws");
+    const shared = join(root, "shared");
+    const installDir = join(root, "install");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(installDir, { recursive: true });
+    writeFileSync(stderrPath, "");
+    writeFileSync(tracePath, "");
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+    const gateway = startFakeGateway([]);
+    const release = startUpgradeServer(root, argvLogPath);
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: [installedFx, "--add-dir", shared].map(shellQuote).join(" "),
+        cwd: workspace,
+        remainOnExit: true,
+        env: { ...manualUpgradeEnv(home, gateway, release), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,session,upgrade" },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText(`/workspace remove ${shared}`);
+      await active.waitForText("additional directories: (none)", TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.sendHexBytes(["07"]);
+      await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
+      expect(existsSync(argvLogPath)).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toContain("permission modes, profile, or workspace folders changed from the restart flags");
+      passed = true;
+    } finally {
+      await active?.kill();
+      release.stop();
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else console.error(`retained add-dir-rm trace at ${tracePath}`);
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "upgrade relaunch refuses to start when an inherited --add-dir folder was retargeted to a symlink",
+  async () => {
+    const fixture = resumeFixture("fx-upd-add-dir-retarget-");
+    const shared = join(fixture.root, "shared");
+    const victim = join(fixture.root, "victim");
+    const tracePath = join(fixture.root, "relaunch-trace.log");
+    const stderrPath = join(fixture.root, "relaunch-stderr.log");
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(victim, { recursive: true });
+    writeFileSync(tracePath, "");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([fakeGatewayFinalText("RETARGET_SEED_OK")]);
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const first = await launchFx(fixture, gateway, `--add-dir ${shellQuote(shared)}`, "seed");
+      active = first.session;
+      await active.sendText("Seed session for retargeted add-dir check");
+      await active.waitForReplyAndTurnEnd("RETARGET_SEED_OK", TIMEOUT);
+      const sessionId = onlySessionId(fixture.home);
+      await active.sendText("/exit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active.kill();
+      active = null;
+
+      // Simulate a local swap between pre-shutdown validation and restart exec:
+      // replace the approved canonical --add-dir folder with a symlink to an
+      // unapproved directory.
+      rmSync(shared, { recursive: true, force: true });
+      symlinkSync(victim, shared);
+
+      active = await TmuxSession.create({
+        cmd: [
+          FX_BIN,
+          `--add-dir=${shared}`,
+          "resume",
+          sessionId,
+          "--upgrade-relaunch",
+        ].map(shellQuote).join(" "),
+        cwd: fixture.workspace,
+        remainOnExit: true,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "test-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "core,session,upgrade",
+        },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await waitForCondition(() => active!.paneStatus().dead, "retargeted upgrade relaunch exits immediately", TIMEOUT);
+      expect(active.paneStatus().status).toBe(1);
+      expect(readFileSync(stderrPath, "utf8")).toContain("inherited --add-dir folder changed during update restart");
+      expect(gateway.requests).toHaveLength(1);
+      passed = true;
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained add-dir-retarget trace at ${tracePath}`);
+    }
+  },
+  TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(
@@ -13374,7 +14254,7 @@ test.skipIf(!tmuxAvailable())(
         .find((part: Record<string, unknown>) =>
           part.type === "tool-result" && part.toolCallId === "resume_question_batch"
         ) as { output: { value: string } } | undefined;
-      expect(JSON.parse(replayed!.output.value)).toEqual(
+      expect(parseToolResultJson(replayed!.output)).toEqual(
         Array.from({ length: batchSize }, (_, index) => ({
           question: question(index),
           answer: answer(index),
@@ -14474,7 +15354,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Generating", TIMEOUT);
 
       await active.sendText("/resume");
-      await active.waitForText("resume is unavailable until the response finishes", TIMEOUT);
+      await active.waitForText("Resume is unavailable until the response finishes", TIMEOUT);
       const duringStream = await active.capturePane();
       expect(duringStream).not.toContain("updated");
 
@@ -14796,7 +15676,7 @@ test.skipIf(!tmuxAvailable())(
       expect(resumedGateway.requests).toHaveLength(0);
       expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
       await active.sendKeys("C-o");
-      await Bun.sleep(300);
+      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       const fullTranscript = stripAnsi(await active.capturePane());
       expect(fullTranscript).toContain("Cancelled ./z.sh");
       expect(fullTranscript).not.toContain('"command":"./z.sh"');
@@ -15460,7 +16340,7 @@ for (const inspectDetails of [false, true]) {
           await Bun.sleep(350);
           await active.sendKeys("Escape");
           await active.waitForPane(pane => !pane.includes("esc close · pgup/pgdn scroll"), TIMEOUT);
-          await Bun.sleep(150);
+          await active.waitForComposer(TIMEOUT);
         }
         await prompt("In one sentence, confirm which file you created. Do not use tools.");
         await assertHistory();
@@ -16055,7 +16935,7 @@ test.skipIf(!tmuxAvailable())(
       const review = gateway.classifierRequests.find((request) => request.body.includes("probe_8c"));
       expect(review).toBeTruthy();
       // The user's own request stands as the turn's request; the report,
-      // which a subagent wrote, never does (R4.4).
+      // which a subagent wrote, never does (RULES S2).
       expect(review!.body).toContain(userTask);
       expect(review!.body).not.toContain("REPORT_8C");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
@@ -16125,7 +17005,7 @@ test.skipIf(!tmuxAvailable())(
       const review = gateway.classifierRequests.find((request) => request.body.includes("probe_9q"));
       expect(review).toBeTruthy();
       // The user's request stands as the turn's request; the report, which a
-      // subagent wrote, never does (R4.4).
+      // subagent wrote, never does (RULES S2).
       expect(review!.body).toContain(userTask);
       expect(review!.body).not.toContain("REPORT_9Q");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -16179,7 +17059,10 @@ test.skipIf(!tmuxAvailable())(
       const expectedRows = [
         "» session resumed: Plan the trip.",
         "┃ Plan the trip.",
-        "● Ran echo · 3 calls",
+        "● Ran commands",
+        "├ Ran echo step-1",
+        "├ Ran echo step-2",
+        "└ Ran echo step-3",
         "! fx stopped before this turn finished",
         "» session: Resuming the interrupted request",
         answer,
@@ -16269,7 +17152,7 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
       // The resume starts once the resumed session's first frame is on
       // screen, so nothing reads the project instructions before the first
-      // paint (RULES.md R2.2).
+      // paint (RULES.md P1).
       const trace = readFileSync(tracePath, "utf8");
       const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
@@ -17081,7 +17964,7 @@ test.skipIf(!tmuxAvailable())(
       });
       active = run.session;
       await active.sendText("Answer before the exit.");
-      await active.waitForText("Answered before the exit.", TIMEOUT);
+      await active.waitForReplyAndTurnEnd("Answered before the exit.", TIMEOUT);
       const sessionId = sessionIdFromHome(fixture.home);
       await active.sendText("/exit");
       // The exit holds while it gives the terminal back; the SIGINT then
@@ -17429,7 +18312,7 @@ function toolResultsFor(body: string, callId: string): string[] {
     .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
     .filter((part: any) => part.type === "tool-result" && part.toolCallId === callId)
     .map((part: any) => (typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output)))
-    .map((output: string) => output.split("\n\n<fx-context-update>")[0]!);
+    .map((output: string) => stripCarriedContextNotes(output));
 }
 
 /// Launches fx as `launchFx` does, but waits for the question box, which
@@ -17957,7 +18840,7 @@ test.skipIf(!tmuxAvailable())(
       const before = gateway.requests.length;
       const second = await launchFx(fixture, gateway, "-c", "second");
       active = second.session;
-      await active.waitForText("PLAIN_RESUMED_5120", TIMEOUT);
+      await active.waitForReplyAndTurnEnd("PLAIN_RESUMED_5120", TIMEOUT);
       const resumed = gateway.requests.slice(before).find((request) => request.body.includes(RESUME_NOTE));
       expect(resumed).toBeTruthy();
       const messages = requestMessages(resumed!.body);
@@ -18442,7 +19325,7 @@ test.skipIf(!tmuxAvailable())(
   "a prompt queued behind an MCP call comes back after /quit, so the exit does not say it was lost",
   async () => {
     // The session log keeps the queued prompt, so the exit's last words leave it out, and the next launch gives it
-    // back (R3.8).
+    // back (RULES D9).
     const fixture = resumeFixture("fx-eb03-mcp-quit-");
     const mcpFixture = startModernMcpHttpFixture("stall_call");
     writeStalledMcpConfig(fixture.home, mcpFixture.url);
@@ -18974,7 +19857,10 @@ const DRAIN_TYPED = "typed while the history lands";
 /// `src/ui/transcript/runtime.zig`), and one history row's bytes: two
 /// indent spaces, `history line 00001 alpha beta gamma`, and a newline.
 const DRAIN_FRAME_BYTES = 128 * 1024;
-const DRAIN_MID_SLICE_BYTES = 8 * 1024;
+// Catch-up slices run back-to-back without sleeping between frames, so mid-drain
+// tests use 1 KiB slices (~232 frames for 6,000 lines) to stay mid-drain while
+// tmux polls for the composer and delivers keystrokes.
+const DRAIN_MID_SLICE_BYTES = 1024;
 const DRAIN_ROW_BYTES = 38;
 
 type DrainCase = {
@@ -18985,7 +19871,7 @@ type DrainCase = {
   /// nothing.
   send: "launch" | "typed" | "pasted" | "none";
   /// Runs while the history is still being written, before a typed prompt.
-  duringDrain?: (terminal: TmuxSession, committed: () => boolean) => Promise<void>;
+  duringDrain?: (terminal: TmuxSession, committed: () => boolean, releaseFill: () => void) => Promise<void>;
   /// Types `DRAIN_TYPED` while the frame after the prompt is written.
   typeDuringFinish?: boolean;
   /// `duringDrain` writes the rest of the history itself, so a typed
@@ -19103,6 +19989,14 @@ async function resumeLongHistory(options: DrainCase) {
   };
   const tracePath = join(root, "resume.trace");
   const stderrPath = join(root, "resume.stderr");
+  const holdHistoryFill = (options.send === "typed" || options.send === "pasted") && !options.typeDuringFinish;
+  const historyFillReleasePath = join(root, "history-fill.release");
+  let fillReleased = !holdHistoryFill;
+  const releaseFill = () => {
+    if (fillReleased) return;
+    fillReleased = true;
+    writeFileSync(historyFillReleasePath, "1");
+  };
   writeFileSync(tracePath, "");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -19117,6 +20011,7 @@ async function resumeLongHistory(options: DrainCase) {
       FX_TRACE_LOG: tracePath,
       FX_TRACE_SCOPES: "scroll,input,session",
       ...(options.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(options.sliceBytes) } : {}),
+      ...(holdHistoryFill ? { FX_TEST_HISTORY_FILL_RELEASE: historyFillReleasePath } : {}),
     };
     const prompt = options.send === "launch" ? ` ${shellQuote(DRAIN_PROMPT)}` : "";
     const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}${prompt}`;
@@ -19133,17 +20028,21 @@ async function resumeLongHistory(options: DrainCase) {
       await terminal.sendLiteral(DRAIN_TYPED);
     }
     if (options.send !== "launch") await terminal.waitForComposer(TIMEOUT);
-    await options.duringDrain?.(terminal, committed);
+    await options.duringDrain?.(terminal, committed, releaseFill);
     if (options.send !== "none") {
       if (options.send === "typed") {
         // Unless `duringDrain` wrote it, the history is still being written,
         // so the prompt lands in the middle of it.
         expect(committed()).toBe(options.drainEndsBeforeSend === true);
         await terminal.sendText(DRAIN_PROMPT);
+        await waitForCondition(() => trace().includes("event=pending_prompt_adopted"), "the typed prompt to land while history is owed");
+        releaseFill();
       } else if (options.send === "pasted") {
         // The history is still owed when the taller composer shows.
         expect(committed()).toBe(false);
         await terminal.sendHexBytes(pastedHex(`${DRAIN_PROMPT}\nThen answer.`));
+        await terminal.waitForPane((text) => text.includes("Then answer."), TIMEOUT);
+        releaseFill();
         await waitForCondition(committed, "the history after the paste");
         await terminal.waitForPane((text) => text.includes("history line 06000") && text.includes("Then answer."), TIMEOUT);
         expect(steps).toBe(0);
@@ -19167,6 +20066,7 @@ async function resumeLongHistory(options: DrainCase) {
     passed = true;
     return { scrollback: drainScrollbackFacts(scrollback, options.lines), pastedScrollback, frames };
   } finally {
+    releaseFill();
     if (!passed) console.error(`resume drain evidence kept: ${root}; steps=${steps} held=${held}`);
     hold.dispose();
     await terminal?.kill();
@@ -19221,8 +20121,11 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       send: "typed",
       drainEndsBeforeSend: true,
       sliceBytes: DRAIN_MID_SLICE_BYTES,
-      duringDrain: async (terminal, committed) => {
+      duringDrain: async (terminal, committed, releaseFill) => {
         expect(committed()).toBe(false);
+        // Release the test hold right before resizing so the resize replay
+        // exercises an unheld active fill rather than staying paused.
+        releaseFill();
         await terminal.resizeWindow(100, 30);
         await waitForCondition(committed, "the history after the resize");
         await terminal.resizeWindow(100, 40);
@@ -19379,8 +20282,8 @@ const RESTORE_SKILL = "s1r-skill";
 
 /// A fresh profile with `RESTORE_SKILL` installed, and a fake Gateway that
 /// answers each request with `respond`.
-function restoreSkillProfile(prefix: string, respond: (body: string) => Response | Promise<Response>) {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function restoreSkillProfile(respond: (body: string) => Response | Promise<Response>) {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillDir = join(home, ".fx", "skills", RESTORE_SKILL);
@@ -19410,7 +20313,7 @@ function fxCommandWithEnv(env: Record<string, string>, args: string[]): string {
 /// accepted and never delivered, and resumes it with `RESTORE_SKILL`
 /// installed, so the resume puts `prompt` back in the empty composer.
 async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: TmuxSession) => Promise<void>) {
-  const { root, home, workspace, gateway, env } = restoreSkillProfile("fx-resume-restore-skill-", () => fakeGatewayFinalText("SEED_DONE"));
+  const { root, home, workspace, gateway, env } = restoreSkillProfile(() => fakeGatewayFinalText("SEED_DONE"));
   const stderrPath = join(root, "resume.stderr");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -19466,7 +20369,7 @@ test.skipIf(!tmuxAvailable())("a restored prompt that ends in a $ word opens tha
 async function withSavedDollarPrompt(args: (sessionId: string) => string[], drive: (terminal: TmuxSession, failedRequests: () => number) => Promise<void>) {
   let seeded = false;
   let failed = 0;
-  const { root, home, workspace, gateway, env } = restoreSkillProfile("fx-dollar-prompt-back-", () => {
+  const { root, home, workspace, gateway, env } = restoreSkillProfile(() => {
     if (!seeded) return fakeGatewayFinalText("SEED_DONE");
     failed += 1;
     const body = failed === 1 ? "" : `data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`;
@@ -19731,7 +20634,7 @@ test.skipIf(!tmuxAvailable())(
 // sent again leaves the turn for the next launch, so its start capture runs on
 // (D98). Once the request ended, as when the person cancels the
 // out-of-credits card, the turn will not resume, so an exit during its end
-// capture stops the turn's captures at once (R2.5).
+// capture stops the turn's captures at once (RULES P2).
 test.skipIf(!tmuxAvailable())(
   "[dev-experiment:workspace_capture] /quit after the out-of-credits card is cancelled stops the turn's captures, with experimental.workspace_capture",
   async () => {

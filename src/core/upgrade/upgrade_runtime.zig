@@ -8,8 +8,6 @@ const update_target = @import("update_target.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const platform = helpers.platform;
-
 const progress_label = "upgrading...";
 const found_hold_ns = 150 * std.time.ns_per_ms;
 
@@ -33,6 +31,7 @@ const RunError = error{
     ReplaceFailed,
     OutOfMemory,
     Cancelled,
+    UnsafeRedirect,
 };
 
 pub fn run(
@@ -142,6 +141,7 @@ fn failureMessage(err: RunError) []const u8 {
         error.ReplaceFailed => "failed to replace binary (permission denied?)",
         error.OutOfMemory => "out of memory",
         error.Cancelled => "upgrade cancelled",
+        error.UnsafeRedirect => "update redirect must stay on the same HTTPS host and port",
     };
 }
 
@@ -156,13 +156,18 @@ fn workerErrorToRunError(err: UpgradeError) RunError {
         .replace_failed => error.ReplaceFailed,
         .out_of_memory => error.OutOfMemory,
         .cancelled => error.Cancelled,
+        .unsafe_redirect => error.UnsafeRedirect,
     };
 }
 
-/// How a transfer that failed ends the upgrade. A cancel the person made stays
-/// a cancel, not a failed fetch or download (RULES.md R2.4).
+/// How a transfer that failed ends the upgrade. A cancel stays a cancel
+/// (RULES D6) and a refused HTTPS redirect keeps its own message.
 fn transferFailure(err: anyerror, otherwise: UpgradeError) UpgradeError {
-    return if (err == error.Cancelled) .cancelled else otherwise;
+    return switch (err) {
+        error.Cancelled => .cancelled,
+        error.UnsafeRedirect => .unsafe_redirect,
+        else => otherwise,
+    };
 }
 
 fn upgradeWorker(
@@ -240,6 +245,7 @@ fn upgradeWorkerInner(
             error.ChecksumFetchFailed => .checksum_fetch_failed,
             error.ChecksumMismatch => .checksum_mismatch,
             error.Cancelled => .cancelled,
+            error.UnsafeRedirect => .unsafe_redirect,
         };
         return;
     };
@@ -412,6 +418,7 @@ const UpgradeError = enum {
     replace_failed,
     out_of_memory,
     cancelled,
+    unsafe_redirect,
 };
 
 fn versionLabel(v: []const u8) []const u8 {
@@ -425,6 +432,26 @@ test "a canceled transfer ends the upgrade as canceled, and another failure as i
     try std.testing.expectEqual(UpgradeError.fetch_failed, transferFailure(error.FetchFailed, .fetch_failed));
     try std.testing.expectEqual(UpgradeError.download_failed, transferFailure(error.DownloadFailed, .download_failed));
     try std.testing.expectEqual(UpgradeError.fetch_failed, transferFailure(error.ProxyConnectFailed, .fetch_failed));
+}
+
+test "a refused HTTPS redirect ends the upgrade with a clear message" {
+    try std.testing.expectEqual(UpgradeError.unsafe_redirect, transferFailure(error.UnsafeRedirect, .fetch_failed));
+    try std.testing.expectEqual(UpgradeError.unsafe_redirect, transferFailure(error.UnsafeRedirect, .download_failed));
+    try std.testing.expectError(error.UnsafeRedirect, completeRunResult(std.testing.allocator, .{
+        .channel = .stable,
+        .version = "0.2.10",
+        .revision = "0123456789ab",
+    }, .stable, .{ .err = .unsafe_redirect }));
+    const res = failureResult(.{
+        .channel = .stable,
+        .version = "0.2.10",
+        .revision = "0123456789ab",
+    }, .stable, error.UnsafeRedirect);
+    try std.testing.expectEqual(output_contracts.UpgradeSnapshot.Status.failed, res.snapshot.status);
+    try std.testing.expectEqualStrings(
+        "update redirect must stay on the same HTTPS host and port",
+        res.snapshot.err_message.?,
+    );
 }
 
 test "versionLabel strips lowercase v prefix" {

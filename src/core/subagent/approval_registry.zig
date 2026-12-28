@@ -1,5 +1,5 @@
 const std = @import("std");
-const cond_wait = @import("../shared/cond_wait.zig");
+const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -104,8 +104,10 @@ const PendingRequest = struct {
     }
 };
 
-/// The exact call, with its three strings owned by `alloc` and the fields
-/// that borrow from the turn cleared: only the call itself outlives it.
+/// The exact call, with its strings owned by `alloc` and the fields that
+/// borrow from the turn cleared: only the call itself outlives it. A toolbox
+/// open or search keeps what it stands for (`ToolCall.toolbox_lookup`), so the
+/// parent's answer decides it by the rules for the tool it replaced.
 fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
     const id = try alloc.dupe(u8, call.id);
     errdefer alloc.free(id);
@@ -113,6 +115,7 @@ fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCa
     errdefer alloc.free(name);
     const arguments_json = try alloc.dupe(u8, call.arguments_json);
     errdefer alloc.free(arguments_json);
+    const toolbox_lookup = if (call.toolbox_lookup) |lookup| try dupeLookup(alloc, lookup) else null;
     return .{
         .id = id,
         .name = name,
@@ -121,13 +124,25 @@ fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCa
         .argument_diagnostic = call.argument_diagnostic,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
+        .provenance_known = call.provenance_known,
+        .toolbox_lookup = toolbox_lookup,
     };
+}
+
+fn dupeLookup(alloc: Allocator, lookup: types.ToolboxLookup) Allocator.Error!types.ToolboxLookup {
+    const permission = try alloc.dupe(u8, lookup.permission);
+    errdefer alloc.free(permission);
+    return .{ .permission = permission, .target = try alloc.dupe(u8, lookup.target) };
 }
 
 fn freeCall(alloc: Allocator, call: *types.ToolCall) void {
     alloc.free(call.id);
     alloc.free(call.name);
     alloc.free(call.arguments_json);
+    if (call.toolbox_lookup) |lookup| {
+        alloc.free(lookup.permission);
+        alloc.free(lookup.target);
+    }
     call.* = undefined;
 }
 
@@ -135,56 +150,9 @@ pub const Registry = struct {
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
     bindings: std.ArrayList(Binding) = .empty,
-    /// Counts each change of the pending requests, under `mutex`.
-    pending_revision: u64 = 0,
-    /// Signaled under `mutex` with each move of `pending_revision`.
-    pending_changed: std.Io.Condition = .init,
+    /// Tests only: signaled under `mutex` when a pending request is registered or invalidated.
+    pending_changed: if (builtin.is_test) std.Io.Condition else void = if (builtin.is_test) .init else {},
     closed: bool = false,
-
-    pub fn pendingRevision(self: *Registry) u64 {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        return self.pending_revision;
-    }
-
-    /// Waits until the pending requests change after `seen`, a
-    /// `pendingRevision` read before the caller looked at them, or until
-    /// `timeout` passes. A duration counts from this call, not from each
-    /// wake.
-    pub fn waitForPendingChange(self: *Registry, seen: u64, timeout: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
-        const io = io_mod.getIo();
-        const deadline = timeout.toDeadline(io);
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const Changed = struct {
-            registry: *const Registry,
-            seen: u64,
-            pub fn done(changed: @This()) bool {
-                return changed.registry.pending_revision != changed.seen;
-            }
-        };
-        if (!try cond_wait.waitUntil(io, &self.pending_changed, &self.mutex, deadline, Changed{ .registry = self, .seen = seen })) return error.Timeout;
-    }
-
-    fn notePendingChangeLocked(self: *Registry) void {
-        self.pending_revision +|= 1;
-        self.pending_changed.broadcast(io_mod.getIo());
-    }
-
-    pub fn firstPendingRequest(
-        self: *Registry,
-        alloc: Allocator,
-        root_id: []const u8,
-    ) Error!?PendingRequest {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        if (self.closed) return error.RegistryClosed;
-        for (self.bindings.items) |*binding| {
-            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
-            return try dupePendingRequestLocked(alloc, binding);
-        }
-        return null;
-    }
 
     /// Snapshots the request ids of every currently noted request waiting on
     /// `root_id`, so a caller can ask only approvals left unanswered by the
@@ -227,8 +195,7 @@ pub const Registry = struct {
         return try dupePendingRequestLocked(alloc, binding);
     }
 
-    /// The first request waiting on `child_id`, as `firstPendingRequest`
-    /// takes a caller's first by `root_id`. The caller frees it.
+    /// The first request waiting on `child_id`. The caller frees it.
     pub fn firstPendingForChild(
         self: *Registry,
         alloc: Allocator,
@@ -333,7 +300,7 @@ pub const Registry = struct {
             .worker = worker,
             .worker_request_id = request.id,
         });
-        self.notePendingChangeLocked();
+        if (comptime builtin.is_test) self.pending_changed.broadcast(io_mod.getIo());
     }
 
     pub fn resolve(
@@ -396,7 +363,6 @@ pub const Registry = struct {
         const binding = &self.bindings.items[index];
         if (!binding.worker.pin()) {
             var removed = self.bindings.orderedRemove(index);
-            self.notePendingChangeLocked();
             self.mutex.unlock(io_mod.getIo());
             defer removed.deinit(self.alloc);
             if (feedback_owned.*) {
@@ -406,7 +372,6 @@ pub const Registry = struct {
             return .rejected;
         }
         var removed = self.bindings.orderedRemove(index);
-        self.notePendingChangeLocked();
         self.mutex.unlock(io_mod.getIo());
         defer removed.deinit(self.alloc);
         defer removed.worker.release();
@@ -455,7 +420,6 @@ pub const Registry = struct {
             return;
         };
         var removed = self.bindings.orderedRemove(index);
-        self.notePendingChangeLocked();
         self.mutex.unlock(io_mod.getIo());
         removed.deinit(self.alloc);
     }
@@ -489,7 +453,7 @@ pub const Registry = struct {
 
     /// What `refuseNoted` dropped: the requests whose worker took the refusal,
     /// and those no longer waiting, whose worker was gone or already had its
-    /// answer (RULES.md R3.8: the trace must not undercount what was dropped).
+    /// answer (RULES.md D9: the trace must not undercount what was dropped).
     pub const RefusedCounts = struct { accepted: usize = 0, gone: usize = 0 };
 
     /// Refuses every noted request of `root_id`, as `resolve` refuses one.
@@ -510,13 +474,13 @@ pub const Registry = struct {
             const remaining = self.bindings.items.len;
             const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
                 self.mutex.unlock(io_mod.getIo());
-                // R3.8: say what was left unrefused and why, never the request's text.
+                // RULES D9: say what was left unrefused and why, never the request's text.
                 debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} left={d} err={s}", .{ root_id, counts.accepted, counts.gone, remaining, @errorName(err) });
                 break;
             };
             var feedback_owned = true;
             const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned, .parent_unanswered) catch |err| {
-                // R3.8: the refusal stopped after `counts`; name the rest.
+                // RULES D9: the refusal stopped after `counts`; name the rest.
                 debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} err={s}", .{ root_id, counts.accepted, counts.gone, @errorName(err) });
                 break;
             };
@@ -536,7 +500,7 @@ pub const Registry = struct {
     /// worker (`resolveIndexLocked`), so a caller that holds no other lock
     /// cannot deadlock with a stopper (admission, then owner, then worker).
     /// The note path holds no worker lock (`WorkerRuntime.requestPermissionWhen`).
-    /// Logs the ids and counts, never the content (RULES.md R3.8).
+    /// Logs the ids and counts, never the content (RULES.md D9).
     pub fn refuseChild(self: *Registry, child_id: []const u8, feedback: []const u8) RefusedCounts {
         var counts: RefusedCounts = .{};
         var ids: [192]u8 = undefined;
@@ -597,26 +561,25 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Drops every binding of `child_id` without answering its worker: the
-    /// person already answered it on the child's own screen, so the worker has
-    /// its decision and the binding must not outlive it. Main's later answer
-    /// then finds nothing and says the request is no longer waiting. Takes the
+    /// Drops `child_id`'s binding for `worker_request_id` without answering its
+    /// worker: the person already answered it on the child's own screen, so the
+    /// binding must not outlive it or drop a newer waiting request. Takes the
     /// registry's mutex and no other lock, so a listener's worker never waits
     /// behind it.
-    pub fn withdrawChild(self: *Registry, child_id: []const u8) usize {
+    pub fn withdrawChild(self: *Registry, child_id: []const u8, worker_request_id: u64) usize {
         self.mutex.lockUncancelable(io_mod.getIo());
         var removed: usize = 0;
         var index = self.bindings.items.len;
         while (index > 0) {
             index -= 1;
-            if (!std.mem.eql(u8, self.bindings.items[index].child_id, child_id)) continue;
+            const entry = self.bindings.items[index];
+            if (entry.worker_request_id != worker_request_id or !std.mem.eql(u8, entry.child_id, child_id)) continue;
             var binding = self.bindings.items[index];
             _ = self.bindings.orderedRemove(index);
             binding.deinit(self.alloc);
             removed += 1;
         }
         if (removed > 0) {
-            self.notePendingChangeLocked();
             debug_trace.logf("subagent", "approval requests withdrawn child={s} count={d} reason=answered_on_screen", .{ child_id, removed });
         }
         self.mutex.unlock(io_mod.getIo());
@@ -647,10 +610,12 @@ pub const Registry = struct {
                 removed.deinit(self.alloc);
                 changed += 1;
             }
-            if (changed > 0) self.notePendingChangeLocked();
+            if (comptime builtin.is_test) {
+                if (changed > 0) self.pending_changed.broadcast(io_mod.getIo());
+            }
         }
         if (changed > 0) {
-            // R3.8: the requests this call dropped, never their content.
+            // RULES D9: the requests this call dropped, never their content.
             debug_trace.logf("subagent", "approval requests dropped child={s} count={d} reason=child_invalidated", .{ child_id, changed });
         }
         // Outside the registry's mutex: `cancel` takes the owner's, and a stop
@@ -793,6 +758,58 @@ test "firstPendingForChild finds only that child's waiting request" {
     try std.testing.expect((try registry.firstPendingForChild(alloc, "child-c")) == null);
 }
 
+test "a subagent's pending toolbox open keeps the tool it stands for" {
+    const alloc = std.testing.allocator;
+    var registry = Registry{ .alloc = alloc };
+    defer registry.deinit();
+    const Worker = struct {
+        fn submit(
+            _: *anyopaque,
+            _: u64,
+            _: permission_request.OwnedPermissionResponse,
+            _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            return .accepted;
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn release(_: *anyopaque) void {}
+    };
+    var context: u8 = 0;
+    const route = WorkerRoute{
+        .context = &context,
+        .submit_fn = Worker.submit,
+        .cancel_fn = Worker.cancel,
+        .pin_fn = Worker.pin,
+        .release_fn = Worker.release,
+    };
+    // The call's own strings and lookup live only for the registration, as a
+    // turn's do.
+    var lookup_permission = "skill".*;
+    var lookup_target = "workflow".*;
+    try registry.registerTool("request", "child", "root", "work", .{ .id = 1, .label = "open workflow" }, .{
+        .id = "call",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"workflow\"}",
+        .toolbox_lookup = .{ .permission = &lookup_permission, .target = &lookup_target },
+    }, &.{}, route, 1);
+    @memset(&lookup_permission, 'x');
+    @memset(&lookup_target, 'x');
+
+    var pending = (try registry.firstPendingForChild(alloc, "child")) orelse return error.TestUnexpectedResult;
+    defer pending.deinit(alloc);
+    // The parent's answer decides the open by the rules for the tool it
+    // replaced, so the copy keeps what the open stands for.
+    const lookup = pending.call.toolbox_lookup orelse return error.TestExpectedToolboxLookup;
+    try std.testing.expectEqualStrings("skill", lookup.permission);
+    try std.testing.expectEqualStrings("workflow", lookup.target);
+}
+
 test "a request counts as noted only after its note, and the fallback refuses only noted ones" {
     const alloc = std.testing.allocator;
     var registry = Registry{ .alloc = alloc };
@@ -878,11 +895,7 @@ test "a request counts as noted only after its note, and the fallback refuses on
     try std.testing.expect(!registry.allPendingNoted("root"));
 }
 
-/// How long a test here waits for another thread to reach a state.
-const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
-
-/// A worker for the tests of `waitForPendingChange`: it takes every answer,
-/// and its `pin` gives `pinned`.
+/// A worker for the tests below: it takes every answer, and its `pin` gives `pinned`.
 const TestWorker = struct {
     pinned: bool = true,
 
@@ -909,93 +922,21 @@ const TestWorker = struct {
     fn route(self: *TestWorker) WorkerRoute {
         return .{ .context = self, .submit_fn = submit, .cancel_fn = cancel, .pin_fn = pin, .release_fn = release };
     }
-
-    fn register(self: *TestWorker, registry: *Registry) !void {
-        try registry.registerTool("request", "child", "root", "work", .{ .id = 1, .label = "run" }, .{ .id = "call", .name = "shell", .arguments_json = "{}" }, &.{}, self.route(), 1);
-    }
 };
 
-/// Each call that changes the pending requests.
-const PendingChange = enum { register, resolve, resolve_unpinned, withdraw, withdraw_child, invalidate_child };
-
-/// Makes `change` once a wait on another thread waits for it, and checks
-/// that the change ends that wait, with one move of the revision.
-fn expectChangeEndsWait(registry: *Registry, change: PendingChange, worker: *TestWorker) !void {
-    const Waiter = struct {
-        registry: *Registry,
-        seen: u64,
-        ran_out: bool = false,
-
-        fn run(self: *@This()) void {
-            self.registry.waitForPendingChange(self.seen, test_wait_limit) catch {
-                self.ran_out = true;
-            };
-        }
-    };
-    var waiter = Waiter{ .registry = registry, .seen = registry.pendingRevision() };
-    var seen_wait: cond_wait.TestWaker = .{ .condition = &registry.pending_changed, .mutex = &registry.mutex };
-    seen_wait.watch();
-    defer seen_wait.unwatch();
-    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
-    var joined = false;
-    // A check that fails leaves the wait to its own limit.
-    defer if (!joined) thread.join();
-    // The wait holds the registry's lock until it waits, so the change,
-    // which takes that lock, finds it waiting.
-    try seen_wait.waiting.waitTimeout(io_mod.getIo(), test_wait_limit);
-    switch (change) {
-        .register => try worker.register(registry),
-        .resolve, .resolve_unpinned => _ = try registry.resolve("request", "child", .deny, null, 0),
-        .withdraw => registry.withdraw("request"),
-        .withdraw_child => try std.testing.expectEqual(@as(usize, 1), registry.withdrawChild("child")),
-        .invalidate_child => try std.testing.expectEqual(@as(usize, 1), try registry.invalidateChild("child")),
-    }
-    thread.join();
-    joined = true;
-    try std.testing.expect(!waiter.ran_out);
-    try std.testing.expectEqual(waiter.seen + 1, registry.pendingRevision());
-}
-
-test "a wait for a pending change ends on each call that changes the pending requests" {
-    for (std.enums.values(PendingChange)) |change| {
-        var registry = Registry{ .alloc = std.testing.allocator };
-        defer registry.deinit();
-        var worker = TestWorker{ .pinned = change != .resolve_unpinned };
-        if (change != .register) try worker.register(&registry);
-        try expectChangeEndsWait(&registry, change, &worker);
-        var pending = try registry.firstPendingForChild(std.testing.allocator, "child");
-        defer if (pending) |*request| request.deinit(std.testing.allocator);
-        try std.testing.expectEqual(change == .register, pending != null);
-    }
-}
-
-test "a wait for a pending change returns at once when the requests changed after what it saw" {
-    var registry = Registry{ .alloc = std.testing.allocator };
+test "withdrawChild removes only the matching worker_request_id" {
+    const alloc = std.testing.allocator;
+    var registry = Registry{ .alloc = alloc };
     defer registry.deinit();
     var worker = TestWorker{};
-    const seen = registry.pendingRevision();
-    try worker.register(&registry);
-    // A limit already spent: a wait that waited would run out.
-    try registry.waitForPendingChange(seen, .{ .duration = .{ .clock = .awake, .raw = .zero } });
-}
+    try registry.registerTool("req-7", "child", "root", "work", .{ .id = 7, .label = "run 7" }, .{ .id = "c7", .name = "shell", .arguments_json = "{}" }, &.{}, worker.route(), 1);
+    try registry.registerTool("req-8", "child", "root", "work", .{ .id = 8, .label = "run 8" }, .{ .id = "c8", .name = "shell", .arguments_json = "{}" }, &.{}, worker.route(), 2);
+    registry.markNoted("req-7");
+    registry.markNoted("req-8");
 
-test "a wait for a pending change runs out at its limit when nothing changes" {
-    var registry = Registry{ .alloc = std.testing.allocator };
-    defer registry.deinit();
-    try std.testing.expectError(error.Timeout, registry.waitForPendingChange(registry.pendingRevision(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } }));
-}
-
-test "a wait for a pending change counts its limit from the call, not from each wake" {
-    // Wakes that change nothing come one after another, each once the wait
-    // waits again. A limit counted from each wake would not run out while
-    // they come, so the wait would last until the waker gives up.
-    var registry = Registry{ .alloc = std.testing.allocator };
-    defer registry.deinit();
-    var waker: cond_wait.TestWaker = .{ .condition = &registry.pending_changed, .mutex = &registry.mutex };
-    try waker.start();
-    defer waker.finish();
-    try std.testing.expectError(error.Timeout, registry.waitForPendingChange(registry.pendingRevision(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } }));
-    // The waker was still waking the wait when its limit ran out.
-    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
-    try std.testing.expect(!waker.gave_up.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), registry.withdrawChild("child", 99));
+    try std.testing.expectEqual(@as(usize, 1), registry.withdrawChild("child", 7));
+    try std.testing.expectEqual(@as(usize, 0), registry.withdrawChild("child", 7));
+    try std.testing.expect(!registry.waitsNoted("child", 7));
+    try std.testing.expect(registry.waitsNoted("child", 8));
 }

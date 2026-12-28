@@ -695,17 +695,12 @@ test "a name longer than the filesystem allows is refused as NameTooLong, not as
 
 test "a seal the folder refuses for a permission reason fails with that error, and the open file stays" {
     // The folder is opened for iteration, so that setPermissions can change its mode on Linux, where a path-only handle cannot.
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const seg = try Segment.create(testing.allocator, tmp.dir, testing.io, 0x7204, 0, 4096, 0, false);
     try tmp.dir.setPermissions(testing.io, .fromMode(0o500));
-    // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
-    const refused = try test_support.dirModeRefuses(tmp.dir, testing.io);
-    if (!refused) {
-        try tmp.dir.setPermissions(testing.io, .fromMode(0o700));
-        seg.discardUnsealed(testing.allocator);
-        return error.SkipZigTest;
-    }
     const sealed = seg.seal(testing.allocator);
     // The folder is writable again before the cleanup above removes it, and before the open file is discarded below.
     try tmp.dir.setPermissions(testing.io, .fromMode(0o700));

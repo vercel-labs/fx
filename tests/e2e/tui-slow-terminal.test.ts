@@ -192,6 +192,49 @@ describe("a terminal that answers fx's launch cursor query late", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "the first frame draws before a 600 ms delayed terminal reply arrives, then corrects the layout when the answer lands",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-no-wait-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([]);
+      let session: TmuxSession | null = null;
+      try {
+        const started = Date.now();
+        session = await TmuxSession.create({
+          cmd: slowLaunch("", { delayMs: ANSWER_DELAY_MS }),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway),
+          stderrPath,
+          width: 100,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForText("Run /help for commands", TIMEOUT);
+        const firstFrameMs = Date.now() - started;
+        expect(firstFrameMs).toBeLessThan(ANSWER_DELAY_MS);
+        const deadline = Date.now() + TIMEOUT;
+        let emptyRows = emptyRowsBelowMarker(await session.captureFullScrollback());
+        while (emptyRows !== 0 && Date.now() < deadline) {
+          await Bun.sleep(25);
+          emptyRows = emptyRowsBelowMarker(await session.captureFullScrollback());
+        }
+        expect(emptyRows).toBe(0);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "a resume starts right below the shell's text, with no empty rows",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-resume-")));
@@ -305,6 +348,11 @@ describe("a terminal that answers fx's launch cursor query late", () => {
           startupWaitMs: 0,
         });
         await session.waitForText("Run /help", TIMEOUT);
+        const sawFence = await waitForCondition(
+          () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("launch_cursor_unknown reason=fence_first"),
+          TIMEOUT,
+        );
+        expect(sawFence).toBe(true);
         const trace = readFileSync(tracePath, "utf8");
         expect(trace).toContain("launch_cursor_unknown reason=fence_first");
         expect(trace).not.toContain("reason=no_answer");

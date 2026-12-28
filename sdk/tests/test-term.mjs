@@ -9,7 +9,7 @@ const defaultWasm = resolve(scriptDir, "../../zig-out/bin/fx-term.wasm");
 const wasmPath = resolve(process.argv[2] || defaultWasm);
 
 if (!supportsJspi()) {
-  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/scripts/test-term.mjs");
+  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/tests/test-term.mjs");
   process.exit(2);
 }
 
@@ -95,17 +95,18 @@ const mockFetch = async (_url, init) => {
   // abort signal: only the host's cancel of the body, once fx cut the
   // response off for the steer and closed its stream, stops it
   // (`sdk/wasm-runtime.js` `streamClose`).
+  let firstStreamInterval;
   return new Response(new ReadableStream({
-    async start(controller) {
+    start(controller) {
       controller.enqueue(encoded.encode('data: {"type":"text-delta","delta":"hello"}\n\n'));
       streamStartedAt = performance.now();
-      const interval = setInterval(() => {
+      firstStreamInterval = setInterval(() => {
+        if (firstStreamCancelledAt !== undefined) return;
         controller.enqueue(encoded.encode('data: {"type":"text-delta","delta":"."}\n\n'));
       }, 20);
-      await firstStreamCancelled;
-      clearInterval(interval);
     },
     cancel() {
+      clearInterval(firstStreamInterval);
       firstStreamCancelledAt = performance.now();
       cancelFirstStream();
     },

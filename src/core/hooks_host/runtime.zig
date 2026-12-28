@@ -94,7 +94,7 @@ const max_instruction_decisions: usize = 512;
 /// traced, so a burst of observe-only events cannot start a thread for each one.
 const max_detached_runs: usize = 8;
 
-/// How long the SessionEnd hooks of one exit may run together, in milliseconds (R2.5). A SessionEnd hook
+/// How long the SessionEnd hooks of one exit may run together, in milliseconds (RULES P2). A SessionEnd hook
 /// that needs longer is stopped at this budget. The sessions of one exit share it, so exit waits at most
 /// this long for them.
 const session_end_exit_budget_ms: i64 = 1500;
@@ -148,7 +148,7 @@ pub const Runtime = struct {
 
     /// The awake-clock time an exit's SessionEnd hooks must finish by, or null for a session that does not end
     /// at exit. The first exit sets the deadline, and every later exit of this runtime uses it, so the runtime
-    /// shares one budget (R2.5). TUI and ACP reach it through `endSession`, and `deinit` through `endOpenSessions`.
+    /// shares one budget (RULES P2). TUI and ACP reach it through `endSession`, and `deinit` through `endOpenSessions`.
     fn exitDeadline(self: *Runtime, reason: []const u8) ?i64 {
         if (!std.mem.eql(u8, reason, "exit")) return null;
         const proposed = awakeMs() + session_end_exit_budget_ms;
@@ -159,13 +159,13 @@ pub const Runtime = struct {
 
     /// Sets the awake-clock time by which the SessionEnd hooks of the process's exit must finish: the time the
     /// exit hands over to its save (`closer.exitHandoverMs`), so the hooks share the exit's one budget instead of a
-    /// budget of their own (R2.5). An exit deadline set first stands.
+    /// budget of their own (RULES P2). An exit deadline set first stands.
     pub fn setExitDeadline(self: *Runtime, deadline_ms: i64) void {
         _ = self.exit_deadline_ms.cmpxchgStrong(0, deadline_ms, .acq_rel, .acquire);
     }
 
     pub fn deinit(self: *Runtime) void {
-        // Exit stays fast (R2.5): background runs stop at once, and the SessionEnd hooks run under a budget.
+        // Exit stays fast (RULES P2): background runs stop at once, and the SessionEnd hooks run under a budget.
         // `exiting` is set under `mutex`, the lock `dispatchDetached` holds while it starts a run, so no run starts after this.
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -174,7 +174,7 @@ pub const Runtime = struct {
         // A background run still reads this runtime, so wait for it before anything is freed.
         self.waitDetached();
         self.endOpenSessions();
-        // Stops the hook groups this runtime started and still has live (R3.9). Each runtime stops only its own
+        // Stops the hook groups this runtime started and still has live (RULES D7). Each runtime stops only its own
         // groups, so a temporary runtime, such as the one `/hook test` makes, leaves the app's hooks running.
         live_groups.killOwned(self.native.owner);
         self.freePendingNotes();
@@ -785,7 +785,7 @@ pub const Runtime = struct {
             .match_value = reason,
             .fields = &fields,
         };
-        // A switch is not an exit, so its hooks run on a background thread and the caller returns at once (R2.1).
+        // A switch is not an exit, so its hooks run on a background thread and the caller returns at once (RULES H3).
         // `dispatchDetached` copies the event before it returns, so `project` and the arena may go away after it.
         if (deadline == null) {
             self.dispatchDetached(event, entry.info.trust_required);
@@ -960,7 +960,7 @@ fn eventBytes(ev: hooks.Event) usize {
     return total;
 }
 
-/// Caps the hook processes of one exit's SessionEnd runs at a shared deadline (R2.5). A process that would
+/// Caps the hook processes of one exit's SessionEnd runs at a shared deadline (RULES P2). A process that would
 /// start after the deadline does not start, and one that runs past it is stopped there. The engine reaches
 /// processes only through `Host.run_process`, so this host wraps the native one and changes no engine code.
 const ExitBudget = struct {
@@ -1292,7 +1292,7 @@ test "a disabled runtime runs only builtins" {
     try std.testing.expectEqual(@as(usize, 0), counts.problems);
 }
 
-fn dingRun(ctx: *anyopaque, ev: *const hooks.Event) hooks.Answer {
+fn dingRun(ctx: *anyopaque, ev: *const hooks.Event) hooks.answer.Answer {
     _ = ctx;
     _ = ev;
     return .{ .system_message = "ding" };
@@ -1412,7 +1412,7 @@ test "trust decides which hooks run" {
 
     var trusted_only = (try runtime.dispatch(alloc, event, true, null)).?;
     defer trusted_only.deinit(alloc);
-    try std.testing.expectEqual(hooks.Decision.deny, trusted_only.decision);
+    try std.testing.expectEqual(hooks.answer.Decision.deny, trusted_only.decision);
     try std.testing.expectEqualStrings("no", trusted_only.reason.?);
     try std.testing.expectEqual(@as(usize, 1), trusted_only.ran);
     // The project file came after the trust step, so its hook waits: a run that needs trust skips it.
@@ -1455,7 +1455,7 @@ test "a hook whose file changed after the load does not start, and a run that ne
     defer second.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), second.ran);
     try std.testing.expectEqual(@as(usize, 1), second.changed);
-    try std.testing.expectEqual(hooks.Decision.deny, second.decision);
+    try std.testing.expectEqual(hooks.answer.Decision.deny, second.decision);
     try std.testing.expectEqualStrings("hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.", second.reason.?);
     try std.testing.expectEqual(hooks.answer.NoticeKind.changed, second.notices[0].kind);
     const after = try readRunLog(alloc, marks);
@@ -1492,7 +1492,7 @@ test "a hook whose folder lost its trust after the load waits: it does not start
         defer outcome.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 0), outcome.ran);
         try std.testing.expectEqual(@as(usize, 0), outcome.changed);
-        try std.testing.expectEqual(hooks.Decision.proceed, outcome.decision);
+        try std.testing.expectEqual(hooks.answer.Decision.proceed, outcome.decision);
     }
 }
 
@@ -1523,7 +1523,7 @@ test "a hook from a snapshot older than the file does not start, even after the 
     var stale = (try runtime.dispatch(alloc, event, true, null)).?;
     defer stale.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), stale.ran);
-    try std.testing.expectEqual(hooks.Decision.deny, stale.decision);
+    try std.testing.expectEqual(hooks.answer.Decision.deny, stale.decision);
     try std.testing.expectError(error.FileNotFound, readRunLog(alloc, marks));
 
     // The next refresh loads the approved hooks, and they run.
@@ -1568,7 +1568,7 @@ test "a hook run writes one log line" {
     const fields = [_]hooks.Field{.{ .key = "tool_name", .value = .{ .string = "shell" } }};
     var outcome = (try runtime.dispatch(alloc, testEvent(fixture.workspace, &fields), false, null)).?;
     defer outcome.deinit(alloc);
-    try std.testing.expectEqual(hooks.Decision.deny, outcome.decision);
+    try std.testing.expectEqual(hooks.answer.Decision.deny, outcome.decision);
 
     const path = try logPath(alloc, fixture.home);
     defer alloc.free(path);

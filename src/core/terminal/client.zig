@@ -62,11 +62,14 @@ const OwnedResponse = struct {
     value: contracts.OwnedResult,
 };
 
+pub const PartialWrite = native_session.PartialWrite;
+
 pub const Completion = struct {
     kind: CompletionKind,
     correlation_id: ?contracts.CorrelationId = null,
     /// Present only for `.response`, and owned by the completion.
     response: ?OwnedResponse = null,
+    partial_write: PartialWrite = .{},
 
     pub fn deinit(self: *Completion) void {
         if (self.response) |*response| response.value.deinit(response.alloc);
@@ -424,15 +427,6 @@ pub const Runtime = struct {
             return true;
         }
         return false;
-    }
-
-    pub fn takeCompletion(self: *Runtime) ?Completion {
-        const zio = io_mod.getIo();
-        self.mutex.lockUncancelable(zio);
-        defer self.mutex.unlock(zio);
-        const completion = self.completions.take() orelse return null;
-        self.consumeCompletionLocked(completion);
-        return completion;
     }
 
     pub fn takeCompletionFor(
@@ -844,7 +838,8 @@ const RequestWorker = struct {
         var request = self.intent.request.value;
         operation.attachProcessOwner(&request, backend.process_owner);
         if (request == .start) ensureFileDescriptorBudget();
-        var result = execute(alloc, backend, request, &self.cancelled) catch |err| {
+        var partial_write: PartialWrite = .{};
+        var result = execute(alloc, backend, request, &self.cancelled, &partial_write) catch |err| {
             debug_trace.logf(
                 "terminal_client",
                 "request failed correlation={d} action={s} err={s}",
@@ -856,12 +851,13 @@ const RequestWorker = struct {
             closeCancelledStart(alloc, backend, request, result.view());
             result.deinit(alloc);
             persistCancellation(backend, request);
-            return .{ .kind = .cancelled, .correlation_id = correlation_id };
+            return .{ .kind = .cancelled, .correlation_id = correlation_id, .partial_write = partial_write };
         }
         return .{
             .kind = .response,
             .correlation_id = correlation_id,
             .response = .{ .alloc = alloc, .value = result },
+            .partial_write = partial_write,
         };
     }
 };
@@ -871,8 +867,9 @@ fn execute(
     backend: *Backend,
     request: contracts.ActionRequest,
     cancelled: *const std.atomic.Value(bool),
+    partial_write: *PartialWrite,
 ) !contracts.OwnedResult {
-    return operation.execute(&backend.registry, request, cancelled) catch |err| switch (err) {
+    return operation.execute(&backend.registry, request, cancelled, partial_write) catch |err| switch (err) {
         error.MissingTerminalAuthority,
         error.InvalidAuthorityClaim,
         error.InvalidAuthorityGeneration,
@@ -922,7 +919,8 @@ fn closeCancelledStart(
     operation.attachProcessOwner(&close_request, backend.process_owner);
     // The start's own flag is set, so the close gets a fresh one.
     const not_cancelled: std.atomic.Value(bool) = .init(false);
-    var closed = execute(alloc, backend, close_request, &not_cancelled) catch |err| {
+    var ignored: PartialWrite = .{};
+    var closed = execute(alloc, backend, close_request, &not_cancelled, &ignored) catch |err| {
         debug_trace.logf(
             "terminal_client",
             "cancelled start close failed session={s} err={s}",
@@ -1190,7 +1188,7 @@ test "runtime correlation stays reserved until its completion is taken" {
         .correlation_id = correlation_id,
     });
     try std.testing.expect(runtime.live_correlations.contains(correlation_id));
-    var completion = runtime.takeCompletion().?;
+    var completion = runtime.takeCompletionFor(correlation_id).?;
     completion.deinit();
     try std.testing.expect(!runtime.live_correlations.contains(correlation_id));
     try admitTestIntent(&runtime, 23);
@@ -1207,7 +1205,7 @@ test "runtime queued cancellation releases only the target correlation" {
     try std.testing.expect(runtime.live_correlations.contains(.{ .value = 1 }));
     try std.testing.expect(runtime.live_correlations.contains(.{ .value = 2 }));
     try std.testing.expect(runtime.live_correlations.contains(.{ .value = 3 }));
-    var completion = runtime.takeCompletion().?;
+    var completion = runtime.takeCompletionFor(.{ .value = 2 }).?;
     try std.testing.expectEqual(CompletionKind.cancelled, completion.kind);
     try std.testing.expectEqual(
         @as(u64, 2),
@@ -1495,21 +1493,35 @@ const LiveTerminalFixture = struct {
         session_id: []const u8,
         pattern: []const u8,
     ) !void {
-        var waited = try fixture.run(.{ .wait = .{
-            .session_id = session_id,
-            .return_when = .{ .match = pattern },
-            .safety_ceiling_ms = 15_000,
-            .authority = fixture.claim(),
-        } });
-        defer waited.deinit(std.testing.allocator);
-        const outcome = switch (waited.view()) {
-            .success => |success| switch (success) {
-                .wait => |value| value.outcome,
-                else => return error.TestUnexpectedResult,
-            },
-            .failure => return error.TestUnexpectedResult,
-        };
-        if (outcome != .condition_met) return error.TestUnexpectedResult;
+        const alloc = std.testing.allocator;
+        const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
+        const deadline_ms = io_mod.awakeMilliTimestamp() + 15_000;
+        var cursor: contracts.RawCursor = .{ .segment = 1, .offset = 0 };
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(alloc);
+        while (true) {
+            const seq = store.output_seq_for_test();
+            var read = try fixture.run(.{ .read = .{
+                .session_id = session_id,
+                .cursor = cursor,
+                .authority = fixture.claim(),
+            } });
+            defer read.deinit(alloc);
+            const page = switch (read.view()) {
+                .success => |success| switch (success) {
+                    .read => |value| value,
+                    else => return error.TestUnexpectedResult,
+                },
+                .failure => return error.TestUnexpectedResult,
+            };
+            if (page.output.len != 0) try seen.appendSlice(alloc, page.output);
+            if (page.raw_range) |range| cursor = range.end;
+            if (std.mem.find(u8, seen.items, pattern) != null) return;
+            if (page.output.len == 0 and page.session.lifecycle != .starting and page.session.lifecycle != .running) {
+                return error.TestUnexpectedResult;
+            }
+            try store.wait_output_change_for_test(seq, deadline_ms);
+        }
     }
 
     fn write(
@@ -1943,7 +1955,7 @@ fn expectTraceHas(alloc: Allocator, tmp: std.testing.TmpDir, name: []const u8, l
 fn finishAndTakeCancelled(runtime: *Runtime, worker: *RequestWorker) !void {
     const correlation_id = worker.intent.correlation_id;
     runtime.finishActive(worker, .{ .kind = .cancelled, .correlation_id = correlation_id });
-    var completion = runtime.takeCompletion().?;
+    var completion = runtime.takeCompletionFor(correlation_id).?;
     defer completion.deinit();
     try std.testing.expectEqual(CompletionKind.cancelled, completion.kind);
 }
@@ -1953,11 +1965,12 @@ fn finishAndTakeCancelled(runtime: *Runtime, worker: *RequestWorker) !void {
 fn finishEveryActive(runtime: *Runtime) void {
     for (runtime.active) |entry| {
         const worker = entry orelse continue;
-        runtime.finishActive(worker, .{ .kind = .cancelled, .correlation_id = worker.intent.correlation_id });
-    }
-    while (runtime.takeCompletion()) |completion| {
-        var done = completion;
-        done.deinit();
+        const correlation_id = worker.intent.correlation_id;
+        runtime.finishActive(worker, .{ .kind = .cancelled, .correlation_id = correlation_id });
+        if (runtime.takeCompletionFor(correlation_id)) |completion| {
+            var done = completion;
+            done.deinit();
+        }
     }
 }
 
@@ -1978,7 +1991,7 @@ test "a request whose worker allocation fails ends disconnected, and the next re
     const spare = failing.allocator().create(RequestWorker) catch null;
     try std.testing.expectEqual(Taken{ .unstarted = {} }, takeAndRegister(&runtime, spare));
 
-    var dropped = runtime.takeCompletion().?;
+    var dropped = runtime.takeCompletionFor(.{ .value = 31 }).?;
     defer dropped.deinit();
     try std.testing.expectEqual(CompletionKind.disconnected, dropped.kind);
     try std.testing.expectEqual(@as(u64, 31), dropped.correlation_id.?.value);
@@ -2160,6 +2173,42 @@ test "zsh terminal commands keep words that start with = literal" {
     };
     try std.testing.expect(std.mem.find(u8, output, "======") != null);
     try std.testing.expect(std.mem.find(u8, output, "same") != null);
+    try std.testing.expect(std.mem.find(u8, output, "after") != null);
+}
+
+test "zsh terminal commands keep unmatched globs literal" {
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
+        return error.SkipZigTest;
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    const session_id = try fixture.startInShell(
+        "/bin/zsh",
+        "echo before; echo *.nope https://example.com?a=1; echo after",
+    );
+    defer alloc.free(session_id);
+    try std.testing.expectEqual(
+        contracts.ReturnOutcome{ .exited = 0 },
+        try fixture.waitForExit(session_id),
+    );
+
+    var read = try fixture.run(.{ .read = .{
+        .session_id = session_id,
+        .cursor = .{ .segment = 1, .offset = 0 },
+        .authority = fixture.claim(),
+    } });
+    defer read.deinit(alloc);
+    const output = switch (read.view()) {
+        .success => |success| switch (success) {
+            .read => |value| value.output,
+            else => return error.TestUnexpectedResult,
+        },
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.find(u8, output, "*.nope") != null);
+    try std.testing.expect(std.mem.find(u8, output, "https://example.com?a=1") != null);
     try std.testing.expect(std.mem.find(u8, output, "after") != null);
 }
 
@@ -3144,7 +3193,7 @@ const TerminalAtExit = enum { open, closed };
 /// The terminal's command leaves a process in its session and ends by itself
 /// before fx exits, so the exit close finds the terminal ended and hangs
 /// nothing up. The host kept the launcher for that process, and the close
-/// must still end it and collect the launcher (`RULES.md` R3.9;
+/// must still end it and collect the launcher (`RULES.md` D7;
 /// `tests/tla/terminal/TerminalLifecycle.tla` NoHolderAfterCleanExit).
 fn expectExitEndsWhatAnEndedTerminalLeft(left: LeftProcess, at_exit: TerminalAtExit) !void {
     var fixture: LiveTerminalFixture = undefined;

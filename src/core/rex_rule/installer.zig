@@ -3,10 +3,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const apply = @import("apply.zig");
 const gate = @import("gate.zig");
+const plan = @import("plan.zig");
 const rex_cli = @import("rex_cli.zig");
 
 pub const StartArgs = struct {
@@ -20,6 +23,7 @@ pub const StartArgs = struct {
 };
 
 const trace_scope = "rex_rule";
+pub const max_notice_bytes = 8192;
 
 pub const Installer = struct {
     started: bool = false,
@@ -68,6 +72,27 @@ pub const Installer = struct {
         return outcome;
     }
 
+    /// What to tell the person about `outcome`, or null for nothing. The text can
+    /// live in `out`, which holds `max_notice_bytes`.
+    pub fn notice(self: *const Installer, outcome: apply.Outcome, out: []u8) ?[]const u8 {
+        const cause = switch (outcome) {
+            .added => return "fx added its Rex resume rule",
+            .blocked_read_only => "Rex's init.lua is read-only",
+            .blocked_link => "fx cannot edit Rex's init.lua, because it or its folder is a link that fx cannot follow",
+            .none, .verified, .removed, .skipped, .rolled_back => return null,
+        };
+        const job = self.job orelse return null;
+        var rule_buffer: [max_notice_bytes / 2]u8 = undefined;
+        const rule = plan.manualRule(&rule_buffer, job.sessions_dir) orelse {
+            debug_trace.logf(trace_scope, "notice dropped reason=rule_too_long", .{});
+            return null;
+        };
+        return fmt_rt.bufPrint(out, "{s}. To bring chats back after a Rex restart, add this line to init.lua: {s}", .{ cause, rule }) catch {
+            debug_trace.logf(trace_scope, "notice dropped reason=too_long", .{});
+            return null;
+        };
+    }
+
     /// Cancels the attempt, kills a running `rex` child, and waits for the task to end. Fast.
     pub fn stopForProcessExit(self: *Installer) void {
         if (comptime builtin.single_threaded) return;
@@ -95,6 +120,7 @@ const Job = struct {
     arena: std.heap.ArenaAllocator,
     env: gate.EnvPass,
     workspace_root: []const u8,
+    home: ?[]const u8,
     state_dir: []const u8,
     sessions_dir: []const u8,
     exe_path: ?[]const u8,
@@ -102,6 +128,7 @@ const Job = struct {
     pid: u32,
     cancel: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
+    finished_event: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
     outcome: apply.Outcome = .none,
 
     /// Null when the environment check fails. No task runs then.
@@ -112,6 +139,7 @@ const Job = struct {
             .arena = std.heap.ArenaAllocator.init(alloc),
             .env = undefined,
             .workspace_root = undefined,
+            .home = null,
             .state_dir = undefined,
             .sessions_dir = undefined,
             .exe_path = null,
@@ -126,6 +154,7 @@ const Job = struct {
             return null;
         };
         job.workspace_root = try a.dupe(u8, args.workspace_root);
+        job.home = if (args.env.home) |home| try a.dupe(u8, home) else null;
         job.state_dir = try a.dupe(u8, args.state_dir);
         job.sessions_dir = try a.dupe(u8, args.sessions_dir);
         job.exe_path = if (args.exe_path) |exe| try a.dupe(u8, exe) else null;
@@ -141,10 +170,11 @@ const Job = struct {
     fn run(job: *Job) void {
         job.outcome = job.attempt();
         job.finished.store(true, .release);
+        if (builtin.is_test) job.finished_event.set(io_mod.getIo());
     }
 
     fn attempt(job: *Job) apply.Outcome {
-        const rex_path = gate.rexPath(job.arena.allocator(), job.env.rex_bin_dir, job.workspace_root) orelse return .none;
+        const rex_path = gate.rexPath(job.arena.allocator(), job.env.rex_bin_dir, job.workspace_root, job.home) orelse return .none;
         var cli: rex_cli.Cli = .{
             .rex_path = rex_path,
             .block = job.env.block,
@@ -161,8 +191,6 @@ const Job = struct {
 
 const testing = std.testing;
 const test_pid: u32 = 4242;
-const wait_deadline_ms: i64 = 5000;
-const poll_step_ms: u64 = 20;
 
 /// The start args for a passing environment, with every path under `root`.
 fn passingArgs(a: std.mem.Allocator, root: []const u8) !StartArgs {
@@ -185,13 +213,10 @@ fn passingArgs(a: std.mem.Allocator, root: []const u8) !StartArgs {
 }
 
 fn waitOutcome(installer: *Installer) !apply.Outcome {
-    const started = io_mod.awakeMilliTimestamp();
-    while (true) {
-        if (installer.takeOutcome()) |outcome| return outcome;
-        if (io_mod.awakeMilliTimestamp() - started > wait_deadline_ms) return error.InstallerTimedOut;
-        // The outcome is an atomic with no event to block on, so the test polls it under a deadline.
-        io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
-    }
+    if (installer.takeOutcome()) |outcome| return outcome;
+    const job = installer.job orelse return error.InstallerTimedOut;
+    if (!testing_event.setInTime(&job.finished_event)) return error.InstallerTimedOut;
+    return installer.takeOutcome() orelse error.InstallerTimedOut;
 }
 
 test "rex resume installer with a failed environment check starts no thread and reports none" {

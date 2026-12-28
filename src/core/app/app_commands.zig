@@ -2,7 +2,6 @@ const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const composer_menu = @import("composer_menu.zig");
 const composer_clipboard = @import("composer_clipboard.zig");
@@ -153,7 +152,7 @@ fn format_trace_notice(
 /// The transcript line that names a saved trace's file, or the folder it could not be written in, its cause, and
 /// the fix; null when the trace was copied. The person may need these after the status line's note has gone, so
 /// the transcript keeps them. The path comes from `TMPDIR` or `HOME`, outside text, so it is drawn terminal-safe
-/// (R4.6). The caller owns the returned bytes.
+/// (RULES S8). The caller owns the returned bytes.
 fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
     return switch (disposition) {
         .copy_failed, .saved => |path| try alloc.print("Trace saved at {f}.", .{text_utils.terminalSafe(path)}),
@@ -449,7 +448,7 @@ pub fn Handlers(comptime App: type) type {
             try command_router.route(app.slashRegistry(), &handlers, cmd);
         }
 
-        pub fn commandHandlers(app: *App) command_router.CommandHandlers {
+        fn commandHandlers(app: *App) command_router.CommandHandlers {
             return .{
                 .ctx = @ptrCast(app),
                 .quit = commandQuit,
@@ -479,7 +478,6 @@ pub fn Handlers(comptime App: type) type {
                 .handle_mcp = commandHandleMcp,
                 .handle_hook = if (comptime experiment_build.included) commandHandleHook else commandUnknown,
                 .trust = commandTrustFolder,
-                .handle_mods = if (comptime experiment_build.included) commandHandleMods else commandUnknown,
                 .handle_skills = commandHandleSkills,
                 .copy_last = commandCopyLast,
                 .submit_feedback = commandSubmitFeedback,
@@ -503,7 +501,7 @@ pub fn Handlers(comptime App: type) type {
             };
         }
 
-        /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
+        /// Applies or shows a finished hook check (RULES H3). Each kind finishes where its change is applied. The tick calls it,
         /// after the `/hook` job.
         pub fn collectHookGateFacts(app: *App) !void {
             if (comptime !experiment_build.included or !@hasField(App, "hook_gate")) return;
@@ -560,28 +558,6 @@ pub fn Handlers(comptime App: type) type {
             app.refreshMcpHostViews();
         }
 
-        pub fn collectModFacts(app: *App) !void {
-            if (comptime !experiment_build.included or !@hasDecl(App, "takeModNotices")) return;
-            const notices = app.takeModNotices();
-            defer {
-                for (notices) |n| std.heap.c_allocator.free(n.text);
-                std.heap.c_allocator.free(notices);
-            }
-            for (notices) |n| try app.writeDomainNotice(.{ .topic = "mods", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
-            if (comptime @hasDecl(App, "takeModSkillsRefresh") and @hasDecl(App, "requestSkillsRefresh")) {
-                if (app.takeModSkillsRefresh()) {
-                    _ = app.requestSkillsRefresh() catch |err| {
-                        debug_trace.logf("mods", "skills_refresh_failed err={s}", .{@errorName(err)});
-                    };
-                }
-            }
-            if (comptime @hasDecl(App, "takeModMcpReload") and @hasDecl(App, "requestMcpHostReload")) {
-                if (app.takeModMcpReload()) {
-                    app.requestMcpHostReload();
-                }
-            }
-        }
-
         pub fn collectShellSnapshotFacts(app: *App) !void {
             var buffer: [shell_snapshot.max_notice_bytes]u8 = undefined;
             const notice = shell_snapshot.processOwner().takeUiNotice(&buffer) orelse return;
@@ -632,7 +608,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// Takes the trace's snapshot here, with reads that never wait, and
         /// starts the job that runs git and `ps`, writes the file, and copies
-        /// it, off the terminal's thread (app_trace_job_runtime.zig, R2.1).
+        /// it, off the terminal's thread (app_trace_job_runtime.zig, RULES H3).
         /// The tick shows its result (`collectTraceFacts`).
         fn handleTraceReport(app: *App) !void {
             if (comptime !@hasField(App, "trace_job")) return;
@@ -653,7 +629,7 @@ pub fn Handlers(comptime App: type) type {
                 try write_trace_notice(app, .@"error", "Failed to build trace.");
                 return;
             };
-            if (comptime @hasField(App, "status_note")) app.status_note.clear();
+            try write_trace_notice(app, .neutral, app_trace_job_runtime.status_text);
             app.shell.render_requests.request(.footer);
         }
 
@@ -990,9 +966,16 @@ pub fn Handlers(comptime App: type) type {
                         return true;
                     };
                     debug_trace.logf("permission", "event=rule_management_prepare_done kind={s}", .{@tagName(prepared.key.kind)});
+                    const key = prepared.keyFor(decision);
+                    if (decision == .allow) {
+                        if (try overridingDenyNotice(arena_state.allocator(), snapshot, prepared, key)) |notice| {
+                            try writePermissionManagementNotice(app, .warning, notice);
+                            return true;
+                        }
+                    }
                     const existing = session_permission_state.ruleForKey(
                         snapshot,
-                        prepared.key,
+                        key,
                     );
                     try agent.approval_prompt.syncRuleManagement(
                         app.alloc,
@@ -1011,7 +994,7 @@ pub fn Handlers(comptime App: type) type {
                             .confirmation_only = true,
                         },
                         .{ .set = .{
-                            .key = prepared.key,
+                            .key = key,
                             .display_identity = prepared.display_identity,
                             .decision = decision,
                             .expected_generation = if (existing) |rule|
@@ -1099,6 +1082,45 @@ pub fn Handlers(comptime App: type) type {
                 .tone = .@"error",
                 .body = "usage: /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>",
             }, true);
+        }
+
+        /// Why fx refuses to remember an allow for `prepared`, or null: a saved
+        /// deny under another key it is checked under (`deny_keys`), such as
+        /// a deny remembered for every shell, refuses it first, so the allow
+        /// would never apply, and would apply with no new question once the
+        /// deny is revoked. A deny under the allow's own `key` is replaced as
+        /// any rule under that key is, after its own confirmation.
+        fn overridingDenyNotice(
+            arena: std.mem.Allocator,
+            snapshot: session_permission_state.State,
+            prepared: anytype,
+            key: session_permission_state.RuleKey,
+        ) !?[]const u8 {
+            var ids: std.ArrayList(u64) = .empty;
+            for (prepared.deny_keys) |deny_key| {
+                if (deny_key.eql(key)) continue;
+                const rule = session_permission_state.ruleForKey(snapshot, deny_key) orelse continue;
+                if (rule.decision != .deny) continue;
+                if (std.mem.findScalar(u64, ids.items, rule.id.value) != null) continue;
+                try ids.append(arena, rule.id.value);
+            }
+            if (ids.items.len == 0) return null;
+            var text: std.Io.Writer.Allocating = .init(arena);
+            const out = &text.writer;
+            try out.writeAll("fx did not save this allow. Saved ");
+            try out.writeAll(if (ids.items.len == 1) "rule " else "rules ");
+            for (ids.items, 0..) |id, index| {
+                if (index > 0) try out.writeAll(" and ");
+                try out.print("{d}", .{id});
+            }
+            try out.writeAll(if (ids.items.len == 1) " denies" else " deny");
+            try out.writeAll(" this action, and a saved deny wins over a saved allow. To allow it, run ");
+            for (ids.items, 0..) |id, index| {
+                if (index > 0) try out.writeAll(" and ");
+                try out.print("/permissions revoke {d}", .{id});
+            }
+            try out.writeAll(", then remember the allow again.");
+            return text.written();
         }
 
         fn writePermissionManagementNotice(
@@ -1424,20 +1446,6 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        fn commandHandleMods(ctx: *anyopaque, rest: []const u8) !void {
-            if (comptime !@hasDecl(App, "runModVerbs")) return;
-            const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime !runtime_profile.allows(App, .mods)) {
-                try app.writeDomainNotice(.{
-                    .topic = "mods",
-                    .tone = .warning,
-                    .body = "Mods are unavailable in this host because filesystem access is not provided.",
-                }, true);
-                return;
-            }
-            return app.runModVerbs(rest);
-        }
-
         noinline fn commandHandleSkills(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .skills)) {
@@ -1452,7 +1460,7 @@ pub fn Handlers(comptime App: type) type {
             const command = provider.parseCommand(rest);
 
             // An install that may clone runs as a job, so the composer stays
-            // live while it runs (R2.1).
+            // live while it runs (RULES H3).
             if (comptime @hasField(App, "skills_install_job")) switch (command) {
                 .install => |install| if (provider.install_fn) |install_fn| {
                     return startSkillsInstall(app, agents.screenAgentOf(app), install_fn, install);
@@ -1624,7 +1632,7 @@ pub fn Handlers(comptime App: type) type {
         fn skillInfoForProvider(skill: skill_runtime.Skill) skill_commands.SkillInfo {
             return .{
                 .path = skill.path,
-                .source_label = skill.mod_label orelse skill_runtime.skillSourceLabel(skill.source),
+                .source_label = skill_runtime.skillSourceLabel(skill.source),
                 .managed_install = skill_runtime.isManagedInstallSkill(skill),
             };
         }
@@ -1637,14 +1645,16 @@ pub fn Handlers(comptime App: type) type {
             try skill_runtime.writeDiagnosticSummary(app.alloc, &out.writer, app.skills.diagnostics);
             const body = try out.toOwnedSlice();
             defer app.alloc.free(body);
-            if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
-                _ = try agent.session.claimContextNotice(app.alloc, body);
-            }
+            const claimed = if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice"))
+                try agent.session.claimContextNotice(app.alloc, body)
+            else
+                true;
+            const inline_notice = claimed and skill_runtime.hasUnreadableDiagnostic(app.skills.diagnostics);
             try app.writeDomainNotice(.{
                 .topic = "skills",
                 .tone = .warning,
                 .body = body,
-                .visibility = .full_only,
+                .visibility = if (inline_notice) .compact_and_full else .full_only,
             }, true);
         }
 
@@ -1873,7 +1883,7 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Closes what the footer shows for `agent` before it leaves the
-        /// screen, the one list of what an agent switch closes (R1.8): every
+        /// screen, the one list of what an agent switch closes (RULES A4): every
         /// menu that holds its composer but the agent list, so each gives the
         /// draft it set aside back to `agent`
         /// (`composer_menu.agent_switch_keeps`), and the panels, which showed
@@ -2369,7 +2379,7 @@ test "workspace mutation admission rejects queue-zero processing gap" {
         .history = try alloc.alloc(types.HistoryTurn, 0),
         .grants = try alloc.alloc(types.PermissionGrant, 0),
     });
-    const active = (try app.agent().worker.waitAndTakeNextPrompt(alloc)).?;
+    const active = (try app.agent().worker.waitAndTakeNextWork(alloc)).?.prompt;
     defer worker_runtime.freeQueuedPrompt(alloc, active);
 
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
@@ -2422,7 +2432,7 @@ test "workspace list refresh waits for an idle turn" {
         .history = try alloc.alloc(types.HistoryTurn, 0),
         .grants = try alloc.alloc(types.PermissionGrant, 0),
     });
-    const queued = (try app.agent().worker.waitAndTakeNextPrompt(alloc)).?;
+    const queued = (try app.agent().worker.waitAndTakeNextWork(alloc)).?.prompt;
     defer worker_runtime.freeQueuedPrompt(alloc, queued);
 
     try refreshWorkspaceAvailabilityForList(&app);
@@ -2871,7 +2881,7 @@ fn namedThemeLoads(app: anytype, name: []const u8) !bool {
         try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
         try body.writer.writeAll(" · fix the file, or pick another with /theme");
     } else {
-        try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(name)});
+        try body.writer.print("No theme named {f}; choose ", .{text_utils.terminalSafe(name)});
         try themes.writeChoices(&body.writer, list);
     }
     try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
@@ -3014,7 +3024,7 @@ fn persistUserPreferencesSilently(
 }
 
 /// The notice for a level `model` does not offer. A catalog's model id is
-/// outside text, so its escapes show as text (R4.6). Caller owns the result.
+/// outside text, so its escapes show as text (RULES S8). Caller owns the result.
 fn effortUnavailableText(alloc: std.mem.Allocator, effort: types.ReasoningEffort, model: []const u8) ![]u8 {
     return alloc.print("{s} is not available for {f}", .{ effort.displayLabel(), text_utils.terminalSafe(model) });
 }
@@ -3109,6 +3119,7 @@ fn applyCollapseToolCallsNow(app: anytype, enabled: bool) !void {
     const runtime_changed = enabled != app.shell.collapse_tool_calls;
     if (runtime_changed) {
         app.shell.collapse_tool_calls = enabled;
+        if (comptime @hasDecl(@TypeOf(app.shell), "refreshCollapsedRunningStage")) app.shell.refreshCollapsedRunningStage();
         app.shell.markTranscriptStructureDirty();
         app.shell.render_requests.request(.transcript);
     }
@@ -3157,7 +3168,7 @@ fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
     }
 }
 
-/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
+/// Applies or shows a finished ConfigChange check for a setting (RULES H3). The setting applies only when the change still
 /// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
 /// effort, once allowed, changes its model too.
 fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
@@ -3457,7 +3468,9 @@ const ClipboardCommandFakeApp = struct {
 };
 
 const SkillsInstallReplayApp = struct {
-    main_agent: struct {} = .{},
+    main_agent: struct {
+        session: @FieldType(agents.Agent, "session") = @FieldType(agents.Agent, "session").init(0),
+    } = .{},
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
     skills: skill_runtime.Runtime = .{},
@@ -3471,6 +3484,7 @@ const SkillsInstallReplayApp = struct {
     }
 
     fn deinit(self: *SkillsInstallReplayApp) void {
+        self.main_agent.session.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
     }
@@ -3967,6 +3981,7 @@ test "copy command reports missing replies and host failures" {
 }
 
 test "skills install groups command notice fragments for entry replay" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4002,7 +4017,7 @@ test "skills install groups command notice fragments for entry replay" {
         app.shell.notebook.entries.items[1].semantic_notice.body,
     );
 
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.startsWith(u8, rendered, "» skills: Installing from "));
     try std.testing.expect(std.mem.find(u8, rendered, "\n\n» skills: Installed: root-skill") != null);
@@ -4034,7 +4049,7 @@ test "skills install: the input loop never waits for a held clone, and the tick 
     try std.testing.expect(waitFor(&app.skills_install_job.job.?.done, 5_000));
     try app.tick();
     try std.testing.expect(app.shows("Installed: held/pack"));
-    try std.testing.expect(!app.skills_install_job.running());
+    try std.testing.expect(app.skills_install_job.job == null);
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
 }
 
@@ -4059,7 +4074,7 @@ test "skills install: a newer install drops the older result, and an interrupt s
     try app.tick();
     try std.testing.expect(app.skills_install_job.retired == null);
     try std.testing.expect(!app.shows("Stopped installing from old/pack."));
-    try std.testing.expect(app.skills_install_job.running());
+    try std.testing.expect(app.skills_install_job.job != null);
 
     // Esc twice stops the newer clone, and the tick says so.
     try std.testing.expect(app.skills_install_job.cancelable());
@@ -4092,6 +4107,7 @@ test "help command opens the catalog without writing transcript output" {
 }
 
 test "skills list opens menu without transcript inventory" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
         .{
@@ -4118,12 +4134,13 @@ test "skills list opens menu without transcript inventory" {
     try std.testing.expectEqual(@as(usize, 0), app.skills.menu.selected_index);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "Visible skills (") == null);
 }
 
 test "skills list keeps a bounded discovery warning in the full transcript only" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
         .path = "/tmp/hostile\npath/body-sentinel",
@@ -4149,9 +4166,71 @@ test "skills list keeps a bounded discovery warning in the full transcript only"
     try std.testing.expect(std.mem.find(u8, notice.body, "skill discovery warning:") != null);
     try std.testing.expect(std.mem.find(u8, notice.body, "hostile&#x0a;path/body-sentinel") != null);
     try std.testing.expect(std.mem.find(u8, notice.body, "metadata is invalid (missing_name)") != null);
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "skill discovery warning:") == null);
+}
+
+test "skills list shows an unreadable root warning inline once per session and keeps repeats full-only" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+    const alloc = std.testing.allocator;
+    const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
+        .path = "/Users/example/.fx/skills",
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    }};
+    var app = SkillsInstallReplayApp{
+        .alloc = alloc,
+        .skills = .{ .diagnostics = @constCast(&skill_diagnostics) },
+    };
+    defer app.deinit();
+
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+
+    try std.testing.expectEqual(@as(usize, 3), app.write_count);
+    try std.testing.expectEqual(@as(usize, 3), app.shell.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.compact_and_full, app.shell.notebook.entries.items[0].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
+
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
+}
+
+test "skills list keeps an already-claimed unreadable root warning full-only after startup or refresh" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+    const alloc = std.testing.allocator;
+    const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
+        .path = "/Users/example/.fx/skills",
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    }};
+    var app = SkillsInstallReplayApp{
+        .alloc = alloc,
+        .skills = .{ .diagnostics = @constCast(&skill_diagnostics) },
+    };
+    defer app.deinit();
+
+    try app_bootstrap_runtime.Runtime(SkillsInstallReplayApp).writeSkillDiagnosticsNotice(&app, app.agent());
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+
+    try std.testing.expectEqual(@as(usize, 3), app.write_count);
+    try std.testing.expectEqual(@as(usize, 3), app.shell.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.compact_and_full, app.shell.notebook.entries.items[0].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
+
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
 }
 
 test "skills show focuses matching menu row without transcript body" {
@@ -4319,6 +4398,7 @@ test "an ambiguous /skills show that runs out of memory gives back the draft it 
 }
 
 test "skills remove prefers a managed match after a workspace duplicate" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4354,7 +4434,7 @@ test "skills remove prefers a managed match after a workspace duplicate" {
 
     try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "remove review");
 
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "Removed skill 'review'.") != null);
     try std.testing.expectEqual(@as(usize, 1), app.reload_count);
@@ -4366,6 +4446,7 @@ test "skills remove prefers a managed match after a workspace duplicate" {
 }
 
 test "skills show missing name keeps not found notice" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{.{
         .name = "managed",
@@ -4381,7 +4462,7 @@ test "skills show missing name keeps not found notice" {
     try std.testing.expectEqual(@as(usize, 1), app.reload_count);
     try std.testing.expectEqual(@as(usize, 1), app.write_count);
     try std.testing.expect(!app.skills.menu.active);
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "Skill 'missing' not found.") != null);
 }
@@ -4583,25 +4664,6 @@ test "trustFolder reloads host and writes neutral notice on success, and warning
         "This folder's .mcp.json has no servers to trust.",
         app.notice_body.items,
     );
-}
-
-test "trustRefusal blocks root, home parents, and profile folders, and requires a workspace server" {
-    const ws_only = [_]test_mcp_config.Server{testServer(.workspace, .waiting_for_approval)};
-    const profile_only = [_]test_mcp_config.Server{testServer(.profile, null)};
-    const home = "/Users/example";
-    const profile = "/Users/example/.fx";
-
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("///", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/", "/Users/example/", profile, &ws_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example", home, profile, &ws_only));
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/", home, profile, &ws_only));
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx/x", home, profile, &ws_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example2", home, profile, &ws_only));
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.no_servers, app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &profile_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &ws_only));
 }
 
 fn testServer(source: test_mcp_contract.ConfigSource, held: ?test_mcp_config.Held) test_mcp_config.Server {
@@ -4873,7 +4935,7 @@ test "/theme quotes the typed name, FX_THEME, and the saved theme as text" {
     try handleThemeCommand(&app, "");
 
     try std.testing.expect(text_utils.isTerminalSafeText(app.notices.items));
-    try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named \\x1b[31mtyped") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "No theme named \\x1b[31mtyped") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "FX_THEME=\\x1b[31mINJECTED_ENV") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "\\x1b[2Jsaved does not load, so fx uses its own colors · choose") != null);
 }
@@ -4928,32 +4990,4 @@ test "/theme says fx shows its own colors while the active name does not load" {
     try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/half.json is not valid JSON, so fx uses its own colors · fix the file") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "nope does not load, so fx uses its own colors · choose") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "fx keeps nope") == null);
-}
-
-test "/theme accepts a theme from an enabled mod" {
-    if (comptime build_options.libfx) return error.SkipZigTest;
-    const mods = @import("../mods/mods.zig");
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-    try tmp.dir.createDirPath(io, "src-ocean/themes");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/mod.json", .data = "{\"name\":\"oceanpack\",\"version\":\"1.0.0\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/themes/modocean.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#202020\"}}" });
-    const mods_dir = try profile_paths.modsDir(arena, home);
-    try std.testing.expect((try mods.add(arena, mods_dir, "oceanpack", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-ocean"))) == .ok);
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", home);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-    defer shared_theme.setSource(null, .none);
-    var app = ThemeCommandTestApp{ .alloc = alloc };
-    defer app.deinit();
-    try handleThemeCommand(&app, "modocean");
-    try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named") == null);
 }

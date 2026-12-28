@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const pathing = @import("../workspace/pathing.zig");
 
 pub const Env = struct {
     rex_bin_dir: ?[]const u8, // REX_BIN_DIR
@@ -79,20 +80,20 @@ fn envAllowsChecked(alloc: std.mem.Allocator, env: Env) !?EnvPass {
 }
 
 /// The file checks on `<rex_bin_dir>/rex`: a regular file with an execute bit,
-/// no group or other write bit, owned by fx's user or root, and outside
-/// `workspace_root`. Returns its real path, owned by the caller (allocated with
-/// `alloc`). Null when any check fails.
-pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) ?[]const u8 {
-    return rexPathChecked(alloc, rex_bin_dir, workspace_root) catch |err| {
+/// no group or other write bit, owned by fx's user or root, and outside the
+/// project at `workspace_root` (`pathing.insideProject`). Returns its real path,
+/// owned by the caller (allocated with `alloc`). Null when any check fails.
+pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8, home: ?[]const u8) ?[]const u8 {
+    return rexPathChecked(alloc, rex_bin_dir, workspace_root, home) catch |err| {
         refuse(@errorName(err));
         return null;
     };
 }
 
-fn rexPathChecked(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) !?[]const u8 {
+fn rexPathChecked(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8, home: ?[]const u8) !?[]const u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    const real = (try checkedRexPath(scratch.allocator(), rex_bin_dir, workspace_root, std.c.getuid())) orelse return null;
+    const real = (try checkedRexPath(scratch.allocator(), rex_bin_dir, workspace_root, home, std.c.getuid())) orelse return null;
     return try alloc.dupe(u8, real);
 }
 
@@ -135,7 +136,7 @@ fn configDirAlloc(alloc: std.mem.Allocator, env: Env) !?[]const u8 {
 }
 
 /// Checks the rex file and returns its real path, which lives in `a`.
-fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []const u8, uid: std.c.uid_t) !?[]const u8 {
+fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []const u8, home: ?[]const u8, uid: std.c.uid_t) !?[]const u8 {
     const rex = try std.Io.Dir.path.join(a, &.{ bin_dir, rex_name });
     const stat = (try statNoFollow(a, rex)) orelse {
         refuse("rex missing");
@@ -172,7 +173,8 @@ fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []c
             return null;
         },
     };
-    if (isInside(real_rex, workspace_real)) {
+    const home_real = try io_mod.realHomeAlloc(a, home);
+    if (pathing.insideProject(workspace_real, home_real, real_rex)) {
         refuse("rex inside workspace root");
         return null;
     }
@@ -185,7 +187,7 @@ const PathStat = struct {
 };
 
 /// Stats `path` itself: a symlink in the last part is not followed. Null when the stat fails.
-fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
+pub fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
     const path_z = try a.dupeSentinel(u8, path, 0);
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;
@@ -197,13 +199,6 @@ fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
         if (std.c.fstatat(std.c.AT.FDCWD, path_z.ptr, &buf, std.c.AT.SYMLINK_NOFOLLOW) != 0) return null;
         return .{ .mode = buf.mode, .uid = buf.uid };
     }
-}
-
-/// True when `path` is `root` or lies below it. `/a/bc` is not inside `/a/b`.
-fn isInside(path: []const u8, root: []const u8) bool {
-    const base = std.mem.trimEnd(u8, root, "/");
-    if (!std.mem.startsWith(u8, path, base)) return false;
-    return path.len == base.len or path[base.len] == '/';
 }
 
 const testing = std.testing;
@@ -345,7 +340,7 @@ test "rex resume gate file check accepts a plain executable rex and returns its 
     try layout.writeRex(0o755);
     try layout.tmp.dir.createDirPath(io_mod.getIo(), "workspace");
 
-    const path = rexPath(testing.allocator, try layout.join("bin"), try layout.join("workspace")) orelse return error.TestUnexpectedNull;
+    const path = rexPath(testing.allocator, try layout.join("bin"), try layout.join("workspace"), null) orelse return error.TestUnexpectedNull;
     defer testing.allocator.free(path);
     try testing.expectEqualStrings(try layout.join("bin/rex"), path);
 }
@@ -354,21 +349,21 @@ test "rex resume gate file check refuses a missing rex" {
     var layout = try Layout.create();
     defer layout.deinit();
     try layout.tmp.dir.createDirPath(io_mod.getIo(), "bin");
-    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), layout.root) == null);
+    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), layout.root, null) == null);
 }
 
 test "rex resume gate file check refuses a rex that is not executable" {
     var layout = try Layout.create();
     defer layout.deinit();
     try layout.writeRex(0o644);
-    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), layout.root) == null);
+    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), layout.root, null) == null);
 }
 
 test "rex resume gate file check refuses a rex that group or others can write" {
     var layout = try Layout.create();
     defer layout.deinit();
     try layout.writeRex(0o775);
-    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), layout.root) == null);
+    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), layout.root, null) == null);
 }
 
 test "rex resume gate file check refuses a symlinked rex" {
@@ -377,14 +372,14 @@ test "rex resume gate file check refuses a symlinked rex" {
     try layout.tmp.dir.createDirPath(io_mod.getIo(), "bin");
     try layout.writeFileMode("bin/real_rex", 0o755);
     try layout.tmp.dir.symLink(io_mod.getIo(), "real_rex", "bin/rex", .{});
-    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), layout.root) == null);
+    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), layout.root, null) == null);
 }
 
 test "rex resume gate file check refuses a rex inside the workspace root" {
     var layout = try Layout.create();
     defer layout.deinit();
     try layout.writeRex(0o755);
-    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), try layout.join("bin")) == null);
+    try testing.expect(rexPath(testing.allocator, try layout.join("bin"), try layout.join("bin"), null) == null);
 }
 
 test "rex resume gate file check does not treat a sibling with a shared prefix as inside" {
@@ -393,6 +388,6 @@ test "rex resume gate file check does not treat a sibling with a shared prefix a
     try layout.writeRex(0o755);
     try layout.tmp.dir.createDirPath(io_mod.getIo(), "bi");
 
-    const path = rexPath(testing.allocator, try layout.join("bin"), try layout.join("bi")) orelse return error.TestUnexpectedNull;
+    const path = rexPath(testing.allocator, try layout.join("bin"), try layout.join("bi"), null) orelse return error.TestUnexpectedNull;
     testing.allocator.free(path);
 }

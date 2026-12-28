@@ -20,10 +20,11 @@ const Allocator = std.mem.Allocator;
 
 const file_name = "token-pass.json";
 const lock_name = "token-pass.lock";
-/// The TUI saves an answer on its main thread, and another fx holds the
-/// lock only for one read and one rename, so a save waits briefly and then
-/// gives up: the next session saves the answer again.
-const lock_wait_ms: u64 = 200;
+/// Matches `store_file.lock_wait_ms` (2 s): each writer holds the lock across
+/// a read, atomic rename, and file and directory `fsync`, so several fx
+/// processes saving at once on a busy disk can queue past a few hundred
+/// milliseconds before giving up (`error.LockBusy`).
+const lock_wait_ms: u64 = store_file.lock_wait_ms;
 const max_file_bytes: usize = 16 * 1024;
 /// The most teams the file remembers. A new team past this drops the one
 /// saved longest ago.
@@ -42,18 +43,40 @@ pub fn load(alloc: Allocator, home: []const u8, id: []const u8) ?token_pass.Answ
 /// Saves `answer` for `id`, keeping the other teams' answers. Writes nothing
 /// when the file already holds that answer.
 pub fn save(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) !void {
-    return saveWaiting(alloc, home, id, answer, lock_wait_ms);
+    return saveWaiting(alloc, home, id, answer, lock_wait_ms, null);
+}
+
+/// Like `save`, stopping the lock wait with `error.Cancelled` if `cancel_flag`
+/// is set.
+pub fn saveCancellable(
+    alloc: Allocator,
+    home: []const u8,
+    id: []const u8,
+    answer: token_pass.Answer,
+    cancel_flag: *const std.atomic.Value(bool),
+) !void {
+    return saveWaiting(alloc, home, id, answer, lock_wait_ms, cancel_flag);
 }
 
 /// `save`, waiting up to `wait_ms` for the lock. The two-writers test waits
 /// longer than the other writer's whole run, so it fails only on a lost
 /// answer and never on a slow disk.
-fn saveWaiting(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer, wait_ms: u64) !void {
+fn saveWaiting(
+    alloc: Allocator,
+    home: []const u8,
+    id: []const u8,
+    answer: token_pass.Answer,
+    wait_ms: u64,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !void {
     var fx_dir = try openOrCreateProfile(home);
     defer fx_dir.close();
     var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const place = store_file.placeOf(&place_buffer, home, &.{file_name});
-    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, wait_ms);
+    var held = if (cancel_flag) |flag|
+        try store_file.lockCancellable(&fx_dir, file_name, place, .record, lock_name, wait_ms, flag)
+    else
+        try store_file.lock(&fx_dir, file_name, place, .record, lock_name, wait_ms);
     defer held.release();
     if (!mayChange(&held)) return;
     const existing = readSaved(alloc, fx_dir.dir, place);
@@ -70,13 +93,36 @@ fn saveWaiting(alloc: Allocator, home: []const u8, id: []const u8, answer: token
 /// names does, and keeps the other teams' answers. Writes nothing when the
 /// file holds no answer for `id`.
 pub fn forget(alloc: Allocator, home: []const u8, id: []const u8) !void {
+    return forgetWithCancel(alloc, home, id, null);
+}
+
+/// Like `forget`, stopping the lock wait with `error.Cancelled` if
+/// `cancel_flag` is set.
+pub fn forgetCancellable(
+    alloc: Allocator,
+    home: []const u8,
+    id: []const u8,
+    cancel_flag: *const std.atomic.Value(bool),
+) !void {
+    return forgetWithCancel(alloc, home, id, cancel_flag);
+}
+
+fn forgetWithCancel(
+    alloc: Allocator,
+    home: []const u8,
+    id: []const u8,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !void {
     var root = openExistingProfile(home) orelse return;
     root.close(io_mod.getIo());
     var fx_dir = try openOrCreateProfile(home);
     defer fx_dir.close();
     var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const place = store_file.placeOf(&place_buffer, home, &.{file_name});
-    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms);
+    var held = if (cancel_flag) |flag|
+        try store_file.lockCancellable(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms, flag)
+    else
+        try store_file.lock(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms);
     defer held.release();
     if (!mayChange(&held)) return;
     const existing = readSaved(alloc, fx_dir.dir, place) orelse return;
@@ -483,8 +529,8 @@ test "token pass memory: a file with another hard link reads as no answer, and a
 }
 
 /// The other writer holds the lock for at most its own few saves. A slow CI
-/// disk made one save of the 200 ms `save` wait give up with `LockBusy`;
-/// this wait outlasts the other writer on any disk.
+/// disk can still outlast `store_file.lock_wait_ms` (2 s) across 16 back-to-back
+/// writes; this wait outlasts the other writer on any disk.
 const writer_lock_wait_ms: u64 = 60_000;
 
 /// Writes `count` answers, each for its own team, starting at team `first`.
@@ -497,7 +543,7 @@ const ConcurrentWriter = struct {
     fn run(self: ConcurrentWriter) void {
         for (self.first..self.first + self.count) |index| {
             var id_buf: [token_pass.identity_len]u8 = undefined;
-            saveWaiting(std.heap.smp_allocator, self.home, writerTeam(&id_buf, index), .has_pass, writer_lock_wait_ms) catch {
+            saveWaiting(std.heap.smp_allocator, self.home, writerTeam(&id_buf, index), .has_pass, writer_lock_wait_ms, null) catch {
                 _ = self.failures.fetchAdd(1, .seq_cst);
             };
         }
@@ -548,6 +594,55 @@ test "token pass memory: a save gives up while another fx holds the lock, and wr
     const id = token_pass.identity(&id_buf, .api_key, "vck_example_waiting", null);
     try std.testing.expectError(error.LockBusy, save(alloc, home, id, .has_pass));
     try std.testing.expect(load(alloc, home, id) == null);
+}
+
+test "token pass memory: a save waits past brief multi-writer disk contention and keeps the answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    var fx_dir = try openOrCreateProfile(home);
+    defer fx_dir.close();
+
+    var id_buf: [token_pass.identity_len]u8 = undefined;
+    const id = token_pass.identity(&id_buf, .api_key, "vck_example_contended", null);
+
+    var other = try io_mod.acquireTimedAdvisoryLock(&fx_dir, lock_name, 0);
+    var released = false;
+    defer if (!released) other.release();
+
+    const Saver = struct {
+        home: []const u8,
+        id: []const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            save(std.heap.smp_allocator, self.home, self.id, .has_pass) catch |err| {
+                self.err = err;
+            };
+            self.done.store(true, .release);
+        }
+    };
+
+    var saver: Saver = .{ .home = home, .id = id };
+    var sleeps = io_mod.lockSleeps();
+    const thread = try std.Thread.spawn(.{}, Saver.run, .{&saver});
+
+    // Hold the lock across 25 poll sleeps (~250 ms), longer than the old 200 ms
+    // limit that dropped an answer when several writers synced on a busy disk.
+    for (0..25) |_| {
+        if (saver.done.load(.acquire)) break;
+        if (!io_mod.lockSleptSince(sleeps, 200)) break;
+        sleeps = io_mod.lockSleeps();
+    }
+    other.release();
+    released = true;
+    thread.join();
+
+    try std.testing.expectEqual(@as(?anyerror, null), saver.err);
+    try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, id).?);
 }
 
 test "token pass memory: a sign-out removes the signed-out credential's answer and keeps every other" {
@@ -602,5 +697,59 @@ test "token pass memory: forget removes one team's saved answer under the lock a
     try std.testing.expect(load(alloc, home, gone) == null);
     try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, kept).?);
     try forget(alloc, home, gone);
+    try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, kept).?);
+}
+
+test "token pass memory: forget waits past brief multi-writer disk contention and removes only that team's answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+
+    var gone_buf: [token_pass.identity_len]u8 = undefined;
+    const gone = token_pass.identity(&gone_buf, .api_key, "vck_example_contended_gone", null);
+    var kept_buf: [token_pass.identity_len]u8 = undefined;
+    const kept = token_pass.identity(&kept_buf, .api_key, "vck_example_contended_kept", null);
+    try save(alloc, home, gone, .has_pass);
+    try save(alloc, home, kept, .no_pass);
+
+    var fx_dir = try openOrCreateProfile(home);
+    defer fx_dir.close();
+    var other = try io_mod.acquireTimedAdvisoryLock(&fx_dir, lock_name, 0);
+    var released = false;
+    defer if (!released) other.release();
+
+    const Forgetter = struct {
+        home: []const u8,
+        id: []const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            forget(std.heap.smp_allocator, self.home, self.id) catch |err| {
+                self.err = err;
+            };
+            self.done.store(true, .release);
+        }
+    };
+
+    var forgetter: Forgetter = .{ .home = home, .id = gone };
+    var sleeps = io_mod.lockSleeps();
+    const thread = try std.Thread.spawn(.{}, Forgetter.run, .{&forgetter});
+
+    // Hold the lock across 25 poll sleeps (~250 ms), longer than the old 200 ms
+    // limit that dropped sign-out cleanups on a busy disk.
+    for (0..25) |_| {
+        if (forgetter.done.load(.acquire)) break;
+        if (!io_mod.lockSleptSince(sleeps, 200)) break;
+        sleeps = io_mod.lockSleeps();
+    }
+    other.release();
+    released = true;
+    thread.join();
+
+    try std.testing.expectEqual(@as(?anyerror, null), forgetter.err);
+    try std.testing.expect(load(alloc, home, gone) == null);
     try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, kept).?);
 }

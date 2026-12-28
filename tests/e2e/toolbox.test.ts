@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
+import { parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
 
@@ -53,7 +54,7 @@ afterEach(() => {
 
 function createRoot(): Root {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", "fx-toolbox-")));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -507,6 +508,271 @@ describe("toolbox", () => {
     expect(readFileSync(seenPath, "utf8")).toBe("git socket= token= end\n");
   }, 40_000);
 
+  function setupSkillSourceFixture(root: Root) {
+    const cwd = join(root.workspace, "sub");
+    const bin = join(root.root, "bin");
+    const gitLogPath = join(root.root, "git.log");
+    const skillsDir = join(root.home, ".fx", "skills");
+    const extPath = makeSkillFixtureRoot("1-", "/tmp");
+    cleanupRoots.push(extPath);
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(gitLogPath, "");
+
+    const plant = (dir: string, name: string, marker: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: fixture ${marker}\n---\n\n${marker}\n`);
+    };
+
+    plant(join(cwd, "owner", "repo"), "my-skill", "FROM_OWNER_REPO");
+    plant(join(cwd, "https:", "example.com", "owner", "repo"), "ex-skill", "FROM_HTTPS_EXAMPLE");
+    plant(join(cwd, "evil-skills.sh", "owner", "repo"), "evil-sh-skill", "FROM_EVIL_SKILLS_SH");
+    plant(join(cwd, "foo", "skills.sh", "owner", "repo"), "foo-sh-skill", "FROM_FOO_SKILLS_SH");
+    plant(join(cwd, "httpfoo", "bar"), "httpfoo-skill", "FROM_HTTPFOO");
+    plant(join(cwd, "git@foo"), "git-foo-skill", "FROM_GIT_FOO");
+    plant(join(cwd, "git@a", "b:c"), "git-abc-skill", "FROM_GIT_ABC");
+    plant(join(cwd, "git@github.com:owner", "repo"), "git-ssh-skill", "FROM_GIT_SSH");
+    plant(join(cwd, "skills.sh", "a", "b"), "local-sh-skill", "FROM_LOCAL_SKILLS_SH");
+    plant(join(root.workspace, "sibling"), "sibling-skill", "FROM_SIBLING");
+    plant(extPath, "ext-skill", "FROM_EXT_TMP");
+    plant(join(root.home, "home-skill"), "home-skill", "FROM_HOME_SKILL");
+
+    for (const tool of ["git", "npx", "bunx"]) {
+      writeFileSync(
+        join(bin, tool),
+        tool === "git"
+          ? `#!/bin/sh\nprintf '%s\\n' "$*" >> '${gitLogPath}'\nexit 1\n`
+          : `#!/bin/sh\nprintf 'UNEXPECTED:%s %s\\n' '${tool}' "$*" >> '${gitLogPath}'\nexit 1\n`,
+        { mode: 0o755 },
+      );
+    }
+
+    const baseline = new Set(readdirSync(skillsDir).filter((name) => !name.startsWith(".")));
+    const snapshot = () => {
+      const added = readdirSync(skillsDir)
+        .filter((name) => !name.startsWith(".") && !baseline.has(name))
+        .sort()
+        .map((name) => {
+          const text = existsSync(join(skillsDir, name, "SKILL.md"))
+            ? readFileSync(join(skillsDir, name, "SKILL.md"), "utf8")
+            : "";
+          const match = text.match(/FROM_[A-Z_]+/);
+          return `${name}:${match ? match[0] : "?"}`;
+        });
+      const git = readFileSync(gitLogPath, "utf8").trim().split("\n").filter(Boolean);
+      return { added, git };
+    };
+    const reset = () => {
+      for (const name of readdirSync(skillsDir)) {
+        if (!name.startsWith(".") && !baseline.has(name)) {
+          rmSync(join(skillsDir, name), { recursive: true, force: true });
+        }
+      }
+      writeFileSync(gitLogPath, "");
+    };
+    return { cwd, bin, extPath, snapshot, reset };
+  }
+
+  test("install_skill resolves only explicit local paths and routes remote sources through git", async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "trace.log");
+    const fx = setupSkillSourceFixture(root);
+
+    type Case = {
+      source: string;
+      expectAdded?: string[];
+      expectGit?: string;
+      forbidGit?: string;
+      noGit?: boolean;
+    };
+    const extUrlPath = fx.extPath.startsWith("/private/tmp/") ? fx.extPath.slice("/private".length) : fx.extPath;
+    const cases: Case[] = [
+      { source: "owner/repo", expectGit: "https://github.com/owner/repo.git" },
+      { source: "https://example.com/owner/repo" },
+      { source: "https://skills.sh/owner/repo/my-skill" },
+      { source: "https://evil-skills.sh/owner/repo", forbidGit: "github.com/owner/repo" },
+      { source: "evil-skills.sh/owner/repo", forbidGit: "github.com/owner/repo" },
+      { source: "foo/skills.sh/owner/repo", forbidGit: "github.com/owner/repo" },
+      { source: "npx skills add owner/repo" },
+      { source: "httpfoo/bar", expectGit: "https://github.com/httpfoo/bar.git" },
+      { source: "git@github.com:owner/repo" },
+      { source: "git@foo", noGit: true },
+      { source: "git@foo\u0000:bar", noGit: true },
+      { source: "git@a/b:c", noGit: true },
+      { source: "https://skills.sh/git@host:a/b", noGit: true },
+      { source: "https://skills.sh/../sibling", noGit: true },
+      { source: `https://skills.sh/${extUrlPath}p`, noGit: true },
+      { source: "./missing", noGit: true },
+      { source: "./owner/repo", expectAdded: ["repo:FROM_OWNER_REPO"], noGit: true },
+      { source: "./skills.sh/a/b", expectAdded: ["b:FROM_LOCAL_SKILLS_SH"], noGit: true },
+      { source: join(fx.cwd, "owner", "repo"), expectAdded: ["repo:FROM_OWNER_REPO"], noGit: true },
+      { source: "~/home-skill", expectAdded: ["home-skill:FROM_HOME_SKILL"], noGit: true },
+    ];
+
+    const violations: string[] = [];
+    const record = (c: Case) => {
+      const { added, git } = fx.snapshot();
+      const gitJoined = git.join(" | ");
+      if (gitJoined.includes("UNEXPECTED:")) violations.push(`${c.source}: ran ${gitJoined}`);
+      if (c.expectAdded) {
+        if (JSON.stringify(added) !== JSON.stringify(c.expectAdded)) {
+          violations.push(`${c.source}: expected added=${JSON.stringify(c.expectAdded)}, got ${JSON.stringify(added)}`);
+        }
+      } else if (added.length > 0) {
+        violations.push(`${c.source}: copied locally ${JSON.stringify(added)}`);
+      }
+      if (c.expectGit && !gitJoined.includes(c.expectGit)) {
+        violations.push(`${c.source}: expected git containing ${c.expectGit}, got ${JSON.stringify(gitJoined)}`);
+      }
+      if (c.forbidGit && gitJoined.includes(c.forbidGit)) {
+        violations.push(`${c.source}: git matched forbidden ${c.forbidGit} in ${JSON.stringify(gitJoined)}`);
+      }
+      if (c.noGit && git.length > 0) {
+        violations.push(`${c.source}: unexpected git call ${JSON.stringify(gitJoined)}`);
+      }
+      fx.reset();
+    };
+
+    const steps: Array<() => Response> = cases.map((c, index) => () => {
+      if (index > 0) record(cases[index - 1]!);
+      return fakeGatewayToolCall(`install_src_${index}`, "toolbox", {
+        run: "install_skill",
+        arguments: { source: c.source },
+      });
+    });
+    steps.push(() => {
+      record(cases[cases.length - 1]!);
+      return fakeGatewayFinalText("SKILL_SOURCE_CASES_DONE");
+    });
+
+    const active = start(steps);
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run each skill install."], {
+      cwd: fx.cwd,
+      env: {
+        ...env(root, active),
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: tracePath,
+        FX_TEST_GATEWAY_MODELS_URL: `${active.baseUrl}/coding-agent/v1/models`,
+        PATH: `${fx.bin}:/usr/bin:/bin`,
+      },
+      timeoutMs: 60_000,
+    });
+
+    expect({ code: result.code, stderr: result.stderr, tracePath }).toMatchObject({ code: 0, tracePath });
+    expect(result.stdout).toContain("SKILL_SOURCE_CASES_DONE");
+    expect({ violations, tracePath }).toEqual({ violations: [], tracePath });
+  }, 90_000);
+
+  test("install_skill keeps remote and explicit local sources separate across deterministic generated inputs", async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "trace-fuzz.log");
+    const fx = setupSkillSourceFixture(root);
+
+    let state = 0x2468ace1 >>> 0;
+    const nextInt = (max: number) => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % max;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextInt(items.length)]!;
+
+    const cmdPrefixes = ["", "", "", "npx skills add "] as const;
+    const heads = [
+      "",
+      "./",
+      "../",
+      "~/",
+      "~",
+      "//",
+      "skills.sh",
+      "https://skills.sh",
+      "https://example.com",
+      "httpfoo",
+      "git@foo",
+      "git@a/b:c",
+      "owner",
+      "repo",
+    ] as const;
+    const remoteSegments = ["owner", "repo", "httpfoo", "bar", "git@foo", "git@a/b:c", "skills.sh", "sibling", "home-skill", "..", "."] as const;
+    const localSegments = ["owner", "repo", "httpfoo", "bar", "skills.sh", "sibling", "home-skill", "missing"] as const;
+    const joiners = ["/", "/", "//"] as const;
+
+    const generated: Array<{ source: string; explicitLocal: boolean }> = [];
+    const seen = new Set<string>();
+    while (generated.length < 30) {
+      const cmd = pick(cmdPrefixes);
+      const head = pick(heads);
+      const count = 1 + nextInt(2);
+      const isLocalHead = head === "./" || head === "../" || head === "~/" || head === "~" || head === "//";
+      const pool = isLocalHead ? localSegments : remoteSegments;
+      const parts: string[] = [];
+      for (let i = 0; i < count; i++) parts.push(pick(pool));
+      let body: string;
+      if (head === "") {
+        body = parts.join(pick(joiners));
+      } else if (head.endsWith("/")) {
+        body = head + parts.join("/");
+      } else if (head === "~") {
+        body = `~/${parts[0]!}`;
+      } else if (head === "git@foo" || head === "git@a/b:c") {
+        body = count === 1 ? head : `${head}/${parts[0]!}`;
+      } else {
+        body = head + pick(joiners) + parts.join(pick(joiners));
+      }
+      if (body === "." || body === ".." || body === "~" || body.startsWith("~/..")) continue;
+      const source = `${cmd}${body}`;
+      if (seen.has(source)) continue;
+      seen.add(source);
+      const explicitLocal = /^(?:\.\.?\/|~\/|\/)/.test(body);
+      generated.push({ source, explicitLocal });
+    }
+
+    const violations: string[] = [];
+    const record = (entry: { source: string; explicitLocal: boolean }) => {
+      const { added, git } = fx.snapshot();
+      const gitJoined = git.join(" | ");
+      if (gitJoined.includes("UNEXPECTED:")) violations.push(`${entry.source}: ran ${gitJoined}`);
+      if (entry.explicitLocal) {
+        if (git.length > 0) violations.push(`${entry.source}: explicit local invoked git (${gitJoined})`);
+      } else if (added.length > 0) {
+        violations.push(`${entry.source}: remote-shaped installed locally (${JSON.stringify(added)})`);
+      }
+      fx.reset();
+    };
+
+    const steps: Array<() => Response> = generated.map((entry, index) => () => {
+      if (index > 0) record(generated[index - 1]!);
+      return fakeGatewayToolCall(`fuzz_src_${index}`, "toolbox", {
+        run: "install_skill",
+        arguments: { source: entry.source },
+      });
+    });
+    steps.push(() => {
+      record(generated[generated.length - 1]!);
+      return fakeGatewayFinalText("SKILL_SOURCE_FUZZ_DONE");
+    });
+
+    const active = start(steps);
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run generated skill installs."], {
+      cwd: fx.cwd,
+      env: {
+        ...env(root, active),
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: tracePath,
+        FX_TEST_GATEWAY_MODELS_URL: `${active.baseUrl}/coding-agent/v1/models`,
+        PATH: `${fx.bin}:/usr/bin:/bin`,
+      },
+      timeoutMs: 60_000,
+    });
+
+    expect({ code: result.code, stderr: result.stderr, tracePath }).toMatchObject({ code: 0, tracePath });
+    expect(result.stdout).toContain("SKILL_SOURCE_FUZZ_DONE");
+    expect({ violations, tracePath }).toEqual({ violations: [], tracePath });
+  }, 90_000);
+
   test("a deny rule on the real tool stops toolbox run before the tool runs", async () => {
     const root = createRoot();
     writeFileSync(
@@ -873,7 +1139,7 @@ describe("toolbox", () => {
     // A search finds the built-in tools behind toolbox too, and doesn't say
     // it found nothing.
     const wrapped = JSON.parse(toolResultText(body(raws[1]!), "find_glob")) as { value?: string };
-    const found = JSON.parse(wrapped.value ?? "{}") as { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
+    const found = parseToolResultJson<{ tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string }>(wrapped.value ?? "{}");
     expect((found.tools ?? []).map((tool) => tool.name)).toContain("glob_files");
     expect(found.counts?.tools).toBe(found.tools?.length);
     expect(found.state).not.toBe("no_match");
@@ -904,7 +1170,7 @@ describe("toolbox", () => {
     const last = body(modelRequests(active).at(-1)!);
     type Found = { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
     for (const [id, args] of searches) {
-      const found = JSON.parse(resultValue(last, id)) as Found;
+      const found = parseToolResultJson<Found>(resultValue(last, id));
       expect({ search: args.search, tools: found.tools, counts: found.counts?.tools, state: found.state }).toEqual({
         search: args.search,
         tools: undefined,
@@ -913,7 +1179,7 @@ describe("toolbox", () => {
       });
     }
     // A search that names what install_skill does still finds it.
-    const related = JSON.parse(resultValue(last, "related")) as Found;
+    const related = parseToolResultJson<Found>(resultValue(last, "related"));
     expect((related.tools ?? []).map((tool) => tool.name)).toEqual(["install_skill"]);
     expect(related.state).toBeUndefined();
   }, 40_000);
@@ -967,7 +1233,7 @@ describe("toolbox", () => {
     expect(menu).not.toContain("- monitor:");
     const last = body(raws.at(-1)!);
     expect(resultValue(last, "open_monitor")).not.toContain("Watch CI, PRs, logs, or deploys");
-    const found = JSON.parse(resultValue(last, "find_monitor") || "{}") as { tools?: Array<{ name: string }> };
+    const found = parseToolResultJson<{ tools?: Array<{ name: string }> }>(resultValue(last, "find_monitor") || "{}");
     expect((found.tools ?? []).map((tool) => tool.name)).not.toContain("monitor");
   }, 40_000);
 
@@ -1051,7 +1317,7 @@ describe("toolbox", () => {
     // Search, run, answer: no open in between.
     const raws = modelRequests(active);
     expect(raws.length).toBe(3);
-    const found = JSON.parse(resultValue(body(raws[1]!), "find_echo")) as { mcp_tools?: SearchRow[] };
+    const found = parseToolResultJson<{ mcp_tools?: SearchRow[] }>(resultValue(body(raws[1]!), "find_echo"));
     const echo = (found.mcp_tools ?? []).find((tool) => tool.name === MCP_TOOL);
     expect(echo?.arguments?.properties).toHaveProperty("text");
     expect(echo?.arguments?.required).toEqual(["text"]);
@@ -1082,7 +1348,7 @@ describe("toolbox", () => {
     expect(result.stdout).toContain("TOOLBOX_ONE_WORD_DONE");
     const last = body(modelRequests(active).at(-1)!);
     const found = (id: string) =>
-      JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string }>; mcp_tools: Array<{ name: string }>; state?: string };
+      parseToolResultJson<{ skills: Array<{ name: string }>; mcp_tools: Array<{ name: string }>; state?: string }>(resultValue(last, id));
 
     // The skill named by the word comes first, then the one whose description holds it.
     expect(found("skill_word").skills.map((skill) => skill.name)).toEqual(["changelog", "demo-release"]);
@@ -1115,7 +1381,7 @@ describe("toolbox", () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("TOOLBOX_ANY_SCRIPT_DONE");
     const last = body(modelRequests(active).at(-1)!);
-    const skills = (id: string) => (JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string; description: string }> }).skills;
+    const skills = (id: string) => parseToolResultJson<{ skills: Array<{ name: string; description: string }> }>(resultValue(last, id)).skills;
     for (const id of ["japanese_words", "japanese_one_word", "japanese_wide_space"]) {
       expect(skills(id).map((skill) => skill.name)).toEqual(["order-history"]);
     }
@@ -1139,7 +1405,7 @@ describe("toolbox", () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("TOOLBOX_SCOPED_NAME_DONE");
     const last = body(modelRequests(active).at(-1)!);
-    const found = (id: string) => JSON.parse(resultValue(last, id)) as { mcp_tools: Array<{ name: string }>; state?: string };
+    const found = (id: string) => parseToolResultJson<{ mcp_tools: Array<{ name: string }>; state?: string }>(resultValue(last, id));
     expect(found("name_and_nonsense").mcp_tools).toEqual([]);
     expect(found("name_and_nonsense").state).toBe("no_match");
     expect(found("name_and_word").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
@@ -1155,7 +1421,7 @@ describe("toolbox", () => {
       config.mcp[big] = { type: "http", url: many.url(0) };
       writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
       const pageOf = (raw: string, id: string) =>
-        JSON.parse(resultValue(body(raw), id) || "{}") as { mcp_tools?: SearchRow[]; next_cursor?: string };
+        parseToolResultJson<{ mcp_tools?: SearchRow[]; next_cursor?: string }>(resultValue(body(raw), id) || "{}");
       gateway = startDynamicFakeGateway((raw) => {
         if (!raw.includes('"toolCallId":"open_small"')) return fakeGatewayToolCall("open_small", "toolbox", { open: "fixture" });
         if (!raw.includes('"toolCallId":"open_big"')) return fakeGatewayToolCall("open_big", "toolbox", { open: big });
@@ -1179,7 +1445,7 @@ describe("toolbox", () => {
       const last = raws.at(-1)!;
 
       // One tool: it opens whole, with its arguments, ready to run.
-      const small = resultValue(body(last), "open_small");
+      const small = stripCarriedContextNotes(resultValue(body(last), "open_small"));
       expect(small).toContain("Tools of MCP server fixture, each with its arguments");
       const smallPage = JSON.parse(small.slice(small.indexOf("{"), small.lastIndexOf("}") + 1)) as { tools: SearchRow[] };
       expect(smallPage.tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
@@ -1223,7 +1489,7 @@ describe("toolbox", () => {
       config.mcp[big] = { type: "http", url: many.url(0) };
       writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
       const pageOf = (raw: string, id: string) =>
-        JSON.parse(resultValue(body(raw), id) || "{}") as { mcp_tools?: SearchRow[]; next_cursor?: string; total_matches?: { mcp_tools?: number }; mcp_context_limit?: { omitted_count?: number } };
+        parseToolResultJson<{ mcp_tools?: SearchRow[]; next_cursor?: string; total_matches?: { mcp_tools?: number }; mcp_context_limit?: { omitted_count?: number } }>(resultValue(body(raw), id) || "{}");
 
       // A page too small for one row: none, and no cursor that would give it again.
       gateway = startFakeGateway([
@@ -1296,11 +1562,11 @@ describe("toolbox", () => {
           expect({ limit, id, error: JSON.parse(toolResultText(last, id)).type }).toEqual({ limit, id, error: "text" });
           expect({ limit, id, bytes: Buffer.byteLength(value) <= limit }).toEqual({ limit, id, bytes: true });
         }
-        const everyServer = JSON.parse(resultValue(last, "every_server")) as Page;
+        const everyServer = parseToolResultJson<Page>(resultValue(last, "every_server"));
         // Both built-in tools were found, and the rows that fit are counted.
         expect(everyServer.total_matches?.tools).toBe(2);
         expect(everyServer.counts?.tools).toBe(everyServer.tools?.length);
-        if (limit >= 1300) expect((JSON.parse(resultValue(last, "one_server")) as Page).mcp_tools?.length).toBeGreaterThan(0);
+        if (limit >= 1300) expect(parseToolResultJson<Page>(resultValue(last, "one_server")).mcp_tools?.length).toBeGreaterThan(0);
         gateway.stop();
         gateway = null;
       }
@@ -1481,7 +1747,7 @@ describe("MCP tool names", () => {
   // which the fixture's description holds. Each run gives its calls ids of
   // their own: fx renames an id a session already holds.
   function searchedNames(request: Body, callId: string): Record<string, string> {
-    const page = JSON.parse(resultValue(request, callId)) as { mcp_tools: Array<{ name: string; description: string }> };
+    const page = parseToolResultJson<{ mcp_tools: Array<{ name: string; description: string }> }>(resultValue(request, callId));
     return Object.fromEntries(page.mcp_tools.map((row) => [/^The (.+) tool of the listed-tools fixture$/.exec(row.description)![1]!, row.name]));
   }
 

@@ -9,6 +9,13 @@ const Allocator = std.mem.Allocator;
 /// environment holds no `FX_TRACE*`, and the log's formatting is not built.
 const trace_compiled_in = build_options.trace_log;
 
+/// Whether this artifact includes `/trace` (`core/app/trace_report.zig`) and
+/// should keep in-memory diagnostic rings. Headless `libfx_kernel` artifacts
+/// (`fx-core.wasm`, `libfx-napi`) never import `core/app/`, so gating collection
+/// out here drops ~640 KiB of write-only `.bss` ring buffers from `fx-core.wasm`
+/// (`RULES.md` A4, RULES P3).
+pub const local_diagnostics_enabled = !build_options.libfx_kernel;
+
 const State = struct {
     configured: bool = false,
     enabled: bool = false,
@@ -20,7 +27,7 @@ const State = struct {
 const default_log_max_bytes: u64 = 2 * 1024 * 1024;
 const max_trace_line_bytes: usize = 64 * 1024;
 
-pub const Options = struct {
+const Options = struct {
     file_path: ?[]const u8 = null,
     stderr_enabled: bool = false,
     scope_filter: ?[]const u8 = null,
@@ -37,6 +44,10 @@ pub const TraceContext = struct {
     /// line counts tries (`RequestRecovery.tryNumber`); 0 for a request that
     /// is not a turn's own.
     try_number: u16 = 0,
+    /// Recovery backoff step for this send (`recovery.State.backoff_step`); 0 when unset.
+    backoff_step: u8 = 0,
+    /// Recovery offline probe step for this send (`recovery.State.offline_step`); 0 when unset.
+    offline_step: u8 = 0,
 };
 
 var state_mutex: std.Io.Mutex = .init;
@@ -51,6 +62,7 @@ pub fn configureFromEnv(alloc: Allocator, workspace_root: []const u8) void {
     const options = loadOptionsFromEnv(alloc, workspace_root) catch return;
     defer if (options.file_path) |path| alloc.free(path);
     if (options.file_path == null and !options.stderr_enabled) return;
+    // Env tracing is optional; keep running if the trace sink cannot open.
     configure(options) catch {};
 }
 
@@ -120,7 +132,7 @@ const scope_blob: []const u8 =
     "cache_warming\x00catalog\x00remote run\x00pacer\x00doctor\x00context\x00" ++
     "notifications\x00full_transcript\x00profile\x00indexer\x00stream\x00skills\x00" ++
     "terminal\x00terminal_client\x00interrupt\x00toolbox\x00native_clear\x00transcript_window\x00" ++
-    "terminal_store\x00mods\x00frame_schedule\x00frame_commit\x00transcript\x00credits\x00" ++
+    "terminal_store\x00frame_schedule\x00frame_commit\x00transcript\x00credits\x00" ++
     "provider\x00prompt_history\x00sse\x00gemini_api_key\x00stored_key\x00remote setup\x00" ++
     "rex_rule\x00command_auth\x00ask\x00cli_ask\x00ui_observer\x00history\x00" ++
     "command_output\x00usage\x00herdr\x00context_compaction\x00compaction\x00program_status\x00" ++
@@ -133,7 +145,7 @@ const scope_blob: []const u8 =
     "event_loop\x00frame_owner_violation\x00question\x00transcript.block_gap\x00transcript.sgr_drop_partial_tail\x00paint.rows\x00" ++
     "transcript_retention\x00transcript.visual_epoch_reset\x00transcript.raw_class\x00transcript.stream_new_turn\x00";
 
-const scope_count: usize = 124;
+const scope_count: usize = 123;
 
 const scope_offsets: [scope_count + 1]u16 = blk: {
     @setEvalBranchQuota(20_000);
@@ -986,6 +998,50 @@ pub fn configureForTestWithScopes(alloc: Allocator, path: []const u8, scope_filt
     try configure(.{ .file_path = owned, .scope_filter = scope_filter });
 }
 
+/// A test's own trace file in a temporary directory. `start` resets and
+/// configures `debug_trace` for `scope`; `deinit` resets it, frees `path`, and
+/// removes the temporary directory.
+pub const TestTraceFile = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    pub fn start(alloc: Allocator, file_name: []const u8, scope: []const u8) !TestTraceFile {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmpRoot(alloc, tmp);
+        defer alloc.free(root);
+        const path = try tmpPath(alloc, root, file_name);
+        errdefer alloc.free(path);
+        resetForTest();
+        try configureForTestWithScopes(alloc, path, scope);
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    /// Reads up to `max_bytes` written so far. Caller owns the returned slice.
+    pub fn read(self: *const TestTraceFile, alloc: Allocator, max_bytes: usize) ![]u8 {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        const zio = io_mod.getIo();
+        var file = try std.Io.Dir.openFileAbsolute(zio, self.path, .{});
+        defer file.close(zio);
+        return io_mod.readFileToEnd(alloc, &file, max_bytes);
+    }
+
+    /// Stops the trace and reads up to `max_bytes`. Caller owns the returned slice.
+    pub fn finish(self: *const TestTraceFile, alloc: Allocator, max_bytes: usize) ![]u8 {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        shutdown();
+        return self.read(alloc, max_bytes);
+    }
+
+    pub fn deinit(self: *TestTraceFile, alloc: Allocator) void {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        resetForTest();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
 pub fn configure(options: Options) !void {
     if (comptime !trace_compiled_in) return;
     const zio = io_mod.getIo();
@@ -1035,11 +1091,6 @@ fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
     if (stat.size <= max_bytes) return;
     // A failed truncate keeps the old contents; logging goes on.
     file.setLength(zio, 0) catch {};
-}
-
-fn isEnabled() bool {
-    if (comptime !trace_compiled_in) return false;
-    return enabled_atomic.load(.acquire);
 }
 
 pub fn isScopeEnabled(scope: []const u8) bool {
@@ -1455,18 +1506,18 @@ test "configure enables stderr-only tracing" {
     resetForTest();
     defer resetForTest();
     try configure(.{ .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
 }
 
 test "shutdown clears state and allows reconfigure" {
     resetForTest();
     defer resetForTest();
     try configure(.{ .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
     shutdown();
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
     try configure(.{ .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
 }
 
 test "configureFromEnv leaves tracing disabled without env" {
@@ -1476,7 +1527,7 @@ test "configureFromEnv leaves tracing disabled without env" {
     try std.testing.expect(io_mod.getenv("FX_TRACE") == null);
     try std.testing.expect(io_mod.getenv("FX_TRACE_STDERR") == null);
     configureFromEnv(std.testing.allocator, "/tmp/workspace");
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
 }
 
 fn mkfifoForTest(alloc: Allocator, path: []const u8) !void {
@@ -1502,7 +1553,7 @@ test "trace log refuses a FIFO at startup without blocking" {
     resetForTest();
     defer resetForTest();
     try configureForTest(alloc, fifo);
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
     try std.testing.expect(activeLogPath() == null);
 }
 
@@ -1522,7 +1573,7 @@ test "trace log refuses a symlink to a FIFO without blocking" {
     resetForTest();
     defer resetForTest();
     try configureForTest(alloc, link);
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
     try std.testing.expect(activeLogPath() == null);
 }
 
@@ -1544,7 +1595,7 @@ test "trace log refuses a FIFO that has a reader open" {
     resetForTest();
     defer resetForTest();
     try configureForTest(alloc, fifo);
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
 }
 
 test "refused trace file still starts the stderr sink" {
@@ -1560,7 +1611,7 @@ test "refused trace file still starts the stderr sink" {
     resetForTest();
     defer resetForTest();
     try configure(.{ .file_path = fifo, .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
     try std.testing.expect(activeLogPath() == null);
 }
 
@@ -1605,7 +1656,7 @@ test "trace append refuses a FIFO that replaces the log after startup" {
 
     // Returns at once; a blocking open here would stall every thread that logs.
     logf("test", "lost", .{});
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
 }
 
 /// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes

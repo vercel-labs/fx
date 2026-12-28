@@ -420,8 +420,8 @@ const LIVE_TURN_STATUS_ROW =
 const LIVE_WAIT_ROW = /^(?:•\s+|\s*)Working \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
-  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
-  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$)|(?:Connecting|Sending|Waiting for reply) \(\d+(?:s|m(?: \d+s)?|h(?: \d+m)?)\)(?:\s+·(?:\s+try\b|[ \t]*$)|[ \t]*$))/m,
+  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · in(?:\s+\d+|[ \t]*$)|Gateway refused the login ·(?: in(?:\s+\d+|[ \t]*$)|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
 // The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
@@ -430,11 +430,12 @@ const MAX_STATUS_ROW_LINES = 3;
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
 // Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
 const LIVE_CAUSE_ROW_ENDINGS = [
-  /· retrying in \d+/,
+  /· in \d+/,
   /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) \(try \d+\)/,
   /· retrying \(try \d+\)/,
+  /· try \d+/,
 ];
-// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
+// A single-row retrying clip drops its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
 const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
 // Rows that end the turn: the expired-wait diagnostic and the stopped row.
 const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
@@ -490,7 +491,7 @@ function isLiveCauseStatusRow(row: string[]): boolean {
   );
 }
 
-/** The pane shows no running turn: none of the live turn, wait, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
+/** The pane shows no running turn: none of the live turn, wait, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• Waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
   if (
     LIVE_TURN_STATUS_ROW.test(pane) ||
@@ -718,7 +719,21 @@ export function heldFakeGatewayFinalText() {
     if (closed) return;
     closed = true;
     stopTimer();
-    controller?.close();
+    try {
+      controller?.close();
+    } catch {
+      // Stream already closed concurrently (for example when the server stops).
+    }
+  };
+  const enqueue = (target: ReadableStreamDefaultController<Uint8Array>, chunk: Uint8Array) => {
+    if (closed) return;
+    try {
+      target.enqueue(chunk);
+    } catch {
+      // Stream closed concurrently; stop the keep-alive timer so it cannot leak.
+      closed = true;
+      stopTimer();
+    }
   };
   const finish = (text: string) => {
     if (closed) return;
@@ -727,7 +742,7 @@ export function heldFakeGatewayFinalText() {
       return;
     }
     stopTimer();
-    controller.enqueue(encoder.encode(
+    enqueue(controller, encoder.encode(
       `data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta: text })}\n\n` +
         `data: ${JSON.stringify({
           type: "finish",
@@ -748,7 +763,7 @@ export function heldFakeGatewayFinalText() {
       pendingParts.push(frame);
       return;
     }
-    controller.enqueue(encoder.encode(frame));
+    enqueue(controller, encoder.encode(frame));
   };
   const createResponse = () => new Response(
     new ReadableStream<Uint8Array>({
@@ -759,11 +774,11 @@ export function heldFakeGatewayFinalText() {
           return;
         }
         const keepAlive = () => {
-          if (!closed) value.enqueue(encoder.encode(": hold-response\n\n"));
+          enqueue(value, encoder.encode(": hold-response\n\n"));
         };
         keepAlive();
-        timer = setInterval(keepAlive, 50);
-        for (const frame of pendingParts.splice(0)) value.enqueue(encoder.encode(frame));
+        if (!closed) timer = setInterval(keepAlive, 50);
+        for (const frame of pendingParts.splice(0)) enqueue(value, encoder.encode(frame));
         if (pendingText !== undefined) finish(pendingText);
       },
       cancel() {
@@ -888,7 +903,7 @@ function serveFakeGateway(
   // that carried completions.
   const completionPorts = new Set<number>();
   // The replies still out, each with a way to end it. `stop()` ends them, so a
-  // reply the test held and never released does not stay parked (RULES.md R3.9).
+  // reply the test held and never released does not stay parked (RULES.md D7).
   // A reply leaves the set as soon as it settles, so finished replies are not kept.
   const pending = new Set<() => void>();
   const handle = async (req: Request): Promise<Response> => {
@@ -1151,7 +1166,7 @@ const liveSessions = new Set<TmuxSession>();
 // Shared servers where TmuxSession.create disabled `exit-empty` so ending the
 // last session never tears down the server out from under the next new-session.
 // Re-armed in killLiveTmuxSessions, on process exit, and on SIGINT/SIGTERM so
-// no idle server outlives the process (R3.9).
+// no idle server outlives the process (RULES D7).
 const keepAliveServers = new Set<string>();
 const TERMINATION_SIGNALS = ["SIGINT", "SIGTERM"] as const;
 type TerminationSignal = (typeof TERMINATION_SIGNALS)[number];
@@ -1466,7 +1481,7 @@ export class TmuxSession {
           setupSessionName,
           "sleep 60",
         ],
-        { env: processEnv, stdio: "pipe" },
+        { cwd: REPO_ROOT, env: processEnv, stdio: "pipe" },
       );
       try {
         const value = execFileSync(
@@ -1524,6 +1539,11 @@ export class TmuxSession {
     ];
     writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
+      // Run the tmux client from REPO_ROOT and pass the pane's workspace via
+      // `-c`: on tmux >= 3.7 (tmux/tmux#5473), starting the server or calling
+      // `new-session` from a temp workspace that is later deleted leaves the
+      // kept-alive server on a dead cwd and poisons every subsequent pane with
+      // `/bin/sh`'s `shell-init: ... getcwd` error.
       execFileSync(
         "tmux",
         [
@@ -1532,6 +1552,8 @@ export class TmuxSession {
           "-d",
           "-s",
           name,
+          "-c",
+          resolve(cwd),
           "-x",
           String(width),
           "-y",
@@ -1540,7 +1562,7 @@ export class TmuxSession {
           tmuxCommand,
           ...launchSuffix,
         ],
-        { cwd, stdio: "pipe", env: processEnv },
+        { cwd: REPO_ROOT, stdio: "pipe", env: processEnv },
       );
     } catch (err) {
       if (minimumHistoryLines !== undefined) {
@@ -1564,7 +1586,12 @@ export class TmuxSession {
           });
         } catch {}
         killSetupSession();
+        if (keepServerAlive && !keepAliveServers.has(resolvedSocketName)) {
+          rearmServerExitEmpty(resolvedSocketName);
+        }
         if (String(err).includes("value is")) {
+          rmSync(exitStatusPath, { force: true });
+          rmSync(launchScriptPath, { force: true });
           throw new Error(
             `tmux history limit ${serverHistoryLines} is below required minimum ${minimumHistoryLines}`,
             { cause: err },
@@ -1648,22 +1675,32 @@ export class TmuxSession {
   }
 
   // Interrupt active work: the first Escape arms the interrupt gesture, and a
-  // confirming press within the one-second window cancels. The confirm press
-  // is retried once when a runner stall let the arm expire between presses
-  // (the hint reappearing means the second press re-armed instead of firing).
+  // confirming press within the one-second window cancels. Poll for the armed
+  // hint to clear before retrying so a slow repaint never emits a spurious
+  // third Escape whose 0x1b byte can pair with a following key (such as the
+  // slash in /quit) as a Meta sequence. When a runner stall let the arm expire
+  // and the second press re-armed, retry once inside the new 1000ms window and
+  // wait for the hint to clear before returning.
   async sendInterruptEscapePair(hintTimeoutMs = 15_000): Promise<void> {
-    await this.sendKeys("Escape");
-    await this.waitForText("esc again to interrupt", hintTimeoutMs);
-    await sleep(150);
-    await this.sendKeys("Escape");
-    await sleep(250);
-    const pane = await this.capturePane();
-    if (
+    const hasInterruptHint = (pane: string): boolean =>
       pane.includes("esc again to interrupt") ||
       pane.includes("esc esc interrupt") ||
-      pane.includes("esc esc to interrupt")
-    ) {
+      pane.includes("esc esc to interrupt");
+    const confirmSettleMs = 600;
+    const pollMs = 40;
+    await this.sendKeys("Escape");
+    await this.waitForPane(hasInterruptHint, hintTimeoutMs);
+    await sleep(150);
+    const confirmSentAt = Date.now();
+    await this.sendKeys("Escape");
+    let pane = await this.capturePane();
+    while (hasInterruptHint(pane) && Date.now() - confirmSentAt < confirmSettleMs) {
+      await sleep(pollMs);
+      pane = await this.capturePane();
+    }
+    if (hasInterruptHint(pane)) {
       await this.sendKeys("Escape");
+      await this.waitForPane((current) => !hasInterruptHint(current), hintTimeoutMs);
     }
   }
 
@@ -1891,8 +1928,7 @@ export class TmuxSession {
 
   /**
    * Grid snapshot of the pane as an array of row strings (ANSI stripped).
-   * Rows are right-padded to the pane width so positional assertions are
-   * stable.
+   * `tmux capture-pane -p` trims trailing spaces on each row.
    */
   async capturePaneGrid(): Promise<string[]> {
     const raw = await this.capturePane();
@@ -2517,4 +2553,46 @@ export function lastComposerLine(pane: string): string | undefined {
     .map((line) => line.trimEnd())
     .filter((line) => line.startsWith("┃"));
   return barLines.at(-1);
+}
+
+const NON_REPEATING_PAD = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(7);
+
+// Base-20 lowercase letters ('g'..'z') avoid digits, hex, and punctuation so
+// compaction fact verifiers and URL/Markdown assertions treat tags as prose.
+function nonRepeatingTag(n: number): string {
+  let v = n >>> 0;
+  let out = "";
+  for (let k = 0; k < 7; k++) {
+    out = String.fromCharCode(103 + (v % 20)) + out;
+    v = Math.floor(v / 20);
+  }
+  return out;
+}
+
+/**
+ * Deterministic, non-repeating ASCII filler of exact byte length `bytes` for
+ * fake-gateway fixtures that need large output without tripping the streaming
+ * repetition breaker.
+ */
+export function nonRepeatingText(bytes: number, seed = 0, unit = ""): string {
+  if (bytes <= 0) return "";
+  const body = unit ? unit.repeat(Math.max(1, Math.floor(240 / unit.length))) : NON_REPEATING_PAD;
+  const suffix = unit.endsWith("\n") ? "\n" : unit.endsWith(" ") ? " " : "";
+  const parts: string[] = [];
+  let remaining = bytes;
+  for (let i = 0; remaining > 0; i++) {
+    const tag = `${nonRepeatingTag(seed + i)}${suffix}`;
+    const block = `${body}${tag}`;
+    if (remaining >= block.length) {
+      parts.push(block);
+      remaining -= block.length;
+    } else if (suffix === "\n") {
+      parts.push(block.slice(0, remaining - 1) + "\n");
+      break;
+    } else {
+      parts.push(block.slice(0, remaining));
+      break;
+    }
+  }
+  return parts.join("");
 }

@@ -1,11 +1,11 @@
 """Reads a pull request's size change from the `report.json` files that
-.github/workflows/binary-size.yml already uploads, so nothing builds twice.
+.github/workflows/pr.yml (`binary-size`) already uploads, so nothing builds twice.
 
 A target with no report, such as one whose base did not build, is unknown,
 never 0. So is a report whose base is not the first parent of the merge
 commit it measured, since its delta would include main's own changes.
-binary-size.yml measures a pull request against that first parent, so such a
-report comes only from a run of an older binary-size.yml.
+pr.yml's `binary-size` job measures a pull request against that first parent, so such a
+report comes only from an older binary-size run.
 """
 
 from __future__ import annotations
@@ -18,8 +18,12 @@ import subprocess
 import time
 from typing import Callable
 
-WORKFLOW = "binary-size.yml"
+WORKFLOW = "pr.yml"
 TARGETS = ("x86_64-linux", "aarch64-linux")
+BINARY_SIZE_JOBS = frozenset({
+    "ReleaseSafe delta (linux-x86_64)",
+    "ReleaseSafe delta (linux-aarch64)",
+})
 POLL_SECONDS = 30
 # Each `gh` call stops at its own deadline. While the runner waits for the
 # run, a call also stops at the wait's deadline, but gets at least a second.
@@ -44,7 +48,7 @@ class TargetSize:
 
 
 def artifact_name(target: str, pr_number: int) -> str:
-    """The name binary-size.yml gives its evidence: binary-size-evidence-
+    """The name pr.yml's binary-size job gives its evidence: binary-size-evidence-
     <os>-<arch>-<pull request number>."""
     arch, os_name = target.split("-", 1)
     return f"binary-size-evidence-{os_name}-{arch}-{pr_number}"
@@ -95,10 +99,33 @@ def gh_json(timeout_seconds: float, *args: str) -> object:
     return json.loads(done.stdout)
 
 
+def _binary_size_jobs_done(repo: str, run_id: int, call_seconds: float) -> bool:
+    """Whether both Linux binary-size jobs in `run_id` have finished (needed
+    because arch-v2 runs inside pr.yml alongside binary-size, so waiting for
+    the whole pr.yml run to complete would deadlock)."""
+    pages = gh_json(
+        call_seconds,
+        "api",
+        "--paginate",
+        "--slurp",
+        f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+    )
+    if not isinstance(pages, list):
+        return False
+    statuses = {
+        job["name"]: job.get("status")
+        for page in pages
+        if isinstance(page, dict)
+        for job in page.get("jobs", [])
+        if isinstance(job, dict) and isinstance(job.get("name"), str)
+    }
+    return all(statuses.get(name) == "completed" for name in BINARY_SIZE_JOBS)
+
+
 def find_run(repo: str, head_sha: str, wait_seconds: int) -> tuple[int | None, str]:
-    """Waits for the newest finished Binary Size run of `head_sha`. Returns its
-    ID, or None and why there is none. A failed or slow `gh` call is tried
-    again until the deadline, since GitHub's API fails now and then."""
+    """Waits for the newest PR run of `head_sha` whose Binary Size jobs finished.
+    Returns its ID, or None and why there is none. A failed or slow `gh` call is
+    tried again until the deadline, since GitHub's API fails now and then."""
     deadline = time.monotonic() + wait_seconds
     while True:
         call_seconds = min(GH_CALL_TIMEOUT_SECONDS, max(GH_MIN_CALL_SECONDS, deadline - time.monotonic()))
@@ -111,7 +138,7 @@ def find_run(repo: str, head_sha: str, wait_seconds: int) -> tuple[int | None, s
             if not isinstance(runs, dict):
                 raise ValueError(f"the runs reply is not an object: {type(runs).__name__}")
             found = sorted(runs.get("workflow_runs", []), key=lambda run: run["run_number"], reverse=True)
-            if found and found[0]["status"] == "completed":
+            if found and (found[0]["status"] == "completed" or _binary_size_jobs_done(repo, int(found[0]["id"]), call_seconds)):
                 return int(found[0]["id"]), ""
             why = "the Binary Size run did not finish in time" if found else "no Binary Size run for this commit"
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as error:

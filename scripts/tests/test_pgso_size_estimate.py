@@ -382,7 +382,7 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(self.timeouts, [])
 
     def test_the_budget_ends_before_the_step_timeout(self) -> None:
-        step = workflow_step((WORKFLOWS / "binary-size.yml").read_text(encoding="utf-8"), "      - name: Estimate the PGSO size\n")
+        step = workflow_step((WORKFLOWS / "pr.yml").read_text(encoding="utf-8"), "      - name: Estimate the PGSO size\n")
         minutes = int(re.search(r"(?m)^        timeout-minutes: ([0-9]+)$", step).group(1))
         # The rest of the step (Python start, the summary) needs well under a minute.
         self.assertLessEqual(estimator.TOTAL_SECONDS, minutes * 60 - 60)
@@ -464,14 +464,14 @@ class CommandTests(unittest.TestCase):
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.workflow = (WORKFLOWS / "binary-size.yml").read_text(encoding="utf-8")
+        self.workflow = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
         self.step = estimate_step(self.workflow)
 
     def test_the_estimate_runs_on_pull_requests_and_never_fails_the_job(self) -> None:
         self.assertTrue(
             has_line(
                 self.step,
-                "if: ${{ !cancelled() && matrix.os == 'linux' && github.event_name == 'pull_request' }}",
+                "if: ${{ !cancelled() && github.event_name == 'pull_request' }}",
             )
         )
         self.assertTrue(has_line(self.step, "continue-on-error: true"))
@@ -481,22 +481,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(estimate_job_reads_actions(self.workflow))
 
     def test_a_commented_out_permission_does_not_let_the_estimate_read_actions(self) -> None:
-        # An `actions: read` before the macos job, or in a comment, does not
-        # count.
-        broken = comment_out(self.workflow, "actions: read")
-        self.assertIn("actions: read", workflow_job(broken, "compare"))
+        broken = comment_out(comment_out(self.workflow, "actions: read"), "actions: write")
+        self.assertIn("actions: write", workflow_job(broken, "binary-size"))
         self.assertFalse(estimate_job_reads_actions(broken))
 
     def test_actions_read_under_another_key_is_no_permission(self) -> None:
         # `actions: read` under the job's `env:` does not count. A
         # commented-out block is checked beside it.
-        job = workflow_job(self.workflow, "compare")
+        job = workflow_job(self.workflow, "binary-size")
         for moved in ("    env:\n      actions: read\n", "    # permissions:\n      # actions: read\n"):
             with self.subTest(moved=moved):
                 start = self.workflow.index(job)
-                body = comment_out(job, "actions: read").replace("    steps:\n", f"{moved}    steps:\n", 1)
+                body = comment_out(job, "actions: write").replace("    steps:\n", f"{moved}    steps:\n", 1)
                 broken = self.workflow[:start] + body + self.workflow[start + len(job) :]
-                self.assertIn(moved, workflow_job(broken, "compare"))
+                self.assertIn(moved, workflow_job(broken, "binary-size"))
                 self.assertFalse(estimate_job_reads_actions(broken))
 
     def test_the_jobs_own_permissions_replace_the_workflows(self) -> None:
@@ -543,9 +541,11 @@ class WorkflowTests(unittest.TestCase):
         # The step ends at the next step, named or not, so an unnamed step's
         # key below it does not count as the estimate's.
         unnamed = "      - run: echo next\n        continue-on-error: true\n"
-        broken = comment_out(self.workflow, "continue-on-error: true").replace(
-            "\n      - name: Upload macOS binaries", f"\n{unnamed}      - name: Upload macOS binaries", 1
+        job = workflow_job(self.workflow, "binary-size")
+        edited_job = comment_out(job, "continue-on-error: true").replace(
+            "\n      - name: Attribute Linux size growth", f"\n{unnamed}      - name: Attribute Linux size growth", 1
         )
+        broken = self.workflow.replace(job, edited_job, 1)
         self.assertIn(unnamed, broken)
         self.assertFalse(has_line(estimate_step(broken), "continue-on-error: true"))
 

@@ -42,7 +42,7 @@ pub const ConsumeFn = *const fn (alloc: Allocator, reader: *std.Io.Reader, reque
 /// The connection's extra headers with their values read from the
 /// environment (and any helper headers), plus the header its protocol needs.
 /// Free with `deinit`, which wipes the values.
-pub const Headers = struct {
+const Headers = struct {
     list: []std.http.Header = &.{},
     /// How many entries of `list` own a value. Settings headers come first
     /// (`0..settings_owned`), followed by helper headers (`settings_owned..owned`).
@@ -177,11 +177,12 @@ test "a custom connection's error masks a secret whole when another sits inside 
 }
 
 fn expired(deadline: std.Io.Clock.Timestamp) bool {
-    return !std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io.getIo(), .awake), .lt, deadline);
+    return !std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io.getIo(), deadline.clock), .lt, deadline);
 }
 
 fn phaseDeadline(milliseconds: i64, caller: ?std.Io.Clock.Timestamp) std.Io.Clock.Timestamp {
-    const phase = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(milliseconds) });
+    const clock: std.Io.Clock = if (caller) |deadline| deadline.clock else .awake;
+    const phase = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = clock, .raw = .fromMilliseconds(milliseconds) });
     if (caller) |deadline| if (std.Io.Clock.Timestamp.compare(deadline, .lt, phase)) return deadline;
     return phase;
 }
@@ -190,7 +191,7 @@ fn commandConnection(definition: *const definitions.Definition) command_auth.Con
     return .{
         .identity = definition.binding_identity(),
         .argv = definition.auth.command,
-        .cwd = definition.working_dir orelse io.homeDir(),
+        .cwd = io.homeDir(),
     };
 }
 
@@ -1491,7 +1492,7 @@ test "a configured model list request wipes the error body it reads" {
     try scan.expectWiped();
 }
 
-test "commandConnection uses definition working_dir when set and falls back to homeDir" {
+test "commandConnection uses homeDir as its working directory" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1504,8 +1505,4 @@ test "commandConnection uses definition working_dir when set and falls back to h
     defer reg.deinit(alloc);
     const s = reg.get("s").?;
     try std.testing.expectEqualStrings(home, commandConnection(s).cwd.?);
-
-    var mod_def = s.*;
-    mod_def.working_dir = "/tmp/mods/glm";
-    try std.testing.expectEqualStrings("/tmp/mods/glm", commandConnection(&mod_def).cwd.?);
 }

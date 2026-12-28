@@ -4,7 +4,7 @@
 //!
 //! The thread that takes a cancel (the ACP reader, the terminal's input, or
 //! `fx ask`'s signal handler) only sets the turn's cancel flag and calls
-//! `wake`, so no input or render path waits on the disk (`RULES.md` R2.1).
+//! `wake`, so no input or render path waits on the disk (`RULES.md` H3).
 //! The marker then runs the session adapter's scan, which writes each
 //! missing mark. A close calls `waitMarked`, which waits for a scan that
 //! started after its call to find no mark missing, up to one shared deadline
@@ -16,10 +16,10 @@
 //! waiter saw, or at its time, so neither can spin on an event it already
 //! took, and neither can miss the stop.
 //!
-//! The sessions that watch a cancel own it (`RULES.md` R3.9): it runs from
+//! The sessions that watch a cancel own it (`RULES.md` D7): it runs from
 //! the first `start` while one of them is open, and the end of the last one
 //! asks it to stop (`release`) and never waits for it, since that end runs on
-//! the input loop for `/new`, a resume, or a switch (R2.1). The marker is the
+//! the input loop for `/new`, a resume, or a switch (RULES H3). The marker is the
 //! process's, shared by every host in it, such as the libfx engines of one
 //! Node process. A host's end (`stopAndAwait`) stops and awaits it only once
 //! no session in the process watches a cancel: while one does, the marker
@@ -105,11 +105,8 @@ var generation: std.atomic.Value(u32) = .init(0);
 /// started after it.
 var running: std.atomic.Value(bool) = .init(false);
 var stops: std.atomic.Value(u32) = .init(0);
-/// Scans begun and finished, and the missing marks the newest finished
-/// scan left.
+/// Scans begun.
 var scans_started: std.atomic.Value(u64) = .init(0);
-var scans_done: std.atomic.Value(u64) = .init(0);
-var missing: std.atomic.Value(usize) = .init(0);
 /// One past the start number of the newest-started scan that found no mark
 /// missing. A close's wait is done once it passes the scan count at its call:
 /// a scan that began after the call found every mark. A stopped task's scan
@@ -263,8 +260,7 @@ fn markerMain(scan: Scan, taken_at_start: u32, mine: u32) void {
         const number = scans_started.fetchAdd(1, .seq_cst);
         left = scan();
         if (left == 0) _ = clean_through.fetchMax(number + 1, .seq_cst);
-        missing.store(left, .seq_cst);
-        _ = scans_done.fetchAdd(1, .seq_cst);
+        if (builtin.is_test) _ = scans_done.fetchAdd(1, .seq_cst);
         scanned.raise();
     }
 }
@@ -286,6 +282,8 @@ pub fn resetForTest() void {
 
 /// Test-only: the marker tasks running now.
 var markers_running: std.atomic.Value(u32) = .init(0);
+/// Test-only: scans finished.
+var scans_done: std.atomic.Value(u64) = .init(0);
 /// Test-only: raised each time a host's end begins to await the marker tasks.
 var awaits_begun: Signal = .{};
 
@@ -324,18 +322,6 @@ pub fn letGoOnceAwaitedForTest(awaits_seen: u32) bool {
 /// Test-only: how long a held scan waits at most for its test to let it go,
 /// so a test that fails does not hang.
 const held_cap_ms: i64 = 10_000;
-
-/// Test-only: the scans the marker finished.
-fn scansDoneForTest() u64 {
-    if (comptime !builtin.is_test) @compileError("scansDoneForTest is test-only");
-    return scans_done.load(.seq_cst);
-}
-
-/// Test-only: the marks the newest finished scan left missing.
-fn missingForTest() usize {
-    if (comptime !builtin.is_test) @compileError("missingForTest is test-only");
-    return missing.load(.seq_cst);
-}
 
 /// Test-only: whether a marker runs.
 pub fn runningForTest() bool {

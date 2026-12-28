@@ -40,7 +40,7 @@ pub fn activityBand(activity: activity_overlay.ActivityPlacement) FrameBand {
             .bottom = transient.row +| transient.row_count -| 1,
             .owner = .activity,
         },
-        .none, .overlay_entry => FrameBand.empty(.activity),
+        .none => FrameBand.empty(.activity),
     };
 }
 
@@ -67,10 +67,8 @@ pub const FrameInvalidationReason = enum {
     viewport_reanchor,
     terminal_scroll,
     external_clear,
-    toggle_command_output,
     partial_write,
     shadow_feed_failure,
-    diagnostic_wipe,
     reserved_gap_clear,
     /// The screen shows another theme's colors, as when the `/theme` list
     /// previews one: every row is drawn again, never kept, and a diff writes
@@ -80,15 +78,15 @@ pub const FrameInvalidationReason = enum {
 
 fn frameInvalidationSeverity(reason: FrameInvalidationReason) u8 {
     return switch (reason) {
-        .reserved_gap_clear => 0,
-        .external_clear, .toggle_command_output, .screen_recolor => 1,
+        // Keep scroll below every full-repaint reason so collapsing invalidations
+        // cannot mask an external clear, viewport reanchor, or resize.
+        .reserved_gap_clear, .terminal_scroll => 0,
+        .external_clear, .screen_recolor => 1,
         .owned_band_change => 2,
         .viewport_reanchor => 2,
-        .terminal_scroll => 3,
         .resize => 4,
         .partial_write => 5,
         .shadow_feed_failure => 6,
-        .diagnostic_wipe => 7,
     };
 }
 
@@ -297,30 +295,14 @@ pub const FrameCursorTarget = struct {
     visible: bool,
 };
 
-pub const TranscriptPaintResult = struct {
-    painted_rows: u16,
-    first_row: u16,
-    last_row: u16,
-    replaceable_start_row: u16,
-};
-
 pub const ActivityPaintResult = struct {
     painted: bool,
-    row: u16,
     overlay: bool,
-};
-
-pub const FooterPaintResult = struct {
-    painted_rows: u16,
-    top_row: u16,
-    cursor_row: u16,
-    cursor_col: u16,
 };
 
 const PaintPlanError = error{
     InvalidPaintPlan,
     InvalidTerminalDimensions,
-    TerminalTooSmall,
     InvalidBand,
     BandOverlap,
     InvalidActivityPlacement,
@@ -343,8 +325,6 @@ pub const PaintPlan = struct {
     footer_clean_allowed: bool,
     synchronized_update: bool,
     cursor_target: ?FrameCursorTarget,
-    bottom_reserved_rows: u16,
-    preserve_scrollback: bool,
     reset_terminal: bool = false,
 
     pub fn validate(self: PaintPlan) PaintPlanError!void {
@@ -398,11 +378,6 @@ pub const PaintPlan = struct {
                 }
                 if (self.activity.transcriptReservationRows() == 0) return error.InvalidActivityPlacement;
             },
-            .overlay_entry => |row| {
-                if (row == 0 or row > self.layout.rows) return error.InvalidActivityPlacement;
-                if (!self.transcript_band.containsRow(row)) return error.InvalidActivityPlacement;
-                if (!self.activity_band.isEmpty()) return error.InvalidActivityPlacement;
-            },
         }
     }
 };
@@ -439,8 +414,8 @@ pub fn validateInvalidationRange(plan: PaintPlan, range: FrameInvalidationRange)
     if (range.top == 0 or range.bottom == 0 or range.bottom < range.top) return error.InvalidInvalidationRange;
     if (range.bottom > plan.layout.rows) return error.InvalidInvalidationRange;
     switch (range.reason) {
-        .diagnostic_wipe, .reserved_gap_clear, .terminal_scroll, .viewport_reanchor => return,
-        .resize, .owned_band_change, .external_clear, .toggle_command_output, .partial_write, .shadow_feed_failure, .screen_recolor => {},
+        .reserved_gap_clear, .terminal_scroll, .viewport_reanchor => return,
+        .resize, .owned_band_change, .external_clear, .partial_write, .shadow_feed_failure, .screen_recolor => {},
     }
     if (invalidationIntersectsOwnedBand(plan, range)) return;
     return error.InvalidInvalidationRange;
@@ -544,38 +519,6 @@ fn validateCursor(layout: Layout, cursor: FrameCursorTarget) PaintPlanError!void
     if (cursor.col == 0 or cursor.col > layout.cols) return error.CursorOutOfBounds;
 }
 
-pub fn transcriptBottomLimit(
-    footer_top: u16,
-    activity: activity_overlay.ActivityPlacement,
-    bottom_reserved_rows: u16,
-) u16 {
-    if (footer_top <= 1) return 0;
-    var bottom = footer_top - 1;
-    if (activity.reservedTopRow()) |reserved_top| {
-        if (reserved_top <= 1) return 0;
-        bottom = @min(bottom, reserved_top - 1);
-    } else if (bottom_reserved_rows > 0) {
-        if (bottom_reserved_rows >= bottom) return 0;
-        bottom -= bottom_reserved_rows;
-    }
-    return bottom;
-}
-
-test "transcript bottom limit excludes reserved activity and idle gap rows" {
-    try std.testing.expectEqual(
-        @as(u16, 39),
-        transcriptBottomLimit(42, .{ .transient_row = .{ .row = 41, .gap_above_rows = 1 } }, 2),
-    );
-    try std.testing.expectEqual(
-        @as(u16, 40),
-        transcriptBottomLimit(42, .none, 1),
-    );
-    try std.testing.expectEqual(
-        @as(u16, 41),
-        transcriptBottomLimit(42, .none, 0),
-    );
-}
-
 test "activity band maps transient rows and overlay ownership" {
     try std.testing.expectEqual(
         FrameBand{ .top = 8, .bottom = 9, .owner = .activity },
@@ -585,7 +528,6 @@ test "activity band maps transient rows and overlay ownership" {
         FrameBand{ .top = 6, .bottom = 9, .owner = .activity },
         activityBand(.{ .transient_row = .{ .row = 8, .row_count = 2, .gap_above_rows = 1, .tool_row = 6 } }),
     );
-    try std.testing.expect(activityBand(.{ .overlay_entry = 7 }).isEmpty());
     try std.testing.expect(activityBand(.none).isEmpty());
 }
 
@@ -731,8 +673,6 @@ fn validPlan() PaintPlan {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .viewport = .{
             .top_row = 2,
@@ -764,8 +704,6 @@ fn validPlan() PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 22, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 

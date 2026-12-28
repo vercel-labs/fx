@@ -347,10 +347,10 @@ FileNext ==
 \* ---- The running terminal app's reload ----
 \* The terminal app reads the files' stamp at a check (`refreshHost`): before a prompt, when a person opens /mcp,
 \* runs a /mcp command, or /trust, and after a /mcp command changed the config. A changed stamp starts a reload,
-\* which runs as a task and never on the input loop: it reads the profile, waits on each mod pin another fx holds,
+\* which runs as a task and never on the input loop: it reads the profile,
 \* then reads the project's file, and changes the host once its gate lets it. The stamp it keeps is of the bytes it
 \* read, file by file (`builtins/mcp.zig` `loadNativeConfigs`, `config_stamp.zig`), never of a later read of the
-\* files, so a change after a file's read, such as a removal while the reload waits on a pin, always reads as a
+\* files, so a change after a file's read, such as a removal while the reload reads the project's file, always reads as a
 \* change at the next check. A reload a prompt started
 \* waits at its gate while any turn runs, so a turn keeps the servers it started with; a person's check opens the
 \* gate. Each pass of the loop opens a waiting gate while no turn runs and closes it again while one does. A prompt
@@ -379,9 +379,9 @@ ProjectRead(v) == [kind |-> "loaded", runs |-> [v.runs EXCEPT !["project"] = Loa
 VARIABLES
     host,          \* what the host runs
     stamp,         \* the files as fx last saw them: at a check that started or marked a reload, or as a reload read them
-    job,           \* the reload: "none"; "reading", before it read the profile; "pinning", while it waits on the mod
-                   \* pins; "read", at its gate; "changing", past its gate; "done", its outcome waiting for the input
-                   \* loop
+    job,           \* the reload: "none"; "reading", before it read the profile; "profile_read", after reading the
+                   \* profile and before reading the project's file; "read", at its gate; "changing", past its gate;
+                   \* "done", its outcome waiting for the input loop
     snap,          \* what the reload read, or NoView
     taken,         \* the stamp the reload keeps: of each file's bytes as it read them, or NoView
     gate,          \* "wait", "go", "passed" once the reload went on to change the host, or "cancelled"
@@ -402,7 +402,7 @@ rvars == <<host, stamp, job, snap, taken, gate, now, due, turn, waiting, late, c
 RTypeOK ==
     /\ host \in [Files -> SUBSET Names]
     /\ stamp \in Views \cup {NoView}
-    /\ job \in {"none", "reading", "pinning", "read", "changing", "done"}
+    /\ job \in {"none", "reading", "profile_read", "read", "changing", "done"}
     /\ snap \in Views \cup Partial \cup {NoView}
     /\ taken \in Views \cup Partial \cup {NoView}
     /\ gate \in {"wait", "go", "passed", "cancelled"}
@@ -421,8 +421,8 @@ RInit ==
 
 Running == job # "none"
 
-\* The reload has not gone on to change the host: it reads the files, waits on the pins, or waits at its gate.
-Before == job \in {"reading", "pinning", "read"}
+\* The reload has not gone on to change the host: it reads the profile, reads the project's file, or waits at its gate.
+Before == job \in {"reading", "profile_read", "read"}
 
 \* What a waiting prompt waits for (`State.reloadPending`): the reload that runs, or the one more after it.
 Pending == Running \/ due # "no"
@@ -434,9 +434,9 @@ ReloadFiles == held = NoTypo /\ ~both /\ ~big
 Opened == IF Before /\ gate = "wait" THEN "go" ELSE gate
 Closed == IF Before /\ gate = "go" /\ ~now THEN "wait" ELSE gate
 
-\* The running reload read a file past a change: the profile, while it waits on the pins, or either file after.
+\* The running reload read a file past a change: the profile, before reading the project's file, or either file after.
 ReadPast ==
-    \/ job = "pinning" /\ (InspectFailed \/ snap.runs["profile"] # LoadedNames("profile"))
+    \/ job = "profile_read" /\ (InspectFailed \/ snap.runs["profile"] # LoadedNames("profile"))
     \/ job \in {"read", "done"} /\ snap # DiskView
 
 \* The input loop's check (`refreshHost`), from a person ("now": `.files`, or `.requested` after a /mcp command's
@@ -530,14 +530,14 @@ ReadProfile ==
     /\ Reload /\ job = "reading"
     /\ IF InspectFailed
        THEN /\ snap' = Failed /\ taken' = Failed /\ job' = "done"
-       ELSE /\ snap' = ProfileRead /\ taken' = ProfileRead /\ job' = "pinning"
+       ELSE /\ snap' = ProfileRead /\ taken' = ProfileRead /\ job' = "profile_read"
     /\ missed' = FALSE
     /\ UNCHANGED <<host, stamp, gate, now, due, turn, waiting, late, closing, changedInTurn, changedAtExit, early>>
 
-\* Once the mod pins let it, it reads the project's file and stamps it too. Its stamp of the profile stays the one
-\* of the bytes it read before the wait.
+\* Next it reads the project's file and stamps it too. Its stamp of the profile stays the one
+\* of the bytes it read earlier.
 ReadProject ==
-    /\ Reload /\ job = "pinning"
+    /\ Reload /\ job = "profile_read"
     /\ snap' = ProjectRead(snap)
     /\ taken' = ProjectRead(taken)
     /\ job' = "read"

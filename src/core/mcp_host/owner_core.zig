@@ -30,7 +30,9 @@ const wire = @import("owner_wire.zig");
 
 const engine = mcp.engine;
 
-/// One socket, numbered by the shell and never reused.
+/// One socket, numbered by the shell. A number goes to a later socket only once
+/// nothing names it: its leave is applied here, and the shell holds none of its
+/// events (`owner.zig` `stepOrHold`, `reapConnections`).
 pub const ClientId = enum(u32) { _ };
 
 /// One call, numbered once and never reused, so a late answer can never reach
@@ -101,7 +103,7 @@ pub const State = struct {
         state.next_call = 1;
     }
 
-    pub fn clientOf(state: *const State, id: ClientId) ?*const Client {
+    fn clientOf(state: *const State, id: ClientId) ?*const Client {
         const index = @backingInt(id);
         if (index == 0 or index > max_clients) return null;
         if (state.clients[index - 1]) |*client| return client;
@@ -119,7 +121,7 @@ const IssueFailed = struct { call: CallId };
 const EngineCalled = struct { handle: engine.Handle, outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, oversized: bool, answer: ?[]const u8 = null, refused_bytes: u32 = 0, refused_body: bool = false, lost_why: ?mcp.server.LostWhy = null };
 const EngineProgress = struct { handle: engine.Handle, progress: f64, total: ?f64, message: ?[]const u8 };
 const EngineInput = struct { handle: engine.Handle, requests: []const u8 };
-const EngineQuestion = struct { key: Key, slot: u8, n: u32, kind: QuestionKind, params: []const u8, version: ?[]const u8, required: bool = false };
+const EngineQuestion = struct { key: Key, slot: u8, n: u32, kind: QuestionKind, params: []const u8, required: bool = false };
 
 pub const Event = union(enum) {
     /// The shell numbered a new connection.
@@ -147,6 +149,7 @@ pub const Event = union(enum) {
     issue_failed: IssueFailed,
     engine_phase: struct { key: Key, phase: engine.Phase },
     engine_tools: struct { key: Key, ok: bool, fresh: bool, needs_auth: bool },
+    engine_tools_stale: struct { key: Key },
     engine_called: EngineCalled,
     engine_progress: EngineProgress,
     /// The call's 2026 input requests, as JSON text that lives until the
@@ -167,6 +170,7 @@ pub const Broadcast = union(enum) {
     tools: struct { ok: bool, fresh: bool, needs_auth: bool },
     status,
     stopped_idle,
+    tools_stale,
     elicitation_complete: u8,
     elicit_withdrawn: u8,
 };
@@ -174,7 +178,7 @@ pub const Broadcast = union(enum) {
 /// Why a client's request was refused, so its session can fall back. The wire
 /// message carries the same names, so the owner sends one without a mapping
 /// table to keep in step.
-pub const Refuse = wire.Refused;
+const Refuse = wire.Refused;
 
 /// User state the core drops.
 pub const Drop = enum {
@@ -221,7 +225,7 @@ pub const Effect = union(enum) {
     cancel: struct { handle: engine.Handle },
     respond: struct { handle: engine.Handle, values: []const u8 = "" },
     answer: struct { key: Key, slot: u8, n: u32, action: mcp.elicitation.Action, content: ?[]const u8 = null },
-    log: struct { what: Drop, client: ?ClientId = null, key: ?Key = null },
+    log: struct { what: Drop, client: ?ClientId = null },
 };
 
 pub const Output = struct {
@@ -260,6 +264,7 @@ pub fn step(state: *State, event: Event, out: *Output) void {
         .issue_failed => |failed| onIssueFailed(state, failed.call, out),
         .engine_phase => |phase| out.push(.{ .broadcast = .{ .key = phase.key, .what = .{ .phase = phase.phase } } }),
         .engine_tools => |tools| out.push(.{ .broadcast = .{ .key = tools.key, .what = .{ .tools = .{ .ok = tools.ok, .fresh = tools.fresh, .needs_auth = tools.needs_auth } } } }),
+        .engine_tools_stale => |stale| out.push(.{ .broadcast = .{ .key = stale.key, .what = .tools_stale } }),
         .engine_status => |status| out.push(.{ .broadcast = .{ .key = status.key, .what = .status } }),
         .engine_stopped_idle => |stopped| out.push(.{ .broadcast = .{ .key = stopped.key, .what = .stopped_idle } }),
         .engine_called => |called| onEngineCalled(state, called, out),
@@ -356,8 +361,8 @@ fn onGone(state: *State, id: ClientId, out: *Output) void {
 fn onUnregister(state: *State, id: ClientId, key: Key, out: *Output) void {
     const index = @backingInt(id);
     if (index == 0 or index > max_clients or state.clients[index - 1] == null) return out.push(.{ .log = .{ .what = .unknown_client } });
-    const slot = slotForMut(state, key) orelse return out.push(.{ .log = .{ .what = .unregister_unregistered, .client = id, .key = key } });
-    if (!slot.clients.isSet(index - 1)) return out.push(.{ .log = .{ .what = .unregister_unregistered, .client = id, .key = key } });
+    const slot = slotForMut(state, key) orelse return out.push(.{ .log = .{ .what = .unregister_unregistered, .client = id } });
+    if (!slot.clients.isSet(index - 1)) return out.push(.{ .log = .{ .what = .unregister_unregistered, .client = id } });
     // A question routed to it on this key can never be answered now.
     for (&state.questions) |*maybe| {
         const question = if (maybe.*) |*value| value else continue;
@@ -431,13 +436,13 @@ fn onRespond(state: *State, client: ClientId, id: u32, values: []const u8, out: 
 
 fn onAnswer(state: *State, answer: AnswerRequest, out: *Output) void {
     if (!registered(state, answer.client, answer.key)) {
-        return out.push(.{ .log = .{ .what = .answer_unregistered, .client = answer.client, .key = answer.key } });
+        return out.push(.{ .log = .{ .what = .answer_unregistered, .client = answer.client } });
     }
     const index = questionIndex(state, answer.key, answer.slot, answer.n) orelse {
-        return out.push(.{ .log = .{ .what = .answer_unknown, .client = answer.client, .key = answer.key } });
+        return out.push(.{ .log = .{ .what = .answer_unknown, .client = answer.client } });
     };
     if (state.questions[index].?.client != answer.client) {
-        return out.push(.{ .log = .{ .what = .answer_other, .client = answer.client, .key = answer.key } });
+        return out.push(.{ .log = .{ .what = .answer_other, .client = answer.client } });
     }
     state.questions[index] = null;
     out.push(.{ .answer = .{ .key = answer.key, .slot = answer.slot, .n = answer.n, .action = answer.action, .content = answer.content } });
@@ -505,13 +510,13 @@ fn onEngineInput(state: *State, input: EngineInput, out: *Output) void {
 
 fn onEngineQuestion(state: *State, question: EngineQuestion, out: *Output) void {
     const caller = singleCaller(state, question.key, question.kind) orelse {
-        out.push(.{ .log = .{ .what = .question_declined, .key = question.key } });
+        out.push(.{ .log = .{ .what = .question_declined } });
         return out.push(.{ .answer = .{ .key = question.key, .slot = question.slot, .n = question.n, .action = .cancel } });
     };
     const held = freeQuestion(state) orelse {
         // Nobody's answer could be told apart with more questions than this
         // holds, so the server is told to cancel rather than wait.
-        out.push(.{ .log = .{ .what = .question_declined, .key = question.key } });
+        out.push(.{ .log = .{ .what = .question_declined } });
         return out.push(.{ .answer = .{ .key = question.key, .slot = question.slot, .n = question.n, .action = .cancel } });
     };
     state.questions[held] = .{ .key = question.key, .slot = question.slot, .n = question.n, .client = caller };
@@ -524,7 +529,6 @@ fn onEngineQuestion(state: *State, question: EngineQuestion, out: *Output) void 
                     .slot = question.slot,
                     .n = question.n,
                     .params = question.params,
-                    .version = question.version,
                     // A required question is one its call's -32042 answer listed: the
                     // session shows it with that call and answers it when the user
                     // chooses, as the session's own engine does.
@@ -598,6 +602,12 @@ fn endCall(state: *State, call: *Call) void {
             return;
         }
     }
+}
+
+/// Whether the route table knows `id`: it said hello and its leave has not stepped.
+pub fn hasClient(state: *const State, id: ClientId) bool {
+    const index = @backingInt(id);
+    return index != 0 and index <= max_clients and state.clients[index - 1] != null;
 }
 
 fn clientOrRefuse(state: *State, id: ClientId, out: *Output) ?ClientId {
@@ -773,7 +783,7 @@ test "a 2025 question with one caller goes to it, and with two it is declined" {
     issue(&s, first, 10, &output);
 
     output = .{};
-    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 1, .kind = .form, .params = "{}", .version = "2025-11-25" } }, &output);
+    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 1, .kind = .form, .params = "{}" } }, &output);
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expectEqual(@as(u32, 1), @backingInt(output.effects()[0].send.to));
 
@@ -782,7 +792,7 @@ test "a 2025 question with one caller goes to it, and with two it is declined" {
     const second = startCall(&s, 2, 1, key_a, &output);
     issue(&s, second, 11, &output);
     output = .{};
-    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 2, .kind = .form, .params = "{}", .version = "2025-11-25" } }, &output);
+    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 2, .kind = .form, .params = "{}" } }, &output);
     try testing.expect(!hasEffect(output.effects(), .send));
     try testing.expect(hasEffect(output.effects(), .answer));
     try testing.expect(hasEffect(output.effects(), .log));
@@ -797,7 +807,7 @@ test "a question the only caller cannot show is declined" {
     const only = startCall(&s, 1, 1, key_a, &output);
     issue(&s, only, 10, &output);
     output = .{};
-    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 1, .kind = .url, .params = "{}", .version = "2025-11-25" } }, &output);
+    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 1, .kind = .url, .params = "{}" } }, &output);
     try testing.expect(!hasEffect(output.effects(), .send));
     try testing.expect(hasEffect(output.effects(), .answer));
 }
@@ -890,7 +900,7 @@ test "an unregister answers cancel the questions it held on that key" {
     register(&s, 1, key_a, true, true, &output);
     const only = startCall(&s, 1, 1, key_a, &output);
     issue(&s, only, 10, &output);
-    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 1, .kind = .form, .params = "{}", .version = "2025-11-25" } }, &output);
+    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 1, .kind = .form, .params = "{}" } }, &output);
     try testing.expect(hasEffect(output.effects(), .send));
 
     output = .{};
@@ -938,12 +948,16 @@ test "phase, tools, status, and stopped_idle go to every registered client" {
         .{ .engine_tools = .{ .key = key_a, .ok = true, .fresh = false, .needs_auth = false } },
         .{ .engine_status = .{ .key = key_a } },
         .{ .engine_stopped_idle = .{ .key = key_a } },
+        .{ .engine_tools_stale = .{ .key = key_a } },
     }) |event| {
         output = .{};
         step(&s, event, &output);
         try testing.expectEqual(@as(usize, 1), output.len);
         try testing.expectEqual(key_a[0], output.effects()[0].broadcast.key[0]);
     }
+    output = .{};
+    step(&s, .{ .engine_tools_stale = .{ .key = key_a } }, &output);
+    try testing.expect(output.effects()[0].broadcast.what == .tools_stale);
 }
 
 test "a cancel that comes before its call's handle is applied when it arrives" {
@@ -987,7 +1001,7 @@ test "an answer for a question goes only from the client it was shown to" {
     const first = startCall(&s, 1, 1, key_a, &output);
     issue(&s, first, 10, &output);
     output = .{};
-    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 7, .kind = .form, .params = "{}", .version = "2025-11-25" } }, &output);
+    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 7, .kind = .form, .params = "{}" } }, &output);
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expectEqual(@as(u32, 1), @backingInt(output.effects()[0].send.to));
 
@@ -1013,7 +1027,7 @@ test "a client that leaves answers the questions it holds and disconnects the ke
     const first = startCall(&s, 1, 1, key_a, &output);
     issue(&s, first, 10, &output);
     output = .{};
-    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 3, .kind = .form, .params = "{}", .version = "2025-11-25" } }, &output);
+    step(&s, .{ .engine_question = .{ .key = key_a, .slot = 1, .n = 3, .kind = .form, .params = "{}" } }, &output);
 
     // Session 2 still uses the key, so it stays; the held question is declined.
     output = .{};
@@ -1460,7 +1474,7 @@ fn randomRun(random: std.Random, steps: usize) !void {
                 const handle = pickLive(&model, random) orelse break :blk .{ .engine_phase = .{ .key = key, .phase = .idle } };
                 break :blk .{ .engine_input = .{ .handle = handle, .requests = "[]" } };
             },
-            17 => .{ .engine_question = .{ .key = key, .slot = 1, .n = 1 + random.uintLessThan(u32, 3), .kind = if (random.boolean()) .form else .url, .params = "{}", .version = "2025-11-25" } },
+            17 => .{ .engine_question = .{ .key = key, .slot = 1, .n = 1 + random.uintLessThan(u32, 3), .kind = if (random.boolean()) .form else .url, .params = "{}" } },
             18 => .{ .answer = .{ .client = @fromBackingInt(client), .key = key, .slot = 1, .n = 1 + random.uintLessThan(u32, 3), .action = .cancel } },
             19 => blk: {
                 if (model.gone[client]) break :blk .{ .engine_status = .{ .key = key } };

@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { closeStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   droppedPath,
@@ -1455,7 +1455,7 @@ tmuxTest(
 tmuxTest(
   "a menu typed after a pending image searches with an empty query, and its close gives the image back",
   async () => {
-    testHome = mkdtempSync(join(tmpdir(), "fx-tui-input-"));
+    testHome = makeSkillFixtureRoot();
     stderrPath = join(testHome, "stderr.log");
     writeFileSync(stderrPath, "");
     mkdirSync(join(testHome, ".fx", "skills", "draft-review"), { recursive: true });
@@ -1498,7 +1498,7 @@ tmuxTest(
     const menus: { command: string; open: (pane: string) => boolean }[] = [
       { command: "/settings", open: (pane) => /Settings [1-9]\d*/.test(pane) },
       { command: "/mcp", open: (pane) => catalogMenuShown(pane, "MCP servers") },
-      { command: "/skills", open: (pane) => /^skills\s/m.test(pane) && pane.includes("draft-review") },
+      { command: "/skills", open: (pane) => /^Skills\s/m.test(pane) && pane.includes("draft-review") },
       { command: "/resume", open: (pane) => /Sessions \d+/.test(pane) },
     ];
     for (const menu of menus) {
@@ -1862,7 +1862,7 @@ tmuxTest(
 
     await typeLiteral(active, "/images clear");
     await active.sendKeys("Enter");
-    await active.waitForPane((pane) => pane.includes("cleared pending images"), READY_TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("Cleared pending images"), READY_TIMEOUT);
     expect(localGateway.requests).toHaveLength(0);
     const clearedGrid = await active.capturePaneGrid();
     const currentComposer = lastComposerLine(clearedGrid.join("\n"));

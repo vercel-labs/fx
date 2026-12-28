@@ -29,10 +29,37 @@ export type MutationResult = {
   detail: Record<string, string | number | null>;
 };
 
-export async function specMutations(dir: string, workers: string[]): Promise<MutationResult[]> {
+export type MutationFilter = {
+  ids?: string[];
+  shard?: { index: number; total: number };
+};
+
+function selectMutations(kind: "spec" | "code", list: Mutation[], filter?: MutationFilter): Mutation[] {
+  let chosen = list;
+  if (filter?.ids && filter.ids.length > 0) {
+    const known = new Set(list.map((m) => m.id));
+    const unknown = filter.ids.filter((id) => !known.has(id));
+    if (unknown.length > 0) {
+      throw new Error(`unknown ${kind} mutation id(s): ${unknown.join(", ")}`);
+    }
+    const wanted = new Set(filter.ids);
+    chosen = chosen.filter((m) => wanted.has(m.id));
+  }
+  if (filter?.shard) {
+    const { index, total } = filter.shard;
+    chosen = chosen.filter((_, i) => i % total === index - 1);
+  }
+  if (chosen.length === 0) {
+    throw new Error(`no ${kind} mutations selected`);
+  }
+  return chosen;
+}
+
+export async function specMutations(dir: string, workers: string[], filter?: MutationFilter): Promise<MutationResult[]> {
   const spec = readFileSync(join(SPEC_DIR, "McpCall.tla"), "utf8");
+  const selected = selectMutations("spec", mutations.spec, filter);
   const results: MutationResult[] = [];
-  for (const mutation of mutations.spec) {
+  for (const mutation of selected) {
     const cfgName = mutation.cfg ?? "MCMcpCall.cfg";
     const baseCfg = readFileSync(join(SPEC_DIR, cfgName), "utf8");
     const { invariants } = configNames(baseCfg);
@@ -54,12 +81,13 @@ export async function specMutations(dir: string, workers: string[]): Promise<Mut
   return results;
 }
 
-export async function codeMutations(dir: string, graphs: Graph[], seed: number, randomTraces: number): Promise<MutationResult[]> {
+export async function codeMutations(dir: string, graphs: Graph[], seed: number, randomTraces: number, filter?: MutationFilter): Promise<MutationResult[]> {
   const core = readFileSync(CORE_SOURCE, "utf8");
   const traceCfg = readFileSync(join(SPEC_DIR, "TraceMcpCall.cfg"), "utf8");
   const { invariants } = configNames(traceCfg);
+  const selected = selectMutations("code", mutations.code, filter);
   const results: MutationResult[] = [];
-  for (const mutation of mutations.code) {
+  for (const mutation of selected) {
     const work = join(dir, mutation.id);
     mkdirSync(work, { recursive: true });
     const source = join(work, "core.zig");

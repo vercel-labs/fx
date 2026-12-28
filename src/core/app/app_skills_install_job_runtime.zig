@@ -1,10 +1,10 @@
-//! `/skills install` off the terminal's thread (`RULES.md` R2.1). The command starts one job: an `std.Io` task that
+//! `/skills install` off the terminal's thread (`RULES.md` H3). The command starts one job: an `std.Io` task that
 //! clones the source when it is not a folder, then copies its skills into the skills folder. The tick shows the result
 //! when it ends (`collectSkillsInstallFacts`). The job owns copies of all it reads. The clone has a time limit
 //! (`clone_budget_ms`) and stops through the process door. Esc twice or Ctrl-C stops the running job, which then
 //! says so (input_interrupt_runtime.zig `cancelActiveOperation`); a newer
 //! install retires it instead, and a retired job's result is dropped once it ended. The App owns every job: the exit
-//! cancels them and waits for them until its deadline, and the App's end cancels and awaits them (R3.9).
+//! cancels them and waits for them until its deadline, and the App's end cancels and awaits them (RULES D7).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -17,7 +17,7 @@ const skill_commands = @import("../skills/skill_commands.zig");
 const clone_budget_ms: i64 = 120_000;
 
 /// How a job ended: the install's result, or the error that stopped it before it had one.
-pub const Outcome = union(enum) {
+const Outcome = union(enum) {
     running,
     done: skill_commands.CommandResult,
     failed: anyerror,
@@ -137,11 +137,6 @@ pub const State = struct {
         self.retired = job;
     }
 
-    /// Whether a job runs, or has a result the tick has not shown yet.
-    pub fn running(self: *const State) bool {
-        return self.job != null;
-    }
-
     /// The ended job's outcome, or null while it runs. Valid until `finish`.
     pub fn finished(self: *const State) ?*const Outcome {
         const job = self.job orelse return null;
@@ -197,7 +192,7 @@ pub const State = struct {
     /// The process's exit: cancels every job, waits for each until `deadline_ms` on the awake clock, and frees
     /// nothing, since the process ends next. A job that ended by then is joined. One that has not is left to the
     /// exit: its clone stops with every other child (`process_group.stopEvery`), and the close latch holds its copy,
-    /// so it changes no skill (R3.9, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
+    /// so it changes no skill (RULES D7, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
     pub fn leaveForExit(self: *State, deadline_ms: i64) void {
         self.cancelAll();
         if (self.job) |job| leaveJobForExit(job, deadline_ms);

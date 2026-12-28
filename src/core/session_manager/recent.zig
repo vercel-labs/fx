@@ -145,7 +145,7 @@ fn containsId(ids: []const []const u8, id: []const u8) bool {
     return false;
 }
 
-pub const Built = struct {
+const Built = struct {
     scopes: []const Scope,
     /// Every workspace that has a root session has a scope, so a workspace
     /// without one has no session.
@@ -218,8 +218,6 @@ pub const Header = struct {
     every_workspace: bool,
     /// Borrowed from the bytes the header was decoded from.
     entries: []const Entry,
-    /// Where the rows start: every entry's rows lie past it.
-    rows_start: u64,
 
     pub const Entry = struct {
         workspace: ?[]const u8,
@@ -250,7 +248,7 @@ pub const DecodeError = error{ BadRecentFile, OutOfMemory };
 
 /// Pure: the file's bytes for `scopes`, made from the index `stamp` names.
 /// The caller owns the result.
-pub fn encode(gpa: std.mem.Allocator, stamp: Stamp, built: Built) error{ OutOfMemory, TooLarge }![]u8 {
+fn encode(gpa: std.mem.Allocator, stamp: Stamp, built: Built) error{ OutOfMemory, TooLarge }![]u8 {
     var rows: std.ArrayList(u8) = .empty;
     defer rows.deinit(gpa);
     const Span = struct { offset: u64, len: u32 };
@@ -345,7 +343,7 @@ fn headerLen(head: []const u8) DecodeError!?u32 {
 /// Pure: the header from the file's first bytes, which must hold all of it.
 /// `file_len` is the whole file's length, which every scope must lie within.
 /// The result borrows `head`; its entries live in `arena`.
-pub fn decodeHeader(arena: std.mem.Allocator, head: []const u8, file_len: u64) DecodeError!Header {
+fn decodeHeader(arena: std.mem.Allocator, head: []const u8, file_len: u64) DecodeError!Header {
     const len = (try headerLen(head)) orelse return error.BadRecentFile;
     if (head.len < prefix_len + len) return error.BadRecentFile;
     const bytes = head[prefix_len..][0..len];
@@ -384,7 +382,7 @@ pub fn decodeHeader(arena: std.mem.Allocator, head: []const u8, file_len: u64) D
         entry.* = .{ .workspace = workspace, .boundary = boundary, .rows_offset = rows_offset, .rows_len = rows_len };
     }
     if (!cursor.done()) return error.BadRecentFile;
-    return .{ .stamp = stamp, .every_workspace = every_workspace, .entries = entries, .rows_start = rows_start };
+    return .{ .stamp = stamp, .every_workspace = every_workspace, .entries = entries };
 }
 
 const Cursor = struct {
@@ -418,7 +416,7 @@ const Cursor = struct {
 /// Pure: one scope's rows from its bytes. Every line must be a root `put`
 /// the scope holds, newest first, or the whole file is refused: a writer
 /// only writes such rows. The rows borrow `bytes` and live in `arena`.
-pub fn decodeRows(arena: std.mem.Allocator, bytes: []const u8, entry: Header.Entry) DecodeError![]const Summary {
+fn decodeRows(arena: std.mem.Allocator, bytes: []const u8, entry: Header.Entry) DecodeError![]const Summary {
     return (try decodeFirstRows(arena, bytes, entry, rows_per_scope + 1)).rows;
 }
 
@@ -900,7 +898,7 @@ fn fuzzRecentFile(_: void, smith: *testing.Smith) anyerror!void {
     try checkFile(a, raw);
     // A mutation of a file almost always breaks the header's checksum, and a
     // row is a framed index line, so frame each line too, or the row and
-    // delta decoders never see a mutated payload (R3.2).
+    // delta decoders never see a mutated payload (RULES H8).
     var framed: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {
@@ -1268,7 +1266,7 @@ const store_tests = struct {
         try testing.expectEqual(@as(usize, 1), refused);
     }
 
-    test "an index that a rename replaced gives no first page, and a rebuild writes the file for its new index" {
+    test "an index that a rename replaced gives no first page, and a listing writes the file for its new index" {
         var store: Store = undefined;
         try store.init();
         defer store.deinit();
@@ -1283,7 +1281,8 @@ const store_tests = struct {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         try testing.expect((try store.firstPage(arena_state.allocator(), .all, 3, null)) == null);
-        _ = try store.manager.rebuild();
+        var listed = try store.manager.list(gpa, .all, null, 3);
+        listed.deinit();
         try store.expectFirstPagesMatch(null);
     }
 
@@ -1347,7 +1346,7 @@ const store_tests = struct {
         try store.expectFirstPagesMatch(null);
     }
 
-    test "a temporary file a kill left mid-write changes no first page, and a rebuild sweeps it once old" {
+    test "a temporary file a kill left mid-write changes no first page" {
         var store: Store = undefined;
         try store.init();
         defer store.deinit();
@@ -1357,11 +1356,6 @@ const store_tests = struct {
         const good = try store.recentBytes();
         defer gpa.free(good);
         try store.tmp.dir.writeFile(io, .{ .sub_path = "sessions/v2/.tmp/recent-0011223344556677", .data = good[0 .. good.len / 3] });
-        try store.expectFirstPagesMatch(null);
-        const long_ago: std.Io.Timestamp = .{ .nanoseconds = 1_000 * std.time.ns_per_s };
-        try store.tmp.dir.setTimestamps(io, "sessions/v2/.tmp/recent-0011223344556677", .{ .follow_symlinks = false, .access_timestamp = .{ .new = long_ago }, .modify_timestamp = .{ .new = long_ago } });
-        _ = try store.manager.rebuild();
-        try testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "sessions/v2/.tmp/recent-0011223344556677", .{}));
         try store.expectFirstPagesMatch(null);
     }
 };

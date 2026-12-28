@@ -1,7 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
-const mods_included = @import("../core/config/experiment_build.zig").native;
 const io_mod = @import("../core/shared/io.zig");
 const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -155,6 +153,7 @@ pub fn handleNewLibfxSession(
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
     };
+    server.cancelAndReapActivePrompt(state);
     server.stopSubagentsForSwitch(state);
     try server.releaseActiveSession(state);
     requested_owned = false;
@@ -185,7 +184,6 @@ pub fn handleNewLibfxSession(
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session_id_owned = false;
     model_owned = false;
@@ -241,7 +239,6 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session_id_owned = false;
     model_owned = false;
@@ -348,7 +345,6 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(4),
         .cancel_flag = .init(false),
-        .pending_prompt_id = null,
     };
     defer active.session_rt.deinit(alloc);
     defer active.sink.close();
@@ -509,7 +505,7 @@ fn startV2Session(
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
     // Every check that can refuse the new session runs before the active
-    // prompt stops, so a refused request leaves it running (R2.4, R3.8).
+    // prompt stops, so a refused request leaves it running (RULES D6, RULES D9).
     var plan = (try planOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
     defer plan.deinit(alloc);
     // A session whose first prompt could not send anything is refused here
@@ -782,7 +778,6 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     sink_owned = false;
     sid_owned = false;
@@ -964,7 +959,7 @@ fn handleRestoreSession(
         // reopens it through the ordinary rebinding path below.
         if (sameSessionId(active.session_id, session_id) and workspace != null) {
             // Its pair in the new workspace is checked while it still runs,
-            // so a refusal leaves its prompt running (R2.4, R3.8).
+            // so a refusal leaves its prompt running (RULES D6, RULES D9).
             var saved = try active.sink.currentPreferences(alloc);
             defer saved.deinit(alloc);
             var checked = (try planOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
@@ -1096,6 +1091,9 @@ fn handleRestoreSession(
     // A paged load finds the owed reports once its newest page is out.
     if (paged) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
+    if (v2_resumed) |resumed| if (resumed.cycle_cut) {
+        prompt_handler.sendStoreNotice(state, session_id, session_adapter.open_cut_notice, kind.replaysHistory());
+    };
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
     try sendAvailableCommandsForState(state, alloc, session_id);
@@ -1148,15 +1146,7 @@ fn appendMcpConfigs(
         for (profile.items) |*config| config.deinit(alloc);
         profile.deinit(alloc);
     }
-    var mod_configs: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
-    defer {
-        for (mod_configs.items) |*config| config.deinit(alloc);
-        mod_configs.deinit(alloc);
-    }
-    if (comptime mods_included) {
-        mod_configs = try builtin_mcp.loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
-    }
-    try builtin_mcp.mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &project);
+    try builtin_mcp.mergeNativeConfigs(alloc, &loaded, &profile, &project);
     // Read only while the servers are composed.
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
@@ -1166,14 +1156,6 @@ fn appendMcpConfigs(
     configs.setNotes(alloc, notes);
     try configs.items.appendSlice(alloc, loaded.configs.items);
     loaded.configs.clearRetainingCapacity();
-    if (comptime mods_included) {
-        if (configs.mod_pins) |*p| p.deinit(alloc);
-        configs.mod_pins = loaded.mod_pins;
-        loaded.mod_pins = null;
-        if (configs.mods_root) |r| alloc.free(r);
-        configs.mods_root = loaded.mods_root;
-        loaded.mods_root = null;
-    }
 }
 
 fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
@@ -1212,7 +1194,7 @@ fn loadProjectMcpConfigs(
         choices.choices,
     );
     errdefer workspace.deinit(alloc);
-    traceAcpWorkspaceDiagnostics(workspace.diagnostics.items);
+    builtin_mcp.traceWorkspaceDiagnostics("ACP ", workspace.diagnostics.items);
     // Project servers run in the session's workspace, which a client `cwd`
     // may have moved away from the directory fx was launched in.
     for (workspace.configs.items) |*config| {
@@ -1220,30 +1202,6 @@ fn loadProjectMcpConfigs(
         config.cwd = try alloc.dupe(u8, workspace_root);
     }
     return workspace;
-}
-
-fn traceAcpWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
-    if (!debug_trace.isScopeEnabled("mcp")) return;
-    for (diagnostics) |diagnostic| {
-        var name_buf: [256]u8 = undefined;
-        var variable_buf: [160]u8 = undefined;
-        debug_trace.logf(
-            "mcp",
-            "ACP workspace MCP config skipped cause={s} server={s} field={s} variable={s}",
-            .{
-                @tagName(diagnostic.cause),
-                if (diagnostic.server_name) |name|
-                    debug_trace.terminalPreview(name_buf[0..], name)
-                else
-                    "none",
-                if (diagnostic.environment_field) |field| @tagName(field) else "none",
-                if (diagnostic.environment_variable) |name|
-                    debug_trace.terminalPreview(variable_buf[0..], name)
-                else
-                    "none",
-            },
-        );
-    }
 }
 
 fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8) bool {
@@ -1271,8 +1229,9 @@ fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8
 ///
 /// A child that waits on an approval is stopped, as the reload always did,
 /// since in ACP an approval reaches no client and the wait would last until
-/// the child's turn ends. Its work ends interrupted and
-/// owes its report. The other children go on.
+/// the child's turn ends. Its work ends interrupted and owes its report
+/// (`tests/tla/subagent/ParentApproval.tla` `ReloadStopsWaiting`). The other
+/// children go on.
 ///
 /// What the reload may not do to a working child is destroy the MCP host its
 /// tool context holds. So a session with no working subagent swaps its host
@@ -1294,13 +1253,16 @@ fn reloadActiveSession(
 ) !void {
     const active = &state.active_session.?;
     const session_id = active.session_id;
+    const subagents_for_reload = if (state.cfg.allowsNativeTools()) state.subagent_host else null;
+    if (subagents_for_reload) |subagents| subagents.beginInterruptingApprovalWaits();
+    defer if (subagents_for_reload) |subagents| subagents.endInterruptingApprovalWaits();
     server.cancelAndReapActivePrompt(state);
-    if (state.cfg.allowsNativeTools()) if (state.subagent_host) |subagents| {
+    if (subagents_for_reload) |subagents| {
         const interrupted = subagents.interruptApprovalWaits();
         if (interrupted > 0) {
             debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session_id, interrupted });
         }
-    };
+    }
     const previous_host = active.mcp_host;
     const subagents_working = state.cfg.allowsNativeTools() and if (state.subagent_host) |subagents| !subagents.quiet() else false;
     const in_place = state.cfg.allowsAcpMcp() and subagents_working and previous_host != null;
@@ -1316,10 +1278,17 @@ fn reloadActiveSession(
             });
         };
     }
+    var stop_previous = false;
     {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         if (!in_place) {
+            if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (previous_host) |h| {
+                // Before anyone can lease `session_host`.
+                h.retire();
+                h.retired = true;
+                stop_previous = h.leases == 0;
+            };
             active.mcp_host = session_host;
             session_host_owned.* = false;
         }
@@ -1328,7 +1297,7 @@ fn reloadActiveSession(
         active.permission_mode = start.permission_mode;
         active.observer_hooks = observer_hooks;
     }
-    if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
+    if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp() and stop_previous) previous_host.?.stop();
     // A session whose host did not build when it opened gets one now, as
     // every reload gave it before.
     const owed_later = paged and state.subagent_host == null;
@@ -1459,7 +1428,7 @@ fn freshAcpState(
     const workspace = try alloc.dupe(u8, workspace_root);
     errdefer alloc.free(workspace);
     // The settings' pair, or fx's default: the environment's applies to every
-    // run of the process, and a session never keeps it (R4.7).
+    // run of the process, and a session never keeps it (RULES H7).
     const model = try alloc.dupe(u8, state.seed_model);
     errdefer alloc.free(model);
     const history = try alloc.alloc(types.HistoryTurn, 0);
@@ -1621,7 +1590,6 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .session_rt = activation.session_rt,
         .mcp_host = activation.mcp_host,
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     // The session lives in `state.active_session` until the next switch,
     // which closes its store first (`releaseActiveSession`).
@@ -3207,7 +3175,7 @@ test "ACP load of the active session keeps its subagent host and the session it 
     try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(&state)));
 }
 
-test "the ACP server's end awaits a cancel marker that a session's end only asked to stop (RULES R3.9)" {
+test "the ACP server's end awaits a cancel marker that a session's end only asked to stop (RULES D7)" {
     // The end of the last session that watches a cancel only asks the marker to stop, so a libfx host that
     // destroys its engine relies on this end to keep no marker task.
     const cancel_marker = @import("../core/session/cancel_marker.zig");
@@ -4007,7 +3975,7 @@ const test_session_mode_registry = mode_registry.Registry{
 
 /// AI Gateway's catalog with a fetch that fails at once, as on a runner with
 /// no network. Session requests in these tests still refresh the catalog,
-/// but never reach AI Gateway (R7.3), and no load outlives its test.
+/// but never reach AI Gateway (RULES V6), and no load outlives its test.
 const OfflineTestCatalog = struct {
     var fetch_count = std.atomic.Value(usize).init(0);
 
@@ -4041,7 +4009,6 @@ fn acpSessionTestConfig() server.Config {
         .prompt_policy = .{ .system_prompt = "test" },
         .ignored_list_entries = &.{},
         .max_list_entries = 100,
-        .max_read_file_bytes = 64 * 1024,
         .max_read_file_lines = 1000,
         .max_read_file_line_len = 4096,
         .max_command_output_bytes = 64 * 1024,
@@ -4998,7 +4965,7 @@ test "a load of the active journaled libfx session replays the history its journ
     try handleNewLibfxSession(&state, arena, &new_msg);
     const active = &state.active_session.?;
     try active.sink.openJournalForTest(arena, active.session_id, prompt_handler.journalWire(&state), false);
-    try active.session_rt.appendAssistantHistoryTurn(arena, "journaled question", "journaled answer");
+    try active.session_rt.appendHistoryEntry(arena, .{ .assistant = .{ .user = .{ .text = @constCast("journaled question") }, .assistant = @constCast("journaled answer") } });
 
     var load_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-load.jsonl", .{ .read = true });
     defer load_capture.close(io_mod.getIo());
@@ -5224,7 +5191,6 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer {
         state.active_session.?.session_rt.deinit(alloc);
@@ -5333,7 +5299,6 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer {
         state.active_session.?.session_rt.deinit(alloc);
@@ -5417,7 +5382,6 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer if (state.active_session != null) {
         state.active_session.?.session_rt.deinit(alloc);
@@ -5465,82 +5429,6 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     try std.testing.expectEqualStrings("keep across failed acp scan", remaining.texts[0]);
 }
 
-test "ACP profileMcpServers loads mod MCP servers and clash notes through shared helper" {
-    if (comptime build_options.libfx) return;
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "home/.fx/mods");
-    try tmp.dir.createDirPath(io, "workspace");
-    try tmp.dir.createDirPath(io, "src-alpha");
-    try tmp.dir.createDirPath(io, "src-beta");
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
-    defer alloc.free(mods_dir);
-    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
-    defer alloc.free(alpha_src);
-    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-beta");
-    defer alloc.free(beta_src);
-
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-alpha/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"mod_srv\":{\"command\":\"bin/srv\"},\"clash\":{\"command\":\"bin/c1\"}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-beta/mod.json",
-        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"clash\":{\"command\":\"bin/c2\"}}}",
-    });
-
-    const mods_mod = @import("../core/mods/mods.zig");
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
-
-    var state: server.ServerState = .{
-        .alloc = alloc,
-        .cfg = .{
-            .default_model = "m",
-            .default_agent_step_limit = 1,
-            .gateway_retry_count = 0,
-            .gateway_chat_url = "",
-            .gateway_models_path = "",
-            .gateway_provider = test_builtin_gateway.provider,
-            .provider_set = provider_set.gateway_only(acp_session_test_bundle),
-            .secret_store = host.unavailable_secret_store,
-            .prompt_policy = .{ .system_prompt = "" },
-            .ignored_list_entries = &.{},
-            .max_list_entries = 0,
-            .max_read_file_bytes = 0,
-            .max_read_file_lines = 0,
-            .max_read_file_line_len = 0,
-            .max_command_output_bytes = 0,
-            .max_tool_result_bytes = 1024,
-            .max_history_turns = 10,
-            .context_registry = undefined,
-            .mode_registry = undefined,
-            .home_override = home,
-        },
-        .writer = undefined,
-    };
-
-    var configs: mcp_servers.OwnedServerConfigs = .{};
-    defer configs.deinit(alloc);
-    try appendMcpConfigs(&state, alloc, "{\"_meta\":{\"fx\":{\"profileMcpServers\":true}}}", workspace, &configs);
-
-    try std.testing.expectEqual(@as(usize, 1), configs.items.items.len);
-    try std.testing.expectEqualStrings("mod_srv", configs.items.items[0].name);
-    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, configs.items.items[0].source);
-    try std.testing.expectEqualStrings("alpha", configs.items.items[0].mod_name.?);
-    try std.testing.expect(configs.mod_pins != null);
-    try std.testing.expectEqual(@as(usize, 1), configs.notes.len);
-    try std.testing.expect(std.mem.find(u8, configs.notes[0], "alpha, beta") != null);
-}
-
 test "ACP writeAvailableCommandsArray advertises native commands only outside minimal kernel" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     var state: server.ServerState = .{
@@ -5557,7 +5445,6 @@ test "ACP writeAvailableCommandsArray advertises native commands only outside mi
             .prompt_policy = .{ .system_prompt = "" },
             .ignored_list_entries = &.{},
             .max_list_entries = 0,
-            .max_read_file_bytes = 0,
             .max_read_file_lines = 0,
             .max_read_file_line_len = 0,
             .max_command_output_bytes = 0,
@@ -5594,7 +5481,7 @@ test "an MCP identity lookup that runs out of memory fails the session replay" {
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
+    try std.testing.expect((try mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null)) == .available);
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();
@@ -5668,7 +5555,7 @@ test "session replay uses the live MCP identity over the recorded one, and the r
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
+    try std.testing.expect((try mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null)) == .available);
 
     var recorded_server = "recorded_server".*;
     var recorded_tool = "recorded_tool".*;
@@ -5776,10 +5663,10 @@ test "traceAcpWorkspaceDiagnostics emits lines only when mcp scope is enabled" {
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
 
-    traceAcpWorkspaceDiagnostics(&diagnostics);
+    builtin_mcp.traceWorkspaceDiagnostics("ACP ", &diagnostics);
 
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "paint");
-    traceAcpWorkspaceDiagnostics(&diagnostics);
+    builtin_mcp.traceWorkspaceDiagnostics("ACP ", &diagnostics);
     debug_trace.shutdown();
     const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
     defer alloc.free(filtered_trace);
@@ -5787,7 +5674,7 @@ test "traceAcpWorkspaceDiagnostics emits lines only when mcp scope is enabled" {
 
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
-    traceAcpWorkspaceDiagnostics(&diagnostics);
+    builtin_mcp.traceWorkspaceDiagnostics("ACP ", &diagnostics);
     debug_trace.shutdown();
     const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
     defer alloc.free(enabled_trace);

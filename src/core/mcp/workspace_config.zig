@@ -68,6 +68,16 @@ pub fn loadStamped(
         else => |e| return e,
     }) orelse return .{};
     defer alloc.free(bytes);
+    return loadBytes(alloc, bytes, scope, choices);
+}
+
+/// Parses and expands already-read `.mcp.json` bytes with `choices`.
+pub fn loadBytes(
+    alloc: std.mem.Allocator,
+    bytes: []const u8,
+    scope: mcp_contract.ConfigScope,
+    choices: project_config.ProjectMcpChoices,
+) !project_config.WorkspaceParseResult {
     var result = try project_config.parseWorkspaceJson(
         alloc,
         bytes,
@@ -90,6 +100,11 @@ pub fn loadStamped(
         &environment,
     );
     return result;
+}
+
+/// Builds the file-problem diagnostic result for a `.mcp.json` read failure.
+pub fn invalidFileResult(alloc: std.mem.Allocator, problem: project_config.FileProblem) !project_config.WorkspaceParseResult {
+    return invalidResult(alloc, problem);
 }
 
 fn invalidResult(alloc: std.mem.Allocator, problem: project_config.FileProblem) !project_config.WorkspaceParseResult {

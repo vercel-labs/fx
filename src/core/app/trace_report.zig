@@ -78,7 +78,7 @@
 //!   `active_turn` {`processing`, `stream_active`, `queued`}: the trace was
 //!   taken during a turn, so it may be partial; `interrupted_turn`
 //!   {`in_flight_tool`, `completed_tools`, a count}; `session_title`
-//!   {`status`, `reason`, `detail`}; `network_call`, for the newest 3 failed
+//!   {`status`, `reason`, `detail`}; `network_call`, for the newest 16 failed
 //!   calls, with `call` holding the `network_call` fields; `os_error`, for
 //!   the newest 3, with the `os_error` fields; `tool_call`, for
 //!   the newest 5 calls that did not succeed, with `call` {`at`, `name`,
@@ -104,7 +104,8 @@
 //!   tool), `started_at`, `age_ms`, and when known `first_output_at`,
 //!   `last_progress_at`, and `deadline_at`.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
-//!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
+//!   `total_ms`, `recorded_at`, optional `pid` and `session_id` (when recorded),
+//!   and `stages`, a list of {`name`, `step_ms`}.
 //!   `finished_prompts_settle`, `children_close` and `session_close` can also
 //!   have `steps` with those fields. They are part of the stage total; times
 //!   for the same operation across multiple children are added together.
@@ -194,7 +195,7 @@
 //!   `turns_retained`,
 //!   `turns_omitted`, and `tool_calls` {`retained`, `not_succeeded`}, its
 //!   calls in the tool-call window. A subagent that is not open has only
-//!   `open`, `session_id`, and the fields from `task` on. Masked text is cut
+//!   `open`, `name` (when recorded), `session_id`, and the fields from `task` on. Masked text is cut
 //!   at 400 bytes; a cut `last_reason`, `title`, or `status` comes with
 //!   `<name>_bytes`, its whole masked length. A secret that a display cut
 //!   short and marked with `...` or `…` is masked too.
@@ -213,11 +214,18 @@
 //!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
 //!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
-//!   `kind` (`gateway` for every model call, whatever its provider, or
-//!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
+//!   `kind` (`gateway` for every model call, whatever its provider,
+//!   `auto_review` for safety reviewer calls, or `web_search` or
+//!   `web_fetch_target`), `provider` (model calls only: the
 //!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
-//!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
-//!   `response_bytes`, `input_tokens` and `output_tokens` (each left out when
+//!   custom connection's id), `source`, `error`, `status`, `duration_ms`
+//!   (wall-clock milliseconds),
+//!   optional `awake_ms` (elapsed awake clock milliseconds), optional
+//!   `request_bytes`, `response_bytes`, optional `host` (hostname only),
+//!   `dns_error`, `so_error`, `x_vercel_id`, `delivery` (`definitely_unsent`
+//!   or `possibly_sent`), and `backoff_step` and `offline_step` (emitted on
+//!   gateway calls whenever non-null, including `0`, and omitted on unrelated
+//!   calls), `input_tokens` and `output_tokens` (each left out when
 //!   the reply reported no usage, so 0 is a reported zero),
 //!   `web_search_requests` (web search calls only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
@@ -247,7 +255,7 @@
 //!   request, and a failed one has `recovered_on_try` when a later try of the
 //!   same request answered and the ring holds it.
 //!   The `network` record also has `kept_failures`, the failed calls kept
-//!   apart from the ring, at most 32, which later successful calls never
+//!   apart from the ring, at most 64 on native builds (32 on wasm), which later successful calls never
 //!   push out (0 when none failed); `session.errors` counts every failed
 //!   call. Then a `failed_network_call` per kept failure, oldest first, with
 //!   the `network_call` fields; the `network_call` problems come from these.
@@ -259,6 +267,19 @@
 //!   `EINVAL`, when the call left one; a `lookup` has none. A request that
 //!   failed with the error `Unexpected` in one of those calls has an
 //!   `os_error` near the time it ended.
+//!   The `network` record also has `net_steps`, the connection open steps
+//!   begun this session. Then a `net_step` per kept one, at most 32, oldest
+//!   first: `kind` (`lookup`, a DNS lookup; `connect`, one TCP connect;
+//!   `open`, a request's whole connection open, with any proxy tunnel and
+//!   TLS), `target` (the host name with key-bearing hosts replaced by
+//!   `[redacted]`, or for a `connect` the IP address and port), `started_at`,
+//!   `duration_ms` (measured on the `.awake` clock, unlike
+//!   `network_call.duration_ms`, which is wall-clock time paired with
+//!   `awake_ms`), and `result` (`ok`, an error name,
+//!   or `running` for a step that had not ended when the trace was taken,
+//!   whose `duration_ms` is its time so far). When an `open` lasts much
+//!   longer than the `connect` that started with it, the rest of its time
+//!   went to the proxy tunnel or to TLS.
 //! - `model_catalog`: `cache` {`state`, `entries`, `last_attempt_age_ms`, and
 //!   after a failure `failure`, `retryable`, `http_status`,
 //!   `anonymous_fallback`}; `selected_model` {`model`, `image_input`,
@@ -376,7 +397,8 @@
 //!   `high`, or `critical`, when the reviewer decided), `reason` (why no
 //!   decision came, or the error's name), `tool`, `origin` (`root` or
 //!   `subagent`), `reused`, `elapsed_ms` (left out for a reused hold),
-//!   `attempts` (each send to the reviewer: `result`, `elapsed_ms`, `error`,
+//!   `attempts` (each send to the reviewer: `result`, optional `started_at`
+//!   when recorded, `elapsed_ms`, `error`,
 //!   `http_status`, and `gateway_reason`, AI Gateway's masked reason for a
 //!   refused send, at most 160 bytes), `attempts_omitted`, `call_id`,
 //!   `call_id_bytes` and `call_id_sha256` as a `tool_call` has them,
@@ -473,7 +495,9 @@
 //!   `surface=<name> was=<name> cols=<n> rows=<n>`. A name is `composer`,
 //!   `full_transcript`, `file_approval`, `approval`, `question`,
 //!   `wait_card`, `compact_command`, or a picker, such as `models`, `slash`,
-//!   or `file`. They never hold keys or text the person typed.
+//!   or `file`. `status` events record footer worker status transitions using
+//!   only enum tags and attempt counts (such as `waiting attempt=2 cause=offline`,
+//!   `retrying attempt=2`, `api_status`, or `cleared`). They never hold keys or text the person typed.
 //! - `transcript`: `entries` in the transcript and `emitted`; then a
 //!   `transcript_entry` per entry that has text: `at`, `kind` (`raw`, `user`,
 //!   `assistant`, `assistant_table`, `assistant_code_block`,
@@ -531,7 +555,6 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
-const crash_panic = @import("crash_panic.zig");
 
 pub const format_version: u32 = 1;
 
@@ -539,7 +562,7 @@ pub const notice_text = "Private diagnostic report. It may include prompts, file
 const tool_args_max_bytes: usize = 1200;
 const result_preview_max_bytes: usize = 180;
 const pending_items_shown: usize = 3;
-const network_problems_shown: usize = 3;
+const network_problems_shown: usize = 16;
 const os_error_problems_shown: usize = 3;
 const tool_problems_shown: usize = 5;
 const compaction_problems_shown: usize = 3;
@@ -553,8 +576,6 @@ const OptText = struct { v: []const u8 };
 const Masked = struct { v: []const u8 };
 const MaybeMasked = struct { v: ?[]const u8 };
 const OptMasked = struct { v: []const u8 };
-const MaskedTool = struct { v: []const u8 };
-const OptMaskedTool = struct { v: []const u8 };
 const NonZeroU64 = struct { v: u64 };
 const TimeMs = struct { v: i64 };
 const OptTimeMs = struct { v: ?i64 };
@@ -610,8 +631,6 @@ const FieldKind = enum(u8) {
     masked,
     maybe_masked,
     opt_masked,
-    masked_tool,
-    opt_masked_tool,
     u8,
     u16,
     u32,
@@ -625,7 +644,6 @@ const FieldKind = enum(u8) {
     time,
     opt_time,
     source,
-    parsed,
 };
 
 fn fieldKindFor(comptime T: type) FieldKind {
@@ -636,8 +654,6 @@ fn fieldKindFor(comptime T: type) FieldKind {
         Masked => .masked,
         MaybeMasked => .maybe_masked,
         OptMasked => .opt_masked,
-        MaskedTool => .masked_tool,
-        OptMaskedTool => .opt_masked_tool,
         u8 => .u8,
         u16 => .u16,
         u32 => .u32,
@@ -652,28 +668,12 @@ fn fieldKindFor(comptime T: type) FieldKind {
         TimeMs => .time,
         OptTimeMs => .opt_time,
         SourceId => .source,
-        std.json.Value => .parsed,
         else => @compileError("unsupported trace_report field type: " ++ @typeName(T)),
     };
 }
 
 fn fieldStream(comptime Row: type) []const u8 {
-    const info = @typeInfo(Row).@"struct";
-    comptime var total: usize = 0;
-    inline for (info.field_names) |fname| total += 4 + fname.len;
-    comptime var out: [total]u8 = undefined;
-    comptime var pos: usize = 0;
-    inline for (info.field_names, info.field_types) |fname, ftype| {
-        const off: u16 = @intCast(@offsetOf(Row, fname));
-        out[pos] = @backingInt(fieldKindFor(ftype));
-        out[pos + 1] = @truncate(off);
-        out[pos + 2] = @truncate(off >> 8);
-        out[pos + 3] = @intCast(fname.len);
-        @memcpy(out[pos + 4 ..][0..fname.len], fname);
-        pos += 4 + fname.len;
-    }
-    const final = out;
-    return &final;
+    return output_contracts.fieldStreamFor(Row, fieldKindFor);
 }
 
 /// Joins `prefix` and `suffix` into `buf` without allocating.
@@ -874,8 +874,6 @@ const Records = struct {
                 .masked => try self.masked(n, @as(*align(1) const Masked, @ptrCast(p)).v),
                 .maybe_masked => if (@as(*align(1) const MaybeMasked, @ptrCast(p)).v) |v| try self.masked(n, v),
                 .opt_masked => try self.optionalMasked(n, @as(*align(1) const OptMasked, @ptrCast(p)).v),
-                .masked_tool => try self.maskedTool(n, @as(*align(1) const MaskedTool, @ptrCast(p)).v),
-                .opt_masked_tool => try self.optionalMaskedTool(n, @as(*align(1) const OptMaskedTool, @ptrCast(p)).v),
                 .u8 => try self.uint(n, @as(*align(1) const u8, @ptrCast(p)).*),
                 .u16 => try self.uint(n, @as(*align(1) const u16, @ptrCast(p)).*),
                 .u32 => try self.uint(n, @as(*align(1) const u32, @ptrCast(p)).*),
@@ -892,7 +890,6 @@ const Records = struct {
                 .time => try self.time(n, @as(*align(1) const TimeMs, @ptrCast(p)).v),
                 .opt_time => if (@as(*align(1) const OptTimeMs, @ptrCast(p)).v) |v| try self.time(n, v),
                 .source => try self.source(@as(*align(1) const SourceId, @ptrCast(p)).v),
-                .parsed => try self.parsedValue(n, @as(*align(1) const std.json.Value, @ptrCast(p)).*),
             }
         }
     }
@@ -987,7 +984,7 @@ pub const BuiltTrace = struct {
 
 /// A part of a trace that reads a file or starts a child process, which a
 /// snapshot leaves out and `fill` writes.
-pub const Part = enum {
+const Part = enum {
     /// The `process` object, whose `memory` comes from `ps`.
     process,
     /// The `last_shutdown` record, from the saved shutdown report.
@@ -1005,7 +1002,7 @@ pub const Part = enum {
 };
 
 /// A trace as the terminal's thread writes it, from what fx holds in memory,
-/// with reads that never wait and no file read (`RULES.md` R2.1). It leaves a
+/// with reads that never wait and no file read (`RULES.md` H3). It leaves a
 /// hole for each `Part`, which `finish` fills off that thread; a crash report
 /// fills them without a child process. `fill` also writes the `end` record,
 /// since a part can write any number of records.
@@ -1030,18 +1027,12 @@ pub const Snapshot = struct {
     /// The time every age check in the trace uses.
     now_ms: i64 = 0,
 
-    pub const Span = struct { start: usize, end: usize };
-    pub const Hole = struct { part: Part, at: Span };
+    const Span = struct { start: usize, end: usize };
+    const Hole = struct { part: Part, at: Span };
     const max_holes = @typeInfo(Part).@"enum".field_names.len;
 
     fn holesInOrder(self: *const Snapshot) []const Hole {
         return self.holes[0..self.hole_count];
-    }
-
-    /// The span of the hole for `part`, or null when it has none.
-    pub fn holeOf(self: *const Snapshot, part: Part) ?Span {
-        for (self.holesInOrder()) |hole| if (hole.part == part) return hole.at;
-        return null;
     }
 
     pub fn deinit(self: *Snapshot, alloc: std.mem.Allocator) void {
@@ -1393,7 +1384,7 @@ fn writeSummary(r: *Records, app: anytype, permission_mode: []const u8) !void {
 }
 
 /// The worker's state for the report, read only while the worker lock is
-/// free, so a trace never waits on a worker (`RULES.md` R2.1, R2.3). Null
+/// free, so a trace never waits on a worker (`RULES.md` H3, RULES D10). Null
 /// means the state is unavailable.
 fn workerStateForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator) ?worker_runtime.StateSnapshot {
     return worker.trySnapshotState(alloc) catch null;
@@ -1804,7 +1795,7 @@ fn writeCompactionProblems(p: *Records, chat: u64) !void {
 
 /// The MCP servers' statuses for the report, or null with no MCP host, and
 /// whether fx had read the saved logins. It does not wait for that read,
-/// which can wait on the Keychain (`RULES.md` R2.1, R2.3). Until it ends,
+/// which can wait on the Keychain (`RULES.md` H3, RULES D10). Until it ends,
 /// every server reads as signed out, so the report says the logins were not
 /// read and states no server's login.
 fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator) @TypeOf(app.mcpHostStatusesForReport(alloc)) {
@@ -1951,6 +1942,8 @@ fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
     try r.text("status", "recorded");
     if (root.get("total_ms")) |value| if (value == .integer) try r.number("total_ms", value.integer);
     if (root.get("recorded_at_ms")) |value| if (value == .integer) try r.time("recorded_at", value.integer);
+    if (root.get("pid")) |value| if (value == .integer and value.integer > 0) try r.number("pid", value.integer);
+    if (root.get("session_id")) |value| if (value == .string) try r.optionalText("session_id", value.string);
     if (root.get("stages")) |stages| if (stages == .array) {
         try r.beginArray("stages");
         for (stages.array.items) |stage| {
@@ -2350,7 +2343,7 @@ const RegistryResult = enum { read, skipped, busy };
 /// it, and its newest turns, so the `subagent_id` of a tool or network call
 /// names one subagent. No read waits: a busy subagent worker reads as
 /// unavailable, and so do the registries while another thread holds a host's
-/// locks (`RULES.md` R2.1, R2.3).
+/// locks (`RULES.md` H3, RULES D10).
 fn writeSubagents(r: *Records, app: anytype, how: RegistryRead, chat: u64) !void {
     const App = @TypeOf(app.*);
     var input: SubagentsInput = .{};
@@ -2423,7 +2416,7 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
         const child_opt = findTraceChild(input.registry, row.id);
         try r.writeFields(.{
             .open = boolVal(true),
-            .name = optText(row.name),
+            .name = optMasked(row.name),
             .session_id = row.id,
             .profile = row.profile,
             .state = row.state,
@@ -2451,6 +2444,7 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
         try r.begin("subagent");
         try r.writeFields(.{
             .open = boolVal(false),
+            .name = optMasked(input.turns[index].name()),
             .session_id = session_id,
         });
         try endSubagentRecord(r, input, session_id);
@@ -2499,6 +2493,7 @@ fn endSubagentRecord(r: *Records, input: SubagentsInput, session_id: []const u8)
         shown += 1;
         try r.writeRecord("subagent_turn", .{
             .session_id = session_id,
+            .name = optMasked(turn.name()),
             .source = sourceId(turn.subagent_id),
             .outcome = turn.outcome(),
             .model = optText(turn.model()),
@@ -2576,7 +2571,16 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .@"try" = nzU64(call.try_number),
         .recovered_on_try = nzU64(recoveredOnTry(call, window) orelse 0),
         .duration_ms = call.duration_ms,
+        .awake_ms = optU64(if (call.awake_ms) |ms| @as(u64, ms) else null),
+        .request_bytes = nzU64(call.request_bytes),
         .response_bytes = call.response_bytes,
+        .host = optText(redactedHost(call.host())),
+        .dns_error = optText(call.dnsError()),
+        .so_error = optText(call.soError()),
+        .x_vercel_id = optMasked(redactedHost(call.xVercelId())),
+        .delivery = maybeText(if (call.delivery) |delivery| @tagName(delivery) else null),
+        .backoff_step = optU64(if (call.backoff_step) |step| @as(u64, step) else null),
+        .offline_step = optU64(if (call.offline_step) |step| @as(u64, step) else null),
         .input_tokens = optU64(if (call.input_tokens) |t| @as(u64, t) else null),
         .output_tokens = optU64(if (call.output_tokens) |t| @as(u64, t) else null),
         .cache_read_tokens = optU64(if (call.cache_read_tokens) |t| @as(u64, t) else null),
@@ -2674,6 +2678,7 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
         .turns_evicted = optU64(if (lifetime) |totals| totals.evicted_turns else null),
         .kept_failures = kept_count,
         .os_errors = diagnostics.osErrorCount(),
+        .net_steps = diagnostics.netStepCount(),
     });
     try r.end();
 
@@ -2697,12 +2702,32 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
         try writeNetworkCallFields(r, call, calls);
         try r.end();
     }
+    try writeNetSteps(r);
     if (comptime !diagnostics.os_errors_kept) return;
     var notes: [diagnostics.os_error_capacity]diagnostics.OsError = undefined;
     for (notes[0..diagnostics.snapshotOsErrors(&notes)]) |note| {
         try r.begin("os_error");
         try writeOsErrorFields(r, note);
         try r.end();
+    }
+}
+
+fn redactedHost(value: []const u8) []const u8 {
+    return if (text_utils.textHoldsDelimitedKey(value)) "[redacted]" else value;
+}
+
+fn writeNetSteps(r: *Records) !void {
+    if (comptime !diagnostics.net_steps_kept) return;
+    const buf = try r.arena.alloc(diagnostics.NetStep, diagnostics.net_step_capacity);
+    for (buf[0..diagnostics.snapshotNetSteps(buf)]) |*step| {
+        const target = step.target();
+        try r.writeRecord("net_step", .{
+            .kind = @tagName(step.kind),
+            .target = if (step.kind == .connect) target else redactedHost(target),
+            .started_at = timeMs(step.started_at_ms),
+            .duration_ms = step.duration_ms,
+            .result = step.result.name(),
+        });
     }
 }
 
@@ -2889,7 +2914,7 @@ const CallSummary = struct {
     result: []const u8,
 };
 
-fn writeToolCallFields(r: *Records, call: *const diagnostics.ToolCallMetric) !void {
+fn writeCallSummary(r: *Records, call: anytype, result: []const u8) !void {
     try writeCallFields(r, .{
         .started_at_ms = call.started_at_ms,
         .name = call.name(),
@@ -2899,22 +2924,16 @@ fn writeToolCallFields(r: *Records, call: *const diagnostics.ToolCallMetric) !vo
         .turn_id = call.turn_id,
         .step_id = call.step_id,
         .call_id = &call.call_id,
-        .result = call.result(),
+        .result = result,
     });
 }
 
+fn writeToolCallFields(r: *Records, call: *const diagnostics.ToolCallMetric) !void {
+    return writeCallSummary(r, call, call.result());
+}
+
 fn writeFailedToolCallFields(r: *Records, call: *const diagnostics.FailedToolCall) !void {
-    try writeCallFields(r, .{
-        .started_at_ms = call.started_at_ms,
-        .name = call.name(),
-        .outcome = call.outcome,
-        .duration_ms = call.duration_ms,
-        .subagent_id = call.subagent_id,
-        .turn_id = call.turn_id,
-        .step_id = call.step_id,
-        .call_id = &call.call_id,
-        .result = call.result.head(),
-    });
+    return writeCallSummary(r, call, call.result.head());
 }
 
 /// The fields of a window or a kept call. `call.result` is the start of its
@@ -3319,7 +3338,7 @@ fn firstUsefulPreviewLine(text: []const u8) []const u8 {
 /// A copy of `agent`'s session approvals for the report, since a subagent's
 /// worker can add one while the report is built. It copies them only while
 /// the authority lock is free, so a trace never waits on it (`RULES.md`
-/// R2.1, R2.3). Null means they are unavailable.
+/// H3, RULES D10). Null means they are unavailable.
 fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator) !?[]types.PermissionGrant {
     return app_permission_runtime.Runtime(@TypeOf(app.*)).tryCopyGrants(app, agent, arena);
 }
@@ -3420,6 +3439,7 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
         for (attempts) |*attempt| {
             try r.writeItem(.{
                 .result = @tagName(attempt.result),
+                .started_at = timeMs(attempt.started_at_ms),
                 .elapsed_ms = attempt.elapsed_ms,
                 .@"error" = optText(attempt.errorName()),
                 .http_status = nzU64(attempt.http_status),
@@ -3931,7 +3951,7 @@ const PreparedTranscript = struct { entries: usize, later: *Buffer };
 /// the first entry or row that hits it, so the log says what was lost without a
 /// line for every row.
 const PieceMasking = struct {
-    /// The bytes that `maskSecretPieces` may still compare across this trace.
+    /// The bytes that `maskSecretsAndPieces` may still compare across this trace.
     budget: usize = text_utils.max_piece_compare_bytes,
     logged: std.EnumSet(Drop) = .empty,
 
@@ -3956,7 +3976,6 @@ const CommandLines = std.array_hash_map.Auto(u32, std.ArrayList([]const u8));
 fn commandLines(arena: std.mem.Allocator, notebook: anytype) !CommandLines {
     var lines: CommandLines = .empty;
     for (notebook.command_output_blocks.items) |block| try addCommandLines(arena, &lines, block.lines.items);
-    for (notebook.folded_command_blocks.items) |block| try addCommandLines(arena, &lines, block.lines.items);
     return lines;
 }
 
@@ -4308,10 +4327,7 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
 }
 
 fn traceFilePermissions() std.Io.File.Permissions {
-    return switch (builtin.target.os.tag) {
-        .windows => .default_file,
-        else => std.Io.File.Permissions.fromMode(0o600),
-    };
+    return std.Io.File.Permissions.fromMode(0o600);
 }
 
 /// A trace written under a temporary name, `<final>.partial`, in the folder its final name is in. Nothing is under
@@ -4320,12 +4336,6 @@ fn traceFilePermissions() std.Io.File.Permissions {
 pub const WrittenTrace = struct {
     temp_path: []u8,
     final_path: []u8,
-
-    pub fn deinit(self: *WrittenTrace, alloc: std.mem.Allocator) void {
-        alloc.free(self.temp_path);
-        alloc.free(self.final_path);
-        self.* = undefined;
-    }
 };
 
 /// The name a trace has while it is written. Only `removeStalePartialTraces` and the job that wrote it remove one.
@@ -4524,7 +4534,7 @@ fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) error{Canceled}!v
 
 /// Whether a `.partial` trace last changed at `mtime_ns`, the file system's own time, is stale at `now_ms`. The time
 /// comes from outside fx and can be anything its type holds, so the check compares in that type, with no cast or
-/// subtraction that can fail (R3.1). A time before 1970, which no trace fx writes has, or one after the cutoff, also
+/// subtraction that can fail (RULES S6). A time before 1970, which no trace fx writes has, or one after the cutoff, also
 /// one in the future, keeps the file.
 fn partialTraceIsStale(mtime_ns: i96, now_ms: i64) bool {
     const cutoff_ns = @as(i96, now_ms -| stale_partial_trace_age_ms) * std.time.ns_per_ms;
@@ -5127,10 +5137,11 @@ test "trace last crash record is unreadable when the first line is not JSON" {
 }
 
 test "trace last crash record reads back a crash panic record" {
+    const crash_panic = @import("crash_panic.zig");
     const w = try TestWriter.create();
     defer w.destroy();
     var buf: [8192]u8 = undefined;
-    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "index out of bounds");
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "index out of bounds", null);
     try writeLastCrash(&w.records, record, crash_test_now_ms);
     var trace = try w.trace();
     defer trace.deinit();
@@ -5148,8 +5159,9 @@ test "trace last crash record reads back a crash panic record" {
 }
 
 test "trace last crash record reads a signal record as recorded" {
+    const crash_panic = @import("crash_panic.zig");
     var buf: [8192]u8 = undefined;
-    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "signal", "Segmentation fault at address 0x1234");
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "signal", "Segmentation fault at address 0x1234", null);
     const w = try TestWriter.create();
     defer w.destroy();
     try writeLastCrash(&w.records, record, crash_test_now_ms);
@@ -5164,6 +5176,7 @@ test "trace last crash record reads a signal record as recorded" {
 }
 
 test "trace last crash record includes pc_offset on last_crash and last_crash_record when present" {
+    const crash_panic = @import("crash_panic.zig");
     var buf: [8192]u8 = undefined;
     const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "index out of bounds", 0x2f4a8);
     const w = try TestWriter.create();
@@ -5181,10 +5194,11 @@ test "trace last crash record includes pc_offset on last_crash and last_crash_re
 }
 
 test "trace last crash record masks a secret in the panic message in both places" {
+    const crash_panic = @import("crash_panic.zig");
     const w = try TestWriter.create();
     defer w.destroy();
     var buf: [8192]u8 = undefined;
-    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "panic with AI_GATEWAY_API_KEY=abcdefghijklmnop inside");
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "panic with AI_GATEWAY_API_KEY=abcdefghijklmnop inside", null);
     try writeLastCrash(&w.records, record, crash_test_now_ms);
     var trace = try w.trace();
     defer trace.deinit();
@@ -5197,11 +5211,12 @@ test "trace last crash record masks a secret in the panic message in both places
 }
 
 test "trace last crash record masks a standalone Google refresh token in the panic message" {
+    const crash_panic = @import("crash_panic.zig");
     const w = try TestWriter.create();
     defer w.destroy();
     var buf: [8192]u8 = undefined;
     const token = "1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz";
-    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "refresh failed for " ++ token);
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "refresh failed for " ++ token, null);
     try writeLastCrash(&w.records, record, crash_test_now_ms);
     var trace = try w.trace();
     defer trace.deinit();
@@ -5212,8 +5227,9 @@ test "trace last crash record masks a standalone Google refresh token in the pan
 }
 
 test "trace last crash record names the time of the crash it includes" {
+    const crash_panic = @import("crash_panic.zig");
     var buf: [8192]u8 = undefined;
-    const timed = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "boom");
+    const timed = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "boom", null);
     const w = try TestWriter.create();
     defer w.destroy();
     try writeLastCrash(&w.records, timed, crash_test_now_ms);
@@ -5225,7 +5241,7 @@ test "trace last crash record names the time of the crash it includes" {
     try std.testing.expect(none.records.included_crash == null);
 
     // A crash saved without a usable time is not shown: its status says so.
-    const untimed = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", -5, "panic", "no clock");
+    const untimed = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", -5, "panic", "no clock", null);
     const no_time = try TestWriter.create();
     defer no_time.destroy();
     try writeLastCrash(&no_time.records, untimed, crash_test_now_ms);
@@ -5233,6 +5249,7 @@ test "trace last crash record names the time of the crash it includes" {
 }
 
 test "trace last crash read refuses a FIFO and reads a regular file" {
+    const crash_panic = @import("crash_panic.zig");
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
@@ -5256,7 +5273,7 @@ test "trace last crash read refuses a FIFO and reads a regular file" {
     try std.testing.expectEqualStrings("unreadable", try testString(try blocked_trace.one("last_crash"), "status"));
 
     var buf: [8192]u8 = undefined;
-    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "boom");
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "boom", null);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "normal-crash.jsonl", .data = record });
     const normal = try std.Io.Dir.path.join(a, &.{ dir, "normal-crash.jsonl" });
     const recorded = try TestWriter.create();
@@ -5327,9 +5344,10 @@ test "trace time to the minute reads as a UTC clock time" {
 }
 
 test "trace last crash record shows a crash one hour old" {
+    const crash_panic = @import("crash_panic.zig");
     var buf: [8192]u8 = undefined;
     const crash_at = crash_test_now_ms - 60 * 60 * 1000;
-    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", crash_at, "panic", "boom");
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", crash_at, "panic", "boom", null);
     const w = try TestWriter.create();
     defer w.destroy();
     try writeLastCrash(&w.records, record, crash_test_now_ms);
@@ -5342,9 +5360,10 @@ test "trace last crash record shows a crash one hour old" {
 }
 
 test "trace last crash record leaves out a crash 25 hours old and its records" {
+    const crash_panic = @import("crash_panic.zig");
     var buf: [8192]u8 = undefined;
     const crash_at = crash_test_now_ms - 25 * 60 * 60 * 1000;
-    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", crash_at, "panic", "boom");
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", crash_at, "panic", "boom", null);
     const w = try TestWriter.create();
     defer w.destroy();
     try writeLastCrash(&w.records, record, crash_test_now_ms);
@@ -5360,8 +5379,9 @@ test "trace last crash record leaves out a crash 25 hours old and its records" {
 }
 
 test "trace last crash record names an undated crash as undated" {
+    const crash_panic = @import("crash_panic.zig");
     var buf: [8192]u8 = undefined;
-    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", -5, "panic", "no clock");
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", -5, "panic", "no clock", null);
     const w = try TestWriter.create();
     defer w.destroy();
     try writeLastCrash(&w.records, record, crash_test_now_ms);
@@ -5376,9 +5396,10 @@ test "trace last crash record names an undated crash as undated" {
 }
 
 test "trace last crash record leaves out a crash ten minutes in the future" {
+    const crash_panic = @import("crash_panic.zig");
     var buf: [8192]u8 = undefined;
     const crash_at = crash_test_now_ms + 10 * 60 * 1000;
-    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", crash_at, "panic", "boom");
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", crash_at, "panic", "boom", null);
     const w = try TestWriter.create();
     defer w.destroy();
     try writeLastCrash(&w.records, record, crash_test_now_ms);
@@ -5392,6 +5413,7 @@ test "trace last crash record leaves out a crash ten minutes in the future" {
 }
 
 test "trace last crash record window is 24 hours back and 5 minutes ahead" {
+    const crash_panic = @import("crash_panic.zig");
     const cases = [_]struct { at_ms: i64, status: []const u8 }{
         .{ .at_ms = crash_test_now_ms - 24 * 60 * 60 * 1000, .status = "recorded" },
         .{ .at_ms = crash_test_now_ms - 24 * 60 * 60 * 1000 - 1, .status = "stale" },
@@ -5400,7 +5422,7 @@ test "trace last crash record window is 24 hours back and 5 minutes ahead" {
     };
     for (cases) |case| {
         var buf: [8192]u8 = undefined;
-        const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", case.at_ms, "panic", "boom");
+        const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", case.at_ms, "panic", "boom", null);
         const w = try TestWriter.create();
         defer w.destroy();
         try writeLastCrash(&w.records, record, crash_test_now_ms);
@@ -6355,26 +6377,22 @@ test "trace command lines keep every line of an entry in order and skip lines wi
     const Line = struct { text: []const u8, entry_id: ?u32 };
     const Block = struct { lines: struct { items: []const Line } };
     const Blocks = struct { items: []const Block };
-    const Notebook = struct { command_output_blocks: Blocks, folded_command_blocks: Blocks };
+    const Notebook = struct { command_output_blocks: Blocks };
     const shown = [_]Line{
         .{ .text = "first", .entry_id = 7 },
         .{ .text = "no entry", .entry_id = null },
         .{ .text = "second", .entry_id = 7 },
     };
-    const folded = [_]Line{.{ .text = "folded", .entry_id = 9 }};
     const shown_blocks = [_]Block{.{ .lines = .{ .items = &shown } }};
-    const folded_blocks = [_]Block{.{ .lines = .{ .items = &folded } }};
     const notebook: Notebook = .{
         .command_output_blocks = .{ .items = &shown_blocks },
-        .folded_command_blocks = .{ .items = &folded_blocks },
     };
     const lines = try commandLines(arena_state.allocator(), notebook);
-    try std.testing.expectEqual(@as(usize, 2), lines.count());
+    try std.testing.expectEqual(@as(usize, 1), lines.count());
     const shown_lines = lines.get(7).?.items;
     try std.testing.expectEqual(@as(usize, 2), shown_lines.len);
     try std.testing.expectEqualStrings("first", shown_lines[0]);
     try std.testing.expectEqualStrings("second", shown_lines[1]);
-    try std.testing.expectEqualStrings("folded", lines.get(9).?.items[0]);
 }
 
 test "trace command output rows mask a secret whose line has escape codes around it" {
@@ -6431,7 +6449,7 @@ test "trace command output rows keep every redaction marker whole when a value s
 
 // A narrow table cell shows only the column minimum of a token per row, so the piece rule must reach that size.
 test "trace cell piece length reaches the narrowest table column" {
-    try std.testing.expect(text_utils.min_secret_cell_piece_bytes <= transcript_blocks.table_min_column_width);
+    try std.testing.expect(text_utils.min_secret_cell_piece_bytes <= @import("../../ui/render_engine/table_layout.zig").min_column_cells);
 }
 
 // A table's layout (boxed grid, borderless grid, or cards) depends on the
@@ -6459,14 +6477,13 @@ test "trace masks every piece of a secret that a table wraps, in every layout an
         try secrets.collect(arena, source);
         try std.testing.expectEqual(@as(usize, 1), secrets.values.items.len);
         for (3..121) |width| {
-            const out = try transcript_blocks.renderTableForTranscript(alloc, table, @intCast(width));
+            const out = try transcript_blocks.renderTableForTranscriptInterruptible(alloc, table, @intCast(width), null);
             defer alloc.free(out);
             var rows = std.mem.splitScalar(u8, try stripAnsiEscapes(arena, out), '\n');
             while (rows.next()) |row| {
                 const trimmed = std.mem.trimEnd(u8, row, " \t\r");
                 var budget: usize = text_utils.max_piece_compare_bytes;
-                const pieces = try text_utils.maskSecretPieces(arena, trimmed, secrets.values.items, &budget);
-                const masked = try text_utils.maskSecretsCutShort(arena, pieces);
+                const masked = try text_utils.maskSecretsAndPieces(arena, trimmed, secrets.values.items, &budget, null);
                 for (0..random.len - 3) |at| {
                     if (std.mem.find(u8, masked, random[at..][0..4]) == null) continue;
                     try shown.print(arena, "{d}: {s}\n", .{ width, masked });
@@ -6817,10 +6834,12 @@ test "a trace has its final name only once it is whole and published, and a priv
     defer tmp.cleanup();
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    var written = try writeTraceIn(alloc, dir, "{\"type\":\"end\",\"records\":0}\n");
-    defer written.deinit(alloc);
-    var second = try writeTraceIn(alloc, dir, "x\n");
-    defer second.deinit(alloc);
+    const written = try writeTraceIn(alloc, dir, "{\"type\":\"end\",\"records\":0}\n");
+    defer alloc.free(written.temp_path);
+    defer alloc.free(written.final_path);
+    const second = try writeTraceIn(alloc, dir, "x\n");
+    defer alloc.free(second.temp_path);
+    defer alloc.free(second.final_path);
 
     // Written, but not published: nothing is under the final name, so an fx that ends now leaves no trace there.
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, written.final_path, .{}));
@@ -6865,8 +6884,9 @@ test "a trace that a cancelled job discards is removed, though the cancel is sti
     defer tmp.cleanup();
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    var written = try writeTraceIn(alloc, dir, "{\"type\":\"end\",\"records\":0}\n");
-    defer written.deinit(alloc);
+    const written = try writeTraceIn(alloc, dir, "{\"type\":\"end\",\"records\":0}\n");
+    defer alloc.free(written.temp_path);
+    defer alloc.free(written.final_path);
 
     var task = try io.concurrent(discardWhileCancelRequested, .{ io, &written });
     // A task that has not started yet meets the cancel at its first wait, so the order of the two needs no help.
@@ -6891,8 +6911,9 @@ test "a trace removes the partial traces a closed fx left, and keeps new ones an
         try file.setTimestamps(std.testing.io, .{ .access_timestamp = .{ .new = old }, .modify_timestamp = .{ .new = old } });
     }
 
-    var written = try writeTraceIn(alloc, dir, "{}\n");
-    defer written.deinit(alloc);
+    const written = try writeTraceIn(alloc, dir, "{}\n");
+    defer alloc.free(written.temp_path);
+    defer alloc.free(written.final_path);
     discardTrace(&written);
 
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, names[0], .{}));
@@ -7259,9 +7280,14 @@ test "trace subagent records read the turn ring and the tool-call window" {
         .started_at_ms = 1_700_000_000_000,
     });
     diagnostics.recordSubagentTurnEnd(9, "completed");
-    var call: diagnostics.ToolCallMetric = .{ .started_at_ms = 1_700_000_000_100, .outcome = .command_failed, .subagent_id = 9 };
-    call.setName("shell");
-    diagnostics.recordToolCall(call);
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "",
+        .model_output = "",
+        .outcome = .command_failed,
+        .started_at_ms = 1_700_000_000_100,
+        .subagent_id = 9,
+    });
 
     const w = try TestWriter.create();
     defer w.destroy();
@@ -7699,15 +7725,20 @@ test "trace tool calls keep outcomes and mask obvious secrets" {
 test "trace successful tool calls keep only a short result preview" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
-    var call: diagnostics.ToolCallMetric = .{ .started_at_ms = 3000, .duration_ms = 1, .outcome = .succeeded };
-    call.setName("read_file");
-    call.setArgs("{\"path\":\"README.md\"}");
-    call.setResult("<path>README.md</path>\n<content>\n# fx\n\nlong body line\n</content>");
-    diagnostics.recordToolCall(call);
-    var long: diagnostics.ToolCallMetric = .{ .started_at_ms = 3001, .duration_ms = 1, .outcome = .succeeded };
-    long.setName("shell");
-    long.setResult(text_utils.repeat("\xc3\xa9", 200));
-    diagnostics.recordToolCall(long);
+    diagnostics.recordToolCallResult(.{
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"README.md\"}",
+        .model_output = "<path>README.md</path>\n<content>\n# fx\n\nlong body line\n</content>",
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "",
+        .model_output = text_utils.repeat("\xc3\xa9", 200),
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
 
     const w = try TestWriter.create();
     defer w.destroy();
@@ -7730,16 +7761,21 @@ test "trace tool payloads mask a secret that a line break splits" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
     // JSON text writes each line break as the two characters `\n`.
-    var asked: diagnostics.ToolCallMetric = .{ .started_at_ms = 3000, .duration_ms = 1, .outcome = .succeeded };
-    asked.setName("ask_user_question");
-    asked.setResult("[{\"question\":\"Paste it?\",\"answer\":\"sk-ant-api03-" ++ text_utils.repeat("A", 40) ++
-        "\\nLIVEQKEY6677 ok\"},{\"question\":\"Header?\",\"answer\":\"Authorization: Bearer HEADPART1234567890\\nLIVEQBEAR0011 end\"}]");
-    diagnostics.recordToolCall(asked);
-    var shell: diagnostics.ToolCallMetric = .{ .started_at_ms = 3001, .duration_ms = 1, .outcome = .succeeded };
-    shell.setName("shell");
-    shell.setArgs("{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}");
-    shell.setResult("ok");
-    diagnostics.recordToolCall(shell);
+    diagnostics.recordToolCallResult(.{
+        .name = "ask_user_question",
+        .arguments_json = "",
+        .model_output = "[{\"question\":\"Paste it?\",\"answer\":\"sk-ant-api03-" ++ text_utils.repeat("A", 40) ++
+            "\\nLIVEQKEY6677 ok\"},{\"question\":\"Header?\",\"answer\":\"Authorization: Bearer HEADPART1234567890\\nLIVEQBEAR0011 end\"}]",
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}",
+        .model_output = "ok",
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
     // A secret that starts the line after a whole one keeps its prefix, and a
     // token longer than a kilobyte is still read whole.
     const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
@@ -7748,12 +7784,14 @@ test "trace tool payloads mask a secret that a line break splits" {
         "{\"command\":\"true \\\"" ++ key ++ "\\n  API_KEY='LIVEQREGQUOTED8888'\\\"\"}",
         "{\"command\":\"curl -H 'Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\\nLIVEQLONGARG' x\"}",
         "{\"command\":\"echo ok # " ++ key ++ "\\nBearer LIVEQNOINDENT9999\\nAPI_KEY='LIVEQNOINDENT8888'\"}",
-    }, 3002..) |args, started| {
-        var call: diagnostics.ToolCallMetric = .{ .started_at_ms = @intCast(started), .duration_ms = 1, .outcome = .succeeded };
-        call.setName("shell");
-        call.setArgs(args);
-        call.setResult("ok");
-        diagnostics.recordToolCall(call);
+    }) |args| {
+        diagnostics.recordToolCallResult(.{
+            .name = "shell",
+            .arguments_json = args,
+            .model_output = "ok",
+            .outcome = .succeeded,
+            .started_at_ms = io_mod.milliTimestamp(),
+        });
     }
 
     const w = try TestWriter.create();
@@ -7810,11 +7848,13 @@ test "trace tool payloads cut at the ring's bound keep whole characters" {
 test "trace web_fetch calls carry no URL or result" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
-    var call: diagnostics.ToolCallMetric = .{ .started_at_ms = 4000, .duration_ms = 3, .outcome = .succeeded };
-    call.setName("web_fetch");
-    call.setArgs("{\"url\":\"https://example.com/docs\"}");
-    call.setResult("<content>\nFETCHED_PAGE_SECRET_RAW\nEXTRACTED_RESULT_SECRET\n</content>");
-    diagnostics.recordToolCall(call);
+    diagnostics.recordToolCallResult(.{
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"https://example.com/docs\"}",
+        .model_output = "<content>\nFETCHED_PAGE_SECRET_RAW\nEXTRACTED_RESULT_SECRET\n</content>",
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
 
     const w = try TestWriter.create();
     defer w.destroy();
@@ -7849,12 +7889,14 @@ test "trace toolbox runs of web_fetch carry no URL or result, refused, padded, n
             .outcome = .tool_failed,
             .started_at_ms = io_mod.milliTimestamp(),
         });
-        // A metric recorded whole is held to the same rule.
-        var call: diagnostics.ToolCallMetric = .{ .started_at_ms = 4000, .duration_ms = 3, .outcome = .succeeded };
-        call.setName("toolbox");
-        call.setArgs(arguments_json);
-        call.setResult("FETCHED_PAGE_SECRET_RAW");
-        diagnostics.recordToolCall(call);
+        // A succeeding call is held to the same rule.
+        diagnostics.recordToolCallResult(.{
+            .name = "toolbox",
+            .arguments_json = arguments_json,
+            .model_output = "FETCHED_PAGE_SECRET_RAW",
+            .outcome = .succeeded,
+            .started_at_ms = io_mod.milliTimestamp(),
+        });
     }
 
     const w = try TestWriter.create();
@@ -8064,6 +8106,67 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqualStrings("gateway", try testString(problem_call, "kind"));
 }
 
+test "trace network writes each connection open step, a running one too" {
+    if (comptime !diagnostics.net_steps_kept) return error.SkipZigTest;
+    const net_steps = @import("../net_steps/net_steps.zig");
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    const io = io_mod.getIo();
+    const lookup = net_steps.begin(io, .lookup, "gateway.example");
+    net_steps.finish(io, lookup, null);
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(8443) };
+    const connect = net_steps.beginConnect(io, &address);
+    net_steps.finish(io, connect, error.ConnectionRefused);
+    _ = net_steps.begin(io, .open, "gateway.example");
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    try std.testing.expectEqual(@as(i64, 3), try testInt(try trace.one("network"), "net_steps"));
+    try std.testing.expectEqual(@as(usize, 3), trace.count("net_step"));
+    const first = try trace.nth("net_step", 0);
+    try std.testing.expectEqualStrings("lookup", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("gateway.example", try testString(first, "target"));
+    try std.testing.expectEqualStrings("ok", try testString(first, "result"));
+    try std.testing.expect(try testInt(first, "started_at_ms") > 0);
+    try std.testing.expect(try testInt(first, "duration_ms") >= 0);
+    const second = try trace.nth("net_step", 1);
+    try std.testing.expectEqualStrings("connect", try testString(second, "kind"));
+    try std.testing.expectEqualStrings("127.0.0.1:8443", try testString(second, "target"));
+    try std.testing.expectEqualStrings("ConnectionRefused", try testString(second, "result"));
+    const third = try trace.nth("net_step", 2);
+    try std.testing.expectEqualStrings("open", try testString(third, "kind"));
+    try std.testing.expectEqualStrings("running", try testString(third, "result"));
+
+    const secret_lookup = net_steps.begin(io, .lookup, "api.vck_FakeKey0123456789abcdef.example.com");
+    net_steps.finish(io, secret_lookup, error.UnknownHostName);
+    var raw_call: diagnostics.NetworkCall = .{ .started_at_ms = 5_000, .duration_ms = 12, .status = 200 };
+    const raw_host = "api.vck_FakeKey0123456789abcdef.example.com";
+    @memcpy(raw_call.host_buf[0..raw_host.len], raw_host);
+    raw_call.host_len = raw_host.len;
+    diagnostics.recordNetworkCall(raw_call);
+    const masked_w = try TestWriter.create();
+    defer masked_w.destroy();
+    try writeNetwork(&masked_w.records, 0, false);
+    var masked_trace = try masked_w.trace();
+    defer masked_trace.deinit();
+    try std.testing.expectEqualStrings("[redacted]", try testString(try masked_trace.nth("net_step", 3), "target"));
+    try std.testing.expectEqualStrings("[redacted]", try testString(try masked_trace.one("network_call"), "host"));
+
+    diagnostics.resetForTest();
+    const after = try TestWriter.create();
+    defer after.destroy();
+    try writeNetwork(&after.records, 0, false);
+    var cleared = try after.trace();
+    defer cleared.deinit();
+    try std.testing.expectEqual(@as(usize, 0), cleared.count("net_step"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try cleared.one("network"), "net_steps"));
+}
+
 test "trace network names the OS error behind a call that failed as Unexpected" {
     const os_errors = @import("../shared/os_errors.zig");
     diagnostics.resetForTest();
@@ -8191,8 +8294,8 @@ test "trace problems list the newest kept failures the windows no longer hold" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    // Five failures of each kind, then enough successes to fill every window.
-    const failures = 5;
+    // More failures of each kind than the problems section shows, then enough successes to fill every window.
+    const failures = @max(network_problems_shown, compaction_problems_shown, model_catalog_problems_shown) + 2;
     for (0..failures) |index| {
         var call: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .status = 500, .step_id = index + 1 };
         call.setModel("provider/model-a");
@@ -8735,7 +8838,7 @@ test "trace network section reports session totals and window coverage" {
     try std.testing.expectEqual(@as(i64, 2), try testInt(turn_one, "calls"));
     try std.testing.expectEqual(@as(i64, 1), try testInt(turn_one, "errors"));
     const turn_two = try trace.nth("network_turn", 1);
-    try std.testing.expectEqual(@as(i64, 32), try testInt(turn_two, "calls"));
+    try std.testing.expectEqual(@as(i64, diagnostics.network_ring_capacity), try testInt(turn_two, "calls"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(turn_two, "errors"));
     try std.testing.expectEqual(diagnostics.network_ring_capacity, trace.count("network_call"));
 }
@@ -8780,13 +8883,13 @@ test "trace tool section reports session totals and window coverage" {
     });
     var i: u64 = 1;
     while (i < diagnostics.tool_call_ring_capacity + 2) : (i += 1) {
-        var call: diagnostics.ToolCallMetric = .{
-            .started_at_ms = 1_000 + @as(i64, @intCast(i)) * 100,
-            .duration_ms = 50,
+        diagnostics.recordToolCallResult(.{
+            .name = "shell",
+            .arguments_json = "",
+            .model_output = "",
             .outcome = .succeeded,
-        };
-        call.setName("shell");
-        diagnostics.recordToolCall(call);
+            .started_at_ms = io_mod.milliTimestamp() - 50,
+        });
     }
     const w = try TestWriter.create();
     defer w.destroy();
@@ -8804,14 +8907,18 @@ test "trace tool section reports session totals and window coverage" {
     // The session total counts the failure the window no longer holds.
     const failed_ms = try testInt(try trace.one("failed_tool_call"), "duration_ms");
     try std.testing.expect(failed_ms >= 50);
-    try std.testing.expectEqual(@as(i64, (total - 1) * 50) + failed_ms, try testInt(session, "total_ms"));
+    try std.testing.expect(try testInt(session, "total_ms") >= @as(i64, (total - 1) * 50) + failed_ms);
     try std.testing.expect(!try testBool(summary, "complete"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(try testObject(summary, "outcomes"), "rejected"));
 
     diagnostics.resetForTest();
-    var ok_call: diagnostics.ToolCallMetric = .{ .started_at_ms = 9_000, .duration_ms = 5, .outcome = .succeeded };
-    ok_call.setName("read_file");
-    diagnostics.recordToolCall(ok_call);
+    diagnostics.recordToolCallResult(.{
+        .name = "read_file",
+        .arguments_json = "",
+        .model_output = "",
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
     const fresh = try TestWriter.create();
     defer fresh.destroy();
     try writeToolCalls(&fresh.records, &.{}, null, 0, false);
@@ -9157,6 +9264,114 @@ test "trace last shutdown reads only the name and elapsed time of a valid close 
     try std.testing.expectEqualStrings("index_lock_wait", try testString(steps[0].object, "name"));
     try std.testing.expectEqual(@as(i64, 563), try testInt(steps[0].object, "step_ms"));
     try expectAbsent(steps[0].object, "extra");
+}
+
+test "trace last shutdown emits optional pid and session_id when valid" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeLastShutdown(&w.records,
+        \\{"version":1,"total_ms":15,"recorded_at_ms":1700000000000,"pid":4242,"session_id":"sess-abc","stages":[]}
+    );
+    var trace = try w.trace();
+    defer trace.deinit();
+    const record = try trace.one("last_shutdown");
+    try std.testing.expectEqual(@as(i64, 4242), try testInt(record, "pid"));
+    try std.testing.expectEqualStrings("sess-abc", try testString(record, "session_id"));
+
+    const old = try TestWriter.create();
+    defer old.destroy();
+    try writeLastShutdown(&old.records,
+        \\{"version":1,"total_ms":10,"recorded_at_ms":1700000000000,"pid":0,"session_id":"","stages":[]}
+    );
+    var old_trace = try old.trace();
+    defer old_trace.deinit();
+    const old_record = try old_trace.one("last_shutdown");
+    try expectAbsent(old_record, "pid");
+    try expectAbsent(old_record, "session_id");
+}
+
+test "trace serializes enriched network call, review attempt started_at, and closed subagent name" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    var call: diagnostics.NetworkCall = .{
+        .kind = .auto_review,
+        .started_at_ms = 1_700_000_001_000,
+        .duration_ms = 25,
+        .awake_ms = 0,
+        .status = 503,
+        .request_bytes = 320,
+        .delivery = .possibly_sent,
+        .backoff_step = 0,
+        .offline_step = 2,
+    };
+    call.setModel("provider/reviewer");
+    call.setHost("https://user:secret@example.com:443/v1");
+    call.setDnsError("EAI_AGAIN");
+    call.setSoError("ECONNRESET");
+    call.setXVercelId("iad1::req-7");
+    diagnostics.recordNetworkCall(call);
+
+    var send = diagnostics.AutoReviewAttempt.init(.timed_out, 50, "Timeout", 0, "");
+    send.started_at_ms = 1_700_000_002_000;
+    const plain_send = diagnostics.AutoReviewAttempt.init(.answered, 10, "", 0, "");
+    const sends = [_]diagnostics.AutoReviewAttempt{ send, plain_send };
+    diagnostics.recordAutoReview(.{
+        .outcome = .clear,
+        .call_id = "call_1",
+        .tool_name = "shell",
+        .attempts = &sends,
+        .at_ms = 1_700_000_002_100,
+    });
+
+    diagnostics.recordSubagentTurnStart(.{
+        .subagent_id = 11,
+        .session_id = "child-closed",
+        .name = "build-worker",
+        .model = "openai/gpt-5",
+        .effort = "high",
+        .prompt = "run checks",
+        .started_at_ms = 1_700_000_003_000,
+    });
+    var turns_buf: [1]diagnostics.SubagentTurn = undefined;
+    const turn_count = diagnostics.snapshotSubagentTurns(&turns_buf);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    try writeNetworkProblems(&w.records, 0);
+    try writeAutoReviews(&w.records, 0);
+    try writeSubagentRecords(&w.records, .{ .turns = turns_buf[0..turn_count], .turns_total = turn_count });
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    for ([_]std.json.ObjectMap{
+        try trace.one("network_call"),
+        try trace.one("failed_network_call"),
+        try testObject(try trace.one("problem"), "call"),
+    }) |entry| {
+        try std.testing.expectEqualStrings("auto_review", try testString(entry, "kind"));
+        try std.testing.expectEqualStrings("example.com", try testString(entry, "host"));
+        try std.testing.expectEqualStrings("EAI_AGAIN", try testString(entry, "dns_error"));
+        try std.testing.expectEqualStrings("ECONNRESET", try testString(entry, "so_error"));
+        try std.testing.expectEqualStrings("iad1::req-7", try testString(entry, "x_vercel_id"));
+        try std.testing.expectEqual(@as(i64, 320), try testInt(entry, "request_bytes"));
+        try std.testing.expectEqual(@as(i64, 0), try testInt(entry, "awake_ms"));
+        try std.testing.expectEqualStrings("possibly_sent", try testString(entry, "delivery"));
+        try std.testing.expectEqual(@as(i64, 0), try testInt(entry, "backoff_step"));
+        try std.testing.expectEqual(@as(i64, 2), try testInt(entry, "offline_step"));
+    }
+    try expectNotIn(w.out.written(), "secret");
+
+    const attempt_items = (try trace.one("auto_review")).get("attempts").?.array.items;
+    try std.testing.expectEqualStrings("2023-11-14T22:13:22.000Z", try testString(attempt_items[0].object, "started_at"));
+    try std.testing.expectEqual(@as(i64, 1_700_000_002_000), try testInt(attempt_items[0].object, "started_at_ms"));
+    try expectAbsent(attempt_items[1].object, "started_at");
+    try expectAbsent(attempt_items[1].object, "started_at_ms");
+
+    const closed = try trace.one("subagent");
+    try std.testing.expect(!try testBool(closed, "open"));
+    try std.testing.expectEqualStrings("build-worker", try testString(closed, "name"));
 }
 
 test "trace failed calls and in-flight arguments mask a secret that a line break splits" {
@@ -9699,8 +9914,8 @@ test "trace auto reviews mark a cut call ID as its tool call row does" {
 }
 
 test "a review record masks a secret in AI Gateway's reason" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const sends = [_]diagnostics.AutoReviewAttempt{
         .init(.permanent_failure, 5, "", 401, "Key sk-ant-api03-AbCdEf0123456789AbCdEf0123456789 refused (HTTP 401)"),
     };
@@ -9725,8 +9940,8 @@ test "a review record masks a secret in AI Gateway's reason" {
 }
 
 test "a review record lists each send to the reviewer" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const sends = [_]diagnostics.AutoReviewAttempt{
         .init(.timed_out, 30_001, "Timeout", 0, ""),
         .init(.transient_failure, 12, "ConnectionSetupTimedOut", 0, ""),
@@ -10039,8 +10254,8 @@ test "trace skills records cap the list of skills" {
 /// setting, and skill records that hold `input`, and checks each record is
 /// one valid JSON line with its text bounded.
 fn checkReviewAndSetupRecords(input: []const u8) !void {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const outcomes = std.enums.values(diagnostics.AutoReviewOutcome);
     const outcome = outcomes[input.len % outcomes.len];
     diagnostics.recordAutoReview(.{
@@ -10135,9 +10350,9 @@ test "a trace write names a missing temp folder and a file in its place" {
     };
     for (cases) |case| {
         if (writeTraceIn(alloc, case.folder, "{}\n")) |written| {
-            var owned = written;
-            discardTrace(&owned);
-            owned.deinit(alloc);
+            discardTrace(&written);
+            alloc.free(written.temp_path);
+            alloc.free(written.final_path);
             return error.TestUnexpectedResult;
         } else |err| try std.testing.expectEqual(case.reason, WriteFailure.of(err));
     }
@@ -10163,8 +10378,9 @@ test "a trace that cannot use the temp folder goes to fx's traces folder, and na
     defer alloc.free(blocked_home);
 
     // The temp folder is missing, so the trace goes to a new private traces folder in fx's own folder.
-    var written = try writeTraceFallingBack(alloc, missing, home, "{}\n");
-    defer written.deinit(alloc);
+    const written = try writeTraceFallingBack(alloc, missing, home, "{}\n");
+    defer alloc.free(written.temp_path);
+    defer alloc.free(written.final_path);
     const traces = try alloc.print("{s}/.fx/traces/", .{home});
     defer alloc.free(traces);
     try expectStartsWith(written.final_path, traces);
@@ -10200,8 +10416,9 @@ test "the trace fallback creates a missing fx folder privately and never writes 
     defer alloc.free(linked);
 
     // A profile with no fx folder yet gets one, private, with the traces folder in it.
-    var written = try writeTraceFallingBack(alloc, missing, fresh, "{}\n");
-    defer written.deinit(alloc);
+    const written = try writeTraceFallingBack(alloc, missing, fresh, "{}\n");
+    defer alloc.free(written.temp_path);
+    defer alloc.free(written.final_path);
     discardTrace(&written);
     const fx_folder = try alloc.print("{s}/.fx", .{fresh});
     defer alloc.free(fx_folder);
@@ -10250,8 +10467,9 @@ test "a trace in a folder named with a trailing slash has one slash before its f
     const with_slash = try alloc.print("{s}/", .{dir});
     defer alloc.free(with_slash);
 
-    var written = try writeTraceIn(alloc, with_slash, "{}\n");
-    defer written.deinit(alloc);
+    const written = try writeTraceIn(alloc, with_slash, "{}\n");
+    defer alloc.free(written.temp_path);
+    defer alloc.free(written.final_path);
     discardTrace(&written);
     try expectStartsWith(written.final_path, with_slash);
     try std.testing.expect(std.mem.find(u8, written.final_path, "//") == null);
@@ -10279,7 +10497,7 @@ test "a trace with an empty or relative HOME and no FX_HOME names the temp folde
 }
 
 /// Waits for the test's cancel, then writes the trace with the cancel still pending, into a temp folder whose name
-/// is too long to open: that write fails before any wait, so the cancel meets the fallback folder's creation (R7.3).
+/// is too long to open: that write fails before any wait, so the cancel meets the fallback folder's creation (RULES V6).
 fn writeTraceFallingBackTask(io: std.Io, alloc: std.mem.Allocator, folder: []const u8, home: []const u8) anyerror!WrittenTrace {
     var never_set: std.Io.Event = .unset;
     never_set.wait(io) catch |err| switch (err) {
@@ -10307,9 +10525,9 @@ test "a shutdown cancel while the trace fallback folder is made returns the canc
 
     var task = try io.concurrent(writeTraceFallingBackTask, .{ io, alloc, too_long, home });
     if (task.cancel(io)) |written| {
-        var left = written;
-        discardTrace(&left);
-        left.deinit(alloc);
+        discardTrace(&written);
+        alloc.free(written.temp_path);
+        alloc.free(written.final_path);
         return error.TestExpectedCanceled;
     } else |err| try std.testing.expectEqual(error.Canceled, err);
     var entries = tmp.dir.iterate();
@@ -11187,12 +11405,13 @@ test "the process snapshot holds at the process door once a close saved" {
 }
 
 test "a cancelled /trace job stops while it reads a long saved crash report" {
+    const crash_panic = @import("crash_panic.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var report: std.ArrayList(u8) = .empty;
     var buf: [8192]u8 = undefined;
-    try report.appendSlice(a, crash_panic.formatRecord(&buf, "9.9.9", "abc1234", crash_test_now_ms, "panic", "boom"));
+    try report.appendSlice(a, crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", crash_test_now_ms, "panic", "boom", null));
     for (0..2 * crash_lines_per_cancel_check) |_| try report.appendSlice(a, "{\"type\":\"transcript_line\",\"text\":\"x\"}\n");
 
     var cancelled: std.atomic.Value(bool) = .init(true);
@@ -11278,7 +11497,7 @@ test "a partial trace is stale only between 1970 and the cutoff, for any time th
 }
 
 /// Waits for the test's cancel, then writes the trace with the cancel still pending, as a job's write that
-/// shutdown cancelled before it began (R7.3).
+/// shutdown cancelled before it began (RULES V6).
 fn writeTraceInTask(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) anyerror!WrittenTrace {
     var never_set: std.Io.Event = .unset;
     never_set.wait(io) catch |err| switch (err) {
@@ -11302,9 +11521,9 @@ test "a trace write that shutdown cancels before it starts writes no partial tra
     var task = try io.concurrent(writeTraceInTask, .{ io, alloc, dir, "{\"type\":\"end\",\"records\":0}\n" });
     // The write begins with the cancel pending and meets it at its first wait: the scan for stale partial traces.
     if (task.cancel(io)) |written| {
-        var left = written;
-        discardTrace(&left);
-        left.deinit(alloc);
+        discardTrace(&written);
+        alloc.free(written.temp_path);
+        alloc.free(written.final_path);
         return error.TestExpectedCanceled;
     } else |err| try std.testing.expectEqual(error.Canceled, err);
 
