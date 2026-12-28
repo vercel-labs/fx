@@ -41,6 +41,7 @@ pub const Outcome = merge_mod.Outcome;
 pub const Denial = merge_mod.Denial;
 pub const Verdict = merge_mod.Verdict;
 pub const Answered = merge_mod.Answered;
+pub const Place = merge_mod.Place;
 pub const merge = merge_mod.merge;
 
 test {

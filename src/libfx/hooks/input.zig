@@ -53,7 +53,7 @@ fn writeInput(
             try fieldString(writer, &first, "tool_result", payload.tool_result);
         },
         .user_prompt_submit => try fieldString(writer, &first, "prompt", payload.prompt),
-        .stop => try fieldBool(writer, &first, "continuation_active", payload.continuation_active),
+        .stop => try fieldBool(writer, &first, "continuation_active", payload.continuation_active or payload.continuations > 0),
         .session_start => {},
         .notification => {
             try fieldString(writer, &first, "notification_type", @tagName(payload.kind));

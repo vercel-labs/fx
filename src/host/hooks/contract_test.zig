@@ -22,6 +22,11 @@ test "the libfx hooks front door exports the contract" {
     _ = &hooks_lib.encodeInput;
     _ = &hooks_lib.readAnswer;
     _ = &hooks_lib.merge;
+    _ = &hooks_lib.messages.writeDuplicateAcross;
+    _ = &hooks_lib.messages.writeTrustRefused;
+    _ = &hooks_lib.messages.writeNewOwnHooks;
+    _ = &hooks_lib.messages.writeNewProjectHooks;
+    _ = &hooks_lib.messages.writeGoneHook;
     _ = @typeInfo(hooks_lib.Tag);
     _ = @typeInfo(hooks_lib.NotificationKind);
     _ = @typeInfo(hooks_lib.Payload(.stop));
@@ -66,6 +71,15 @@ test "the host hooks trust module exports its contract" {
     _ = &trust.forgetHook;
     _ = &trust.disable;
     _ = &trust.enable;
+}
+
+test "the host hooks front door exports the runner types" {
+    _ = @typeInfo(host.Scope);
+    _ = @typeInfo(host.Cancel);
+    _ = @typeInfo(host.Check);
+    _ = @typeInfo(host.Step);
+    _ = @typeInfo(host.NoticeSink);
+    _ = @typeInfo(host.Options);
 }
 
 test "the host hooks front door returns no outcome for each event" {
