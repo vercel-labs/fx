@@ -1549,6 +1549,20 @@
       },
       "why": "Fuzz target grok_refresh_reply covering src/core/auth/grok_oauth.zig."
     },
+    "fuzz:hook_answer_read": {
+      "covers": [
+        "src/libfx/hooks/answer.zig",
+        "src/core/hooks_host/decoder_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/hook_answer_read/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "hook_answer_read"
+      },
+      "why": "Fuzz target hook_answer_read covering src/libfx/hooks/answer.zig."
+    },
     "fuzz:hook_file_parse": {
       "covers": [
         "src/core/hooks_host/decoder_tests.zig"

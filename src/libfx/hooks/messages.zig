@@ -16,7 +16,7 @@ pub fn writeCause(writer: *Writer, cause: answer.Cause) Writer.Error!void {
     switch (cause) {
         .exit_code => |exit| {
             try writer.print("it exited with code {d}", .{exit.code});
-            if (firstLine(exit.stderr_first_line).len > 0) {
+            if (answer.firstLine(exit.stderr_first_line).len > 0) {
                 try writer.writeAll(": ");
                 try writeStderrLine(writer, exit.stderr_first_line);
             }
@@ -29,6 +29,9 @@ pub fn writeCause(writer: *Writer, cause: answer.Cause) Writer.Error!void {
         .not_one_object => try writer.writeAll("its answer is not one JSON object"),
         .empty_answer => try writer.writeAll("its answer is empty"),
         .unknown_key => |key| try writer.print("its answer has an unknown key \"{s}\"", .{key}),
+        .missing_decision => try writer.writeAll("its answer has no \"decision\""),
+        .not_text => |key| try writer.print("its answer has a \"{s}\" that is not text", .{key}),
+        .duplicate_key => |key| try writer.print("its answer has \"{s}\" twice", .{key}),
         .wrong_decision => |decision| try writer.print("its answer cannot be \"{s}\" here", .{decision}),
         .no_reason => try writer.writeAll("its answer has no reason"),
         .not_utf8 => try writer.writeAll("its answer is not UTF-8 text"),
@@ -68,6 +71,22 @@ pub fn writeDenyPrompt(writer: *Writer, id: []const u8, reason: []const u8) Writ
     try writer.print("Hook {s} blocked your prompt: {s}", .{ id, reason });
 }
 
+/// The message that blocks a tool because a hook changed since it was trusted.
+/// `hint` is `/trust` in the terminal and `fx hook trust` elsewhere.
+pub fn writeChangedTool(writer: *Writer, id: []const u8, tool: []const u8, hint: []const u8) Writer.Error!void {
+    try writer.print("Hook {s} changed since you trusted it, so fx blocked {s}.\nRun {s} to review it.", .{ id, tool, hint });
+}
+
+/// The message that blocks a prompt because a hook changed since it was trusted.
+pub fn writeChangedPrompt(writer: *Writer, id: []const u8, hint: []const u8) Writer.Error!void {
+    try writer.print("Hook {s} changed since you trusted it, so fx blocked your prompt.\nRun {s} to review it.", .{ id, hint });
+}
+
+/// The message for a changed hook on an event that cannot be blocked.
+pub fn writeChanged(writer: *Writer, id: []const u8, hint: []const u8) Writer.Error!void {
+    try writer.print("Hook {s} changed since you trusted it. Run {s} to review it.", .{ id, hint });
+}
+
 /// The message that says a hook's text was cut to the limit.
 pub fn writeCutNotice(writer: *Writer, id: []const u8) Writer.Error!void {
     try writer.print("Hook {s}: its text was cut to ", .{id});
@@ -79,11 +98,10 @@ pub fn writeCutNotice(writer: *Writer, id: []const u8) Writer.Error!void {
 pub fn writeProblem(writer: *Writer, file_name: []const u8, problem: file.Problem) Writer.Error!void {
     switch (problem.wrong) {
         .unknown_event => {
-            const event = switch (problem.place) {
-                .event => |event| event,
-                .hook => |hook| hook.event,
-            };
-            try writer.print("{s}: fx has no event \"{s}\". This hook does not run.", .{ file_name, event });
+            try writer.print("{s}: fx has no event \"{s}\". This hook does not run.", .{ file_name, eventOf(problem.place) });
+        },
+        .event_not_list => {
+            try writer.print("{s}: {s} must be a list. This hook does not run.", .{ file_name, eventOf(problem.place) });
         },
         else => {
             try writer.print("{s}: ", .{file_name});
@@ -95,6 +113,13 @@ pub fn writeProblem(writer: *Writer, file_name: []const u8, problem: file.Proble
     }
 }
 
+fn eventOf(place: file.Problem.Place) []const u8 {
+    return switch (place) {
+        .event => |event| event,
+        .hook => |hook| hook.event,
+    };
+}
+
 /// Writes the message for a file that is refused as a whole.
 pub fn writeRefusal(writer: *Writer, file_name: []const u8, refused: file.Refusal) Writer.Error!void {
     switch (refused) {
@@ -102,6 +127,9 @@ pub fn writeRefusal(writer: *Writer, file_name: []const u8, refused: file.Refusa
         .duplicate_key => |duplicate| try writer.print("fx cannot read {s}: line {d} has \"{s}\" twice.", .{ file_name, duplicate.line, duplicate.key }),
         .too_many_hooks => |count| try writer.print("fx cannot read {s}: it has {d} hooks, and the limit is {d}.", .{ file_name, count, limits.max_hooks_per_file }),
         .not_an_object => try writer.print("fx cannot read {s}: the file must hold a JSON object.", .{file_name}),
+        .no_hooks => try writer.print("fx cannot read {s}: it has no \"hooks\".", .{file_name}),
+        .hooks_not_object => try writer.print("fx cannot read {s}: its \"hooks\" is not an object.", .{file_name}),
+        .unknown_key => |key| try writer.print("fx cannot read {s}: it has an unknown key \"{s}\".", .{ file_name, key }),
         .is_folder => try writer.print("fx cannot read {s}: it is a folder.", .{file_name}),
         .too_large => try writer.print("fx cannot read {s}: it is larger than 1 MiB.", .{file_name}),
         .no_permission => try writer.print("fx cannot read {s}: fx has no permission to read it.", .{file_name}),
@@ -148,17 +176,17 @@ fn writeWrong(writer: *Writer, wrong: file.Problem.Wrong) Writer.Error!void {
         .bad_timeout => |value| try writer.print("has a \"timeout\" of {s}, but it must be from {d} to {d}", .{ value, limits.min_timeout_seconds, limits.max_timeout_seconds }),
         .invalid_value => |key| try writer.print("has invalid \"{s}\"", .{key}),
         .duplicate_id => |id| try writer.print("has the same id \"{s}\" twice", .{id}),
+        .event_not_list => try writer.writeAll("must be a list"),
+        .tool_name => |names| try writer.print("has the tool \"{s}\", but fx calls it \"{s}\"", .{ names.tool, names.right }),
+        .old_matcher_not_supported => |matcher| try writer.print(
+            "has a matcher \"{s}\" that fx cannot convert, so it is not in the new file",
+            .{matcher},
+        ),
     }
 }
 
-fn firstLine(text: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    const line = trimmed[0 .. std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len];
-    return std.mem.trimEnd(u8, line, " \t\r");
-}
-
 fn writeStderrLine(writer: *Writer, text: []const u8) Writer.Error!void {
-    const line = firstLine(text);
+    const line = answer.firstLine(text);
     var count: usize = 0;
     var index: usize = 0;
     while (index < line.len and count < limits.max_stderr_chars_in_message) : (count += 1) {

@@ -1441,6 +1441,12 @@
       "iterations": 500000
     },
     {
+      "name": "hook_file_parse_v2",
+      "module": "fx",
+      "test": "a version 2 hook file parses into hooks, problems, old format, or a refusal for fuzzed bytes",
+      "iterations": 30000
+    },
+    {
       "name": "hook_matcher_compile",
       "module": "fx",
       "test": "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes",
@@ -1450,6 +1456,12 @@
       "name": "hook_output_read",
       "module": "fx",
       "test": "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "hook_answer_read",
+      "module": "fx",
+      "test": "a hook's exit code and output read as one answer or broken for fuzzed bytes",
       "iterations": 100000
     },
     {

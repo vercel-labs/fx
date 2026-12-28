@@ -183,10 +183,28 @@ const BROKEN_CASES: BrokenCase[] = [
     expectedCause: "its answer is not one JSON object",
   },
   {
+    id: "B06a",
+    what: "prints the same key twice",
+    build: (w) => scriptCase(w, "printf '%s' '{\"decision\":\"allow\",\"decision\":\"allow\"}'"),
+    expectedCause: 'its answer has "decision" twice',
+  },
+  {
     id: "B07",
     what: "prints a decision that PreToolUse does not have",
     build: (w) => scriptCase(w, "printf '%s' '{\"decision\":\"continue\",\"reason\":\"go on\"}'"),
     expectedCause: 'its answer cannot be "continue" here',
+  },
+  {
+    id: "B07a",
+    what: "prints another key with no decision",
+    build: (w) => scriptCase(w, "printf '%s' '{\"reason\":\"go on\"}'"),
+    expectedCause: 'its answer has no "decision"',
+  },
+  {
+    id: "B07b",
+    what: "prints a decision value that is not text",
+    build: (w) => scriptCase(w, "printf '%s' '{\"decision\":1}'"),
+    expectedCause: 'its answer has a "decision" that is not text',
   },
   {
     id: "B08a",
@@ -329,6 +347,27 @@ describe("[dev-experiment:hooks] when a hook breaks", () => {
       }, HOOK_TIMEOUT);
     }
   }
+
+  test("[B09a] an empty additional_context on UserPromptSubmit gives no message and a normal turn", async () => {
+    const w = new HookWorld();
+    world = w;
+    w.writeOwn({
+      hooks: {
+        UserPromptSubmit: [
+          { id: "empty-note", command: w.script("empty-note", "printf '%s' '{\"additional_context\":\"\"}'") },
+        ],
+      },
+    });
+    await w.trust();
+    const turn = await w.ask("Say hello.", [fakeGatewayFinalText("hello")]);
+    const [run] = expectHookRan(w, "empty-note");
+    ownedPids.add(run.pid);
+    expect(turn.messages).toEqual([]);
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(turn.bodies).toHaveLength(1);
+    expect(turn.bodies[0]).toContain("Say hello.");
+    expect(turn.json?.final_output ?? "").toContain("hello");
+  }, HOOK_TIMEOUT);
 
   test("[B20] a deny with 10 MB on stderr is still a deny", async () => {
     const w = new HookWorld();

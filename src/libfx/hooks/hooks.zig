@@ -44,13 +44,13 @@ pub const Answered = merge_mod.Answered;
 pub const merge = merge_mod.merge;
 
 test {
-    _ = types;
-    _ = file;
-    _ = match_mod;
-    _ = identity_mod;
-    _ = input_mod;
-    _ = answer;
-    _ = merge_mod;
-    _ = messages;
-    _ = limits;
+    _ = @import("types.zig");
+    _ = @import("file.zig");
+    _ = @import("match.zig");
+    _ = @import("identity.zig");
+    _ = @import("input.zig");
+    _ = @import("answer.zig");
+    _ = @import("merge.zig");
+    _ = @import("messages.zig");
+    _ = @import("limits.zig");
 }
