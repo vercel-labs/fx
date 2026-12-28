@@ -2,13 +2,16 @@
 // Runs the stories, and exits with 1 when one breaks. With --against, only a
 // new problem counts: a story that holds on that version of fx, or a cost that
 // grew more than its limit. It exits with 2 when a run did not work.
-import { appendFileSync, readdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Fx, type Setup } from "./fx";
+import { compare, draw } from "./tree";
 
+/// `tree` compares what fx did in each turn (tree.ts), after `fx.look()`.
+/// `screens` wants the texts in this order in the screens that fx drew.
 /// `cost` keeps a number, such as memory, to compare between versions of fx.
 /// `limit` is how many percent it may grow, a bit above what it moves alone.
-export type Check = { result(what: string, ok: boolean): void; way(what: string, ok: boolean): void; cost(what: string, value: number, limit: number): void };
+export type Check = { result(what: string, ok: boolean): void; way(what: string, ok: boolean): void; tree(expected: string): void; screens(drawn: string[], texts: string[]): void; cost(what: string, value: number, limit: number): void };
 /// `times` is how often a story runs with --against, which compares the middle
 /// value of its costs.
 export type Story = { name: string; setup?: Setup; times?: number; run(fx: Fx, check: Check): Promise<void> };
@@ -24,16 +27,38 @@ for (const file of readdirSync(folder).sort()) {
   stories.push(...all.filter((s) => !wanted.length || wanted.some((w) => file.startsWith(w) || s.name.startsWith(`${w}:`) || (!/\d$/.test(w) && s.name.startsWith(w)))));
 }
 
+/// Keeps what a broken run left, to read later.
+async function keep(box: Fx, name: string): Promise<string> {
+  const to = join(import.meta.dir, "out", name), files: string[] = [];
+  mkdirSync(to, { recursive: true });
+  const save = async (file: string, text: () => Promise<string> | string) => { try { writeFileSync(join(to, file), await text()); files.push(file); } catch {} };
+  await save("tree.txt", async () => { await box.look(); return draw(box.timeline); });
+  await save("screens.txt", async () => (await box.screens()).map((s, i) => `--- screen ${i + 1}\n${s}`).join("\n"));
+  await save("log.txt", () => box.box.read("/box/run/trace"));
+  await save("model.txt", () => box.box.read("/box/run/seen"));
+  return `  kept    out/${name}: ${files.join(", ") || "nothing"}`;
+}
+
 /// `error` means that the run did not work, so it says nothing about fx.
 type Run = { fx: string; story: Story; ok: boolean; error: boolean; seconds: number; lines: string[]; costs: Record<string, number> };
 async function one(fx: string, story: Story, id: string): Promise<Run> {
   const began = Date.now(), lines: string[] = [], kinds = new Set<string>(), costs: Record<string, number> = {};
   let ok = true, error = false, box: Fx | undefined;
-  const check = (kind: "result" | "way") => (what: string, good: boolean) => { kinds.add(kind); ok &&= good; lines.push(`  ${kind.padEnd(6)}  ${good ? "ok    " : "BROKEN"}  ${what}`); };
+  const check = (kind: "result" | "way" | "screen") => (what: string, good: boolean) => { kinds.add(kind); ok &&= good; lines.push(`  ${kind.padEnd(6)}  ${good ? "ok    " : "BROKEN"}  ${what}`); };
+  const tree = (expected: string) => {
+    const wrong = compare(box!.timeline, expected);
+    check("way")("fx did each step, in order", !wrong);
+    if (wrong) lines.push(wrong.replaceAll(/^/gm, "            "));
+  };
+  const screens = (drawn: string[], texts: string[]) => {
+    let from = 0;
+    const missing = texts.find((text) => { const at = drawn.findIndex((s, i) => i >= from && s.includes(text)); from = at; return at < 0; });
+    check("screen")(`of ${drawn.length} screens, some show ${texts.join(", then ")}${missing ? `, but "${missing}" is missing there` : ""}`, missing === undefined);
+  };
   const limit = Bun.sleep(240_000).then(() => { throw new Error(`no end after 240 real seconds, at: ${box?.box.doing.slice(0, 150)}`); });
   try {
     box = await Fx.start({ ...story.setup, fx }, id);
-    await Promise.race([story.run(box, { result: check("result"), way: check("way"), cost: (what, value, limit) => { costs[what] = value; limits[what] = limit; lines.push(`  cost            ${what}: ${Math.round(value)}`); } }), limit]);
+    await Promise.race([story.run(box, { result: check("result"), way: check("way"), tree, screens, cost: (what, value, limit) => { costs[what] = value; limits[what] = limit; lines.push(`  cost            ${what}: ${Math.round(value)}`); } }), limit]);
     if (await box.crashed()) check("result")("fx crashed", false); // checked after every story
     if (kinds.size < 2) { ok = false; lines.push("  this story must check the result and the way"); }
   } catch (why) {
@@ -42,10 +67,12 @@ async function one(fx: string, story: Story, id: string): Promise<Run> {
     lines.push(`  stopped  ${why}`);
   }
   limit.catch(() => {});
+  if (!ok && box) lines.push(await keep(box, `${fx.replace(":", "-")}-${story.name.split(":")[0]}-${id.split("-").slice(1).join("-")}`));
   await box?.stop();
   return { fx, story, ok, error, seconds: (Date.now() - began) / 1000, lines, costs };
 }
 
+rmSync(join(import.meta.dir, "out"), { recursive: true, force: true });
 const began = Date.now(), runs: Run[] = [];
 const word = (r: Run) => (r.ok ? "holds" : r.error ? "ERROR" : "BROKEN");
 const middle = (all: number[]) => all.sort((a, b) => a - b)[all.length >> 1]!;
