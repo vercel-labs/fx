@@ -7,10 +7,9 @@ import { gunzipSync } from "node:zlib";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Options, Usage } from "../box";
-import { Clock } from "./clock";
+import { Clock, ticks, usage } from "./clock";
 
 const tools = process.env.BOX ?? join(homedir(), ".cache/fx-sim"), code = import.meta.dir;
-const fast = Number(process.env.SIM_SPEED ?? 100);
 const sh = (...cmd: string[]) => { const r = Bun.spawnSync(cmd); if (r.exitCode) throw new Error(`${cmd.join(" ")}: ${r.stderr}`); return r.stdout.toString().trim(); };
 const live = new Set<Box>();
 let made = false, ports = 18_400;
@@ -22,7 +21,6 @@ function makeTools() {
   made = true;
   mkdirSync(tools, { recursive: true, mode: 0o700 });
   sh("cc", "-O2", "-Wall", "-dynamiclib", "-o", join(tools, "clock.dylib"), join(code, "clock.c"));
-  sh("cc", "-O2", "-Wall", "-o", join(tools, "usage"), join(code, "usage.c"));
 }
 
 export class Box {
@@ -42,9 +40,10 @@ export class Box {
     for (const folder of ["box/run", "bin", "fx", "data"]) mkdirSync(join(root, folder), { recursive: true });
     writeFileSync(join(root, "fx/fx"), gunzipSync(readFileSync(build)), { mode: 0o755 });
     for (const file of ["model.ts", "images.ts"]) writeFileSync(join(root, "box", file), box.here(readFileSync(join(code, "../image/box", file), "utf8")));
-    // tmux with a server of its own, and `date +%s%3N` in box time.
+    // tmux with a server of its own, and `date +%s%3N` in box time. perl starts
+    // at once also on a slow Mac.
     box.tool("tmux", `TMUX_TMPDIR=${root}/box exec ${sh("which", "tmux")} -u -L box "$@"`);
-    box.tool("date", `exec ${process.execPath} -e 'process.stdout.write(String(new (require("${code}/clock.ts").Clock)("${root}/clock").now()))'`);
+    box.tool("date", `exec /usr/bin/perl -MTime::HiRes=time -e 'open F, "<", "${root}/clock"; read F, $_, 8; printf "%d\\n", time * 1000 + (unpack "q") / 1e6'`);
     box.tool("bun", `exec ${process.execPath} "$@"`);
     await box.must("hdiutil", "create", "-quiet", "-size", `${diskMb}m`, "-fs", "APFS", "-volname", "fx-sim", box.image);
     await box.powerOn();
@@ -62,7 +61,7 @@ export class Box {
     this.doing = command;
     const p = Bun.spawn(["/bin/bash", "-c", `exec 2>&1; ${this.here(command)}`], {
       cwd: this.root, stdin: "ignore", stdout: "pipe",
-      env: { PATH: `${this.root}/bin:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: this.root, TERM: "xterm-256color", LANG: "en_US.UTF-8", SIM_CLOCK: `${this.root}/clock`, SIM_CLOCK_CODE: `${code}/clock.ts`, SIM_SPEED: String(fast) },
+      env: { PATH: `${this.root}/bin:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: this.root, TERM: "xterm-256color", LANG: "en_US.UTF-8", SIM_CLOCK: `${this.root}/clock`, SIM_CLOCK_CODE: `${code}/clock.ts` },
     });
     const out = await new Response(p.stdout).text();
     return { out, code: await p.exited };
@@ -78,28 +77,40 @@ export class Box {
 
   async now() { return this.clock.now(); }
 
-  /// Lets the time of the box run fast until `seconds` have passed in it.
+  /// Lets `seconds` pass, about 100 times faster than real time. The clock moves
+  /// in steps, and only while fx and the fake model are idle, so a slow or busy
+  /// Mac makes nothing late in box time.
   async wait(seconds: number) {
-    await this.clock.hurry(seconds);
+    const end = this.clock.now() + seconds * 1000, fx = this.fxPid(), model = this.modelPid();
+    const work = () => (usage(fx)?.cpu ?? 0n) + (usage(model)?.cpu ?? 0n);
+    let worked = work(), then = ticks();
+    this.clock.moving(true);
+    while (this.clock.now() < end) {
+      await Bun.sleep(4);
+      const done = work(), now = ticks();
+      if ((done - worked) * 4n < now - then) this.clock.step();
+      [worked, then] = [done, now];
+    }
+    this.clock.moving(false);
   }
 
-  /// Real time, so that a busy Mac makes nothing late. With `later`, the clock
-  /// runs fast when it does not come at once. The fake model runs it fast too
-  /// while it holds an answer back.
+  /// Looks in real time, so a slow Mac makes nothing late. Time passes in
+  /// between only with `later`, or while the fake model holds an answer back.
   async waitFor(test: string, seconds: number, later = false): Promise<boolean> {
     const passed = async () => (await this.run(test)).code === 0;
-    const real = Date.now() + (later ? 1500 : Math.min(seconds, 60) * 1000), end = this.clock.now() + seconds * 1000;
-    while (Date.now() < real) { if (await passed()) return true; await Bun.sleep(30); }
-    if (!later) return false;
-    let good = false;
-    while (!(good = await passed()) && this.clock.now() < end) { this.clock.runFast(); await Bun.sleep(5); }
-    this.clock.normal();
-    return good;
+    const end = this.clock.now() + seconds * 1000, real = Date.now() + 60_000;
+    while (!(await passed())) {
+      if (this.clock.now() >= end || (!later && Date.now() >= real)) return false;
+      const step = later ? 10 : this.clock.held();
+      await (step > 0 ? this.wait(Math.min(step, 10)) : Bun.sleep(30));
+    }
+    return true;
   }
 
+  private modelPid(): number { const file = join(this.root, "box/run/model.pid"); return existsSync(file) ? Number(readFileSync(file, "utf8")) : 0; }
   private fxPid(): number {
     const pane = Number(this.tmux("list-panes", "-t", "fx", "-F", "#{pane_pid}"));
-    return pane ? Number(Bun.spawnSync(["/usr/bin/pgrep", "-P", String(pane)]).stdout.toString().trim().split("\n")[0]) : 0;
+    return pane ? Number(Bun.spawnSync(["/usr/bin/pgrep", "-P", String(pane)], { timeout: 10_000 }).stdout.toString().trim().split("\n")[0]) : 0;
   }
   private tmux(...args: string[]) { return Bun.spawnSync([join(this.root, "bin/tmux"), ...args]).stdout.toString().trim(); }
 
@@ -107,8 +118,9 @@ export class Box {
   /// `pages`: an fx that gives memory back to macOS uses more new pages, so
   /// more of them is not worse here.
   async usage(): Promise<Usage> {
-    const [peak, instructions] = sh(join(tools, "usage"), String(this.fxPid())).split(" ").map(Number);
-    return { peakMb: peak! / 1048576, workMs: (instructions! * 4) / 1e6 };
+    const now = usage(this.fxPid());
+    if (!now) throw new Error("fx does not run, so it has no cost");
+    return { peakMb: Number(now.peakBytes) / 1048576, workMs: Number(now.instructions) * 4e-6 };
   }
 
   private async detach() { if (this.attached) await this.must("hdiutil", "detach", "-quiet", "-force", join(this.root, "data")); this.attached = false; }
@@ -127,10 +139,12 @@ export class Box {
   }
 
   private stopPrograms() {
-    const fx = this.fxPid(), model = join(this.root, "box/run/model.pid");
+    const fx = this.fxPid(), model = this.modelPid();
     if (fx) process.kill(fx, "SIGKILL");
     this.tmux("kill-session", "-t", "fx"); // its server ends with its last session
-    if (existsSync(model)) { try { process.kill(Number(readFileSync(model, "utf8")), "SIGKILL"); } catch {} rmSync(model); }
+    if (model && usage(model)) process.kill(model, "SIGKILL");
+    rmSync(join(this.root, "box/run/model.pid"), { force: true });
+    this.clock.forgetWaits();
   }
 
   /// Also runs when this program ends in the middle of a story.

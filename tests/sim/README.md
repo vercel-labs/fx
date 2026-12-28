@@ -54,6 +54,8 @@ bun run.ts --fx mine --jobs 3
 
 There is no virtual machine. dyld loads `mac/clock.c` before fx, and it stands between fx and the five system functions that fx uses for time. macOS ignores it for an fx with the hardened runtime, so a signed release cannot run here.
 
+The clock moves in small steps, and only while fx and the fake model are idle. It never passes the end of a long wait. So a slow or busy Mac makes a run longer, but nothing late.
+
 The box removes its folder and its disk at the end, and stops only the processes that it started. When fx crashes, macOS also saves a report in `~/Library/Logs/DiagnosticReports`.
 
 `SAVE-1` is broken on a Mac: fx saves with a plain `fsync`, which macOS does not keep in a power cut. That is decision D3 in `tests/tla/session_manager/system-design.md`.
@@ -116,7 +118,7 @@ New problems:
 pr: work for each step in ms grew 12.5%
 ```
 
-Both boxes count work in CPU instructions, so the number does not change with the speed of the host. Never compare a number from Linux with one from a Mac.
+Both boxes count work in CPU instructions, so the number does not change with the speed of the host. Never compare a number from Linux with one from a Mac. A virtual Mac, as in CI, counts no instructions, so it reports only the memory.
 
 The exit code is 0 with no new problem, 1 with one, and 2 when a run did not work. `.github/workflows/simulator.yml` does this on Linux for each pull request that changes fx, and on a Mac when `pr.yml` made a Mac build for it. It only reports.
 
