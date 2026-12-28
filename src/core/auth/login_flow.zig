@@ -2445,13 +2445,9 @@ pub fn loadTeamSelection(
 }
 
 fn sameCredentialState(left: oauth_session.Session, right: oauth_session.Session) bool {
-    return left.expires_at_ms == right.expires_at_ms and
-        std.mem.eql(u8, left.issuer, right.issuer) and
-        std.mem.eql(u8, left.client_id, right.client_id) and
-        std.mem.eql(u8, left.access_token, right.access_token) and
-        std.mem.eql(u8, left.refresh_token, right.refresh_token) and
-        std.mem.eql(u8, left.scope, right.scope) and
-        std.mem.eql(u8, left.token_type, right.token_type);
+    if (!std.mem.eql(u8, left.issuer, right.issuer) or !std.mem.eql(u8, left.client_id, right.client_id) or !std.mem.eql(u8, left.scope, right.scope) or !std.mem.eql(u8, left.token_type, right.token_type)) return false;
+    if (left.account_id) |l| if (right.account_id) |r| return l.len > 0 and std.mem.eql(u8, l, r);
+    return left.expires_at_ms == right.expires_at_ms and std.mem.eql(u8, left.access_token, right.access_token) and std.mem.eql(u8, left.refresh_token, right.refresh_token);
 }
 
 pub fn logout(
@@ -4131,6 +4127,152 @@ test "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded 
 
 test "every saved input of the login_picker_keys fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").login_picker_keys, login_picker_keys_buffer_bytes);
+}
+
+test "sameCredentialState accepts same-account rotation and rejects mismatched identity or metadata" {
+    const mk = struct {
+        fn build(account: ?[]const u8, issuer: []const u8, client_id: []const u8, scope: []const u8, token_type: []const u8, access: []const u8, refresh: []const u8, expires: i64) oauth_session.Session {
+            return .{
+                .issuer = @constCast(issuer),
+                .client_id = @constCast(client_id),
+                .access_token = @constCast(access),
+                .refresh_token = @constCast(refresh),
+                .expires_at_ms = expires,
+                .scope = @constCast(scope),
+                .token_type = @constCast(token_type),
+                .account_id = if (account) |id| @constCast(id) else null,
+            };
+        }
+    }.build;
+    const base = mk("acct_1", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100);
+    // Same non-empty account_id allows rotated tokens and expiry.
+    try std.testing.expect(sameCredentialState(base, mk("acct_1", "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200)));
+    // Case-flipped or distinct account_id is rejected even with matching tokens.
+    try std.testing.expect(!sameCredentialState(base, mk("ACCT_1", "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200)));
+    try std.testing.expect(!sameCredentialState(base, mk("acct_2", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100)));
+    // Empty or null account_id rejects rotated tokens; null keeps exact token and expiry equality.
+    try std.testing.expect(!sameCredentialState(
+        mk("", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
+        mk("", "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200),
+    ));
+    try std.testing.expect(!sameCredentialState(
+        mk("", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
+        mk("", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
+    ));
+    try std.testing.expect(!sameCredentialState(
+        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
+        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200),
+    ));
+    try std.testing.expect(!sameCredentialState(base, mk(null, "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200)));
+    try std.testing.expect(sameCredentialState(
+        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
+        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
+    ));
+    try std.testing.expect(!sameCredentialState(
+        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
+        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 101),
+    ));
+    // Any metadata mismatch is rejected even when account_id matches.
+    try std.testing.expect(!sameCredentialState(base, mk("acct_1", "https://other", "cid", "openid", "Bearer", "tok_a", "ref_a", 100)));
+    try std.testing.expect(!sameCredentialState(base, mk("acct_1", "https://iss", "cid2", "openid", "Bearer", "tok_a", "ref_a", 100)));
+    try std.testing.expect(!sameCredentialState(base, mk("acct_1", "https://iss", "cid", "openid email", "Bearer", "tok_a", "ref_a", 100)));
+    try std.testing.expect(!sameCredentialState(base, mk("acct_1", "https://iss", "cid", "openid", "DPoP", "tok_a", "ref_a", 100)));
+}
+
+const same_credential_state_buffer_bytes = 512;
+
+fn fuzzSameCredentialState(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [same_credential_state_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+    const flags: u8 = if (input.len > 0) input[0] else 0;
+    const expires_delta: i64 = if (input.len > 1) @as(i64, input[1]) else 0;
+    var rest: []const u8 = if (input.len > 2) input[2..] else "";
+    var fields: [14][]u8 = undefined;
+    for (&fields) |*slot| {
+        if (std.mem.findScalar(u8, rest, 0)) |nul| {
+            slot.* = @constCast(rest[0..nul]);
+            rest = rest[nul + 1 ..];
+        } else {
+            slot.* = @constCast(rest);
+            rest = "";
+        }
+    }
+    const left: oauth_session.Session = .{
+        .issuer = fields[0],
+        .client_id = fields[1],
+        .scope = fields[2],
+        .token_type = fields[3],
+        .account_id = if ((flags & 1) != 0) fields[4] else null,
+        .access_token = fields[5],
+        .refresh_token = fields[6],
+        .expires_at_ms = 1_000,
+    };
+    const right: oauth_session.Session = .{
+        .issuer = fields[7],
+        .client_id = fields[8],
+        .scope = fields[9],
+        .token_type = fields[10],
+        .account_id = if ((flags & 2) != 0) fields[11] else null,
+        .access_token = fields[12],
+        .refresh_token = fields[13],
+        .expires_at_ms = 1_000 + expires_delta,
+    };
+
+    const ab = sameCredentialState(left, right);
+    try std.testing.expectEqual(ab, sameCredentialState(right, left));
+    try std.testing.expectEqual(left.account_id == null or left.account_id.?.len > 0, sameCredentialState(left, left));
+    try std.testing.expectEqual(right.account_id == null or right.account_id.?.len > 0, sameCredentialState(right, right));
+
+    const same_meta = std.mem.eql(u8, left.issuer, right.issuer) and
+        std.mem.eql(u8, left.client_id, right.client_id) and
+        std.mem.eql(u8, left.scope, right.scope) and
+        std.mem.eql(u8, left.token_type, right.token_type);
+    const same_secret = left.expires_at_ms == right.expires_at_ms and
+        std.mem.eql(u8, left.access_token, right.access_token) and
+        std.mem.eql(u8, left.refresh_token, right.refresh_token);
+
+    if (ab) {
+        try std.testing.expect(same_meta);
+        if (!same_secret) {
+            try std.testing.expect(left.account_id != null and right.account_id != null);
+            try std.testing.expect(left.account_id.?.len > 0);
+            try std.testing.expectEqualStrings(left.account_id.?, right.account_id.?);
+        }
+    }
+    if (same_meta) if (left.account_id) |l| if (right.account_id) |r| if (l.len > 0 and std.mem.eql(u8, l, r)) {
+        try std.testing.expect(ab);
+        var flipped_buf: [same_credential_state_buffer_bytes]u8 = undefined;
+        @memcpy(flipped_buf[0..r.len], r);
+        var changed = false;
+        for (flipped_buf[0..r.len]) |*byte| {
+            if ((byte.* >= 'a' and byte.* <= 'z') or (byte.* >= 'A' and byte.* <= 'Z')) {
+                byte.* ^= 0x20;
+                changed = true;
+                break;
+            }
+        }
+        if (changed) {
+            var flipped = right;
+            flipped.account_id = flipped_buf[0..r.len];
+            try std.testing.expect(!sameCredentialState(left, flipped));
+        }
+    };
+}
+
+test "sameCredentialState enforces account isolation and null fallback on fuzzed sessions" {
+    try std.testing.fuzz({}, fuzzSameCredentialState, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x03\x01https://iss\x00cid\x00openid\x00Bearer\x00acct_1\x00tok_a\x00ref_a\x00https://iss\x00cid\x00openid\x00Bearer\x00acct_1\x00tok_b\x00ref_b",
+            "\x03\x01https://iss\x00cid\x00openid\x00Bearer\x00acct_1\x00tok_a\x00ref_a\x00https://iss\x00cid\x00openid\x00Bearer\x00ACCT_1\x00tok_b\x00ref_b",
+            "\x01\x01https://iss\x00cid\x00openid\x00Bearer\x00acct_1\x00tok_a\x00ref_a\x00https://iss\x00cid\x00openid\x00Bearer\x00\x00tok_b\x00ref_b",
+            "\x03\x00https://iss\x00cid\x00openid\x00Bearer\x00acct_1\x00tok_a\x00ref_a\x00https://iss\x00cid\x00openid email\x00Bearer\x00acct_1\x00tok_b\x00ref_b",
+        }) ++ @import("fuzz_corpus").same_credential_state.*),
+    });
+}
+
+test "every saved input of the same_credential_state fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").same_credential_state, same_credential_state_buffer_bytes);
 }
 
 fn check_parse_teams_allocation_failures(alloc: Allocator) !void {

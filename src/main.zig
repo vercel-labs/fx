@@ -3348,6 +3348,7 @@ const App = struct {
             .gateway_team_label = gateway_team_label_copy,
             .credential_source = gateway_credential.source,
             .account_id = account_id_copy,
+            .authority_epoch = if (child_run != null and child_run.?.credential != null and gateway_credential.source == .fx_login) 1 else auth_runtime.authorityEpoch(),
             .permission_mode = if (child_run) |active_run| active_run.admission.permission_mode else app_permission_runtime.Runtime(App).viewOf(self, agent).mode,
             .history = history_copy,
             .unversioned_history_count = agent.session.unversionedHistoryEnd(),
@@ -3409,6 +3410,7 @@ const App = struct {
             .gateway_team = gateway_team,
             .credential_source = credential.source,
             .account_id = account_id,
+            .authority_epoch = auth_runtime.authorityEpoch(),
             .history = history,
             .unversioned_history_count = agent.session.unversionedHistoryEnd(),
         });

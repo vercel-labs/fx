@@ -3553,6 +3553,19 @@
       },
       "why": "Fuzz target login_picker_keys covering src/core/auth/login_flow.zig."
     },
+    "fuzz:same_credential_state": {
+      "covers": [
+        "src/core/auth/login_flow.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/same_credential_state/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "same_credential_state"
+      },
+      "why": "Fuzz target same_credential_state covering src/core/auth/login_flow.zig."
+    },
     "fuzz:terminal_clipboard_reply": {
       "covers": [
         "src/ui/terminal/clipboard_protocol.zig"

@@ -249,7 +249,7 @@ const Task = struct {
             if (renewed) |value| {
                 self.result.renewed = value;
                 credential = value.token;
-                tenant = value.gatewayTeam();
+                if (tenant == null) tenant = value.gatewayTeam();
             }
         }
         self.result.snapshot = self.provider.fetch(alloc, .{
@@ -615,4 +615,62 @@ test "credits lookup deinit ends a renewal that stalls before its send as a canc
     try std.testing.expectEqual(true, renewal.saw_gate.load(.seq_cst));
     try std.testing.expectEqual(true, waited_ms < 5_000);
     try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.seq_cst));
+}
+
+test "credits lookup preserves its start-time tenant across renewal and fills tenant only when null" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const Recorder = struct {
+        credential: [64]u8 = undefined,
+        credential_len: usize = 0,
+        tenant: [64]u8 = undefined,
+        tenant_len: usize = 0,
+        has_tenant: bool = false,
+
+        fn provider(self: *@This()) gateway_provider.CreditsProvider {
+            return .{ .context = self, .fetch_fn = fetch };
+        }
+
+        fn fetch(raw: ?*anyopaque, alloc: std.mem.Allocator, input: gateway_provider.CreditsLookupInput) output_contracts.CreditsSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (input.credential) |value| {
+                @memcpy(self.credential[0..value.len], value);
+                self.credential_len = value.len;
+            }
+            if (input.tenant) |value| {
+                @memcpy(self.tenant[0..value.len], value);
+                self.tenant_len = value.len;
+                self.has_tenant = true;
+            } else {
+                self.has_tenant = false;
+            }
+            return .{ .balance = alloc.dupe(u8, "12") catch null };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("fresh-access", "team_renewed", stored_login_testing.far_future_ms);
+
+    const renewal: Renewal = .{ .transport = CancelledRenewal.provider, .source = .fx_login, .account_id = null };
+    for ([_]struct { start: ?[]const u8, want: []const u8 }{
+        .{ .start = "team_start", .want = "team_start" },
+        .{ .start = null, .want = "team_renewed" },
+    }) |case| {
+        var recorder: Recorder = .{};
+        var lookup: Lookup = .{};
+        defer lookup.deinit();
+        try std.testing.expectEqual(Start.started, try lookup.start(recorder.provider(), .{
+            .credential = "old-access",
+            .tenant = case.start,
+        }, renewal, 0));
+        var result = takeWhenDone(&lookup);
+        defer result.deinit();
+        try std.testing.expect(result.renewed != null);
+        try std.testing.expectEqualStrings("fresh-access", recorder.credential[0..recorder.credential_len]);
+        try std.testing.expect(recorder.has_tenant);
+        try std.testing.expectEqualStrings(case.want, recorder.tenant[0..recorder.tenant_len]);
+    }
 }

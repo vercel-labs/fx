@@ -485,6 +485,7 @@ pub const QueuedPrompt = struct {
     gateway_team_label: ?[]u8 = null,
     credential_source: ?types.CredentialSource = null,
     account_id: ?[]u8 = null,
+    authority_epoch: u32 = 0,
     permission_mode: types.PermissionMode,
     history: []types.HistoryTurn,
     /// Absolute end of the leading canonical-history range loaded without
@@ -533,6 +534,7 @@ pub const ContextCompactionTask = struct {
     gateway_team: ?[]u8 = null,
     credential_source: ?types.CredentialSource = null,
     account_id: ?[]u8 = null,
+    authority_epoch: u32 = 0,
     history: []types.HistoryTurn,
     unversioned_history_count: usize = std.math.maxInt(usize),
 };

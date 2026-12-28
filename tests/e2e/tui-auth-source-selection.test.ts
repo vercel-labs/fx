@@ -2526,6 +2526,9 @@ tmuxTest("provider picker consumes selection keys while inventory is pending", a
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, TIMEOUT * 2);
 
+// Runs with `AI_GATEWAY_API_KEY`; on AI Gateway with `fx_login`, bare
+// `/provider` and `/login` open the inline picker for live team selection while
+// cross-provider, API-key, and team sign-in picks remain blocked while busy.
 for (const scenario of [
   { name: "bare provider", command: "/provider" },
   { name: "login alias", command: "/login" },
@@ -18034,8 +18037,8 @@ tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with
 
 // A request's expired login opens the Vercel sign-in, which ends on the team
 // list; then a subagent's report queues behind the request. A SAML team's
-// sign-in would change the login under that queued work, so its pick waits, as
-// a pick of any other team does.
+// sign-in would change the login under that queued work, so its pick waits
+// even when an already-usable `fx_login` team switch is allowed live.
 tmuxTest("choosing a SAML team after a sign-in waits while queued work waits", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-team-sso-queued-"));
   stderrPath = join(home, "stderr.log");

@@ -468,6 +468,7 @@ pub const CompactorCaller = struct {
     /// frees it unless `takeRenewed` took it.
     renewed: ?Renewed = null,
     renewal_tried: bool = false,
+    authority_epoch: u32 = 0,
 
     pub const Renewed = struct {
         credential: runtime_deps.RefreshedGatewayCredential,
@@ -615,6 +616,7 @@ pub const CompactorCaller = struct {
     }
 
     fn sendProviderCompaction(self: *CompactorCaller, alloc: Allocator, call: compactor.ProviderCall, conversation: agent_stream_provider.RequestData) compactor.CallError!ProviderAttempt {
+        try self.preflightCredential(call.trace_ctx);
         var capture = StreamCapture{ .alloc = alloc, .max_bytes = types.ProviderReplay.max_bytes };
         defer capture.deinit();
         var delivery = runtime_gateway_step.DeliveryCertainty.init();
@@ -728,6 +730,7 @@ pub const CompactorCaller = struct {
         receipt: *?session_usage.Receipt,
         stopped_receipt: *?session_usage.Receipt,
     ) Error!Outcome {
+        try self.preflightCredential(call.trace_ctx);
         const own = std.mem.eql(u8, call.model, self.model);
         return complete(alloc, .{
             .observer = self.observer,
@@ -762,6 +765,25 @@ pub const CompactorCaller = struct {
         });
     }
 
+    fn replaceRenewed(self: *CompactorCaller, next_in: Renewed) void {
+        var next = next_in;
+        if (next.credential.gateway_team == null) if (self.renewed) |*old| std.mem.swap(?[]u8, &next.credential.gateway_team, &old.credential.gateway_team);
+        self.deinit();
+        self.renewed = next;
+        self.api_key = next.credential.token;
+        if (next.credential.gateway_team) |team| self.gateway_team = team;
+    }
+
+    noinline fn preflightCredential(self: *CompactorCaller, trace_ctx: debug_trace.TraceContext) Allocator.Error!void {
+        if (self.credential_source != .fx_login or self.authority_epoch == 0) return;
+        const epoch = runtime_deps.authorityEpoch();
+        if (self.authority_epoch == epoch) return;
+        const deps = self.renewal_deps orelse return;
+        const loaded = (try credential_renewal.load(deps, std.heap.c_allocator, .{ .source = self.credential_source, .account_id = self.account_id }, .reload, null, trace_ctx)) orelse return;
+        self.replaceRenewed(.{ .credential = loaded, .mode = .reload });
+        self.authority_epoch = epoch;
+    }
+
     /// After a 401: the stored credential, or a forced refresh while the store
     /// still holds the rejected one. Once per compaction. Returns whether the
     /// call can be sent again.
@@ -784,11 +806,7 @@ pub const CompactorCaller = struct {
         // send must use bytes of its own.
         if (renewal.forced != null) if (renewal.stored) |stored| credential_renewal.free(alloc, stored);
         const newest = renewal.newest() orelse return false;
-        self.renewed = .{ .credential = newest, .mode = if (renewal.forced != null) .force else .reload };
-        self.api_key = newest.token;
-        // A team the host now sends with the login, such as one the user
-        // picked, goes with the next send too.
-        if (newest.gateway_team) |team| self.gateway_team = team;
+        self.replaceRenewed(.{ .credential = newest, .mode = if (renewal.forced != null) .force else .reload });
         return renewal.resend;
     }
 
@@ -1337,6 +1355,174 @@ test "a provider compaction request rejected with 401 is sent once more with the
             },
         }
     }
+}
+
+test "CompactorCaller preflight reloads fx_login only on authority epoch change and preserves gateway_team" {
+    const testing = std.testing;
+    const support = @import("tests/support.zig");
+    const Fake = struct {
+        last_key: [32]u8 = undefined,
+        last_key_len: usize = 0,
+        last_team: [32]u8 = undefined,
+        last_team_len: usize = 0,
+        has_team: bool = false,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            const key = request.credential.secret().?;
+            @memcpy(self.last_key[0..key.len], key);
+            self.last_key_len = key.len;
+            if (request.credential.direct.tenant_context) |team| {
+                @memcpy(self.last_team[0..team.len], team);
+                self.last_team_len = team.len;
+                self.has_team = true;
+            } else {
+                self.has_team = false;
+            }
+            return .{ .completed = .{
+                .completion = .{
+                    .content = try alloc.dupe(u8, "notes"),
+                    .finish_reason = .stop,
+                    .provider_state_json = try alloc.dupe(u8, "[{\"type\":\"text\"}]"),
+                },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .anthropic;
+        }
+
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+    };
+
+    const live_epoch = runtime_deps.authorityEpoch();
+    try testing.expect(live_epoch >= 2);
+    var cancel = std.atomic.Value(bool).init(false);
+    const call: compactor.Call = .{ .model = "m", .reasoning = types.ReasoningEffort.literal("none"), .system = "s", .user = "u", .max_bytes = 1024, .cancel_flag = &cancel, .trace_ctx = .{} };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "sys" }};
+    const history = [_]types.ChatMessage{ .{ .role = .user, .content = "hi" }, .{ .role = .assistant, .content = "ok" } };
+
+    // Untracked (0), matching epoch, and non-fx_login perform zero preflight reloads.
+    for ([_]struct { source: types.CredentialSource, epoch: u32 }{
+        .{ .source = .fx_login, .epoch = 0 },
+        .{ .source = .fx_login, .epoch = live_epoch },
+        .{ .source = .ai_gateway_api_key, .epoch = 1 },
+    }) |case| {
+        var fake: Fake = .{};
+        var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{"unused-tok"};
+        const deps = hooks.deps();
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "launch-key",
+            .credential_source = case.source,
+            .gateway_team = "team-a",
+            .authority_epoch = case.epoch,
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .renewal_deps = &deps,
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.send(caller.context, testing.allocator, call);
+        testing.allocator.free(reply.text);
+        try testing.expectEqual(@as(usize, 0), hooks.credential_refresh_modes.items.len);
+        try testing.expectEqualStrings("team-a", fake.last_team[0..fake.last_team_len]);
+    }
+
+    // Stale epoch reloads once on `send`, stays steady on the next call, and preserves
+    // `gateway_team` when a subsequent reload omits it.
+    var fake: Fake = .{};
+    var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{ "tok-2", "tok-3" };
+    hooks.credential_refresh_teams = &.{ "team-b", null };
+    const deps = hooks.deps();
+    var summary_model: CompactorCaller = .{
+        .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+        .provider = .gateway,
+        .model = "m",
+        .api_key = "launch-key",
+        .credential_source = .fx_login,
+        .gateway_team = "team-a",
+        .authority_epoch = 1,
+        .retry_count = 0,
+        .capabilities_context = &fake,
+        .capabilities_fn = Fake.capabilities,
+        .renewal_deps = &deps,
+    };
+    defer summary_model.deinit();
+    const caller = summary_model.caller();
+
+    const first = try caller.vtable.send(caller.context, testing.allocator, call);
+    testing.allocator.free(first.text);
+    try testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.reload}, hooks.credential_refresh_modes.items);
+    try testing.expectEqual(live_epoch, summary_model.authority_epoch);
+    try testing.expectEqualStrings("tok-2", fake.last_key[0..fake.last_key_len]);
+    try testing.expectEqualStrings("team-b", fake.last_team[0..fake.last_team_len]);
+
+    const second = try caller.vtable.send(caller.context, testing.allocator, call);
+    testing.allocator.free(second.text);
+    try testing.expectEqual(@as(usize, 1), hooks.credential_refresh_modes.items.len);
+
+    summary_model.authority_epoch = 1;
+    const third = try caller.vtable.send(caller.context, testing.allocator, call);
+    testing.allocator.free(third.text);
+    try testing.expectEqual(@as(usize, 2), hooks.credential_refresh_modes.items.len);
+    try testing.expectEqualStrings("tok-3", fake.last_key[0..fake.last_key_len]);
+    try testing.expect(fake.has_team);
+    try testing.expectEqualStrings("team-b", fake.last_team[0..fake.last_team_len]);
+    try testing.expectEqualStrings("team-b", summary_model.gateway_team.?);
+
+    // Provider-native compaction runs preflight as well.
+    var pfake: Fake = .{};
+    var phooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+    defer phooks.deinit();
+    phooks.credential_refresh_tokens = &.{"tok-p"};
+    phooks.credential_refresh_teams = &.{"team-c"};
+    const pdeps = phooks.deps();
+    var psummary: CompactorCaller = .{
+        .stream_provider = .{
+            .context = &pfake,
+            .stream_fn = Fake.stream,
+            .provider_compaction_fn = Fake.providerCompaction,
+            .holds_compaction_block_fn = Fake.holdsBlock,
+        },
+        .provider = .gateway,
+        .model = "m",
+        .api_key = "launch-key",
+        .credential_source = .fx_login,
+        .gateway_team = "team-a",
+        .authority_epoch = 1,
+        .retry_count = 0,
+        .capabilities_context = &pfake,
+        .capabilities_fn = Fake.capabilities,
+        .renewal_deps = &pdeps,
+        .conversation = .{ .model = "m", .instructions = &instructions, .messages = &history, .tools = .{ .advertised_names = &.{"shell"} }, .tool_choice = .auto, .provider_options = .{} },
+    };
+    defer psummary.deinit();
+    const pcaller = psummary.caller();
+    const preply = try pcaller.vtable.compact_with_provider.?(pcaller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+    defer {
+        testing.allocator.free(preply.block.provider);
+        testing.allocator.free(preply.block.text);
+        testing.allocator.free(preply.block.parts_json);
+    }
+    try testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.reload}, phooks.credential_refresh_modes.items);
+    try testing.expectEqualStrings("tok-p", pfake.last_key[0..pfake.last_key_len]);
+    try testing.expectEqualStrings("team-c", pfake.last_team[0..pfake.last_team_len]);
 }
 
 test "a provider compaction request whose effort updates a fallback refuses goes again once without them, with the same reasoning (D106)" {

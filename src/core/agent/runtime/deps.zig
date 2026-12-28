@@ -212,6 +212,7 @@ pub const DailyLimitChoice = enum {
 };
 
 pub const CredentialRefreshMode = auth_runtime.CredentialRefreshMode;
+pub const authorityEpoch = auth_runtime.authorityEpoch;
 
 /// Ordered text emitted by the agent runtime. Payloads are borrowed for the
 /// duration of the callback.

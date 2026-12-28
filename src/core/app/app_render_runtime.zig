@@ -991,8 +991,9 @@ pub fn Runtime(comptime App: type) type {
         ) render_input.RenderContext {
             const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = input_completion_runtime.CompletionRuntime(App).modelPickerQuery(app);
-            // A switch ends a wait for the person's answer, so its pickers show during the turn.
-            const provider_picker_during_turn = app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);
+            // A switch ends a wait for the person's answer, and `fx_login` lets
+            // the person switch Vercel team live, so the picker shows during the turn.
+            const provider_picker_during_turn = app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent) or app_auth_runtime.Runtime(App).canSwitchTeamWhileBusy(app, agent);
             // `/effort ` lists the current model's levels.
             const effort_command = if (model_query) |query| query.command == .effort else false;
             // The model the open `/model` column picked in the text, which the

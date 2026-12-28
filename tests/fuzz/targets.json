@@ -1219,6 +1219,12 @@
       "iterations": 1000000
     },
     {
+      "name": "same_credential_state",
+      "module": "fx",
+      "test": "sameCredentialState enforces account isolation and null fallback on fuzzed sessions",
+      "iterations": 500000
+    },
+    {
       "name": "trace_cuts",
       "module": "fx",
       "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes",

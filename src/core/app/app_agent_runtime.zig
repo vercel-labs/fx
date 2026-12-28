@@ -1998,6 +1998,7 @@ pub fn Runtime(comptime App: type) type {
                 .credential_source = job.credential_source,
                 .account_id = job.account_id,
                 .gateway_team = job.gateway_team,
+                .authority_epoch = job.authority_epoch,
                 .session_id = app_session_runtime.Runtime(App).activeSessionId(agent),
                 .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .retry_count = gateway_retry_count,
