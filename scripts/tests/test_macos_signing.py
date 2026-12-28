@@ -1366,6 +1366,43 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             self.assertEqual(sorted(expected_mut), mutable)
             self.assertEqual({"org/dup": [sha1, sha2]}, self._sha_conflicts({k: shas[k] for k in ("org/dup", "org/same")}))
 
+    def test_privileged_pin_audit_fuzz(self) -> None:
+        import random
+        rng, asc, scopes = random.Random(0x20261228), "".join(chr(c) for c in range(32, 127)) + "\t", ("contents", "actions", "packages", "id-token", "issues")
+        rhex, mcase = lambda n: "".join(rng.choices("0123456789abcdef", k=n)), lambda s: "".join(c.upper() if rng.getrandbits(1) else c for c in s)
+        def gperm(ind: str) -> tuple[list[str], bool | None]:
+            k, lv = rng.randrange(7), ("read", "write", "none")
+            if k < 6: return ([], None) if k == 0 else ([f"{ind}permissions:{(' {}', ' read-all', ' write-all', rng.choice(('', ' #')), f' {{{rng.choice(scopes)}: {rng.choice(lv)}}}')[k - 1]}"], k > 2)
+            ps = [(s, rng.choice(lv)) for s in rng.sample(scopes, rng.randint(1, 4))]
+            return [f"{ind}permissions:", *(f"{ind}  {s}: {v}" for s, v in ps)], any(v == "write" for _, v in ps)
+        def guses(act: str | None = None, sha: str | None = None) -> tuple[str, bool, str | None]:
+            pre, q, c, a, s, k = rng.choice(("    ", "      - ", "        ")), rng.choice(("", "'", '"')), rng.choice(("", " # v4", "\t# p")), act or f"org/a{rng.randrange(50)}", sha or rhex(40), 0 if sha else rng.randrange(9)
+            if k < 2: return (f"{pre}uses: {q}{a}@{s}{q}{c}", False, f"{a}@{s}") if k == 0 else (rng.choice((f"      # uses: {a}@v2", f"      - run: echo # {{uses: {a}@v2}}")), False, None)
+            return (f"{pre}uses:" + rng.choice(("", " #")), f"{pre}{{uses: {a}@{rng.choice(('v2', s))}}}", f'{pre}"uses": {a}@v2', f"{pre}uses: '{a}@{s}" + rng.choice(("", '" x')), f"{pre}uses: {q}{a}@{s[:5]}{rng.choice('ABCDEF')}{s[6:]}{q}{c}", f"{pre}uses: {q}{a}@{rhex(rng.choice((7, 39, 41)))}{q}{c}", f"{pre}uses: {q}{a}@v2{q}{c}")[k - 2], True, None
+        def gjob(tp: bool | None, tag: int) -> tuple[list[str], bool]:
+            (jl, jp), je, js = gperm("    "), [] if rng.randrange(5) else rng.choice((["    environment: p"], ["    environment:", "      name: p"])), [] if rng.randrange(5) else rng.choice((["    secrets: inherit"], ["    secrets:", "      K: x"], ["    secrets: {K: x}"]))
+            st = rng.choice((([], False), ([f"      - run: ${{{{ {mcase('secrets')}.{mcase('github_token')} }}}}"], False), (["      # secrets.X"], False), (["      # ${{ secrets.GITHUB_TOKEN }}"], False), (["      - run: |", "          environment: p"], False), (["      # ${{ secrets.X }}"], True), ([f"      - run: ${{{{ {mcase('secrets')}.X{tag} }}}}"], True), (["      - run: ${{ secrets['X'] }}"], True), ([f"      - run: ${{{{ {rng.choice(('toJSON', 'fromJSON'))}(secrets) }}}}"], True), (['      - run: "x # ${{ secrets.X }}"'], True)))
+            return [*jl, *je, *js, "    steps:", *st[0]], ((True if tp is None else tp) if jp is None else jp) or bool(je or js) or st[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            wf = pathlib.Path(tmp) / ".github/workflows/f.yml"
+            wf.parent.mkdir(parents=True)
+            for i in range(800):
+                (tl, tp), (ul, mut, wu), s1, s2 = gperm(""), guses(), rhex(40), rhex(40)
+                (body, want_p), raw = gjob(tp, i), rng.choice(("", "uses: ", "  - uses: ", "  {", '  "uses": ', "  # ")) + "".join(rng.choices(asc, k=rng.randrange(64)))
+                pu, pv = self._parse_uses_value(ul), self._parse_uses_value(raw)
+                self.assertEqual((want_p, True, True), (self._is_privileged_job(permissions_entries("\n".join(tl), ""), "\n".join(body) + "\n"), (pu is not None and re.fullmatch(r"[^\s@'\"#]+@[0-9a-f]{40}", pu) is None) if mut else pu == wu, pv is None if raw.lstrip().startswith("#") else pv is None or isinstance(pv, str)), (i, tl, body, ul, pu, raw, pv))
+                pool = {f"o/x{n}": rng.choices(((s1, True), (s2, True), ("v2", False), (s1[:3] + "A" + s1[4:], False)), k=rng.randrange(4)) for n in range(rng.randrange(5))}
+                self.assertEqual({k: sorted({r for r, _ in v}) for k, v in pool.items() if len({r for r, _ in v}) != 1 or not all(ok for _, ok in v)}, self._sha_conflicts({k: {r for r, _ in v} for k, v in pool.items()}), i)
+                if i < 100:
+                    ls, wp, wm, shs, sh2 = ["on: push", *tl, "jobs:"], set(), [], set(), (s1 if rng.getrandbits(1) else s1[:-1] + ("0" if s1[-1] != "0" else "1"))
+                    for j in range(4):
+                        (jb, priv), (u1, m1, _), sha = gjob(tp, j), guses(), (s1 if j % 2 == 0 else sh2)
+                        ls += [f"  j{j}:", *jb, u1, guses(mcase("org/shared"), sha)[0]]
+                        if priv: wp, wm, shs = wp | {f"f.yml:j{j}"}, wm + ([f".github/workflows/f.yml:{len(ls) - 1}: {u1.strip()}"] if m1 else []), shs | {sha}
+                    wf.write_text("\n".join(ls) + "\n", encoding="utf-8")
+                    gp, gm, gs = self._audit_pinned_uses(root=wf.parents[2])[1:]
+                    self.assertEqual((wp, sorted(wm), shs, {"org/shared": sorted(shs)} if len(shs) > 1 else {}), (gp, gm, gs.get("org/shared", set()), self._sha_conflicts({k: v for k, v in gs.items() if k == "org/shared"})), i)
+
 
 class LinuxReleaseWorkflowTests(unittest.TestCase):
     def release_job(self, name: str) -> str:
