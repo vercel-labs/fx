@@ -3,17 +3,22 @@
 
 Emits unoptimized ReleaseSafe LLVM bitcode via `zig build pgso-ir` (or reuses
 an existing `.bc` with `--reuse-bc`), annotates defined functions in-place via
-LLVM's C API (`nooutline` for hot functions, `minsize` + `cold` or `optsize`
-for cold functions, unmarked for std-neutral helpers and skipped/already-cold
-functions), optimizes with `opt -passes=default<O3>,mergefunc,constmerge`,
-compiles with `llc -filetype=obj -O=3`, and links/strips/signs the output.
+LLVM's C API (`nooutline` for hot and std-neutral functions without `cold`,
+`minsize` + `cold` or `optsize` for cold functions including non-hot
+non-std-neutral `noinline` functions, preserving `noinline` and leaving
+skipped/already-cold functions safe), optimizes with
+`opt -passes=default<O3>,mergefunc,constmerge`, runs the profile-free post-`opt`
+`ir_size` / `ir_merge_similar` data-size passes (unless `--no-data-size-passes`),
+compiles with `llc -filetype=obj -O=3` (defaulting to the AArch64 cold machine
+outliner and `-aarch64-min-jump-table-entries=10` on `aarch64`), and
+links/strips/signs the output.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import ctypes as C
 import dataclasses
 import json
@@ -63,6 +68,13 @@ ARTIFACT_BINARIES: dict[str, str] = {
 UPDATE_CHANNELS: tuple[str, ...] = ("stable", "dev")
 COLD_MODES: tuple[str, ...] = ("oz", "os")
 OPT_PASSES = "default<O3>,mergefunc,constmerge"
+OPT_CLEANUP_PASSES = "globaldce"
+# Matches scripts/pgso/pipeline.py FX_AARCH64_CODEGEN_FLAGS: leaves hot -O3/-O2
+# functions at 10 while raising minsize from 4 to 10 so small cold switches emit
+# compare/branch chains instead of 4-9 entry jump tables.
+AARCH64_CODEGEN_FLAGS: tuple[str, ...] = (
+    "-aarch64-min-jump-table-entries=10",
+)
 AARCH64_OUTLINER_FLAGS: tuple[str, ...] = (
     "-enable-machine-outliner",
     "-machine-outliner-reruns=1",
@@ -75,6 +87,7 @@ MACOS_SIGN_PAGE_SIZE = "16384"
 HOMEBREW_LLVM_BIN = pathlib.Path("/opt/homebrew/opt/llvm@22/bin")
 DEFAULT_HOT_PREFIXES = SCRIPT_DIR / "split_opt_hot_prefixes.txt"
 DEFAULT_STD_NEUTRAL = SCRIPT_DIR / "split_opt_std_neutral.txt"
+DEFAULT_RODATA_EXCLUDE_PREFIXES = SCRIPT_DIR / "split_opt_rodata_exclude_prefixes.txt"
 BITCODE_MAGIC = b"BC\xc0\xde"
 
 CLASS_SKIP = "skip"
@@ -198,9 +211,12 @@ def classify_function(
 ) -> str:
     """Classify one LLVM function into skip/already_cold/hot/std_neutral/cold.
 
-    Hot-matched `noinline` functions (without `cold`) return `CLASS_HOT` so
-    they still receive `nooutline` while preserving `noinline` and avoiding
-    `minsize`/`cold`; all other `noinline` functions remain `CLASS_SKIP`.
+    `noinline` functions without `cold` follow normal hot / std-neutral / cold
+    matching while preserving `noinline` (hot and std-neutral receive
+    `nooutline`; non-hot, non-std-neutral receive `minsize` + `cold` or
+    `optsize`). `noinline` functions that already carry `cold`, as well as
+    declarations, `llvm.*` intrinsics, `alwaysinline`, `optnone`, and `naked`
+    functions, return `CLASS_SKIP`.
     """
     if (
         is_declaration
@@ -211,9 +227,13 @@ def classify_function(
     ):
         return CLASS_SKIP
     if has_noinline:
-        if not has_cold and match_rules(name, hot_rules) is not None:
+        if has_cold:
+            return CLASS_SKIP
+        if match_rules(name, hot_rules) is not None:
             return CLASS_HOT
-        return CLASS_SKIP
+        if match_rules(name, std_rules) is not None:
+            return CLASS_STD_NEUTRAL
+        return CLASS_COLD
     if has_cold:
         return CLASS_ALREADY_COLD
     if match_rules(name, hot_rules) is not None:
@@ -292,8 +312,142 @@ def build_opt_argv(
     opt: str | pathlib.Path,
     in_bc: pathlib.Path,
     out_bc: pathlib.Path,
+    *,
+    passes: str = OPT_PASSES,
 ) -> list[str]:
-    return [str(opt), f"-passes={OPT_PASSES}", str(in_bc), "-o", str(out_bc)]
+    return [str(opt), f"-passes={passes}", str(in_bc), "-o", str(out_bc)]
+
+
+def build_ir_size_argv(
+    command: str,
+    in_bc: pathlib.Path,
+    out_bc: pathlib.Path,
+    *,
+    libllvm_path: pathlib.Path | str,
+    options: Sequence[str] = (),
+    python: str = sys.executable,
+) -> list[str]:
+    """Build argv matching `scripts.pgso.pipeline.ir_size_argv` via `-m`."""
+    return [
+        python,
+        "-m",
+        "scripts.pgso.ir_size",
+        "--libllvm",
+        str(libllvm_path),
+        *options,
+        command,
+        str(in_bc),
+        str(out_bc),
+    ]
+
+
+def build_ir_merge_similar_argv(
+    in_bc: pathlib.Path,
+    out_bc: pathlib.Path,
+    *,
+    libllvm_path: pathlib.Path | str,
+    python: str = sys.executable,
+) -> list[str]:
+    """Build argv matching `scripts.pgso.pipeline.merge_similar_cold_argv` via `-m`."""
+    return [
+        python,
+        "-m",
+        "scripts.pgso.ir_merge_similar",
+        "--libllvm",
+        str(libllvm_path),
+        str(in_bc),
+        str(out_bc),
+    ]
+
+
+def plan_data_size_passes(
+    in_bc: pathlib.Path,
+    work_dir: pathlib.Path,
+    *,
+    artifact: str,
+    opt_path: str | pathlib.Path,
+    libllvm_path: pathlib.Path | str,
+    cold_machine_outliner: bool,
+    compact_error_names: bool = True,
+    compress_cold_rodata: bool = True,
+    rodata_exclude_functions: pathlib.Path | None = None,
+    python: str = sys.executable,
+) -> list[tuple[str, list[str], pathlib.Path]]:
+    """Plan the ordered post-`opt` profile-free `ir_size` pipeline steps.
+
+    Order matches `scripts/pgso/pipeline.py` (`sparse-constants` through
+    `opt -passes=globaldce`, followed by `zeroext-i16`). Every intermediate
+    `.bc` file lives directly inside `work_dir`.
+    """
+    steps: list[tuple[str, list[str], pathlib.Path]] = []
+    current = in_bc
+
+    def add_ir_size(name: str, options: Sequence[str] = ()) -> None:
+        nonlocal current
+        nxt = work_dir / f"{artifact}.{name}.bc"
+        steps.append(
+            (
+                name,
+                build_ir_size_argv(
+                    name,
+                    current,
+                    nxt,
+                    libllvm_path=libllvm_path,
+                    options=options,
+                    python=python,
+                ),
+                nxt,
+            )
+        )
+        current = nxt
+
+    add_ir_size("sparse-constants")
+    add_ir_size("overlay-constants")
+    add_ir_size("zero-fill-globals")
+    if artifact == "fx" and compact_error_names:
+        add_ir_size("compact-error-names")
+    add_ir_size("tail-merge-strings")
+    add_ir_size("cold-memops")
+
+    merged_bc = work_dir / f"{artifact}.merge-similar-cold.bc"
+    steps.append(
+        (
+            "merge-similar-cold",
+            build_ir_merge_similar_argv(
+                current,
+                merged_bc,
+                libllvm_path=libllvm_path,
+                python=python,
+            ),
+            merged_bc,
+        )
+    )
+    current = merged_bc
+
+    if artifact == "fx" and compress_cold_rodata:
+        ccr_opts: tuple[str, ...] = (
+            ("--exclude-functions", str(rodata_exclude_functions))
+            if rodata_exclude_functions is not None
+            else ()
+        )
+        add_ir_size("compress-cold-rodata", options=ccr_opts)
+
+    add_ir_size("overlay-pointer-constants")
+    if cold_machine_outliner:
+        add_ir_size("cold-frame-pointer", options=("--mode", "non-leaf"))
+
+    clean_bc = work_dir / f"{artifact}.globaldce.bc"
+    steps.append(
+        (
+            "opt-globaldce",
+            build_opt_argv(opt_path, current, clean_bc, passes=OPT_CLEANUP_PASSES),
+            clean_bc,
+        )
+    )
+    current = clean_bc
+
+    add_ir_size("zeroext-i16")
+    return steps
 
 
 def build_llc_argv(
@@ -313,6 +467,8 @@ def build_llc_argv(
         f"-mtriple={triple}",
         f"-mcpu={cpu}",
     ]
+    if is_aarch64_target(target):
+        argv.extend(AARCH64_CODEGEN_FLAGS)
     if cold_machine_outliner:
         if not is_aarch64_target(target):
             raise SplitOptError(
@@ -352,9 +508,13 @@ def annotate_bitcode(
     """Classify and optionally annotate every defined function in `in_bc`.
 
     Existing `noinline`, `cold`, `alwaysinline`, `optnone`, and `naked`
-    attributes are preserved. Functions that already bear `cold` never receive
-    `nooutline`; when not hot-matched they receive `minsize` (`oz`) or
-    `optsize` (`os`) alongside their existing `cold` attribute.
+    attributes are preserved. Hot and `std_neutral` functions (without `cold`)
+    receive the `"nooutline"` string attribute while leaving `minsize`/`cold`
+    unset. Functions that already bear `cold` never receive `nooutline`; when
+    not hot-matched (and not `noinline`) they receive `minsize` (`oz`) or
+    `optsize` (`os`) alongside their existing `cold` attribute. Non-hot,
+    non-`std_neutral` `noinline` functions (without `cold`) receive
+    `minsize` + `cold` (`oz`) or `optsize` (`os`) while preserving `noinline`.
     """
     if cold_mode not in COLD_MODES:
         raise SplitOptError(f"unsupported cold mode: {cold_mode}")
@@ -445,12 +605,18 @@ def annotate_bitcode(
                     counts["tagged_nooutline"] += 1
                 elif bucket == CLASS_STD_NEUTRAL:
                     counts["std_neutral"] += 1
+                    if has_noinline:
+                        counts["std_neutral_noinline"] += 1
                     matched = match_rules(name, std_rules)
                     if matched is not None:
                         std_hits[matched] += 1
-                    counts["untouched"] += 1
+                    if write:
+                        lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_noout)
+                    counts["tagged_nooutline"] += 1
                 else:
                     counts["cold"] += 1
+                    if has_noinline:
+                        counts["cold_noinline"] += 1
                     if cold_mode == "oz":
                         if write:
                             lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_min)
@@ -485,6 +651,8 @@ def annotate_bitcode(
         "already_cold": counts["already_cold"],
         "hot_already_cold": counts["hot_already_cold"],
         "hot_noinline": counts["hot_noinline"],
+        "std_neutral_noinline": counts["std_neutral_noinline"],
+        "cold_noinline": counts["cold_noinline"],
         "skipped": counts["skipped"],
         "skipped_noinline": counts["skipped_noinline"],
         "skipped_special": counts["skipped_special"],
@@ -501,7 +669,24 @@ def annotate_bitcode(
 
 PROGRAM = "split_opt_build"
 STEP_TIMEOUT_SECONDS = 1800.0
+DATA_SIZE_PASS_TIMEOUT_SECONDS = 600.0
 QUERY_TIMEOUT_SECONDS = 60.0
+
+
+def build_scratch_env(
+    work_dir: pathlib.Path,
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a child environment whose temp dirs all point at `work_dir/scratch`."""
+    scratch_dir = work_dir / "scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ if base is None else base)
+    scratch_str = str(scratch_dir)
+    env["TMPDIR"] = scratch_str
+    env["TEMP"] = scratch_str
+    env["TMP"] = scratch_str
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
 
 
 def _run_timed(
@@ -536,11 +721,176 @@ def _run_timed(
     return res, dt
 
 
-def _capture_stdout(label: str, cmd: Sequence[str]) -> str:
+def expand_rodata_exclude_prefixes(lib: Any, mod: Any, rules: RuleSet) -> set[str]:
+    """Return defined function names in `mod` matching `rules`."""
+    matched: set[str] = set()
+    fn = lib.LLVMGetFirstFunction(mod)
+    while fn:
+        if not lib.LLVMIsDeclaration(fn):
+            name = _value_name(lib, fn)
+            if match_rules(name, rules) is not None:
+                matched.add(name)
+        fn = lib.LLVMGetNextFunction(fn)
+    return matched
+
+
+def _read_exact_function_names(path: pathlib.Path) -> set[str]:
+    text = path.read_text(encoding="utf-8")
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
+def write_rodata_exclude_functions(
+    in_bc: pathlib.Path,
+    out_path: pathlib.Path,
+    *,
+    libllvm_path: pathlib.Path | str,
+    prefix_rules_path: pathlib.Path | None = None,
+    explicit_functions_path: pathlib.Path | None = None,
+) -> tuple[pathlib.Path | None, int]:
+    """Expand `prefix_rules_path` against `in_bc`, merge explicit names, and write `out_path`.
+
+    Writes sorted exact function names (one per line, no comments) matching
+    `scripts.pgso.ir_size._function_names`. Returns `(out_path, count)` when at
+    least one name is written, or `(None, 0)` when the merged set is empty.
+    """
+    names: set[str] = set()
+    if prefix_rules_path is not None:
+        rules = load_rules(prefix_rules_path)
+        if rules.exact_includes or rules.prefix_includes:
+            lib = _load_extended_libllvm(libllvm_path)
+            ctx, mod = _load_module(lib, in_bc)
+            try:
+                names.update(expand_rodata_exclude_prefixes(lib, mod, rules))
+            finally:
+                lib.LLVMDisposeModule(mod)
+                lib.LLVMContextDispose(ctx)
+    if explicit_functions_path is not None:
+        names.update(_read_exact_function_names(explicit_functions_path))
+    sorted_names = sorted(names)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("".join(f"{name}\n" for name in sorted_names), encoding="utf-8")
+    return (out_path if sorted_names else None), len(sorted_names)
+
+
+def run_data_size_passes(
+    in_bc: pathlib.Path,
+    work_dir: pathlib.Path,
+    *,
+    artifact: str,
+    opt_path: str | pathlib.Path,
+    libllvm_path: pathlib.Path | str,
+    cold_machine_outliner: bool,
+    compact_error_names: bool = True,
+    compress_cold_rodata: bool = True,
+    rodata_exclude_functions: pathlib.Path | None = None,
+    rodata_exclude_prefixes: pathlib.Path | None = None,
+    repo_root: pathlib.Path = REPO_ROOT,
+    env: Mapping[str, str] | None = None,
+) -> tuple[pathlib.Path, list[dict[str, Any]], dict[str, list[str]]]:
+    """Run the planned post-`opt` data-size passes inside `work_dir`.
+
+    When `rodata_exclude_prefixes` is provided and `compress-cold-rodata` runs,
+    the prefix rules are expanded against the bitcode module immediately before
+    `compress-cold-rodata`, merged with any `rodata_exclude_functions` file, and
+    written to `work_dir / "rodata_exclude_functions.txt"`.
+
+    Returns `(final_bc, pass_records, commands)`. Every intermediate `.bc`
+    between passes is removed once the next pass succeeds; `in_bc` and the
+    returned `final_bc` are kept.
+    """
+    steps = plan_data_size_passes(
+        in_bc,
+        work_dir,
+        artifact=artifact,
+        opt_path=opt_path,
+        libllvm_path=libllvm_path,
+        cold_machine_outliner=cold_machine_outliner,
+        compact_error_names=compact_error_names,
+        compress_cold_rodata=compress_cold_rodata,
+        rodata_exclude_functions=rodata_exclude_functions,
+    )
+    child_env = build_scratch_env(work_dir, base=env)
+    records: list[dict[str, Any]] = []
+    commands: dict[str, list[str]] = {}
+    current = in_bc
+
+    for name, argv, out_bc in steps:
+        ccr_exclude_count: int | None = None
+        if name == "compress-cold-rodata":
+            if rodata_exclude_prefixes is not None:
+                merged_path, ccr_exclude_count = write_rodata_exclude_functions(
+                    current,
+                    work_dir / "rodata_exclude_functions.txt",
+                    libllvm_path=libllvm_path,
+                    prefix_rules_path=rodata_exclude_prefixes,
+                    explicit_functions_path=rodata_exclude_functions,
+                )
+                ccr_opts: tuple[str, ...] = (
+                    ("--exclude-functions", str(merged_path))
+                    if merged_path is not None
+                    else ()
+                )
+                argv = build_ir_size_argv(
+                    "compress-cold-rodata",
+                    current,
+                    out_bc,
+                    libllvm_path=libllvm_path,
+                    options=ccr_opts,
+                )
+            elif rodata_exclude_functions is not None:
+                ccr_exclude_count = len(_read_exact_function_names(rodata_exclude_functions))
+            else:
+                ccr_exclude_count = 0
+
+        res, wall_s = _run_timed(
+            name,
+            argv,
+            cwd=repo_root,
+            env=child_env,
+            timeout_s=DATA_SIZE_PASS_TIMEOUT_SECONDS,
+        )
+        if not out_bc.is_file() or out_bc.stat().st_size == 0:
+            raise SplitOptError(f"{name}: output bitcode is missing or empty: {out_bc}")
+        bc_size = out_bc.stat().st_size
+        pass_summary: Any = None
+        stdout_text = (res.stdout or "").strip()
+        if stdout_text:
+            try:
+                pass_summary = json.loads(stdout_text)
+            except json.JSONDecodeError:
+                pass_summary = None
+        record: dict[str, Any] = {
+            "name": name,
+            "wall_s": wall_s,
+            "bc_size_bytes": bc_size,
+            "output_bc": str(out_bc),
+            "summary": pass_summary,
+        }
+        if ccr_exclude_count is not None:
+            record["rodata_exclude_count"] = ccr_exclude_count
+        records.append(record)
+        commands[f"data_size.{name}"] = argv
+        if current != in_bc:
+            try:
+                current.unlink()
+            except FileNotFoundError:
+                pass
+        current = out_bc
+
+    return current, records, commands
+
+
+def _capture_stdout(
+    label: str,
+    cmd: Sequence[str],
+    *,
+    env: dict[str, str] | None = None,
+) -> str:
     try:
         res = child_process.run(
             [str(c) for c in cmd],
             timeout_s=QUERY_TIMEOUT_SECONDS,
+            env=env,
             text=True,
             errors="replace",
         )
@@ -580,7 +930,12 @@ def resolve_llvm_tool(llvm_bin: pathlib.Path, name: str) -> pathlib.Path:
     raise SplitOptError(f"missing executable {name} under {llvm_bin}")
 
 
-def resolve_libllvm(llvm_bin: pathlib.Path, opt_path: pathlib.Path) -> pathlib.Path:
+def resolve_libllvm(
+    llvm_bin: pathlib.Path,
+    opt_path: pathlib.Path,
+    *,
+    env: dict[str, str] | None = None,
+) -> pathlib.Path:
     names = ("libLLVM.dylib",) if sys.platform == "darwin" else ("libLLVM.so", "libLLVM-22.so")
     lib_dirs: list[pathlib.Path] = []
     for candidate_dir in (llvm_bin.parent / "lib", opt_path.resolve().parent.parent / "lib"):
@@ -589,7 +944,9 @@ def resolve_libllvm(llvm_bin: pathlib.Path, opt_path: pathlib.Path) -> pathlib.P
     llvm_config = llvm_bin / "llvm-config"
     if llvm_config.is_file() and os.access(llvm_config, os.X_OK):
         try:
-            configured = pathlib.Path(_capture_stdout("llvm-config --libdir", (llvm_config, "--libdir")))
+            configured = pathlib.Path(
+                _capture_stdout("llvm-config --libdir", (llvm_config, "--libdir"), env=env)
+            )
             if configured not in lib_dirs:
                 lib_dirs.append(configured)
         except SplitOptError:
@@ -620,10 +977,11 @@ def _emit_unoptimized_bitcode(
     work_dir: pathlib.Path,
     out_bc: pathlib.Path,
     repo_root: pathlib.Path,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, float], dict[str, list[str]]]:
     ir_prefix = work_dir / "ir-prefix"
     ir_cache = work_dir / "ir-cache"
-    env = zig_verbose.without_color(os.environ)
+    child_env = zig_verbose.without_color(os.environ if env is None else env)
 
     pgso_ir_cmd = build_pgso_ir_argv(
         zig,
@@ -633,7 +991,7 @@ def _emit_unoptimized_bitcode(
         ir_prefix=ir_prefix,
         ir_cache=ir_cache,
     )
-    build_res, pgso_ir_s = _run_timed("pgso-ir", pgso_ir_cmd, cwd=repo_root, env=env)
+    build_res, pgso_ir_s = _run_timed("pgso-ir", pgso_ir_cmd, cwd=repo_root, env=child_env)
     try:
         emit_cmd = list(
             unoptimized_bitcode_argv(build_res.stdout + "\n" + build_res.stderr, out_bc)
@@ -643,7 +1001,7 @@ def _emit_unoptimized_bitcode(
 
     if out_bc.exists():
         out_bc.unlink()
-    _, emit_bc_s = _run_timed("emit-bc", emit_cmd, cwd=repo_root, env=env)
+    _, emit_bc_s = _run_timed("emit-bc", emit_cmd, cwd=repo_root, env=child_env)
     if not out_bc.is_file() or out_bc.stat().st_size == 0:
         raise SplitOptError(f"emitted bitcode is missing or empty: {out_bc}")
     with out_bc.open("rb") as handle:
@@ -661,6 +1019,8 @@ def _discover_compiler_rt(
     zig: pathlib.Path,
     target: str,
     work_dir: pathlib.Path,
+    *,
+    env: dict[str, str] | None = None,
 ) -> tuple[pathlib.Path, float]:
     t0 = time.perf_counter()
     probe_c = work_dir / "runtime-probe.c"
@@ -683,6 +1043,7 @@ def _discover_compiler_rt(
                 str(probe_o),
             ),
             cwd=work_dir,
+            env=env,
         )
         link_tail = (
             "-target",
@@ -700,6 +1061,7 @@ def _discover_compiler_rt(
             "probe-rt-link",
             (str(zig), "cc", "-###", *link_tail),
             cwd=work_dir,
+            env=env,
         )
         try:
             runtime = parse_compiler_runtime(
@@ -709,7 +1071,7 @@ def _discover_compiler_rt(
         except PgsoError as error:
             raise SplitOptError(str(error)) from error
         if not runtime.is_file() or runtime.stat().st_size == 0:
-            _run_timed("probe-rt-build", (str(zig), "cc", *link_tail), cwd=work_dir)
+            _run_timed("probe-rt-build", (str(zig), "cc", *link_tail), cwd=work_dir, env=env)
         if not runtime.is_file() or runtime.stat().st_size == 0:
             raise SplitOptError(f"compiler runtime archive is missing or empty: {runtime}")
         return runtime, round(time.perf_counter() - t0, 4)
@@ -777,6 +1139,7 @@ def _link_macos(
     obj_path: pathlib.Path,
     output_path: pathlib.Path,
     work_dir: pathlib.Path,
+    env: dict[str, str] | None = None,
 ) -> tuple[dict[str, float], dict[str, list[str]], dict[str, int], pathlib.Path]:
     if sys.platform != "darwin":
         raise SplitOptError(
@@ -785,13 +1148,15 @@ def _link_macos(
     xcrun = _resolve_tool("xcrun")
     strip = _resolve_tool("strip")
     codesign = _resolve_tool("codesign")
-    apple_ld = _capture_stdout("Apple linker path", (xcrun, "--find", "ld"))
-    sdk = _capture_stdout("macOS SDK path", (xcrun, "--sdk", "macosx", "--show-sdk-path"))
-    sdk_ver = _capture_stdout("macOS SDK version", (xcrun, "--sdk", "macosx", "--show-sdk-version"))
+    apple_ld = _capture_stdout("Apple linker path", (xcrun, "--find", "ld"), env=env)
+    sdk = _capture_stdout("macOS SDK path", (xcrun, "--sdk", "macosx", "--show-sdk-path"), env=env)
+    sdk_ver = _capture_stdout(
+        "macOS SDK version", (xcrun, "--sdk", "macosx", "--show-sdk-version"), env=env
+    )
     min_macos = min_macos_from_triple(triple)
     arch = "arm64" if is_aarch64_target(target) else target.split("-", 1)[0]
 
-    compiler_rt, probe_s = _discover_compiler_rt(zig, target, work_dir)
+    compiler_rt, probe_s = _discover_compiler_rt(zig, target, work_dir, env=env)
     map_path = work_dir / f"{artifact}.link.map"
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -806,11 +1171,11 @@ def _link_macos(
         compiler_rt=compiler_rt,
         output_path=output_path,
     )
-    _, ld_s = _run_timed("ld", ld_cmd, cwd=work_dir)
+    _, ld_s = _run_timed("ld", ld_cmd, cwd=work_dir, env=env)
     pre_strip_size = output_path.stat().st_size
 
     strip_cmd = [str(strip), "-S", "-x", str(output_path)]
-    _, strip_s = _run_timed("strip", strip_cmd, cwd=work_dir)
+    _, strip_s = _run_timed("strip", strip_cmd, cwd=work_dir, env=env)
 
     codesign_cmd = [
         str(codesign),
@@ -823,7 +1188,7 @@ def _link_macos(
         MACOS_SIGN_PAGE_SIZE,
         str(output_path),
     ]
-    _, codesign_s = _run_timed("codesign", codesign_cmd, cwd=work_dir)
+    _, codesign_s = _run_timed("codesign", codesign_cmd, cwd=work_dir, env=env)
 
     return (
         {
@@ -916,8 +1281,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--cold-machine-outliner",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable LLVM AArch64 machine outliner and homogeneous prolog/epilog flags "
+        "(default: enabled on aarch64, disabled on non-aarch64; aarch64 targets only).",
+    )
+    parser.add_argument(
+        "--data-size-passes",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run post-opt profile-free ir_size and ir_merge_similar passes (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-compact-error-names",
         action="store_true",
-        help="Enable LLVM AArch64 machine outliner and homogeneous prolog/epilog flags (aarch64 targets only).",
+        help="Skip the compact-error-names pass for faster builds (~49s savings on fx).",
+    )
+    parser.add_argument(
+        "--compress-cold-rodata",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable compress-cold-rodata on fx artifacts (default: enabled).",
+    )
+    parser.add_argument(
+        "--rodata-exclude-functions",
+        type=pathlib.Path,
+        default=None,
+        help="Function exclude list passed via --exclude-functions to compress-cold-rodata.",
+    )
+    parser.add_argument(
+        "--rodata-exclude-prefixes",
+        type=pathlib.Path,
+        default=DEFAULT_RODATA_EXCLUDE_PREFIXES,
+        help="Prefix/exact rule file expanded into --exclude-functions for compress-cold-rodata "
+        f"(default: {DEFAULT_RODATA_EXCLUDE_PREFIXES}).",
     )
     parser.add_argument(
         "--hot-prefixes",
@@ -966,7 +1363,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if not (is_macos_target(args.target) or is_linux_target(args.target)):
         parser.error(f"unsupported target {args.target!r}: expected <arch>-macos or <arch>-linux")
-    if args.cold_machine_outliner and not is_aarch64_target(args.target):
+    if args.cold_machine_outliner is None:
+        args.cold_machine_outliner = is_aarch64_target(args.target)
+    elif args.cold_machine_outliner and not is_aarch64_target(args.target):
         parser.error(
             f"--cold-machine-outliner is only supported on aarch64 targets (got {args.target})"
         )
@@ -981,6 +1380,18 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         else pathlib.Path(tempfile.mkdtemp(prefix=f"fx-split-opt-{args.artifact}-")).resolve()
     )
     work_dir.mkdir(parents=True, exist_ok=True)
+    scratch_env = build_scratch_env(work_dir)
+
+    rodata_exclude = (
+        args.rodata_exclude_functions.expanduser().resolve()
+        if args.rodata_exclude_functions is not None
+        else None
+    )
+    rodata_exclude_prefixes = (
+        args.rodata_exclude_prefixes.expanduser().resolve()
+        if args.rodata_exclude_prefixes is not None
+        else None
+    )
 
     output_path: pathlib.Path | None = None
     if not args.skip_link:
@@ -996,7 +1407,7 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
     llvm_bin = resolve_llvm_bin(args.llvm_bin)
     opt_path = resolve_llvm_tool(llvm_bin, "opt")
     llc_path = resolve_llvm_tool(llvm_bin, "llc")
-    libllvm_path = resolve_libllvm(llvm_bin, opt_path)
+    libllvm_path = resolve_libllvm(llvm_bin, opt_path, env=scratch_env)
 
     needs_zig = args.reuse_bc is None or not args.skip_link
     zig_path = _resolve_tool(args.zig) if needs_zig else pathlib.Path(args.zig)
@@ -1019,6 +1430,7 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
             work_dir=work_dir,
             out_bc=in_bc,
             repo_root=repo_root,
+            env=scratch_env,
         )
         timings.update(emit_timings)
         commands.update(emit_commands)
@@ -1039,6 +1451,7 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
     print(
         f"[annotate] total={annotation['total_defined']} hot={annotation['hot']} "
         f"std_neutral={annotation['std_neutral']} cold={annotation['cold']} "
+        f"cold_noinline={annotation['cold_noinline']} "
         f"already_cold={annotation['already_cold']} skipped={annotation['skipped']} "
         f"wall={timings['annotate']:.3f}s",
         flush=True,
@@ -1048,21 +1461,50 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
 
     opt_bc = work_dir / f"{args.artifact}.opt.bc"
     opt_cmd = build_opt_argv(opt_path, annotated_bc, opt_bc)
-    _, timings["opt"] = _run_timed("opt", opt_cmd, cwd=work_dir)
+    _, timings["opt"] = _run_timed("opt", opt_cmd, cwd=work_dir, env=scratch_env)
     commands["opt"] = opt_cmd
     sizes["opt_bc"] = opt_bc.stat().st_size
+
+    codegen_bc = opt_bc
+    data_size_passes: list[dict[str, Any]] = []
+    rodata_exclude_count = 0
+    if args.data_size_passes:
+        codegen_bc, data_size_passes, pass_cmds = run_data_size_passes(
+            opt_bc,
+            work_dir,
+            artifact=args.artifact,
+            opt_path=opt_path,
+            libllvm_path=libllvm_path,
+            cold_machine_outliner=args.cold_machine_outliner,
+            compact_error_names=not args.no_compact_error_names,
+            compress_cold_rodata=args.compress_cold_rodata,
+            rodata_exclude_functions=rodata_exclude,
+            rodata_exclude_prefixes=rodata_exclude_prefixes,
+            repo_root=repo_root,
+            env=scratch_env,
+        )
+        commands.update(pass_cmds)
+        data_size_total = 0.0
+        for record in data_size_passes:
+            timings[f"data_size.{record['name']}"] = record["wall_s"]
+            sizes[f"data_size.{record['name']}_bc"] = record["bc_size_bytes"]
+            data_size_total += record["wall_s"]
+            if "rodata_exclude_count" in record:
+                rodata_exclude_count = int(record["rodata_exclude_count"])
+        timings["data_size_total"] = round(data_size_total, 4)
+    sizes["codegen_bc"] = codegen_bc.stat().st_size
 
     obj_path = work_dir / f"{args.artifact}.o"
     llc_cmd = build_llc_argv(
         llc_path,
-        opt_bc,
+        codegen_bc,
         obj_path,
         triple=triple,
         cpu=cpu,
         target=args.target,
         cold_machine_outliner=args.cold_machine_outliner,
     )
-    _, timings["llc"] = _run_timed("llc", llc_cmd, cwd=work_dir)
+    _, timings["llc"] = _run_timed("llc", llc_cmd, cwd=work_dir, env=scratch_env)
     commands["llc"] = llc_cmd
     sizes["object"] = obj_path.stat().st_size
 
@@ -1084,6 +1526,7 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
                 obj_path=obj_path,
                 output_path=output_path,
                 work_dir=work_dir,
+                env=scratch_env,
             )
             timings.update(link_timings)
             commands.update(link_cmds)
@@ -1109,6 +1552,14 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         "optimize": OPTIMIZE_MODE,
         "cold_mode": args.cold_mode,
         "cold_machine_outliner": args.cold_machine_outliner,
+        "data_size_passes_enabled": args.data_size_passes,
+        "compact_error_names": bool(
+            args.data_size_passes and args.artifact == "fx" and not args.no_compact_error_names
+        ),
+        "compress_cold_rodata": bool(
+            args.data_size_passes and args.artifact == "fx" and args.compress_cold_rodata
+        ),
+        "rodata_exclude_count": rodata_exclude_count,
         "skip_link": args.skip_link,
         "work_dir": str(work_dir),
         "inputs": {
@@ -1116,10 +1567,17 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
             "std_neutral": str(args.std_neutral),
             "reuse_bc": str(args.reuse_bc) if args.reuse_bc is not None else None,
             "input_bc": str(in_bc),
+            "rodata_exclude_functions": (
+                str(rodata_exclude) if rodata_exclude is not None else None
+            ),
+            "rodata_exclude_prefixes": (
+                str(rodata_exclude_prefixes) if rodata_exclude_prefixes is not None else None
+            ),
         },
         "outputs": {
             "annotated_bc": str(annotated_bc),
             "opt_bc": str(opt_bc),
+            "codegen_bc": str(codegen_bc),
             "object": str(obj_path),
             "kept_object": str(kept_obj) if kept_obj is not None else None,
             "binary": str(output_path) if output_path is not None else None,
@@ -1127,6 +1585,7 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         },
         "sizes_bytes": sizes,
         "timings_s": timings,
+        "data_size_passes": data_size_passes,
         "annotation": annotation,
         "commands": commands,
     }

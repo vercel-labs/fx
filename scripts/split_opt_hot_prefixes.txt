@@ -7,7 +7,9 @@
 #   !<prefix>      prefix exclude
 # Precedence (highest first): !exact: > exact: > !<prefix> > <prefix>.
 # Matching functions (not already tagged `cold`) receive the `nooutline` attribute
-# and optimize at -O3; all non-neutral, non-skipped others are tagged for size.
+# and optimize at -O3; std-neutral helpers (not already `cold`) also receive
+# `nooutline` so hot callers still inline them without outlining out-of-line copies;
+# all other non-skipped functions are tagged for size.
 
 # Entry / startup (startup-only; excludes cold main.App.* handlers)
 exact:main.main
@@ -20,10 +22,10 @@ main.cliArgsFromRaw
 # CLI surface startup / fast dispatch
 exact:core.cli.cli_surface.parse
 exact:core.cli.cli_surface.parseGlobalLaunchArgs
-core.cli.cli_surface.parseLaunchFlags
+!core.cli.cli_surface.parseLaunchFlags
 core.cli.cli_surface.runIfRequested
 core.cli.cli_surface.runNoConfigIfRequested
-core.cli.cli_surface.runNonInteractive
+!core.cli.cli_surface.runNonInteractive
 core.cli.cli_surface.runSessionList
 core.cli.cli_surface.runLiveSessionList
 core.cli.cli_surface.writeSessionList
@@ -37,6 +39,7 @@ core.cli.cli_surface.writeStatusJsonLine
 core.config.
 !core.config.settings_catalog.
 !core.config.settings_keys.
+!core.config.settings_store.
 !core.config.model_capabilities.
 !core.config.configured_provider.
 core.app.app_entry_runtime.
@@ -47,14 +50,19 @@ core.session.session_catalog
 catalog.
 recent.
 api.
+!api.Manager.openFork
+!api.Manager.openResume
+!api.Manager.open
 log.
 schema.
 session.
 storage.
 fold.
+!fold.encodeState
 
 # Indexing & workspace search hot loops
 core.indexer.
+!core.indexer.git_config.
 core.workspace.grep_search.
 core.workspace.file_index.
 core.workspace.glob_pattern.
@@ -66,8 +74,10 @@ ui.render.
 ui.render_request.
 ui.event_loop.
 ui.approval_screen.
+ui.footer.approval_ui.
 ui.footer.interaction_state.
 ui.footer.resume_menu
+# Keep ui.render_engine.transcript_blocks. and ui.transcript.tool_group_projection. hot.
 ui.transcript.
 ui.terminal.
 !ui.terminal.theme_monitor.
@@ -77,6 +87,7 @@ core.terminal.engine.
 core.output.diff.
 core.permissions.approval_prompt.
 core.shared.link_rows.
+core.shared.theme.
 core.agent.presentation.inline_render.
 
 # Shared text / matching / compression / streaming / crypto hot loops
@@ -101,3 +112,8 @@ crypto.
 !crypto.ml_kem.
 !crypto.ff.
 !crypto.25519.Ed25519.KeyPair
+!crypto.25519.edwards25519.
+!exact:crypto.tls.Client.init
+
+# Benchmark harness only (0 B in fx; keeps approval_review edge harness hot)
+approval_review.

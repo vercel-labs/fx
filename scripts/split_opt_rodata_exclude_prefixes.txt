@@ -1,0 +1,79 @@
+# Startup function prefix rules excluded from `compress-cold-rodata` so cold
+# constants read during startup do not trigger lazy deflate inflate spikes.
+# Avoids brittle `__func_N` suffixes; expanded against the bitcode module right
+# before `compress-cold-rodata` into `<work-dir>/rodata_exclude_functions.txt`.
+#
+# Same syntax and precedence as `scripts/split_opt_hot_prefixes.txt`:
+#   exact:<name>   exact include
+#   <prefix>       prefix include
+#   !exact:<name>  exact exclude
+#   !<prefix>      prefix exclude
+# Precedence (highest first): !exact: > exact: > !<prefix> > <prefix>.
+
+# First-wave startup functions (from p3-measure / probes3 trace)
+main.rawEnvValue
+main.needsFullEntryConfig
+main.writeTopLevelHelpFast
+core.mcp_host.owner.isModeRaw
+core.terminal.native_session.isControlModeRaw
+core.terminal.native_session.isLauncherModeRaw
+core.app.app_control_runtime.protectBeforeStart
+core.cli.cli_surface.argsAfterGlobalLaunchArgs
+core.cli.cli_surface.runNonInteractive
+core.cli.cli_flags.Parser.next
+core.slash_commands.command_specs.renderTopLevelHelp
+core.upgrade.upgrade_helpers.isCheckModeRaw
+core.shared.profile_paths.rootName
+core.shared.debug_trace.configureFromEnv
+core.shared.process_group.spawnUnreported
+core.session.session_adapter.Store.checkedHome
+core.session.session_adapter.Store.openFromEnv
+core.session.session_adapter.Store.open
+core.session.session_adapter.readV1Roots
+core.session.session_adapter.listPage
+core.session.session_store.Store.readOnlyCandidateInDir
+core.session.session_discovery.classifyReadOnlyCandidateWithCancellation
+core.session.session_log.isConversationMetadata
+core.session.session_log.decodeConversationMetadata
+
+# Second-wave startup functions (from p3-measure trace)
+main.needsEarlyThreadedIo
+main.topLevelHelpColumns
+core.cli.cli_surface.parseInteractiveLaunch
+multi_array_list.MultiArrayList
+core.session.session_log.readManagedFileAlloc
+core.session.session_authority.loadClassifiedAuthorityMarker
+
+# Third-wave startup functions (from verify-p3 lldb trace)
+core.upgrade.update_target.CurrentBuild.writeVersionLabel
+core.shared.io.validateRelativeLeaf
+core.session.session_codec.requireU64
+core.session.session_projection.decodeManifest
+
+# Fourth-wave startup functions (from p3_verify.json lldb r2 trace)
+core.session.session_projection.requireU64
+core.session.session_codec.parse_preferences
+core.output.output_contracts.writeSessionSummaryFields
+Thread.getCpuCount
+core.shared.net_proxy.ignoredProxyNote
+core.auth.credentials.loadSource
+core.hosts.native_keychain.accountName
+process.Environ.Map.put
+core.auth.auth_runtime.StatusSnapshot.missingHelp
+core.shared.profile_paths.mcpConfigPath
+
+# Fifth-wave startup functions (from finish r1 ensure_cold_rodata trace)
+core.session.session_codec.parseConversationLanguage
+core.session.session_projection.parseIdentifier
+core.session.session_projection.requireString
+core.auth.oauth_session.LoginStore.open
+core.auth.oauth_session.nativeKeychainPresence
+core.auth.oauth_session.oldRecordFilePresence
+core.child_env.child_env.removeBridgeNames
+core.hosts.native_keychain.KeychainChild.begin
+core.hosts.native_keychain.containsService
+core.hosts.native_keychain.loadFromService
+core.hosts.native_secret_store.loadCallback
+core.mcp.workspace_config.readFile
+core.shared.process_group.takeStart
+core.shared.process_group.withoutInheritedBridgeNames

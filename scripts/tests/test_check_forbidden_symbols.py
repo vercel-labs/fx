@@ -148,7 +148,9 @@ class MatchingRulesTests(unittest.TestCase):
         )
 
     def test_all_remaining_forbidden_patterns_and_markers_match(self) -> None:
-        self.assertEqual(len(cfs.FORBIDDEN_DEFINED_SUBSTRINGS), 14)
+        self.assertEqual(len(cfs.FORBIDDEN_DEFINED_SUBSTRINGS), 16)
+        self.assertIn("crypto.aegis.", cfs.FORBIDDEN_DEFINED_SUBSTRINGS)
+        self.assertIn("Sha224", cfs.FORBIDDEN_DEFINED_SUBSTRINGS)
         self.assertNotIn("json.static.innerParse", cfs.FORBIDDEN_DEFINED_SUBSTRINGS)
         self.assertEqual(len(cfs.FORBIDDEN_ANY_SYMBOLS), 15)
         self.assertEqual(len(cfs.FORBIDDEN_BINARY_MARKERS), 5)
