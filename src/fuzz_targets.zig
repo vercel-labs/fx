@@ -82,6 +82,7 @@ test {
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/gateway_endpoint/gateway_endpoint.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
+    _ = @import("core/folder_trust/decoder_tests.zig");
     _ = @import("libfx/hooks_fuzz.zig");
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");

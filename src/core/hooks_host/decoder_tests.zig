@@ -1,12 +1,11 @@
 //! Fuzz targets for the hook engine's decoders and the host's file decoders.
 //! The engine in `src/hooks/` imports only the standard library and its own
 //! files, so the targets that feed it bytes live here, with the host, and reach
-//! it through the front door. The host's trust file and run-log decoders live
-//! here too, since they are not part of the engine.
+//! it through the front door. The host's run-log decoder lives here too,
+//! since it is not part of the engine.
 
 const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
-const trust = @import("trust.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
 const regex = @import("../regex/regex.zig");
 const hooks_v2 = @import("libfx_hooks");
@@ -367,71 +366,6 @@ fn fuzzAnswerRead(_: void, smith: *testing.Smith) !void {
             .unknown_key, .not_text, .duplicate_key, .wrong_decision => |text| try testing.expect(text.len <= stdout.len),
             .not_one_object, .empty_answer, .no_reason, .missing_decision => {},
         },
-    }
-}
-
-test "a trust file loads into folders, approvals, and disabled hooks, or is refused, for fuzzed bytes" {
-    try testing.fuzz({}, fuzzTrustLoad, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "{\"version\":1}",
-            "{\"version\":1,\"trusted\":[],\"folders\":[\"/work/app\"],\"approved\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}],\"disabled\":[]}",
-            "{\"version\":1,\"approved\":[{\"path\":\"/p/hooks.json\",\"workspace\":\"/w\",\"hooks_sha256\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}]}",
-            "{\"version\":1,\"folders\":[\"/a\",\"/a\"],\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"},{\"path\":\"/a\",\"hooks_sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}",
-            "{\"version\":1,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"agent\"}],\"folders\":[\"\"]}",
-        }) ++ @import("fuzz_corpus").hook_trust_load.*),
-    });
-}
-
-test "every saved input of the hook_trust_load fuzz target starts with the length of the bytes it holds, within its buffer" {
-    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").hook_trust_load, hook_trust_load_buffer_bytes);
-}
-
-/// The most bytes of an input that `fuzzTrustLoad` reads. A saved input past it
-/// reads as empty.
-const hook_trust_load_buffer_bytes = 8192;
-
-/// A trust file is outside bytes: anyone with the person's account can edit it. Its bytes parse into a store within
-/// the caps or are refused, and a store that parsed writes back as text that parses into the same text again.
-fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
-    const alloc = testing.allocator;
-    var buffer: [hook_trust_load_buffer_bytes]u8 = undefined;
-    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
-
-    var store = trust.parse(alloc, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        error.TrustFileInvalid => return,
-    };
-    defer store.deinit(alloc);
-    try expectWithinTrustInput(&store, bytes.len);
-
-    const once = try trust.render(alloc, &store);
-    defer alloc.free(once);
-    var again = try trust.parse(alloc, once);
-    defer again.deinit(alloc);
-    const twice = try trust.render(alloc, &again);
-    defer alloc.free(twice);
-    try testing.expectEqualStrings(once, twice);
-}
-
-/// A parsed store holds at most the entries the parser allows, no two equal folders or approvals, and no text longer
-/// than the bytes it came from.
-fn expectWithinTrustInput(store: *const trust.Store, input_len: usize) !void {
-    try testing.expect(store.folders.items.len <= trust.max_entries);
-    try testing.expect(store.approved.items.len <= trust.max_entries);
-    try testing.expect(store.disabled.items.len <= trust.max_entries);
-    try testing.expect(store.legacy.items.len <= trust.max_entries);
-    for (store.folders.items, 0..) |folder, index| {
-        try testing.expect(folder.len > 0 and folder.len <= input_len);
-        for (store.folders.items[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, folder, other));
-    }
-    for (store.approved.items) |approval| {
-        try testing.expect(approval.path.len > 0 and approval.path.len <= input_len);
-        for (approval.hooks_sha256) |c| try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
-    }
-    for (store.disabled.items) |item| {
-        try testing.expect(item.workspace.len <= input_len);
-        try testing.expect(item.id.len <= input_len);
     }
 }
 

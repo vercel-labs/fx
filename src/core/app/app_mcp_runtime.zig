@@ -22,7 +22,7 @@ const HostState = @import("../mcp_host/runtime.zig").State;
 const login_words = @import("../mcp_host/login_words.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const hooks_trust = @import("../hooks_host/trust.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 const editor_state = @import("../input/editor_state.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -1014,7 +1014,7 @@ pub const State = struct {
         job.* = .{
             .state = self,
             .report = report,
-            .agent_is_fx = hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
+            .agent_is_fx = folder_trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
             .reloads_before = self.host_reloads_started +% @intFromBool(self.host_reload_again != null or self.host_reload_due != null),
         };
         errdefer job.free();
@@ -1593,7 +1593,7 @@ pub const State = struct {
         self.trust_line_checked = true;
         const servers = lease.host.runtime.servers();
         if (!needsTrustLine(servers)) return null;
-        if (try hooks_trust.resolvedFolderRefusal(alloc, workspace_root) != null) return null;
+        if (try folder_trust.resolvedFolderRefusal(alloc, workspace_root) != null) return null;
         return startup_trust_notice;
     }
 };
@@ -1610,7 +1610,7 @@ pub fn trustRefusal(
     profile_root: ?[]const u8,
     servers: []const mcp_config.Server,
 ) ?TrustRefusal {
-    if (hooks_trust.folderRefusal(workspace_root, home, profile_root) != null) return .special_folder;
+    if (folder_trust.folderRefusal(workspace_root, home, profile_root) != null) return .special_folder;
     if (hasWorkspaceServer(servers)) return null;
     return .no_servers;
 }
@@ -1647,7 +1647,7 @@ pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
 
 /// `/trust` for a folder whose hooks need no trust: trusts the servers of its .mcp.json in one step.
 pub fn trustFolder(app: anytype) !void {
-    if (try hooks_trust.resolvedFolderRefusal(app.alloc, app.workspace_root) != null) {
+    if (try folder_trust.resolvedFolderRefusal(app.alloc, app.workspace_root) != null) {
         try writeTrustRefusal(app, .special_folder);
         return;
     }

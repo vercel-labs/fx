@@ -17,7 +17,8 @@ const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
-const folder_trust = hooks_host.folder_trust;
+const folder_trust = @import("../folder_trust/folder_trust.zig");
+const hooks_folder_trust = @import("../hooks_host/folder_trust.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const hook_engine = @import("../../hooks/hooks.zig");
 const control_names = @import("../tooling/control_names.zig");
@@ -308,7 +309,7 @@ fn hookRow(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, index: u
         .id = hook.id,
         .event = hook.event.fileName(),
         .matcher = if (hook.matcher_text.len == 0) null else @as([]const u8, hook.matcher_text),
-        .command = try folder_trust.commandText(arena, hook.command),
+        .command = try hooks_folder_trust.commandText(arena, hook.command),
         .layer = @tagName(hook.layer),
         .file = loaded.sources[index],
         .status = hookStatus(loaded, index),
@@ -757,7 +758,7 @@ fn trustRefusedMessage(alloc: Allocator, loaded: *const hooks_host.loader.Snapsh
 
 /// The outcome of taking the trust file's write lock for a command.
 const TrustLock = union(enum) {
-    locked: hooks_host.trust.WriteLock,
+    locked: folder_trust.WriteLock,
     failed: u8,
 };
 
@@ -771,13 +772,13 @@ fn lockTrustFile(
     command: []const u8,
     trust_file: []const u8,
 ) !TrustLock {
-    const lock = hooks_host.trust.lockWriters(alloc, trust_file, folder_trust.trust_lock_wait_ms) catch |err| {
+    const lock = folder_trust.lockWriters(alloc, trust_file, folder_trust.trust_lock_wait_ms) catch |err| {
         if (err == error.OutOfMemory) return err;
         if (err == error.TrustFileBusy) {
             return .{ .failed = try writeHookFailure(alloc, ctx, json, command, "TrustFileBusy", "the trust file is busy; try again") };
         }
         // The lock is its own file beside the trust file, which may not exist yet, so the words name the lock.
-        const lock_path = try encodeSafe(arena, try hooks_host.trust.lockPath(arena, trust_file));
+        const lock_path = try encodeSafe(arena, try folder_trust.lockPath(arena, trust_file));
         const message = try concatText(arena, &.{ "could not lock the trust file with ", lock_path, ": ", try arena.print("{f}", .{error_words.of(err)}) });
         return .{ .failed = try writeHookFailure(alloc, ctx, json, command, @errorName(err), message) };
     };
@@ -801,7 +802,7 @@ const project_mcp_file = ".mcp.json";
 /// `fx hook trust`: lists and turns on every hook of this folder that does not run yet, and the person's own new or
 /// changed hook files, and trusts the servers in the folder's `.mcp.json`. Saves the trust file only when it changes.
 fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
-    var listed = try folder_trust.review(alloc, .{ .home = home, .workspace_root = ctx.workspace_root });
+    var listed = try hooks_folder_trust.review(alloc, .{ .home = home, .workspace_root = ctx.workspace_root });
     defer listed.deinit();
     if (listed.refusal) |refusal| {
         return writeHookFailure(alloc, ctx, json, "hook_trust", "FolderRefused", folder_trust.refusalText(refusal));
@@ -859,7 +860,7 @@ fn projectMcpExists(arena: Allocator, workspace_root: []const u8) bool {
 /// and the flag that trusts every server in its .mcp.json. A server the person approved or rejected by itself keeps
 /// that choice.
 fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
-    const removed = folder_trust.untrust(alloc, home, ctx.workspace_root) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
+    const removed = hooks_folder_trust.untrust(alloc, home, ctx.workspace_root) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
     var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .revoke_all);
     defer attempt.deinit(arena);
     const mcp = switch (attempt) {
@@ -902,7 +903,7 @@ fn runHookState(
         .failed => |code| return code,
     };
     defer lock.release();
-    var store = hooks_host.trust.load(alloc, trust_file) catch |err| {
+    var store = folder_trust.load(alloc, trust_file) catch |err| {
         if (err == error.OutOfMemory) return err;
         return writeHookFailure(alloc, ctx, json, "hook_state", "TrustFileRefused", "The trust file was refused: fx could not read it");
     };
@@ -912,7 +913,7 @@ fn runHookState(
     if (hookIndex(loaded, id) == null and !stranded) return writeUnknownHook(alloc, ctx, json, "hook_state", id);
     if (store.isDisabled(workspace_root, id) != disabled) {
         try store.setDisabled(alloc, workspace_root, id, disabled);
-        hooks_host.trust.save(alloc, trust_file, &store) catch |err| {
+        folder_trust.save(alloc, trust_file, &store) catch |err| {
             const message = try trustSaveMessage(arena, trust_file, err);
             return writeHookFailure(alloc, ctx, json, "hook_state", @errorName(err), message);
         };
@@ -1142,7 +1143,7 @@ fn runChecked(ctx: Context, args: []const [:0]const u8) !u8 {
     const arena = arena_state.allocator();
     var loaded = try hooks_host.loader.load(alloc, .{ .home = home, .workspace_root = ctx.workspace_root });
     defer loaded.deinit(alloc);
-    const trust_file = try hooks_host.trust.path(alloc, home);
+    const trust_file = try folder_trust.path(alloc, home);
     defer alloc.free(trust_file);
     if (writesTrustFile(opts.command) and loaded.trust_refused) {
         const message = try trustRefusedMessage(alloc, &loaded, trust_file);
@@ -1310,7 +1311,7 @@ test "the trust step refuses a trust file it cannot read before it trusts any .m
     };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const trust_file = try hooks_host.trust.path(alloc, home);
+    const trust_file = try folder_trust.path(alloc, home);
     defer alloc.free(trust_file);
     try std.testing.expectEqual(exit_failure, try runHookTrust(alloc, ctx, arena_state.allocator(), true, home, trust_file, .json));
     try std.testing.expect(std.mem.find(u8, out.written(), "\"code\":\"TrustFileRefused\"") != null);

@@ -681,6 +681,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             allowed=("src/core/config/model_capabilities.zig",),
         ),
     ),
+    "folder-trust": (
+        FrontDoor("src/core/folder_trust", "folder_trust.zig", "Only src/core/folder_trust/folder_trust.zig may be imported from outside the folder trust module:"),
+        OwnImports(
+            "src/core/folder_trust",
+            "The folder trust module may import only std, its own files, shared basics, the workspace path helpers, the file identity type, and the fuzz helpers:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("fmt_rt", "collections", "io", "profile_paths", "debug_trace", "text_utils", "testing_fifo", "testing_tmpfs"))
+            + ("src/core/workspace/pathing.zig", "src/core/tooling/file_mutation_contract.zig"),
+        ),
+    ),
     "hooks": (
         FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
         OwnImports(
