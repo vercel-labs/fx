@@ -2636,6 +2636,11 @@ fn readFileMissingPathRefusal(
     if (input.judge_missing_path or !input.may_suggest_siblings) return null;
     if (call.mcp_permission != null or call.toolbox_lookup != null) return null;
     if (!std.mem.eql(u8, call.name, "read_file")) return null;
+    if (input.permission_review_turn) |turn| {
+        if (turn.pre_tool_use_hook_matches) |hook| {
+            if (hook.matches(hook.context, "glob_files") or hook.matches(hook.context, "read_file")) return null;
+        }
+    }
 
     const tool = registeredTool(input, call.name) orelse return null;
     if (tool.executor_kind != .read_file or tool.permission_target_kind != .path_existing) return null;
@@ -16911,6 +16916,24 @@ test "read_file ENOENT admission suggests permitted siblings while keeping share
         outcome.tool_failure.?,
     );
     try std.testing.expectEqual(@as(?[]const u8, null), outcome.display_output);
+
+    // A matching PreToolUse hook hides the sibling hint.
+    const HookMatch = struct {
+        fn matches(_: *anyopaque, name: []const u8) bool {
+            return std.mem.eql(u8, name, "glob_files") or std.mem.eql(u8, name, "read_file");
+        }
+    };
+    var hooked_input = base_input;
+    var review_turn: permission_auto_classifier.ReviewTurnContext = .{
+        .model = "test/model",
+        .pending_assistant = .{ .role = .assistant },
+        .target_call_id = "read_miss",
+        .origin = .root,
+    };
+    review_turn.pre_tool_use_hook_matches = .{ .context = @ptrCast(&review_turn), .matches = HookMatch.matches };
+    hooked_input.permission_review_turn = review_turn;
+    const hooked_outcome = try requestPermissionOutcome(hooked_input, arena, miss_call, .auto, &.{});
+    try std.testing.expectEqualStrings("Path not found: src/store.rs", hooked_outcome.tool_failure.?);
 
     // Sibling with quotes splits model-safe scalar encoding from plain display text.
     const esc_outcome = try requestPermissionOutcome(base_input, arena, .{

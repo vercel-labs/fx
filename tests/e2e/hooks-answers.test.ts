@@ -2,7 +2,7 @@
 // Each test proves one row of area A of the hooks behavior list, with its ID in the name.
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
@@ -1066,3 +1066,266 @@ describe("[dev-experiment:hooks] every tool call and prompt passes its hook", ()
   }
 
 });
+
+
+describe("[dev-experiment:hooks] A41 and A42", () => {
+  test("[A41] a skill open runs skill and toolbox PreToolUse hooks and sees tool_name skill", async () => {
+    world = fresh();
+    const folder = join(world.home, ".fx", "skills", "demo");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "SKILL.md"), "---\nname: demo\ndescription: A demo skill.\n---\nDEMO_SKILL_BODY\n");
+    const bySkill = join(world.top, "seen-skill.jsonl");
+    const byToolbox = join(world.top, "seen-toolbox.jsonl");
+    world.writeOwn({
+      hooks: {
+        PreToolUse: [
+          { id: "by-skill", tool: "skill", command: world.script("by-skill", `(cat "$INPUT"; echo) >> '${bySkill}'`) },
+          { id: "by-toolbox", tool: "toolbox", command: world.script("by-toolbox", `(cat "$INPUT"; echo) >> '${byToolbox}'`) },
+        ],
+      },
+    });
+    await world.trust();
+    const turn = await world.ask("Read the skill.", [
+      fakeGatewayToolCall("search", "toolbox", { search: "demo" }),
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo" }),
+      fakeGatewayFinalText("DONE"),
+    ]);
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(turn.bodies.at(-1)).toContain("DEMO_SKILL_BODY");
+    const names = (file: string) => readFileSync(file, "utf8").trim().split("\n").map((line) => {
+      const input = JSON.parse(line) as { tool_name: string; tool_input: unknown };
+      return `${input.tool_name}:${JSON.stringify(input.tool_input)}`;
+    });
+    expect(names(bySkill)).toEqual(['skill:{"open":"demo"}']);
+    expect(names(byToolbox)).toEqual(['toolbox:{"search":"demo"}', 'skill:{"open":"demo"}']);
+  }, HOOK_TIMEOUT);
+
+  test("[A41] a PostToolUse context frame names a skill open as skill", async () => {
+    world = fresh();
+    const folder = join(world.home, ".fx", "skills", "demo");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "SKILL.md"), "---\nname: demo\ndescription: A demo skill.\n---\nDEMO_SKILL_BODY\n");
+    world.writeOwn({
+      hooks: {
+        PostToolUse: [{ id: "ctx", tool: "toolbox", command: world.answers("ctx", { additional_context: "SKILL_CHECKED" }) }],
+      },
+    });
+    await world.trust();
+    const turn = await world.ask("Read the skill.", [
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo" }),
+      fakeGatewayFinalText("DONE"),
+    ]);
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(turn.bodies.at(-1)).toContain('<hook-context event=\\"PostToolUse\\" tool=\\"skill\\">');
+  }, HOOK_TIMEOUT);
+
+  for (const matcher of ["glob_files", "read_file", "shell"]) {
+    test(`[A42] missing read_file hints respect a PreToolUse hook for ${matcher}`, async () => {
+      world = fresh();
+      writeFileSync(join(world.workspace, "branch_store.rs"), "");
+      const command = world.script(`guard-${matcher}`, `exit ${matcher === "read_file" ? 0 : 2}`);
+      world.writeOwn({ hooks: { PreToolUse: [{ id: `guard-${matcher}`, tool: matcher, command }] } });
+      await world.trust();
+      const turn = await world.ask("Read store.rs.", [
+        fakeGatewayToolCall("missing", "read_file", { path: "store.rs" }),
+        fakeGatewayFinalText("not found"),
+      ]);
+      expect(turn.code, turn.stderr).toBe(0);
+      expect(turn.bodies[1]).toContain("Path not found: store.rs");
+      const shown = turn.bodies[1].includes("branch_store.rs");
+      expect(shown, `sibling hint shown for a PreToolUse hook on ${matcher}`).toBe(matcher === "shell");
+      expect(world.runsOf(`guard-${matcher}`).length).toBe(matcher === "read_file" ? 1 : 0);
+    }, HOOK_TIMEOUT);
+  }
+});
+
+
+function stringsIn(value: unknown, out: string[]): void {
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) for (const item of value) stringsIn(item, out);
+  else if (value && typeof value === "object") for (const item of Object.values(value)) stringsIn(item, out);
+}
+
+function promptStrings(body: string): string[] {
+  const parsed = JSON.parse(body) as { prompt?: unknown; messages?: unknown; input?: unknown };
+  const out: string[] = [];
+  stringsIn(parsed.prompt ?? parsed.messages ?? parsed.input ?? parsed, out);
+  return out;
+}
+
+function visibleText(turn: Pick<AskTurn, "stderr" | "stdout" | "json" | "messages">): string {
+  const fields = [turn.stderr, ...turn.messages];
+  for (const value of Object.values(turn.json ?? {})) if (typeof value === "string") fields.push(value);
+  fields.push(turn.stdout);
+  return fields.join("\n");
+}
+
+test("[A34] a hook learns no session, agent, parent, fx path, or bridge access from fx", async () => {
+  world = fresh();
+  const report = join(world.workspace, "env.txt");
+  const body = `printf '%s|%s|%s|%s|%s|%s' "\${FX_SESSION_ID-unset}" "\${FX_AGENT-unset}" "\${FX_PARENT_SESSION_ID-unset}" "\${FX_BIN-unset}" "\${FX_SOCKET-unset}" "\${FX_TOKEN-unset}" > '${report}'`;
+  world.writeOwn({ hooks: { UserPromptSubmit: [{ id: "env", command: world.script("env", body) }] } });
+  await world.trust();
+  const turn = await world.ask("Say hello.", [fakeGatewayFinalText("hello")], {
+    env: { FX_SESSION_ID: "outer-chat-01", FX_AGENT: "outer-agent", FX_PARENT_SESSION_ID: "outer-parent", FX_BIN: "/outer/fx", FX_SOCKET: "/tmp/outer.sock", FX_TOKEN: "outer-token" },
+  });
+  expect(turn.code, turn.stderr).toBe(0);
+  expectHookRan(world, "env");
+  expect(readFileSync(report, "utf8")).toBe("unset|unset|unset|unset|unset|unset");
+}, HOOK_TIMEOUT);
+
+test("[A18] a hook that exits while a child holds stdin open does not wait for its timeout", async () => {
+  world = fresh();
+  const pidFile = join(world.top, "stdin-child.pid");
+  const script = join(world.home, ".fx", "stdin-holder.sh");
+  writeFileSync(script, `#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > '${pidFile}'\nexit 0\n`);
+  chmodSync(script, 0o755);
+  world.writeOwn({ hooks: { PostToolUse: [{ id: "holder", tool: "shell", command: script, timeout: 10 }] } });
+  await world.trust();
+  const turn = await world.ask("Run the big output.", [
+    fakeShellRun("call_1", `touch '${world.toolRan}'; head -c 200000 /dev/zero | tr '\\0' x`),
+    fakeGatewayFinalText("done"),
+  ]);
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(processAlive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
+  expect(turn.took).toBeLessThan(4_000);
+  expect(existsSync(world.toolRan)).toBe(true);
+}, HOOK_TIMEOUT);
+
+for (const providerTool of [false, true]) {
+  test(`[A22] a Stop hook's next reply${providerTool ? " after a provider tool" : ""} starts its own paragraph`, async () => {
+    world = fresh();
+    const marker = join(world.workspace, "stop-once");
+    const answer = JSON.stringify({ decision: "continue", reason: "KEEP-GOING" });
+    world.writeOwn({ hooks: { Stop: [{ id: "once", command: world.script("once", `if [ ! -e '${marker}' ]; then touch '${marker}'; printf '%s' '${answer}'; fi`) }] } });
+    await world.trust();
+    const responses = providerTool
+      ? [
+          fakeGatewaySse([
+            { type: "tool-call", toolCallId: "provider_code_1", toolName: "code_execution", input: { code: "1+1" }, providerExecuted: true },
+            { type: "tool-result", toolCallId: "provider_code_1", result: { stdout: "2" } },
+            { type: "text-start", id: "answer" },
+            { type: "text-delta", id: "answer", delta: "first answer" },
+            { type: "text-end", id: "answer" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ]),
+          fakeGatewayFinalText("second answer"),
+        ]
+      : [fakeGatewayFinalText("first answer"), fakeGatewayFinalText("second answer")];
+    const turn = await world.ask(providerTool ? "Run 1+1, then say hi." : "Say hi.", responses);
+    expect(turn.code, turn.stderr).toBe(0);
+    const output = (JSON.parse(turn.stdout) as { output?: string }).output ?? "";
+    expect(output).toContain("first answer\n\nsecond answer");
+  }, HOOK_TIMEOUT);
+}
+
+test("[A17] hook context is framed for the model", async () => {
+  world = fresh();
+  world.writeOwn({ hooks: { UserPromptSubmit: [{ id: "ctx", command: world.answers("ctx", { additional_context: "CTX" }) }] } });
+  await world.trust();
+  const turn = await world.ask("Say hello.", [fakeGatewayFinalText("hello")]);
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(promptStrings(turn.bodies[0])).toContain('<hook-context event="UserPromptSubmit">\nCTX\n</hook-context>');
+}, HOOK_TIMEOUT);
+
+test("[A01] ESC in deny text is visible text for the user and model, never a terminal escape", async () => {
+  world = fresh();
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "no-rm", tool: "shell", command: world.answers("no-rm", { decision: "deny", reason: "\x1b[31mNO\x1b[0m" }) }] } });
+  await world.trust();
+  const turn = await world.ask("Make the file.", runTool());
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(existsSync(world.toolRan)).toBe(false);
+  expect(turn.messages[0]).toContain("\\x1b[31mNO");
+  expect(turn.messages[0]).not.toContain("\x1b");
+  expect(turn.bodies[1]).toContain("\\\\x1b[31mNO");
+  expect(turn.bodies[1]).not.toContain("\x1b");
+}, HOOK_TIMEOUT);
+
+test("[A01] terminal-safe hook text is not escaped twice", async () => {
+  world = fresh();
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: world.answers("guard", { decision: "deny", reason: "\\x1b[31mNO" }) }] } });
+  await world.trust();
+  const turn = await world.ask("Make the file.", runTool());
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(turn.messages[0]).toContain("\\x1b[31mNO");
+  expect(turn.messages[0]).not.toContain("\\\\x1b[31mNO");
+}, HOOK_TIMEOUT);
+
+test("[A01] a tool name with ESC shows as visible text in the deny notice", async () => {
+  world = fresh();
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "guard", command: world.answers("guard", { decision: "deny", reason: "NO" }) }] } });
+  await world.trust();
+  const turn = await world.ask("Run the odd tool.", [fakeGatewayToolCall("call_esc_deny", "evil\x1b[31mtool", {}), fakeGatewayFinalText("the call was refused")]);
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(visibleText(turn)).toContain("Hook guard blocked evil\\x1b[31mtool: NO");
+  expect(visibleText(turn)).not.toContain("\x1b");
+}, HOOK_TIMEOUT);
+
+test("[A25] a SessionStart context at 10,000 characters keeps its closing tag", async () => {
+  world = fresh();
+  world.writeOwn({ hooks: { SessionStart: [{ id: "ctx", command: world.answers("ctx", { additional_context: "x".repeat(10_000) }) }] } });
+  await world.trust();
+  const turn = await world.ask("Say hello.", [fakeGatewayFinalText("hello")]);
+  expect(turn.code, turn.stderr).toBe(0);
+  const framed = promptStrings(turn.bodies[0]).find((text) => text.startsWith('<hook-context event="SessionStart">'));
+  expect(framed).toBeDefined();
+  expect(framed!.endsWith("</hook-context>")).toBe(true);
+  expect(framed!).toContain("x".repeat(10_000));
+}, HOOK_TIMEOUT);
+
+test("[A38] SIGHUP to fx ask stops the running hook and its group", async () => {
+  world = fresh();
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "slow", tool: "shell", command: world.script("slow", "exec sleep 30"), timeout: 30 }] } });
+  await world.trust();
+  const gateway = startFakeGateway([fakeShellRun("call_1", `touch '${world.toolRan}'`), fakeGatewayFinalText("never")]);
+  try {
+    const child = spawnFx(["ask", "--json", "--yolo", "Make the file."], { cwd: world.workspace, env: world.gatewayEnv(gateway), stdio: ["ignore", "pipe", "pipe"] });
+    await waitForCondition(() => world.runsOf("slow").length > 0, 5000);
+    const run = world.runsOf("slow")[0]!;
+    child.kill("SIGHUP");
+    await childExited(child);
+    expect(existsSync(world.toolRan)).toBe(false);
+    expect(await waitForCondition(() => !processAlive(run.pid), 2000)).toBe(true);
+  } finally { gateway.stop(); }
+}, HOOK_TIMEOUT);
+
+test("[A38] a hook that closes its output is stopped by a cancel", async () => {
+  world = fresh();
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "closed", tool: "shell", command: world.script("closed", "exec >/dev/null 2>&1\nexec sleep 30"), timeout: 30 }] } });
+  await world.trust();
+  const gateway = startFakeGateway([fakeShellRun("call_1", `touch '${world.toolRan}'`), fakeGatewayFinalText("never")]);
+  try {
+    const child = spawnFx(["ask", "--json", "--yolo", "Make the file."], { cwd: world.workspace, env: world.gatewayEnv(gateway), stdio: ["ignore", "pipe", "pipe"] });
+    await waitForCondition(() => world.runsOf("closed").length > 0, 5000);
+    const run = world.runsOf("closed")[0]!;
+    child.kill("SIGINT");
+    await childExited(child);
+    expect(existsSync(world.toolRan)).toBe(false);
+    expect(await waitForCondition(() => !processAlive(run.pid), 2000)).toBe(true);
+  } finally { gateway.stop(); }
+}, HOOK_TIMEOUT);
+
+test("[A38] closing one fx process leaves another fx process's hook running", async () => {
+  world = fresh();
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "slow", tool: "shell", command: world.script("slow", "sleep 4"), timeout: 10 }] } });
+  await world.trust();
+  const marker1 = join(world.workspace, "one-ran");
+  const marker2 = join(world.workspace, "two-ran");
+  const gateway1 = startFakeGateway([fakeShellRun("call_1", `touch '${marker1}'`), fakeGatewayFinalText("one")]);
+  const gateway2 = startFakeGateway([fakeShellRun("call_2", `touch '${marker2}'`), fakeGatewayFinalText("two")]);
+  try {
+    const one = spawnFx(["ask", "--json", "--yolo", "Run one."], { cwd: world.workspace, env: world.gatewayEnv(gateway1), stdio: "ignore" });
+    const two = spawnFx(["ask", "--json", "--yolo", "Run two."], { cwd: world.workspace, env: world.gatewayEnv(gateway2), stdio: "ignore" });
+    expect(await waitForCondition(() => world.runsOf("slow").length === 2, 5000)).toBe(true);
+    const pids = world.runsOf("slow").map((run) => run.pid);
+    expect(pids.every((pid) => processAlive(pid))).toBe(true);
+    one.kill("SIGINT");
+    await childExited(one);
+    expect(await waitForCondition(() => pids.filter((pid) => !processAlive(pid)).length === 1, 2000)).toBe(true);
+    expect(pids.filter((pid) => processAlive(pid)).length).toBe(1);
+    await childExited(two);
+    expect(existsSync(marker1)).toBe(false);
+    expect(existsSync(marker2)).toBe(true);
+    expect(await waitForCondition(() => pids.every((pid) => !processAlive(pid)), 2000)).toBe(true);
+  } finally { gateway1.stop(); gateway2.stop(); }
+}, HOOK_TIMEOUT);

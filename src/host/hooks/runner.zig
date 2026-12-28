@@ -275,6 +275,24 @@ pub const Hooks = struct {
         return fresh[0..count];
     }
 
+    /// Whether a loaded PreToolUse hook that would run matches `tool_name`.
+    /// Reads no hook file and starts no hook.
+    pub fn matchesPreToolUse(self: *Hooks, tool_name: []const u8) bool {
+        if (comptime !included) return false;
+        if (!self.enabled) return false;
+        const io = io_mod.getIo();
+        self.admin.lockUncancelable(io);
+        defer self.admin.unlock(io);
+        for (self.active.items) |snapshot| {
+            for (snapshot.entries) |entry| {
+                if (entry.hook.event != .pre_tool_use) continue;
+                if (entry.trust_state != .trusted and entry.trust_state != .changed) continue;
+                if (hooks_lib.fits(entry.hook, .pre_tool_use, tool_name)) return true;
+            }
+        }
+        return false;
+    }
+
     pub fn listens(self: *Hooks, tag: Tag) bool {
         if (comptime !included) return false;
         if (!self.enabled) return false;

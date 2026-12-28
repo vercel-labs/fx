@@ -3,7 +3,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { HookWorld } from "./hook-harness";
+import { HOOK_TIMEOUT, HookWorld } from "./hook-harness";
+import { fakeGatewayFinalText } from "./tmux-helpers";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./fixtures/wait-helpers";
@@ -1135,3 +1136,49 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     }
   }, 60_000);
 });
+
+
+test("[E11] a trusted hook runs and fx ask finishes when the run log is a FIFO", async () => {
+  const world = makeWorld();
+  const context = "FIFO-CONTEXT";
+  world.writeOwn({ hooks: { UserPromptSubmit: [{ id: "ctx", command: world.answers("ctx", { additional_context: context }) }] } });
+  await world.trust();
+  const logs = join(world.home, ".fx", "logs");
+  mkdirSync(logs, { recursive: true });
+  const log = join(logs, "hook-runs.jsonl");
+  makeFifo(log);
+  const first = await world.ask("Say hello.", [fakeGatewayFinalText("hello")]);
+  expect(first.code, first.stderr).toBe(0);
+  expect(first.bodies[0]).toContain(context);
+  expect(statSync(log).isFIFO()).toBe(true);
+  const second = await world.ask("Say hello again.", [fakeGatewayFinalText("again")]);
+  expect(second.code, second.stderr).toBe(0);
+  expect(second.bodies[0]).toContain(context);
+}, HOOK_TIMEOUT);
+
+test("[E11] no hook run writes no run log line", async () => {
+  const world = makeWorld();
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "never", tool: "shell", command: world.script("never", "exit 0") }] } });
+  await world.trust();
+  const turn = await world.ask("Say hello.", [fakeGatewayFinalText("hello")]);
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(existsSync(join(world.home, ".fx", "logs", "hook-runs.jsonl"))).toBe(false);
+}, HOOK_TIMEOUT);
+
+test("[E11] a regular run log takes appended lines in order", async () => {
+  const world = makeWorld();
+  world.writeOwn({ hooks: { PreToolUse: [
+    { id: "first", tool: "shell", command: world.script("first", "exit 0") },
+    { id: "second", tool: "shell", command: world.script("second", "exit 0") },
+  ] } });
+  await world.trust();
+  for (const id of ["first", "second"]) {
+    const tested = await world.fx(["hook", "test", id, "--input", "{}"]);
+    expect(tested.code, tested.stderr).toBe(0);
+  }
+  const log = await world.fx(["hook", "log", "--json"]);
+  expect(log.code, log.stderr).toBe(0);
+  const entries = (JSON.parse(log.stdout) as { entries: Array<{ hook?: string; decided_by?: string }> }).entries;
+  const names = entries.slice(-2).map((entry) => entry.hook ?? entry.decided_by);
+  expect(names).toEqual(["first", "second"]);
+}, HOOK_TIMEOUT);

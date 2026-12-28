@@ -63,6 +63,7 @@ test {
     _ = @import("core/agent/runtime/execution_memory.zig");
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
+    _ = @import("core/agent/runtime/hook_events.zig");
     _ = @import("core/agent/runtime/image_provider.zig");
     _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/instruction_read_check.zig");

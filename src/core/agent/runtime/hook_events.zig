@@ -45,6 +45,16 @@ pub fn notifyAttention(
 
 /// The hook scope for a lifecycle context: the main session's ID, the folder,
 /// and the agent that does the step.
+const HookTool = struct { name: []const u8, permission_name: ?[]const u8 = null };
+
+fn hookToolOf(call: types.ToolCall) HookTool {
+    if (call.toolbox_lookup) |lookup| {
+        if (std.mem.eql(u8, lookup.permission, "skill")) return .{ .name = "skill", .permission_name = call.name };
+    }
+    const mcp_name = if (types.isMcpToolName(call.name)) if (call.mcp_permission) |mcp_permission| mcp_permission.name else null else null;
+    return .{ .name = call.name, .permission_name = mcp_name };
+}
+
 pub fn scopeForLifecycle(lifecycle: runtime_lifecycle.LifecycleContext) host_hooks.Scope {
     const session_id = nonEmpty(lifecycle.scope.session_id) orelse "unsaved";
     const main_agent = lifecycle.scope.kind != .subagent;
@@ -105,6 +115,11 @@ pub const TurnEvents = struct {
 
     pub fn active(self: *const TurnEvents) bool {
         return self.hooks != null and self.scope.session_id.len > 0;
+    }
+
+    pub fn matchesPreToolUse(self: *const TurnEvents, tool_name: []const u8) bool {
+        if (!self.active()) return false;
+        return self.hooks.?.matchesPreToolUse(tool_name);
     }
 
     fn pushMessages(self: *const TurnEvents, messages: []const []const u8) void {
@@ -183,20 +198,20 @@ pub const TurnEvents = struct {
         if (!self.active()) return .{};
         const hooks = self.hooks.?;
         const input = if (call.arguments_json.len > 0) call.arguments_json else "{}";
-        const mcp_name = if (types.isMcpToolName(call.name)) if (call.mcp_permission) |mcp_permission| mcp_permission.name else null else null;
+        const hook_tool = hookToolOf(call);
         const outcome = try hooks.run(arena, .pre_tool_use, .{
             .tool_use_id = call.id,
-            .tool_name = call.name,
+            .tool_name = hook_tool.name,
             .tool_input = input,
-            .tool_permission_name = mcp_name,
+            .tool_permission_name = hook_tool.permission_name,
         }, self.scope, self.cancel);
         if (self.cancel.requested()) return error.Cancelled;
         self.pushMessages(outcome.messages);
         if (outcome.deny) |deny| {
             return .{ .blocked = true, .reason = switch (deny) {
                 .denied => |d| d.reason,
-                .broken => |b| try messageFirstLine(arena, hooks_lib.messages.writeHookBlocked, .{ b.hook, call.name, b.cause }),
-                .changed => |c| try messageFirstLine(arena, hooks_lib.messages.writeChangedTool, .{ c.hook, call.name, hooks_lib.Place.elsewhere.reviewHint() }),
+                .broken => |b| try messageFirstLine(arena, hooks_lib.messages.writeHookBlocked, .{ b.hook, hook_tool.name, b.cause }),
+                .changed => |c| try messageFirstLine(arena, hooks_lib.messages.writeChangedTool, .{ c.hook, hook_tool.name, hooks_lib.Place.elsewhere.reviewHint() }),
             } };
         }
         return .{ .allow = outcome.allow };
@@ -206,20 +221,20 @@ pub const TurnEvents = struct {
         if (!self.active()) return null;
         const hooks = self.hooks.?;
         const input = if (call.arguments_json.len > 0) call.arguments_json else "{}";
-        const mcp_name = if (types.isMcpToolName(call.name)) if (call.mcp_permission) |mcp_permission| mcp_permission.name else null else null;
+        const hook_tool = hookToolOf(call);
         const outcome = hooks.run(arena, .post_tool_use, .{
             .tool_use_id = call.id,
-            .tool_name = call.name,
+            .tool_name = hook_tool.name,
             .tool_input = input,
             .tool_result = result,
-            .tool_permission_name = mcp_name,
+            .tool_permission_name = hook_tool.permission_name,
         }, self.scope, self.cancel) catch |err| switch (err) {
             error.Cancelled => return null,
             error.OutOfMemory => return error.OutOfMemory,
         };
         if (self.cancel.requested()) return null;
         self.pushMessages(outcome.messages);
-        if (outcome.context) |text| if (text.len > 0) return try frameContext(arena, "PostToolUse", call.name, text);
+        if (outcome.context) |text| if (text.len > 0) return try frameContext(arena, "PostToolUse", hook_tool.name, text);
         return null;
     }
 
@@ -276,3 +291,25 @@ pub const TurnEvents = struct {
         self.hooks.?.step(self.scope, .turn_end);
     }
 };
+
+test "hookToolOf names a skill open skill, leaves toolbox searches and server opens toolbox, and keeps MCP names" {
+    const skill: types.ToolCall = .{ .id = "1", .name = "toolbox", .arguments_json = "{}", .toolbox_lookup = .{ .permission = "skill", .target = "demo" } };
+    const skill_tool = hookToolOf(skill);
+    try std.testing.expectEqualStrings("skill", skill_tool.name);
+    try std.testing.expectEqualStrings("toolbox", skill_tool.permission_name.?);
+
+    const search: types.ToolCall = .{ .id = "2", .name = "toolbox", .arguments_json = "{}", .toolbox_lookup = .{ .permission = "capability_search", .target = "*" } };
+    const search_tool = hookToolOf(search);
+    try std.testing.expectEqualStrings("toolbox", search_tool.name);
+    try std.testing.expect(search_tool.permission_name == null);
+
+    const server: types.ToolCall = .{ .id = "3", .name = "toolbox", .arguments_json = "{}", .toolbox_lookup = .{ .permission = "mcp_select_tool", .target = "fixture" } };
+    const server_tool = hookToolOf(server);
+    try std.testing.expectEqualStrings("toolbox", server_tool.name);
+    try std.testing.expect(server_tool.permission_name == null);
+
+    const mcp: types.ToolCall = .{ .id = "4", .name = "mcp_fixture_echo", .arguments_json = "{}", .mcp_permission = .{ .name = "mcp_fixture_echo" } };
+    const mcp_tool = hookToolOf(mcp);
+    try std.testing.expectEqualStrings("mcp_fixture_echo", mcp_tool.name);
+    try std.testing.expectEqualStrings("mcp_fixture_echo", mcp_tool.permission_name.?);
+}
