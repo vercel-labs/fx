@@ -728,7 +728,7 @@ test "a PreToolUse hook sees the exact tool input JSON" {
     try std.testing.expect(std.mem.find(u8, seen, "\"tool_input\":{\"path\":\"README.md\"}") != null);
 }
 
-test "a cancel during a user UserPromptSubmit hook sends no request and saves nothing" {
+test "a cancel during a user UserPromptSubmit hook sends no request and saves the interrupted prompt" {
     const alloc = std.testing.allocator;
     var turn: TurnRun = undefined;
     try turn.initWithEventScript(alloc, "UserPromptSubmit",
@@ -754,7 +754,7 @@ test "a cancel during a user UserPromptSubmit hook sends no request and saves no
     };
     const thread = try std.Thread.spawn(.{}, CancelWhenStarts.run, .{&canceller});
 
-    turn.run(alloc, &gateway) catch |err| try std.testing.expect(err == error.Cancelled);
+    try turn.run(alloc, &gateway);
     thread.join();
     started_guard.finish();
     guard_finished = true;
@@ -762,7 +762,10 @@ test "a cancel during a user UserPromptSubmit hook sends no request and saves no
     try std.testing.expectEqual(@as(?anyerror, null), canceller.failure);
     try std.testing.expect(!started_guard.fired.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
-    try std.testing.expectEqual(@as(usize, 0), turn.deps.history_turns.items.len);
+    try std.testing.expectEqual(@as(usize, 1), turn.deps.finish_event_count);
+    try std.testing.expectEqual(@as(usize, 1), turn.deps.history_turns.items.len);
+    try std.testing.expect(turn.deps.history_turns.items[0] == .interrupted);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, turn.deps.finalized_outcome.?);
     const log = try turn.hook.output(alloc, "workspace/pre-prompt.log");
     defer alloc.free(log);
     try std.testing.expect(std.mem.find(u8, log, "ran\n") != null);

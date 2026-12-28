@@ -7,6 +7,7 @@ import { expectHookRan, type HookEntry, type HookEvent, HookWorld, type HookRun 
 import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./fixtures/wait-helpers";
 import { liveProcessGroupPids, processAlive } from "./process-alive";
 import { readSteps } from "../tla/drivers/hooks/steps";
+import { rootSessionIds, savedText } from "./saved-sessions";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { visibleText } from "./tui-render-assertions";
 import {
@@ -806,11 +807,24 @@ describe("[dev-experiment:hooks] the terminal", () => {
       ]);
       await world.trust();
       const { session, gateway } = await startTui(world, [fakeGatewayFinalText("NEVER_SHOWN")]);
+      writeFileSync(join(world.workspace, "pic.png"), readFileSync(join(import.meta.dirname, "fixtures", "favicon.png")));
+      await session.sendText(`/image ${join(world.workspace, "pic.png")}`);
+      await session.waitForText("attached image: pic.png", TIMEOUT);
       await session.sendText("Blocked prompt.");
       await waitForHook(world, "deny-prompt");
       await session.waitForText(reason, TIMEOUT);
       expect(gateway.requests).toHaveLength(0);
       expectHookRan(world, "deny-prompt", 1);
+      const store = join(world.home, ".fx", "sessions", "v2");
+      const saved = existsSync(store) ? rootSessionIds(world.home).map((id) => savedText(world.home, id)).join("\n") : "";
+      expect(saved, "a denied prompt must not be saved").not.toContain("Blocked prompt.");
+      await session.waitForComposer(TIMEOUT);
+      await session.sendKeys("Up");
+      const recalled = await session.waitForPane(
+        (pane) => lastComposerLine(pane)?.includes("Blocked prompt.") ?? false,
+        TIMEOUT,
+      );
+      expect(recalled, "Up must recall a denied prompt with its image").toContain("[Image 1]");
     },
     TEST_TIMEOUT,
   );
@@ -1033,6 +1047,62 @@ describe("[dev-experiment:hooks] the terminal", () => {
       await session.waitForReplyAndTurnEnd("UNSAVED_DONE", TIMEOUT);
     },
     TEST_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "[G13] a sent prompt survives /new, /close, list close, /quit, and Esc twice while a hook holds it",
+    async () => {
+      const savedAll = (world: HookWorld) =>
+        rootSessionIds(world.home).map((id) => savedText(world.home, id)).join("\n");
+      const cases: Array<{ event: HookEvent; action: "esc" | "new" | "close" | "list_close" | "quit"; launch?: boolean }> = [
+        { event: "UserPromptSubmit", action: "esc" },
+        { event: "UserPromptSubmit", action: "new" },
+        { event: "SessionStart", action: "new" },
+        { event: "UserPromptSubmit", action: "close", launch: true },
+        { event: "UserPromptSubmit", action: "list_close", launch: true },
+        { event: "UserPromptSubmit", action: "quit" },
+      ];
+      for (const [index, item] of cases.entries()) {
+        const world = makeWorld();
+        const held = holdHook(world, "slow");
+        writeHook(world, "own", item.event, [{ id: "slow", command: held.command }]);
+        await world.trust();
+        const { session } = await startTui(world, [fakeGatewayFinalText(`SAVED_${index}`)]);
+        if (item.launch) {
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+          await session.waitForComposer(TIMEOUT);
+        }
+        const marker = `KEEP_PROMPT_${item.event}_${item.action}_${index}`;
+        await session.sendText(marker);
+        await waitForHook(world, "slow");
+        if (item.action === "esc") {
+          await session.sendKeys("Escape");
+          await Bun.sleep(80);
+          await session.sendKeys("Escape");
+        } else if (item.action === "new") {
+          await session.sendText("/new");
+        } else if (item.action === "close") {
+          await session.sendText("/close");
+        } else if (item.action === "list_close") {
+          await session.sendKeys("C-x");
+          await session.waitForText("enter switch", TIMEOUT);
+          await session.sendKeys("Delete");
+          await session.sendKeys("Delete");
+        } else {
+          await session.sendText("/quit");
+        }
+        await Bun.sleep(200);
+        releaseHook(held);
+        if (item.action === "quit") {
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        }
+        await waitForCondition(() => savedAll(world).includes(marker), 10_000);
+        expect(savedAll(world), `${item.event} ${item.action} lost the prompt`).toContain(marker);
+        await stopActive();
+      }
+    },
+    TEST_TIMEOUT * 2,
   );
 
 });

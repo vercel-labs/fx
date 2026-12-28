@@ -3495,7 +3495,6 @@ pub fn Runtime(comptime App: type) type {
         /// Makes `v2` the open session, taking ownership, and restores the app
         /// from it through v1's state.
         fn installResumedV2Session(app: *App, agent: *AppAgent, v2: *session_adapter.Session, notice: ResumeNotice) !void {
-            if (comptime agents.hasAgentField(App, "session_hooks")) agent.session_hooks.resetForResume();
             var v2_owned = true;
             errdefer if (v2_owned) v2.close();
             var resumed = try v2.durableState(app.alloc, app.workspace_root);
@@ -4502,6 +4501,11 @@ pub fn Runtime(comptime App: type) type {
         /// `resume_model` is the model a session that saved none runs with
         /// (`resumeModel`); the session keeps saving no model.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
+            if (comptime agents.hasAgentField(App, "session_hooks")) {
+                agent.session_hooks.clearPending();
+                agent.session_hooks.session_started = false;
+                agent.session_hooks.resumed = state.history.len > 0;
+            }
             noteConversationChoice(app);
             // The trace's records begin in this process, so it says what the
             // session held before them.
