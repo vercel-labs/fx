@@ -81,6 +81,32 @@ const certificate_replacements = [_]Replacement{
     },
     .{
         .old =
+        \\    switch (modulus.len) {
+        \\        inline 128, 256, 384, 512 => |modulus_len| {
+        \\
+        ,
+        .new =
+        \\    if (comptime builtin.is_test) rsa.emitKeySizeForTest(.rsa_key_size_check, .cert_sig, modulus, null);
+        \\    switch (modulus.len) {
+        \\        inline 128, 256, 384, 512 => |modulus_len| {
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\        else => return error.CertificateSignatureUnsupportedBitCount,
+        \\
+        ,
+        .new =
+        \\        else => {
+        \\            if (comptime builtin.is_test) rsa.emitKeySizeForTest(.rsa_key_size_rejected, .cert_sig, modulus, null);
+        \\            return error.CertificateSignatureUnsupportedBitCount;
+        \\        },
+        \\
+        ,
+    },
+    .{
+        .old =
         \\        pub fn parse(bytes: []const u8, index: u32) Element.ParseError!Element {
         \\            var i = index;
         \\            const identifier: Identifier = @bitCast(bytes[i]);
@@ -153,6 +179,53 @@ const certificate_replacements = [_]Replacement{
         \\                },
         \\            };
         \\        }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\pub const rsa = struct {
+        \\
+        ,
+        .new =
+        \\pub const rsa = struct {
+        \\    const min_modulus_bits = 512;
+        \\    pub const KeySizeTraceEvent = struct {
+        \\        pub const Kind = enum { rsa_key_size_check, rsa_key_size_rejected, rsa_key_size_ok };
+        \\        pub const Stage = enum { public_key, cert_sig, handshake_sig };
+        \\        v: u8 = 1, kind: Kind, stage: Stage, bits: usize, modulus_len: usize,
+        \\    };
+        \\    const KeySizeTraceHook = if (builtin.is_test) ?*const fn (KeySizeTraceEvent) void else void;
+        \\    threadlocal var key_size_trace_hook: KeySizeTraceHook = if (builtin.is_test) null else {};
+        \\    pub fn setKeySizeTraceHookForTest(hook: KeySizeTraceHook) KeySizeTraceHook {
+        \\        if (comptime !builtin.is_test) @compileError("setKeySizeTraceHookForTest is test-only");
+        \\        const prev = key_size_trace_hook;
+        \\        key_size_trace_hook = hook;
+        \\        return prev;
+        \\    }
+        \\    pub inline fn emitKeySizeForTest(kind: KeySizeTraceEvent.Kind, stage: KeySizeTraceEvent.Stage, m: []const u8, bits: ?usize) void {
+        \\        if (comptime !builtin.is_test) @compileError("emitKeySizeForTest is test-only");
+        \\        if (key_size_trace_hook) |h| {
+        \\            const trimmed = mem.trimStart(u8, m, &.{0});
+        \\            const b: usize = bits orelse if (trimmed.len == 0) 0 else (trimmed.len - 1) *| 8 +| (8 - @as(usize, @clz(trimmed[0])));
+        \\            h(.{ .kind = kind, .stage = stage, .bits = b, .modulus_len = m.len });
+        \\        }
+        \\    }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            if (_n.bits() < 512) return error.CertificatePublicKeyInvalid;
+        \\
+        ,
+        .new =
+        \\            if (comptime builtin.is_test) emitKeySizeForTest(.rsa_key_size_check, .public_key, modulus_bytes, _n.bits());
+        \\            if (_n.bits() < min_modulus_bits) {
+        \\                if (comptime builtin.is_test) emitKeySizeForTest(.rsa_key_size_rejected, .public_key, modulus_bytes, _n.bits());
+        \\                return error.CertificatePublicKeyInvalid;
+        \\            }
+        \\            if (comptime builtin.is_test) emitKeySizeForTest(.rsa_key_size_ok, .public_key, modulus_bytes, _n.bits());
         \\
         ,
     },
@@ -259,15 +332,21 @@ const tls_client_replacements = [_]Replacement{
         \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
         \\                        try RsaSignature.concatVerify(modulus_len, &sig, msg, key, Hash);
         \\                    },
+        \\                    else => return error.TlsBadRsaSignatureBitCount,
         \\
         ,
         .new =
+        \\                if (comptime builtin.is_test) Certificate.rsa.emitKeySizeForTest(.rsa_key_size_check, .handshake_sig, modulus, null);
         \\                switch (modulus.len) {
         \\                    inline 128, 256, 384, 512 => |modulus_len| {
         \\                        if (encoded_sig.len != modulus_len) return error.InvalidEncoding;
         \\                        const key: PublicKey = try .fromBytes(exponent, modulus);
         \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
         \\                        try RsaSignature.concatVerify(modulus_len, &sig, msg, key, Hash);
+        \\                    },
+        \\                    else => {
+        \\                        if (comptime builtin.is_test) Certificate.rsa.emitKeySizeForTest(.rsa_key_size_rejected, .handshake_sig, modulus, null);
+        \\                        return error.TlsBadRsaSignatureBitCount;
         \\                    },
         \\
         ,
