@@ -98,11 +98,10 @@ pub fn writeCutNotice(writer: *Writer, id: []const u8) Writer.Error!void {
 pub fn writeProblem(writer: *Writer, file_name: []const u8, problem: file.Problem) Writer.Error!void {
     switch (problem.wrong) {
         .unknown_event => {
-            const event = switch (problem.place) {
-                .event => |event| event,
-                .hook => |hook| hook.event,
-            };
-            try writer.print("{s}: fx has no event \"{s}\". This hook does not run.", .{ file_name, event });
+            try writer.print("{s}: fx has no event \"{s}\". This hook does not run.", .{ file_name, eventOf(problem.place) });
+        },
+        .event_not_list => {
+            try writer.print("{s}: {s} must be a list. This hook does not run.", .{ file_name, eventOf(problem.place) });
         },
         else => {
             try writer.print("{s}: ", .{file_name});
@@ -114,6 +113,13 @@ pub fn writeProblem(writer: *Writer, file_name: []const u8, problem: file.Proble
     }
 }
 
+fn eventOf(place: file.Problem.Place) []const u8 {
+    return switch (place) {
+        .event => |event| event,
+        .hook => |hook| hook.event,
+    };
+}
+
 /// Writes the message for a file that is refused as a whole.
 pub fn writeRefusal(writer: *Writer, file_name: []const u8, refused: file.Refusal) Writer.Error!void {
     switch (refused) {
@@ -121,6 +127,9 @@ pub fn writeRefusal(writer: *Writer, file_name: []const u8, refused: file.Refusa
         .duplicate_key => |duplicate| try writer.print("fx cannot read {s}: line {d} has \"{s}\" twice.", .{ file_name, duplicate.line, duplicate.key }),
         .too_many_hooks => |count| try writer.print("fx cannot read {s}: it has {d} hooks, and the limit is {d}.", .{ file_name, count, limits.max_hooks_per_file }),
         .not_an_object => try writer.print("fx cannot read {s}: the file must hold a JSON object.", .{file_name}),
+        .no_hooks => try writer.print("fx cannot read {s}: it has no \"hooks\".", .{file_name}),
+        .hooks_not_object => try writer.print("fx cannot read {s}: its \"hooks\" is not an object.", .{file_name}),
+        .unknown_key => |key| try writer.print("fx cannot read {s}: it has an unknown key \"{s}\".", .{ file_name, key }),
         .is_folder => try writer.print("fx cannot read {s}: it is a folder.", .{file_name}),
         .too_large => try writer.print("fx cannot read {s}: it is larger than 1 MiB.", .{file_name}),
         .no_permission => try writer.print("fx cannot read {s}: fx has no permission to read it.", .{file_name}),
@@ -167,6 +176,12 @@ fn writeWrong(writer: *Writer, wrong: file.Problem.Wrong) Writer.Error!void {
         .bad_timeout => |value| try writer.print("has a \"timeout\" of {s}, but it must be from {d} to {d}", .{ value, limits.min_timeout_seconds, limits.max_timeout_seconds }),
         .invalid_value => |key| try writer.print("has invalid \"{s}\"", .{key}),
         .duplicate_id => |id| try writer.print("has the same id \"{s}\" twice", .{id}),
+        .event_not_list => try writer.writeAll("must be a list"),
+        .tool_name => |names| try writer.print("has the tool \"{s}\", but fx calls it \"{s}\"", .{ names.tool, names.right }),
+        .old_matcher_not_supported => |matcher| try writer.print(
+            "has a matcher \"{s}\" that fx cannot convert, so it is not in the new file",
+            .{matcher},
+        ),
     }
 }
 

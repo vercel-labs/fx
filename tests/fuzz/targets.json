@@ -1441,6 +1441,12 @@
       "iterations": 500000
     },
     {
+      "name": "hook_file_parse_v2",
+      "module": "fx",
+      "test": "a version 2 hook file parses into hooks, problems, old format, or a refusal for fuzzed bytes",
+      "iterations": 30000
+    },
+    {
       "name": "hook_matcher_compile",
       "module": "fx",
       "test": "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes",
