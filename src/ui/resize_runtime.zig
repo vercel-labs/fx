@@ -252,6 +252,7 @@ pub fn collectResizeFacts(
                 );
                 return;
             }
+            if (cursor_probe_allowed and !probe.canBegin()) return;
             try observeDirtyResize(
                 terminal,
                 shell,
@@ -2139,7 +2140,10 @@ test "resize with cursor probe disallowed or busy applies unavailable geometry w
     try std.testing.expect(!shell.render_requests.resize_dirty);
     try std.testing.expectEqual(ResizeObservationResult.unavailable, shell.pending_resize_observation.?.result);
 
-    // 3. Live resize while shared parser cannot begin (.discarding_late).
+    // 3. Live resize while shared parser cannot begin (.discarding_late):
+    // when cursor_probe_allowed == true, wait for the bounded late window (so
+    // stopped-terminal resize probes still emit cursor_measure_* once idle);
+    // when cursor_probe_allowed == false, apply immediately with zero probes.
     const now = io_mod.milliTimestamp();
     try probe.begin(.private, io_mod.addMillis(now, 100));
     _ = probe.expire(now);
@@ -2147,6 +2151,9 @@ test "resize with cursor probe disallowed or busy applies unavailable geometry w
     const fourth = makeResizeTestLayout(110, 32);
     interlock.noteResizeSignal();
     try collectResizeFacts(CountingResizeTerminal{ .layout = fourth, .requests = &requests }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try std.testing.expectEqual(@as(usize, 0), requests);
+    try std.testing.expect(shell.render_requests.resize_dirty);
+    try collectResizeFacts(CountingResizeTerminal{ .layout = fourth, .requests = &requests }, &shell, &metrics, &probe, &interlock, 4, 0, false);
     try std.testing.expectEqual(@as(usize, 0), requests);
     try std.testing.expectEqual(fourth, shell.layout);
     try std.testing.expect(!shell.render_requests.resize_dirty);
@@ -2289,19 +2296,19 @@ fn fuzzResizeProbeLifecycle(_: void, smith: *std.testing.Smith) !void {
                 if (!waiting) {
                     try std.testing.expect(!resizeObservationAwaiting(shell.pending_resize_observation));
                 }
-                if (!resizeObservationAwaiting(shell.pending_resize_observation) and !settledResetQueued(&shell)) {
+                if (!resizeObservationAwaiting(shell.pending_resize_observation) and !settledResetQueued(&shell) and !(allowed and !probe.canBegin())) {
                     try std.testing.expect(!shell.render_requests.resize_dirty);
                 }
             },
             else => unreachable,
         }
     }
-    // Final drain: close paste, expire waiting probes, commit reset, and confirm no stuck latch.
+    // Final drain: close paste, expire waiting/late probes, commit reset, and confirm no stuck latch.
     if (paste_active) {
         paste_active = false;
         resumeResizeCursorProbeAfterPaste(&probe, io_mod.milliTimestamp());
     }
-    if (probe.mode == .waiting or probe.mode == .waiting_for_paste_end) probe.cancel();
+    if (!probe.canBegin()) probe.cancel();
     for (0..4) |_| {
         try collectResizeFacts(terminal, &shell, &metrics, &probe, &interlock, 4, 0, !api_key_open);
         const commit = pendingFrameCommit(&shell, shell.render_requests.hasReason(.resize));
