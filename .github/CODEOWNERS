@@ -11,3 +11,10 @@
 # Review changes to gateway transport and request recovery policy.
 /src/gateway/ @fazxes
 /src/core/recovery/ @fazxes
+
+# Review changes to workflows, scripts, the version file, upgrade code, and the SDK.
+/.github/ @fazxes
+/scripts/ @fazxes
+/src/version.zig @fazxes
+/src/core/upgrade/ @fazxes
+/sdk/ @fazxes
