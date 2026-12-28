@@ -122,9 +122,14 @@ fn check_json_depth(text: []const u8) Error!void {
 /// server that quotes a key back must not put it there. A host-managed
 /// request holds no credential, and its body is masked all the same.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
-    defer secret_wipe.zeroAndFree(alloc, body);
     var slot: [1][]const u8 = undefined;
-    return redact_error_detail(alloc, body, secretList(&slot, credential));
+    return redactOwnedErrorBodyKeys(alloc, body, secretList(&slot, credential));
+}
+
+/// Like `redactOwnedErrorBody`, masking every secret in `secrets` together.
+pub noinline fn redactOwnedErrorBodyKeys(alloc: Allocator, body: []u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    defer secret_wipe.zeroAndFree(alloc, body);
+    return redact_error_detail(alloc, body, secrets);
 }
 
 /// Masks `credential` in the provider failure detail that `completion` owns,
@@ -133,9 +138,15 @@ pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u
 /// transcript, the trace, and `fx ask --json`. The unmasked detail goes back
 /// wiped, on failure too, which leaves the completion without one.
 pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelCompletion, credential: ?[]const u8) Allocator.Error!void {
+    var slot: [1][]const u8 = undefined;
+    return redactCompletionFailureDetailKeys(alloc, completion, secretList(&slot, credential));
+}
+
+/// Like `redactCompletionFailureDetail`, masking every secret in `secrets` together.
+pub noinline fn redactCompletionFailureDetailKeys(alloc: Allocator, completion: *types.ModelCompletion, secrets: []const []const u8) Allocator.Error!void {
     const detail = completion.provider_failure_detail orelse return;
     completion.provider_failure_detail = null;
-    completion.provider_failure_detail = try redactOwnedErrorBody(alloc, @constCast(detail), credential);
+    completion.provider_failure_detail = try redactOwnedErrorBodyKeys(alloc, @constCast(detail), secrets);
 }
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
@@ -354,6 +365,19 @@ pub fn secretList(slot: *[1][]const u8, key: ?[]const u8) []const []const u8 {
     return slot;
 }
 
+/// Up to two distinct non-empty secrets in `slots`, for masking both a current
+/// and prior credential after rotation.
+pub noinline fn secretPair(slots: *[2][]const u8, first: ?[]const u8, second: ?[]const u8) []const []const u8 {
+    var count: usize = 0;
+    for ([_]?[]const u8{ first, second }) |maybe| {
+        const key = maybe orelse continue;
+        if (key.len == 0 or (count == 1 and std.mem.eql(u8, slots[0], key))) continue;
+        slots[count] = key;
+        count += 1;
+    }
+    return slots[0..count];
+}
+
 test "a copy for a cut masks a secret the cut splits, and leaves text without one as it is" {
     const alloc = std.testing.allocator;
     const filler: [20]u8 = @splat('x');
@@ -569,6 +593,56 @@ test "chat completions error masking releases partial allocations" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
+}
+
+test "secretPair and key-slice redaction mask distinct, overlapping, and JWT secrets" {
+    const alloc = std.testing.allocator;
+    var slots: [2][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), secretPair(&slots, null, null).len);
+    try std.testing.expectEqual(@as(usize, 0), secretPair(&slots, null, "").len);
+    try std.testing.expectEqual(@as(usize, 0), secretPair(&slots, "", null).len);
+    try std.testing.expectEqual(@as(usize, 1), secretPair(&slots, "only", null).len);
+    try std.testing.expectEqualStrings("only", secretPair(&slots, null, "only")[0]);
+    try std.testing.expectEqual(@as(usize, 1), secretPair(&slots, "same", "same").len);
+
+    const pair = secretPair(&slots, "opaque_curr_02", "opaque_prior_01");
+    try std.testing.expectEqual(@as(usize, 2), pair.len);
+    const plain = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, "old=opaque_prior_01 new=opaque_curr_02"), pair);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("old=*************** new=**************", plain);
+
+    const json_body = "{\"error\":{\"message\":\"old=opaque_prior_01 new=opaque_curr_02 jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sigCanary99.\"}}";
+    const json_masked = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, json_body), pair);
+    defer alloc.free(json_masked);
+    try std.testing.expectEqualStrings("{\"error\":{\"message\":\"old=*************** new=************** jwt [redacted].\"}}", json_masked);
+
+    const no_keys = secretPair(&slots, null, null);
+    const jwt_only = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, "bad jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sig keep app.v1.release"), no_keys);
+    defer alloc.free(jwt_only);
+    try std.testing.expectEqualStrings("bad jwt [redacted] keep app.v1.release", jwt_only);
+
+    for ([_][2][]const u8{
+        .{ "opaq_l_shared", "shared_opaq_r" },
+        .{ "shared_opaq_r", "opaq_l_shared" },
+    }) |ordered| {
+        const overlap_pair = secretPair(&slots, ordered[0], ordered[1]);
+        const overlap_plain = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, "pair=opaq_l_shared_opaq_r"), overlap_pair);
+        defer alloc.free(overlap_plain);
+        try std.testing.expectEqualStrings("pair=********************", overlap_plain);
+        try std.testing.expect(std.mem.find(u8, overlap_plain, "opaq_l_") == null);
+        try std.testing.expect(std.mem.find(u8, overlap_plain, "_opaq_r") == null);
+
+        var completion: types.ModelCompletion = .{
+            .provider_failure_detail = try alloc.dupe(u8, "{\"error\":{\"message\":\"pair=opaq_l_shared_opaq_r\"}}"),
+        };
+        defer if (completion.provider_failure_detail) |detail| alloc.free(detail);
+        try redactCompletionFailureDetailKeys(alloc, &completion, overlap_pair);
+        try std.testing.expectEqualStrings("{\"error\":{\"message\":\"pair=********************\"}}", completion.provider_failure_detail.?);
+    }
+
+    var empty_completion: types.ModelCompletion = .{};
+    try redactCompletionFailureDetailKeys(alloc, &empty_completion, pair);
+    try std.testing.expect(empty_completion.provider_failure_detail == null);
 }
 
 fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
@@ -3432,6 +3506,81 @@ test "chat completions streams give the same result however they are cut into ev
     try std.testing.fuzz({}, fuzzChunkedStream, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").chat_completions_stream.*),
     });
+}
+
+const error_text_light_redaction_buffer_bytes = 256;
+
+fn fuzzErrorTextLightRedaction(_: void, smith: *std.testing.Smith) anyerror!void {
+    const prior_key = "opaque_prior_fuzz_01";
+    const current_key = "opaque_curr_fuzz_02";
+    const overlap_left = "opaq_l_shared00";
+    const overlap_right = "shared00_opaq_r";
+    var slots: [2][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), secretPair(&slots, current_key, prior_key).len);
+    const secrets = [_][]const u8{ prior_key, current_key, overlap_left, overlap_right };
+    const canaries = [_][]const u8{
+        prior_key,
+        current_key,
+        "opaq_l_",
+        "_opaq_r",
+        "sigFuzzJwtCanary99",
+    };
+    var buf: [error_text_light_redaction_buffer_bytes]u8 = undefined;
+    const recipe = buf[0..@intCast(smith.slice(&buf))];
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    const envelope: u8 = if (recipe.len > 0) recipe[0] % 4 else 0;
+    const fragments = [_][]const u8{
+        prior_key,
+        current_key,
+        "opaq_l_shared00_opaq_r",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sigFuzzJwtCanary99",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sigFuzzJwtCanary99.",
+        "app.v1.release",
+        "eyJnotbase64!.a.b",
+        "eyJhbGciOiJSUzI1NiJ9.notjson.c2ln",
+        "ok",
+        "status=400",
+    };
+    switch (envelope) {
+        0 => try w.writeAll("{\"error\":{\"message\":\""),
+        1 => try w.writeAll("{\"detail\":\""),
+        3 => try w.writeAll("{\"error\":{\"message\":\""),
+        else => {},
+    }
+    const items = if (recipe.len > 1) recipe[1..] else &[_]u8{};
+    for (items, 0..) |b, idx| {
+        if (idx != 0) try w.writeAll(if ((b & 0x80) != 0) ", " else " ");
+        try w.writeAll(fragments[b % fragments.len]);
+    }
+    switch (envelope) {
+        0 => try w.writeAll("\"}}"),
+        1 => try w.writeAll("\",\"k\":\"v\"}"),
+        else => {},
+    }
+    const redacted = try redact_error_detail(std.testing.allocator, out.written(), &secrets);
+    defer std.testing.allocator.free(redacted);
+    for (canaries) |canary| try std.testing.expect(std.mem.find(u8, redacted, canary) == null);
+    if (envelope == 0 or envelope == 1) {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, redacted, .{});
+        parsed.deinit();
+    }
+}
+
+test "error text light redaction never panics, leaks, or leaves canary secrets on fuzzed bodies" {
+    try std.testing.fuzz({}, fuzzErrorTextLightRedaction, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x00\x00\x01\x03\x05\x06",
+            "\x01\x02\x04\x07\x05",
+            "\x02\x00\x01\x02\x03\x84",
+            "\x03\x00\x02\x03",
+        }) ++ @import("fuzz_corpus").error_text_light_redaction.*),
+    });
+}
+
+test "every saved input of the error_text_light_redaction fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").error_text_light_redaction, error_text_light_redaction_buffer_bytes);
 }
 
 test "chat completions streams that end after the finished choice keep every finish rule" {

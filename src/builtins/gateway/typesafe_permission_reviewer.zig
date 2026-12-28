@@ -55,6 +55,7 @@ const caution_criterion =
 
 const Config = struct {
     api_key: []const u8,
+    prior_api_key: ?[]const u8 = null,
     endpoint: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     /// True when the request goes to the gateway evaluation-model endpoint
@@ -152,6 +153,7 @@ pub fn review(
     }
     var config = Config{
         .api_key = route.api_key,
+        .prior_api_key = if (input.credential_source == .host_managed) null else input.prior_credential,
         .endpoint = route.endpoint,
         .cancel_flag = input.cancel_flag,
         .via_gateway = route.via_gateway,
@@ -494,7 +496,7 @@ fn sendReview(
         // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone
         // and authenticates with static TYPESAFE_API_KEY, never the session's refreshable login.
         if (config.via_gateway)
-            failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key)
+            failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key, config.prior_api_key)
         else
             failure.authentication_rejected = false;
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });
@@ -1202,4 +1204,60 @@ test "gateway transport posts to the evaluation-model endpoint with protocol hea
     try std.testing.expect(std.mem.find(u8, head, "ai-gateway-protocol-version: 0.0.1") != null);
     try std.testing.expect(std.mem.find(u8, head, "ai-language-model-id: typesafe-ai/jev") != null);
     try std.testing.expect(std.mem.find(u8, head, "x-vercel-ai-gateway-team: test-team") != null);
+}
+
+test "gateway Jev review forwards prior_credential into refusal redaction unless host-managed" {
+    io_mod.resetEnvironForTest();
+    const alloc = std.testing.allocator;
+    const pending = types.ChatMessage{
+        .role = .assistant,
+        .tool_calls = &.{.{
+            .id = "call_1",
+            .name = "glob_files",
+            .arguments_json = "{\"pattern\":\"*\"}",
+        }},
+    };
+    for ([_]struct { source: types.CredentialSource, masked: bool }{
+        .{ .source = .ai_gateway_api_key, .masked = true },
+        .{ .source = .fx_login, .masked = true },
+        .{ .source = .host_managed, .masked = false },
+    }) |case| {
+        var server = try FakeJevServer.initWithPath(.echoing_unauthorized, gateway_chat_suffix);
+        defer server.deinit();
+        try server.start();
+        var log: permission_auto_classifier.AttemptLog = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        var outcome = try review(null, alloc, .{
+            .credential = "curr-opaq-222",
+            .prior_credential = "SECRET_MARK",
+            .credential_source = case.source,
+            .endpoint = server.url,
+            .cancel_flag = &cancel,
+        }, .{
+            .review_turn = .{
+                .model = "openai/gpt-5",
+                .pending_assistant = pending,
+                .target_call_id = "call_1",
+                .origin = .root,
+                .trusted_root_context = "User asked to inspect the repository.",
+            },
+            .targets = &.{},
+            .action = .{ .tool = .{
+                .tool_name = "glob_files",
+                .arguments_json = "{\"pattern\":\"*\"}",
+            } },
+            .attempt_log = &log,
+        });
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .transport_permanent }, outcome);
+        const attempt = log.last().?;
+        try std.testing.expectEqual(@as(u16, 401), attempt.http_status);
+        const reason = attempt.gateway_reason.text();
+        if (case.masked) {
+            try std.testing.expect(std.mem.startsWith(u8, reason, "refused *********** x"));
+            try std.testing.expect(std.mem.find(u8, reason, "SECRET_MARK") == null);
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, reason, "refused SECRET_MARK x"));
+        }
+    }
 }

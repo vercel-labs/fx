@@ -17178,6 +17178,8 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
                 .relaxed_repetition_limit = repetition_retry.relaxed,
             };
+            var prior_api_key: ?[]u8 = null;
+            defer if (prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
             send: while (true) {
                 request_recovery.beginSend();
                 // Each send's trace record names its try, so a trace links a
@@ -17531,6 +17533,9 @@ fn processQueuedPromptLoop(
                     .already_replayed = auth_retry_used,
                 });
                 if (auth_replay == .refresh_and_replay) {
+                    // `auth_retry_used` allows at most one refresh replay per `send:` loop.
+                    if (!renews_on_replay and job.credential_source != .host_managed and active_api_key.len > 0)
+                        prior_api_key = try std.heap.c_allocator.dupe(u8, active_api_key);
                     const renewed = renews_on_replay or try renewRejectedCredentialForJob(
                         deps,
                         std.heap.c_allocator,
@@ -17551,6 +17556,7 @@ fn processQueuedPromptLoop(
                             },
                             .host_managed => {},
                         }
+                        model_request.prior_api_key = if (prior_api_key) |key| if (!std.mem.eql(u8, key, active_api_key)) key else null else null;
                         stream_result.deinit(arena);
                         stream_result_set = false;
                         const gate = gateway_delivery.gate;

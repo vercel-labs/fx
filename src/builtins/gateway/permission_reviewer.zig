@@ -39,6 +39,7 @@ var default_stream_ctx: ReviewerStreamContext = .{};
 
 const GatewayConfig = struct {
     api_key: ?[]const u8,
+    prior_api_key: ?[]const u8 = null,
     credential_source: ?types.CredentialSource = null,
     team: ?[]const u8 = null,
     chat_url: []const u8,
@@ -89,6 +90,7 @@ fn reviewGatewayWithStream(
     }
     return reviewGatewayConfig(.{
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
+        .prior_api_key = if (input.credential_source == .host_managed) null else input.prior_credential,
         .credential_source = input.credential_source,
         .team = input.tenant,
         .chat_url = input.endpoint,
@@ -222,7 +224,7 @@ fn sendGatewayReview(
     }
     if (stream.status != .ok) {
         var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
-        failure.gateway_reason = try refusal_reason.of(alloc, stream.status, stream.err_body, config.api_key);
+        failure.gateway_reason = try refusal_reason.of(alloc, stream.status, stream.err_body, config.api_key, config.prior_api_key);
         debug_trace.logf(
             "permission",
             "event=auto_review_transport result=failed kind={s} http_status={d}",
@@ -950,4 +952,61 @@ test "gateway reviewer reuses one TCP connection across sequential reviews on si
     thread.join();
     thread_joined = true;
     if (server.failure) |err| return err;
+}
+
+test "gateway reviewer forwards prior_credential into refusal redaction unless host-managed" {
+    const alloc = std.testing.allocator;
+    const Stream = struct {
+        calls: usize = 0,
+
+        fn execute(
+            raw_ctx: *anyopaque,
+            stream_alloc: Allocator,
+            _: []const u8,
+            _: ?[]const u8,
+            _: []const u8,
+            _: usize,
+            _: []const u8,
+            _: []const u8,
+            _: std.Io.Clock.Timestamp,
+            _: *gateway_client.DeliveryCertainty,
+            _: *std.atomic.Value(bool),
+        ) anyerror!gateway_client.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            self.calls += 1;
+            return .{
+                .status = .payment_required,
+                .err_body = try stream_alloc.dupe(u8, "{\"error\":{\"message\":\"refused prior-opaq-111 and curr-opaq-222\"}}"),
+            };
+        }
+    };
+    for ([_]struct { source: types.CredentialSource, masked: bool }{
+        .{ .source = .ai_gateway_api_key, .masked = true },
+        .{ .source = .fx_login, .masked = true },
+        .{ .source = .host_managed, .masked = false },
+    }) |case| {
+        var stream: Stream = .{};
+        var log: permission_auto_classifier.AttemptLog = .{};
+        var request = testRequest();
+        request.attempt_log = &log;
+        var outcome = try reviewGatewayWithStream(alloc, .{
+            .credential = "curr-opaq-222",
+            .prior_credential = "prior-opaq-111",
+            .credential_source = case.source,
+            .endpoint = "https://example.test/chat",
+            .reviewer_model = reviewer_model,
+        }, request, @ptrCast(&stream), Stream.execute);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .transport_permanent }, outcome);
+        try std.testing.expectEqual(@as(usize, 1), stream.calls);
+        const reason = log.last().?.gateway_reason.text();
+        try std.testing.expect(std.mem.find(u8, reason, "refused ") != null);
+        if (case.masked) {
+            try std.testing.expect(std.mem.find(u8, reason, "prior-opaq-111") == null);
+            try std.testing.expect(std.mem.find(u8, reason, "curr-opaq-222") == null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, reason, "prior-opaq-111") != null);
+            try std.testing.expect(std.mem.find(u8, reason, "curr-opaq-222") != null);
+        }
+    }
 }

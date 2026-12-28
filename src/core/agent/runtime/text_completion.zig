@@ -67,6 +67,8 @@ pub const Request = struct {
     /// `window_unknown`, a refusal that names no cause of a larger request
     /// counts as too long (`agent_stream_provider.refusedForLength`).
     last_taken_bytes: ?usize = null,
+    /// Prior credential retained across a 401 retry so echoed errors still mask it.
+    prior_api_key: ?[]const u8 = null,
 };
 
 /// The bytes of text `request` sends. Its serialized body is larger, so a
@@ -157,6 +159,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             .purpose = request.purpose,
             .starts_user_turn = request.starts_user_turn,
             .credential = request.credential,
+            .prior_api_key = request.prior_api_key,
             .session_id = request.session_id,
             .agent_trace = request.agent_trace,
             .model = request.model,
@@ -225,7 +228,10 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             // finds only whole; the preview's cut could also drop its `...`.
             var mask_arena = std.heap.ArenaAllocator.init(alloc);
             defer mask_arena.deinit();
-            const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), detail);
+            const masked = if (request.prior_api_key) |prior|
+                try runtime_gateway_step.maskedErrorDetail(mask_arena.allocator(), detail, prior)
+            else
+                try text_utils.maskSecretsCutShort(mask_arena.allocator(), detail);
             var detail_buf: [512]u8 = undefined;
             const safe_detail = debug_trace.preview(debug_trace.terminalPreview(&detail_buf, masked), 240);
             var outcome = try failed(alloc, .provider, "kind={s} detail={s}", .{ @tagName(failure.kind), safe_detail });
@@ -467,6 +473,7 @@ pub const CompactorCaller = struct {
     /// renewed, in `std.heap.c_allocator`, and how it was renewed. `deinit`
     /// frees it unless `takeRenewed` took it.
     renewed: ?Renewed = null,
+    prior_api_key: ?[]u8 = null,
     renewal_tried: bool = false,
 
     pub const Renewed = struct {
@@ -486,7 +493,9 @@ pub const CompactorCaller = struct {
 
     pub fn deinit(self: *CompactorCaller) void {
         if (self.renewed) |renewed| credential_renewal.free(std.heap.c_allocator, renewed.credential);
+        if (self.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
         self.renewed = null;
+        self.prior_api_key = null;
     }
 
     /// The renewed credential, now the caller's, in `std.heap.c_allocator`:
@@ -633,6 +642,7 @@ pub const CompactorCaller = struct {
                     .account_id = self.account_id,
                     .tenant_context = self.gateway_team,
                 } },
+                .prior_api_key = self.prior_api_key,
                 .session_id = self.session_id,
                 .agent_trace = self.agent_trace,
                 .model = self.model,
@@ -759,6 +769,7 @@ pub const CompactorCaller = struct {
             .model_calls = self.model_calls,
             .window_unknown = self.capabilities_fn(self.capabilities_context, call.model).context_window == null,
             .last_taken_bytes = if (own) self.last_taken_bytes else null,
+            .prior_api_key = self.prior_api_key,
         });
     }
 
@@ -789,6 +800,11 @@ pub const CompactorCaller = struct {
         // A team the host now sends with the login, such as one the user
         // picked, goes with the next send too.
         if (newest.gateway_team) |team| self.gateway_team = team;
+        if (rejected.len > 0 and !std.mem.eql(u8, rejected, newest.token)) {
+            if (self.prior_api_key) |old| secret.zeroAndFree(alloc, old);
+            self.prior_api_key = null;
+            self.prior_api_key = try alloc.dupe(u8, rejected);
+        }
         return renewal.resend;
     }
 
@@ -2177,5 +2193,197 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
                 try testing.expectEqual(session_usage.Price{ .reported = .{ .unit = .usd, .value = debit } }, reply.source.?.price);
             }
         }
+    }
+}
+
+test "CompactorCaller retains, forwards, masks, and clears prior_api_key across 401 renewal" {
+    const testing = std.testing;
+    const support = @import("tests/support.zig");
+    const Fake = struct {
+        sends: usize = 0,
+        keys: [2][32]u8 = undefined,
+        key_lens: [2]usize = .{ 0, 0 },
+        priors: [2][32]u8 = undefined,
+        prior_lens: [2]usize = .{ 0, 0 },
+        has_prior: [2]bool = .{ false, false },
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            const idx = self.sends;
+            const key = request.credential.secret().?;
+            if (idx < self.keys.len) {
+                @memcpy(self.keys[idx][0..key.len], key);
+                self.key_lens[idx] = key.len;
+                if (request.prior_api_key) |prior| {
+                    @memcpy(self.priors[idx][0..prior.len], prior);
+                    self.prior_lens[idx] = prior.len;
+                    self.has_prior[idx] = true;
+                }
+            }
+            self.sends += 1;
+            if (idx == 0) return .{ .failed = .{
+                .kind = .unauthorized,
+                .http_status = .unauthorized,
+                .detail = try alloc.dupe(u8, "{\"error\":\"expired\"}"),
+                .ownership = .owned,
+            } };
+            return .{ .failed = .{
+                .kind = .server_error,
+                .detail = try alloc.dupe(u8, "rejected opaq-prior-key-111 during retry"),
+                .ownership = .owned,
+            } };
+        }
+
+        fn keyAt(self: *const @This(), idx: usize) []const u8 {
+            return self.keys[idx][0..self.key_lens[idx]];
+        }
+
+        fn priorAt(self: *const @This(), idx: usize) ?[]const u8 {
+            return if (self.has_prior[idx]) self.priors[idx][0..self.prior_lens[idx]] else null;
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .anthropic;
+        }
+
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // Summary send (`send` -> `sendAndRead`).
+    {
+        var fake: Fake = .{};
+        var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{ "opaq-fresh-key-222", "opaq-third-key-333" };
+        const deps = hooks.deps();
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "opaq-prior-key-111",
+            .credential_source = .fx_login,
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .renewal_deps = &deps,
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const call: compactor.Call = .{
+            .model = "m",
+            .reasoning = types.ReasoningEffort.literal("none"),
+            .system = "s",
+            .user = "u",
+            .max_bytes = 1024,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        };
+        const reply = try caller.vtable.send(caller.context, testing.allocator, call);
+        switch (reply) {
+            .failed => |failure| {
+                defer testing.allocator.free(failure.detail);
+                try testing.expectEqual(compactor.FailureReason.provider, failure.reason);
+                try testing.expect(std.mem.find(u8, failure.detail, "opaq-prior-key-111") == null);
+                try testing.expect(std.mem.find(u8, failure.detail, "rejected ") != null);
+                try testing.expect(std.mem.find(u8, failure.detail, "during retry") != null);
+            },
+            .text => |text| {
+                testing.allocator.free(text);
+                return error.TestUnexpectedResult;
+            },
+        }
+        try testing.expectEqual(@as(usize, 2), fake.sends);
+        try testing.expectEqualStrings("opaq-prior-key-111", fake.keyAt(0));
+        try testing.expect(fake.priorAt(0) == null);
+        try testing.expectEqualStrings("opaq-fresh-key-222", fake.keyAt(1));
+        try testing.expectEqualStrings("opaq-prior-key-111", fake.priorAt(1).?);
+        try testing.expectEqualStrings("opaq-fresh-key-222", summary_model.api_key);
+        try testing.expectEqualStrings("opaq-prior-key-111", summary_model.prior_api_key.?);
+
+        // Resetting `renewal_tried` replaces `prior_api_key` cleanly.
+        const first_renewed = summary_model.takeRenewed().?;
+        defer credential_renewal.free(std.heap.c_allocator, first_renewed.credential);
+        summary_model.renewal_tried = false;
+        try testing.expect(try summary_model.renewCredential(.{}, false));
+        try testing.expectEqualStrings("opaq-third-key-333", summary_model.api_key);
+        try testing.expectEqualStrings("opaq-fresh-key-222", summary_model.prior_api_key.?);
+
+        summary_model.deinit();
+        try testing.expect(summary_model.prior_api_key == null);
+        try testing.expect(summary_model.renewed == null);
+    }
+
+    // Provider compaction (`compactWithProvider` -> `sendProviderCompaction`).
+    {
+        const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
+        const history = [_]types.ChatMessage{ .{ .role = .user, .content = "fix the build" }, .{ .role = .assistant, .content = "Fixed." } };
+        var fake: Fake = .{};
+        var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{"opaq-fresh-key-222"};
+        const deps = hooks.deps();
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{
+                .context = &fake,
+                .stream_fn = Fake.stream,
+                .provider_compaction_fn = Fake.providerCompaction,
+                .holds_compaction_block_fn = Fake.holdsBlock,
+            },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "opaq-prior-key-111",
+            .credential_source = .fx_login,
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .renewal_deps = &deps,
+            .conversation = .{
+                .model = "m",
+                .instructions = &instructions,
+                .messages = &history,
+                .tools = .{ .advertised_names = &.{"shell"} },
+                .tool_choice = .auto,
+                .provider_options = .{},
+            },
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{
+            .older = null,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        });
+        switch (reply) {
+            .failed => |failure| {
+                defer testing.allocator.free(failure.detail);
+                try testing.expectEqual(compactor.FailureReason.provider, failure.reason);
+                try testing.expect(std.mem.find(u8, failure.detail, "opaq-prior-key-111") == null);
+            },
+            .block => |block| {
+                testing.allocator.free(block.provider);
+                testing.allocator.free(block.text);
+                testing.allocator.free(block.parts_json);
+                return error.TestUnexpectedResult;
+            },
+        }
+        try testing.expectEqual(@as(usize, 2), fake.sends);
+        try testing.expectEqualStrings("opaq-prior-key-111", fake.keyAt(0));
+        try testing.expect(fake.priorAt(0) == null);
+        try testing.expectEqualStrings("opaq-fresh-key-222", fake.keyAt(1));
+        try testing.expectEqualStrings("opaq-prior-key-111", fake.priorAt(1).?);
+        try testing.expectEqualStrings("opaq-fresh-key-222", summary_model.api_key);
+        try testing.expectEqualStrings("opaq-prior-key-111", summary_model.prior_api_key.?);
+
+        summary_model.deinit();
+        try testing.expect(summary_model.prior_api_key == null);
+        try testing.expect(summary_model.renewed == null);
     }
 }

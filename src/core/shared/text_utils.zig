@@ -4470,10 +4470,11 @@ const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "gh
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
 /// What `matchesInlineKey` tries at a byte, by that byte: the shapes that
-/// start with it, and whether a GitHub token can.
+/// start with it, and whether a GitHub token or JWT can.
 const InlineKeyStarts = struct {
     shapes: []const TokenShape = &.{},
     github: bool = false,
+    jwt: bool = false,
 };
 
 /// The one first-byte table of `matchesInlineKey`. Masking asks it at every
@@ -4484,12 +4485,13 @@ const inline_key_first_bytes: [256]InlineKeyStarts = blk: {
     var table: [256]InlineKeyStarts = @splat(.{});
     for (shapes) |shape| table[shape.prefix[0]].shapes = table[shape.prefix[0]].shapes ++ [_]TokenShape{shape};
     for (github_token_prefixes) |prefix| table[prefix[0]].github = true;
+    table['e'].jwt = true;
     break :blk table;
 };
 
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
     const starts = inline_key_first_bytes[text[start]];
-    if (starts.shapes.len == 0 and !starts.github) return null;
+    if (starts.shapes.len == 0 and !starts.github and !starts.jwt) return null;
     if (!startsToken(text, start)) return null;
     for (starts.shapes) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
@@ -4497,7 +4499,27 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
         }
     }
     if (starts.github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
+    if (starts.jwt) if (matchesJwt(text, start)) |span| return throughAssignment(text, span);
     return null;
+}
+
+/// Standalone three-segment JWT (`eyJ<b64>.eyJ<b64>.<sig>`). Rejects a fourth
+/// `.`-joined base64url segment and leaves a trailing sentence period alone.
+fn matchesJwt(text: []const u8, start: usize) ?SecretSpan {
+    var pos = start;
+    for (0..2) |_| {
+        if (!std.mem.startsWith(u8, text[pos..], "eyJ")) return null;
+        const seg_start = pos;
+        pos += 3;
+        while (pos < text.len and isTokenBodyChar(.random, text[pos])) : (pos += 1) {}
+        if (pos - seg_start < 4 or pos >= text.len or text[pos] != '.') return null;
+        pos += 1;
+    }
+    const sig_start = pos;
+    while (pos < text.len and isTokenBodyChar(.random, text[pos])) : (pos += 1) {}
+    if (pos - sig_start < 3) return null;
+    if (pos + 1 < text.len and text[pos] == '.' and isTokenBodyChar(.random, text[pos + 1])) return null;
+    return .{ .prefix_end = start, .value_len = pos - start, .kind = "jwt" };
 }
 
 /// `token`, run on to the end of a sensitive assignment's value when the
@@ -6602,6 +6624,39 @@ test "maskSecrets masks Vercel and Google tokens in their real formats, and keep
     for (cases) |case| {
         try std.testing.expectEqualStrings(case.masked, try maskSecrets(arena_state.allocator(), case.input));
         try std.testing.expect(hasSecretToken(case.input));
+    }
+}
+
+test "maskSecrets masks strict three-segment JWTs while keeping other dotted strings" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.c2lnbmF0dXJl",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.sig",
+        "eyJa.eyJb.c_d-1",
+    }) |token| {
+        try std.testing.expectEqualStrings("bad jwt [redacted].", try maskSecrets(arena, try arena.print("bad jwt {s}.", .{token})));
+        try std.testing.expectEqualStrings("rejected [redacted]. Next", try maskSecrets(arena, try arena.print("rejected {s}. Next", .{token})));
+        try std.testing.expectEqualStrings("([redacted])", try maskSecrets(arena, try arena.print("({s})", .{token})));
+        try std.testing.expectEqualStrings("[redacted]...", try maskSecrets(arena, try arena.print("{s}...", .{token})));
+        try std.testing.expect(hasSecretToken(token));
+    }
+    for ([_][]const u8{
+        "app.v1.release",
+        "eyJnotbase64!.a.b",
+        "foo.bar.baz",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.c2ln.extra",
+        "eyJhbGciOiJSUzI1NiJ9.notjson.c2ln",
+        "eyJ.eyJ.c2ln",
+        "eyJa.eyJb.ab",
+        "prefix_eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+        "foo.eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+        "x-eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+    }) |kept| {
+        try std.testing.expectEqualStrings(kept, try maskSecrets(arena, kept));
+        try std.testing.expect(!hasSecretToken(kept));
     }
 }
 

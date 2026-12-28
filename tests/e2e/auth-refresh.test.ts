@@ -4,15 +4,17 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -4127,6 +4129,404 @@ describe("OAuth sign-in URL safety", () => {
           expect(output, diag).not.toContain(value.slice(0, 80));
         }
         expect(servers.hits().forbiddenHits, diag).toBe(0);
+      } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 60_000);
+});
+
+describe("provider error masking for rotated keys and standalone JWTs", () => {
+  type RotationMode = "bearer_file" | "key_file" | "fx_login" | "single";
+  type CliMode = "json" | "plain";
+  type EnvelopeMode = "json" | "json_detail" | "plain";
+  type AskResult = Awaited<ReturnType<typeof runFx>>;
+
+  const KEY_FILE = "gateway-token.key";
+  const PRIOR_KEY = "opaque_prior_key_01";
+  const CURRENT_KEY = "opaque_curr_key_02";
+  const PRIOR_MASK = "*".repeat(PRIOR_KEY.length);
+  const CURRENT_MASK = "*".repeat(CURRENT_KEY.length);
+  const JWT_HEADER = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9";
+  const JWT_PAYLOAD = "eyJzdWIiOiJ1c2VyXzEyMyJ9";
+  const JWT_SIGNATURE = "sigCanaryJwtPart998877";
+  const JWT_CANARY = `${JWT_HEADER}.${JWT_PAYLOAD}.${JWT_SIGNATURE}`;
+  const BENIGN_DOTTED = "app.v1.release";
+  const BENIGN_NON_BASE64 = "eyJnotbase64!.a.b";
+  // debug_trace matches comma-separated scope names literally (no wildcard).
+  const TRACE_SCOPES = "gateway,auth,session";
+
+  function isolatedPrivateHome(): { home: string; fxHome: string; tracePath: string } {
+    const home = createIsolatedTestHome();
+    chmodSync(home, 0o700);
+    const fxHome = join(home, ".fx");
+    mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+    chmodSync(fxHome, 0o700);
+    afterTest.push(() => cleanupIsolatedTestHome(home));
+    return { home, fxHome, tracePath: join(home, "trace.log") };
+  }
+
+  function writePrivateFile(path: string, content: string): void {
+    const staged = `${path}.tmp`;
+    writeFileSync(staged, content, { mode: 0o600 });
+    chmodSync(staged, 0o600);
+    renameSync(staged, path);
+    chmodSync(path, 0o600);
+  }
+
+  function walkRegularFiles(dir: string): string[] {
+    if (!existsSync(dir)) return [];
+    const found: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) found.push(...walkRegularFiles(full));
+      else if (entry.isFile()) found.push(full);
+    }
+    return found.sort();
+  }
+
+  function buildAskEnv(
+    home: string,
+    fxHome: string,
+    tracePath: string,
+    extra: Record<string, string | undefined> = {},
+  ): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      FX_HOME: fxHome,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      VERCEL_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: undefined,
+      FX_GATEWAY_CHAT_URL: undefined,
+      FX_TEST_OAUTH_ISSUER_URL: undefined,
+      FX_MODEL: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_HERDR: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_SOUND: "0",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: TRACE_SCOPES,
+      HTTP_PROXY: undefined,
+      HTTPS_PROXY: undefined,
+      ALL_PROXY: undefined,
+      http_proxy: undefined,
+      https_proxy: undefined,
+      all_proxy: undefined,
+      ...extra,
+    };
+  }
+
+  function configureAuth(
+    mode: RotationMode,
+    home: string,
+    fxHome: string,
+    gatewayBaseUrl: string,
+    issuerUrl: string,
+    initialKey: string,
+  ): { keyPath: string; envExtra: Record<string, string | undefined> } {
+    const keyPath = join(fxHome, KEY_FILE);
+    if (mode === "fx_login") {
+      writeSharedFxLogin(home, issuerUrl, initialKey);
+      return {
+        keyPath,
+        envExtra: {
+          FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+          FX_GATEWAY_BASE_URL: gatewayBaseUrl,
+          FX_GATEWAY_CHAT_URL: `${gatewayBaseUrl}/v4/ai/language-model`,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+        },
+      };
+    }
+    writePrivateFile(keyPath, `${initialKey}\n`);
+    const gatewayEndpoint = mode === "key_file"
+      ? { base_url: gatewayBaseUrl, key_file: KEY_FILE }
+      : { base_url: gatewayBaseUrl, auth: { type: "bearer", file: KEY_FILE } };
+    writePrivateFile(
+      join(fxHome, "settings.json"),
+      JSON.stringify({ gateway_endpoint: gatewayEndpoint, models: { gateway: FAKE_GATEWAY_MODEL } }) + "\n",
+    );
+    return { keyPath, envExtra: {} };
+  }
+
+  function errorResponse(envelope: EnvelopeMode, status: 400 | 403, message: string, detail = ""): Response {
+    if (envelope === "plain") {
+      return new Response(message, { status, headers: { "content-type": "text/plain" } });
+    }
+    if (envelope === "json_detail") {
+      return Response.json({ error: { message, detail } }, { status });
+    }
+    return Response.json({ error: { message } }, { status });
+  }
+
+  function expectAllSinksClean(
+    label: string,
+    cliMode: CliMode,
+    result: AskResult,
+    fxHome: string,
+    tracePath: string,
+    canaries: readonly string[],
+  ): { shownText: string; logText: string; traceText: string } {
+    const baseDiag = `${label}: code=${result.code} signal=${result.signal} timedOut=${result.timedOut} trace=${tracePath}\nstdout=${JSON.stringify(result.stdout.slice(0, 600))}\nstderr=${JSON.stringify(result.stderr.slice(0, 600))}`;
+    expect(result.timedOut, baseDiag).toBe(false);
+    expect(result.signal, baseDiag).toBeNull();
+    expect(result.code, baseDiag).not.toBe(0);
+    expect(result.stderr, baseDiag).not.toContain("panic:");
+    expect(result.stderr, baseDiag).not.toContain("reached unreachable");
+
+    let shownText = result.stderr;
+    if (cliMode === "json") {
+      expect(result.stdout.trim().length, baseDiag).toBeGreaterThan(0);
+      const parsed = JSON.parse(result.stdout) as { output?: unknown };
+      shownText = typeof parsed.output === "string" ? parsed.output : "";
+    }
+
+    for (const canary of canaries) {
+      expect(result.stdout, `${baseDiag}\nleaked in stdout`).not.toContain(canary);
+      expect(result.stderr, `${baseDiag}\nleaked in stderr`).not.toContain(canary);
+    }
+
+    const sessionsDir = join(fxHome, "sessions", "v2");
+    const savedFiles = walkRegularFiles(sessionsDir);
+    const logFiles = savedFiles.filter((file) => basename(file) === "log.jsonl");
+    expect(savedFiles.length, `${baseDiag}\nno saved session files under ${sessionsDir}`).toBeGreaterThan(0);
+    expect(logFiles.length, `${baseDiag}\nno log.jsonl under ${sessionsDir}`).toBeGreaterThan(0);
+
+    const logChunks: string[] = [];
+    for (const file of savedFiles) {
+      const content = readFileSync(file, "utf8");
+      if (basename(file) === "log.jsonl") logChunks.push(content);
+      for (const canary of canaries) {
+        expect(content, `${baseDiag}\nleaked in saved file ${file}`).not.toContain(canary);
+      }
+    }
+    const logText = logChunks.join("\n");
+    expect(logText.length, `${baseDiag}\nempty saved log.jsonl`).toBeGreaterThan(0);
+
+    expect(existsSync(tracePath), `${baseDiag}\ntrace log missing`).toBe(true);
+    const traceText = readFileSync(tracePath, "utf8");
+    expect(traceText.length, `${baseDiag}\ntrace log empty`).toBeGreaterThan(0);
+    for (const canary of canaries) {
+      expect(traceText, `${baseDiag}\nleaked in trace log`).not.toContain(canary);
+    }
+
+    return { shownText, logText, traceText };
+  }
+
+  function startMaskingHarness() {
+    let onChat: (sentToken: string) => Response = () => new Response("unexpected", { status: 500 });
+    let nextIssuedToken = CURRENT_KEY;
+    const issuer = startFakeIssuer({ refresh: () => nextIssuedToken });
+    const gateway = startDynamicFakeGateway(
+      () => onChat(bearer(gateway.requests.at(-1)!.headers)),
+      {
+        usage: (url) => (url.pathname === "/coding-agent/v1/credits" ? Response.json({ balance: "5.00", token_pass: null }) : null),
+      },
+    );
+    return {
+      gateway,
+      issuer,
+      setChat(handler: (sentToken: string) => Response) {
+        onChat = handler;
+      },
+      setIssuedToken(token: string) {
+        nextIssuedToken = token;
+      },
+    };
+  }
+
+  function tokenTag(token: string, priorKey: string, currentKey: string): string {
+    if (token === priorKey) return "prior";
+    if (token === currentKey) return "curr";
+    return "other";
+  }
+
+  for (const mode of ["bearer_file", "key_file", "fx_login"] as const) {
+    test(`${mode} 401 rotation masks prior and current opaque keys across output, saved session, and trace`, async () => {
+      const harness = startMaskingHarness();
+      const expectedMasked = `rejected old=${PRIOR_MASK} new=${CURRENT_MASK}`;
+      const rows: ReadonlyArray<{ cliMode: CliMode; status: 400 | 403; envelope: EnvelopeMode }> = [
+        { cliMode: "json", status: 400, envelope: "json" },
+        { cliMode: "plain", status: 400, envelope: "json" },
+        { cliMode: "json", status: 403, envelope: "plain" },
+        { cliMode: "plain", status: 403, envelope: "plain" },
+      ];
+
+      for (const row of rows) {
+        const { home, fxHome, tracePath } = isolatedPrivateHome();
+        try {
+          const { keyPath, envExtra } = configureAuth(mode, home, fxHome, harness.gateway.baseUrl, harness.issuer.issuerUrl, PRIOR_KEY);
+          harness.setIssuedToken(CURRENT_KEY);
+          const refreshesBefore = harness.issuer.refreshes.length;
+          const sentTags: string[] = [];
+          harness.setChat((sent) => {
+            sentTags.push(tokenTag(sent, PRIOR_KEY, CURRENT_KEY));
+            if (sentTags.length === 1) {
+              if (mode === "bearer_file" || mode === "key_file") {
+                writePrivateFile(keyPath, `${CURRENT_KEY}\n`);
+              }
+              return unauthorized();
+            }
+            return errorResponse(row.envelope, row.status, `rejected old=${PRIOR_KEY} new=${CURRENT_KEY}`);
+          });
+
+          const args = row.cliMode === "json" ? ["ask", "--json", "hello"] : ["ask", "hello"];
+          const result = await runFx(args, {
+            cwd: home,
+            env: buildAskEnv(home, fxHome, tracePath, envExtra),
+            timeoutMs: TIMEOUT,
+          });
+          const label = `${mode} ${row.status} ${row.envelope}/${row.cliMode}`;
+          expect(sentTags, label).toEqual(["prior", "curr"]);
+          if (mode === "fx_login") {
+            expect(harness.issuer.refreshes.length - refreshesBefore, label).toBe(1);
+          }
+
+          const { shownText, logText } = expectAllSinksClean(label, row.cliMode, result, fxHome, tracePath, [PRIOR_KEY, CURRENT_KEY]);
+          expect(shownText, `${label}\nshown text did not contain exact masked keys`).toContain(expectedMasked);
+          expect(result.stderr, `${label}\nstderr did not contain exact masked keys`).toContain(expectedMasked);
+          expect(logText, `${label}\nsaved log.jsonl did not contain exact masked keys`).toContain(expectedMasked);
+        } finally {
+          cleanupIsolatedTestHome(home);
+        }
+      }
+    }, TIMEOUT);
+  }
+
+  test("standalone three-part JWT in provider error is redacted while ordinary dotted strings stay intact", async () => {
+    const harness = startMaskingHarness();
+    const rows: ReadonlyArray<{ cliMode: CliMode; status: 400 | 403; envelope: EnvelopeMode; suffix: string }> = [
+      { cliMode: "json", status: 400, envelope: "json", suffix: "" },
+      { cliMode: "plain", status: 400, envelope: "json", suffix: "" },
+      { cliMode: "json", status: 400, envelope: "plain", suffix: "" },
+      { cliMode: "plain", status: 400, envelope: "plain", suffix: "" },
+      { cliMode: "json", status: 403, envelope: "json", suffix: "." },
+    ];
+
+    for (const row of rows) {
+      const { home, fxHome, tracePath } = isolatedPrivateHome();
+      try {
+        const { envExtra } = configureAuth("single", home, fxHome, harness.gateway.baseUrl, harness.issuer.issuerUrl, CURRENT_KEY);
+        const body = `bad jwt ${JWT_CANARY}${row.suffix} keep ${BENIGN_DOTTED} and ${BENIGN_NON_BASE64}`;
+        const expected = `bad jwt [redacted]${row.suffix} keep ${BENIGN_DOTTED} and ${BENIGN_NON_BASE64}`;
+        const sentTags: string[] = [];
+        harness.setChat((sent) => {
+          sentTags.push(tokenTag(sent, PRIOR_KEY, CURRENT_KEY));
+          return errorResponse(row.envelope, row.status, body);
+        });
+
+        const args = row.cliMode === "json" ? ["ask", "--json", "hello"] : ["ask", "hello"];
+        const result = await runFx(args, {
+          cwd: home,
+          env: buildAskEnv(home, fxHome, tracePath, envExtra),
+          timeoutMs: TIMEOUT,
+        });
+        const label = `jwt ${row.status} ${row.envelope}/${row.cliMode} suffix=${JSON.stringify(row.suffix)}`;
+        expect(sentTags, label).toEqual(["curr"]);
+
+        const { shownText, logText } = expectAllSinksClean(
+          label,
+          row.cliMode,
+          result,
+          fxHome,
+          tracePath,
+          [JWT_CANARY, JWT_SIGNATURE, CURRENT_KEY],
+        );
+        expect(shownText, `${label}\nshown text mismatch`).toContain(expected);
+        expect(result.stderr, `${label}\nstderr mismatch`).toContain(expected);
+        expect(logText, `${label}\nsaved log.jsonl mismatch`).toContain(expected);
+        expect(shownText, label).toContain(BENIGN_DOTTED);
+        expect(shownText, label).toContain(BENIGN_NON_BASE64);
+      } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, TIMEOUT);
+
+  test("randomized rotated keys and standalone JWTs in provider errors stay masked across all sinks (seed 20261228)", async () => {
+    const SEED = 20261228;
+    const ITERATIONS = 20;
+    const rng = mulberry32(SEED);
+    const harness = startMaskingHarness();
+    const modes = ["bearer_file", "key_file", "fx_login", "single"] as const;
+    const cliModes = ["json", "plain"] as const;
+    const envelopes = ["json", "json_detail", "plain"] as const;
+    const statuses = [400, 403] as const;
+    const separators = [" ", "; ", " | "] as const;
+    const benignWords = [BENIGN_DOTTED, BENIGN_NON_BASE64, "svc.node.ready", "edge.build.ok"] as const;
+
+    for (let i = 0; i < ITERATIONS; i += 1) {
+      const mode = pick(rng, modes);
+      const cliMode = pick(rng, cliModes);
+      const envelope = pick(rng, envelopes);
+      const status = pick(rng, statuses);
+      const tag = String(i).padStart(2, "0");
+      const overlap = rng() < 0.25;
+      const shared = `shared${tag}`;
+      const priorKey = overlap ? `opaq_l${tag}_${shared}` : `opaque_prior_${tag}_canary`;
+      const currentKey = overlap ? `${shared}_opaq_r${tag}` : `opaque_curr_${tag}_canary`;
+      const jwtSig = `sigCanaryJwt${tag}Part998`;
+      const jwtPayload = Buffer.from(JSON.stringify({ sub: `u${tag}` })).toString("base64url");
+      const jwt = `${JWT_HEADER}.${jwtPayload}.${jwtSig}`;
+      const includeJwt = mode === "single" || rng() < 0.75;
+      const jwtDot = rng() < 0.5 ? "." : "";
+      const includeCurrent = mode === "single" || rng() < 0.85;
+      const mergeOverlap = overlap && mode !== "single" && includeCurrent && rng() < 0.5;
+      const benign = pick(rng, benignWords);
+
+      const parts: string[] = [benign];
+      const canaries: string[] = [currentKey];
+      if (mergeOverlap) {
+        parts.push(`pair=opaq_l${tag}_${shared}_opaq_r${tag}`);
+        canaries.push(priorKey, `opaq_l${tag}_`, `_opaq_r${tag}`);
+      } else {
+        if (mode !== "single") {
+          parts.push(`old=${priorKey}`);
+          canaries.push(priorKey);
+        }
+        if (includeCurrent) {
+          parts.push(`new=${currentKey}`);
+        }
+      }
+      if (includeJwt) {
+        parts.push(`jwt ${jwt}${jwtDot}`);
+        canaries.push(jwt, jwtSig);
+      }
+      for (let j = parts.length - 1; j > 0; j -= 1) {
+        const swap = Math.floor(rng() * (j + 1));
+        [parts[j], parts[swap]] = [parts[swap]!, parts[j]!];
+      }
+      const message = `refused ${parts.join(pick(rng, separators))}`;
+      const detail = mode !== "single" ? `ctx ${priorKey}` : `ctx ${currentKey}`;
+
+      const { home, fxHome, tracePath } = isolatedPrivateHome();
+      try {
+        const initialKey = mode === "single" ? currentKey : priorKey;
+        const { keyPath, envExtra } = configureAuth(mode, home, fxHome, harness.gateway.baseUrl, harness.issuer.issuerUrl, initialKey);
+        harness.setIssuedToken(currentKey);
+        const sentTags: string[] = [];
+        harness.setChat((sent) => {
+          sentTags.push(tokenTag(sent, priorKey, currentKey));
+          if (mode !== "single" && sentTags.length === 1) {
+            if (mode === "bearer_file" || mode === "key_file") {
+              writePrivateFile(keyPath, `${currentKey}\n`);
+            }
+            return unauthorized();
+          }
+          return errorResponse(envelope, status, message, detail);
+        });
+
+        const args = cliMode === "json" ? ["ask", "--json", "hello"] : ["ask", "hello"];
+        const result = await runFx(args, {
+          cwd: home,
+          env: buildAskEnv(home, fxHome, tracePath, envExtra),
+          timeoutMs: TIMEOUT,
+        });
+        const label = `seed=${SEED} iter=${i} mode=${mode} status=${status} env=${envelope} cli=${cliMode} overlap=${overlap}`;
+        expect(sentTags, label).toEqual(mode === "single" ? ["curr"] : ["prior", "curr"]);
+        expectAllSinksClean(label, cliMode, result, fxHome, tracePath, canaries);
       } finally {
         cleanupIsolatedTestHome(home);
       }
