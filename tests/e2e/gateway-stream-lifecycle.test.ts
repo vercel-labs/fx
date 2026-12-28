@@ -22060,6 +22060,86 @@ function waitForFileCreated(dir: string, name: string, watchers: Set<FSWatcher>,
   });
 }
 
+test("parent shell timed yield stays pinned across concurrent subagent stop and commit", async () => {
+  const root = createFixtureRoot("yield-stop-pin");
+  const tracePath = join(root.root, "trace.log");
+  const heldPath = join(root.root, "yield-held");
+  const releasePath = join(root.root, "yield-release");
+  const watchers = new Set<FSWatcher>();
+  const abort = new AbortController();
+  const ev = "event=execution.entry.";
+  let heldObserved = false;
+  let childStopState = "";
+  let beforeRelease = "";
+
+  const gateway = startDynamicFakeGateway(
+    async (body) => {
+      if (isSubagentRequest(body, "worker")) {
+        if (hasCurrentToolResult(body, "child-stop")) {
+          childStopState = shellResult(body, "child-stop").state ?? "";
+          beforeRelease = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+          writeFileSync(releasePath, "go");
+          return fakeGatewayFinalText("WORKER-DONE");
+        }
+        const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]);
+        await waitForFileCreated(root.root, "yield-held", watchers, signal);
+        heldObserved = existsSync(heldPath);
+        return fakeGatewayToolCall("child-stop", "shell", {
+          request: { action: "stop", session_id: "shell-1", force: true },
+        });
+      }
+      if (hasToolResultAnywhere(body, "main-run")) return fakeGatewayFinalText("MAIN-DONE");
+      if (hasToolResultAnywhere(body, "main-spawn")) return pairedShellRun("main-run", "exec sleep 60", 1);
+      return fakeGatewayToolCall("main-spawn", "subagent", {
+        request: { action: "message", agent: "worker", message: "Stop shell-1 once held.", report: "never" },
+      });
+    },
+    { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+  );
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "Start worker then run the shell step."], {
+      cwd: root.workspace,
+      timeoutMs: 30_000,
+      env: {
+        ...fixtureEnv(root, gateway, tracePath),
+        FX_SOUND: "0",
+        FX_TRACE_SCOPES: "managed-execution,shell",
+        FX_TEST_SHELL_YIELD_HELD: heldPath,
+        FX_TEST_SHELL_YIELD_RELEASE: releasePath,
+      },
+    });
+    const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    const ctx = `code=${result.code} signal=${result.signal} trace=${tracePath}\n` +
+      `stderr=${result.stderr}\nstdout=${result.stdout}\ntrace=${trace}`;
+    expect(heldObserved, ctx).toBe(true);
+    expect(childStopState, ctx).toBe("stopped");
+    expect(result.timedOut, ctx).toBe(false);
+    expect(result.signal, ctx).toBeNull();
+    expect(result.code, ctx).toBe(1);
+    expect(/panic|segmentation|reached unreachable/i.test(result.stderr), ctx).toBe(false);
+    expect(parseAskJson(result.stdout), ctx).toMatchObject({ exit_code: 1, error: "UnknownReservation" });
+    const destroyedBefore = /execution\.entry\.(released v=1 id=shell-1 [^\n]*destroy=true|destroyed v=1 id=shell-1\b)/;
+    expect(destroyedBefore.test(beforeRelease), ctx).toBe(false);
+    expect(beforeRelease, ctx).toContain(`${ev}admitted v=1 id=shell-1 created=true active_operations=1`);
+    expect(beforeRelease, ctx).toContain(`${ev}released v=1 id=shell-1 active_operations=0 pending_delete=false`);
+    expect(beforeRelease, ctx).toMatch(/execution\.entry\.delete_marked v=1 id=shell-1 active_operations=[1-9]\d*/);
+    expect(beforeRelease, ctx).toMatch(/execution\.entry\.released v=1 id=shell-1 [^\n]*pending_delete=true/);
+    const tail = trace.slice(beforeRelease.length);
+    const finalRel = `${ev}released v=1 id=shell-1 active_operations=0 pending_delete=true destroy=true`;
+    const finalRelease = tail.indexOf(finalRel);
+    expect(finalRelease, ctx).toBeGreaterThanOrEqual(0);
+    expect(tail.indexOf(`${ev}destroyed v=1 id=shell-1`), ctx).toBeGreaterThan(finalRelease);
+  } finally {
+    // Best-effort unblock of timed yield hold before teardown so fx cannot stall.
+    try { writeFileSync(releasePath, "go"); } catch {}
+    abort.abort();
+    for (const watcher of watchers) watcher.close();
+    await gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45_000);
+
 async function runIdleQuietRelayReportCase(report: "never" | "final" | "every_turn") {
   const root = createFixtureRoot(`quiet-relay-${report}`);
   const tracePath = join(root.root, "trace.log");
