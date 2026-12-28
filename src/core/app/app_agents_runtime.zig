@@ -4408,6 +4408,10 @@ pub fn Runtime(comptime App: type) type {
             // the agent leaving and never shows over the next one's (RULES D9),
             // and so do `/status`, `/permissions`, `/statusline`, and
             // `/workspace`, which showed the screen that leaves.
+            if (comptime @hasField(App, "terminal")) {
+                // Safe to ignore: `leaveAlternateScreen` keeps `alternate_screen_owner` set on error for render drift recovery, and `attach` clears shell state below (RULES S6).
+                _ = app_lifecycle.closeFullTranscriptIfActive(app.alloc, &app.terminal, &app.shell, &app.metrics) catch {};
+            }
             if (comptime @hasDecl(App, "closeFooterMenusForSwitch")) app.closeFooterMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
             // The sign-in picker and its key field take every key on screen,
             // so they close before another agent's draft shows.
@@ -4509,6 +4513,7 @@ pub fn Runtime(comptime App: type) type {
             var search: composer_stash.State = if (searching) composer_stash.State.capture(app.input_runtime.composerStashView()) else .{};
             if (searching) putDraftBack(app);
             leaving.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
+            app.shell.discardFullTranscriptForScreenChange();
             app.shell.swapSlot(&leaving.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &leaving.pacer);
             std.mem.swap(bool, &app.fast_mode, &leaving.fast_mode);

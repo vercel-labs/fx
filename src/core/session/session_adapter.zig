@@ -291,8 +291,26 @@ fn processId() i64 {
 // ---------------------------------------------------------------------------
 // Store: one per process
 
+const ManagerLife = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    manager: *sm.Manager,
+
+    fn retain(self: *ManagerLife) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *ManagerLife) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        traceWiring("StoreClose", "-", "", processId());
+        const alloc = self.manager.gpa;
+        self.manager.deinit();
+        alloc.destroy(self);
+    }
+};
+
 pub const Store = struct {
     manager: *sm.Manager,
+    life: *ManagerLife,
     /// `$HOME`, owned: the base of `~/.fx/sessions/v2` and of the side folders.
     home: []u8,
     /// Read once, for the wiring trace: not a call per append.
@@ -327,9 +345,12 @@ pub const Store = struct {
             .continuation_types = &continuation_item_types,
             .diagnostics = .{ .context = null, .emit = traceDiagnostic },
         });
+        errdefer manager.deinit();
         const pid = processId();
+        const life = try alloc.create(ManagerLife);
+        life.* = .{ .manager = manager };
         traceWiring("StoreOpen", "-", "", pid);
-        return .{ .manager = manager, .home = owned_home, .pid = pid };
+        return .{ .manager = manager, .life = life, .home = owned_home, .pid = pid };
     }
 
     /// `home` as every read of its sessions takes it: resolved as v1
@@ -382,9 +403,8 @@ pub const Store = struct {
 
     /// Every Session must be closed first.
     pub fn deinit(store: *Store, alloc: Allocator) void {
-        traceWiring("StoreClose", "-", "", store.pid);
-        store.manager.deinit();
         alloc.free(store.home);
+        store.life.release();
         store.* = undefined;
     }
 
@@ -1963,7 +1983,7 @@ pub const Resumed = struct {
 /// the other is wanted, and no store takes the session's own lock.
 const BlobHost = struct {
     alloc: Allocator,
-    store: *Store,
+    manager_life: *ManagerLife,
     /// The session's id, owned.
     id: []u8,
     life: std.Io.Mutex = .init,
@@ -2011,7 +2031,9 @@ const BlobHost = struct {
     fn create(alloc: Allocator, store: *Store, handle: sm.Session) !*BlobHost {
         const host = try alloc.create(BlobHost);
         errdefer alloc.destroy(host);
-        host.* = .{ .alloc = alloc, .store = store, .id = try alloc.dupe(u8, handle.id()), .session = handle };
+        const id = try alloc.dupe(u8, handle.id());
+        store.life.retain();
+        host.* = .{ .alloc = alloc, .manager_life = store.life, .id = id, .session = handle };
         return host;
     }
 
@@ -2045,7 +2067,7 @@ const BlobHost = struct {
         host.life.lockUncancelable(io);
         defer host.life.unlock(io);
         if (host.session) |handle| return handle.read(sa, from_cursor, direction, limit);
-        return host.store.manager.read(sa, host.id, from_cursor, direction, limit);
+        return host.manager_life.manager.read(sa, host.id, from_cursor, direction, limit);
     }
 
     fn put(ctx: *anyopaque, bytes: []const u8) session_child_store.BlobError!Hash {
@@ -2207,7 +2229,7 @@ const BlobHost = struct {
 
     fn get(ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize) session_child_store.BlobError![]u8 {
         const host = from(ctx);
-        const bytes = host.store.manager.getBlob(alloc, host.id, hash) catch |err| return blobReadFailed(err);
+        const bytes = host.manager_life.manager.getBlob(alloc, host.id, hash) catch |err| return blobReadFailed(err);
         if (bytes.len > max_bytes) {
             alloc.free(bytes);
             return error.BlobTooLarge;
@@ -2217,7 +2239,7 @@ const BlobHost = struct {
 
     fn path(ctx: *anyopaque, alloc: Allocator, hash: []const u8) session_child_store.BlobError![]u8 {
         const host = from(ctx);
-        return host.store.manager.blobPath(alloc, host.id, hash) catch |err| blobReadFailed(err);
+        return host.manager_life.manager.blobPath(alloc, host.id, hash) catch |err| blobReadFailed(err);
     }
 
     fn blobReadFailed(err: sm.BlobError) session_child_store.BlobError {
@@ -2256,8 +2278,10 @@ const BlobHost = struct {
         host.records.deinit(host.alloc);
         host.records_added.deinit(host.alloc);
         host.pending.deinit(host.alloc);
+        const manager_life = host.manager_life;
         host.alloc.free(host.id);
         host.alloc.destroy(host);
+        manager_life.release();
     }
 };
 

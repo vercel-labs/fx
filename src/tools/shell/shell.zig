@@ -22,7 +22,6 @@ const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
-const json_decode = @import("../../core/shared/json_decode.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const terminal_identity = @import("../../core/terminal/identity.zig");
 const terminal_action_executor = @import("../../core/terminal/action_executor.zig");
@@ -539,10 +538,7 @@ fn decodeInputFor(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    var input = json_decode.parseFromValueLeaky(Input, arena, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+    var input = parseStrictValue(Input, raw) catch return null;
     input.yield_time_ms = if (raw.object.get("yield_time_ms") == null)
         defaultYieldTime(action)
     else
@@ -558,6 +554,52 @@ fn decodeInputFor(
     return .{
         .ptr = owned,
         .deinit_fn = inputDeinit,
+    };
+}
+
+/// Decodes `value` into `T` using strict JSON types: strings only from JSON
+/// strings, enums only from advertised tag names, booleans only from JSON
+/// booleans, and integers only from JSON integer tokens. Rejects unknown or
+/// missing required struct fields. Borrows string slices from `value`.
+fn parseStrictValue(comptime T: type, value: std.json.Value) error{InvalidValue}!T {
+    return switch (@typeInfo(T)) {
+        .bool => if (value == .bool) value.bool else error.InvalidValue,
+        .int => switch (value) {
+            .integer => |n| std.math.cast(T, n) orelse error.InvalidValue,
+            .number_string => |s| blk: {
+                if (s.len == 0) return error.InvalidValue;
+                for (s) |c| if (!std.ascii.isDigit(c)) return error.InvalidValue;
+                break :blk std.math.cast(T, std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidValue) orelse error.InvalidValue;
+            },
+            else => error.InvalidValue,
+        },
+        .optional => |info| if (value == .null) null else try parseStrictValue(info.child, value),
+        .@"enum" => switch (value) {
+            .string => |s| std.meta.stringToEnum(T, s) orelse error.InvalidValue,
+            else => error.InvalidValue,
+        },
+        .pointer => |info| blk: {
+            comptime std.debug.assert(info.size == .slice and info.child == u8);
+            break :blk if (value == .string) value.string else error.InvalidValue;
+        },
+        .@"struct" => |info| blk: {
+            if (value != .object) return error.InvalidValue;
+            var out: T = undefined;
+            var seen: usize = 0;
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
+                if (value.object.get(name)) |field_value| {
+                    @field(out, name) = try parseStrictValue(FieldType, field_value);
+                    seen += 1;
+                } else if (attrs.defaultValue(FieldType)) |default| {
+                    @field(out, name) = default;
+                } else {
+                    return error.InvalidValue;
+                }
+            }
+            if (seen != value.object.count()) return error.InvalidValue;
+            break :blk out;
+        },
+        else => comptime unreachable,
     };
 }
 
@@ -743,7 +785,7 @@ fn requestCorrectionFor(
                     }
                 }
             }
-            if (json_decode.parseFromValueLeaky(field_type, arena, value, .{})) |_| {
+            if (parseStrictValue(field_type, value)) |_| {
                 if (comptime T == ShellInput) {
                     var shell: std.json.ObjectMap = .empty;
                     inline for (@typeInfo(ShellInput).@"struct".field_names) |member_name| {
@@ -753,18 +795,15 @@ fn requestCorrectionFor(
                     }
                     value = .{ .object = shell };
                 }
-            } else |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
+            } else |_| {
                 if (!type_reported) try problems.append(arena, field_name ++ " must be " ++ expected ++ ".");
                 repairable = false;
             }
             try canonical.put(arena, field_name, value);
         }
     }
-    var candidate = json_decode.parseFromValueLeaky(Input, arena, .{ .object = canonical }, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return correction_json(alloc, problems.items, null),
-    };
+    var candidate = parseStrictValue(Input, .{ .object = canonical }) catch
+        return correction_json(alloc, problems.items, null);
     candidate.yield_time_ms = boundedYieldTime(candidate.action, candidate.yield_time_ms);
     if (argument_problem(candidate)) |problem| {
         // The field check may have named the same missing field already.
@@ -4816,6 +4855,421 @@ test "shell request correction suggests only unambiguous repairs without executi
     }
 }
 
+fn isAsciiDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| {
+        if (byte < '0' or byte > '9') return false;
+    }
+    return true;
+}
+
+fn expectDecodedMatchesStrictJson(arena: Allocator, raw_json: []const u8, decoded: Input) !void {
+    var raw = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json, .{
+        .allocate = .alloc_always,
+        .parse_numbers = false,
+    });
+    if (raw != .object) return error.TestUnexpectedResult;
+    const raw_action = raw.object.get("action") orelse return error.TestUnexpectedResult;
+    if (raw_action != .string) return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(@tagName(decoded.action), raw_action.string);
+    elideKnownNullFields(&raw.object);
+    elideEmptyFieldsOutsideAction(&raw.object, decoded.action);
+    var login_buf: [4096]u8 = undefined;
+    elideLoginShellOnPlainRun(&raw.object, decoded.action, shell_resolver.configuredLoginShellInto(&login_buf));
+    try normalizeCompositeArgument(arena, &raw, "shell");
+
+    var it = raw.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const value = entry.value_ptr.*;
+        if (std.mem.eql(u8, key, "action")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(@tagName(decoded.action), value.string);
+        } else if (std.mem.eql(u8, key, "command")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(decoded.command orelse return error.TestUnexpectedResult, value.string);
+        } else if (std.mem.eql(u8, key, "cwd")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(decoded.cwd orelse return error.TestUnexpectedResult, value.string);
+        } else if (std.mem.eql(u8, key, "session_id")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(decoded.session_id orelse return error.TestUnexpectedResult, value.string);
+        } else if (std.mem.eql(u8, key, "chars")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(decoded.chars orelse return error.TestUnexpectedResult, value.string);
+        } else if (std.mem.eql(u8, key, "profile")) {
+            if (value != .string) return error.TestUnexpectedResult;
+            const parsed_profile = std.meta.stringToEnum(command_environment.Profile, value.string) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.profile orelse return error.TestUnexpectedResult, parsed_profile);
+        } else if (std.mem.eql(u8, key, "tty")) {
+            if (value != .bool) return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.tty, value.bool);
+        } else if (std.mem.eql(u8, key, "reload")) {
+            if (value != .bool) return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.reload, value.bool);
+        } else if (std.mem.eql(u8, key, "force")) {
+            if (value != .bool) return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.force, value.bool);
+        } else if (std.mem.eql(u8, key, "yield_time_ms")) {
+            if (value != .number_string or !isAsciiDigits(value.number_string)) return error.TestUnexpectedResult;
+            const parsed_wait = std.fmt.parseInt(u32, value.number_string, 10) catch return error.TestUnexpectedResult;
+            try std.testing.expectEqual(boundedYieldTime(decoded.action, parsed_wait), decoded.yield_time_ms);
+        } else if (std.mem.eql(u8, key, "timeout_ms")) {
+            if (value != .number_string or !isAsciiDigits(value.number_string)) return error.TestUnexpectedResult;
+            const parsed_timeout = std.fmt.parseInt(u64, value.number_string, 10) catch return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.timeout_ms orelse return error.TestUnexpectedResult, parsed_timeout);
+        } else if (std.mem.eql(u8, key, "shell")) {
+            if (value != .object) return error.TestUnexpectedResult;
+            const sh = decoded.shell orelse return error.TestUnexpectedResult;
+            var sh_it = value.object.iterator();
+            while (sh_it.next()) |sh_entry| {
+                const sk = sh_entry.key_ptr.*;
+                if (!std.mem.eql(u8, sk, "kind") and !std.mem.eql(u8, sk, "path") and !std.mem.eql(u8, sk, "clean_start")) {
+                    return error.TestUnexpectedResult;
+                }
+            }
+            const kind_val = value.object.get("kind") orelse return error.TestUnexpectedResult;
+            if (kind_val != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(@tagName(sh.kind), kind_val.string);
+            const path_val = value.object.get("path") orelse return error.TestUnexpectedResult;
+            if (path_val != .string) return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(sh.path, path_val.string);
+            if (value.object.get("clean_start")) |cs_val| {
+                if (cs_val != .bool) return error.TestUnexpectedResult;
+                try std.testing.expectEqual(sh.clean_start, cs_val.bool);
+            } else {
+                try std.testing.expect(!sh.clean_start);
+            }
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expectEqual(decoded.command != null, raw.object.get("command") != null);
+    try std.testing.expectEqual(decoded.cwd != null, raw.object.get("cwd") != null);
+    try std.testing.expectEqual(decoded.session_id != null, raw.object.get("session_id") != null);
+    try std.testing.expectEqual(decoded.chars != null, raw.object.get("chars") != null);
+    try std.testing.expectEqual(decoded.profile != null, raw.object.get("profile") != null);
+    try std.testing.expectEqual(decoded.timeout_ms != null, raw.object.get("timeout_ms") != null);
+    try std.testing.expectEqual(decoded.shell != null, raw.object.get("shell") != null);
+    if (raw.object.get("tty") == null) try std.testing.expect(!decoded.tty);
+    if (raw.object.get("reload") == null) try std.testing.expect(!decoded.reload);
+    if (raw.object.get("force") == null) try std.testing.expect(!decoded.force);
+    if (raw.object.get("yield_time_ms") == null) {
+        try std.testing.expectEqual(defaultYieldTime(decoded.action), decoded.yield_time_ms);
+    }
+}
+
+test "shell strict argument type validation rejects non-conforming JSON field values" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc };
+
+    const RejectCase = struct {
+        input: []const u8,
+        problem: []const u8,
+        retry: ?[]const u8 = null,
+    };
+    const cases = [_]RejectCase{
+        .{ .input = "{\"action\":\"run\",\"command\":[112,119,100]}", .problem = "command must be a string." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":[115,117,98]}", .problem = "cwd must be a string." },
+        .{ .input = "{\"action\":\"interact\",\"session_id\":[115,49]}", .problem = "session_id must be a string." },
+        .{ .input = "{\"action\":\"stop\",\"session_id\":[115,49]}", .problem = "session_id must be a string." },
+        .{ .input = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":[104,105]}", .problem = "chars must be a string." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":[47,111,112,116]}}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"profile\":0}", .problem = "profile must be an advertised value." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"profile\":1}", .problem = "profile must be an advertised value." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"0\"}", .problem = "profile must be an advertised value." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"1\"}", .problem = "profile must be an advertised value." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":0,\"path\":\"/opt/example/bin/sh\"}}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"0\",\"path\":\"/opt/example/bin/sh\"}}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":\"{\\\"kind\\\":0,\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":10.0}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":1e3}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":\"1000\"}", .problem = "yield_time_ms must be an integer.", .retry = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":1000}" },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":4294967296}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":-1}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":-0}", .problem = "yield_time_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":5000.0}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":1e4}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":\"5000\"}", .problem = "timeout_ms must be an integer.", .retry = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":5000}" },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":18446744073709551616}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":-1}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":-0}", .problem = "timeout_ms must be an integer." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":\"true\"}", .problem = "tty must be a boolean." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":1}", .problem = "tty must be a boolean." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"reload\":\"true\"}", .problem = "reload must be a boolean." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"reload\":1}", .problem = "reload must be a boolean." },
+        .{ .input = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"force\":\"true\"}", .problem = "force must be a boolean." },
+        .{ .input = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"force\":1}", .problem = "force must be a boolean." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\",\"extra\":1}}", .problem = "shell must be an object matching its schema." },
+        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\",\"clean_start\":null}}", .problem = "shell must be an object matching its schema." },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("case failed: {s}\n", .{case.input});
+        const decoded = try decode(ctx, case.input);
+        const failure = switch (decoded) {
+            .failure => |text| text,
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestUnexpectedResult;
+            },
+        };
+        defer alloc.free(failure);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, failure, .{});
+        defer parsed.deinit();
+        const detail = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("invalid_shell_request", detail.get("code").?.string);
+        try std.testing.expect(!detail.get("executed").?.bool);
+        var saw_problem = false;
+        for (detail.get("problems").?.array.items) |item| {
+            if (item == .string and std.mem.eql(u8, item.string, case.problem)) {
+                saw_problem = true;
+                break;
+            }
+        }
+        try std.testing.expect(saw_problem);
+        if (case.retry) |expected_retry| {
+            const retry_val = detail.get("retry_with") orelse return error.TestUnexpectedResult;
+            const retry_json = try std.json.Stringify.valueAlloc(alloc, retry_val, .{});
+            defer alloc.free(retry_json);
+            try std.testing.expectEqualStrings(expected_retry, retry_json);
+            const redecoded = try decode(ctx, retry_json);
+            switch (redecoded) {
+                .input => |input| input.deinit(alloc),
+                .failure => |text| {
+                    alloc.free(text);
+                    return error.TestUnexpectedResult;
+                },
+            }
+        } else {
+            try std.testing.expect(detail.get("retry_with") == null);
+        }
+    }
+
+    if (comptime has_runner) {
+        var policy: sandbox_runner.Policy = undefined;
+        const runner_ctx: tool_dispatch.DispatchContext = .{
+            .allocator = alloc,
+            .scratch_allocator = alloc,
+            .sandbox_policy = &policy,
+        };
+        for ([_][]const u8{
+            "{\"action\":\"run\",\"command\":\"true\",\"runner\":0}",
+            "{\"action\":\"run\",\"command\":\"true\",\"runner\":[108,111,99,97,108]}",
+        }) |bad_runner| {
+            const text = try decodeFailureText(alloc, runner_ctx, bad_runner);
+            defer alloc.free(text);
+            try std.testing.expectEqualStrings("runner must be \"local\" or \"remote\"", text);
+        }
+    }
+}
+
+test "shell strict argument type validation accepts valid boundary controls" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc };
+
+    const max_timeout = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":18446744073709551615}");
+    defer max_timeout.deinit(alloc);
+    try std.testing.expectEqual(std.math.maxInt(u64), max_timeout.as(OwnedInput).value.timeout_ms.?);
+
+    const placeholders = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"cwd\":null,\"profile\":\"null\",\"timeout_ms\":null,\"session_id\":\"null\"}");
+    defer placeholders.deinit(alloc);
+    try std.testing.expect(placeholders.as(OwnedInput).value.cwd == null);
+    try std.testing.expect(placeholders.as(OwnedInput).value.profile == null);
+    try std.testing.expect(placeholders.as(OwnedInput).value.timeout_ms == null);
+
+    const string_shell = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"}");
+    defer string_shell.deinit(alloc);
+    const sh = string_shell.as(OwnedInput).value.shell orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ShellKind.executable, sh.kind);
+    try std.testing.expectEqualStrings("/opt/example/bin/sh", sh.path);
+
+    const clean_prof = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"clean\"}");
+    defer clean_prof.deinit(alloc);
+    try std.testing.expectEqual(command_environment.Profile.clean, clean_prof.as(OwnedInput).value.profile.?);
+
+    const user_prof = try decodeOrFail(ctx, "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"user\"}");
+    defer user_prof.deinit(alloc);
+    try std.testing.expectEqual(command_environment.Profile.user, user_prof.as(OwnedInput).value.profile.?);
+}
+
+test "shell callRun rejects mismatched authority fingerprint without running command" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const marker_path = try arena.print("{s}/marker", .{root});
+    const command = try arena.print("touch {s}", .{marker_path});
+    const base_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = root,
+    };
+    const clean_env = try commandEnvironment(arena, base_ctx, .clean);
+    const user_env = try commandEnvironment(arena, base_ctx, .user);
+
+    const admitted_ctx: command_admission.CommandContext = .{
+        .command = command,
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .environment = clean_env,
+    };
+    const wrong_env_ctx: command_admission.CommandContext = .{
+        .command = command,
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .environment = user_env,
+    };
+
+    const Case = struct {
+        authority: command_admission.CommandExecutionAuthority,
+        cwd: ?[]const u8,
+        expected_code: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .authority = .{ .shell_allowed = .{ .fingerprint = .init(admitted_ctx), .source = .yolo } },
+            .cwd = "sub",
+            .expected_code = "CommandAuthorityContextMismatch",
+        },
+        .{
+            .authority = .{ .shell_allowed = .{ .fingerprint = .init(wrong_env_ctx), .source = .yolo } },
+            .cwd = null,
+            .expected_code = "CommandAuthorityContextMismatch",
+        },
+        .{
+            .authority = .{ .direct_only = .init(admitted_ctx) },
+            .cwd = "sub",
+            .expected_code = "CommandAdmissionChanged",
+        },
+        .{
+            .authority = .{ .direct_only = .init(wrong_env_ctx) },
+            .cwd = null,
+            .expected_code = "CommandAdmissionChanged",
+        },
+    };
+
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    for (cases) |case| {
+        var result = try callRun(.{
+            .allocator = alloc,
+            .scratch_allocator = alloc,
+            .workspace_root = root,
+            .managed_executions = &runtime,
+            .execution_authority = .{ .run_command = case.authority },
+            .max_command_output_bytes = 4096,
+        }, .{
+            .action = .run,
+            .command = command,
+            .cwd = case.cwd,
+            .profile = .clean,
+            .yield_time_ms = 5_000,
+        }, null);
+        defer result.deinit(alloc);
+        switch (result) {
+            .failure => |text| try std.testing.expect(std.mem.find(u8, text, case.expected_code) != null),
+            .success, .rich => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "marker", .{}));
+    }
+}
+
+test "shell strict argument type validation holds on seeded random JSON payloads" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc };
+    var prng = std.Random.DefaultPrng.init(0x7368656c6c3031);
+    const rand = prng.random();
+
+    const actions = [_][]const u8{ "\"run\"", "\"interact\"", "\"stop\"", "0", "null", "[114,117,110]" };
+    const strings = [_][]const u8{ "\"pwd\"", "\"sub\"", "\"null\"", "null", "[112,119,100]", "[]", "42" };
+    const profiles = [_][]const u8{ "\"clean\"", "\"user\"", "\"null\"", "null", "0", "1", "\"0\"", "\"1\"" };
+    const waits = [_][]const u8{ "0", "10", "1000", "10.0", "10.5", "1e3", "\"1000\"", "4294967296", "-1", "-0", "null" };
+    const timeouts = [_][]const u8{ "1", "5000", "18446744073709551615", "5000.0", "1e4", "\"5000\"", "18446744073709551616", "-1", "-0", "null" };
+    const bools = [_][]const u8{ "true", "false", "\"true\"", "1", "null" };
+    const shells = [_][]const u8{
+        "{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\"}",
+        "\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"",
+        "{\"kind\":0,\"path\":\"/opt/example/bin/sh\"}",
+        "{\"kind\":\"0\",\"path\":\"/opt/example/bin/sh\"}",
+        "{\"kind\":\"executable\",\"path\":[47,111,112,116]}",
+        "{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\",\"clean_start\":null}",
+        "{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\",\"extra\":1}",
+        "null",
+    };
+
+    const pick = struct {
+        fn one(r: std.Random, list: []const []const u8) []const u8 {
+            return list[r.uintLessThan(usize, list.len)];
+        }
+    }.one;
+
+    for (0..320) |_| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var buf: std.Io.Writer.Allocating = .init(arena);
+        try buf.writer.writeByte('{');
+        try buf.writer.print("\"action\":{s}", .{pick(rand, &actions)});
+        if (rand.boolean()) try buf.writer.print(",\"command\":{s}", .{pick(rand, &strings)});
+        if (rand.boolean()) try buf.writer.print(",\"cwd\":{s}", .{pick(rand, &strings)});
+        if (rand.boolean()) try buf.writer.print(",\"profile\":{s}", .{pick(rand, &profiles)});
+        if (rand.boolean()) try buf.writer.print(",\"yield_time_ms\":{s}", .{pick(rand, &waits)});
+        if (rand.boolean()) try buf.writer.print(",\"timeout_ms\":{s}", .{pick(rand, &timeouts)});
+        if (rand.boolean()) try buf.writer.print(",\"tty\":{s}", .{pick(rand, &bools)});
+        if (rand.boolean()) try buf.writer.print(",\"reload\":{s}", .{pick(rand, &bools)});
+        if (rand.boolean()) try buf.writer.print(",\"session_id\":{s}", .{pick(rand, &strings)});
+        if (rand.boolean()) try buf.writer.print(",\"chars\":{s}", .{pick(rand, &strings)});
+        if (rand.boolean()) try buf.writer.print(",\"force\":{s}", .{pick(rand, &bools)});
+        if (rand.uintLessThan(u8, 4) == 0) try buf.writer.print(",\"shell\":{s}", .{pick(rand, &shells)});
+        if (rand.uintLessThan(u8, 5) == 0) try buf.writer.writeAll(",\"extra\":1");
+        try buf.writer.writeByte('}');
+
+        const payload = buf.written();
+        errdefer std.debug.print("seed payload failed: {s}\n", .{payload});
+        if (try decodeInputFor(alloc, payload, false)) |decoded| {
+            defer decoded.deinit(alloc);
+            try expectDecodedMatchesStrictJson(arena, payload, decoded.as(OwnedInput).value);
+        } else {
+            const res = try decode(ctx, payload);
+            const failure = switch (res) {
+                .failure => |text| text,
+                .input => |input| {
+                    input.deinit(alloc);
+                    return error.TestUnexpectedResult;
+                },
+            };
+            defer alloc.free(failure);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(failure));
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, failure, .{});
+            const detail = parsed.object.get("error").?.object;
+            try std.testing.expectEqualStrings("invalid_shell_request", detail.get("code").?.string);
+            try std.testing.expect(!detail.get("executed").?.bool);
+            if (detail.get("retry_with")) |retry_val| {
+                const retry_json = try std.json.Stringify.valueAlloc(arena, retry_val, .{});
+                const redecoded = try decode(ctx, retry_json);
+                switch (redecoded) {
+                    .input => |input| input.deinit(alloc),
+                    .failure => |text| {
+                        alloc.free(text);
+                        return error.TestUnexpectedResult;
+                    },
+                }
+            }
+        }
+    }
+}
+
 test "shell request correction does not read a text wrapper nested deeper than tool input may be" {
     const alloc = std.testing.allocator;
     const deep = text_utils.repeat("{\\\"a\\\":", 300) ++ "1" ++ text_utils.repeat("}", 300);
@@ -6595,7 +7049,7 @@ test "registered shell empty observation waits through one managed execution" {
     );
     const command_ctx = command_admission.CommandContext{
         .command = "sleep 2; printf done",
-        .resolved_cwd = "/tmp",
+        .resolved_cwd = try resolveCwd(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, "/tmp", false),
         .target_os = @import("builtin").target.os.tag,
         .environment = environment,
     };
@@ -6740,7 +7194,7 @@ test "a shell run that goes on in the background keeps only its result in the tu
     const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
         .fingerprint = .init(.{
             .command = command,
-            .resolved_cwd = "/tmp",
+            .resolved_cwd = try resolveCwd(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, "/tmp", false),
             .target_os = builtin.target.os.tag,
             .environment = environment,
         }),
@@ -6852,10 +7306,11 @@ const SteeringCancelTest = struct {
         arguments: []const u8,
         turn_id: u64,
     ) !Started {
+        const resolved_cwd = try resolveCwd(self.environment_arena.allocator(), .{ .allocator = self.alloc, .workspace_root = "/tmp" }, "/tmp", false);
         const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
             .fingerprint = .init(.{
                 .command = command,
-                .resolved_cwd = "/tmp",
+                .resolved_cwd = resolved_cwd,
                 .target_os = @import("builtin").target.os.tag,
                 .environment = self.environment,
             }),
