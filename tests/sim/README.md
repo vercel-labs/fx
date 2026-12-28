@@ -56,7 +56,7 @@ bun run.ts --fx mine --jobs 3
 
 There is no virtual machine. dyld loads `mac/clock.c` before fx, and it stands between fx and the five system functions that fx uses for time. macOS ignores it for an fx with the hardened runtime, so a signed release cannot run here.
 
-The clock moves in small steps, and only while fx and the fake model are idle. It never passes the end of a long wait. So a slow or busy Mac makes a run longer, but nothing late.
+The clock moves in small steps, and only while every thread of fx and of the fake model waits for something other than the disk. It never passes the end of a long wait. So a slow or busy Mac makes a run longer, but nothing late.
 
 The box removes its folder and its disk at the end, and stops only the processes that it started. When fx crashes, macOS also saves a report in `~/Library/Logs/DiagnosticReports`.
 
