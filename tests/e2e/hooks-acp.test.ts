@@ -8,7 +8,7 @@ import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { spawnFx } from "./fx-spawn";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { expectHookRan, HOOK_TIMEOUT, HookWorld } from "./hook-harness";
-import { holdChildAnswerInOrder } from "./saved-sessions";
+import { holdChildAnswerInOrder, logLines, savedSession } from "./saved-sessions";
 import { liveProcessGroupPids, processAlive } from "./process-alive";
 import {
   fakeGatewayFinalText,
@@ -165,6 +165,16 @@ async function runAcpPrompt(client: AcpClient, sessionId: string, id: number, te
 
 function hookInput(run: { stdin: string }): any {
   return JSON.parse(run.stdin);
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map(contentText).join("");
+  if (content && typeof content === "object") {
+    const value = content as Record<string, unknown>;
+    return [value.text, value.value, value.content].map(contentText).join("");
+  }
+  return "";
 }
 
 function isChildRequest(body: string): boolean {
@@ -363,6 +373,127 @@ describe("[dev-experiment:hooks] hooks in ACP and subagents", () => {
         expect(body).toContain(STOP_REASON);
       }
     } finally {
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[A38] a cancel during a Stop hook removes its process group within 1 second and a resume keeps the finished answer unchanged", async () => {
+    world = new HookWorld();
+    const childPidFile = join(world.workspace, "stop-child.pid");
+    const ranOnce = join(world.workspace, "stop-hook-ran");
+    const command = world.script(
+      "slow-stop",
+      [
+        `if [ ! -f '${ranOnce}' ]; then`,
+        `  touch '${ranOnce}'`,
+        "  sleep 30 &",
+        "  child=$!",
+        `  printf '%s\\n' "$child" > '${childPidFile}'.$$.tmp && mv '${childPidFile}'.$$.tmp '${childPidFile}'`,
+        "  exec sleep 30",
+        "fi",
+      ].join("\n"),
+    );
+    world.writeOwn({ hooks: { Stop: [{ id: "slow-stop", command }] } });
+    await world.trust();
+    const FINISHED_ANSWER = "FINISHED-ANSWER-38";
+    const gateway = startFakeGateway([fakeGatewayFinalText(FINISHED_ANSWER)]);
+    let client: AcpClient | undefined;
+    let hookPid = 0;
+    let childPid = 0;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const sessionId = await openSession(client, world.workspace, "full-access");
+      const promptId = 70;
+      client.send({
+        jsonrpc: "2.0",
+        id: promptId,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "Say hi." }] },
+      });
+      const settled = await waitForCondition(() => {
+        const runs = world.runsOf("slow-stop");
+        return (runs.length > 0 && runs[0]!.start > 0) || client!.responseEntry(promptId) !== undefined;
+      }, 20_000, 10);
+      expect(settled, "the prompt neither started the Stop hook nor finished").toBe(true);
+      const run = expectHookRan(world, "slow-stop", 1)[0]!;
+      await waitForPath(childPidFile, 10_000, 10);
+      hookPid = run.pid;
+      childPid = Number(readFileSync(childPidFile, "utf8").trim());
+      const hookGroup = Number(
+        execFileSync("ps", ["-o", "pgid=", "-p", String(hookPid)], { encoding: "utf8", timeout: 10_000 }).trim(),
+      );
+      expect(processAlive(hookPid)).toBe(true);
+      expect(processAlive(childPid)).toBe(true);
+      expect(liveProcessGroupPids(hookGroup)).toContain(hookPid);
+      expect(liveProcessGroupPids(hookGroup)).toContain(childPid);
+
+      const cancelledAt = Date.now();
+      client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+      const ended = await client.waitForResponse(promptId, 5_000);
+      const remaining = Math.max(0, 1_000 - (Date.now() - cancelledAt));
+      const gone = await waitForCondition(
+        () =>
+          !processAlive(hookPid) &&
+          !processAlive(childPid) &&
+          liveProcessGroupPids(hookGroup).length === 0,
+        remaining,
+        20,
+      );
+      expect(
+        {
+          gone,
+          hookAlive: processAlive(hookPid),
+          childAlive: processAlive(childPid),
+          groupLeft: liveProcessGroupPids(hookGroup),
+        },
+        "the Stop hook process and its group must be gone within 1 second of the cancel",
+      ).toEqual({ gone: true, hookAlive: false, childAlive: false, groupLeft: [] });
+      expect(ended.message.error).toBeUndefined();
+      expect(ended.message.result?.stopReason).toBe("cancelled");
+
+      await client.close();
+      client = undefined;
+
+      const saved = await savedSession(world.home, sessionId);
+      expect(saved.history).toHaveLength(1);
+      expect(saved.history[0]).toMatchObject({ kind: "assistant", assistant: FINISHED_ANSWER });
+      expect(saved.history[0].execution?.tool_steps ?? []).toEqual([]);
+      const kinds = logLines(world.home, sessionId).map((line) => line.kind);
+      expect(kinds).toContain("turn_committed");
+      expect(kinds).not.toContain("turn_interrupted");
+
+      const resumeGateway = startFakeGateway([fakeGatewayFinalText("RESUME_DONE")]);
+      try {
+        const resumed = await world.fx(
+          ["ask", "--json", "--yolo", "--resume", sessionId, "Resume here."],
+          world.gatewayEnv(resumeGateway),
+        );
+        expect(resumed.code, resumed.stderr).toBe(0);
+        expect(resumeGateway.requests).toHaveLength(1);
+        const resumeBody = resumeGateway.requests[0]!.body;
+        const messages = (JSON.parse(resumeBody).prompt ?? []) as Array<{ role?: string; content?: unknown }>;
+        const assistantTexts = messages
+          .filter((message) => message.role === "assistant")
+          .map((message) => contentText(message.content));
+        expect(
+          assistantTexts,
+          "the resumed model request must have the finished answer exactly as it was",
+        ).toEqual([FINISHED_ANSWER]);
+        for (const marker of [
+          "<turn_aborted>",
+          "The previous response ended before completion.",
+          "previous response was interrupted",
+        ]) {
+          expect(resumeBody, `the resumed request must not say it was interrupted (${marker})`).not.toContain(marker);
+        }
+      } finally {
+        resumeGateway.stop();
+      }
+    } finally {
+      for (const pid of [hookPid, childPid]) {
+        if (Number.isSafeInteger(pid) && pid > 1 && processAlive(pid)) process.kill(pid, "SIGKILL");
+      }
       await client?.close();
       gateway.stop();
     }
