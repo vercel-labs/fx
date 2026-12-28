@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -739,6 +740,10 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
     return downloadFileWithin(client, url, dest_path, progress, control, idle_timeout_ms);
 }
 
+pub noinline fn traceVerify(ev: []const u8, detail: []const u8) void {
+    debug_trace.logf("upgrade", "schema=upgrade.verify.v1 event={s} detail={s}", .{ ev, detail });
+}
+
 /// `downloadFileStreamingWithProgress`, waiting at most `idle_ms` for the next
 /// bytes.
 fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []const u8, progress: ?DownloadProgress, control: TransferControl, idle_ms: i64) !void {
@@ -759,6 +764,7 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
     var write_buf: [64 * 1024]u8 = undefined;
     var file_writer: std.Io.File.Writer = .initStreaming(file, io_mod.getIo(), &write_buf);
 
+    traceVerify("upgrade.download.start", "archive");
     var location_buf: [redirect_location_bytes]u8 = undefined;
     var req: std.http.Client.Request = undefined;
     var response = getFollowingRedirects(client, url, &location_buf, active, &watch, &req) catch |err| return switch (err) {
@@ -828,6 +834,7 @@ pub fn verifyChecksum(client: *std.http.Client, file_path: []const u8, checksum_
         else => error.ChecksumFetchFailed,
     };
     defer client.allocator.free(raw);
+    errdefer traceVerify("upgrade.checksum.fail", "mismatch");
 
     const expected_hex = extractChecksumHex(raw) orelse return error.ChecksumMismatch;
     if (expected_hex.len != 64) return error.ChecksumMismatch;
@@ -848,6 +855,7 @@ pub fn verifyChecksum(client: *std.http.Client, file_path: []const u8, checksum_
     const actual_hex = bytesToHex(&digest);
 
     if (!std.mem.eql(u8, &actual_hex, expected_hex)) return error.ChecksumMismatch;
+    traceVerify("upgrade.checksum.ok", "sha256");
 }
 
 fn bytesToHex(bytes: *const [32]u8) [64]u8 {
@@ -869,6 +877,7 @@ fn extractChecksumHex(raw: []const u8) ?[]const u8 {
 }
 
 pub fn extractTarGz(alloc: Allocator, archive_path: []const u8, dest_dir: []const u8) !void {
+    traceVerify("upgrade.extract.start", "tar");
     const result = process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &.{ "tar", "-xzf", archive_path, "-C", dest_dir },
     }) catch return error.ExtractionFailed;
@@ -882,10 +891,11 @@ pub fn extractTarGz(alloc: Allocator, archive_path: []const u8, dest_dir: []cons
 }
 
 pub fn replaceBinary(alloc: Allocator, new_path: []const u8, target_path: []const u8) !void {
+    traceVerify("upgrade.install.start", "replace");
     std.Io.Dir.renameAbsolute(new_path, target_path, io_mod.getIo()) catch {
         io_mod.copyFileAtomic(alloc, new_path, target_path) catch return error.ReplaceFailed;
-        return;
     };
+    traceVerify("upgrade.install.ok", "replace");
 }
 
 pub const ExecutablePathError = error{

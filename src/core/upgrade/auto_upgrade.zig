@@ -477,7 +477,9 @@ pub const AutoUpgrade = struct {
         self.install_mutex.lockUncancelable(io_mod.getIo());
         defer self.install_mutex.unlock(io_mod.getIo());
         if (self.should_stop.load(.acquire)) return error.Cancelled;
+        helpers.traceVerify("upgrade.install.start", "replace");
         io_mod.copyFileAtomic(alloc, extracted_bin, self_exe) catch return error.InstallFailed;
+        helpers.traceVerify("upgrade.install.ok", "replace");
     }
 
     fn sleepInterruptible(self: *AutoUpgrade, total_ms: u64) void {
