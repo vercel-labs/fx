@@ -1293,11 +1293,13 @@ fn writeRecordedTranscriptAppendInPlace(
     }
 
     const saved_shimmer_active = if (comptime @hasField(Runtime, "shimmer_active")) self.shimmer_active else false;
+    const saved_shimmer_is_overlay = if (comptime @hasField(Runtime, "shimmer_is_overlay")) self.shimmer_is_overlay else false;
     self.writeTranscriptBytes(alloc, metrics, text, true) catch |err| return err;
-    if (comptime @hasField(Runtime, "shimmer_active")) {
+    if (comptime @hasField(Runtime, "shimmer_active") and @hasField(Runtime, "shimmer_is_overlay")) {
         // The shadow append never copied its own forgetShimmer back; keep
         // the live shimmer state as it was before the write.
         self.shimmer_active = saved_shimmer_active;
+        self.shimmer_is_overlay = saved_shimmer_is_overlay;
     }
     self.notebook.next_entry_id +%= 1;
     if (class == .command_output) {

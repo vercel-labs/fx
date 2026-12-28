@@ -8343,12 +8343,14 @@ test "a recorded write that fails an allocation keeps the shimmer and the untrim
     runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
     runtime.notebook.transcript_cache_origin_untrimmed = true;
     runtime.shimmer_active = true;
+    runtime.shimmer_is_overlay = true;
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, runtime.writeTranscriptBytes(failing.allocator(), &metrics, "MORE\n", true));
     try std.testing.expectEqualStrings("EARLIER_LINE\n", runtime.notebook.transcript.items);
     try std.testing.expect(runtime.notebook.transcript_cache_origin_untrimmed);
     try std.testing.expect(runtime.shimmer_active);
+    try std.testing.expect(runtime.shimmer_is_overlay);
 }
 
 test "a streamed reply chunk that fails an allocation changes nothing" {

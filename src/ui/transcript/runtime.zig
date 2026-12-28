@@ -7248,6 +7248,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "footer_reserved_base_rows",
     "command_output_render",
     "shimmer_active",
+    "shimmer_is_overlay",
     "loading_marker_active",
     "paint_trace",
     "last_paint_bottom_reserved_rows",
@@ -7613,6 +7614,7 @@ pub const TranscriptRuntime = struct {
     footer_reserved_base_rows: u16 = 3,
     command_output_render: CommandOutputRenderPolicy = .{},
     shimmer_active: bool = false,
+    shimmer_is_overlay: bool = false,
     /// The last committed footer showed a loading marker, which needs frames.
     loading_marker_active: bool = false,
     paint_trace: PaintTraceState = .{},
@@ -8597,7 +8599,7 @@ pub const TranscriptRuntime = struct {
             const previous = self.committed_frame_layout;
             if (self.terminal_dimensions_invalid or self.terminal_reset_pending or
                 self.pending_resize_observation != null or self.render_requests.resizeLifecyclePending() or
-                self.render_requests.blocksFrameCommit() or self.fullTranscriptActive() or
+                self.render_requests.blocksFrameCommit() or self.fullTranscriptActive() or self.shimmer_is_overlay or
                 previous.layout_id == 0 or previous.layout_id != anchor.layout_id or
                 previous.terminal_cols != self.layout.cols or previous.terminal_rows != self.layout.rows or
                 shadow.cols != self.layout.cols or shadow.rows != self.layout.rows or
@@ -12252,6 +12254,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn forgetShimmer(self: *TranscriptRuntime) void {
         self.shimmer_active = false;
+        self.shimmer_is_overlay = false;
     }
 
     pub fn transcriptCommitDiagnostic(self: *const TranscriptRuntime) TranscriptCommitDiagnostic {

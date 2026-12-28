@@ -569,8 +569,7 @@ pub fn composeHintRow(
         ctx.trace_status
     else
         ctx.mcp_status;
-    var visible_background = ctx.background;
-    if (render_input.monitorWaitShown(ctx, approval_active)) visible_background.monitors = 0;
+    const visible_background = ctx.background;
     var whole_background_buf: [max_background_note_len]u8 = undefined;
     const whole_background = backgroundNote(visible_background, .whole, &whole_background_buf);
     var short_background_buf: [max_background_note_len]u8 = undefined;
@@ -2676,47 +2675,39 @@ test "a hidden agent's waiting note takes the subagents' count's place and keeps
     try std.testing.expectEqualStrings("helper needs approval · 1 monitor · main ↓", hintRowRightText(row.items, &right_buf));
 }
 
-test "monitor activity: hint row omits duplicate monitor count while activity row shows monitor wait, and keeps it during turns, approvals, or reminders" {
+test "monitor activity: hint row renders ctx.background directly once inline wait hosting zeroes duplicate counts" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var right_buf: [256]u8 = undefined;
 
-    // Idle with monitor wait row visible: no duplicate "1 monitor" on the status line.
+    // Hosted inline: render runtime zeroes both counts, leaving the right side empty or agent_label only.
     var ctx = testRenderContext(&input);
-    ctx.background = .{ .monitors = 1 };
-    ctx.subagent_wait = "• Waiting on 1 monitor (12s) · ↓ to view";
-    ctx.monitor_wait_active = true;
     var idle_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer idle_row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("", hintRowRightText(idle_row.items, &right_buf));
 
-    // Mixed idle: subagent count stays on status line, monitor count is not duplicated.
     ctx.agent_label = "main ↓";
-    ctx.background = .{ .working_subagents = 1, .monitors = 1 };
-    ctx.subagent_wait = "• Waiting on 1 subagent and 1 monitor (12s) · ↓ to view";
-    var mixed_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
-    defer mixed_row.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("1 subagent working · main ↓", hintRowRightText(mixed_row.items, &right_buf));
+    var hosted_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer hosted_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("main ↓", hintRowRightText(hosted_row.items, &right_buf));
 
-    // Foreground turn active: activity row shows the turn, so status line shows both counts.
+    // Unhosted (busy turn, approval, or no summary host): ctx.background carries both counts.
+    ctx.background = .{ .working_subagents = 1, .monitors = 1 };
     var busy_ctx = ctx;
     busy_ctx.stream.active = true;
     var busy_row = try composeHintRow(std.testing.allocator, false, busy_ctx, .hidden, 120);
     defer busy_row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("1 subagent working · 1 monitor · main ↓", hintRowRightText(busy_row.items, &right_buf));
 
-    // Approval active: activity row is hidden, so status line keeps the monitor count.
     var approval_row = try composeHintRow(std.testing.allocator, true, ctx, .hidden, 120);
     defer approval_row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("1 subagent working · 1 monitor · main ↓", hintRowRightText(approval_row.items, &right_buf));
 
-    // Reminder-only (monitor_wait_active = false): status line shows "1 monitor".
-    var rem_ctx = testRenderContext(&input);
-    rem_ctx.background = .{ .monitors = 1 };
-    rem_ctx.monitor_wait_active = false;
-    var rem_row = try composeHintRow(std.testing.allocator, false, rem_ctx, .hidden, 120);
-    defer rem_row.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("1 monitor", hintRowRightText(rem_row.items, &right_buf));
+    var mon_ctx = testRenderContext(&input);
+    mon_ctx.background = .{ .monitors = 1 };
+    var mon_row = try composeHintRow(std.testing.allocator, false, mon_ctx, .hidden, 120);
+    defer mon_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 monitor", hintRowRightText(mon_row.items, &right_buf));
 }
 
 test "compose hint row shows a status note in place of the trace status, in red when it says something failed" {
