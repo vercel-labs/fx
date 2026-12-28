@@ -8892,13 +8892,7 @@ fn runSessionSendWithEnv(
     // session ids only so a chosen session id cannot shadow a handle lookup or
     // fall through from self_id.
     var matches_buf: [session_send_max_candidates]*const intercom.Contact = undefined;
-    const resolved = if (std.mem.startsWith(u8, opts.target, "@")) blk: {
-        const by_title = intercom.resolveByTitle(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", opts.target, &matches_buf);
-        break :blk switch (by_title) {
-            .not_found => intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", .{ .handle = opts.target }, &matches_buf),
-            .match, .ambiguous, .incomplete => by_title,
-        };
-    } else intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", .{ .id = opts.target }, &matches_buf);
+    const resolved = if (std.mem.startsWith(u8, opts.target, "@")) intercom.resolveByTitleOrHandle(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", opts.target, &matches_buf) else intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", .{ .id = opts.target }, &matches_buf);
 
     const target: *const intercom.Contact = switch (resolved) {
         .match => |contact| contact,

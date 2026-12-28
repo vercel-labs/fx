@@ -2638,7 +2638,7 @@ pub fn Runtime(comptime App: type) type {
             if (!walkieTalkieOn(app)) return null;
             if (child) |value| if (value.agent.role == .subagent) return null;
             const agent = targetAgent(app, child);
-            const title = app_session_runtime.Runtime(App).cachedSessionTitle(agent) orelse return null;
+            const title = app_session_runtime.Runtime(App).explicitSessionTitle(agent) orelse return null;
             return intercom.formatTitleExcerpt(title, 32, buf);
         }
 
@@ -4204,7 +4204,7 @@ pub fn Runtime(comptime App: type) type {
                 var handle_buf: [max_instance_label_bytes]u8 = undefined;
                 if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
                     const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
-                    return std.mem.print(&app.instances.label_buf, "@{s}{s}{s}", .{ handle, suffix, held_suffix }) catch "";
+                    return std.mem.print(&app.instances.label_buf, "{s}{s}{s}", .{ handle, suffix, held_suffix }) catch "";
                 }
                 if (instancePeerMuted(app, app.agent_on_screen)) {
                     return std.mem.print(&app.instances.label_buf, "muted{s}", .{held_suffix}) catch "";

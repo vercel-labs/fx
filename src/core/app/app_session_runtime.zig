@@ -5921,6 +5921,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn setCachedSessionTitle(app: *App, agent: *AppAgent, title: []const u8) !void {
             if (comptime !agents.hasAgentField(App, "session_title")) return;
             agent.session_title.clearRetainingCapacity();
+            if (comptime agents.hasAgentField(App, "session_title_explicit")) agent.session_title_explicit = false;
             try appendTitleWithoutControlBytes(app, agent, title);
             syncTerminalTitle(app, agent);
             renameRexSession(app, agent);
@@ -6043,6 +6044,12 @@ pub fn Runtime(comptime App: type) type {
         pub fn cachedSessionTitle(agent: *AppAgent) ?[]const u8 {
             if (comptime !agents.hasAgentField(App, "session_title")) return null;
             return if (agent.session_title.items.len == 0) null else agent.session_title.items;
+        }
+
+        pub fn explicitSessionTitle(agent: *AppAgent) ?[]const u8 {
+            if (comptime !agents.hasAgentField(App, "session_title_explicit")) return null;
+            if (!agent.session_title_explicit) return null;
+            return cachedSessionTitle(agent);
         }
 
         /// Derives and caches the title on the first turn of a fresh session.
@@ -6393,6 +6400,7 @@ pub fn Runtime(comptime App: type) type {
             const v2 = agent.session_persistence.v2 orelse return error.NoActiveSession;
 
             try setCachedSessionTitle(app, agent, title);
+            if (comptime agents.hasAgentField(App, "session_title_explicit")) agent.session_title_explicit = true;
             // The person's title wins over one a bare `/rename` still waits
             // for, also when the save below fails.
             agent.session_persistence.title_generation.dropRename("person_named");

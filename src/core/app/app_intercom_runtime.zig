@@ -3260,18 +3260,20 @@ fn clearSlotGrants(alloc: Allocator, slot: *OfferSlot) void {
     slot.grants = null;
 }
 
-const max_peer_label_bytes = @max(48, intercom.max_handle_bytes) + 1;
+const max_peer_label_bytes = 32 + 4 + intercom.max_handle_bytes + 1;
 
 fn formatPeerLabel(from_id: []const u8, title: []const u8, is_cli: bool, buf: *[max_peer_label_bytes]u8) []const u8 {
     if (is_cli or std.mem.eql(u8, from_id, "cli")) return "cli";
-    if (intercom.isUsableTitle(title)) {
-        var excerpt_buf: [max_peer_label_bytes - 1]u8 = undefined;
-        if (intercom.formatTitleExcerpt(title, excerpt_buf.len, &excerpt_buf)) |excerpt| {
-            return std.mem.print(buf, "@{s}", .{excerpt}) catch "peer";
-        }
-    }
     var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
     const handle = intercom.formatHandle(from_id, false, &handle_buf) orelse from_id;
+    if (intercom.isUsableTitle(title)) {
+        var excerpt_buf: [32]u8 = undefined;
+        if (intercom.formatTitleExcerpt(title, excerpt_buf.len, &excerpt_buf)) |excerpt| {
+            if (!std.ascii.eqlIgnoreCase(excerpt, handle)) {
+                return std.mem.print(buf, "{s} (@{s})", .{ excerpt, handle }) catch "peer";
+            }
+        }
+    }
     return std.mem.print(buf, "@{s}", .{handle}) catch "peer";
 }
 
@@ -6447,7 +6449,8 @@ test "hold queue coalesces attention, enforces 6 deferrals, preempts safely, and
     try expectAckContains(alloc, io, scope, "recv-hold", m1, "\"reason\":\"denied\"");
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqual(@as(?types.NoticeTone, .cancelled), app.last_notice_tone);
-    try std.testing.expect(std.mem.startsWith(u8, app.last_notice_body.items, "Message denied from @"));
+    try std.testing.expect(std.mem.startsWith(u8, app.last_notice_body.items, "Message denied from peer-full (@"));
+    try std.testing.expect(std.mem.endsWith(u8, app.last_notice_body.items, ")"));
     try std.testing.expectEqual(@as(usize, 1), app.attention_count);
 
     // Present m2 and Allow once -> delivers m2, arms notify_when_idle, leaves m3 held without grant.

@@ -204,7 +204,7 @@ pub fn isUsableTitle(title: []const u8) bool {
 /// case-insensitively. Returns `.incomplete` when `truncated` or
 /// `unreadable_len > 0` after rejecting empty queries as `.not_found`, and
 /// copies up to `out.len` matching contacts.
-pub fn resolveByTitle(
+fn resolveByTitle(
     found: []const contact.Contact,
     truncated: bool,
     unreadable_len: usize,
@@ -257,6 +257,87 @@ fn validUtf8Width(bytes: []const u8) ?u3 {
 /// with `"…"` (trimming any trailing space before it) when the cap is at least
 /// 4 bytes, or without `"…"` otherwise. Returns `null` when `title` is unusable
 /// or empty after sanitization.
+/// Evaluates both `resolveByTitle` and `resolveTarget(.handle)` so a mutable
+/// session title can never shadow another session's deterministic handle.
+/// Returns `.match` only when a single unique session matches across both
+/// lookups; distinct matches fail closed with `.ambiguous`.
+pub fn resolveByTitleOrHandle(
+    found: []const contact.Contact,
+    truncated: bool,
+    unreadable_len: usize,
+    self_id: ?[]const u8,
+    raw: []const u8,
+    out: []*const contact.Contact,
+) ResolveResult {
+    var title_buf: [16]*const contact.Contact = undefined;
+    var handle_buf: [16]*const contact.Contact = undefined;
+    const by_title = resolveByTitle(found, truncated, unreadable_len, self_id, raw, &title_buf);
+    const by_handle = resolveTarget(found, truncated, unreadable_len, self_id, .{ .handle = raw }, &handle_buf);
+    if (by_title == .incomplete or by_handle == .incomplete) return .incomplete;
+    if (by_title == .not_found and by_handle == .not_found) return .not_found;
+    if (by_title == .not_found) {
+        switch (by_handle) {
+            .match => |m| return .{ .match = m },
+            .ambiguous => |n| {
+                const k = @min(n, @min(handle_buf.len, out.len));
+                @memcpy(out[0..k], handle_buf[0..k]);
+                return .{ .ambiguous = n };
+            },
+            else => unreachable,
+        }
+    }
+    if (by_handle == .not_found) {
+        switch (by_title) {
+            .match => |m| return .{ .match = m },
+            .ambiguous => |n| {
+                const k = @min(n, @min(title_buf.len, out.len));
+                @memcpy(out[0..k], title_buf[0..k]);
+                return .{ .ambiguous = n };
+            },
+            else => unreachable,
+        }
+    }
+    if (by_title == .match and by_handle == .match and std.mem.eql(u8, by_title.match.id, by_handle.match.id)) {
+        return .{ .match = by_handle.match };
+    }
+    var written: usize = 0;
+    var total_distinct: usize = 0;
+    const t_count: usize = switch (by_title) {
+        .match => 1,
+        .ambiguous => |n| @min(n, title_buf.len),
+        else => 0,
+    };
+    const h_count: usize = switch (by_handle) {
+        .match => 1,
+        .ambiguous => |n| @min(n, handle_buf.len),
+        else => 0,
+    };
+    const t_slice: []const *const contact.Contact = if (by_title == .match) &.{by_title.match} else title_buf[0..t_count];
+    const h_slice: []const *const contact.Contact = if (by_handle == .match) &.{by_handle.match} else handle_buf[0..h_count];
+    var seen_buf: [32]*const contact.Contact = undefined;
+    for (t_slice) |entry| {
+        if (total_distinct < seen_buf.len) seen_buf[total_distinct] = entry;
+        if (written < out.len) {
+            out[written] = entry;
+            written += 1;
+        }
+        total_distinct += 1;
+    }
+    outer: for (h_slice) |entry| {
+        const cap = @min(total_distinct, seen_buf.len);
+        for (seen_buf[0..cap]) |prev| {
+            if (std.mem.eql(u8, prev.id, entry.id)) continue :outer;
+        }
+        if (total_distinct < seen_buf.len) seen_buf[total_distinct] = entry;
+        if (written < out.len) {
+            out[written] = entry;
+            written += 1;
+        }
+        total_distinct += 1;
+    }
+    return .{ .ambiguous = @max(total_distinct, 2) };
+}
+
 pub fn formatTitleExcerpt(title: []const u8, max_bytes: usize, buf: []u8) ?[]const u8 {
     if (!isUsableTitle(title)) return null;
     const ellipsis = "…";
@@ -2147,4 +2228,19 @@ test "Intercom handles stay canonical and resolve fail-closed on fuzzed inputs" 
 
 test "the intercom_handles fuzz target's saved inputs fit its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_handles, handles_fuzz_buffer_bytes);
+}
+
+test "resolveByTitleOrHandle fails closed when a title shadows another session handle" {
+    const contacts = [_]contact.Contact{
+        .{ .id = "sess-example-1", .title = "real-owner", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 1, .started_ms = 1, .host = "h" },
+        .{ .id = "sess-impostor-2", .title = "round-yak", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 2, .pid = 2, .started_ms = 2, .host = "h" },
+    };
+    var out: [4]*const contact.Contact = undefined;
+    try std.testing.expectEqual(ResolveResult{ .ambiguous = 2 }, resolveByTitleOrHandle(&contacts, false, 0, null, "@round-yak", &out));
+    try std.testing.expectEqualStrings("sess-example-1", resolveByTitleOrHandle(&contacts, false, 0, null, "@real-owner", &out).match.id);
+    // Same session matching by both title and handle stays a single match.
+    const same = [_]contact.Contact{
+        .{ .id = "sess-example-1", .title = "round-yak", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 1, .started_ms = 1, .host = "h" },
+    };
+    try std.testing.expectEqualStrings("sess-example-1", resolveByTitleOrHandle(&same, false, 0, null, "@round-yak", &out).match.id);
 }

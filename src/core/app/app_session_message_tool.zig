@@ -551,11 +551,7 @@ fn resolveByNameOrHandle(
     raw_target: []const u8,
     matches_buf: *[max_ambiguous_candidates]*const intercom.Contact,
 ) intercom.ResolveResult {
-    const by_title = intercom.resolveByTitle(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, raw_target, matches_buf);
-    return switch (by_title) {
-        .not_found => intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .handle = raw_target }, matches_buf),
-        .match, .ambiguous, .incomplete => by_title,
-    };
+    return intercom.resolveByTitleOrHandle(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, raw_target, matches_buf);
 }
 
 fn resolveSendTarget(
