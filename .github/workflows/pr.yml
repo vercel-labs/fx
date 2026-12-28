@@ -178,6 +178,7 @@ jobs:
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
             scripts/check-declaration-use.sh
+            scripts/check-folder-trust-boundary.sh
             scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-image-fit-boundary.sh
@@ -329,6 +330,9 @@ jobs:
 
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
+
+      - name: Check folder trust boundary
+        run: ./scripts/check-folder-trust-boundary.sh
 
       - name: Check request door boundary
         run: ./scripts/check-request-door-boundary.sh

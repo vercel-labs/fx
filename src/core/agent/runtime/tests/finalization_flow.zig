@@ -18,6 +18,7 @@ const runtime_lifecycle = @import("../lifecycle.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const runtime_user_hooks = @import("../user_hooks.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
+const folder_trust = @import("../../../folder_trust/folder_trust.zig");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const RequestRecovery = @import("../request_recovery.zig").RequestRecovery;
 const agent_frame = @import("../../../shared/agent_frame.zig");
@@ -1346,7 +1347,7 @@ const UserStopFixture = struct {
     fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator) !void {
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.workspace });
         defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
+        _ = try folder_trust.apply(alloc, self.home, &listed);
     }
 };
 

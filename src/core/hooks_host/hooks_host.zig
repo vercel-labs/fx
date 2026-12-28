@@ -1,7 +1,6 @@
 //! fx's side of the hooks engine: the host it runs on, and later the loaded
 //! hook files and the calls from each fx event. Outside code imports only this file.
 
-pub const trust = @import("trust.zig");
 pub const loader = @import("loader.zig");
 pub const folder_trust = @import("folder_trust.zig");
 pub const test_signal = @import("test_signal.zig");

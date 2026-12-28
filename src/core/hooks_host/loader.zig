@@ -5,6 +5,7 @@ const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -196,17 +197,17 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
         _ = try builder.watch(project_path, statStamp(project_path) orelse .missing);
     }
 
-    var store: trust.Store = .{};
+    var store: folder_trust.Store = .{};
     defer store.deinit(alloc);
     // A refused trust file stops every hook: its folders, approvals, and disabled list are unknown, and it may have
     // been tampered with.
     var trust_refused = false;
     if (paths.home) |home| {
-        const trust_file = try trust.path(alloc, home);
+        const trust_file = try folder_trust.path(alloc, home);
         defer alloc.free(trust_file);
         _ = try builder.watch(trust_file, statStamp(trust_file) orelse .missing);
 
-        if (trust.load(alloc, trust_file)) |loaded| {
+        if (folder_trust.load(alloc, trust_file)) |loaded| {
             store = loaded;
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -258,9 +259,9 @@ pub fn stateNow(alloc: std.mem.Allocator, snapshot: *const Snapshot, index: usiz
     // file as it is now does not cover the older hooks this snapshot holds.
     if (!std.mem.eql(u8, &now, &hook_file.hooks_sha256)) return .changed;
     const home = snapshot.home orelse return .waits_for_trust;
-    const trust_file = try trust.path(alloc, home);
+    const trust_file = try folder_trust.path(alloc, home);
     defer alloc.free(trust_file);
-    var store = trust.load(alloc, trust_file) catch |err| switch (err) {
+    var store = folder_trust.load(alloc, trust_file) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .waits_for_trust,
     };
@@ -307,7 +308,7 @@ fn readHookFile(alloc: std.mem.Allocator, file_path: []const u8, check_mode: boo
     };
     if (stat.kind != .file) return .{ .refused = "is not a regular file" };
     if (stat.size > max_file_bytes) return .{ .refused = "is larger than 1 MiB; fx ignores it" };
-    if (check_mode and stat.permissions.toMode() & trust.group_or_other_write != 0) {
+    if (check_mode and stat.permissions.toMode() & folder_trust.group_or_other_write != 0) {
         return .{ .refused = "other users can write this file; fx ignores it until you run chmod go-w on it" };
     }
     // The stat above is not enough: a file swapped for a FIFO after it can only be refused here, at once.
@@ -512,14 +513,14 @@ const Builder = struct {
     }
 
     /// Decides for every hook source whether its hooks run.
-    fn markTrust(self: *Builder, store: *const trust.Store) void {
+    fn markTrust(self: *Builder, store: *const folder_trust.Store) void {
         for (self.hook_files.items) |*hook_file| {
             hook_file.state = trust.decide(store, hook_file.owner(), self.folder_trusted, hook_file.source(self.paths.workspace_root), hook_file.hooks_sha256);
         }
     }
 
     /// Records whether the person disabled each hook for this workspace. With no trust file read, nothing is disabled.
-    fn markDisabled(self: *Builder, store: *const trust.Store) std.mem.Allocator.Error!void {
+    fn markDisabled(self: *Builder, store: *const folder_trust.Store) std.mem.Allocator.Error!void {
         for (self.hooks.items) |hook| {
             try self.disabled.append(self.alloc, store.isDisabled(self.paths.workspace_root, hook.id));
         }
@@ -679,15 +680,15 @@ test "a profile and a project file both load, in run order" {
 fn approveAll(alloc: std.mem.Allocator, fixture: *const Fixture, folder: ?[]const u8) !void {
     var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);
-    const trust_file = try trust.path(alloc, fixture.home);
+    const trust_file = try folder_trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
-    var store = try trust.load(alloc, trust_file);
+    var store = try folder_trust.load(alloc, trust_file);
     defer store.deinit(alloc);
     if (folder) |path| _ = try store.trustFolder(alloc, path);
     for (snapshot.hook_files) |hook_file| {
         _ = try store.approve(alloc, hook_file.source(fixture.workspace), hook_file.hooks_sha256);
     }
-    try trust.save(alloc, trust_file, &store);
+    try folder_trust.save(alloc, trust_file, &store);
 }
 
 const profile_hooks = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\"}]}]}}";
@@ -762,12 +763,12 @@ test "the check before a run holds a hook once the folder's trust is taken back"
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(trust.FileState.runs, snapshot.stateOf(0));
 
-    const trust_file = try trust.path(alloc, fixture.home);
+    const trust_file = try folder_trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
-    var store = try trust.load(alloc, trust_file);
+    var store = try folder_trust.load(alloc, trust_file);
     defer store.deinit(alloc);
     _ = store.untrustFolder(alloc, fixture.workspace, &.{});
-    try trust.save(alloc, trust_file, &store);
+    try folder_trust.save(alloc, trust_file, &store);
     try std.testing.expectEqual(trust.FileState.waits_for_trust, try stateNow(alloc, &snapshot, 0));
 }
 
@@ -966,7 +967,7 @@ test "a trust file others can write trusts nothing" {
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
     try writeProfile(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\"}]}]}}");
-    const trust_file = try trust.path(alloc, fixture.home);
+    const trust_file = try folder_trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
     try writeFixture(alloc, trust_file, "{\"version\":1,\"trusted\":[]}");
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), trust_file, std.Io.File.Permissions.fromMode(0o664), .{});
@@ -984,7 +985,7 @@ test "a trust path that is not a regular file trusts nothing and says so" {
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
     try writeProfile(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\"}]}]}}");
-    const trust_file = try trust.path(alloc, fixture.home);
+    const trust_file = try folder_trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), trust_file);
 
@@ -1005,7 +1006,7 @@ test "a refused trust file stops every hook, whatever the trust rule" {
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
     try writeProfile(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\"}]}],\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./s.sh\"}]}]}}");
-    const trust_file = try trust.path(alloc, fixture.home);
+    const trust_file = try folder_trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
     try writeFixture(alloc, trust_file, "{\"version\":1,\"trusted\":[]}");
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), trust_file, std.Io.File.Permissions.fromMode(0o664), .{});
@@ -1038,12 +1039,12 @@ test "a hook disabled for this workspace never runs and does not wait for trust"
     defer fixture.deinit(alloc);
     try writeProfile(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\",\"id\":\"lint\"}]}],\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./s.sh\",\"id\":\"notes\"}]}]}}");
 
-    var store = trust.Store{};
+    var store = folder_trust.Store{};
     defer store.deinit(alloc);
     try store.setDisabled(alloc, fixture.workspace, "lint", true);
-    const trust_file = try trust.path(alloc, fixture.home);
+    const trust_file = try folder_trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
-    try trust.save(alloc, trust_file, &store);
+    try folder_trust.save(alloc, trust_file, &store);
 
     var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);

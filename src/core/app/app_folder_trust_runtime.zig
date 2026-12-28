@@ -16,8 +16,8 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
-const hooks_trust = @import("../hooks_host/trust.zig");
-const folder_trust = @import("../hooks_host/folder_trust.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
+const hooks_folder_trust = @import("../hooks_host/folder_trust.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
 
 /// The one step a job runs: list what `/trust yes` turns on, or record it.
@@ -59,7 +59,7 @@ const Job = struct {
     fn run(self: *Job) void {
         defer self.done.store(true, .release);
         self.result = switch (self.step) {
-            .review => .{ .review = folder_trust.review(self.alloc, .{ .home = self.home, .workspace_root = self.workspace_root }) },
+            .review => .{ .review = hooks_folder_trust.review(self.alloc, .{ .home = self.home, .workspace_root = self.workspace_root }) },
             .apply => .{ .apply = folder_trust.apply(self.alloc, self.home, &self.listed.?) },
         };
     }
@@ -171,7 +171,7 @@ pub fn run(app: anytype, state: *State, job_alloc: std.mem.Allocator, rest: []co
     }
     // Trust comes only from the person: fx's own agent gets no list and no grant, of hooks or of .mcp.json servers,
     // with hooks on or off. This is the one check on this path, and it comes before any file is read.
-    if (hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT"))) return notice(app, .warning, agent_line);
+    if (folder_trust.refusedForAgent(io_mod.getenv("AI_AGENT"))) return notice(app, .warning, agent_line);
     if (comptime !experiment_build.included) return app_mcp_runtime.trustFolder(app);
     if (state.running()) return notice(app, .warning, busy_line);
     if (words.len == 0) return list(app, state, job_alloc, hooks_enabled);
@@ -423,9 +423,9 @@ test "/trust lists the folder's hooks and saves nothing, and /trust yes trusts t
     try trustStep(&app, &state, " yes ", true);
     try testing.expectEqualStrings(trusted_line, app.last());
     try testing.expect(folder.trustFileExists());
-    const trust_file = try hooks_trust.path(alloc, folder.home);
+    const trust_file = try folder_trust.path(alloc, folder.home);
     defer alloc.free(trust_file);
-    var store = try hooks_trust.load(alloc, trust_file);
+    var store = try folder_trust.load(alloc, trust_file);
     defer store.deinit(alloc);
     try testing.expect(store.isFolderTrusted(folder.workspace));
 

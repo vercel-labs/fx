@@ -171,7 +171,7 @@ pub fn variables(identity: Identity, tell: Tell) [6 + bridge_variable_names.len]
     const told: Identity = if (tell.identity) identity else .{};
     return .{
         // Tells a program that fx's agent started it. fx reads the same name to
-        // tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
+        // tell its own agent from another one (`folder_trust/refusedForAgent`).
         .{ .name = "AI_AGENT", .value = "fx" },
         .{ .name = session_id_name, .value = nonEmpty(told.session_id) },
         .{ .name = agent_name, .value = nonEmpty(told.agent) },

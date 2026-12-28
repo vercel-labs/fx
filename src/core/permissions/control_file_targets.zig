@@ -11,7 +11,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const pathing = @import("../workspace/pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
-const trust_file_name = @import("../hooks_host/hooks_host.zig").trust.trust_file_name;
+const trust_file_name = @import("../folder_trust/folder_trust.zig").trust_file_name;
 
 /// What a file tool's target is. For `settings`, a change needs the person only when it changes a key in
 /// `authority_keys`.

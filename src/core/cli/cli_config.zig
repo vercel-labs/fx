@@ -2248,13 +2248,13 @@ test "fixed-seed fuzz of change and parseOverride keeps authority keys locked fo
             try checkAuthorityAgentInput(text);
         }
     }
-    const hooks_trust = @import("../hooks_host/hooks_host.zig").trust;
+    const folder_trust = @import("../folder_trust/folder_trust.zig");
     for (0..1_000) |_| {
         const len = rng.uintLessThan(usize, 8);
         for (buf[0..len]) |*byte| byte.* = rng.int(u8);
         const s = buf[0..len];
-        try std.testing.expectEqual(std.mem.eql(u8, s, "fx"), hooks_trust.refusedForAgent(s));
+        try std.testing.expectEqual(std.mem.eql(u8, s, "fx"), folder_trust.refusedForAgent(s));
     }
-    try std.testing.expect(!hooks_trust.refusedForAgent(null));
-    try std.testing.expect(hooks_trust.refusedForAgent("fx"));
+    try std.testing.expect(!folder_trust.refusedForAgent(null));
+    try std.testing.expect(folder_trust.refusedForAgent("fx"));
 }

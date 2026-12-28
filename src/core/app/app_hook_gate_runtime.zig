@@ -16,6 +16,7 @@ const testing_listener = @import("../shared/testing_listener.zig");
 const hooks_view = @import("../hooks/hooks.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 
 /// A permission mode change: from `old` to `target`. A reset (`/permissions reset`) goes to ask and
 /// clears the session grants. `typed` is whether a person typed `/permissions`: that command prints a
@@ -337,7 +338,7 @@ fn testLifecycle(workspace: []const u8, runtime: ?*runtime_lifecycle.UserHooksRu
 fn trustHooks(alloc: std.mem.Allocator, home: []const u8) !void {
     var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
     defer listed.deinit();
-    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
+    _ = try folder_trust.apply(alloc, home, &listed);
 }
 
 fn autoChange() Change {
