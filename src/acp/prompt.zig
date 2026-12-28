@@ -4653,7 +4653,6 @@ fn takeSteeringBoundary(
 }
 
 test "takeSteeringBoundary drains pending report continuations as intact child frames once" {
-    const agent_frame = @import("../core/shared/agent_frame.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
