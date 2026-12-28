@@ -34,8 +34,9 @@
    bounded by MaxSteps model calls (agent_step_limit), so the turn ends.
 
    Modelling choices:
-   - A model reply has 1..MaxCalls tool calls, run one after another, or is
-     the final reply.
+   - A model reply has 1..MaxCalls tool calls, started one after another, or
+     is the final reply. A run is the start of the tool: a shell command may
+     still run when the next call starts.
    - Every hook is configured, and no configured ask rule overrides an allow.
    - A failed hook is a deny when failBlocks is true (if_broken block), and no
      opinion when failBlocks is false (if_broken continue). The choice is fixed

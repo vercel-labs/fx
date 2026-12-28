@@ -1371,9 +1371,10 @@ describe("[dev-experiment:hooks] the hook steps of sequences S01 to S18", () => 
       wanted.push(
         "permission allowed mode call=" + call,
         "tool_start call=" + call,
-        "tool_end call=" + call,
       );
     }
+    // The shell commands of one reply run at the same time; fx takes their results in the order of the calls.
+    for (const call of ["call_1", "call_2", "call_3"]) wanted.push("tool_end call=" + call);
     wanted.push("model_request n=2", "turn_end");
     expect(sequenceDiff(withoutHookLoads(mainAgentSteps(steps, turn.json?.session_id, "S18"), "S18"), wanted)).toBeNull();
     expect(brokenRules(steps), "broken rules").toEqual([]);

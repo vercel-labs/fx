@@ -110,7 +110,7 @@ model_request 1
 
 **S17. An invalid own file:** `load own invalid > turn_end`, and no `fire` or `model_request`.
 
-**S18. Three tool calls in one reply:** each call has its own run. The three `fire PreToolUse` steps are in the order of the calls. No `tool_start` of a call comes before the `act` of the same call.
+**S18. Three tool calls in one reply:** each call has its own run. The three `fire PreToolUse` steps are in the order of the calls. No `tool_start` of a call comes before the `act` of the same call. The shell commands of one reply run at the same time, so all three `tool_start` steps come before the first `tool_end`. fx takes the results in the order of the calls, and `PostToolUse` runs for each one after its own `tool_end`.
 
 ## Rules for every trace
 
