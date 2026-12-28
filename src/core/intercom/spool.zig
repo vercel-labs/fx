@@ -128,6 +128,9 @@ pub const SpoolMessage = struct {
     /// Optional host-authored canonical root-user intent from a clean
     /// hop-0, same-workspace, same-class sending turn (`<= 4 KiB`).
     user_intent: ?[]const u8 = null,
+    /// Optional sender launch timestamp binding `user_intent` to a live
+    /// instance when a session ID is resumed.
+    from_started_ms: ?i64 = null,
 };
 
 pub const AckStatus = enum { delivered, denied, rejected, expired };
@@ -182,6 +185,7 @@ const WireMessage = struct {
     body: []const u8,
     notify_when_idle: ?bool = null,
     user_intent: ?[]const u8 = null,
+    from_started_ms: ?i64 = null,
 };
 
 const WireAck = struct {
@@ -209,6 +213,7 @@ const WireMessageDecode = struct {
     body: StrictString,
     notify_when_idle: ?bool = null,
     user_intent: ?StrictString = null,
+    from_started_ms: ?StrictInt(i64) = null,
 };
 
 const WireAckDecode = struct {
@@ -271,6 +276,7 @@ fn validMessageEnvelope(msg: SpoolMessage) bool {
     if (!validUtf8Text(msg.host, contact.max_host_bytes, false)) return false;
     if (!validUtf8Text(msg.body, max_message_bytes, true)) return false;
     if (msg.user_intent) |ui| if (!validUtf8Text(ui, max_user_intent_bytes, true)) return false;
+    if (msg.from_started_ms) |s| if (s < 0) return false;
     return true;
 }
 
@@ -320,6 +326,7 @@ fn encodeMessageFixed(msg: SpoolMessage, buf: *[max_message_bytes]u8) error{ Inv
         .body = msg.body,
         .notify_when_idle = if (msg.notify_when_idle) true else null,
         .user_intent = msg.user_intent,
+        .from_started_ms = msg.from_started_ms,
     }, .{ .emit_null_optional_fields = false }, &w) catch |err| switch (err) {
         error.WriteFailed => return error.MessageTooLarge,
     };
@@ -351,6 +358,7 @@ fn decodeMessageEnvelope(arena: Allocator, bytes: []const u8) DecodeError!SpoolM
         .body = wire.body.value,
         .notify_when_idle = wire.notify_when_idle orelse false,
         .user_intent = if (wire.user_intent) |ui| ui.value else null,
+        .from_started_ms = if (wire.from_started_ms) |s| s.value else null,
     };
     if (!validMessageEnvelope(msg)) return error.Invalid;
     return msg;
@@ -3736,15 +3744,22 @@ test "SpoolMessage user_intent round-trips when valid and rejects oversize or co
         .host = "studio",
         .body = "deploy please",
         .user_intent = "current_request: deploy landing page\n",
+        .from_started_ms = 1_234,
     };
     const encoded = try encodeMessageFixed(base, &buf);
     const decoded = try decodeMessage(a, encoded);
     try std.testing.expectEqualStrings("current_request: deploy landing page\n", decoded.user_intent.?);
+    try std.testing.expectEqual(@as(?i64, 1_234), decoded.from_started_ms);
 
     var no_intent = base;
     no_intent.user_intent = null;
+    no_intent.from_started_ms = null;
     const encoded_plain = try encodeMessageFixed(no_intent, &buf);
     try std.testing.expect(std.mem.find(u8, encoded_plain, "user_intent") == null);
+    try std.testing.expect(std.mem.find(u8, encoded_plain, "from_started_ms") == null);
+    var bad_start = base;
+    bad_start.from_started_ms = -1;
+    try std.testing.expectError(error.Invalid, encodeMessageFixed(bad_start, &buf));
     try std.testing.expectEqual(@as(?[]const u8, null), (try decodeMessage(a, encoded_plain)).user_intent);
 
     var bad_ctrl = base;

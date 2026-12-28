@@ -1050,6 +1050,7 @@ pub const ToolInfo = struct {
     scope_len: usize = 0,
     host_buf: [contact.max_host_bytes]u8 = undefined,
     host_len: usize = 0,
+    started_ms: i64 = 0,
 
     pub fn scope(self: *const ToolInfo) []const u8 {
         return self.scope_buf[0..self.scope_len];

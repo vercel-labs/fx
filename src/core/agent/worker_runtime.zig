@@ -503,6 +503,7 @@ pub const QueuedPrompt = struct {
     /// same-workspace, same-class peer session for contextual auto-review.
     /// Compiled to `void` when native experiments are off or on wasm.
     peer_user_intent: if (peer_mentions_enabled) ?[]u8 else void = if (peer_mentions_enabled) null else {},
+    peer_user_intent_revoked: if (peer_mentions_enabled) bool else void = if (peer_mentions_enabled) false else {},
     /// Runtime-derived delivery state. The worker retains ownership in every state.
     delivery: PromptDelivery = .ordinary,
     /// Steering that would have stopped the running turn as it came, but
@@ -569,6 +570,7 @@ pub const QueuedPrompt = struct {
 
     pub fn peerUserIntent(self: *const QueuedPrompt) []const u8 {
         if (comptime !peer_mentions_enabled) return "";
+        if (self.peer_user_intent_revoked) return "";
         return self.peer_user_intent orelse "";
     }
 };
@@ -5585,6 +5587,11 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         for (self.queued_prompts.items) |*prompt| {
+            if (comptime peer_mentions_enabled) {
+                if (prompt.permission_mode != snapshot.mode or snapshot.mode != .auto) {
+                    prompt.peer_user_intent_revoked = true;
+                }
+            }
             prompt.permission_mode = snapshot.mode;
         }
     }

@@ -182,6 +182,8 @@ pub const ToolExecutionRequest = struct {
     peer_tainted: bool = false,
     session_message_pin: if (command_admission.session_message_pin_supported) ?command_admission.SessionMessagePin else void =
         if (command_admission.session_message_pin_supported) null else {},
+    session_message_user_opened: if (command_admission.session_message_pin_supported) bool else void =
+        if (command_admission.session_message_pin_supported) false else {},
     session_grants: []const PermissionGrant,
     live_authority: ?LiveToolAuthority = null,
     expected_mcp_runtime_generation: ?u64 = null,

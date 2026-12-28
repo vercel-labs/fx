@@ -250,6 +250,7 @@ pub const Context = struct {
     monitors: ?*monitor.Registry = null,
     session_message: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageHandle else void = if (tool_dispatch.session_message_supported) null else {},
     session_message_pin: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessagePin else void = if (tool_dispatch.session_message_supported) null else {},
+    session_message_user_opened: if (tool_dispatch.session_message_supported) bool else void = if (tool_dispatch.session_message_supported) false else {},
     command_timeout_ms: ?usize = null,
     command_timeout_started_ms: ?i64 = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
@@ -559,6 +560,7 @@ pub fn executeToolCallAuthorized(
     execution_ctx.peer_tainted = request.peer_tainted;
     if (comptime tool_dispatch.session_message_supported) {
         execution_ctx.session_message_pin = if (request.session_message_pin) |pin| sessionMessagePinFromAdmission(pin) else null;
+        execution_ctx.session_message_user_opened = request.session_message_user_opened;
     }
     execution_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
     execution_ctx.output_chunk_presentation_group_id = request.presentation_group_id;
@@ -2675,7 +2677,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .session_message = ctx.session_message,
         .session_message_pin = ctx.session_message_pin,
         .session_message_user_intent = if (comptime tool_dispatch.session_message_supported)
-            if (!ctx.peer_tainted and ctx.session_message != null and ctx.lifecycle_scope.kind == .interactive)
+            if (!ctx.peer_tainted and ctx.session_message != null and ctx.session_message_user_opened and ctx.lifecycle_scope.kind == .interactive)
                 auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse ""
             else
                 ""

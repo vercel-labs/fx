@@ -2728,14 +2728,20 @@ pub fn Runtime(comptime App: type) type {
                 const forwarded_intent: ?[]const u8 = if (valid_envelope and
                     !is_cli and
                     msg.source == .intercom and
+                    msg.from_mode == .auto and
+                    std.mem.eql(u8, chat.mode, "auto") and
                     msg.hop == 0 and
                     hold_reason == null and
                     !used_watch_fallback and
-                    recipient_class != null and
-                    sender_info.class != null and
-                    sender_info.class == recipient_class and
-                    effective_sender_class == recipient_class and
-                    !sender_info.cross_folder)
+                    recipient_class == .prompting and
+                    sender_info.class == .prompting and
+                    effective_sender_class == .prompting and
+                    sender_info.mode_is_auto and
+                    !sender_info.cross_folder and
+                    msg.from_started_ms != null and
+                    sender_info.started_ms != null and
+                    msg.from_started_ms.? > 0 and
+                    msg.from_started_ms.? == sender_info.started_ms.?)
                     msg.user_intent
                 else
                     null;
@@ -3784,6 +3790,7 @@ const SenderTrust = struct {
     class: ?intercom.PeerClass = null,
     started_ms: ?i64 = null,
     cross_folder: bool = true,
+    mode_is_auto: bool = false,
 };
 
 fn resolveSenderTrust(
@@ -3809,6 +3816,7 @@ fn resolveSenderTrust(
             .class = intercom.PeerClass.classifyMode(entry.mode),
             .started_ms = entry.started_ms,
             .cross_folder = !std.mem.eql(u8, entry.folder, workspace_root),
+            .mode_is_auto = std.mem.eql(u8, entry.mode, "auto"),
         };
     }
     return .{};
@@ -4210,6 +4218,7 @@ fn toolInfoFn(raw: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool {
     var scope_len: usize = 0;
     var host_buf: [intercom.max_host_bytes]u8 = undefined;
     var host_len: usize = 0;
+    var started_ms: i64 = 0;
     {
         state.guard_mutex.lockUncancelable(io);
         defer state.guard_mutex.unlock(io);
@@ -4218,6 +4227,7 @@ fn toolInfoFn(raw: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool {
         @memcpy(scope_buf[0..scope_len], state.scope_buf[0..scope_len]);
         host_len = @min(state.host_len, host_buf.len);
         @memcpy(host_buf[0..host_len], state.host_buf[0..host_len]);
+        started_ms = state.started_ms;
     }
     const scope = if (scope_len > 0) scope_buf[0..scope_len] else intercom.scopeId(&scope_buf) orelse return false;
     const host = if (host_len > 0) host_buf[0..host_len] else intercom.hostName(&host_buf);
@@ -4227,6 +4237,7 @@ fn toolInfoFn(raw: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool {
     out.scope_len = sl;
     @memcpy(out.host_buf[0..hl], host[0..hl]);
     out.host_len = hl;
+    out.started_ms = started_ms;
     return true;
 }
 
@@ -4666,6 +4677,7 @@ const FakeDrainApp = struct {
     fail_post: bool = false,
     last_posted_msg_id: [intercom.msg_id_bytes]u8 = @splat(0),
     has_last_posted_msg_id: bool = false,
+    last_user_intent: ?[]u8 = null,
     posted: std.ArrayList(Posted) = .empty,
     status_notes: usize = 0,
     last_status_body: []const u8 = "",
@@ -4673,6 +4685,7 @@ const FakeDrainApp = struct {
     fn deinit(self: *@This()) void {
         for (self.posted.items) |item| self.alloc.free(item.text);
         self.posted.deinit(self.alloc);
+        if (self.last_user_intent) |ui| self.alloc.free(ui);
     }
 
     pub fn workspaceUntrustedForPeer(self: *const @This()) bool {
@@ -4686,6 +4699,24 @@ const FakeDrainApp = struct {
     pub fn showStatusNote(self: *@This(), notice: types.SemanticNotice) void {
         self.status_notes += 1;
         self.last_status_body = notice.body;
+    }
+
+    pub fn postPeerMailWithIntent(
+        self: *@This(),
+        agent: *FakeAgent,
+        text: []const u8,
+        author: types.MessageAuthor,
+        mail: agent_frame.MailKind,
+        peer_tainted: bool,
+        msg_id: []const u8,
+        user_intent: ?[]const u8,
+    ) !void {
+        if (self.last_user_intent) |prev| {
+            self.alloc.free(prev);
+            self.last_user_intent = null;
+        }
+        if (user_intent) |ui| self.last_user_intent = try self.alloc.dupe(u8, ui);
+        try self.postPeerMailWithId(agent, text, author, mail, peer_tainted, msg_id);
     }
 
     pub fn postPeerMailWithId(
@@ -6915,4 +6946,70 @@ test "reconcilePendingInFlight prunes missing unpersisted entries, backoff caps 
     st.setWorkspace(io, alloc, "relative/invalid");
     try std.testing.expectEqual(@as(?[]u8, null), try toolCopyWorkspaceFn(&st, io, alloc));
     st.setWorkspace(io, alloc, "/Users/example/c");
+}
+
+test "drainSlot forwards user_intent strictly on live same-workspace auto->auto hop-0 matching started_ms" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = struct {
+        id: []const u8,
+        sender_id: []const u8 = "sender-a",
+        source: intercom.Source = .intercom,
+        contact_mode: []const u8 = "auto",
+        msg_mode: intercom.SenderMode = .auto,
+        recv_mode: []const u8 = "auto",
+        folder: []const u8 = "/Users/example/repo",
+        hop: u8 = 0,
+        from_started_ms: ?i64 = 1_000,
+        expect_forwarded: bool,
+    };
+    const cases = [_]Case{
+        .{ .id = "10000000000000000000000000000001", .expect_forwarded = true },
+        .{ .id = "10000000000000000000000000000002", .contact_mode = "full-access", .msg_mode = .full_access, .recv_mode = "full-access", .expect_forwarded = false },
+        .{ .id = "10000000000000000000000000000003", .contact_mode = "ask", .msg_mode = .ask, .recv_mode = "auto", .expect_forwarded = false },
+        .{ .id = "10000000000000000000000000000004", .contact_mode = "ask", .msg_mode = .auto, .recv_mode = "auto", .expect_forwarded = false },
+        .{ .id = "10000000000000000000000000000005", .recv_mode = "ask", .expect_forwarded = false },
+        .{ .id = "10000000000000000000000000000006", .folder = "/Users/example/other", .expect_forwarded = false },
+        .{ .id = "10000000000000000000000000000007", .hop = 1, .expect_forwarded = false },
+        .{ .id = "10000000000000000000000000000008", .from_started_ms = null, .expect_forwarded = false },
+        .{ .id = "10000000000000000000000000000009", .from_started_ms = 2_000, .expect_forwarded = false },
+        .{ .id = "1000000000000000000000000000000a", .sender_id = "cli", .source = .cli, .msg_mode = .auto, .expect_forwarded = false },
+    };
+    const intent = "current_request: deploy landing page\n";
+    for (cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var v2: FakeV2 = .{ .session_id = "recv-1" };
+        var app: FakeDrainApp = undefined;
+        const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
+        defer FakeDrainRuntime.withdrawAll(&app);
+        defer app.deinit();
+        const scope = app.intercom.dirs.?.scope;
+        var sender: ?intercom.Offer = if (c.source == .intercom)
+            try publishTestContact(io, scope, c.sender_id, c.contact_mode, c.folder, "studio")
+        else
+            null;
+        defer if (sender) |*s| s.withdraw(io, scope);
+        try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
+            .msg_id = c.id,
+            .source = c.source,
+            .from_id = c.sender_id,
+            .from_name = "calm-fox",
+            .from_mode = c.msg_mode,
+            .to_id = "recv-1",
+            .sent_ms = 1_000,
+            .hop = c.hop,
+            .host = "studio",
+            .body = "go",
+            .user_intent = intent,
+            .from_started_ms = c.from_started_ms,
+        }, 1_000));
+        FakeDrainRuntime.drainSlot(&app, slot, .{ .id = "recv-1", .title = "recv", .mode = c.recv_mode, .state = .idle, .agent = &app.main_agent }, scope, 1_000, 1_000);
+        try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
+        if (c.expect_forwarded) {
+            try std.testing.expectEqualStrings(intent, app.last_user_intent.?);
+        } else {
+            try std.testing.expectEqual(@as(?[]u8, null), app.last_user_intent);
+        }
+    }
 }

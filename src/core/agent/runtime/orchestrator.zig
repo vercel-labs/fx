@@ -13435,7 +13435,7 @@ noinline fn buildReviewTurnContext(
         },
         .trusted_root_context = trusted_root_context,
         .peer_forwarded_root_context = if (comptime permission_auto_classifier.session_message_evidence_supported)
-            if (config.origin == .root and has_opening_peer and !peer_tainted_prefix and !checkpoint_peer_prefix and !has_suffix_peer)
+            if (config.origin == .root and has_opening_peer and job.permission_mode == .auto and !peer_tainted_prefix and !checkpoint_peer_prefix and !has_suffix_peer)
                 auto_classifier_context.rootUserRequestContext(job.peerUserIntent()) orelse ""
             else
                 ""
@@ -20340,7 +20340,7 @@ fn processQueuedPromptLoop(
                         .root_user_evidence_complete = true,
                         .authorized_image_catalog = job.authorized_image_catalog,
                         .current_turn_messages = within_turn_suffix.items,
-                        .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
+                        .peer_tainted = config.peer_tainted or job.author == .peer or job.peer_tainted or finalization.peer_tainted_prefix or (if (job.resumed.checkpoint) |cp| cp.execution.peer_tainted_prefix else false) or hasPeerMessage(within_turn_suffix.items),
                         .admitted_calls = parallel_scope.executable_admitted[0..executable_admitted_count],
                         .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                         .agent_settings = job.agent_settings,
@@ -21732,7 +21732,7 @@ fn processQueuedPromptLoop(
                 .root_user_evidence_complete = true,
                 .authorized_image_catalog = job.authorized_image_catalog,
                 .current_turn_messages = within_turn_suffix.items,
-                .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
+                .peer_tainted = config.peer_tainted or job.author == .peer or job.peer_tainted or finalization.peer_tainted_prefix or (if (job.resumed.checkpoint) |cp| cp.execution.peer_tainted_prefix else false) or hasPeerMessage(within_turn_suffix.items),
                 .session_grants = execution_grants,
                 .live_authority = if (live_authority) |resolved| resolved.authority else null,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
@@ -21753,6 +21753,7 @@ fn processQueuedPromptLoop(
                 .trace_turn_id = step_ctx.turn_id,
                 .trace_step_id = step_ctx.step_id,
                 .session_message_pin = permission_outcome.session_message_pin,
+                .session_message_user_opened = if (comptime @FieldType(runtime_tool_contracts.ToolExecutionRequest, "session_message_user_opened") != void) job.author == .user else {},
                 .has_trailing_ready_call = hasTrailingReadyCall(
                     prepared_tool_calls,
                     preparation_batch.preparations,
@@ -23898,6 +23899,7 @@ test "buildReviewTurnContext sets peer taint, opener, and omission across root a
         var prompt_buf = "deploy".*;
         job.prompt = &prompt_buf;
         job.peer_tainted = true;
+        job.permission_mode = .auto;
         var intent_buf = "current_request: deploy landing page\n".*;
         job.peer_user_intent = &intent_buf;
         const config = fixture.config();
@@ -23932,6 +23934,16 @@ test "buildReviewTurnContext sets peer taint, opener, and omission across root a
         job.peer_user_intent = &bad_buf;
         const bad = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
         try std.testing.expectEqualStrings("", bad.peer_forwarded_root_context);
+
+        job.peer_user_intent = &intent_buf;
+        job.peer_user_intent_revoked = true;
+        const revoked = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", revoked.peer_forwarded_root_context);
+
+        job.peer_user_intent_revoked = false;
+        job.permission_mode = .yolo;
+        const yolo_ctx = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", yolo_ctx.peer_forwarded_root_context);
     }
 }
 

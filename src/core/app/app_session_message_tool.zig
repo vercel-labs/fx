@@ -836,12 +836,13 @@ fn callSend(
 
     const forwarded_intent: ?[]const u8 = if (comptime tool_dispatch.session_message_supported) blk: {
         if (hop != 0 or ctx.session_message_peer_turn or target_scope != .same_workspace_same_class) break :blk null;
+        if (ctx.permission_mode != .auto or !std.mem.eql(u8, target.mode, "auto")) break :blk null;
+        if (info.started_ms <= 0) break :blk null;
         const intent = ctx.session_message_user_intent;
         if (intent.len == 0 or intent.len > intercom.max_user_intent_bytes) break :blk null;
         break :blk intent;
     } else null;
-
-    const enqueued = intercom.spoolEnqueue(io, scope_dir, .{
+    const base_msg: intercom.SpoolMessage = .{
         .msg_id = spool_msg_id,
         .source = .intercom,
         .from_id = handle.self_id,
@@ -855,7 +856,18 @@ fn callSend(
         .body = input.message,
         .notify_when_idle = arm_idle_watch,
         .user_intent = forwarded_intent,
-    }, now_ms) catch |err| return switch (err) {
+        .from_started_ms = if (forwarded_intent != null) info.started_ms else null,
+    };
+    const enqueue_res = intercom.spoolEnqueue(io, scope_dir, base_msg, now_ms) catch |err| blk: {
+        if (err == error.MessageTooLarge and forwarded_intent != null) {
+            var without_intent = base_msg;
+            without_intent.user_intent = null;
+            without_intent.from_started_ms = null;
+            break :blk intercom.spoolEnqueue(io, scope_dir, without_intent, now_ms);
+        }
+        break :blk err;
+    };
+    const enqueued = enqueue_res catch |err| return switch (err) {
         error.MessageTooLarge => failEnvelope(ctx.allocator, .failed, message_id, "Encoded message exceeds the 64 KiB limit.", .too_large, false),
         error.Invalid => failEnvelope(ctx.allocator, .failed, message_id, "Message contains invalid UTF-8 or disallowed control characters.", .invalid, false),
         else => failEnvelope(ctx.allocator, .failed, message_id, "Could not enqueue message.", .io_error, true),
