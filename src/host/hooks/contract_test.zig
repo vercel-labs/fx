@@ -297,8 +297,8 @@ test "hook file problems and refusals have the exact text of behaviors.md" {
     defer alloc.free(old);
     try std.testing.expectEqualStrings(
         "fx cannot read ~/.fx/hooks.json: it has the old hook format, which fx does not support any more.\n" ++
-            "fx has no event \"PreCompact\", so its hook is not in the new file.\n" ++
-            "The same hooks in the new format:\n{\n  \"hooks\": {}\n}",
+            "The same hooks in the new format:\n{\n  \"hooks\": {}\n}\n" ++
+            "fx has no event \"PreCompact\", so its hook is not in the new file.",
         old,
     );
 }
