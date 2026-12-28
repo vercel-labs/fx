@@ -122,7 +122,7 @@ fn reviewGatewayConfig(
     model: []const u8,
 ) !permission_auto_classifier.ParseOutcome {
     var local = config;
-    var reviewer = permission_auto_classifier.Reviewer.withTransportModel(
+    const reviewer = permission_auto_classifier.Reviewer.withTransportModel(
         .{
             .context = @ptrCast(&local),
             .send_fn = sendGatewayReview,
@@ -132,8 +132,6 @@ fn reviewGatewayConfig(
         permission_auto_classifier.Reviewer.default_timeout_ms,
         model,
     );
-    // Only the gateway chat reviewer reads the user's stored answers by handle.
-    reviewer.reads_stored_results = true;
     return reviewer.review(alloc, request);
 }
 
@@ -344,8 +342,6 @@ const FakeStream = struct {
     saw_single_attempt_only: bool = true,
     saw_expected_model_only: bool = true,
     saw_required_tool_payload: bool = true,
-    saw_read_tool: bool = false,
-    first_offers_decision: bool = false,
     deadlines: [2]?std.Io.Clock.Timestamp = .{ null, null },
 
     fn execute(
@@ -367,8 +363,6 @@ const FakeStream = struct {
         self.saw_expected_model_only = self.saw_expected_model_only and std.mem.eql(u8, model, self.expected_model);
         self.saw_required_tool_payload = self.saw_required_tool_payload and
             std.mem.find(u8, payload, "permission_decision") != null;
-        self.saw_read_tool = self.saw_read_tool or std.mem.find(u8, payload, "\"name\":\"read_prior_result\"") != null;
-        if (self.calls == 0) self.first_offers_decision = std.mem.find(u8, payload, "\"name\":\"permission_decision\"") != null;
         const outcome = self.outcomes[@min(self.calls, self.outcomes.len - 1)];
         self.calls += 1;
         return switch (outcome) {
@@ -497,36 +491,6 @@ test "gateway review sends the read turns after the pending results" {
     const read_result = std.mem.find(u8, body, "read-result-marker").?;
     try std.testing.expect(pending < read_call);
     try std.testing.expect(read_call < read_result);
-}
-
-fn unusedStoredRead(_: *anyopaque, _: Allocator, _: []const u8) anyerror![]u8 {
-    return error.StoredResultMissing;
-}
-
-test "gateway review offers the read tool only when the review has stored answers" {
-    var cancel = std.atomic.Value(bool).init(false);
-    var unused: u8 = 0;
-    const entries = [_]permission_auto_classifier.PriorToolResultEntry{.{
-        .tool_call_id = "ask",
-        .tool_name = "ask_user_question",
-        .content = "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]",
-        .user_answer = true,
-        .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = 40 },
-    }};
-    var with_answers = testRequest();
-    with_answers.prior_tool_results = .{ .entries = &entries };
-    with_answers.stored_results = .{ .context = @ptrCast(&unused), .read_fn = unusedStoredRead };
-    var fake = FakeStream{ .outcomes = &.{.valid} };
-    var held = try reviewGatewayConfig(testConfig(&fake, &cancel), std.testing.allocator, with_answers, reviewer_model);
-    defer held.deinit(std.testing.allocator);
-    try std.testing.expect(!fake.saw_read_tool);
-    try std.testing.expect(fake.first_offers_decision);
-
-    var plain = FakeStream{ .outcomes = &.{.valid} };
-    var cleared = try reviewGatewayConfig(testConfig(&plain, &cancel), std.testing.allocator, testRequest(), reviewer_model);
-    defer cleared.deinit(std.testing.allocator);
-    try std.testing.expect(!plain.saw_read_tool);
-    try std.testing.expect(plain.first_offers_decision);
 }
 
 test "gateway review caches only the static policy prefix per model family" {

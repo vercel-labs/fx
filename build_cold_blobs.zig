@@ -27,7 +27,6 @@ pub fn addModule(b: *std.Build) *std.Build.Module {
     ) catch @panic("OOM");
 
     emitThemesPack(b, wf, w);
-    emitSingleFile(b, wf, w, "review_policy", "src/core/permissions/review_policy_template.txt");
     emitSingleFile(b, wf, w, "auto_review_policy", "src/core/permissions/auto_review_policy.txt");
     emitSingleFile(b, wf, w, "bring_back", "src/core/runner/vercel/bring_back_script.txt");
     emitPack(b, wf, w, "shell_capture", &.{

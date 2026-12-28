@@ -95,11 +95,6 @@ pub const themes = LazyPack(
     cold_blobs.themes_spans,
 );
 
-pub const review_policy = LazyBlob(
-    "review_policy",
-    cold_blobs.review_policy_compressed,
-    cold_blobs.review_policy_raw_len,
-);
 pub const auto_review_policy = LazyBlob("auto_review_policy", cold_blobs.auto_review_policy_compressed, cold_blobs.auto_review_policy_raw_len);
 
 pub const bring_back = LazyBlob(
@@ -137,10 +132,10 @@ pub fn themeIndex(comptime name: []const u8) u8 {
 
 test "cold_blob inflates each blob once and stays idempotent" {
     const before_all = inflationCount();
-    const policy_a = review_policy.get();
-    const policy_b = review_policy.get();
+    const policy_a = auto_review_policy.get();
+    const policy_b = auto_review_policy.get();
     try std.testing.expectEqual(policy_a.ptr, policy_b.ptr);
-    try std.testing.expectEqual(cold_blobs.review_policy_raw_len, policy_a.len);
+    try std.testing.expectEqual(cold_blobs.auto_review_policy_raw_len, policy_a.len);
     const after_policy = inflationCount();
     try std.testing.expect(after_policy >= before_all);
 
@@ -173,7 +168,7 @@ test "cold_blob inflates each blob once and stays idempotent" {
     }
 
     const after_first_pass = inflationCount();
-    _ = review_policy.get();
+    _ = auto_review_policy.get();
     _ = bring_back.get();
     _ = shell_capture.slice(0);
     _ = themes.slice(0);
@@ -187,8 +182,8 @@ test "cold_blob LazyBlob is thread-safe on concurrent first access" {
 
     const ProbeBlob = LazyBlob(
         "thread_probe",
-        cold_blobs.review_policy_compressed,
-        cold_blobs.review_policy_raw_len,
+        cold_blobs.auto_review_policy_compressed,
+        cold_blobs.auto_review_policy_raw_len,
     );
 
     const Worker = struct {
@@ -199,7 +194,7 @@ test "cold_blob LazyBlob is thread-safe on concurrent first access" {
         }
     };
 
-    const expected = review_policy.get();
+    const expected = auto_review_policy.get();
     const before = inflationCount();
     var start = std.atomic.Value(bool).init(false);
     var ok = std.atomic.Value(bool).init(true);

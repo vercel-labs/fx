@@ -1039,12 +1039,6 @@
       "iterations": 200000
     },
     {
-      "name": "stored_answer_reads",
-      "module": "fx",
-      "test": "stored answer reads stay inside their limits and their text on fuzzed reviewer calls",
-      "iterations": 250000
-    },
-    {
       "name": "request_wrapper_text",
       "module": "fx",
       "test": "request wrappers sent as JSON text unwrap as tool_args reads them",
@@ -1499,12 +1493,6 @@
       "module": "fx",
       "test": "rex_rule records decoder never fails",
       "iterations": 25000
-    },
-    {
-      "name": "command_environment_evidence",
-      "module": "fx",
-      "test": "command environment evidence keeps its lines on fuzzed shells",
-      "iterations": 30000
     },
     {
       "name": "linux_proc_parse",

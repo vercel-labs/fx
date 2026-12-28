@@ -63,12 +63,6 @@ pub const Prompter = struct {
         return response;
     }
 
-    /// Whether a person or a parent's own check answers this prompt: who may
-    /// let an action whose safety review gave no decision run.
-    pub fn reachesCheck(self: Prompter) bool {
-        return self.person_answers or self.parent_checks;
-    }
-
     /// Whether a person answers this prompt, at once or through the parents'
     /// checks. Only a person allows a change to fx's control files
     /// (`control_file_targets.zig`).

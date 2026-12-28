@@ -1,5 +1,4 @@
 const std = @import("std");
-const auto_review = @import("auto_review.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -7,8 +6,6 @@ const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
 
 const max_root_user_bytes: usize = 1024;
-const max_persisted_permission_feedback_bytes: usize = 320;
-const max_same_turn_permission_feedback_bytes: usize = 384;
 const current_label = "current_request: ";
 const first_root_user_label = "first_root_user_request: ";
 const recent_root_user_label = "recent_root_user_request: ";
@@ -17,16 +14,9 @@ const trusted_permission_feedback_label = "trusted_user_permission_feedback: ";
 const omitted_permission_feedback_label = "omitted_trusted_user_permission_feedback: ";
 const content_omission_marker = " [... omitted ...] ";
 const count_marker_reserve: usize = 64;
-/// The fewest bytes the root requests keep beside the permission feedback: the three request labels with their line
-/// ends, an omission count, and an omission marker for each request.
-const min_root_request_bytes: usize = current_label.len + first_root_user_label.len + recent_root_user_label.len + 3 +
-    count_marker_reserve + 3 * content_omission_marker.len;
-/// The most bytes of permission feedback a root context keeps once feedback from earlier turns, the turn itself, and
-/// a subagent's turn are merged: the newest answers that fit, with the rest counted as omitted.
-const max_merged_permission_feedback_bytes: usize = max_root_user_bytes - min_root_request_bytes;
 
 fn isCanonicalRootUserContext(context: []const u8) bool {
-    if (context.len == 0 or context.len > (if (auto_review.active()) @as(usize, 8 * 1024) else max_root_user_bytes) or
+    if (context.len == 0 or context.len > 8 * 1024 or
         !std.mem.endsWith(u8, context, "\n"))
     {
         return false;
@@ -185,62 +175,7 @@ pub const Opener = struct {
 /// (`tests/tla/auto_classifier/TrustedContext.tla` TrustOnlyUser). Compacted
 /// summaries are never the user's words. Caller owns the returned slice.
 pub fn forTurn(alloc: Allocator, opener: ?Opener, history: []const types.HistoryTurn) ![]u8 {
-    if (auto_review.active()) return forTurnV4(alloc, opener, history);
-    const current: ?[]const u8 = if (opener) |message| switch (message.author) {
-        .user => message.text,
-        .parent, .child => null,
-    } else null;
-    return buildFromHistory(alloc, current, history);
-}
-
-fn buildFromHistory(
-    alloc: Allocator,
-    current_request: ?[]const u8,
-    history: []const types.HistoryTurn,
-) ![]u8 {
-    var turns: std.ArrayList([]const u8) = .empty;
-    defer turns.deinit(alloc);
-    var permission_feedback: std.ArrayList([]const u8) = .empty;
-    defer permission_feedback.deinit(alloc);
-
-    var has_compacted_summary = false;
-    var compacted_prefix_turns: usize = 0;
-    for (history) |turn| {
-        switch (turn) {
-            .compacted_summary => |entry| {
-                has_compacted_summary = true;
-                compacted_prefix_turns = @max(
-                    compacted_prefix_turns,
-                    entry.removed_turn_count,
-                );
-                try permission_feedback.appendSlice(
-                    alloc,
-                    entry.permission_feedback,
-                );
-            },
-            // A turn a subagent's report opened holds no request of the
-            // user's; the user's answers in it are still the user's.
-            .assistant => |entry| {
-                if (entry.user.author == .user) try turns.append(alloc, entry.user.text);
-                try appendExecutionPermissionFeedback(alloc, &permission_feedback, entry.execution);
-            },
-            .interrupted => |entry| {
-                if (entry.user.author == .user) try turns.append(alloc, entry.user.text);
-                try appendExecutionPermissionFeedback(alloc, &permission_feedback, entry.execution);
-            },
-        }
-    }
-    if (current_request) |request| {
-        try turns.append(alloc, request);
-    } else if (turns.items.len == 0) return alloc.dupe(u8, "");
-
-    return buildRootUserContextWithFeedback(
-        alloc,
-        turns.items,
-        permission_feedback.items,
-        if (has_compacted_summary) @max(@as(usize, 1), compacted_prefix_turns) else 0,
-        !has_compacted_summary,
-    );
+    return forTurnV4(alloc, opener, history);
 }
 
 /// Builds canonical context from a verified root-user lane and its selected
@@ -259,64 +194,24 @@ pub fn buildRootUserContextFromVerifiedRequests(
     {
         try turns.append(alloc, current_request);
     }
-    return buildRootUserContextWithFeedback(
+    return buildRootUserContextBounded(
         alloc,
         turns.items,
-        &.{},
+        max_root_user_bytes,
         if (evidence_complete) 0 else 1,
         evidence_complete,
     );
 }
 
-/// Returns a bounded trusted-only projection for a tool execution. Human
-/// permission feedback is included, while assistant/tool review evidence is
-/// intentionally excluded. Caller owns the returned slice.
+/// Returns a bounded trusted-only projection for a tool execution. Caller owns
+/// the returned slice.
 pub fn buildToolExecutionRootUserContext(
     alloc: Allocator,
     root_user_context: []const u8,
     trusted_permission_feedback: []const []const u8,
 ) ![]u8 {
-    if (auto_review.active()) return alloc.dupe(u8, root_user_context);
-    const new_feedback = try buildTrustedPermissionFeedback(
-        alloc,
-        trusted_permission_feedback,
-        max_same_turn_permission_feedback_bytes,
-    );
-    defer alloc.free(new_feedback);
-    if (new_feedback.len == 0) return alloc.dupe(u8, root_user_context);
-
-    const feedback_start = canonicalFeedbackStart(root_user_context);
-    const merged_feedback = try mergePermissionFeedback(
-        alloc,
-        root_user_context[feedback_start..],
-        new_feedback,
-    );
-    defer alloc.free(merged_feedback);
-    const root_requests = root_user_context[0..feedback_start];
-    if (root_requests.len + merged_feedback.len <= max_root_user_bytes) {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try out.writer.writeAll(root_requests);
-        try out.writer.writeAll(merged_feedback);
-        return try out.toOwnedSlice();
-    }
-
-    if (merged_feedback.len + min_root_request_bytes > max_root_user_bytes) {
-        return error.RootUserContextOverflow;
-    }
-    const requests = try rebuildRootRequestsBounded(
-        alloc,
-        root_requests,
-        max_root_user_bytes - merged_feedback.len,
-    );
-    defer alloc.free(requests);
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll(requests);
-    try out.writer.writeAll(merged_feedback);
-    std.debug.assert(out.written().len <= max_root_user_bytes);
-    return try out.toOwnedSlice();
+    _ = trusted_permission_feedback;
+    return alloc.dupe(u8, root_user_context);
 }
 
 fn canonicalFeedbackStart(context: []const u8) usize {
@@ -328,139 +223,6 @@ fn canonicalFeedbackStart(context: []const u8) usize {
         start = @min(start, index + 1);
     }
     return start;
-}
-
-fn mergePermissionFeedback(
-    alloc: Allocator,
-    existing: []const u8,
-    appended: []const u8,
-) ![]u8 {
-    var kept: std.ArrayList([]const u8) = .empty;
-    defer kept.deinit(alloc);
-    var omitted: usize = 0;
-    for ([_][]const u8{ existing, appended }) |block| {
-        var lines = std.mem.splitScalar(u8, block, '\n');
-        while (lines.next()) |line| {
-            if (line.len == 0) continue;
-            if (std.mem.startsWith(u8, line, trusted_permission_feedback_label)) {
-                try kept.append(alloc, line);
-                continue;
-            }
-            if (std.mem.startsWith(u8, line, omitted_permission_feedback_label)) {
-                const count = std.fmt.parseInt(
-                    usize,
-                    line[omitted_permission_feedback_label.len..],
-                    10,
-                ) catch return error.InvalidRootUserContext;
-                omitted +|= count;
-                continue;
-            }
-            return error.InvalidRootUserContext;
-        }
-    }
-    // Each block is bounded on its own, but blocks from earlier turns, this turn, and a subagent's turn add up: keep
-    // the newest answers that fit and count the older ones as omitted, so the requests keep their room.
-    var first_kept = kept.items.len;
-    var used: usize = 0;
-    while (first_kept > 0) {
-        const line = kept.items[first_kept - 1];
-        const omission_reserve = if (omitted > 0 or first_kept > 1) count_marker_reserve else 0;
-        if (used + line.len + 1 + omission_reserve > max_merged_permission_feedback_bytes) break;
-        used += line.len + 1;
-        first_kept -= 1;
-    }
-    omitted +|= first_kept;
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    for (kept.items[first_kept..]) |line| {
-        try out.writer.writeAll(line);
-        try out.writer.writeByte('\n');
-    }
-    if (omitted > 0) {
-        try fmt_rt.print(&out.writer, "{s}{d}\n", .{ omitted_permission_feedback_label, omitted });
-    }
-    std.debug.assert(out.written().len <= max_merged_permission_feedback_bytes);
-    return try out.toOwnedSlice();
-}
-
-fn rebuildRootRequestsBounded(
-    alloc: Allocator,
-    context: []const u8,
-    max_bytes: usize,
-) ![]u8 {
-    const current = lineValue(context, current_label) orelse
-        return error.InvalidRootUserContext;
-    const first = lineValue(context, first_root_user_label);
-
-    var recent: std.ArrayList([]const u8) = .empty;
-    defer recent.deinit(alloc);
-    var lines = std.mem.splitScalar(u8, context, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, recent_root_user_label)) {
-            try recent.append(alloc, line[recent_root_user_label.len..]);
-        }
-    }
-
-    var turns: std.ArrayList([]const u8) = .empty;
-    defer turns.deinit(alloc);
-    if (first) |value| try turns.append(alloc, value);
-    var index = recent.items.len;
-    while (index > 0) {
-        index -= 1;
-        try turns.append(alloc, recent.items[index]);
-    }
-    try turns.append(alloc, current);
-
-    const prior_omitted = if (lineValue(context, omitted_root_user_label)) |value|
-        std.fmt.parseInt(usize, value, 10) catch 0
-    else
-        0;
-    return buildRootUserContextBounded(
-        alloc,
-        turns.items,
-        max_bytes,
-        prior_omitted,
-        first != null,
-    );
-}
-
-fn buildRootUserContextWithFeedback(
-    alloc: Allocator,
-    turns: []const []const u8,
-    permission_feedback: []const []const u8,
-    prior_omitted_root_turns: usize,
-    first_root_user_is_proven: bool,
-) ![]u8 {
-    const feedback = try buildTrustedPermissionFeedback(
-        alloc,
-        permission_feedback,
-        max_persisted_permission_feedback_bytes,
-    );
-    defer alloc.free(feedback);
-    const requests = try buildRootUserContextBounded(
-        alloc,
-        turns,
-        max_root_user_bytes - feedback.len,
-        prior_omitted_root_turns,
-        first_root_user_is_proven,
-    );
-    defer alloc.free(requests);
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll(requests);
-    try out.writer.writeAll(feedback);
-    std.debug.assert(out.written().len <= max_root_user_bytes);
-    return try out.toOwnedSlice();
-}
-
-fn lineValue(context: []const u8, label: []const u8) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, context, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, label)) return line[label.len..];
-    }
-    return null;
 }
 
 const RequiredAnchorBudgets = struct {
@@ -606,50 +368,6 @@ fn buildRootUserContextBounded(
     return try out.toOwnedSlice();
 }
 
-fn appendExecutionPermissionFeedback(
-    alloc: Allocator,
-    feedback: *std.ArrayList([]const u8),
-    execution: types.ExecutionMemory,
-) !void {
-    for (execution.tool_steps) |step| {
-        for (step.tool_results) |result| {
-            for (result.permission_feedback) |item| {
-                if (item.len > 0) try feedback.append(alloc, item);
-            }
-        }
-    }
-}
-
-fn buildTrustedPermissionFeedback(
-    alloc: Allocator,
-    feedback: []const []const u8,
-    max_bytes: usize,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    var selected: usize = 0;
-    var index = feedback.len;
-    while (index > 0) {
-        index -= 1;
-        const omission_reserve = if (index > 0) count_marker_reserve else 0;
-        const encoded = try encodeText(alloc, feedback[index]);
-        defer alloc.free(encoded);
-        const used = out.written().len;
-        const overhead = trusted_permission_feedback_label.len + 1;
-        if (used + overhead + content_omission_marker.len + omission_reserve > max_bytes) break;
-        try out.writer.writeAll(trusted_permission_feedback_label);
-        try writeHeadTail(&out.writer, encoded, max_bytes - used - overhead - omission_reserve);
-        try out.writer.writeByte('\n');
-        selected += 1;
-    }
-    const omitted = feedback.len - selected;
-    if (omitted > 0) {
-        try fmt_rt.print(&out.writer, "{s}{d}\n", .{ omitted_permission_feedback_label, omitted });
-    }
-    std.debug.assert(out.written().len <= max_bytes);
-    return try out.toOwnedSlice();
-}
-
 fn encodeText(alloc: Allocator, raw: []const u8) ![]u8 {
     const encoded = try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize));
     return encoded.bytes;
@@ -715,10 +433,7 @@ test "root user context reserves capacity for every required oversized anchor" {
     try std.testing.expect(std.mem.find(u8, context, "older-middle-one-marker") == null);
     try std.testing.expect(std.mem.find(u8, context, "older-middle-two-marker") == null);
     try std.testing.expect(std.mem.find(u8, context, "older-middle-three-marker") == null);
-    try std.testing.expectEqualStrings(
-        "3",
-        lineValue(context, omitted_root_user_label).?,
-    );
+    try std.testing.expect(std.mem.find(u8, context, omitted_root_user_label ++ "3\n") != null);
 }
 
 test "root user context redistributes unused required anchor capacity" {
@@ -738,10 +453,10 @@ test "root user context redistributes unused required anchor capacity" {
 
     try std.testing.expectEqual(max_root_user_bytes, context.len);
     try std.testing.expect(isCanonicalRootUserContext(context));
-    try std.testing.expectEqualStrings("current", lineValue(context, current_label).?);
+    try std.testing.expect(std.mem.startsWith(u8, context, current_label ++ "current\n"));
     try std.testing.expect(std.mem.find(u8, context, "first-required-marker") != null);
     try std.testing.expect(std.mem.find(u8, context, "newest-recent-required-marker") != null);
-    try std.testing.expect(lineValue(context, omitted_root_user_label) == null);
+    try std.testing.expect(std.mem.find(u8, context, omitted_root_user_label) == null);
 }
 
 test "a compacted prefix stays unknown, and its summary is never the user's words" {
@@ -907,97 +622,4 @@ test "root user request context excludes permission feedback" {
     try std.testing.expect(rootUserRequestContext(
         "current_request: missing terminator",
     ) == null);
-}
-
-test "tool execution context remains canonical when trusted feedback is appended" {
-    const alloc = std.testing.allocator;
-    const context = try buildToolExecutionRootUserContext(
-        alloc,
-        "current_request: create the requested child\n",
-        &.{"allow this exact operation"},
-    );
-    defer alloc.free(context);
-
-    try std.testing.expectEqualStrings(
-        "current_request: create the requested child\n",
-        context,
-    );
-    try std.testing.expect(isCanonicalRootUserContext(context));
-}
-
-test "tool execution context keeps omitted feedback after newly appended feedback" {
-    const alloc = std.testing.allocator;
-    const context = try buildToolExecutionRootUserContext(
-        alloc,
-        "current_request: create the requested child\n" ++
-            "trusted_user_permission_feedback: preserve the existing amendment\n" ++
-            "omitted_trusted_user_permission_feedback: 2\n",
-        &.{"allow this exact operation"},
-    );
-    defer alloc.free(context);
-
-    try std.testing.expectEqualStrings(
-        "current_request: create the requested child\n" ++
-            "trusted_user_permission_feedback: preserve the existing amendment\n" ++
-            "omitted_trusted_user_permission_feedback: 2\n",
-        context,
-    );
-    try std.testing.expect(isCanonicalRootUserContext(context));
-}
-
-test "feedback merged across a subagent hop stays within the context bound and keeps the newest answer" {
-    const alloc = std.testing.allocator;
-    // A root turn with every request anchor, older requests left out, and persisted feedback near its own bound.
-    const persisted = "trusted_user_permission_feedback: " ++ text_utils.repeat("p", 60) ++ "\n";
-    const root =
-        "current_request: run the release checks\n" ++
-        "first_root_user_request: set up the project\n" ++
-        "recent_root_user_request: fix the failing test\n" ++
-        "omitted_proven_root_user_turns: 3\n" ++
-        persisted ++ persisted ++ persisted;
-    try std.testing.expect(isCanonicalRootUserContext(root));
-
-    // The person answers prompts at length in the root turn, then again in the subagent's turn.
-    const root_answer = "keep the root turn's answer " ++ text_utils.repeat("r", 80);
-    const root_turn = try buildToolExecutionRootUserContext(alloc, root, &.{ root_answer, root_answer, root_answer });
-    defer alloc.free(root_turn);
-    try std.testing.expect(isCanonicalRootUserContext(root_turn));
-    var child_text: [320]u8 = undefined;
-    const prefix = "the newest answer ";
-    @memcpy(child_text[0..prefix.len], prefix);
-    for ([_]usize{ 60, 140, 220, 300 }) |child_len| {
-        @memset(child_text[prefix.len..child_len], 'c');
-        const child_turn = try buildToolExecutionRootUserContext(alloc, root_turn, &.{child_text[0..child_len]});
-        defer alloc.free(child_turn);
-        try std.testing.expect(child_turn.len <= max_root_user_bytes);
-        try std.testing.expect(isCanonicalRootUserContext(child_turn));
-        try std.testing.expect(std.mem.find(u8, child_turn, prefix) == null);
-    }
-}
-
-test "tool execution context bounds structured root fields before appending feedback" {
-    const alloc = std.testing.allocator;
-    const root =
-        "current_request: " ++ text_utils.repeat("a", 380) ++ "\n" ++
-        "first_root_user_request: b\n" ++
-        "recent_root_user_request: " ++ text_utils.repeat("c", 380) ++ "\n" ++
-        "omitted_proven_root_user_turns: 2\n" ++
-        "trusted_user_permission_feedback: preserve the existing amendment\n" ++
-        "omitted_trusted_user_permission_feedback: 2\n";
-    try std.testing.expect(isCanonicalRootUserContext(root));
-
-    const context = try buildToolExecutionRootUserContext(
-        alloc,
-        root,
-        &.{"allow this exact operation"},
-    );
-    defer alloc.free(context);
-
-    try std.testing.expect(context.len <= max_root_user_bytes);
-    try std.testing.expect(isCanonicalRootUserContext(context));
-    try std.testing.expect(std.mem.find(u8, context, first_root_user_label) != null);
-    try std.testing.expect(std.mem.find(u8, context, recent_root_user_label) != null);
-    try std.testing.expect(std.mem.find(u8, context, "preserve the existing amendment") != null);
-    try std.testing.expect(std.mem.find(u8, context, trusted_permission_feedback_label) != null);
-    try std.testing.expect(std.mem.find(u8, context, omitted_permission_feedback_label) != null);
 }

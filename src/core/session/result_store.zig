@@ -634,7 +634,7 @@ pub fn readByRangeManagedWithCap(
 
 /// The whole stored text of one handle, for a review that reads it by handle.
 /// Fails with `ResultTooLarge` above `read_max_bytes`. The caller owns the text.
-pub fn readWholeManaged(
+fn readWholeManaged(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
     handle: []const u8,

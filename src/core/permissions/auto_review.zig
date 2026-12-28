@@ -14,9 +14,6 @@ pub const ShellClass = enum { reversible_no_exec, reversible_exec, needs_review 
 const ActionInfo = struct { tool: []const u8, cmd: []const u8, cwd: []const u8, ws: []const u8, origin: []const u8 = "root" };
 const EditedFile = struct { path: []const u8, content: []const u8 };
 pub const ParseOutcome = union(enum) { valid: struct { decision: auto_classifier.Decision, rationale: []const u8 }, invalid: auto_classifier.InvalidReason };
-pub fn active() bool {
-    return true;
-}
 fn inList(list: []const []const u8, needle: []const u8, ci: bool) bool {
     for (list) |it| if (if (ci) std.ascii.eqlIgnoreCase(it, needle) else std.mem.eql(u8, it, needle)) return true;
     return false;

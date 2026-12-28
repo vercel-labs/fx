@@ -365,7 +365,6 @@
         "src/core/monitor/schedule.zig",
         "src/core/output/diff.zig",
         "src/core/output/turn_clock.zig",
-        "src/core/permissions/auto_classifier.zig",
         "src/core/permissions/control_file_targets.zig",
         "src/core/profiles/profiles.zig",
         "src/core/profiles/started_with.zig",
@@ -860,19 +859,6 @@
         "zig-test": "command_classification"
       },
       "why": "Fuzz target command_classification covering src/core/shell_command/command_classification.zig."
-    },
-    "fuzz:command_environment_evidence": {
-      "covers": [
-        "src/core/permissions/auto_classifier.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/command_environment_evidence/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "command_environment_evidence"
-      },
-      "why": "Fuzz target command_environment_evidence covering src/core/permissions/auto_classifier.zig."
     },
     "fuzz:command_lex": {
       "covers": [
@@ -3345,19 +3331,6 @@
         "zig-test": "still_image_first_frame"
       },
       "why": "Fuzz target still_image_first_frame covering src/core/images/still_image.zig."
-    },
-    "fuzz:stored_answer_reads": {
-      "covers": [
-        "src/core/permissions/auto_classifier.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/stored_answer_reads/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "stored_answer_reads"
-      },
-      "why": "Fuzz target stored_answer_reads covering src/core/permissions/auto_classifier.zig."
     },
     "fuzz:subagent_call_label": {
       "covers": [

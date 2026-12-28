@@ -248,7 +248,7 @@ fn trim_segment(command: []const u8, raw_start: usize, raw_end: usize) PipeSegme
 /// Conservative shell-shape detector for syntax that needs a real shell parser.
 /// It recognizes common unquoted compound/subshell ASCII metacharacters only;
 /// it intentionally does not model every POSIX shell grammar production.
-pub fn unsafe_compound_indicator(command: []const u8) bool {
+fn unsafe_compound_indicator(command: []const u8) bool {
     if (check_input(command)) |_| {} else |_| return true;
 
     var scan: ShellScan = .{};
