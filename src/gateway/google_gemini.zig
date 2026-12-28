@@ -535,7 +535,7 @@ fn refusedApiKeyFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.E
 }
 
 /// Google's own sentence follows only when fx holds the credential and can
-/// mask it; a host's key could be quoted in it (RULES.md R4.8).
+/// mask it; a host's key could be quoted in it (RULES S3).
 fn formatFailedRequestMessage(
     alloc: Allocator,
     status_code: u16,
