@@ -1,10 +1,13 @@
-// Outside proofs for hooks v2 commands: failed writes keep the user's file,
-// concurrent commands keep every change, and control text cannot reach the screen.
+// `fx hook` from the outside: failed writes keep the user's file, commands at the same time keep every change,
+// a signal leaves no hook behind, and control text cannot reach the screen.
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HookWorld } from "./hook-harness";
-import { runFx } from "../evals/eval-helpers";
+import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
+import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { processGroupAlive } from "./process-alive";
 
 let worlds: HookWorld[] = [];
 afterEach(() => {
@@ -55,11 +58,35 @@ function trustWithFullList(home: string): void {
   writeFileSync(join(home, ".fx", "hooks-trust.json"), text);
 }
 
+/// Starts `fx hook test` for a hook that beats into a file until something stops it, and waits for the first beat.
+/// `ignoreInt` starts fx with SIGINT ignored, as a shell does for a background job.
+async function startBeatingHook(world: HookWorld, ignoreInt: boolean) {
+  const pidFile = join(world.workspace, "hook.pid");
+  const beatFile = join(world.workspace, "hook.beat");
+  const fifo = join(world.workspace, "hook.fifo");
+  makeFifo(fifo);
+  const body = `exec 3> '${fifo}'; echo $$ > '${pidFile}'; while :; do echo beat >> '${beatFile}'; sleep 0.05; done`;
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "beating", tool: "shell", command: "/bin/sh", args: ["-c", body], timeout: 60 }] } });
+  await world.trust();
+  // Every process of the hook holds the FIFO open, so end of file means that all of them are gone.
+  const hookGone = untilWritersGone(fifo);
+  const start = ignoreInt ? 'trap "" INT; exec "$0" "$@"' : 'exec "$0" "$@"';
+  const child: ChildProcess = nodeSpawn("/bin/sh", ["-c", start, FX_BIN, "hook", "test", "beating"], {
+    cwd: world.workspace,
+    env: plainEnv(fxChildEnv({ HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1" })),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = childExited(child);
+  const beats = () => (existsSync(beatFile) ? readFileSync(beatFile, "utf8").split("\n").length - 1 : 0);
+  await untilChange(world.workspace, () => pidWritten(pidFile) && beats() >= 1);
+  return { child, exited, hookGone, beats, pid: Number(readFileSync(pidFile, "utf8").trim()) };
+}
+
 function printRawEscape(text: string): boolean {
   return text.includes("\x1b");
 }
 
-describe("[dev-experiment:hooks] hooks v2 command proofs", () => {
+describe("[dev-experiment:hooks] fx hook commands", () => {
   test("failed writes never lose a hook or a schema line", async () => {
     const world = makeWorld();
     const existing = JSON.stringify(
@@ -915,5 +942,53 @@ describe("[dev-experiment:hooks] hooks v2 command proofs", () => {
     });
     expect(trustEvil.code, trustEvil.stderr).toBe(0);
     expect(printRawEscape(trustEvil.stdout)).toBe(false);
+  }, 60_000);
+
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    test(`${signal} to fx hook test ends fx and every process of the hook`, async () => {
+      const { child, exited, hookGone, pid } = await startBeatingHook(makeWorld(), false);
+      try {
+        expect(processGroupAlive(pid)).toBe(true);
+        child.kill(signal);
+        expect(await exited).toBe(true);
+        expect(await hookGone).toBe(true);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
+    }, 60_000);
+  }
+
+  test("a SIGINT that fx starts ignored leaves the hook running, and SIGTERM then ends both", async () => {
+    const world = makeWorld();
+    const { child, exited, hookGone, beats, pid } = await startBeatingHook(world, true);
+    try {
+      const before = beats();
+      child.kill("SIGINT");
+      await untilChange(world.workspace, () => beats() >= before + 3);
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+      expect(processGroupAlive(pid)).toBe(true);
+      child.kill("SIGTERM");
+      expect(await exited).toBe(true);
+      expect(await hookGone).toBe(true);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+  }, 60_000);
+
+  test("log and disable say in words what is wrong with their file, also in JSON", async () => {
+    const world = makeWorld();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "true" }] } });
+    mkdirSync(join(world.home, ".fx", "logs", "hook-runs.jsonl"), { recursive: true });
+    mkdirSync(join(world.home, ".fx", "hooks-trust.json.lock"));
+    for (const [args, kind] of [[["hook", "log"], "hook_log"], [["hook", "disable", "guard"], "hook_state"]] as const) {
+      const text = await world.fx([...args]);
+      expect(text.code, args.join(" ")).toBe(1);
+      expect(text.stderr.trim().length, args.join(" ")).toBeGreaterThan(20);
+      expect(text.stderr, "an error name is not words").not.toMatch(/\b[A-Z][a-z]+[A-Z][A-Za-z]+\b/);
+      const json = await world.fx([...args, "--json"]);
+      expect(json.code, args.join(" ")).toBe(1);
+      expect(JSON.parse(json.stdout)).toMatchObject({ kind, error: text.stderr.trim() });
+    }
   }, 60_000);
 });

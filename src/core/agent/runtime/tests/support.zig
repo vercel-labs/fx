@@ -29,8 +29,6 @@ const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
 const host_hooks = @import("../../../../host/hooks/hooks.zig");
-const host_trust = @import("../../../../host/hooks/trust.zig");
-const hooks_lib = @import("libfx_hooks");
 const folder_trust = @import("../../../folder_trust/folder_trust.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const close_latch = @import("../../../shared/close_latch.zig");
@@ -3146,6 +3144,15 @@ pub const SteerAfterExecutionsPulse = struct {
     }
 };
 
+/// Trusts every hook in the files, as `fx hook trust` does, and starts the runner on them.
+pub fn startTrustedHooks(alloc: std.mem.Allocator, home: []const u8, workspace: []const u8) !host_hooks.Hooks {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const trusted = try host_hooks.commands.trustAll(arena_state.allocator(), home, workspace);
+    if (trusted != .ok) return error.HooksNotTrusted;
+    return host_hooks.Hooks.init(alloc, .{ .enabled = true, .home = home, .place = .elsewhere });
+}
+
 /// A temp profile and workspace for a user hooks runtime, set up as the user-hook tests set them up.
 pub const UserStopFixture = struct {
     tmp: std.testing.TmpDir,
@@ -3190,16 +3197,7 @@ pub const UserStopFixture = struct {
         defer alloc.free(hooks_json);
         try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        const tag: hooks_lib.Tag = if (std.mem.eql(u8, event, "Stop")) .stop else if (std.mem.eql(u8, event, "PreToolUse")) .pre_tool_use else if (std.mem.eql(u8, event, "PostToolUse")) .post_tool_use else if (std.mem.eql(u8, event, "UserPromptSubmit")) .user_prompt_submit else if (std.mem.eql(u8, event, "SessionStart")) .session_start else unreachable;
-        const args = [_][]const u8{ "-c", command };
-        const hook: hooks_lib.Hook = .{ .event = tag, .id = "test-hook", .command = "/bin/sh", .args = &args, .timeout = 60, .if_broken = .block };
-        var store: folder_trust.Store = .{};
-        defer store.deinit(alloc);
-        _ = try store.approveHook(alloc, file_path, hook.id, host_trust.hookHash(hook));
-        const trust_file = try folder_trust.path(alloc, self.home);
-        defer alloc.free(trust_file);
-        try folder_trust.save(alloc, trust_file, &store);
-        return try host_hooks.Hooks.init(alloc, .{ .enabled = true, .home = self.home, .place = .elsewhere });
+        return try startTrustedHooks(alloc, self.home, self.workspace);
     }
 
     /// Writes the profile's hooks file, then starts a user hooks runtime that reads it.
@@ -3263,15 +3261,7 @@ pub const UserStopHook = struct {
         defer alloc.free(hooks_json);
         try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        const args = [_][]const u8{script_path};
-        const hook: hooks_lib.Hook = .{ .event = .stop, .id = "test-hook", .command = "/bin/sh", .args = &args, .timeout = 60, .if_broken = .block };
-        var store: folder_trust.Store = .{};
-        defer store.deinit(alloc);
-        _ = try store.approveHook(alloc, file_path, hook.id, host_trust.hookHash(hook));
-        const trust_file = try folder_trust.path(alloc, fixture.home);
-        defer alloc.free(trust_file);
-        try folder_trust.save(alloc, trust_file, &store);
-        const hooks = try host_hooks.Hooks.init(alloc, .{ .enabled = true, .home = fixture.home, .place = .elsewhere });
+        const hooks = try startTrustedHooks(alloc, fixture.home, fixture.workspace);
         return .{ .fixture = fixture, .hooks = hooks };
     }
 

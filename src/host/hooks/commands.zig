@@ -12,6 +12,7 @@ const config_runtime = @import("../../core/config/config_runtime.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const profile_paths = @import("../../core/shared/profile_paths.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const error_words = @import("../../core/shared/error_words.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 
 const Allocator = std.mem.Allocator;
@@ -161,13 +162,13 @@ fn readHookFile(arena: Allocator, path: []const u8, display: []const u8) Allocat
         error.FileNotFound => return .missing,
         error.IsDir => return .{ .failed = try fail(arena, "HookFileRead", "fx cannot read {s}: it is a folder.", .{display}) },
         error.AccessDenied, error.PermissionDenied => return .{ .failed = try fail(arena, "HookFileRead", "fx cannot read {s}: fx has no permission to read it.", .{display}) },
-        else => return .{ .failed = try fail(arena, "HookFileRead", "fx cannot read {s}: {s}", .{ display, @errorName(err) }) },
+        else => return .{ .failed = try fail(arena, "HookFileRead", "fx cannot read {s}: {f}", .{ display, error_words.of(err) }) },
     };
     defer file.close(io);
     const bytes = io_mod.readFileToEnd(arena, &file, hooks_lib.limits.max_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .failed = try fail(arena, "HookFileRead", "fx cannot read {s}: it is larger than 1 MiB.", .{display}) },
-        else => return .{ .failed = try fail(arena, "HookFileRead", "fx cannot read {s}: {s}", .{ display, @errorName(err) }) },
+        else => return .{ .failed = try fail(arena, "HookFileRead", "fx cannot read {s}: {f}", .{ display, error_words.of(err) }) },
     };
     if (bytes.len > hooks_lib.limits.max_file_bytes) return .{ .failed = try fail(arena, "HookFileRead", "fx cannot read {s}: it is larger than 1 MiB.", .{display}) };
     return .{ .bytes = bytes };
@@ -250,7 +251,7 @@ fn lockHookFile(arena: Allocator, path: []const u8, display: []const u8) Allocat
     const lock = folder_trust.lockWriters(arena, path, folder_trust.trust_lock_wait_ms) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TrustFileBusy => return .{ .failed = try fail(arena, "HookFileBusy", "the hook file is busy; try again", .{}) },
-        else => return .{ .failed = try fail(arena, "HookFileLock", "could not lock {s}: {s}", .{ display, @errorName(err) }) },
+        else => return .{ .failed = try fail(arena, "HookFileLock", "could not lock {s}: {f}", .{ display, error_words.of(err) }) },
     };
     return .{ .held = lock };
 }
@@ -278,7 +279,7 @@ fn writeTempAndVerify(arena: Allocator, path: []const u8, display: []const u8, e
         existing_permissions = stat.permissions;
     } else |err| switch (err) {
         error.FileNotFound => {},
-        else => return try fail(arena, "HookFileWrite", "could not write {s}: {s}", .{ display, @errorName(err) }),
+        else => return try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) }),
     }
     const permissions = existing_permissions orelse std.Io.File.Permissions.fromMode(0o600);
     const temp_path = try std.fmt.allocPrint(arena, "{s}.tmp.{d}", .{ path, io_mod.milliTimestamp() });
@@ -286,14 +287,14 @@ fn writeTempAndVerify(arena: Allocator, path: []const u8, display: []const u8, e
     defer if (cleanup) std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
     {
         var file = std.Io.Dir.createFileAbsolute(io, temp_path, .{ .truncate = true, .permissions = permissions }) catch |err| {
-            return try fail(arena, "HookFileWrite", "could not write {s}: {s}", .{ display, @errorName(err) });
+            return try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) });
         };
         defer file.close(io);
         file.writeStreamingAll(io, text) catch |err| {
-            return try fail(arena, "HookFileWrite", "could not write {s}: {s}", .{ display, @errorName(err) });
+            return try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) });
         };
         file.sync(io) catch |err| {
-            return try fail(arena, "HookFileWrite", "could not write {s}: {s}", .{ display, @errorName(err) });
+            return try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) });
         };
     }
     const now = readCurrentBytes(arena, path) catch |err| switch (err) {
@@ -303,7 +304,7 @@ fn writeTempAndVerify(arena: Allocator, path: []const u8, display: []const u8, e
     const same = if (expected) |before| (now != null and std.mem.eql(u8, before, now.?)) else now == null;
     if (!same) return try fail(arena, "HookFileChanged", "the hook file changed while fx prepared the change; run the command again", .{});
     std.Io.Dir.renameAbsolute(temp_path, path, io) catch |err| {
-        return try fail(arena, "HookFileWrite", "could not write {s}: {s}", .{ display, @errorName(err) });
+        return try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) });
     };
     cleanup = false;
     if (std.Io.Dir.path.dirname(path)) |folder| {
@@ -352,13 +353,13 @@ fn writablePath(arena: Allocator, path: []const u8, display: []const u8) Allocat
     const io = io_mod.getIo();
     const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{ .path = path },
-        else => return .{ .failed = try fail(arena, "HookFileWrite", "could not write {s}: {s}", .{ display, @errorName(err) }) },
+        else => return .{ .failed = try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) }) },
     };
     if (stat.kind != .sym_link) return .{ .path = path };
     const target = io_mod.realpathAlloc(arena, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound => return .{ .failed = try fail(arena, "HookFileLink", "fx cannot write {s}: it is a link that points to nothing.", .{display}) },
-        else => return .{ .failed = try fail(arena, "HookFileLink", "fx cannot write {s}: it is a link that cannot be followed: {s}", .{ display, @errorName(err) }) },
+        else => return .{ .failed = try fail(arena, "HookFileLink", "fx cannot write {s}: it is a link that cannot be followed: {f}", .{ display, error_words.of(err) }) },
     };
     return .{ .path = target };
 }
@@ -540,7 +541,7 @@ fn errorFailure(arena: Allocator, err: anyerror) Allocator.Error!Failure {
         error.FolderRefused => fail(arena, "FolderRefused", "fx does not trust this folder as a whole.", .{}),
         error.ProjectHookNeedsFolderTrust => fail(arena, "ProjectHookNeedsFolderTrust", "a project hook needs the folder trusted first; run fx hook trust.", .{}),
         error.TrustRefused => fail(arena, "TrustFileRefused", "The trust file was refused: fx could not read it", .{}),
-        else => fail(arena, @errorName(err), "fx hook: {s}", .{@errorName(err)}),
+        else => fail(arena, @errorName(err), "fx hook: {f}", .{error_words.of(err)}),
     };
 }
 
@@ -557,7 +558,7 @@ fn mcpFailureMessage(arena: Allocator, home: []const u8, failure: config_runtime
         .lock => profile_paths.settingsLockPath(arena, home) catch return error.OutOfMemory,
         .file => profile_paths.settingsPath(arena, home) catch return error.OutOfMemory,
     };
-    return std.fmt.allocPrint(arena, "{s} the servers in {s}: could not save the settings at {s}: {s}", .{ taking, project_mcp_file, settings, @errorName(failure.err) });
+    return std.fmt.allocPrint(arena, "{s} the servers in {s}: could not save the settings at {s}: {f}", .{ taking, project_mcp_file, settings, error_words.of(failure.err) });
 }
 
 pub fn trustAll(arena: Allocator, home: []const u8, workspace_root: []const u8) Allocator.Error!Outcome(Trusted) {
@@ -839,12 +840,12 @@ fn readLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]cons
     const io = io_mod.getIo();
     var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
-        else => return try fail(arena, "LogReadFailed", "could not read the hook log at {s}: {s}", .{ path, @errorName(err) }),
+        else => return try fail(arena, "LogReadFailed", "could not read the hook log at {s}: {f}", .{ path, error_words.of(err) }),
     };
     defer file.close(io);
     const text = io_mod.readFileToEnd(arena, &file, max_log_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return try fail(arena, "LogReadFailed", "could not read the hook log at {s}: {s}", .{ path, @errorName(err) }),
+        else => return try fail(arena, "LogReadFailed", "could not read the hook log at {s}: {f}", .{ path, error_words.of(err) }),
     };
     if (text.len > max_log_bytes) return try fail(arena, "LogReadFailed", "the hook log at {s} is too large", .{path});
     var rows = std.mem.splitScalar(u8, text, '\n');

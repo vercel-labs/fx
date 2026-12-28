@@ -8,6 +8,7 @@ import { FX_BIN } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { expectHookRan, HOOK_TIMEOUT, HookWorld, type HookRun } from "./hook-harness";
 import { spawnFx } from "./fx-spawn";
+import { childExited } from "./hooks-helpers";
 import { liveProcessGroupPids, pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { rootSessionIds } from "./saved-sessions";
 import {
@@ -894,5 +895,115 @@ describe("[dev-experiment:hooks] what a hook answers", () => {
     expect(first.bodies).toEqual(second.bodies);
     expect(first.bodies[0]).toContain("Read the note.");
     expect(toolResultText(first.bodies[1]!, "call_1")).toContain("hello note");
+  }, HOOK_TIMEOUT);
+});
+
+describe("[dev-experiment:hooks] every tool call and prompt passes its hook", () => {
+  test("parallel read calls: PreToolUse runs for every call", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "watch", tool: "read_file", command: world.script("watch") }] } });
+    await world.trust();
+    writeFileSync(join(world.workspace, "a.txt"), "a\n");
+    writeFileSync(join(world.workspace, "b.txt"), "b\n");
+    const reply = () => fakeGatewaySse([
+      { type: "tool-call", toolCallId: "call_1", toolName: "read_file", input: { path: "a.txt" } },
+      { type: "tool-call", toolCallId: "call_2", toolName: "read_file", input: { path: "b.txt" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+    const turn = await world.ask("Read both.", [reply(), fakeGatewayFinalText("done")]);
+    expect(turn.code, turn.stderr).toBe(0);
+    expectHookRan(world, "watch", 2);
+  }, HOOK_TIMEOUT);
+
+  test("malformed call starts no PreToolUse and no tool", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "watch", tool: "shell", command: world.script("watch") }] } });
+    await world.trust();
+    const turn = await world.ask("Bad call.", [fakeGatewayToolCall("bad", "shell", ["not", "object"]), fakeGatewayFinalText("done")]);
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(world.runsOf("watch")).toHaveLength(0);
+    expect(existsSync(world.toolRan)).toBe(false);
+  }, HOOK_TIMEOUT);
+
+  test("a denied prompt and its context never reach a later resume request", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { UserPromptSubmit: [{ id: "guard", command: world.script("guard", `if grep -q BLOCKED_PROMPT "$INPUT"; then printf '%s' '{"decision":"deny","reason":"no","additional_context":"DENIED_CONTEXT"}'; else printf '%s' '{"additional_context":"FIRST_CONTEXT"}'; fi`) }] } });
+    await world.trust();
+    const first = await world.ask("hello first", [fakeGatewayFinalText("first reply")]);
+    expect(first.code, first.stderr).toBe(0);
+    expect(first.bodies[0]).toContain("FIRST_CONTEXT");
+    const id = first.json?.session_id;
+    expect(typeof id).toBe("string");
+    const second = await world.ask("BLOCKED_PROMPT please", [fakeGatewayFinalText("never")], { flags: ["--yolo", "--resume", id!] });
+    expect(second.bodies).toHaveLength(0);
+    expect(second.messages.join("\n")).toContain("no");
+    const third = await world.ask("next question", [fakeGatewayFinalText("second reply")], { flags: ["--yolo", "--resume", id!] });
+    expect(third.code, third.stderr).toBe(0);
+    expect(third.bodies).toHaveLength(1);
+    expect(third.bodies[0]).not.toContain("BLOCKED_PROMPT");
+    expect(third.bodies[0]).not.toContain("DENIED_CONTEXT");
+    expect(third.bodies[0]).toContain("hello first");
+  }, HOOK_TIMEOUT);
+
+  test("toolbox run shell: PreToolUse sees and matches the carried shell and its exact input", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "watch", tool: "shell", command: world.script("watch") }] } });
+    await world.trust();
+    const command = `touch '${world.toolRan}'`;
+    const turn = await world.ask("Run through toolbox.", [fakeGatewayToolCall("call_1", "toolbox", { run: "shell", arguments: { action: "run", command } }), fakeGatewayFinalText("done")]);
+    expect(turn.code, turn.stderr).toBe(0);
+    const runs = expectHookRan(world, "watch");
+    const input = JSON.parse(runs[0]!.stdin) as Record<string, any>;
+    expect(input.tool_name).toBe("shell");
+    expect(input.tool_input.command).toBe(command);
+    expect(existsSync(world.toolRan)).toBe(true);
+  }, HOOK_TIMEOUT);
+
+  test("a tool repeated in a later step runs PreToolUse again", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "watch", tool: "shell", command: world.script("watch") }] } });
+    await world.trust();
+    const turn = await world.ask("Run twice.", [fakeShellRun("call_1", "true"), fakeShellRun("call_2", "true"), fakeGatewayFinalText("done")]);
+    expect(turn.code, turn.stderr).toBe(0);
+    expectHookRan(world, "watch", 2);
+  }, HOOK_TIMEOUT);
+
+  test("cancel during PreToolUse stops the hook and runs no tool", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "slow", tool: "shell", command: world.script("slow", "exec sleep 30") }] } });
+    await world.trust();
+    const gateway = startFakeGateway([fakeShellRun("call_1", `touch '${world.toolRan}'`), fakeGatewayFinalText("never")]);
+    try {
+      const child = spawnFx(["ask", "--json", "--yolo", "Make the file."], { cwd: world.workspace, env: world.gatewayEnv(gateway), stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      child.stdout!.on("data", (b) => { out += String(b); });
+      await waitForCondition(() => world!.runsOf("slow").some((r) => r.start > 0), 5000);
+      child.kill("SIGINT");
+      await childExited(child);
+      expect(existsSync(world.toolRan)).toBe(false);
+      expect(out).not.toContain("never");
+      const pid = world.runsOf("slow")[0]!.pid;
+      expect(await waitForCondition(() => !processAlive(pid), 2000)).toBe(true);
+    } finally { gateway.stop(); }
+  }, HOOK_TIMEOUT);
+
+  test("cancel during a Stop hook keeps the finished answer", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { Stop: [{ id: "slow", command: world.script("slow", "exec sleep 30") }] } });
+    await world.trust();
+    const gateway = startFakeGateway([fakeGatewayFinalText("FINISHED_ANSWER")]);
+    try {
+      const child = spawnFx(["ask", "--json", "--yolo", "Say it."], { cwd: world.workspace, env: world.gatewayEnv(gateway), stdio: ["ignore", "pipe", "pipe"] });
+      child.stdout!.resume();
+      await waitForCondition(() => world!.runsOf("slow").some((r) => r.start > 0), 5000);
+      child.kill("SIGINT");
+      await childExited(child);
+      const logs = Array.from(new Bun.Glob("sessions/**/*.jsonl").scanSync({ cwd: join(world.home, ".fx"), dot: true }));
+      const saved = logs.map((name) => readFileSync(join(world.home, ".fx", name), "utf8")).join("\n");
+      expect(saved).toContain("FINISHED_ANSWER");
+      expect(saved).not.toContain("ended before completion");
+      const pid = world.runsOf("slow")[0]!.pid;
+      expect(await waitForCondition(() => !processAlive(pid), 2000)).toBe(true);
+    } finally { gateway.stop(); }
   }, HOOK_TIMEOUT);
 });

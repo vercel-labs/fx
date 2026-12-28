@@ -4,9 +4,6 @@ const io_mod = @import("../../../shared/io.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const testing_fifo = @import("../../../shared/testing_fifo.zig");
 const host_hooks = @import("../../../../host/hooks/hooks.zig");
-const host_trust = @import("../../../../host/hooks/trust.zig");
-const hooks_lib = @import("libfx_hooks");
-const folder_trust = @import("../../../folder_trust/folder_trust.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
 const test_support = @import("support.zig");
@@ -62,16 +59,7 @@ const StopFixture = struct {
         defer alloc.free(hooks_json);
         try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        const tag: hooks_lib.Tag = if (std.mem.eql(u8, event, "Stop")) .stop else if (std.mem.eql(u8, event, "PreToolUse")) .pre_tool_use else if (std.mem.eql(u8, event, "PostToolUse")) .post_tool_use else if (std.mem.eql(u8, event, "UserPromptSubmit")) .user_prompt_submit else if (std.mem.eql(u8, event, "SessionStart")) .session_start else unreachable;
-        const args = [_][]const u8{script_path};
-        const hook: hooks_lib.Hook = .{ .event = tag, .id = "test-hook", .command = "/bin/sh", .args = &args, .timeout = 60, .if_broken = .block };
-        var store: folder_trust.Store = .{};
-        defer store.deinit(alloc);
-        _ = try store.approveHook(alloc, file_path, hook.id, host_trust.hookHash(hook));
-        const trust_file = try folder_trust.path(alloc, self.home);
-        defer alloc.free(trust_file);
-        try folder_trust.save(alloc, trust_file, &store);
-        return try host_hooks.Hooks.init(alloc, .{ .enabled = true, .home = self.home, .place = .elsewhere });
+        return try test_support.startTrustedHooks(alloc, self.home, self.workspace);
     }
 };
 
