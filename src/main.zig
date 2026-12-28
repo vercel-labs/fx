@@ -32790,6 +32790,33 @@ test "wait card: an answer whose turn ended unseen does not hide the next turn's
     try fixture.expectCard(&fixture.payer);
 }
 
+test "an instance's answer that asks for the provider picker leaves its wait to the footer once the view has handled it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    var asker: TestAsker = .{ .child = try addTestInstanceAgent(&app, "second") };
+    defer {
+        asker.cancelTurn();
+        freeTestQueuedEvents(&asker.child.agent);
+        asker.child.agent.question_prompt.deinit(alloc);
+    }
+    try asker.ask();
+    try asker.child.agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, &.{"Switch provider"}, null);
+    asker.takeAnswer();
+    var buf: [128]u8 = undefined;
+    try passTestView(&app);
+    try std.testing.expectEqualStrings("", app.hiddenAgentWaitingNote(&buf));
+
+    // A draft keeps the composer, so the picker does not open, and the request
+    // still waits for the person.
+    try app.input_runtime.textReplacementState().replace(alloc, "keep me");
+    try asker.push(.open_provider_picker);
+    try passTestView(&app);
+    try std.testing.expectEqualStrings("fx 2 needs you", app.hiddenAgentWaitingNote(&buf));
+}
+
 /// Where the test last left one subagent's request.
 const AnsweredWaitStage = enum { idle, waits, asks, answered, queued, ending, resent };
 const AnsweredWaitStages = [3]AnsweredWaitStage;
