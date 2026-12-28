@@ -25352,7 +25352,6 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-
   test(
     "ACP reviews an action with the profile's review_model",
     async () => {

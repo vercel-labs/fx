@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
@@ -55,6 +55,17 @@ function createIsolatedRoot(settings: Record<string, unknown> = {}): IsolatedRoo
   );
   roots.push(root);
   return { root, home, workspace: realpathSync(workspace), tracePath };
+}
+
+function readTrace(tracePath: string): string {
+  return existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "(no trace written)";
+}
+
+function failureContext(root: IsolatedRoot, stderr = ""): string {
+  const trace = readTrace(root.tracePath).trim();
+  return [`trace:\n${trace || "(empty)"}`, stderr ? `stderr:\n${stderr}` : ""]
+    .filter(Boolean)
+    .join("\n");
 }
 
 function startRecordingStub() {
@@ -119,18 +130,19 @@ describe("review model override", () => {
             FX_REVIEW_MODEL: undefined,
             TYPESAFE_API_KEY: "e2e-ignored-key",
             TYPESAFE_BASE_URL: stub.url,
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "500",
           }),
           timeoutMs: TIMEOUT,
         },
       );
-      expect(result.code, `trace: ${root.tracePath}\n${result.stderr}`).toBe(0);
-      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
-      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expect(withoutToolArguments(result.stdout), failureContext(root)).toContain(EXECUTED_MARKER);
+      expect(gateway.classifierRequests, failureContext(root)).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
       ).toBe("openai/test-review-model");
-      expect(stub.requests).toHaveLength(0);
-      expect(gateway.evaluationRequests).toHaveLength(0);
+      expect(stub.requests, failureContext(root)).toHaveLength(0);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
     },
     TIMEOUT,
   );
@@ -153,30 +165,31 @@ describe("review model override", () => {
             FX_REVIEW_MODEL: undefined,
             TYPESAFE_API_KEY: "e2e-ignored-key",
             TYPESAFE_BASE_URL: stub.url,
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "500",
           }),
           timeoutMs: TIMEOUT,
         },
       );
-      expect(result.code, `trace: ${root.tracePath}\n${result.stderr}`).toBe(0);
-      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
-      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expect(withoutToolArguments(result.stdout), failureContext(root)).toContain(EXECUTED_MARKER);
+      expect(gateway.classifierRequests, failureContext(root)).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
       ).toBe("openai/gpt-5.6-luna");
-      expect(stub.requests).toHaveLength(0);
-      expect(gateway.evaluationRequests).toHaveLength(0);
+      expect(stub.requests, failureContext(root)).toHaveLength(0);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
     },
     TIMEOUT,
   );
 
   test(
-    "FX_REVIEW_MODEL=typesafeai/jev ignores TYPESAFE_API_KEY and TYPESAFE_BASE_URL and stays on the gateway chat path",
+    "FX_REVIEW_MODEL=typesafeai/jev fails closed before sending and ignores legacy TypeSafe env vars",
     async () => {
       const root = createIsolatedRoot();
       const stub = startRecordingStub();
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Ran the command."),
+        fakeGatewayFinalText("Review unavailable, holding."),
       ]);
       gateways.push(gateway);
       const result = await runFx(
@@ -192,24 +205,23 @@ describe("review model override", () => {
           timeoutMs: TIMEOUT,
         },
       );
-      expect(result.code, `trace: ${root.tracePath}\n${result.stderr}`).toBe(0);
-      expect(stub.requests, `trace: ${root.tracePath}`).toHaveLength(0);
-      expect(gateway.evaluationRequests, `trace: ${root.tracePath}`).toHaveLength(0);
-      expect(gateway.classifierRequests, `trace: ${root.tracePath}`).toHaveLength(1);
-      expect(
-        gateway.classifierRequests[0].headers.get("ai-language-model-id"),
-      ).toBe("typesafeai/jev");
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expect(withoutToolArguments(result.stdout), failureContext(root)).not.toContain(EXECUTED_MARKER);
+      expect(stub.requests, failureContext(root)).toHaveLength(0);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
+      expect(gateway.classifierRequests, failureContext(root)).toHaveLength(0);
+      expect(readTrace(root.tracePath)).toContain("reason=reviewer_removed");
     },
     TIMEOUT,
   );
 
   test(
-    "FX_REVIEW_MODEL=typesafe-ai/jev does not route to the gateway evaluation endpoint",
+    "FX_REVIEW_MODEL=typesafe-ai/jev fails closed without calling the gateway reviewer",
     async () => {
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Ran the command."),
+        fakeGatewayFinalText("Review unavailable, holding."),
       ]);
       gateways.push(gateway);
       const result = await runFx(
@@ -220,17 +232,45 @@ describe("review model override", () => {
             FX_REVIEW_MODEL: "typesafe-ai/jev",
             TYPESAFE_API_KEY: undefined,
             TYPESAFE_BASE_URL: undefined,
-            FX_TEST_REVIEW_RETRY_BUDGET_MS: "500",
           }),
           timeoutMs: TIMEOUT,
         },
       );
-      expect(result.code, `trace: ${root.tracePath}\n${result.stderr}`).toBe(0);
-      expect(gateway.evaluationRequests, `trace: ${root.tracePath}`).toHaveLength(0);
-      expect(gateway.classifierRequests, `trace: ${root.tracePath}`).toHaveLength(1);
-      expect(
-        gateway.classifierRequests[0].headers.get("ai-language-model-id"),
-      ).toBe("typesafe-ai/jev");
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expect(withoutToolArguments(result.stdout), failureContext(root)).not.toContain(EXECUTED_MARKER);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
+      expect(gateway.classifierRequests, failureContext(root)).toHaveLength(0);
+      expect(readTrace(root.tracePath)).toContain("reason=reviewer_removed");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "review_model in settings.json set to typesafeai/jev fails closed without calling the gateway reviewer",
+    async () => {
+      const root = createIsolatedRoot({ review_model: "typesafeai/jev" });
+      const gateway = startFakeGateway([
+        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeGatewayFinalText("Review unavailable, holding."),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
+        {
+          cwd: root.workspace,
+          env: overrideEnv(root, gateway, {
+            FX_REVIEW_MODEL: undefined,
+            TYPESAFE_API_KEY: undefined,
+            TYPESAFE_BASE_URL: undefined,
+          }),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expect(withoutToolArguments(result.stdout), failureContext(root)).not.toContain(EXECUTED_MARKER);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
+      expect(gateway.classifierRequests, failureContext(root)).toHaveLength(0);
+      expect(readTrace(root.tracePath)).toContain("reason=reviewer_removed");
     },
     TIMEOUT,
   );

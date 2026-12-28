@@ -80,6 +80,10 @@ fn reviewGatewayWithStream(
     // Token Pass credit too.
     const team = token_pass_team.snapshot();
     const selected = selectedReviewerModel(input.reviewer_model, request.review_turn.model, &team);
+    if (isRemovedReviewerModel(selected)) {
+        debug_trace.logf("permission", "event=auto_review_refused reason=reviewer_removed", .{});
+        return .{ .invalid = .reviewer_unconfigured };
+    }
     return reviewGatewayConfig(.{
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
         .credential_source = input.credential_source,
@@ -95,6 +99,21 @@ fn reviewGatewayWithStream(
 fn selectedReviewerModel(override: []const u8, session_model: []const u8, team: *const token_pass.Team) []const u8 {
     if (override.len > 0) return override;
     return token_pass.modelForSideCall(.review, session_model, reviewer_model, team);
+}
+
+fn isRemovedReviewerModel(model: []const u8) bool {
+    const trimmed = std.mem.trim(u8, model, " \t\r\n");
+    return std.ascii.startsWithIgnoreCase(trimmed, "typesafeai/") or
+        std.ascii.startsWithIgnoreCase(trimmed, "typesafe-ai/");
+}
+
+test "removed TypeSafe reviewer model ids are refused before sending" {
+    try std.testing.expect(isRemovedReviewerModel("typesafeai/jev"));
+    try std.testing.expect(isRemovedReviewerModel("typesafe-ai/jev"));
+    try std.testing.expect(isRemovedReviewerModel(" TypeSafe-AI/jev-1.16.0 "));
+    try std.testing.expect(!isRemovedReviewerModel("openai/gpt-5.6-luna"));
+    try std.testing.expect(!isRemovedReviewerModel("openai/gpt-6-luna"));
+    try std.testing.expect(!isRemovedReviewerModel("typesafeai"));
 }
 
 test "the reviewer follows the override, then Token Pass, then the default" {
