@@ -2753,7 +2753,7 @@ fn waitTtyExitOrYield(
         .failure => |failure| {
             const user_cancelled = if (ctx.cancel_flag) |flag| flag.load(.seq_cst) else false;
             if (failure.code == .cancelled and !user_cancelled and steerYieldRequested(ctx)) {
-                debug_trace.logf("shell", "tty wait yielded for steering session={s}", .{session_id});
+                debug_trace.logf("shell", "tty wait yielded for steering session={s} grace_ms={d}", .{ session_id, managed_execution.steerYieldGraceMs() });
                 return .{ .state = .running };
             }
             return .{ .failure = try cloneTerminalFailure(ctx, waited.result.view()) };
