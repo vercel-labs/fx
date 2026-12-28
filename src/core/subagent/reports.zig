@@ -609,7 +609,13 @@ fn peerRow(alloc: Allocator, text: []const u8) error{OutOfMemory}!Row {
         "another session"
     else
         encoded_name;
-    const status = try alloc.print("from {s}", .{shown_name});
+    const status = if (sender != null and !std.mem.eql(u8, shown_name, "another session")) blk: {
+        const preview = try tool_presentation.subagentPreview(scratch, body);
+        break :blk if (preview.len == 0)
+            try alloc.print("from {s}", .{shown_name})
+        else
+            try alloc.print("from {s}: {s}", .{ shown_name, preview });
+    } else try alloc.print("from {s}", .{shown_name});
     errdefer alloc.free(status);
     return .{ .outcome = .completed, .status = status, .text = try alloc.dupe(u8, body), .source = .peer };
 }
@@ -677,7 +683,7 @@ test "a monitor's event draws as a message from the monitor" {
     try std.testing.expectEqual(types.UpdateSource.subagent, reported.source);
 }
 
-test "a peer session's message draws body-free as its sender's, with no control character, and only in a peer's turn" {
+test "a peer session's message draws with a short terminal-safe preview, and only in a peer's turn" {
     const alloc = std.testing.allocator;
     const text = try agent_frame.peerMessage(alloc, .{ .name = "front\x1b]2;x\x07end", .peer_id = "peer_1", .message_id = "m1", .text = "Which endpoint?\x1b[2J" });
     defer alloc.free(text);
@@ -685,7 +691,8 @@ test "a peer session's message draws body-free as its sender's, with no control 
     defer shown.deinit(alloc);
     try expectShowable(shown.status);
     try std.testing.expect(std.mem.startsWith(u8, shown.status, "from @front"));
-    try std.testing.expect(std.mem.find(u8, shown.status, "Which endpoint?") == null);
+    try std.testing.expect(std.mem.find(u8, shown.status, ": Which endpoint?") != null);
+    try std.testing.expect(std.mem.findScalar(u8, shown.status, 0x1b) == null);
     try std.testing.expectEqualStrings("Which endpoint?\x1b[2J", shown.text);
     try std.testing.expectEqual(types.ToolOutcomeKind.completed, shown.outcome);
     try std.testing.expectEqual(types.UpdateSource.peer, shown.source);
@@ -974,7 +981,7 @@ fn fuzzPeerRow(_: void, smith: *std.testing.Smith) !void {
     try expectShowable(peer_any.status);
     try std.testing.expectEqual(types.ToolOutcomeKind.completed, peer_any.outcome);
     try std.testing.expectEqual(types.UpdateSource.peer, peer_any.source);
-    try std.testing.expect(peer_any.status.len <= "from ".len + 64);
+    try std.testing.expect(peer_any.status.len <= "from ".len + 64 + ": ".len + 120);
     try std.testing.expect(std.mem.startsWith(u8, peer_any.status, "from "));
 
     if (parsed_raw) |sender| {
@@ -988,7 +995,12 @@ fn fuzzPeerRow(_: void, smith: *std.testing.Smith) !void {
         defer expected_name.deinit(alloc);
         const blank = expected_name.bytes.len == 0 or std.mem.eql(u8, expected_name.bytes, "@");
         const want_name: []const u8 = if (blank) "another session" else expected_name.bytes;
-        const want_status = try alloc.print("from {s}", .{want_name});
+        const want_preview = if (blank) "" else try tool_presentation.subagentPreview(alloc, sender.value.message);
+        defer if (!blank) alloc.free(want_preview);
+        const want_status = if (want_preview.len == 0)
+            try alloc.print("from {s}", .{want_name})
+        else
+            try alloc.print("from {s}: {s}", .{ want_name, want_preview });
         defer alloc.free(want_status);
         try fuzz_seed.expectEqualEscaped(want_status, peer_any.status);
         try fuzz_seed.expectEqualEscaped(sender.value.message, peer_any.text);
@@ -1045,7 +1057,7 @@ fn fuzzPeerRow(_: void, smith: *std.testing.Smith) !void {
         try expectShowable(shown.status);
         try std.testing.expectEqual(types.ToolOutcomeKind.completed, shown.outcome);
         try std.testing.expectEqual(types.UpdateSource.peer, shown.source);
-        try std.testing.expect(shown.status.len <= "from ".len + 64);
+        try std.testing.expect(shown.status.len <= "from ".len + 64 + ": ".len + 120);
         try std.testing.expect(!std.mem.eql(u8, shown.status, "from "));
         try std.testing.expect(!std.mem.eql(u8, shown.status, "from @"));
         try fuzz_seed.expectEqualEscaped(body, shown.text);
@@ -1060,7 +1072,18 @@ fn fuzzPeerRow(_: void, smith: *std.testing.Smith) !void {
         defer alloc.free(empty_frame);
         const empty_shown = (try row(alloc, .{ .text = empty_frame, .author = .peer })).?;
         defer empty_shown.deinit(alloc);
-        try fuzz_seed.expectEqualEscaped(empty_shown.status, shown.status);
+        if (std.mem.eql(u8, empty_shown.status, "from another session")) {
+            try fuzz_seed.expectEqualEscaped(empty_shown.status, shown.status);
+        } else {
+            const expected_preview = try tool_presentation.subagentPreview(alloc, body);
+            defer alloc.free(expected_preview);
+            const expected_status = if (expected_preview.len == 0)
+                try alloc.dupe(u8, empty_shown.status)
+            else
+                try alloc.print("{s}: {s}", .{ empty_shown.status, expected_preview });
+            defer alloc.free(expected_status);
+            try fuzz_seed.expectEqualEscaped(expected_status, shown.status);
+        }
 
         // A valid peer frame passed under `.child` stays `.peer` and body-free.
         const child_view = (try row(alloc, .{ .text = frame, .author = .child })).?;
@@ -1101,7 +1124,7 @@ fn fuzzPeerRow(_: void, smith: *std.testing.Smith) !void {
         defer peer_res.deinit(alloc);
         try std.testing.expectEqual(types.ToolOutcomeKind.completed, peer_res.outcome);
         try std.testing.expectEqual(types.UpdateSource.peer, peer_res.source);
-        try fuzz_seed.expectEqualEscaped("from @peer", peer_res.status);
+        try fuzz_seed.expectEqualEscaped("from @peer: ok", peer_res.status);
 
         var rep_out: std.Io.Writer.Allocating = .init(alloc);
         defer rep_out.deinit();

@@ -1410,15 +1410,17 @@ pub fn CompletionRuntime(comptime App: type) type {
                 if (viewer_id) |own| if (std.mem.eql(u8, own, peer.id)) continue;
                 if (viewer_host.len > 0 and !std.mem.eql(u8, viewer_host, peer.host)) continue;
                 if (!agent_mentions.isPeerHandle(peer.handle)) continue;
+                const same_folder = workspace_root.len > 0 and std.mem.eql(u8, peer.folder, workspace_root);
                 const folder_base = std.Io.Dir.path.basename(peer.folder);
-                const folder_label = if (folder_base.len > 0) folder_base else peer.folder;
+                const folder_label = if (same_folder) "" else if (folder_base.len > 0) folder_base else peer.folder;
+                const state_label = if (std.mem.eql(u8, peer.state_label, "idle")) "" else peer.state_label;
                 picker.agent_rows.append(app.alloc, .{
                     .id = peer.id,
                     .mention = peer.handle,
                     .kind = .peer,
                     .folder = folder_label,
-                    .same_folder = workspace_root.len > 0 and std.mem.eql(u8, peer.folder, workspace_root),
-                    .state = peer.state_label,
+                    .same_folder = same_folder,
+                    .state = state_label,
                     .full_access_mismatch = mention_picker.isFullAccessMismatch(types.PermissionMode.parse(peer.mode), viewer_mode),
                     .title = peer.title,
                     .activity_ms = peer.activity_ms,

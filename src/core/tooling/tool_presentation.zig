@@ -2334,7 +2334,22 @@ const ShownAction = struct {
 /// Resolve display words separately from the raw targets kept in JSON.
 pub fn shownAction(arena: Allocator, registry: tool_dispatch.Registry, spec: *const tool_dispatch.Tool, args: std.json.ObjectMap, call: ToolCall) Allocator.Error!ShownAction {
     const base = tool_dispatch.presentationForArgs(spec.*, args);
-    if (!toolbox.isCall(call.name)) return .{ .presentation = base, .value = try statusLabelValue(arena, base, args) };
+    if (!toolbox.isCall(call.name)) {
+        const value = try statusLabelValue(arena, base, args);
+        if (comptime tool_dispatch.session_message_supported) {
+            if (base.label_arg_kind == .to) {
+                if (value) |target| {
+                    if (tool_args.optionalStringArg(args, "message")) |msg| {
+                        const preview = try subagentPreview(arena, msg);
+                        if (preview.len > 0) {
+                            return .{ .presentation = base, .value = try arena.print("{s}: {s}", .{ target, preview }) };
+                        }
+                    }
+                }
+            }
+        }
+        return .{ .presentation = base, .value = value };
+    }
     const raw = tool_dispatch.presentationLabelValue(base, args);
     if (base.label_arg_kind == .server) {
         const server = std.mem.trim(u8, raw orelse "", " \t\r\n");

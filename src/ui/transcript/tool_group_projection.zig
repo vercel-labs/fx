@@ -3362,6 +3362,56 @@ fn clipStoryHeader(scratch: std.mem.Allocator, header: StoryHeader, cols: u16) !
     return clipKeepingTail(scratch, header.lead, tail, cols, "");
 }
 
+fn isPeerPreviewRow(detail: ?*const ToolDetailRecord) bool {
+    const record = detail orelse return false;
+    if (record.subagent_report and record.update_source == .peer) return true;
+    return std.mem.eql(u8, record.tool_name, "session_message");
+}
+
+fn clipPeerPreviewPhrase(
+    scratch: std.mem.Allocator,
+    lead: []const u8,
+    detail: ?*const ToolDetailRecord,
+    body: []const u8,
+    tail: []const u8,
+    cols: u16,
+    restyle: []const u8,
+) !?[]const u8 {
+    if (!isPeerPreviewRow(detail)) return null;
+    const sep = std.mem.find(u8, body, ": ") orelse return null;
+    const words_start = sep + 2;
+    const preview = body[words_start..];
+    // subagentPreview caps at 120 bytes via encodeTerminalSafe (max 12-byte
+    // escape), so any truncation produces >= 109 bytes ending in "...".
+    const already_cut = preview.len >= 109 and std.mem.endsWith(u8, preview, "...");
+    const whole = try std.mem.concat(scratch, u8, &.{ lead, body, tail });
+    const width_cut = !display_width.fitsWidthIgnoringAnsi(whole, cols);
+    if (!already_cut and !width_cut) return null;
+
+    const trimmed = if (already_cut) std.mem.trimEnd(u8, body[0 .. body.len - 3], " ") else body;
+    const prefix_width = display_width.visibleWidthIgnoringAnsi(lead) +
+        display_width.visibleWidthIgnoringAnsi(trimmed[0..words_start]);
+    const tail_width = display_width.visibleWidthIgnoringAnsi(tail);
+    const candidates = [_][]const u8{ " (ctrl+o to view)", " (ctrl+o)", "" };
+    var hint: []const u8 = "";
+    for (candidates) |candidate| {
+        if (prefix_width + 8 + 1 + candidate.len + tail_width <= cols) {
+            hint = candidate;
+            break;
+        }
+    }
+    const pinned_tail = if (hint.len == 0) tail else try std.mem.concat(scratch, u8, &.{ hint, tail });
+    if (already_cut) {
+        const clean = std.mem.trimEnd(u8, trimmed, " ,;:-");
+        const kept = if (clean.len > words_start) clean else trimmed;
+        const expanded = try std.mem.concat(scratch, u8, &.{ lead, kept, "…", pinned_tail });
+        if (display_width.fitsWidthIgnoringAnsi(expanded, cols)) return expanded;
+        const expanded_width = display_width.visibleWidthIgnoringAnsi(expanded);
+        return try clipAtWordEnd(scratch, lead, kept, words_start, pinned_tail, @intCast(@min(cols, expanded_width)), restyle);
+    }
+    return try clipAtWordEnd(scratch, lead, trimmed, words_start, pinned_tail, cols, restyle);
+}
+
 /// Clips `body` so `tail` still fits after it in `cols`, the way a row keeps
 /// its diff counts: a merge note such as " ×3 · passed on the 3rd run" or a
 /// result mark stays when a long command clips. When the tail would take more
@@ -3999,14 +4049,24 @@ fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record
     }
     if (record.subagent_report and record.update_source == .peer) {
         if (phrase.len == 0) return null;
-        if (rewordSubagentLead(phrase, &peer_report_rewordings)) |matched| {
-            return if (std.mem.trim(u8, matched.names, status_blank_bytes).len == 0)
-                .{ .before = matched.before, .names = "another session", .after = matched.after }
+        const split_at = std.mem.find(u8, phrase, ": ");
+        const lead = if (split_at) |at| phrase[0..at] else phrase;
+        const tail = if (split_at) |at| phrase[at..] else "";
+        if (rewordSubagentLead(lead, &peer_report_rewordings)) |matched| {
+            const names = if (std.mem.trim(u8, matched.names, status_blank_bytes).len == 0)
+                "another session"
             else
-                matched;
+                matched.names;
+            const after = if (tail.len == 0)
+                matched.after
+            else if (matched.after.len == 0)
+                tail
+            else
+                try std.mem.concat(scratch, u8, &.{ matched.after, tail });
+            return .{ .before = matched.before, .names = names, .after = after };
         }
-        if (std.mem.eql(u8, phrase, "from")) return .{ .before = "Message received from ", .names = "another session" };
-        if (std.mem.eql(u8, phrase, "denied from")) return .{ .before = "Message denied from ", .names = "another session" };
+        if (std.mem.eql(u8, lead, "from")) return .{ .before = "Message received from ", .names = "another session", .after = tail };
+        if (std.mem.eql(u8, lead, "denied from")) return .{ .before = "Message denied from ", .names = "another session", .after = tail };
         return .{ .before = phrase };
     }
     const lead = if (std.mem.find(u8, phrase, " · ")) |at| phrase[0..at] else phrase;
@@ -9072,6 +9132,13 @@ test "a failed command's reason of wide and combining characters clips at the ed
 /// `mark` after them, as clipStoryRow writes a row with no reason.
 fn clipStoryPhrase(scratch: std.mem.Allocator, lead: []const u8, row: *const StoryRow, text: *const StoryRowText, mark: []const u8, cols: u16, style: SummaryStyle) ![]const u8 {
     const tail = try std.mem.concat(scratch, u8, &.{ text.suffix, mark });
+    if (comptime experiment_build.native) {
+        if (text.word_cut == null) {
+            if (try clipPeerPreviewPhrase(scratch, lead, row.detail, text.body, tail, cols, style.text_style)) |peer_clipped| {
+                return peer_clipped;
+            }
+        }
+    }
     if (text.word_cut) |words_start| return clipAtWordEnd(scratch, lead, text.body, words_start, tail, cols, style.text_style);
     if (!try entryShowsDiffStats(scratch, row.detail))
         return clipKeepingTail(scratch, try std.mem.concat(scratch, u8, &.{ lead, text.body }), tail, cols, style.text_style);
@@ -23593,4 +23660,36 @@ test "a failed subagent call without an action shows its result code or argument
         errdefer std.debug.print("read:\n{s}\n", .{text});
         try std.testing.expect(std.mem.find(u8, text, "invalid JSON arguments") == null);
     }
+}
+
+test "peer message preview pins ctrl+o hint only when truncated or clipped to width" {
+    if (comptime !experiment_build.native) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const scratch = arena_state.allocator();
+    const peer = peerMessageDetailForTest(1);
+
+    // Short message fits without hint.
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        try clipPeerPreviewPhrase(scratch, "● ", &peer, "Message received from @fleet-fawn: Hi!", "", 75, ""),
+    );
+
+    // 75-col split pane clips at word boundary and keeps (ctrl+o to view).
+    const long_body = "Message received from @fleet-fawn: Please create a basic landing page and deploy it";
+    const split = (try clipPeerPreviewPhrase(scratch, "● ", &peer, long_body, "", 75, "")).?;
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(split) <= 75);
+    try std.testing.expect(std.mem.endsWith(u8, split, "… (ctrl+o to view)"));
+
+    // Wide pane with subagentPreview 120-byte "..." still shows … (ctrl+o to view).
+    const a117: [117]u8 = @splat('a');
+    const cut_body = try std.mem.concat(scratch, u8, &.{ "Message received from @fleet-fawn: ", &a117, "..." });
+    const wide = (try clipPeerPreviewPhrase(scratch, "● ", &peer, cut_body, "", 200, "")).?;
+    try std.testing.expect(std.mem.endsWith(u8, wide, "… (ctrl+o to view)"));
+    try std.testing.expect(std.mem.find(u8, wide, "...") == null);
+
+    // Narrow pane falls back to shorter hint or omits it without overflowing.
+    const narrow = (try clipPeerPreviewPhrase(scratch, "● ", &peer, long_body, "", 56, "")).?;
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow) <= 56);
+    try std.testing.expect(std.mem.endsWith(u8, narrow, "… (ctrl+o)"));
 }

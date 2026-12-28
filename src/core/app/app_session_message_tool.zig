@@ -863,12 +863,13 @@ fn callSend(
             const receipt = intercom.SentReceipt.init(message_id, spool_id_buf, target.id, payload_hash, receipt_status);
             handle.recordSend(io, receipt, true);
             const resolved_status = receiptFallbackStatus(receipt_status);
+            const send_detail: []const u8 = if (receipt_status == .queued) "Sent." else resolved_status.detail;
             return encodeResult(ctx.allocator, .{
                 .ok = true,
                 .status = @tagName(resolved_status.status),
                 .message_id = message_id,
-                .detail = resolved_status.detail,
-                .peer_state = peer_state,
+                .detail = send_detail,
+                .peer_state = if (target.state == .idle and !is_held) null else peer_state,
                 .blocked = blocked_label,
             });
         },

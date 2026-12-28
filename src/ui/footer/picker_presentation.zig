@@ -902,7 +902,7 @@ pub fn composeAgentPickerOptionRow(alloc: Allocator, start_col: u16, agent: ment
     if (agent.state.len > 0) {
         try appendAgentCell(alloc, &line, state_start, agent.state, fitted.state, style);
     }
-    const badge_start = state_start + fitted.state + agent_column_gap;
+    const badge_start = if (fitted.state > 0) state_start + fitted.state + agent_column_gap else state_start;
     if (agent.full_access_mismatch) {
         try appendAgentCell(alloc, &line, badge_start, full_access_badge, full_access_badge.len, badge_style);
     }
@@ -919,9 +919,9 @@ pub fn composeAgentPickerOptionRow(alloc: Allocator, start_col: u16, agent: ment
 pub fn agentRowCells(columns: AgentColumns) usize {
     if (columns.name == 0 and columns.state == 0) return 0;
     const icon_cells = @max(display_width.visibleWidth(peer_icon), display_width.visibleWidth(agent_icon));
-    var cells = icon_cells + columns.name + agent_column_gap;
-    if (columns.folder > 0) cells += columns.folder + agent_column_gap;
-    cells += columns.state;
+    var cells = icon_cells + columns.name;
+    if (columns.folder > 0) cells += agent_column_gap + columns.folder;
+    if (columns.state > 0) cells += agent_column_gap + columns.state;
     if (columns.badge > 0) cells += agent_column_gap + columns.badge;
     return cells;
 }
