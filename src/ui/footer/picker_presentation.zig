@@ -4,6 +4,7 @@ const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
 const login_flow = @import("../../core/auth/login_flow.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
+const mention_picker = @import("../../core/input/mention_picker.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -764,6 +765,172 @@ pub fn filePickerReservedRows(terminal_rows: u16, input_extra: u16, banner_rows:
 /// shown, takes the first row.
 pub fn filePickerItemRows(picker_rows: u16, has_status: bool) u16 {
     return picker_rows -| @intFromBool(has_status and picker_rows > 1);
+}
+
+/// Flat-list agent and peer mention rows drawn beside the `@` file rows.
+pub const MentionRows = struct {
+    agents_before: []const mention_picker.AgentRow = &.{},
+    agents_after: []const mention_picker.AgentRow = &.{},
+    /// Highlighted mention row's flat place across `before` then `after`, or null.
+    agent_selected: ?usize = null,
+    /// Persisted first visible mention row when zero file rows match.
+    window_start: usize = 0,
+    /// True when the previously highlighted mention row disappeared, so file
+    /// rows must not paint as selected while Tab/Enter will refuse them.
+    stale_agent: bool = false,
+
+    pub fn agentCount(self: MentionRows) usize {
+        return self.agents_before.len + self.agents_after.len;
+    }
+
+    pub fn agentAt(self: MentionRows, place: usize) mention_picker.AgentRow {
+        return if (place < self.agents_before.len)
+            self.agents_before[place]
+        else
+            self.agents_after[place - self.agents_before.len];
+    }
+};
+
+/// File rows remaining in a flat `@` list of `picker_rows` rows after its
+/// optional status line and mention rows.
+pub fn mentionFileRows(picker_rows: u16, has_status: bool, mention: MentionRows) u16 {
+    const agent_rows: u16 = @intCast(@min(mention.agentCount(), picker_rows));
+    return picker_rows -| @intFromBool(mentionShowsStatus(picker_rows, has_status)) -| agent_rows;
+}
+
+/// Whether the flat `@` list shows a status line above its rows: only when at
+/// least one row remains for a result.
+pub fn mentionShowsStatus(content_rows: u16, has_status: bool) bool {
+    return has_status and content_rows > 1;
+}
+
+/// Starting 1-based column for the flat `@` list. Stays under `anchor` while
+/// every visible file row, optional status row, and the fixed mention columns
+/// (`agentRowCells`, excluding `title`) fit; otherwise shifts left to keep them
+/// whole, never past column 1. Only `title` clips at the right edge.
+pub fn mentionStartColumn(anchor: u16, items: []const file_index.SearchResult, status: ?[]const u8, agent_cells: usize, width: u16) u16 {
+    var widest: usize = agent_cells;
+    if (status) |text| widest = @max(widest, row_text.terminalSafeSingleLineWidth(text));
+    for (items) |item| widest = @max(widest, filePickerLabelWidth(item));
+    if (widest >= width) return 1;
+    return @intCast(@min(anchor, width - widest + 1));
+}
+
+const agent_icon = "∴ ";
+const peer_icon = "◇ ";
+const full_access_badge = "full access";
+const agent_column_gap = 2;
+const max_agent_name_cells = 32;
+const max_agent_folder_cells = 24;
+
+/// Display-cell widths shared across all visible mention rows (4-column cap:
+/// handle, folder, state with optional mismatch badge, and title).
+const AgentColumns = struct {
+    name: usize = 0,
+    folder: usize = 0,
+    state: usize = 0,
+    badge: usize = 0,
+
+    comptime {
+        std.debug.assert(4 <= menu_frame.max_columns);
+    }
+};
+
+/// Computes shared column widths for `groups` after terminal-safe single-line
+/// encoding (RULES S8).
+pub fn agentColumns(groups: []const []const mention_picker.AgentRow) AgentColumns {
+    var columns: AgentColumns = .{};
+    for (groups) |rows| for (rows) |agent| {
+        columns.name = @max(columns.name, @min(row_text.terminalSafeSingleLineWidth(agent.mention), max_agent_name_cells));
+        columns.folder = @max(columns.folder, @min(row_text.terminalSafeSingleLineWidth(agent.folder), max_agent_folder_cells));
+        columns.state = @max(columns.state, row_text.terminalSafeSingleLineWidth(agent.state));
+        if (agent.full_access_mismatch) columns.badge = full_access_badge.len;
+    };
+    return columns;
+}
+
+/// Shrinks `folder` first, then `name`, when the fixed mention columns exceed
+/// `available` so `state` and the `full access` badge stay visible.
+fn fitAgentColumns(columns: AgentColumns, available: usize) AgentColumns {
+    var fitted = columns;
+    if (agentRowCells(fitted) <= available) return fitted;
+    if (fitted.folder > 0) {
+        const excess = agentRowCells(fitted) - available;
+        fitted.folder = if (excess < fitted.folder) fitted.folder - excess else 0;
+    }
+    if (agentRowCells(fitted) > available and fitted.name > 0) {
+        fitted.name -|= agentRowCells(fitted) - available;
+    }
+    return fitted;
+}
+
+/// Composes one flat `@` mention row (4-column cap):
+/// `◇ <handle>  <folder>  <state>  [full access]  <title>` (`∴` for subagents).
+/// Every untrusted field is sanitized via `row_text.appendTerminalSafeSingleLine`
+/// (RULES S8). The `full access` badge renders only on mismatch (`full_access_mismatch`).
+pub fn composeAgentPickerOptionRow(alloc: Allocator, start_col: u16, agent: mention_picker.AgentRow, columns: AgentColumns, selected: bool, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (width == 0 or start_col == 0 or start_col > width) return row;
+    if (start_col > 1) try row_text.appendAbsoluteColumn(alloc, &row, start_col);
+    const available: usize = width - (start_col - 1);
+    const fitted = fitAgentColumns(columns, available);
+    const style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
+    const badge_style = if (selected) ui_render.selected_completion_style else ui_render.warning_style;
+    const icon = if (agent.kind.isPeer()) peer_icon else agent_icon;
+
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    try line.appendSlice(alloc, style);
+    try line.appendSlice(alloc, ui_render.bold_style);
+    try line.appendSlice(alloc, icon);
+    try line.appendSlice(alloc, ui_render.reset_style);
+
+    const name_start = @max(display_width.visibleWidth(peer_icon), display_width.visibleWidth(agent_icon));
+    if (fitted.name > 0) {
+        try row_text.appendSpacesToColumn(alloc, &line, name_start);
+        try line.appendSlice(alloc, style);
+        try row_text.appendTerminalSafeSingleLine(alloc, &line, agent.mention, fitted.name);
+        try line.appendSlice(alloc, ui_render.reset_style);
+    }
+
+    const folder_start = name_start + fitted.name + agent_column_gap;
+    if (fitted.folder > 0 and agent.folder.len > 0) {
+        try appendAgentCell(alloc, &line, folder_start, agent.folder, fitted.folder, style);
+    }
+    const state_start = if (fitted.folder > 0) folder_start + fitted.folder + agent_column_gap else folder_start;
+    if (agent.state.len > 0) {
+        try appendAgentCell(alloc, &line, state_start, agent.state, fitted.state, style);
+    }
+    const badge_start = if (fitted.state > 0) state_start + fitted.state + agent_column_gap else state_start;
+    if (agent.full_access_mismatch) {
+        try appendAgentCell(alloc, &line, badge_start, full_access_badge, full_access_badge.len, badge_style);
+    }
+    if (agent.title.len > 0) {
+        try appendAgentCell(alloc, &line, agentRowCells(fitted) + agent_column_gap, agent.title, row_text.terminalSafeSingleLineWidth(agent.title), style);
+    }
+    try row_text.appendClipped(alloc, &row, line.items, width - (start_col - 1));
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+/// Display cells of a mention row up through its state and optional `full access`
+/// badge (excluding `title`, which clips at the viewport edge).
+pub fn agentRowCells(columns: AgentColumns) usize {
+    if (columns.name == 0 and columns.state == 0) return 0;
+    const icon_cells = @max(display_width.visibleWidth(peer_icon), display_width.visibleWidth(agent_icon));
+    var cells = icon_cells + columns.name;
+    if (columns.folder > 0) cells += agent_column_gap + columns.folder;
+    if (columns.state > 0) cells += agent_column_gap + columns.state;
+    if (columns.badge > 0) cells += agent_column_gap + columns.badge;
+    return cells;
+}
+
+fn appendAgentCell(alloc: Allocator, line: *std.ArrayList(u8), start: usize, text: []const u8, max_width: usize, style: []const u8) !void {
+    try row_text.appendSpacesToColumn(alloc, line, start);
+    try line.appendSlice(alloc, style);
+    try row_text.appendTerminalSafeSingleLine(alloc, line, text, max_width);
+    try line.appendSlice(alloc, ui_render.reset_style);
 }
 
 pub fn authPickerReservedRows(view: auth_runtime.PickerView, terminal_rows: u16, input_extra: u16, banner_rows: u16) u16 {
@@ -3373,4 +3540,87 @@ test "picker rows that run out of memory while they grow are freed" {
         .source = .global_agents,
     }};
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composePickerRowsAndFree, .{ item, @as([]const skill_runtime.Skill, &skills) });
+}
+
+test "composeAgentPickerOptionRow formats peer and subagent icons, drops agent label, and shows full access badge only on mismatch" {
+    const alloc = std.testing.allocator;
+    const rows = [_]mention_picker.AgentRow{
+        .{ .id = "p1", .mention = "round-yak", .kind = .peer, .folder = "api", .state = "idle", .full_access_mismatch = true, .title = "Fix auth" },
+        .{ .id = "p2", .mention = "brisk-owl", .kind = .peer, .folder = "web", .state = "working", .full_access_mismatch = false, .title = "Add button" },
+        .{ .id = "c1", .mention = "reviewer", .kind = .child, .state = "working", .title = "Check diff" },
+    };
+    const cols = agentColumns(&.{&rows});
+
+    var peer_mismatch = try composeAgentPickerOptionRow(alloc, 1, rows[0], cols, false, 100);
+    defer peer_mismatch.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, peer_mismatch.items, peer_icon) != null);
+    try std.testing.expect(std.mem.find(u8, peer_mismatch.items, "full access") != null);
+    try std.testing.expect(std.mem.find(u8, peer_mismatch.items, "yolo") == null);
+    try std.testing.expect(std.mem.find(u8, peer_mismatch.items, "agent") == null);
+
+    var peer_same = try composeAgentPickerOptionRow(alloc, 1, rows[1], cols, false, 100);
+    defer peer_same.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, peer_same.items, "full access") == null);
+    try std.testing.expect(std.mem.find(u8, peer_same.items, "yolo") == null);
+
+    var sub_row = try composeAgentPickerOptionRow(alloc, 1, rows[2], cols, true, 100);
+    defer sub_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, sub_row.items, agent_icon) != null);
+    try std.testing.expect(std.mem.find(u8, sub_row.items, "agent") == null);
+    try std.testing.expect(std.mem.find(u8, sub_row.items, "full access") == null);
+
+    // Untrusted escape sequences and control bytes never reach the terminal.
+    const hostile = [_]mention_picker.AgentRow{.{
+        .id = "p3",
+        .mention = "calm-fox",
+        .kind = .peer,
+        .folder = "dir\x1b[31m",
+        .state = "idle",
+        .title = "hi\x1b]0;owned\x07\nnext",
+    }};
+    var hostile_row = try composeAgentPickerOptionRow(alloc, 1, hostile[0], agentColumns(&.{&hostile}), false, 120);
+    defer hostile_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, hostile_row.items, "\\x1b[31m") != null);
+    try std.testing.expect(std.mem.find(u8, hostile_row.items, "\\x1b]0;owned\\x07") != null);
+    try std.testing.expect(std.mem.find(u8, hostile_row.items, "\n") == null);
+    try std.testing.expect(std.mem.find(u8, hostile_row.items, "\x07") == null);
+
+    // `agentRowCells` includes up to badge and excludes title; `mentionStartColumn`
+    // shifts left to keep fixed columns whole while clipping title only.
+    const fixed = agentRowCells(cols);
+    const start_col = mentionStartColumn(20, &.{}, null, fixed, @intCast(fixed + 4));
+    try std.testing.expectEqual(@as(u16, 5), start_col);
+    var clipped = try composeAgentPickerOptionRow(alloc, 1, rows[0], cols, false, @intCast(fixed + 5));
+    defer clipped.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, clipped.items, "full access") != null);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(clipped.items) <= fixed + 5);
+}
+
+test "agentColumns caps folder width and composeAgentPickerOptionRow preserves full access badge on narrow widths" {
+    const alloc = std.testing.allocator;
+    const long_folder = text_utils.repeat("segment-", 30);
+    const rows = [_]mention_picker.AgentRow{
+        .{ .id = "p1", .mention = "round-yak.22f7", .kind = .peer, .folder = long_folder, .state = "needs approval", .full_access_mismatch = true, .title = "Fix auth" },
+    };
+    const cols = agentColumns(&.{&rows});
+    try std.testing.expectEqual(@as(usize, max_agent_folder_cells), cols.folder);
+
+    var wide = try composeAgentPickerOptionRow(alloc, 1, rows[0], cols, false, 80);
+    defer wide.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, wide.items, "needs approval") != null);
+    try std.testing.expect(std.mem.find(u8, wide.items, "full access") != null);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(wide.items) <= 80);
+
+    // On a narrow viewport (or shifted start_col), folder and name shrink so
+    // `state` and `full access` stay whole instead of clipping off-screen.
+    var narrow = try composeAgentPickerOptionRow(alloc, 1, rows[0], cols, false, 45);
+    defer narrow.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, narrow.items, "needs approval") != null);
+    try std.testing.expect(std.mem.find(u8, narrow.items, "full access") != null);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow.items) <= 45);
+
+    var very_narrow = try composeAgentPickerOptionRow(alloc, 20, rows[0], cols, false, 59);
+    defer very_narrow.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, very_narrow.items, "needs approval") != null);
+    try std.testing.expect(std.mem.find(u8, very_narrow.items, "full access") != null);
 }

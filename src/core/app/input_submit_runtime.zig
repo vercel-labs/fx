@@ -1,5 +1,11 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_intercom_runtime = @import("app_intercom_runtime.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const experiments = @import("../config/experiments.zig");
+const host_target = @import("../hosts/target.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
@@ -27,6 +33,7 @@ pub const PendingPhase = submission_state.PendingPhase;
 const PendingPhaseError = submission_state.PendingPhaseError;
 pub const PendingPromptDraft = submission_state.PendingPromptDraft;
 pub const PendingSubmission = submission_state.PendingSubmission;
+const peer_mentions_built = experiment_build.native and app_intercom_runtime.supported and !host_target.is_wasm;
 pub const PromptView = submission_state.PromptView;
 pub const PendingSkillRefresh = submission_state.PendingSkillRefresh;
 pub const PendingMcpReload = submission_state.PendingMcpReload;
@@ -1282,7 +1289,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const own_turn = if (comptime @hasDecl(App, "prepareSubagentOnScreen"))
                 app.prepareSubagentOnScreen(agents.screenAgentOf(app)) catch |err| {
                     debug_trace.logf("host", "own turn refused agent={s} reason={s}", .{ app.screenAgentId(), @errorName(err) });
-                    var name_buf: [32]u8 = undefined;
+                    var name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
                     var body_buf: [160]u8 = undefined;
                     const home = homeHint(app, &name_buf);
                     try app.writeDomainNotice(.{
@@ -1383,6 +1390,26 @@ pub fn SubmitRuntime(comptime App: type) type {
                 image_occurrences.items,
             );
             defer if (display_skill_tokens.len > 0) app.alloc.free(display_skill_tokens);
+            // Preserve immutable peer `session_id`s captured at pick time;
+            // never re-resolve by `@handle` on submit or save into history.
+            var peer_ref_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.Ref = undefined;
+            const peer_mentions: []const agent_mentions.Ref = if (comptime peer_mentions_built)
+                if (experiments.on(.walkie_talkie))
+                    projectPeerMentionsForSubmit(
+                        app.input_runtime.edit_state.input.items,
+                        expanded.text,
+                        effective_text,
+                        visual_text.text,
+                        app.input_runtime.entities.pasted_blocks.items,
+                        app.input_runtime.entities.peerMentionsSlice(),
+                        extracted.edits,
+                        image_occurrences.items,
+                        &peer_ref_storage,
+                    )
+                else
+                    &.{}
+            else
+                &.{};
             var history_projection: ?ComposerHistoryProjection = if (composerHistoryEnabled(app))
                 try prepareComposerHistoryProjection(
                     app,
@@ -1406,14 +1433,16 @@ pub fn SubmitRuntime(comptime App: type) type {
                     agents.screenAgentOf(app),
                     visual_text.text,
                     display_skill_tokens,
+                    peer_mentions,
                     images,
                 )
             else
-                try enqueuePromptForSubmit(
+                try enqueueMentionedPromptForSubmit(
                     app,
                     agents.screenAgentOf(app),
                     visual_text.text,
                     display_skill_tokens,
+                    peer_mentions,
                 );
             if (try composerKeepsPrompt(app, admission)) return;
             if (own_turn) app.openSubagentTurnWork(admittedTurnId(agents.screenAgentOf(app), admission));
@@ -1472,7 +1501,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             // The composer is cleared first, so the key the notice names is
             // the one the footer shows after it: ↓ once the composer is idle.
             try clearComposerKeepingImagePrefix(app, agent, image_prefix);
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
             var body_buf: [192]u8 = undefined;
             const home = homeHint(app, &name_buf);
             const body = std.mem.print(&body_buf, "{s} works on {s}'s screen. Press {s} and pick {s} to go back.", .{ app.slashRegistry().commandText(command.*), home.name, home.key, home.name }) catch
@@ -1782,6 +1811,16 @@ pub fn SubmitRuntime(comptime App: type) type {
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
         ) !PromptAdmission {
+            return enqueueMentionedPromptForSubmit(app, agent, prompt, skill_tokens, &.{});
+        }
+
+        fn enqueueMentionedPromptForSubmit(
+            app: *App,
+            agent: *AppAgent,
+            prompt: []const u8,
+            skill_tokens: []const registered_entities.SkillTokenSpan,
+            peer_mentions: []const agent_mentions.Ref,
+        ) !PromptAdmission {
             // Sending a prompt starts a reload of an MCP config changed
             // outside this session, then clears the MCP notices the user has
             // seen. What the reload brings, such as a server that needs a
@@ -1793,14 +1832,20 @@ pub fn SubmitRuntime(comptime App: type) type {
             // The first prompt starts the MCP servers whose tool names fx
             // holds none of; a launch starts none.
             if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "noteFirstUse")) app.mcp.noteFirstUse();
-            switch (try installPendingSubmission(app, agent, prompt, skill_tokens)) {
+            const gated_mentions: []const agent_mentions.Ref = if (comptime peer_mentions_built)
+                if (experiments.on(.walkie_talkie)) peer_mentions else &.{}
+            else
+                &.{};
+            switch (try installPendingSubmission(app, agent, prompt, skill_tokens, gated_mentions)) {
                 .installed => return .pending,
                 .held => return .held,
                 .held_list_full => return .held_list_full,
                 .unavailable => {},
             }
             if (!try preflightQueuedPrompt(app, agent)) return .rejected;
-            const accepted = if (comptime @hasDecl(App, "enqueuePromptWithSkillBindings"))
+            const accepted = if (comptime peer_mentions_built and @hasDecl(App, "enqueuePromptWithMentions"))
+                try App.enqueuePromptWithMentions(app, agent, prompt, skill_tokens, gated_mentions)
+            else if (comptime @hasDecl(App, "enqueuePromptWithSkillBindings"))
                 try App.enqueuePromptWithSkillBindings(app, agent, prompt, skill_tokens)
             else
                 try App.enqueuePrompt(app, prompt);
@@ -1813,6 +1858,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             agent: *AppAgent,
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
+            peer_mentions: []const agent_mentions.Ref,
         ) !PendingInstall {
             if (comptime !agents.hasAgentField(App, "submission") or
                 !agents.hasAgentField(App, "worker") or
@@ -1825,7 +1871,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (agent.submission.pending) |waiting| {
                 // A queued prompt is the worker's, so a new one queues behind it.
                 if (waiting.phase == .queued) return .unavailable;
-                return holdBehindPending(app, agent, waiting, prompt, skill_tokens);
+                return holdBehindPending(app, agent, waiting, prompt, skill_tokens, peer_mentions);
             }
             if (comptime agents.hasAgentField(App, "stream")) {
                 if (agent.stream.active) return .unavailable;
@@ -1850,6 +1896,10 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images.items,
                 skill_tokens,
             );
+            errdefer draft.deinit(app.alloc);
+            if (comptime peer_mentions_built) {
+                draft.peer_mentions = try agent_mentions.dupeRefs(app.alloc, peer_mentions);
+            }
             recordDraftAccepted(agent, &draft);
             agent.submission.pending = PendingSubmission.init(draft);
             // The activity row counts from this Enter.
@@ -1884,6 +1934,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             waiting: PendingSubmission,
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
+            peer_mentions: []const agent_mentions.Ref,
         ) !PendingInstall {
             const held = &agent.submission.held;
             if (held.items.len >= submission_state.held_prompt_cap) {
@@ -1898,6 +1949,10 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images.items,
                 skill_tokens,
             );
+            errdefer draft.deinit(app.alloc);
+            if (comptime peer_mentions_built) {
+                draft.peer_mentions = try agent_mentions.dupeRefs(app.alloc, peer_mentions);
+            }
             recordDraftAccepted(agent, &draft);
             held.appendAssumeCapacity(draft);
             app.shell.render_requests.request(.transcript);
@@ -1943,6 +1998,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             agent: *AppAgent,
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
+            peer_mentions: []const agent_mentions.Ref,
             staged_images: *std.ArrayList(types.ImageAttachment),
         ) !PromptAdmission {
             const original_images = agent.pending_images;
@@ -1953,11 +2009,12 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images = original_images;
             }
 
-            const admission = try enqueuePromptForSubmit(
+            const admission = try enqueueMentionedPromptForSubmit(
                 app,
                 agent,
                 prompt,
                 skill_tokens,
+                peer_mentions,
             );
             if (admission.refused()) {
                 staged_images.* = agent.pending_images;
@@ -2627,6 +2684,46 @@ pub fn SubmitRuntime(comptime App: type) type {
                 return &.{};
             }
             return try projected.toOwnedSlice(alloc);
+        }
+
+        /// Projects picked peer mentions from raw composer offsets to the final
+        /// submitted text while preserving each immutable `id` verbatim (never
+        /// re-resolving by `@handle`). Drops any mention whose span no longer
+        /// reads `@label`. Borrows `refs`'s string slices; writes into `out`.
+        fn projectPeerMentionsForSubmit(
+            raw_input: []const u8,
+            expanded_text: []const u8,
+            effective_text: []const u8,
+            final_text: []const u8,
+            pasted_blocks: []const paste_blocks.PastedBlock,
+            refs: []const agent_mentions.Ref,
+            edits: []const image_attachments.InlineImageEdit,
+            image_occurrences: []const ImageOccurrence,
+            out: *[agent_mentions.max_refs_per_prompt]agent_mentions.Ref,
+        ) []const agent_mentions.Ref {
+            var count: usize = 0;
+            for (refs) |ref| {
+                if (count == out.len) break;
+                if (ref.relation != .peer) continue;
+                if (!agent_mentions.validId(ref.id) or !agent_mentions.isPeerHandle(ref.label)) continue;
+                if (ref.len != 1 + ref.label.len) continue;
+                const end = std.math.add(usize, ref.start, ref.len) catch continue;
+                if (end > raw_input.len or !agent_mentions.readsIn(raw_input, ref.start, ref.label)) continue;
+                const expanded = projectSpanThroughPasteExpansion(raw_input, pasted_blocks, .{ .start = ref.start, .end = end }) orelse continue;
+                const inline_span = project_inline_span(expanded_text.len, expanded, edits) orelse continue;
+                const final_span = projectSpanThroughSubmittedImages(effective_text, image_occurrences, inline_span) orelse continue;
+                if (final_span.end != final_span.start + ref.len) continue;
+                if (!agent_mentions.readsIn(final_text, final_span.start, ref.label)) continue;
+                out[count] = .{
+                    .start = final_span.start,
+                    .len = ref.len,
+                    .relation = .peer,
+                    .id = ref.id,
+                    .label = ref.label,
+                };
+                count += 1;
+            }
+            return out[0..count];
         }
 
         fn projectSpanThroughPasteExpansion(
@@ -3895,7 +3992,7 @@ test "a prompt sent after its skill refresh ran while it was written waits on th
     var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator, .draft_skill_refresh = 9 };
     defer app.deinit();
     app.agent().worker.held = false;
-    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "written first", &.{}));
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "written first", &.{}, &.{}));
     try std.testing.expectEqual(@as(?u64, 9), app.agent().submission.pending.?.skill_refresh_generation);
     try std.testing.expectEqual(@as(?u64, null), app.draft_skill_refresh);
 
@@ -3911,7 +4008,7 @@ test "a prompt sent with no skill refresh from its writing asks for one of its o
     var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     app.agent().worker.held = false;
-    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "pasted and sent", &.{}));
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "pasted and sent", &.{}, &.{}));
     try std.testing.expectEqual(@as(?u64, null), app.agent().submission.pending.?.skill_refresh_generation);
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
@@ -3925,7 +4022,7 @@ test "a waiting prompt's row counts from its Enter through fx's own setup and a 
     var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator, .wall_now_ms = 10_000 };
     defer app.deinit();
     app.agent().worker.held = false;
-    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "count from here", &.{}));
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "count from here", &.{}, &.{}));
     const turn_id = app.agent().submission.pending.?.draft.turn_id;
     try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 10_000 } }, app.agent().submission.row());
     app.wall_now_ms = 10_200;
@@ -3993,9 +4090,9 @@ test "a held prompt that takes the waiting place starts a clock of its own" {
     var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator, .wall_now_ms = 1_000 };
     defer app.deinit();
     app.agent().worker.held = false;
-    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "first", &.{}));
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "first", &.{}, &.{}));
     app.wall_now_ms = 2_000;
-    try std.testing.expectEqual(Runtime.PendingInstall.held, try Runtime.installPendingSubmission(&app, (&app).agent(), "second", &.{}));
+    try std.testing.expectEqual(Runtime.PendingInstall.held, try Runtime.installPendingSubmission(&app, (&app).agent(), "second", &.{}, &.{}));
     try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 1_000 } }, app.agent().submission.row());
 
     // The first prompt leaves before the worker took it, and the held one takes its place later.
@@ -4010,7 +4107,7 @@ test "a waiting prompt notes the setup step it waits for, and each step's wait s
     var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     app.agent().worker.held = false;
-    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "wait for it", &.{}));
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "wait for it", &.{}, &.{}));
     const installed = app.agent().submission.wait().?;
     try std.testing.expectEqual(wait.Name.starting_turn, installed.name);
     try std.testing.expect(installed.started_ms > 0);
@@ -4770,6 +4867,62 @@ test "a session that saves no log records nothing, and its waiting prompts still
     try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.log.len);
+}
+
+test "submit preserves immutable peer session_id without re-resolving and gates on walkie_talkie" {
+    if (comptime !peer_mentions_built) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    const prev_flag = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, prev_flag);
+
+    // Two distinct sessions sharing the same display handle keep their bound ids verbatim.
+    const text = "ask @calm-fox and @calm-fox";
+    const picked = [_]agent_mentions.Ref{
+        .{ .start = 4, .len = "@calm-fox".len, .relation = .peer, .id = "sess-first-owner", .label = "calm-fox" },
+        .{ .start = 18, .len = "@calm-fox".len, .relation = .peer, .id = "sess-second-owner", .label = "calm-fox" },
+    };
+    var out: [agent_mentions.max_refs_per_prompt]agent_mentions.Ref = undefined;
+    const projected = Runtime.projectPeerMentionsForSubmit(text, text, text, text, &.{}, &picked, &.{}, &.{}, &out);
+    try std.testing.expectEqual(@as(usize, 2), projected.len);
+    try std.testing.expectEqualStrings("sess-first-owner", projected[0].id);
+    try std.testing.expectEqualStrings("sess-second-owner", projected[1].id);
+
+    // Edited text drops the matching binding.
+    const edited = "ask @calm-fox2 and @calm-fox";
+    const after_edit = Runtime.projectPeerMentionsForSubmit(edited, edited, edited, edited, &.{}, &picked, &.{}, &.{}, &out);
+    try std.testing.expectEqual(@as(usize, 0), after_edit.len);
+
+    // Pending and held drafts keep immutable peer_mentions when flag is on, and free cleanly.
+    experiments.forceForTest(.walkie_talkie, true);
+    var app: PendingLifecycleFake = .{ .alloc = alloc };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(
+        Runtime.PromptAdmission.pending,
+        try Runtime.enqueueMentionedPromptForSubmit(&app, app.agent(), text, &.{}, projected),
+    );
+    const pending_refs = app.agent().submission.pending.?.draft.peerMentionsSlice();
+    try std.testing.expectEqual(@as(usize, 2), pending_refs.len);
+    try std.testing.expectEqualStrings("sess-first-owner", pending_refs[0].id);
+    try std.testing.expectEqualStrings("sess-second-owner", pending_refs[1].id);
+
+    // Held prompt behind pending keeps its own immutable copy.
+    try std.testing.expectEqual(
+        Runtime.PromptAdmission.held,
+        try Runtime.enqueueMentionedPromptForSubmit(&app, app.agent(), "ask @calm-fox", &.{}, projected[0..1]),
+    );
+    try std.testing.expectEqualStrings("sess-first-owner", app.agent().submission.held.items[0].peerMentionsSlice()[0].id);
+
+    // Flag off strips relation=.peer on submit so it remains plain text.
+    experiments.forceForTest(.walkie_talkie, false);
+    try std.testing.expectEqual(
+        Runtime.PromptAdmission.held,
+        try Runtime.enqueueMentionedPromptForSubmit(&app, app.agent(), "ask @calm-fox", &.{}, projected[0..1]),
+    );
+    try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items[1].peerMentionsSlice().len);
+
+    _ = Runtime.discardSubmissions(&app, app.agent(), "cancel");
 }
 
 test "classifyCollapsedPasteSubmit classifies collapsed pastes from unexpanded input only" {

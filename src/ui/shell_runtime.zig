@@ -739,10 +739,11 @@ pub const TerminalState = struct {
     }
 
     /// Waits as `pollInput` does, and also wakes when `output`, a terminal
-    /// that held back owed bytes, has room again. The loop asks only while
-    /// bytes are owed, so it never spins on a terminal that is always
-    /// writable, and a terminal that stays full leaves it asleep.
-    pub fn pollInputOrWritable(self: TerminalState, timeout_ms: i32, output: std.posix.fd_t) !PollResult {
+    /// that held back owed bytes, has room again, or when `extra_read` (such
+    /// as the intercom doorbell socket) becomes readable. Pass `-1` for an
+    /// unused descriptor. The loop asks `output` only while bytes are owed, so
+    /// it never spins on a terminal that is always writable.
+    pub fn pollInputOrWritable(self: TerminalState, timeout_ms: i32, output: std.posix.fd_t, extra_read: std.posix.fd_t) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
         if (self.typeahead.waiting()) return .{ .readable = true };
         const wake_fd = self.resize_wake_pipe[0];
@@ -751,14 +752,15 @@ pub const TerminalState = struct {
             // poll skips a negative descriptor.
             .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = output, .events = std.posix.POLL.OUT, .revents = 0 },
+            .{ .fd = extra_read, .events = std.posix.POLL.IN, .revents = 0 },
         };
         if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
         if (wake_fd >= 0 and (fds[1].revents & std.posix.POLL.IN) != 0) {
             drainNonblockingPipe(wake_fd);
         }
-        // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
-        // A wake for room needs no flag: the loop drains owed bytes after
-        // every poll (`drainOwedBytes`).
+        // Hangup, readability, and error state must come only from stdin
+        // (`TerminalHangup.tla` `NoSpin`). Wakes for room or `extra_read` need
+        // no flag: the loop drains owed bytes and collects facts on the next pass.
         return pollResultFromRevents(fds[0].revents);
     }
 
@@ -1903,7 +1905,7 @@ test "pollInputOrWritable wakes when the terminal has room again" {
 
     const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     const started_ms = io_mod.awakeMilliTimestamp();
-    const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
+    const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1], -1);
     const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(!poll_result.readable);
@@ -1922,7 +1924,7 @@ test "a hang-up or error on the output leaves the input open" {
 
     const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     const started_ms = io_mod.awakeMilliTimestamp();
-    const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
+    const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1], -1);
     const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(!poll_result.hung_up);
@@ -1934,7 +1936,30 @@ test "a hang-up or error on the output leaves the input open" {
     defer _ = std.c.close(stdin_gone[0]);
     _ = std.c.close(stdin_gone[1]);
     const gone = TerminalState{ .stdin_fd = stdin_gone[0] };
-    try std.testing.expect((try gone.pollInputOrWritable(0, output_pipe[1])).closed());
+    try std.testing.expect((try gone.pollInputOrWritable(0, output_pipe[1], -1)).closed());
+}
+
+test "pollInputOrWritable wakes on extra_read without reporting stdin input or hangup" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const extra_pipe = try testNonblockingPipe();
+    defer _ = std.c.close(extra_pipe[0]);
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(extra_pipe[1], "w", 1));
+
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    const started_ms = io_mod.awakeMilliTimestamp();
+    const ready_res = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, -1, extra_pipe[0]);
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    try std.testing.expect(!ready_res.readable);
+    try std.testing.expect(!ready_res.closed());
+    try std.testing.expect(elapsed_ms < @divTrunc(test_winch.poll_timeout_ms, 2));
+
+    // Hangup on extra_read must not mark stdin closed.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.close(extra_pipe[1]));
+    const hup_res = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, -1, extra_pipe[0]);
+    try std.testing.expect(!hup_res.readable);
+    try std.testing.expect(!hup_res.closed());
 }
 
 test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {

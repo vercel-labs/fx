@@ -37,6 +37,9 @@ pub const Facts = struct {
     /// deadline (`terminal_action_decoder.zig`), so poll wakes on time without
     /// overshooting by an `active_ms` tick.
     input_wake_ms: ?i32 = null,
+    /// Milliseconds until the next intercom debounce or watch-probe deadline
+    /// (`IntercomAppRuntime.nextWakeMs`), or null when neither is active.
+    intercom_wake_ms: ?i64 = null,
 
     fn focused(self: Facts) bool {
         return self.first_frame_pending or
@@ -76,6 +79,10 @@ pub fn timeoutMs(facts: Facts) i32 {
     if (facts.status_note_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     if (facts.draft_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     if (facts.input_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
+    if (facts.intercom_wake_ms) |wake_ms| {
+        const clamped: i64 = @max(0, wake_ms);
+        if (clamped < timeout) timeout = @intCast(clamped);
+    }
     return timeout;
 }
 
@@ -150,4 +157,16 @@ test "the loop wakes when the box's unsent text is due to be written" {
     try std.testing.expectEqual(idle_ms, timeoutMs(.{ .draft_wake_ms = 300 }));
     try std.testing.expectEqual(active_ms, timeoutMs(.{ .agent_active = true, .draft_wake_ms = 50 }));
     try std.testing.expectEqual(@as(i32, 30), timeoutMs(.{ .status_note_wake_ms = 60, .draft_wake_ms = 30 }));
+}
+
+test "intercom_wake_ms preserves baseline when null, tightens when set, and yields 0 past deadline" {
+    try std.testing.expectEqual(idle_ms, timeoutMs(.{ .intercom_wake_ms = null }));
+    try std.testing.expectEqual(active_ms, timeoutMs(.{ .agent_active = true, .intercom_wake_ms = null }));
+    try std.testing.expectEqual(@as(i32, 80), timeoutMs(.{ .intercom_wake_ms = 80 }));
+    try std.testing.expectEqual(idle_ms, timeoutMs(.{ .intercom_wake_ms = 500 }));
+    try std.testing.expectEqual(active_ms, timeoutMs(.{ .agent_active = true, .intercom_wake_ms = 80 }));
+    try std.testing.expectEqual(@as(i32, 0), timeoutMs(.{ .intercom_wake_ms = 0 }));
+    try std.testing.expectEqual(@as(i32, 0), timeoutMs(.{ .intercom_wake_ms = -50 }));
+    try std.testing.expectEqual(idle_ms, timeoutMs(.{ .intercom_wake_ms = std.math.maxInt(i64) }));
+    try std.testing.expectEqual(@as(i32, 0), timeoutMs(.{ .intercom_wake_ms = std.math.minInt(i64) }));
 }

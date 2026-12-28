@@ -68,6 +68,10 @@ pub fn InterruptRuntime(comptime App: type) type {
             if (comptime @hasField(App, "skills_install_job")) {
                 if (app.skills_install_job.cancelable()) return true;
             }
+            // Pending unmuted peer mail lets idle Ctrl+C and Esc Esc engage the kill switch.
+            if (comptime @hasDecl(App, "hasPendingPeerActivity")) {
+                if (app.hasPendingPeerActivity(agent)) return true;
+            }
             return activeCancellationTarget(agent) != .none;
         }
 
@@ -144,7 +148,10 @@ pub fn InterruptRuntime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (!agent.stream.active) return;
+            if (!agent.stream.active) {
+                if (comptime @hasDecl(App, "noteIntercomUserStop")) _ = app.noteIntercomUserStop(agent);
+                return;
+            }
             // Pending approval keeps the stream active until resolution.
             // Avoid duplicate cancellation notices once the worker is cancelled.
             if (turnCancelled(agent)) return;
@@ -156,7 +163,6 @@ pub fn InterruptRuntime(comptime App: type) type {
             const question = cancelQuestion(app);
             debug_trace.logf("input", "cancel active operation queued={d}", .{agent.worker.queuedPromptCount()});
             traceInterruptRequested(app, agent, "input_active_stream");
-            if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
             // Named before the cancel, which names it too: the worker can end
             // the turn and clear it while this press still rewrites the
             // transcript. The turn's saved end keeps what this line asks, so
@@ -166,6 +172,7 @@ pub fn InterruptRuntime(comptime App: type) type {
                 stop.stopped = .turn;
                 stop.turn_id = turn.id();
             }
+            if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
             try app.shell.freezeAssistantTail(app.alloc, "cancel");
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel");
             if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
@@ -304,7 +311,7 @@ pub fn InterruptRuntime(comptime App: type) type {
         /// instance's own.
         fn traceSubagentId(agent: *AppAgent) u64 {
             if (comptime !@hasField(AppAgent, "child_run")) return 0;
-            const run = agent.child_run orelse return 0;
+            const run = if (agent.child_run) |*current| current else return 0;
             return run.subagent_id;
         }
 

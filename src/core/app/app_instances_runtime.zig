@@ -214,7 +214,7 @@ pub const State = struct {
 pub fn testHookCount() usize {
     const raw = io_mod.getenv("FX_TEST_INSTANCES") orelse return 1;
     const count = std.fmt.parseUnsigned(usize, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return 1;
-    return @max(count, 1);
+    return std.math.clamp(count, 1, agents.max_instances);
 }
 
 /// Why an instance couldn't start or come back, as words for the user. The
@@ -225,6 +225,7 @@ fn failureText(err: anyerror) []const u8 {
         error.SessionBusy => "another fx is using that session; close it there and try again",
         error.SessionStoreUnavailable, error.SessionPersistenceUnavailable => "fx can't open its saved sessions right now",
         error.OutOfMemory => "fx ran out of memory",
+        error.TooManyInstances => "too many instances are open (limit is 64)",
         error.SystemResources,
         error.ThreadQuotaExceeded,
         error.LockedMemoryLimitExceeded,
