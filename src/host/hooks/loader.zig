@@ -91,6 +91,7 @@ pub const Gone = struct { id: []const u8, file_display: []const u8 };
 pub const Snapshot = struct {
     alloc: Allocator,
     arena: std.heap.ArenaAllocator,
+    lookup_key: []const u8,
     workspace_root: []const u8,
     home: ?[]const u8,
     own: File,
@@ -114,15 +115,16 @@ pub const Report = struct {
     messages: []const []const u8 = &.{},
 };
 
-/// Loads a snapshot for `workspace_root`. When `old` has the same file and
-/// trust identities, it returns `old` without reading or tracing anything.
-/// Otherwise it reads only the files whose identity changed, emits one load
-/// line for each of them, and returns a new snapshot.
+/// Loads a snapshot for `lookup_key`, the folder path the caller gave. When
+/// the files resolve to the same folder and keep the same identities, it
+/// returns `old` without reading or tracing anything. Otherwise it reads only
+/// the files whose identity changed, emits one load line for each of them, and
+/// returns a new snapshot.
 pub fn load(
     alloc: Allocator,
     old: ?*Snapshot,
     home: ?[]const u8,
-    workspace_root: []const u8,
+    lookup_key: []const u8,
     view: trust.View,
     agent: []const u8,
 ) Allocator.Error!*Snapshot {
@@ -130,6 +132,11 @@ pub fn load(
     defer temp_state.deinit();
     const temp = temp_state.allocator();
 
+    input_loop_guard.noteBlockingWork(.file_read);
+    const workspace_root: []const u8 = io_mod.realpathAlloc(temp, lookup_key) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => lookup_key,
+    };
     const own_path: []const u8 = if (home) |path| try trust.ownFilePath(temp, path) else "";
     const project_path = try trust.projectFilePath(temp, workspace_root);
     const trust_path: []const u8 = if (home) |path| try folder_trust.path(temp, path) else "";
@@ -141,8 +148,12 @@ pub fn load(
         .failed => |failure| failure,
     };
 
+    const same_workspace = if (old) |previous|
+        std.mem.eql(u8, previous.lookup_key, lookup_key) and std.mem.eql(u8, previous.workspace_root, workspace_root)
+    else
+        false;
     if (old) |previous| {
-        if (std.mem.eql(u8, previous.workspace_root, workspace_root) and
+        if (same_workspace and
             stampEqual(previous.own.stamp, own_stamp) and
             stampEqual(previous.project.stamp, project_stamp) and
             stampEqual(previous.trust_stamp, trust_stamp) and
@@ -156,6 +167,7 @@ pub fn load(
     snapshot.* = .{
         .alloc = alloc,
         .arena = std.heap.ArenaAllocator.init(alloc),
+        .lookup_key = "",
         .workspace_root = "",
         .home = null,
         .own = .{ .source = .own },
@@ -172,6 +184,7 @@ pub fn load(
     };
     errdefer snapshot.deinit();
     const arena = snapshot.arena.allocator();
+    snapshot.lookup_key = try arena.dupe(u8, lookup_key);
     snapshot.workspace_root = try arena.dupe(u8, workspace_root);
     snapshot.home = if (home) |path| try arena.dupe(u8, path) else null;
 
@@ -180,7 +193,13 @@ pub fn load(
         .failed => false,
     };
 
-    snapshot.own = try loadFile(arena, if (old) |previous| previous.own else null, own_path, .own, own_stamp, folder_trusted, agent);
+    var old_own: ?File = null;
+    var old_project: ?File = null;
+    if (same_workspace) {
+        old_own = old.?.own;
+        old_project = old.?.project;
+    }
+    snapshot.own = try loadFile(arena, old_own, own_path, .own, own_stamp, folder_trusted, agent);
     snapshot.own.path = try arena.dupe(u8, own_path);
     snapshot.own.display = ownDisplay();
     if (snapshot.own.state == .invalid) {
@@ -192,7 +211,7 @@ pub fn load(
             .read = false,
         };
     } else {
-        snapshot.project = try loadFile(arena, if (old) |previous| previous.project else null, project_path, .project, project_stamp, folder_trusted, agent);
+        snapshot.project = try loadFile(arena, old_project, project_path, .project, project_stamp, folder_trusted, agent);
     }
     snapshot.project.path = try arena.dupe(u8, project_path);
     snapshot.project.display = project_display;
@@ -393,16 +412,9 @@ fn written(arena: Allocator, comptime func: anytype, args: anytype) Allocator.Er
     return arena.dupe(u8, out.written());
 }
 
-fn safeTerminal(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: Writer.Allocating = .init(arena);
-    defer out.deinit();
-    out.writer.print("{f}", .{text_utils.terminalSafe(text)}) catch return error.OutOfMemory;
-    return arena.dupe(u8, out.written());
-}
-
 fn writtenSafe(arena: Allocator, comptime func: anytype, args: anytype) Allocator.Error![]const u8 {
     const raw = try written(arena, func, args);
-    return safeTerminal(arena, raw);
+    return text_utils.dupeTerminalSafeText(arena, raw);
 }
 
 fn refusalText(arena: Allocator, file_name: []const u8, refused: hooks_lib.Refusal) Allocator.Error![]const u8 {
@@ -417,7 +429,7 @@ fn oldFormatText(arena: Allocator, file_name: []const u8, old: hooks_lib.OldForm
         out.writer.writeAll("\n") catch return error.OutOfMemory;
         hooks_lib.messages.writeProblem(&out.writer, file_name, problem) catch return error.OutOfMemory;
     }
-    return arena.dupe(u8, out.written());
+    return text_utils.dupeTerminalSafeText(arena, out.written());
 }
 
 fn stopWithHint(arena: Allocator, first: []const u8) Allocator.Error![]const u8 {
@@ -445,19 +457,19 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         const first = if (snapshot.own.old_format) |old|
             try oldFormatText(arena, ownDisplay(), old)
         else
-            try safeTerminal(arena, try refusalText(arena, ownDisplay(), snapshot.own.refusal.?));
+            try text_utils.dupeTerminalSafeText(arena, try refusalText(arena, ownDisplay(), snapshot.own.refusal.?));
         stop = try stopWithHint(arena, first);
     } else if (project_bad) {
         const first = if (snapshot.project.old_format) |old|
             try oldFormatText(arena, project_display, old)
         else
-            try safeTerminal(arena, try refusalText(arena, project_display, snapshot.project.refusal.?));
+            try text_utils.dupeTerminalSafeText(arena, try refusalText(arena, project_display, snapshot.project.refusal.?));
         stop = try stopWithHint(arena, first);
     } else if (snapshot.trust_failed != null and (snapshot.own.exists or snapshot.project.exists)) {
         var raw: Writer.Allocating = .init(arena);
         defer raw.deinit();
         hooks_lib.messages.writeTrustRefused(&raw.writer, trustDisplay(), trustFailureReason(snapshot.trust_failed.?)) catch return error.OutOfMemory;
-        stop = try stopWithHint(arena, try safeTerminal(arena, raw.written()));
+        stop = try stopWithHint(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
     }
 
     if (stop != null) return .{ .stop = stop, .messages = &.{} };
@@ -466,14 +478,14 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         const text = if (snapshot.own.old_format) |old|
             try oldFormatText(arena, ownDisplay(), old)
         else
-            try safeTerminal(arena, try refusalText(arena, ownDisplay(), snapshot.own.refusal.?));
+            try text_utils.dupeTerminalSafeText(arena, try refusalText(arena, ownDisplay(), snapshot.own.refusal.?));
         try messages.append(arena, text);
     }
     if (snapshot.project.state == .untrusted) {
         const text = if (snapshot.project.old_format) |old|
             try oldFormatText(arena, project_display, old)
         else
-            try safeTerminal(arena, try refusalText(arena, project_display, snapshot.project.refusal.?));
+            try text_utils.dupeTerminalSafeText(arena, try refusalText(arena, project_display, snapshot.project.refusal.?));
         try messages.append(arena, text);
     }
 
@@ -491,7 +503,7 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         var raw: Writer.Allocating = .init(arena);
         defer raw.deinit();
         hooks_lib.messages.writeDuplicateAcross(&raw.writer, duplicate.file_display, duplicate.id, ownDisplay()) catch return error.OutOfMemory;
-        try messages.append(arena, try safeTerminal(arena, raw.written()));
+        try messages.append(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
     }
 
     var own_new: std.ArrayList([]const u8) = .empty;
@@ -509,7 +521,7 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         var raw: Writer.Allocating = .init(arena);
         defer raw.deinit();
         hooks_lib.messages.writeNewOwnHooks(&raw.writer, ownDisplay(), own_new.items, hint) catch return error.OutOfMemory;
-        try messages.append(arena, try safeTerminal(arena, raw.written()));
+        try messages.append(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
     }
     if (project_new > 0) {
         const suffix = if (place == .terminal)
@@ -519,13 +531,13 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         var raw: Writer.Allocating = .init(arena);
         defer raw.deinit();
         hooks_lib.messages.writeNewProjectHooks(&raw.writer, project_new, project_display, suffix) catch return error.OutOfMemory;
-        try messages.append(arena, try safeTerminal(arena, raw.written()));
+        try messages.append(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
     }
     for (snapshot.gone) |gone| {
         var raw: Writer.Allocating = .init(arena);
         defer raw.deinit();
         hooks_lib.messages.writeGoneHook(&raw.writer, gone.id, gone.file_display) catch return error.OutOfMemory;
-        try messages.append(arena, try safeTerminal(arena, raw.written()));
+        try messages.append(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
     }
 
     return .{ .stop = null, .messages = try messages.toOwnedSlice(arena) };
