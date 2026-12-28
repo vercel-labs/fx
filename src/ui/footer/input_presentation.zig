@@ -2743,7 +2743,7 @@ test "monitor activity: hint row omits duplicate monitor count while activity ro
     // Idle with monitor wait row visible: no duplicate "1 monitor" on the status line.
     var ctx = testRenderContext(&input);
     ctx.background = .{ .monitors = 1 };
-    ctx.subagent_wait = "• waiting on 1 monitor (12s) · ↓ to view";
+    ctx.subagent_wait = "• Waiting on 1 monitor (12s) · ↓ to view";
     ctx.monitor_wait_active = true;
     var idle_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer idle_row.deinit(std.testing.allocator);
@@ -2752,7 +2752,7 @@ test "monitor activity: hint row omits duplicate monitor count while activity ro
     // Mixed idle: subagent count stays on status line, monitor count is not duplicated.
     ctx.agent_label = "main ↓";
     ctx.background = .{ .working_subagents = 1, .monitors = 1 };
-    ctx.subagent_wait = "• waiting on 1 subagent and 1 monitor (12s) · ↓ to view";
+    ctx.subagent_wait = "• Waiting on 1 subagent and 1 monitor (12s) · ↓ to view";
     var mixed_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer mixed_row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("1 subagent working · main ↓", hintRowRightText(mixed_row.items, &right_buf));

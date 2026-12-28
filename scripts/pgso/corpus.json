@@ -385,6 +385,18 @@
       "requires_tmux": false
     },
     {
+      "name": "verify-subagent-authority-memory",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-authority-memory.test.ts"
+      ],
+      "test_file": "subagent-authority-memory.test.ts",
+      "requires_tmux": false
+    },
+    {
       "name": "verify-compaction-policy",
       "argv": [
         "bun",

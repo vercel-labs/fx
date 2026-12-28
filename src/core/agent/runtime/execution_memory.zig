@@ -4059,19 +4059,36 @@ test "saved and unsaved views match across per-tool caps" {
     try std.testing.expect(std.mem.find(u8, unsaved_210.model_output, "HEAD_210K") != null);
     try std.testing.expect(std.mem.find(u8, unsaved_210.model_output, "TAIL_210K") != null);
 
-    // 100 KiB shell: capped at 16 KiB head+tail in both saved and --no-save.
-    const body_100k = "HEAD_100K\n" ++ text_utils.repeat("c", 100 * 1024) ++ "\nTAIL_100K";
+    // 48 KiB and exact 64 KiB shell: inline whole without double-truncation in both saved and --no-save.
     const sh_call: ToolCall = .{ .id = "call_sh", .name = "shell", .arguments_json = "{}" };
+    const body_48k = "HEAD_48K\n" ++ text_utils.repeat("c", 48 * 1024) ++ "\nTAIL_48K";
+    const s_sh_48 = try prepareToolModelOutput(arena, saved_cfg, 64 * 1024, sh_call, body_48k);
+    const u_sh_48 = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, sh_call, body_48k);
+    try std.testing.expect(!s_sh_48.memory.truncated and !u_sh_48.memory.truncated);
+    try std.testing.expectEqualStrings(body_48k, s_sh_48.model_output);
+    try std.testing.expectEqualStrings(body_48k, u_sh_48.model_output);
+    try std.testing.expect(s_sh_48.memory.output_handle != null);
+
+    const body_64k = text_utils.repeat("d", 64 * 1024);
+    const s_sh_64 = try prepareToolModelOutput(arena, saved_cfg, 64 * 1024, sh_call, body_64k);
+    try std.testing.expect(!s_sh_64.memory.truncated);
+    try std.testing.expectEqualStrings(body_64k, s_sh_64.model_output);
+
+    // 100 KiB shell: capped at 64 KiB head+tail in both saved and --no-save (even at 128 KiB outer cap).
+    const body_100k = "HEAD_100K\n" ++ text_utils.repeat("c", 100 * 1024) ++ "\nTAIL_100K";
     const s_sh = try prepareToolModelOutput(arena, saved_cfg, 64 * 1024, sh_call, body_100k);
     const u_sh = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, sh_call, body_100k);
     try std.testing.expect(s_sh.memory.truncated and u_sh.memory.truncated);
-    try std.testing.expect(s_sh.model_output.len <= 16 * 1024 and s_sh.model_output.len > 12 * 1024);
-    try std.testing.expect(u_sh.model_output.len <= 16 * 1024 and u_sh.model_output.len > 12 * 1024);
+    try std.testing.expect(s_sh.model_output.len <= 64 * 1024 and s_sh.model_output.len > 60 * 1024);
+    try std.testing.expect(u_sh.model_output.len <= 64 * 1024 and u_sh.model_output.len > 60 * 1024);
     try std.testing.expect(std.mem.find(u8, s_sh.model_output, "HEAD_100K") != null);
     try std.testing.expect(std.mem.find(u8, s_sh.model_output, "TAIL_100K") != null);
     try std.testing.expect(std.mem.find(u8, u_sh.model_output, "HEAD_100K") != null);
     try std.testing.expect(std.mem.find(u8, u_sh.model_output, "TAIL_100K") != null);
     try std.testing.expect(s_sh.memory.output_handle != null);
+    const s_sh_128 = try prepareToolModelOutput(arena, saved_cfg, 128 * 1024, sh_call, body_100k);
+    try std.testing.expect(s_sh_128.memory.truncated);
+    try std.testing.expect(s_sh_128.model_output.len <= 64 * 1024 and s_sh_128.model_output.len > 60 * 1024);
 
     // 100 KiB saved mcp_*: capped at 16 KiB head+tail with a handle.
     const mcp_call: ToolCall = .{ .id = "call_mcp", .name = "mcp_fixture_dump", .arguments_json = "{}" };
@@ -4081,6 +4098,99 @@ test "saved and unsaved views match across per-tool caps" {
     try std.testing.expect(std.mem.find(u8, s_mcp.model_output, "HEAD_100K") != null);
     try std.testing.expect(std.mem.find(u8, s_mcp.model_output, "TAIL_100K") != null);
     try std.testing.expect(s_mcp.memory.output_handle != null);
+}
+
+test "prepareToolModelOutput keeps saved and unsaved cap parity across seeded inputs" {
+    const base_alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(base_alloc, tmp.dir, ".");
+    defer base_alloc.free(result_dir);
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var saved_cfg = testImageConfig(&cancel);
+    saved_cfg.tool_result_dir = result_dir;
+    const unsaved_cfg = testImageConfig(&cancel);
+
+    var prng: std.Random.DefaultPrng = .init(0x7709_0003);
+    const rand = prng.random();
+    const tools = [_][]const u8{ "shell", "mcp_x", "read_file" };
+    const key_caps = [_]usize{ 1024, 8 * 1024, 16 * 1024, 64 * 1024, 128 * 1024 };
+    const utf8_chunks = [_][]const u8{ "\xc3\xa9", "\xe2\x98\x83", "\xf0\x9f\x98\x80", "k" };
+    const raw_buf = try base_alloc.alloc(u8, 90 * 1024);
+    defer base_alloc.free(raw_buf);
+
+    var arena_state = std.heap.ArenaAllocator.init(base_alloc);
+    defer arena_state.deinit();
+
+    const saved_iters: usize = 128;
+    const total_iters: usize = saved_iters + 1024;
+    for (0..total_iters) |i| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const tool_name = tools[rand.intRangeLessThan(usize, 0, tools.len)];
+        const max_bytes: usize = if (i < saved_iters or rand.boolean())
+            key_caps[rand.intRangeLessThan(usize, 0, key_caps.len)]
+        else
+            rand.intRangeAtMost(usize, tool_result_limits.min_configured_tool_result_bytes, 256 * 1024);
+        const len: usize = switch (rand.intRangeAtMost(u8, 0, 4)) {
+            0 => rand.intRangeAtMost(usize, 0, 64),
+            1 => rand.intRangeAtMost(usize, 16 * 1024 - 64, 16 * 1024 + 64),
+            2 => rand.intRangeAtMost(usize, 64 * 1024 - 64, 64 * 1024 + 64),
+            3 => 90 * 1024,
+            else => rand.intRangeAtMost(usize, 0, raw_buf.len),
+        };
+        const kind = rand.intRangeAtMost(u8, 0, 2);
+        var pos: usize = 0;
+        switch (kind) {
+            0 => @memset(raw_buf[0..len], 'a' + @as(u8, @intCast(i % 26))),
+            1 => while (pos < len) {
+                const chunk = utf8_chunks[rand.intRangeLessThan(usize, 0, utf8_chunks.len)];
+                if (pos + chunk.len <= len) {
+                    @memcpy(raw_buf[pos .. pos + chunk.len], chunk);
+                    pos += chunk.len;
+                } else {
+                    raw_buf[pos] = 'z';
+                    pos += 1;
+                }
+            },
+            else => while (pos < len) : (pos += 1) {
+                raw_buf[pos] = switch (rand.intRangeAtMost(u8, 0, 3)) {
+                    0 => 0x00,
+                    1 => 0xff,
+                    2 => 0x1b,
+                    else => 'm',
+                };
+            },
+        }
+        const raw = raw_buf[0..len];
+        const effective_cap = tool_result_limits.effectiveInlineCapForTool(tool_name, max_bytes);
+        const sanitized = try text_utils.sanitizeModelText(arena, raw);
+        const expect_truncated = sanitized.len > effective_cap;
+
+        var id_buf: [32]u8 = undefined;
+        const call_id = try std.mem.print(&id_buf, "call_p_{d}", .{i});
+        const call: ToolCall = .{ .id = call_id, .name = tool_name, .arguments_json = "{}" };
+
+        const unsaved = try prepareToolModelOutput(arena, unsaved_cfg, max_bytes, call, raw);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(unsaved.model_output));
+        try std.testing.expect(unsaved.model_output.len <= effective_cap);
+        try std.testing.expectEqual(expect_truncated, unsaved.memory.truncated);
+        try std.testing.expect(unsaved.memory.output_handle == null);
+        if (!expect_truncated) {
+            try std.testing.expectEqualStrings(sanitized, unsaved.model_output);
+        }
+
+        if (i < saved_iters) {
+            const saved = try prepareToolModelOutput(arena, saved_cfg, max_bytes, call, raw);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(saved.model_output));
+            try std.testing.expect(saved.model_output.len <= effective_cap);
+            try std.testing.expectEqual(unsaved.memory.truncated, saved.memory.truncated);
+            if (!expect_truncated) {
+                try std.testing.expectEqualStrings(sanitized, saved.model_output);
+            }
+        }
+    }
 }
 
 test "unsaved MCP results produce the exact same head+tail preview bytes as saved MCP results" {

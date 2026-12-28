@@ -1131,7 +1131,7 @@ pub const runs_from_snapshot = shell_snapshot.isSupported() and supports_foregro
 pub fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
     if (comptime !runs_from_snapshot) return false;
     // A NUL cannot travel through the stdin script; keep today's argv path,
-    // which rejects it at spawn.
+    // where the process door rejects it.
     return shell_resolver.shellKind(shell_path) != null and
         std.mem.findScalar(u8, command, 0) == null;
 }
@@ -9023,4 +9023,36 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     forceKillForegroundTargetDescendants(&descendants);
     try expectProcessGone(g_pid);
     grandchild_pid = null;
+}
+
+test "embedded NUL: executeCommandInEnvironment rejects NUL without running" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    std.Io.Dir.accessAbsolute(io, "/bin/bash", .{}) catch return error.SkipZigTest;
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg = Config{ .max_command_output_bytes = 16 * 1024 };
+
+    const envs = [_]command_environment.Environment{
+        .{ .clean = "/bin/bash" },
+        .{ .user = "/bin/bash" },
+    };
+    for (envs) |env| {
+        const result = executeCommandInEnvironment(cfg, arena_state.allocator(), "touch before.txt\x00 && true", cwd, env);
+        if (result) |_| {
+            std.debug.print("executeCommandInEnvironment unexpectedly succeeded for profile {s}\n", .{@tagName(std.meta.activeTag(env))});
+            return error.TestExpectedError;
+        } else |err| {
+            try std.testing.expectEqual(error.BadPathName, err);
+        }
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "before.txt", .{}));
 }

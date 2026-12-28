@@ -309,7 +309,7 @@ fn nextLineStart(command: []const u8, at: usize) ?usize {
 /// as in `>; grep` or `>&| grep`, which the shell rejects. Null too when the
 /// command opens a here-document: the segments are read line by line, but a
 /// body is no command, as in `cat <<grep`, `hello`, `grep`.
-pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
+fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, command, whitespace);
     if (trimmed.len == 0) return null;
     if (opensHereDocument(command)) return null;

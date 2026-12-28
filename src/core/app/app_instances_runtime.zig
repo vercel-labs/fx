@@ -159,7 +159,7 @@ pub const State = struct {
     startup_count: usize = 1,
     /// Backs the footer's agent indicator, which can hold a subagent's label.
     label_buf: [192]u8 = undefined,
-    /// Backs the "waiting on ..." activity row for subagents and monitors.
+    /// Backs the "Waiting on ..." activity row for subagents and monitors.
     subagent_wait_buf: [160]u8 = undefined,
     /// Whether the first instance, kept in `App.main_agent`, still runs. It
     /// closes like any other and stays closed.

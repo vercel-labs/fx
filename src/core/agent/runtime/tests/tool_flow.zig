@@ -13997,7 +13997,6 @@ test "committed file handoff stays off the turn arena across repeated edit_file 
                 .workspace_root = self.workspace_root,
                 .ignored_list_entries = &.{},
                 .max_list_entries = 100,
-                .max_read_file_bytes = 64 * 1024,
                 .max_read_file_lines = 1000,
                 .max_read_file_line_len = 2000,
                 .max_command_output_bytes = 64 * 1024,
@@ -15073,5 +15072,408 @@ test "parallel batch contract: denied or failed later call forces barrier revali
         try std.testing.expect(state.saw_r1_reval_gen2);
         try std.testing.expectEqual(@as(usize, 4), state.resolves);
         try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    }
+}
+
+const authority_sentinel_bytes: usize = 1024 * 1024;
+
+/// Installs a `LiveBytes` counting allocator as the test allocator's backing
+/// so the test can see memory returned by `presentation_scratch_allocator`
+/// before the next step starts. Restores the saved instance after the
+/// scenario's allocations are freed.
+fn restoreTestAllocator(saved: std.heap.SafeAllocator) void {
+    const leaks = std.testing.allocator_instance.deinit();
+    std.testing.allocator_instance = saved;
+    if (leaks != 0) std.debug.panic("white-box test allocator leaked {d} allocation(s)", .{leaks});
+}
+
+const AuthoritySentinelObservation = struct {
+    used_before: usize,
+    backing_before: usize,
+    backing_after: usize = 0,
+    call: u8,
+};
+
+/// A white-box authority provider that records how many bytes of its own
+/// earlier allocations are still live in the allocator that the loop passes to
+/// `resolve`, and in the backing allocator behind `std.testing.allocator`,
+/// which `presentation_scratch_allocator` uses in tests. The authority's
+/// returned slices also live in the passed allocator so an early free is
+/// detected when the serial path reads them.
+const AuthoritySentinelProvider = struct {
+    const max_observations = 16;
+
+    observations: [max_observations]AuthoritySentinelObservation = undefined,
+    observation_count: usize = 0,
+    mode_calls: usize = 0,
+    permission_reads: usize = 0,
+    resolve_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    live_bytes: ?*testing_allocator.LiveBytes = null,
+    authority_mode: types.PermissionMode = .ask,
+    live_mode: types.PermissionMode = .auto,
+    denied_call_id: ?[]const u8 = null,
+
+    fn mode(raw: *anyopaque, _: std.mem.Allocator) !types.PermissionMode {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.mode_calls += 1;
+        return self.live_mode;
+    }
+
+    fn resolve(
+        raw: *anyopaque,
+        alloc: std.mem.Allocator,
+        call: ToolCall,
+        _: []const u8,
+        _: []const u8,
+        _: tool_dispatch.PermissionTargetKind,
+    ) !runtime_deps.ResolvedLiveToolAuthority {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const index = self.observation_count;
+        if (index >= self.observations.len) return error.TestUnexpectedResult;
+        self.observations[index] = .{
+            .used_before = arenaUsedBytes(alloc),
+            .backing_before = if (self.live_bytes) |live_bytes| live_bytes.live else 0,
+            .call = sentinelCallId(call.id),
+        };
+        self.observation_count += 1;
+        self.resolve_count.store(self.observation_count, .seq_cst);
+        const sentinel = try alloc.alloc(u8, authority_sentinel_bytes);
+        @memset(sentinel, 0xa5);
+        const root_id = try alloc.dupe(u8, "root");
+        const tools = try alloc.alloc([]const u8, 1);
+        tools[0] = try alloc.dupe(u8, "read_file");
+        if (self.live_bytes) |live_bytes| self.observations[index].backing_after = live_bytes.live;
+        const decision: runtime_deps.LiveToolAuthorityDecision = if (self.denied_call_id) |id|
+            if (std.mem.eql(u8, call.id, id)) .deny else .allow
+        else
+            .allow;
+        return .{
+            .authority = .{
+                .generation = 1,
+                .root_id = root_id,
+                .tools = tools,
+                .integrations = &.{},
+                .rules = .{ .rules = &.{} },
+                .grants = &.{},
+                .permission_mode = self.authority_mode,
+            },
+            .decision = decision,
+        };
+    }
+
+    fn expectsCalls(self: *const @This(), expected: []const u8) !void {
+        try std.testing.expectEqual(expected.len, self.observation_count);
+        for (expected, 0..) |expected_id, index| {
+            try std.testing.expectEqual(expected_id, self.observations[index].call);
+        }
+    }
+};
+
+/// Used bytes in the `ArenaAllocator` behind `alloc`. Test-only white-box
+/// instrumentation: no product code reads arena state.
+fn arenaUsedBytes(alloc: std.mem.Allocator) usize {
+    const arena: *std.heap.ArenaAllocator = @ptrCast(@alignCast(alloc.ptr));
+    var used: usize = 0;
+    var node = arena.state.used_list;
+    while (node) |current| : (node = current.next) {
+        used += current.end_index;
+    }
+    return used;
+}
+
+fn sentinelCallId(id: []const u8) u8 {
+    if (std.mem.eql(u8, id, "s1") or std.mem.eql(u8, id, "p1") or std.mem.eql(u8, id, "f1")) return 1;
+    if (std.mem.eql(u8, id, "s2") or std.mem.eql(u8, id, "p2") or std.mem.eql(u8, id, "f2")) return 2;
+    if (std.mem.eql(u8, id, "after")) return 3;
+    return 0;
+}
+
+/// The arena behind `observations[first]` still holds each sentinel allocated
+/// by the resolves from `first` through `later - 1`.
+fn expectSentinelsHeldInStep(
+    observations: []const AuthoritySentinelObservation,
+    first: usize,
+    later: usize,
+) !void {
+    const first_before = observations[first].used_before;
+    const later_before = observations[later].used_before;
+    const held = if (later_before > first_before)
+        (later_before - first_before) / authority_sentinel_bytes
+    else
+        0;
+    const expected = later - first;
+    if (held < expected) {
+        std.debug.print(
+            "arena at resolve {d} holds only {d} earlier resolve sentinel(s), expected {d} (used {d} -> {d})\n",
+            .{ later, held, expected, first_before, later_before },
+        );
+    }
+    try std.testing.expectEqual(expected, @min(held, expected));
+}
+
+/// At the first resolve of a new loop step, the sentinels allocated by earlier
+/// steps are no longer held by the allocator the loop passes.
+fn expectNoSentinelFromEarlierStep(
+    observations: []const AuthoritySentinelObservation,
+    first_in_step: usize,
+) !void {
+    const baseline = observations[0].used_before;
+    const before = observations[first_in_step].used_before;
+    const carried = if (before > baseline) before - baseline else 0;
+    if (carried >= authority_sentinel_bytes) {
+        std.debug.print(
+            "arena at resolve {d} still holds {d} bytes from earlier tool-call steps (baseline {d}, now {d})\n",
+            .{ first_in_step, carried, baseline, before },
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 0), carried / authority_sentinel_bytes);
+}
+
+/// The backing allocator received the previous step's arena memory back before
+/// the next step's first resolve starts, not merely hidden behind a new arena.
+fn expectBackingFreedBeforeNextStep(
+    observations: []const AuthoritySentinelObservation,
+    previous_step_last: usize,
+    next_step_first: usize,
+) !void {
+    const before_free = observations[previous_step_last].backing_after;
+    const after_free = observations[next_step_first].backing_before;
+    const dropped = if (before_free > after_free) before_free - after_free else 0;
+    if (dropped < authority_sentinel_bytes / 2) {
+        std.debug.print(
+            "backing allocator still holds earlier tool-call step memory: {d} bytes before next step, {d} bytes after last resolve, dropped {d}\n",
+            .{ after_free, before_free, dropped },
+        );
+    }
+    try std.testing.expect(dropped >= authority_sentinel_bytes / 2);
+}
+
+fn containsCallId(ids: []const []u8, needle: []const u8) bool {
+    for (ids) |id| {
+        if (std.mem.eql(u8, id, needle)) return true;
+    }
+    return false;
+}
+
+/// Reads the live authority the way permission admission does. Used by the
+/// parallel-to-serial fall-through so an arena freed too early corrupts the
+/// prefetched authority's slices and fails the test.
+const AuthorityReadingPermission = struct {
+    fn request(
+        raw: *anyopaque,
+        _: std.mem.Allocator,
+        _: ToolCall,
+        _: permission_auto_classifier.ReviewTurnContext,
+        _: types.PermissionMode,
+        _: []const PermissionGrant,
+        live: ?runtime_tool_contracts.LiveToolAuthority,
+        _: ?runtime_tool_contracts.LivePermissionRevalidation,
+        _: []const []const u8,
+    ) !command_admission.PermissionOutcome {
+        const provider: *AuthoritySentinelProvider = @ptrCast(@alignCast(raw));
+        provider.permission_reads += 1;
+        const authority = live orelse return error.TestExpectedLiveAuthority;
+        if (authority.tools.len != 1 or
+            authority.tools[0].len != "read_file".len or
+            !std.mem.eql(u8, authority.tools[0], "read_file") or
+            authority.root_id.len != "root".len or
+            !std.mem.eql(u8, authority.root_id, "root"))
+        {
+            std.debug.print(
+                "live authority was read after its arena was freed (tools.len={d}, root_id.len={d})\n",
+                .{ authority.tools.len, authority.root_id.len },
+            );
+            return error.TestLiveAuthorityWasFreed;
+        }
+        return .{ .decision = .once, .execution_authority = .ordinary };
+    }
+};
+
+// The only test that catches a step arena freed when the parallel block ends,
+// before the serial path uses the authority resolved there.
+test "white-box: live authority copies are freed after each tool-call step" {
+    const alloc = std.testing.allocator;
+
+    // 1. Serial calls: the first waits for permission and is revalidated; the
+    // second is denied by live authority. The next step must start without the
+    // earlier resolve copies and with its backing memory given back.
+    {
+        var live_bytes = testing_allocator.LiveBytes{ .child = std.heap.page_allocator };
+        const saved_allocator = std.testing.allocator_instance;
+        std.testing.allocator_instance = std.heap.SafeAllocator.init(live_bytes.allocator(), .{});
+        defer restoreTestAllocator(saved_allocator);
+
+        const calls = [_]ToolCall{
+            toolCall("s1", "read_file", "{\"path\":\"a\"}"),
+            toolCall("s2", "read_file", "{\"path\":\"b\"}"),
+        };
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.permission_decisions = &.{.once};
+        var provider = AuthoritySentinelProvider{
+            .live_bytes = &live_bytes,
+            .authority_mode = .ask,
+            .denied_call_id = "s2",
+        };
+        hooks.live_tool_authority = .{
+            .context = &provider,
+            .resolve_fn = AuthoritySentinelProvider.resolve,
+        };
+        hooks.permission_wait_index = 0;
+        var waiting = std.atomic.Value(bool).init(false);
+        var release = std.atomic.Value(bool).init(false);
+        var finished = std.atomic.Value(bool).init(false);
+        hooks.permission_waiting = &waiting;
+        hooks.permission_release = &release;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .ask;
+        var run = BlockingPromptRun{
+            .gateway = &gateway,
+            .hooks = &hooks,
+            .config = fixture.config(),
+            .job = job,
+            .finished = &finished,
+        };
+        var joined = false;
+        const thread = try std.Thread.spawn(.{}, BlockingPromptRun.run, .{&run});
+        defer {
+            release.store(true, .seq_cst);
+            if (!joined) thread.join();
+        }
+        try std.testing.expect(waitForPermissionBarrier(&waiting, &finished));
+        try std.testing.expectEqual(@as(usize, 0), executedToolCount(&hooks));
+        // Only the first resolve has run while the person decides.
+        try std.testing.expectEqual(@as(usize, 1), provider.resolve_count.load(.seq_cst));
+        release.store(true, .seq_cst);
+        thread.join();
+        joined = true;
+        if (run.failure) |err| return err;
+
+        try provider.expectsCalls(&.{ 1, 1, 2 });
+        try std.testing.expectEqual(@as(usize, 3), provider.observation_count);
+        try expectSentinelsHeldInStep(provider.observations[0..3], 0, 1);
+        try expectNoSentinelFromEarlierStep(provider.observations[0..3], 2);
+        try expectBackingFreedBeforeNextStep(provider.observations[0..3], 1, 2);
+        try std.testing.expectEqual(@as(usize, 0), provider.mode_calls);
+        // Decisions: s1 runs once, s2 is refused by live authority before permission.
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+        try std.testing.expectEqualStrings("s1", hooks.executed_call_ids.items[0]);
+        try std.testing.expectEqual(@as(usize, 1), hooks.permission_index);
+        try std.testing.expectEqual(@as(usize, 1), hooks.permission_call_ids.items.len);
+        try std.testing.expectEqualStrings("s1", hooks.permission_call_ids.items[0]);
+        try expectBodyContains(&gateway, 1, types.deferred_tool_result_output);
+    }
+
+    // 2. A parallel read-only group of two calls, then a serial call in the
+    // next step. The group's resolves share one action arena; the backing
+    // allocator gets it back when the group ends, before the next step.
+    {
+        var live_bytes = testing_allocator.LiveBytes{ .child = std.heap.page_allocator };
+        const saved_allocator = std.testing.allocator_instance;
+        std.testing.allocator_instance = std.heap.SafeAllocator.init(live_bytes.allocator(), .{});
+        defer restoreTestAllocator(saved_allocator);
+
+        const group_calls = [_]ToolCall{
+            toolCall("p1", "read_file", "{\"path\":\"a\"}"),
+            toolCall("p2", "read_file", "{\"path\":\"b\"}"),
+        };
+        const after_calls = [_]ToolCall{
+            toolCall("after", "read_file", "{\"path\":\"c\"}"),
+        };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &group_calls },
+            .{ .tool_calls = &after_calls },
+            .{ .content = "done" },
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.permission_decisions = &.{ .once, .once, .once };
+        var provider = AuthoritySentinelProvider{
+            .live_bytes = &live_bytes,
+            .authority_mode = .auto,
+            .live_mode = .auto,
+        };
+        hooks.live_tool_authority = .{
+            .context = &provider,
+            .resolve_fn = AuthoritySentinelProvider.resolve,
+            .permission_mode_fn = AuthoritySentinelProvider.mode,
+        };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try provider.expectsCalls(&.{ 1, 1, 2, 2, 3, 3 });
+        try expectSentinelsHeldInStep(provider.observations[0..6], 0, 1);
+        try expectSentinelsHeldInStep(provider.observations[0..6], 0, 2);
+        try expectSentinelsHeldInStep(provider.observations[0..6], 0, 3);
+        try expectNoSentinelFromEarlierStep(provider.observations[0..6], 4);
+        try expectBackingFreedBeforeNextStep(provider.observations[0..6], 3, 4);
+        try expectSentinelsHeldInStep(provider.observations[0..6], 4, 5);
+        try std.testing.expectEqual(@as(usize, 1), provider.mode_calls);
+        // Decisions: both parallel calls and the next step's call execute once.
+        try std.testing.expectEqual(@as(usize, 3), hooks.executed_call_ids.items.len);
+        try std.testing.expect(containsCallId(hooks.executed_call_ids.items, "p1"));
+        try std.testing.expect(containsCallId(hooks.executed_call_ids.items, "p2"));
+        try std.testing.expect(containsCallId(hooks.executed_call_ids.items, "after"));
+        try std.testing.expectEqual(@as(usize, 3), hooks.permission_index);
+        try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
+    }
+
+    // 3. Parallel read-only candidate whose first call resolves to .ask: it
+    // falls from the parallel block to the serial path using the prefetched
+    // authority, and the next call starts in a fresh step arena after the
+    // backing memory is given back.
+    {
+        var live_bytes = testing_allocator.LiveBytes{ .child = std.heap.page_allocator };
+        const saved_allocator = std.testing.allocator_instance;
+        std.testing.allocator_instance = std.heap.SafeAllocator.init(live_bytes.allocator(), .{});
+        defer restoreTestAllocator(saved_allocator);
+
+        const calls = [_]ToolCall{
+            toolCall("f1", "read_file", "{\"path\":\"a\"}"),
+            toolCall("f2", "read_file", "{\"path\":\"b\"}"),
+        };
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.permission_decisions = &.{ .once, .once };
+        var provider = AuthoritySentinelProvider{
+            .live_bytes = &live_bytes,
+            .authority_mode = .ask,
+            .live_mode = .auto,
+        };
+        hooks.live_tool_authority = .{
+            .context = &provider,
+            .resolve_fn = AuthoritySentinelProvider.resolve,
+            .permission_mode_fn = AuthoritySentinelProvider.mode,
+        };
+        hooks.permission_request_override = .{
+            .context = &provider,
+            .request_fn = AuthorityReadingPermission.request,
+        };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .ask;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try provider.expectsCalls(&.{ 1, 1, 2, 2 });
+        try expectSentinelsHeldInStep(provider.observations[0..4], 0, 1);
+        try expectNoSentinelFromEarlierStep(provider.observations[0..4], 2);
+        try expectBackingFreedBeforeNextStep(provider.observations[0..4], 1, 2);
+        try expectSentinelsHeldInStep(provider.observations[0..4], 2, 3);
+        // The eligibility lookup ran once (it read .auto), then the resolved
+        // .ask authority fell through to serial for both calls.
+        try std.testing.expectEqual(@as(usize, 1), provider.mode_calls);
+        try std.testing.expectEqual(@as(usize, 2), hooks.executed_call_ids.items.len);
+        try std.testing.expectEqualStrings("f1", hooks.executed_call_ids.items[0]);
+        try std.testing.expectEqualStrings("f2", hooks.executed_call_ids.items[1]);
+        try std.testing.expectEqual(@as(usize, 2), provider.permission_reads);
+        try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
     }
 }

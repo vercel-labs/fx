@@ -221,8 +221,8 @@ const session_send_option_docs = [_]command_specs.OptionDoc{
     json_option,
 };
 
-/// The most turns `fx session --tail` shows. Its help, its parser, and the
-/// auto-mode check of `fx session current` read it from here.
+/// The most turns `fx session --tail` shows. Its help and its parser read it
+/// from here.
 pub const session_tail_max_turns = 1_000;
 const session_tail_flag = std.fmt.comptimePrint("--tail <1-{d}>", .{session_tail_max_turns});
 

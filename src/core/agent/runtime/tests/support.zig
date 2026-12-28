@@ -117,7 +117,6 @@ pub const VisionAgentToolRuntime = struct {
             .workspace_root = self.workspace_root,
             .ignored_list_entries = &.{},
             .max_list_entries = 100,
-            .max_read_file_bytes = 64 * 1024,
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = 64 * 1024,

@@ -155,8 +155,36 @@ const OwnedOverride = struct {
     line_provenance: []const transcript_blocks.LineProvenance = &.{},
 };
 
+pub const RunningDurationStage = enum(u8) {
+    none,
+    still_running,
+    still_working,
+    taking_a_while,
+
+    pub const still_running_after_ms: i64 = 10_000;
+    pub const still_working_after_ms: i64 = 30_000;
+    pub const taking_a_while_after_ms: i64 = 60_000;
+
+    pub fn fromElapsedMs(elapsed_ms: i64) RunningDurationStage {
+        if (elapsed_ms >= taking_a_while_after_ms) return .taking_a_while;
+        if (elapsed_ms >= still_working_after_ms) return .still_working;
+        if (elapsed_ms >= still_running_after_ms) return .still_running;
+        return .none;
+    }
+
+    pub fn suffix(self: RunningDurationStage) []const u8 {
+        return switch (self) {
+            .none => "",
+            .still_running => " · still running",
+            .still_working => " · still working",
+            .taking_a_while => " · taking a while",
+        };
+    }
+};
+
 pub const SummaryStyle = struct {
     live_rows: ?u16 = null,
+    running_stage: RunningDurationStage = .none,
     marker_style: []const u8 = "",
     text_style: []const u8 = "",
     reset_style: []const u8 = "",
@@ -2260,6 +2288,9 @@ const SubagentRowTally = struct {
     waited_names: std.ArrayList([]const u8) = .empty,
     /// Whether a wait row names no subagent, as "Waited for subagents".
     waited_unnamed: bool = false,
+    /// Display name of the sole started or messaged subagent (control bytes rejected).
+    started_name: ?[]const u8 = null,
+    messaged_name: ?[]const u8 = null,
 
     fn note(self: *SubagentRowTally, scratch: std.mem.Allocator, rows: []const StoryRow) !void {
         for (rows) |*row| {
@@ -2268,10 +2299,12 @@ const SubagentRowTally = struct {
             const running = row.detail.?.outcome == null;
             switch (deed) {
                 .start => {
+                    if (self.starts == 0) self.started_name = try subagentRowDisplayName(scratch, row);
                     self.starts += 1;
                     self.starting = self.starting or running;
                 },
                 .message => {
+                    if (self.messages == 0) self.messaged_name = try subagentRowDisplayName(scratch, row);
                     self.messages += 1;
                     self.messaging = self.messaging or running;
                 },
@@ -2305,6 +2338,15 @@ const SubagentRowTally = struct {
         return !self.waited_unnamed and self.waited_names.items.len == 1;
     }
 };
+
+fn subagentRowDisplayName(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
+    const record = row.detail orelse return null;
+    const status = try entryStatus(scratch, row.entry) orelse return null;
+    const parts = try subagentRowPhraseParts(scratch, status, record, row.starts) orelse return null;
+    if (parts.names.len == 0) return null;
+    for (parts.names) |byte| if (byte < 0x20 or byte == 0x7f) return null;
+    return parts.names;
+}
 
 /// What a row of main's `subagent` calls says its latest call did. Null for
 /// a report's row, a call that did not run or failed, whose row says so, and
@@ -2813,6 +2855,79 @@ fn subagentWorkPhrase(tally: StoryTally, one: bool) []const u8 {
     return if (one) "used a subagent" else "used subagents";
 }
 
+noinline fn countNoun(scratch: std.mem.Allocator, before: []const u8, count: usize, singular: []const u8, plural: []const u8) ![]const u8 {
+    return countNote(scratch, before, count, pluralWord(count, singular, plural));
+}
+
+/// Counted phrase for `kind` in collapsed group headers, in `scratch`. With
+/// `running`, uses progressive verbs (for the parallel active-tool header).
+fn countedWorkPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind, running: bool) ![]const u8 {
+    const amount = workAmount(tally, kind);
+    return switch (kind) {
+        .edits => blk: {
+            const writes_only = tally.write_calls == tally.change_calls;
+            const active = running or tally.changes_running > 0;
+            const verb = if (active) (if (writes_only) "writing " else "editing ") else (if (writes_only) "wrote " else "edited ");
+            break :blk countNoun(scratch, verb, amount, " file", " files");
+        },
+        .subagents => countedSubagentWorkPhrase(scratch, tally, amount, running),
+        .commands => blk: {
+            const verb = if (running or tally.commands_running == tally.commands) "running " else "ran ";
+            if (tally.uniformNonLocalPlacement()) |placement| switch (placement) {
+                .remote => break :blk countNoun(scratch, verb, amount, " command on remote", " commands on remote"),
+                .isolated => break :blk countNoun(scratch, verb, amount, " command on isolated", " commands on isolated"),
+                .local => {},
+            };
+            break :blk countNoun(scratch, verb, amount, " command", " commands");
+        },
+        .sessions => countNoun(scratch, if (running) "checking " else "checked ", amount, " shell session", " shell sessions"),
+        .mcp => countNoun(scratch, if (running) "using " else "used ", amount, " MCP tool", " MCP tools"),
+        .web_pages => countNoun(scratch, if (running) "reading " else "read ", amount, " web page", " web pages"),
+        .web_searches => webSearchWorkPhrase(scratch, tally),
+        .tool_opens => countNoun(scratch, if (running or tally.tool_opens_running == tally.tool_opens) "loading " else "loaded ", amount, " tool", " tools"),
+        .skill_opens => countNoun(scratch, if (running or tally.skill_opens_running > 0) "reading " else "read ", amount, " skill", " skills"),
+        .unknown_opens => countNoun(scratch, "loading ", amount, " skill or tool", " skills or tools"),
+        .server_lists => if (running or tally.server_lists_running == tally.server_lists) "listing MCP tools" else "listed MCP tools",
+        .toolbox_searches => if (running) "searching skills and tools" else "searched skills and tools",
+        .reads => countNoun(scratch, if (running) "reading " else "read ", amount, " file", " files"),
+        .output_reads => if (running) "reading more output" else "read more output",
+        .searches => if (amount == 1)
+            (if (running) "searching" else "searched")
+        else
+            countNoun(scratch, if (running) "running " else "ran ", amount, " search", " searches"),
+        .opens => countNoun(scratch, if (running) "opening " else "opened ", amount, " file", " files"),
+        .other_calls => countNoun(scratch, if (running) "using " else "used ", amount, " tool", " tools"),
+    };
+}
+
+fn countedSubagentWorkPhrase(scratch: std.mem.Allocator, tally: StoryTally, amount: usize, running: bool) ![]const u8 {
+    const rows = tally.subagent_rows;
+    if (rows.starts > 0) {
+        const verb = if (running or rows.starting) "starting " else "started ";
+        if (rows.starts == 1) if (rows.started_name) |name| return std.mem.concat(scratch, u8, &.{ verb, name });
+        return countNoun(scratch, verb, rows.starts, " subagent", " subagents");
+    }
+    if (rows.messages > 0) {
+        const verb = if (running or rows.messaging) "messaging " else "messaged ";
+        if (rows.messages == 1) if (rows.messaged_name) |name| return std.mem.concat(scratch, u8, &.{ verb, name });
+        return countNoun(scratch, verb, rows.messages, " subagent", " subagents");
+    }
+    const updates = tally.updates();
+    if (updates > 0) {
+        if (tally.monitor_updates == 0) return countNoun(scratch, "got ", updates, " subagent update", " subagent updates");
+        if (tally.subagent_updates == 0) return countNoun(scratch, "got ", updates, " monitor update", " monitor updates");
+        return countNoun(scratch, "got ", updates, " update", " updates");
+    }
+    if (rows.onlyWaited()) {
+        const verb = if (running or rows.waiting) "waiting for " else "waited for ";
+        if (!rows.waited_unnamed and rows.waited_names.items.len > 0) {
+            return countNoun(scratch, verb, rows.waited_names.items.len, " subagent", " subagents");
+        }
+        return if (running or rows.waiting) "waiting for subagents" else "waited for subagents";
+    }
+    return countNoun(scratch, if (running) "using " else "used ", amount, " subagent", " subagents");
+}
+
 /// Where a web search looked when it kept to no sites.
 const whole_web_label = "the web";
 
@@ -3249,7 +3364,9 @@ fn clipAtWordEnd(scratch: std.mem.Allocator, lead: []const u8, body: []const u8,
 /// since no row shows them. Returns null when
 /// the group has nothing the story can name, so the caller keeps the count
 /// summary. The parts live in `scratch`.
-fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Summary, style: SummaryStyle, collapsed: bool, header_pending: usize) !?StoryHeader {
+/// Non-empty work kinds of `tally` in header order: edits first, then
+/// descending amount, with ties broken by `WorkKind` order. Lives in `scratch`.
+fn sortedWorkKinds(scratch: std.mem.Allocator, tally: StoryTally) !std.ArrayList(WorkKind) {
     var kinds: std.ArrayList(WorkKind) = .empty;
     for (std.enums.values(WorkKind)) |kind| {
         const amount = workAmount(tally, kind);
@@ -3262,6 +3379,11 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
         }
         try kinds.insert(scratch, at, kind);
     }
+    return kinds;
+}
+
+fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Summary, style: SummaryStyle, collapsed: bool, header_pending: usize) !?StoryHeader {
+    const kinds = try sortedWorkKinds(scratch, tally);
 
     var lead: std.Io.Writer.Allocating = .init(scratch);
     try lead.writer.writeAll("● ");
@@ -3274,14 +3396,18 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
     var mark_shown = true;
     var mark_part: ?usize = null;
     if (kinds.items.len > 0) {
-        const first = try workPhrase(scratch, tally, kinds.items[0]);
+        const first = if (collapsed) try countedWorkPhrase(scratch, tally, kinds.items[0], false) else try workPhrase(scratch, tally, kinds.items[0]);
         try lead.writer.writeByte(std.ascii.toUpper(first[0]));
         try lead.writer.writeAll(first[1..]);
         if (collapsed and kinds.items[0] == .edits) try writeDiffTotals(&lead.writer, tally.diff, style);
-        const named = @min(kinds.items.len, header_max_parts);
+        // Collapsed headers have no child rows beneath them, so list every kind
+        // instead of folding the tail into ", and more"; `clipStoryHeader`
+        // trims trailing parts with " …" only when the terminal is too narrow.
+        const named = if (collapsed) kinds.items.len else @min(kinds.items.len, header_max_parts);
         for (kinds.items[1..named]) |kind| {
             if (!has_failure and kind == .commands) mark_part = parts.items.len;
-            try parts.append(scratch, try std.mem.concat(scratch, u8, &.{ ", ", try workPhrase(scratch, tally, kind) }));
+            const phrase = if (collapsed) try countedWorkPhrase(scratch, tally, kind, false) else try workPhrase(scratch, tally, kind);
+            try parts.append(scratch, try std.mem.concat(scratch, u8, &.{ ", ", phrase }));
         }
         if (kinds.items.len > named) try parts.append(scratch, ", and more");
         if (!has_failure) {
@@ -8743,6 +8869,102 @@ fn formatGroupBlock(
     return .{ .bytes = bytes, .lines = try lines.toOwnedSlice(alloc) };
 }
 
+/// Whether `detail` is currently executing (not finished, not still streaming
+/// its request arguments locally, and not a shell call whose process exited).
+fn isRunningCall(detail: ?*const ToolDetailRecord) bool {
+    const record = detail orelse return false;
+    if (record.fallback_disposition != null or isPendingRequest(record) or record.outcome != null) return false;
+    return !(record.activity_kind == .command and record.command_process_presentation != null);
+}
+
+/// Header for a collapsed group with at least one actively running call, in
+/// `scratch`. One running call displays its own row label (no trailing `...`);
+/// two or more display counted running verbs over only the active calls.
+/// Existing group failure, timeout, and pending states stay appended so errors
+/// and queued work remain visible while the next call runs; `✓` never shows.
+fn formatCollapsedActiveHeader(
+    scratch: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    active_indices: []const usize,
+    rows: []const StoryRow,
+    details: []const ToolDetailRecord,
+    detail_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+    output_sources: *const OutputSources,
+    search_sites: *const SearchSites,
+    tally: StoryTally,
+    summary: Summary,
+    header_pending: usize,
+    cols: u16,
+    style: SummaryStyle,
+) !?[]const u8 {
+    const has_failure = tally.failed_rows > 0 or tally.timed_out_rows > 0;
+    const base_states = try formatHeaderStates(scratch, tally.failed_rows, tally.timed_out_rows, header_pending, summary);
+    const pace_note = style.running_stage.suffix();
+    const states = if (pace_note.len > 0) try std.mem.concat(scratch, u8, &.{ base_states, pace_note }) else base_states;
+    if (active_indices.len == 1) {
+        const empty_retries: StoryRetries = .{};
+        var empty_unshown: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var active_rows = try collectStoryRows(scratch, entries, active_indices, details, detail_indices, output_sources, null, &empty_retries, &empty_unshown);
+        if (active_rows.items.len != 1) return null;
+        var active_sites: SearchSites = .{};
+        try readWebSearches(scratch, active_rows.items, &active_sites);
+        for (rows) |*row| {
+            if (row.status_index != active_indices[0]) continue;
+            active_rows.items[0].starts = row.starts;
+            active_rows.items[0].launch_command = row.launch_command;
+            break;
+        }
+        const text = try storyRowText(scratch, &active_rows.items[0], style, cols);
+        const fail_mark = if (has_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
+        const tail = if (fail_mark.len > 0 or states.len > 0) try std.mem.concat(scratch, u8, &.{ fail_mark, states }) else "";
+        return try applySummaryStyle(scratch, try clipStoryRow(scratch, "● ", &active_rows.items[0], &text, tail, cols, style), style);
+    }
+
+    var active_tally: StoryTally = .{ .search_sites = search_sites, .group_open = tally.group_open };
+    for (active_indices) |status_index| {
+        const entry = entries[status_index];
+        const entry_id = toolStatusEntryId(entry) orelse continue;
+        const detail = detailForEntry(details, detail_indices, entry_id, null);
+        try active_tally.observe(scratch, entry, detail);
+    }
+    var active_rows: std.ArrayList(StoryRow) = .empty;
+    for (rows) |row| {
+        if (isRunningCall(row.detail)) try active_rows.append(scratch, row);
+    }
+    try active_tally.subagent_rows.note(scratch, active_rows.items);
+
+    const kinds = try sortedWorkKinds(scratch, active_tally);
+    var lead: std.Io.Writer.Allocating = .init(scratch);
+    try lead.writer.writeAll("● ");
+    var parts: std.ArrayList([]const u8) = .empty;
+    var mark_part: ?usize = null;
+    if (kinds.items.len > 0) {
+        const first = try countedWorkPhrase(scratch, active_tally, kinds.items[0], true);
+        try lead.writer.writeByte(std.ascii.toUpper(first[0]));
+        try lead.writer.writeAll(first[1..]);
+        for (kinds.items[1..]) |kind| {
+            if (!has_failure and kind == .commands) mark_part = parts.items.len;
+            try parts.append(scratch, try std.mem.concat(scratch, u8, &.{ ", ", try countedWorkPhrase(scratch, active_tally, kind, true) }));
+        }
+    } else {
+        try writeCount(&lead.writer, "Running ", active_indices.len, " tools");
+    }
+
+    const runner_note = try active_tally.mixedRunnerNote(scratch);
+    var mark: std.Io.Writer.Allocating = .init(scratch);
+    if (runner_note.len > 0) try mark.writer.writeAll(runner_note);
+    if (has_failure) try writeFailureMark(&mark.writer, style);
+    const story: StoryHeader = .{
+        .lead = lead.written(),
+        .parts = parts.items,
+        .mark = mark.written(),
+        .mark_part = mark_part,
+        .states = states,
+        .states_without_mark = states,
+    };
+    return try applySummaryStyle(scratch, try clipStoryHeader(scratch, story, cols), style);
+}
+
 /// Writes a group's header and, unless `collapse_tool_calls`, its rows to
 /// `out`, and their provenance to `lines`. `wait_messages` are the messages
 /// the group's waits took (`joinWaitChain`); `counted_messages` says which of
@@ -8778,8 +9000,9 @@ fn writeGroupBlock(
     const group_open = may_grow and groupStaysOpen(entries, status_indices, details, detail_indices);
     // A group whose only calls name nothing yet shows nothing until they do.
     if (rows.items.len == 0 and unshown.count() > 0) return "";
-    if (group_open and rows.items.len > 0) rows.items[rows.items.len - 1].group_open = true;
+    if (group_open and !collapse_tool_calls and rows.items.len > 0) rows.items[rows.items.len - 1].group_open = true;
     var tally: StoryTally = .{ .search_sites = &search_sites, .group_open = group_open };
+    var active_indices: std.ArrayList(usize) = .empty;
     var focused_in_group = false;
     for (status_indices) |status_index| {
         const entry = entries[status_index];
@@ -8791,6 +9014,7 @@ fn writeGroupBlock(
         // folded change counts on its file's row, and a call with no row yet
         // is not counted at all.
         if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id) or unshown.contains(entry_id)) continue;
+        if (collapse_tool_calls and isRunningCall(detail)) try active_indices.append(scratch, status_index);
         try tally.observe(scratch, entry, detail);
     }
     try tally.subagent_rows.note(scratch, rows.items);
@@ -8817,11 +9041,13 @@ fn writeGroupBlock(
     // flipping `row.starts` from true to false never drops the header and
     // shrinks the group (`ToolRows.tla` LinesNeverShrink, UI-3.6), and live
     // matches resume (UI-4.7), while close/stop/named-wait-only groups stay
-    // single-row. Collapsed groups also keep their header when the lone row
-    // lists names or combines commands.
+    // single-row. Collapsed groups emit only the single header line (no child
+    // rows to shift or drop), so a lone `starts_capable` subagent row promotes
+    // to the header to keep the agent's name; collapsed groups only hold back
+    // to the summary header when the lone row lists names or combines commands.
     const lone = if (rows.items.len == 1) &rows.items[0] else null;
     const single_row: ?*const StoryRow = if (lone) |row|
-        if (!focused_in_group and !row.starts_capable and (!collapse_tool_calls or (row.identity.kind != .commands and !rowListsNames(row)))) row else null
+        if (!focused_in_group and (if (collapse_tool_calls) row.identity.kind != .commands and !rowListsNames(row) else !row.starts_capable)) row else null
     else
         null;
     const single_text: ?StoryRowText = if (single_row) |row| try storyRowText(scratch, row, style, cols) else null;
@@ -8864,7 +9090,13 @@ fn writeGroupBlock(
         }
     }
     const header_pending: usize = tally.pending -| visible_pending_calls;
-    const header = if (single_row) |row| blk: {
+    const collapsed_active = if (collapse_tool_calls and active_indices.items.len > 0)
+        try formatCollapsedActiveHeader(scratch, entries, active_indices.items, rows.items, details, detail_indices, output_sources, &search_sites, tally, summary, header_pending, cols, style)
+    else
+        null;
+    const header = if (collapsed_active) |active_header|
+        active_header
+    else if (single_row) |row| blk: {
         const text = single_text.?;
         // The ✓ waits for the model to move on, as `writeResultMark`'s does.
         const succeeded_command = if (row.detail) |record|
@@ -8893,8 +9125,11 @@ fn writeGroupBlock(
             }
         }
         const base_mark = if (succeeded_command) " ✓" else if (unnamed_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
-        const pending_note = if (header_pending > 0)
-            try countNote(scratch, " · preparing ", header_pending, pluralWord(header_pending, " call", " calls"))
+        // When collapsed, a promoted single row is the visible header itself,
+        // so leave out the waiting calls its own text already names (UI-4.1, UI-4.14).
+        const single_pending: usize = if (collapse_tool_calls) header_pending -| waitingCallsShown(row) else header_pending;
+        const pending_note = if (single_pending > 0)
+            try countNote(scratch, " · preparing ", single_pending, pluralWord(single_pending, " call", " calls"))
         else
             "";
         const mark = if (runner_note.len > 0 or pending_note.len > 0) try std.mem.concat(scratch, u8, &.{ runner_note, base_mark, pending_note }) else base_mark;
@@ -12396,15 +12631,361 @@ test "collapsed tool groups render only the summary header" {
         .{ .raw_bytes = .{ .id = 2, .bytes = @constCast("● List files\n"), .class = .tool_status } },
     };
     const details = [_]ToolDetailRecord{
-        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read },
-        .{ .entry_id = 2, .tool_name = @constCast("list_files"), .activity_kind = .list },
+        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .completed },
+        .{ .entry_id = 2, .tool_name = @constCast("list_files"), .activity_kind = .list, .outcome = .completed },
     };
 
     var projection = try buildStyledFocused(alloc, &entries, &details, 120, null, true, .{}, .{});
     defer projection.deinit(alloc);
     const block = projection.entry_actions.items[0].override.bytes;
-    try std.testing.expectEqualStrings("● Read a file, searched", block);
+    try std.testing.expectEqualStrings("● Read 1 file, searched", block);
     try std.testing.expect(projection.entry_actions.items[1] == .hide);
+}
+
+test "collapsed tool header live transitions: single active label, parallel counts, and counted settled summary" {
+    const alloc = std.testing.allocator;
+    const group_id: types.ToolPresentationGroupId = .{ .turn_id = 1, .anchor_step_id = 1 };
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Running grep\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Running chmod\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Reading src/main.zig\n", .class = .tool_status } },
+    };
+    var live_entries = entries;
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"grep foo src\"}", 0, null),
+        storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"chmod +x run.sh\"}", 0, null),
+        storyReadDetailForTest(3, "src/main.zig"),
+    };
+    for (&details) |*d| d.presentation_group_id = group_id;
+    details[0].command_display = @constCast("grep");
+    details[1].command_display = @constCast("chmod");
+
+    const expectHeader = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, collapsed: bool, reply_follows: bool, want: []const u8) !void {
+            var p = try buildStyledFocusedInterruptible(a, e, d, 120, null, collapsed, reply_follows, .{}, .{}, null);
+            defer p.deinit(a);
+            const raw = p.entry_actions.items[0].override.bytes;
+            const painted = try std.mem.concat(a, u8, &.{ raw, "\n" });
+            defer a.free(painted);
+            const visible = try visibleLinesForTest(a, painted, 120);
+            defer a.free(visible);
+            try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, firstLineForTest(visible), "\n"));
+            try std.testing.expect(std.mem.find(u8, visible, "...") == null);
+            if (collapsed) try std.testing.expect(std.mem.find(u8, visible, "├ ") == null and std.mem.find(u8, visible, "└ ") == null);
+        }
+    }.run;
+
+    // 1. grep running alone
+    details[0].outcome = null;
+    details[0].command_process_presentation = null;
+    try expectHeader(alloc, live_entries[0..1], details[0..1], true, false, "● Running grep");
+
+    // 2. grep finished
+    live_entries[0].raw_bytes.bytes = "● Ran grep\n";
+    details[0].outcome = .completed;
+    details[0].command_process_presentation = .{ .exit_code = 0 };
+    try expectHeader(alloc, live_entries[0..1], details[0..1], true, false, "● Ran grep");
+
+    // 3. chmod starts mid-group -> switches header to active tool, no trailing "..."
+    details[1].outcome = null;
+    details[1].command_process_presentation = null;
+    try expectHeader(alloc, live_entries[0..2], details[0..2], true, false, "● Running chmod");
+
+    // 4. chmod and main.zig running in parallel -> active running counts only
+    details[2].outcome = null;
+    try expectHeader(alloc, live_entries[0..3], details[0..3], true, false, "● Running 1 command, reading 1 file");
+
+    // 5. all 3 running in parallel -> active running counts
+    live_entries[0].raw_bytes.bytes = "● Running grep\n";
+    details[0].outcome = null;
+    details[0].command_process_presentation = null;
+    try expectHeader(alloc, live_entries[0..3], details[0..3], true, false, "● Running 2 commands, reading 1 file");
+
+    // 6. grep + chmod finished -> counted settled summary
+    live_entries[0].raw_bytes.bytes = "● Ran grep\n";
+    details[0].outcome = .completed;
+    details[0].command_process_presentation = .{ .exit_code = 0 };
+    live_entries[1].raw_bytes.bytes = "● Ran chmod\n";
+    details[1].outcome = .completed;
+    details[1].command_process_presentation = .{ .exit_code = 0 };
+    try expectHeader(alloc, live_entries[0..2], details[0..2], true, false, "● Ran 2 commands");
+
+    // 7. main.zig reading mid-group -> switches to Reading main.zig
+    try expectHeader(alloc, live_entries[0..3], details[0..3], true, false, "● Reading main.zig");
+
+    // 8. all 3 finished, closed by reply -> counted settled summary with ✓
+    live_entries[2].raw_bytes.bytes = "● Read src/main.zig\n";
+    details[2].outcome = .completed;
+    try expectHeader(alloc, live_entries[0..3], details[0..3], true, true, "● Ran 2 commands, read 1 file ✓");
+
+    // 9. expanded mode keeps uncounted header and child rows unchanged
+    try expectHeader(alloc, live_entries[0..3], details[0..3], false, true, "● Ran commands, read a file ✓");
+
+    // 10. second edit to the same file running shows only the active file without prior diff/count
+    const edit_args = "{\"path\":\"src/main.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}";
+    const edit_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 10, .bytes = "● Edited src/main.zig +4 / -1\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 11, .bytes = "● Editing src/main.zig\n", .class = .tool_status } },
+    };
+    const edit_details = [_]ToolDetailRecord{
+        .{ .entry_id = 10, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(edit_args), .outcome = .completed, .presentation_group_id = group_id },
+        .{ .entry_id = 11, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(edit_args), .outcome = null, .presentation_group_id = group_id },
+    };
+    try expectHeader(alloc, &edit_entries, &edit_details, true, false, "● Editing main.zig");
+
+    // 11. earlier failure stays visible while a later command runs (no ✓)
+    const fail_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 12, .bytes = "● Exited 1 sh a.sh\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 13, .bytes = "● Running sh b.sh\n", .class = .tool_status } },
+    };
+    var fail_details = [_]ToolDetailRecord{
+        storyCommandDetail(12, "{\"action\":\"run\",\"command\":\"sh a.sh\"}", 1, null),
+        storyCommandDetail(13, "{\"action\":\"run\",\"command\":\"sh b.sh\"}", 0, null),
+    };
+    fail_details[1].outcome = null;
+    fail_details[1].command_process_presentation = null;
+    try expectHeader(alloc, &fail_entries, &fail_details, true, false, "● Running sh b.sh ✗ · 1 failed");
+}
+
+test "collapsed running header appends duration suffix at 10s, 30s, and 60s only while active" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(RunningDurationStage.none, RunningDurationStage.fromElapsedMs(0));
+    try std.testing.expectEqual(RunningDurationStage.none, RunningDurationStage.fromElapsedMs(9_999));
+    try std.testing.expectEqual(RunningDurationStage.still_running, RunningDurationStage.fromElapsedMs(10_000));
+    try std.testing.expectEqual(RunningDurationStage.still_running, RunningDurationStage.fromElapsedMs(29_999));
+    try std.testing.expectEqual(RunningDurationStage.still_working, RunningDurationStage.fromElapsedMs(30_000));
+    try std.testing.expectEqual(RunningDurationStage.still_working, RunningDurationStage.fromElapsedMs(59_999));
+    try std.testing.expectEqual(RunningDurationStage.taking_a_while, RunningDurationStage.fromElapsedMs(60_000));
+
+    const expectWithStage = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, collapsed: bool, stage: RunningDurationStage, want: []const u8) !void {
+            var p = try buildStyledFocusedInterruptible(a, e, d, 120, null, collapsed, false, .{ .running_stage = stage }, .{}, null);
+            defer p.deinit(a);
+            const painted = try std.mem.concat(a, u8, &.{ p.entry_actions.items[0].override.bytes, "\n" });
+            defer a.free(painted);
+            const visible = try visibleLinesForTest(a, painted, 120);
+            defer a.free(visible);
+            try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, firstLineForTest(visible), "\n"));
+        }
+    }.run;
+
+    var entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Running grep\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Reading src/main.zig\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"grep foo src\"}", 0, null),
+        storyReadDetailForTest(2, "src/main.zig"),
+    };
+    details[0].command_display = @constCast("grep");
+    details[0].outcome = null;
+    details[0].command_process_presentation = null;
+    details[1].outcome = null;
+
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .none, "● Running grep");
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .still_running, "● Running grep · still running");
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .still_working, "● Running grep · still working");
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .taking_a_while, "● Running grep · taking a while");
+    try expectWithStage(alloc, entries[0..2], details[0..2], true, .still_running, "● Running 1 command, reading 1 file · still running");
+    // Expanded mode ignores running_stage.
+    try expectWithStage(alloc, entries[0..2], details[0..2], false, .taking_a_while, "● Running a command, read a file");
+    // Settled collapsed header never shows a running suffix.
+    entries[0].raw_bytes.bytes = "● Ran grep\n";
+    details[0].outcome = .completed;
+    details[0].command_process_presentation = .{ .exit_code = 0 };
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .taking_a_while, "● Ran grep ✓");
+}
+
+test "collapsed pending single row does not duplicate preparing count" {
+    const alloc = std.testing.allocator;
+    const expectCollapsed = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, want: []const u8) !void {
+            var p = try buildWithStyleAndStats(a, e, d, 120, null, true, .{}, .{}, .compact, null, null);
+            defer p.deinit(a);
+            var shown: ?[]const u8 = null;
+            for (p.entry_actions.items) |action| switch (action) {
+                .override => |o| {
+                    try std.testing.expect(shown == null);
+                    shown = o.bytes;
+                },
+                else => {},
+            };
+            const painted = try std.mem.concat(a, u8, &.{ shown.?, "\n" });
+            defer a.free(painted);
+            const visible = try visibleLinesForTest(a, painted, 120);
+            defer a.free(visible);
+            try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, firstLineForTest(visible), "\n"));
+        }
+    }.run;
+
+    // 1. Single pending read.
+    {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing to read main.ts\n", .class = .tool_status } }};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"main.ts\"}"), .streaming = true }};
+        try expectCollapsed(alloc, &entries, &details, "● Preparing to read main.ts");
+    }
+    // 2. Merged pending commands row.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Writing a command\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing a command\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Writing a command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+            .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Writing 3 commands");
+    }
+    // 3. Completed read plus a distinct hidden pending read still counts the queued call once.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read a.txt\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Preparing to read b.txt\n", .class = .tool_status } },
+        };
+        var done = storyReadDetailForTest(1, "a.txt");
+        done.outcome = .completed;
+        const details = [_]ToolDetailRecord{
+            done,
+            .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"b.txt\"}"), .streaming = true },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Read 1 file · preparing 1 call");
+    }
+    // 4. Failed command plus a pending repeat joined onto the same row still counts the queued retry once.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran ls\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing a command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"ls\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 1 } },
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"ls\"}"), .streaming = true },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Ran ls ✗ · preparing 1 call");
+    }
+}
+
+test "collapsed subagent headers name the agent when a single subagent is messaged or started" {
+    const alloc = std.testing.allocator;
+    const expectCollapsed = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, want: []const u8) !void {
+            var p = try buildWithStyleAndStats(a, e, d, 120, null, true, .{}, .{}, .compact, null, null);
+            defer p.deinit(a);
+            const painted = try std.mem.concat(a, u8, &.{ p.entry_actions.items[0].override.bytes, "\n" });
+            defer a.free(painted);
+            const visible = try visibleLinesForTest(a, painted, 120);
+            defer a.free(visible);
+            try std.testing.expectEqualStrings(want, std.mem.trim(u8, visible, "\n"));
+        }
+    }.run;
+
+    const msg_dataless = "{\"action\":\"message\",\"agent\":\"fix-dataless\",\"message\":\"Review of 1b\"}";
+    const msg_scout = "{\"action\":\"message\",\"agent\":\"scout\",\"message\":\"Check status\"}";
+    const msg_reviewer = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Check diff\"}";
+    const wait_scout = "{\"action\":\"wait\"}";
+
+    // 1. Single feedback-queued message (exact trace shape) shows the named single-row phrase.
+    {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● fix-dataless feedback queued · Review of 1b\n", .class = .tool_status } }};
+        const details = [_]ToolDetailRecord{subagentDetailForTest(1, msg_dataless, .completed)};
+        try expectCollapsed(alloc, &entries, &details, "● Sent feedback to fix-dataless");
+    }
+    // 2. Single message to an existing subagent shows its name; expanded mode stays two lines.
+    {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } }};
+        const details = [_]ToolDetailRecord{subagentDetailForTest(1, msg_scout, .completed)};
+        try expectCollapsed(alloc, &entries, &details, "● Messaged scout");
+        const expanded = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(expanded);
+        try std.testing.expectEqualStrings("● Messaged a subagent\n└ Messaged scout", std.mem.trim(u8, expanded, "\n"));
+    }
+    // 3. Single start-capable message that started a new subagent shows its name.
+    {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } }};
+        var started = subagentDetailForTest(1, msg_scout, .completed);
+        started.subagent_started = true;
+        const details = [_]ToolDetailRecord{started};
+        try expectCollapsed(alloc, &entries, &details, "● Started scout");
+    }
+    // 4. Message + wait or start + wait for one subagent still names the subagent when collapsed.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } },
+            waitChainEntryForTest(2, "waited for scout"),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_scout, .completed),
+            subagentDetailForTest(2, wait_scout, .completed),
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Messaged scout");
+        details[0].subagent_started = true;
+        try expectCollapsed(alloc, &entries, &details, "● Started scout");
+    }
+    // 5. Two distinct subagents stay counted.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● sent to reviewer · Check diff\n", .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_scout, .completed),
+            subagentDetailForTest(2, msg_reviewer, .completed),
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Messaged 2 subagents");
+        details[0].subagent_started = true;
+        details[1].subagent_started = true;
+        try expectCollapsed(alloc, &entries, &details, "● Started 2 subagents");
+    }
+    // 6. Mixed group with one messaged subagent and one read names the subagent.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_scout, .completed),
+            storyReadDetailForTest(2, "a.txt"),
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Messaged scout, read 1 file");
+    }
+    // 7. DEL in a status name falls back to the counted phrase (C0 control bytes are already stripped by `entryStatus`).
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to bad\x7fname · hi\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, "{\"action\":\"message\",\"agent\":\"bad\\u007fname\",\"message\":\"hi\"}", .completed),
+            storyReadDetailForTest(2, "a.txt"),
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Messaged 1 subagent, read 1 file");
+    }
+    // 8. Collapsed headers list four+ work kinds instead of folding the tail into ", and more".
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Edited main.zig +1/-1\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran grep\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Read a.txt\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 4, .bytes = "● Searched foo\n", .class = .tool_status } },
+        };
+        var cmd = storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"grep x\"}", 0, null);
+        cmd.command_display = @constCast("grep");
+        var details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"main.zig\"}"), .outcome = .completed },
+            cmd,
+            storyReadDetailForTest(3, "a.txt"),
+            .{ .entry_id = 4, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"foo\"}"), .outcome = .completed },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Edited 1 file +1 -1, ran 1 command, read 1 file, searched ✓");
+        const expanded = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(expanded);
+        try std.testing.expectEqualStrings("● Edited a file, ran a command, read a file, and more ✓", std.mem.trim(u8, firstLineForTest(expanded), "\n"));
+        // Parallel running across four kinds also omits ", and more".
+        for (&details) |*d| d.outcome = null;
+        details[1].command_process_presentation = null;
+        try expectCollapsed(alloc, &entries, &details, "● Editing 1 file, running 1 command, reading 1 file, searching");
+    }
 }
 
 test "tool relationship grouping retries cleanly after cancellation" {
@@ -12617,7 +13198,7 @@ test "a group's rows keep their diff count accents, and a collapsed group's head
     var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null, null);
     defer collapsed.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "● Edited files [G]+155\x1b[0m [R]-3\x1b[0m, read a file",
+        "● Edited 2 files [G]+155\x1b[0m [R]-3\x1b[0m, read 1 file",
         collapsed.entry_actions.items[0].override.bytes,
     );
 }
@@ -12845,7 +13426,7 @@ test "a collapsed group's header counts a failure its turn ended on" {
         defer collapsed.deinit(alloc);
         const header = collapsed.entry_actions.items[0].override.bytes;
         errdefer std.debug.print("collapsed:\n{s}\n", .{header});
-        try std.testing.expectEqualStrings("● Read a file ✗ · 1 failed", header);
+        try std.testing.expectEqualStrings("● Read 1 file ✗ · 1 failed", header);
     }
     // Expanded, the header also shows ✗ · 1 failed (UI-4.8), and the row says why.
     {
@@ -12861,7 +13442,7 @@ test "a collapsed group's header counts a failure its turn ended on" {
         defer mid_turn.deinit(alloc);
         const header = mid_turn.entry_actions.items[0].override.bytes;
         errdefer std.debug.print("mid turn:\n{s}\n", .{header});
-        try std.testing.expectEqualStrings("● Read a file ✗ · 1 failed", header);
+        try std.testing.expectEqualStrings("● Read 1 file ✗ · 1 failed", header);
     }
 }
 
@@ -12897,7 +13478,7 @@ test "a collapsed group's header keeps its edits' diff counts" {
 
     var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, cols, null, true, .{}, .{}, .compact, null, null);
     defer collapsed.deinit(alloc);
-    try std.testing.expectEqualStrings("● Edited files [G]+2\x1b[0m [R]-2\x1b[0m", collapsed.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Edited 2 files [G]+2\x1b[0m [R]-2\x1b[0m", collapsed.entry_actions.items[0].override.bytes);
 }
 
 test "a failed call whose row does not say so gets a failure mark" {
@@ -21175,7 +21756,7 @@ test "a turn with only a batch close tallies every agent name like single closes
         try std.testing.expectEqualStrings(want_name, got_name);
     }
     const header = (try formatStoryHeader(scratch, batch_tally, .{}, .{}, true, batch_tally.pending)).?;
-    try std.testing.expectEqualStrings("● Used subagents", header.lead);
+    try std.testing.expectEqualStrings("● Used 2 subagents", header.lead);
 
     // Together with another tool in a group, the multi-row header says Used subagents.
     const group_entries = [_]TranscriptEntry{
@@ -21324,13 +21905,13 @@ test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, dupli
         else => return error.TestExpectedEqual,
     }
 
-    // Duplicate `["alpha", "alpha"]` tallies singular "Used a subagent" like single-agent `"alpha"`.
+    // Duplicate `["alpha", "alpha"]` tallies singular "Used 1 subagent" like single-agent `"alpha"`.
     const dup_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = "● closed alpha\n", .class = .tool_status } };
     const dup_detail = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"alpha\",\"alpha\"]}", .completed);
     var dup_tally: StoryTally = .{};
     try dup_tally.observe(scratch, dup_entry, &dup_detail);
     const dup_header = (try formatStoryHeader(scratch, dup_tally, .{}, .{}, true, dup_tally.pending)).?;
-    try std.testing.expectEqualStrings("● Used a subagent", dup_header.lead);
+    try std.testing.expectEqualStrings("● Used 1 subagent", dup_header.lead);
 
     // Request-wrapped object and JSON-string batch closes give the same rows as unwrapped `agents`.
     const unwrapped_entries = [_]TranscriptEntry{
@@ -22278,13 +22859,17 @@ test "compact tool group spec: queued call is either a visible row or counted in
         );
     }
 
-    // 2. Collapsed: no child rows, so the queued call counts once in the header.
+    // 2. Collapsed: shows the active running call and counts the queued call once.
     {
         var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null, null);
         defer collapsed.deinit(alloc);
+        const painted = try std.mem.concat(alloc, u8, &.{ collapsed.entry_actions.items[0].override.bytes, "\n" });
+        defer alloc.free(painted);
+        const visible = try visibleLinesForTest(alloc, painted, 120);
+        defer alloc.free(visible);
         try std.testing.expectEqualStrings(
-            "● Ran commands · preparing 1 call",
-            std.mem.trim(u8, collapsed.entry_actions.items[0].override.bytes, "\n"),
+            "● Running ./tst110-stream.sh · preparing 1 call",
+            std.mem.trim(u8, visible, "\n"),
         );
     }
 

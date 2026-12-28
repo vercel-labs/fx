@@ -1365,10 +1365,10 @@ pub fn skillSourceLabel(source: SkillSource) []const u8 {
 
 pub fn skillSourceShortLabel(source: SkillSource) []const u8 {
     return switch (source) {
-        .workspace_fx => "workspace .fx",
-        .workspace_agents => "workspace .agents",
-        .global_fx => "global .fx",
-        .global_agents => "global .agents",
+        .workspace_fx => "Workspace .fx",
+        .workspace_agents => "Workspace .agents",
+        .global_fx => "Global .fx",
+        .global_agents => "Global .agents",
     };
 }
 

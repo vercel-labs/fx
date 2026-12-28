@@ -1120,7 +1120,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         }
 
         await session.sendLiteral("/copy code_extinctzzzz");
-        await session.waitForText("no matching copy targets", 5_000);
+        await session.waitForText("No matching copy targets", 5_000);
         await session.sendKeys("Escape");
         expect(session.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -1604,7 +1604,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.sendKeys("Tab");
         await session.waitForText("/copy code_same_2", 5_000);
         release();
-        const stale = "copy targets changed or unavailable; edit to refresh";
+        const stale = "Copy targets changed or unavailable; edit to refresh";
         await session.waitForText(stale, 10_000);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes(stale), 5_000);
@@ -2102,10 +2102,10 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         // its read without a notice.
         await session.sendLiteral("typed while reading");
         const typed = await session.waitForPane((pane) => pane.includes("typed while reading"), 3_000);
-        expect(typed).not.toContain("reading clipboard");
+        expect(typed).not.toContain("Reading clipboard");
 
         await session.sendKeys("C-v");
-        await session.waitForText("already reading clipboard", 3_000);
+        await session.waitForText("Already reading clipboard", 3_000);
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
 
         writeFileSync(join(launched.stubDir, "release"), "");
@@ -2571,7 +2571,7 @@ describe.skipIf(SKIP)("tui: extra slash commands", () => {
     async () => {
       session = await launchAndWait();
       await session.sendText("/skills");
-      const pane = await session.waitForText(/^skills   < All >/m, 5_000);
+      const pane = await session.waitForText(/^Skills   < All >/m, 5_000);
       expect(pane).not.toContain("Visible skills (");
     },
     TIMEOUT,

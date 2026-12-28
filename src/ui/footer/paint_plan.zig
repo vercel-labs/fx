@@ -2329,7 +2329,7 @@ test "footer picker status frame owns unused reserved picker rows" {
     defer row_buf.deinit(alloc);
 
     try target.rowTextTrimmed(frame_plan.paint.footer.picker_start, &row_buf);
-    try std.testing.expect(std.mem.find(u8, row_buf.items, "no matching models") != null);
+    try std.testing.expect(std.mem.find(u8, row_buf.items, "No matching models") != null);
 
     var row = frame_plan.paint.footer.picker_start + 1;
     while (row < frame_plan.paint.footer.bottom_divider) : (row += 1) {

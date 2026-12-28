@@ -10,6 +10,7 @@ const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const tool_placement = @import("../config/tool_placement.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -497,16 +498,19 @@ pub const Resolver = struct {
     /// the mode its work was sent under, as `resolveForUser` decides it, and
     /// `user_peer_tainted` folds in live turn taint. It reads only the
     /// registry and the hosts' modes and keeps nothing in `alloc`, so its
-    /// hooks can ask it at every event.
+    /// hooks can ask it at every event. The allocator argument is unused.
     pub fn liveModeWithTaint(
         self: *Resolver,
-        alloc: Allocator,
+        _: Allocator,
         child_id: []const u8,
         user_mode: ?types.PermissionMode,
         user_peer_tainted: bool,
     ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
+        var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+        defer scratch.deinit();
+        const alloc = scratch.allocator();
         const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
         const store = child_state.Store{ .children = self.children, .parent_id = self.root_id };
         var registry = store.load(alloc) catch |err| return switch (err) {
@@ -3144,4 +3148,50 @@ test "authorityGeneration hashes every effective child authority field and track
         try decideToolAuthority(alloc, changed_id_live.view(), "/workspace", "mcp_srv_act", "", .none),
     );
     try std.testing.expect(grant_allow_live.generation != changed_id_live.generation);
+}
+
+fn finishLiveModeAllocator(saved: std.heap.SafeAllocator) void {
+    const leaks = std.testing.allocator_instance.deinit();
+    std.testing.allocator_instance = saved;
+    if (leaks != 0) std.debug.panic("liveMode test allocator leaked {d} allocation(s)", .{leaks});
+}
+
+test "liveMode returns its memory to the backing allocator while the caller's arena stays alive" {
+    var live_bytes = testing_allocator.LiveBytes{ .child = std.heap.page_allocator };
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = std.heap.SafeAllocator.init(live_bytes.allocator(), .{ .bucket_size_log2 = 8, .stack_trace_frames = 0 });
+    defer finishLiveModeAllocator(saved);
+
+    const alloc = std.testing.allocator;
+    var turn_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer turn_arena_state.deinit();
+    const turn_arena = turn_arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "work"), .permission_mode = .auto, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    for (0..12) |index| {
+        var id_buf: [32]u8 = undefined;
+        try registry.appendOneOff(alloc, try std.mem.print(&id_buf, "filler-child-{d}", .{index}), work);
+    }
+    try registry.appendOneOff(alloc, "worker-child", work);
+    try store.save(alloc, registry);
+
+    var host: LiveHost = .{ .parent_mode = .yolo };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+    defer cache.deinit();
+    var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
+
+    var warm_arena_state = std.heap.ArenaAllocator.init(alloc);
+    _ = try resolver.liveModeWithTaint(warm_arena_state.allocator(), "worker-child", null, false);
+    warm_arena_state.deinit();
+    const before = live_bytes.live;
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.liveModeWithTaint(turn_arena, "worker-child", null, false));
+    try std.testing.expectEqual(before, live_bytes.live);
+    try std.testing.expectEqual(@as(usize, 0), turn_arena_state.queryCapacity());
 }
