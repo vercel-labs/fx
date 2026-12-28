@@ -14,9 +14,11 @@
 # *-mutation-* config plants one bug that its named invariant must catch.
 #
 # SkipNote (the note glob_files and grep_files give for entries skipped by
-# name, across snapshot saves and reuse): skip-note.cfg must pass,
-# skip-note-today.cfg, fx before the note, must violate NothingSilent, and
-# each skip-note-mutation-* config must violate NoteHonest.
+# name, across snapshot saves and reuse): skip-note.cfg (unfiltered) and
+# skip-note-filtered.cfg (a filtered search that prunes root folders) must
+# pass, skip-note-today.cfg, fx before the note, must violate NothingSilent,
+# each skip-note-mutation-* config must violate its named rule, including
+# prunes_match (ListingHonest) and saves_pruned (NoPrunedSnapshot).
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -49,10 +51,13 @@ SnapshotSources snapshot-mutation-ancestors NoStaleReuse -deadlock
 SnapshotSources snapshot-mutation-follow NoStaleReuse -deadlock
 SnapshotSources snapshot-mutation-key NoStaleReuse -deadlock
 SkipNote skip-note - -deadlock
+SkipNote skip-note-filtered - -deadlock
 SkipNote skip-note-today NothingSilent -deadlock
 SkipNote skip-note-mutation-flag NoteHonest -deadlock
 SkipNote skip-note-mutation-unsaved NoteHonest -deadlock
 SkipNote skip-note-mutation-whole-tree NoteHonest -deadlock
 SkipNote skip-note-mutation-hidden NoteHonest -deadlock
 SkipNote skip-note-mutation-old-format NoteHonest -deadlock
+SkipNote skip-note-mutation-prunes-match ListingHonest -deadlock
+SkipNote skip-note-mutation-saves-pruned NoPrunedSnapshot -deadlock
 EOF
