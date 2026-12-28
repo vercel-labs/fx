@@ -234,6 +234,8 @@ fn prepareInternal(
     verify_target_resolution: bool,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) FileMutationPrepareError!file_mutation_contract.PrepareResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     if (policyIdentityBindingMismatch(policy_targets)) {
         return .{ .semantic_failure = identity_changed_message };
     }
@@ -435,6 +437,8 @@ pub fn verifyFreshness(
     call: types.ToolCall,
     authorization: file_mutation_contract.FileExecutionAuthorization,
 ) ?ApplyRejection {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const prepared = authorization.prepared orelse {
         return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
     };
@@ -494,6 +498,8 @@ fn applyWithTestControls(
     cancel_flag: *std.atomic.Value(bool),
     test_controls: ApplyTestControls,
 ) FileMutationApplyError!ApplyResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const prepared = authorization.prepared orelse {
         return rejectedWithoutResidue(.binding_mismatch);
     };

@@ -86,6 +86,8 @@ const ListFilesFn = *const fn (Allocator, Allocator, []const u8, []const u8, too
 
 /// Searches the resolved root and returns an owned tool result body.
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     return callWithWorkspaceOptions(ctx, erased, .{});
 }
 

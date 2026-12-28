@@ -1946,8 +1946,6 @@ test "child feedback allocation failure preserves ownership" {
 /// work. The slot stays running until no next work is installed, so a
 /// message that arrives meanwhile finds the child busy and waits its turn.
 fn slotMain(slot: *Slot) void {
-    const policy = io_mod.dataless_policy.off();
-    defer policy.restore();
     const owner = slot.owner;
     while (true) {
         const outcome = runOne(slot);

@@ -2418,7 +2418,7 @@ fn requestPermissionOutcomeWithName(
     );
 }
 
-const instruction_read_call_id = "fx-instruction-read";
+const instruction_read_call_id = permissions.instruction_read_call_id;
 
 /// Whether the permission policy allows a `read_file` of `path` with no
 /// prompt, no review, and no hook: fx reads an `AGENTS.md` outside the

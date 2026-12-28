@@ -267,6 +267,8 @@ const SearchOutcome = union(enum) {
 };
 
 fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput, ops: CallOps) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const input = erased.as(Input);
     if (ctx.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
 
