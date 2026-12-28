@@ -420,7 +420,10 @@ describe("[dev-experiment:hooks] the hook file", () => {
     const script = world.script("keep");
     const oldText = JSON.stringify({
       hooks: {
-        PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "keep", command: script }] }],
+        PreToolUse: [
+          { matcher: "shell", hooks: [{ type: "command", id: "keep", command: script }] },
+          { matcher: "Bash", hooks: [{ type: "command", id: "bash-old", command: "/bin/true" }] },
+        ],
         PreCompact: [{ matcher: "manual", hooks: [{ type: "command", id: "gone", command: "/bin/true" }] }],
       },
     }, null, 2);
@@ -454,14 +457,19 @@ describe("[dev-experiment:hooks] the hook file", () => {
       Object.keys(printedHooks),
       "C09: the printed new file has the convertible hook's event and does not include the removed-event hook",
     ).toEqual(["PreToolUse"]);
-    expect(printedHooks.PreToolUse?.length, "C09: the printed new file has the one convertible hook").toBe(1);
-    const converted = printedHooks.PreToolUse[0];
-    expect(typeof converted.id, "C09: the printed new file gives the hook an id").toBe("string");
-    expect(String(converted.id).length, "C09: the printed new file gives the hook a non-empty id").toBeGreaterThan(0);
-    expect(converted.command, "C09: the printed new file has the hook's command").toBe(script);
-    expect(converted.tool, "C09: the printed new file has the hook's tool").toBe("shell");
-    expect(converted.hooks, "C09: the printed new file is not the old nested hook form").toBeUndefined();
-    expect(converted.matcher, "C09: the printed new file is not the old matcher form").toBeUndefined();
+    expect(printedHooks.PreToolUse?.length, "C09: the printed new file has both convertible hooks").toBe(2);
+    for (const converted of printedHooks.PreToolUse) {
+      expect(typeof converted.id, "C09: the printed new file gives each hook an id").toBe("string");
+      expect(String(converted.id).length, "C09: the printed new file gives each hook a non-empty id").toBeGreaterThan(0);
+      expect(converted.tool, "C09: each printed hook has the fx tool name shell").toBe("shell");
+      expect(converted.hooks, "C09: the printed new file is not the old nested hook form").toBeUndefined();
+      expect(converted.matcher, "C09: the printed new file is not the old matcher form").toBeUndefined();
+    }
+    const convertedKeep = printedHooks.PreToolUse.find((hook) => hook.command === script);
+    const convertedBash = printedHooks.PreToolUse.find((hook) => hook.command === "/bin/true");
+    expect(convertedKeep, "C09: the printed new file has the shell-matcher hook").toBeDefined();
+    expect(convertedBash, "C09: the printed new file has the Bash-matcher hook").toBeDefined();
+    expect(convertedBash?.tool, "C09: the old Bash matcher is printed with the tool shell").toBe("shell");
 
     writeFileSync(world.ownFile, printed.text);
     await world.trust();
@@ -581,6 +589,58 @@ describe("[dev-experiment:hooks] the hook file", () => {
     expect(existsSync(allowed.toolRan), "C14 (256 hooks): the turn works").toBe(true);
     const runs = existsSync(countFile) ? readFileSync(countFile, "utf8").split("\n").filter((line) => line.length > 0) : [];
     expect(runs.length, "C14 (256 hooks): all 256 hooks run").toBe(256);
+  }, HOOK_TIMEOUT);
+
+  test("[C17] a wrong hooks name or a non-object hooks stops fx ask, and an empty {} file works", async () => {
+    const wrongName = makeWorld();
+    wrongName.writeOwn({ hook: { PreToolUse: [] } });
+    const stoppedWrongName = await wrongName.ask("Make the file.", toolTurn(wrongName.toolRan));
+    expectStopMessage(
+      stoppedWrongName,
+      'fx cannot read ~/.fx/hooks.json: it has no "hooks".',
+      "C17 (wrong name)",
+    );
+    expect(existsSync(wrongName.toolRan), "C17 (wrong name): the tool must not run").toBe(false);
+
+    const list = makeWorld();
+    list.writeOwn({ hooks: [] });
+    const stoppedList = await list.ask("Make the file.", toolTurn(list.toolRan));
+    expectStopMessage(
+      stoppedList,
+      'fx cannot read ~/.fx/hooks.json: its "hooks" is not an object.',
+      "C17 (hooks is a list)",
+    );
+    expect(existsSync(list.toolRan), "C17 (hooks is a list): the tool must not run").toBe(false);
+
+    const empty = makeWorld();
+    empty.writeOwn("{}");
+    const turn = await empty.ask("Make the file.", toolTurn(empty.toolRan));
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(existsSync(empty.toolRan), "C17: a file with only {} works and runs the tool").toBe(true);
+    expect(turn.bodies.length, "C17: the empty file turn sends its model requests").toBe(2);
+    expect(turn.messages, "C17: the empty file shows no message").toEqual([]);
+  }, HOOK_TIMEOUT);
+
+  test("[C18] a tool name of another agent does not run and the message says the right name, and shell runs", async () => {
+    const world = makeWorld();
+    const keep = world.script("keep");
+    const bad = world.script("bad");
+    ownHooksEntry(world, "keep", keep);
+    await world.trust();
+    editOwnFile(world, (file) => {
+      file.hooks.PreToolUse.push({ id: "guard", tool: "Bash", command: bad });
+    });
+    const turn = await world.ask("Make the file.", toolTurn(world.toolRan));
+    expect(
+      turn.messages,
+      "C18: hooks v2 prints the exact message once",
+    ).toEqual([
+      '~/.fx/hooks.json: hook "guard" has the tool "Bash", but fx calls it "shell". This hook does not run.',
+    ]);
+    expectHookRan(world, "keep");
+    expect(world.runsOf("bad").length, "C18: the hook with tool Bash must not run").toBe(0);
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(existsSync(world.toolRan), "C18: the correct tool name shell runs and the turn works").toBe(true);
   }, HOOK_TIMEOUT);
 
   test("[C16] [guard] hooks are off and the own file is not valid JSON: the turn works with no message", async () => {
