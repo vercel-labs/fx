@@ -13,6 +13,9 @@ test "a trust file loads into folders, approvals, and disabled hooks, or is refu
             "{\"version\":1,\"approved\":[{\"path\":\"/p/hooks.json\",\"workspace\":\"/w\",\"hooks_sha256\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}]}",
             "{\"version\":1,\"folders\":[\"/a\",\"/a\"],\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"},{\"path\":\"/a\",\"hooks_sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}",
             "{\"version\":1,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"agent\"}],\"folders\":[\"\"]}",
+            "{\"version\":1,\"hooks\":[{\"path\":\"/work/app/.fx/hooks.json\",\"id\":\"guard\",\"sha256\":\"abababababababababababababababababababababababababababababababab\"}]}",
+            "{\"version\":1,\"hooks\":[{\"path\":\"/a\",\"id\":\"x\",\"sha256\":\"abababababababababababababababababababababababababababababababab\"},{\"path\":\"/a\",\"id\":\"x\",\"sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}",
+            "{\"version\":1,\"future\":{\"hooks\":[1,true,null]},\"hooks\":[{\"path\":\"/p\",\"id\":\"x\",\"sha256\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}]}",
         }) ++ @import("fuzz_corpus").hook_trust_load.*),
     });
 }
@@ -55,6 +58,8 @@ fn expectWithinTrustInput(store: *const folder_trust.Store, input_len: usize) !v
     try testing.expect(store.approved.items.len <= folder_trust.max_entries);
     try testing.expect(store.disabled.items.len <= folder_trust.max_entries);
     try testing.expect(store.legacy.items.len <= folder_trust.max_entries);
+    try testing.expect(store.hooks.items.len <= folder_trust.max_entries);
+    try testing.expect(store.unknown_keys.items.len <= input_len);
     for (store.folders.items, 0..) |folder, index| {
         try testing.expect(folder.len > 0 and folder.len <= input_len);
         for (store.folders.items[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, folder, other));
@@ -66,5 +71,17 @@ fn expectWithinTrustInput(store: *const folder_trust.Store, input_len: usize) !v
     for (store.disabled.items) |item| {
         try testing.expect(item.workspace.len <= input_len);
         try testing.expect(item.id.len <= input_len);
+    }
+    for (store.hooks.items, 0..) |approval, index| {
+        try testing.expect(approval.path.len > 0 and approval.path.len <= input_len);
+        try testing.expect(approval.id.len > 0 and approval.id.len <= input_len);
+        for (approval.sha256) |c| try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+        for (store.hooks.items[index + 1 ..]) |other| {
+            try testing.expect(!(std.mem.eql(u8, approval.path, other.path) and std.mem.eql(u8, approval.id, other.id)));
+        }
+    }
+    for (store.unknown_keys.items) |item| {
+        try testing.expect(item.key.len > 0 and item.key.len <= input_len);
+        try testing.expect(item.value_json.len <= input_len);
     }
 }

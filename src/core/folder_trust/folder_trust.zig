@@ -54,6 +54,14 @@ pub const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHe
 /// One hook the person disabled for one workspace. Both strings are owned.
 pub const Disabled = struct { workspace: []u8, id: []u8 };
 
+/// One approved hook of the hooks v2 trust list: its hook file, its id, and the SHA-256 of its values. Owns its
+/// strings.
+const HookApproval = struct { path: []u8, id: []u8, sha256: HashHex };
+
+/// A key in the trust file that this version of fx does not know. Its parsed JSON text is kept so a save writes it
+/// back unchanged, for a later version of fx that uses the key. Owns its strings.
+pub const UnknownKey = struct { key: []u8, value_json: []u8 };
+
 /// An entry an older fx wrote when it trusted one hook by a digest. fx no longer decides by it, and keeps it on save
 /// so that the older fx still finds its own data (RULES H2). Owns its strings.
 const LegacyEntry = struct { digest: HashHex, label: []u8, identity: ?[]u8, by_agent: bool };
@@ -66,6 +74,10 @@ pub const Store = struct {
     /// One entry per workspace and hook id.
     disabled: collections.List(Disabled) = .empty,
     legacy: collections.List(LegacyEntry) = .empty,
+    /// One entry per hook file and hook id.
+    hooks: collections.List(HookApproval) = .empty,
+    /// Top-level keys this version of fx does not know, kept on save.
+    unknown_keys: collections.List(UnknownKey) = .empty,
 
     pub fn deinit(self: *Store, alloc: std.mem.Allocator) void {
         for (self.folders.items) |folder| alloc.free(folder);
@@ -82,6 +94,13 @@ pub const Store = struct {
             if (entry.identity) |text| alloc.free(text);
         }
         self.legacy.deinit(alloc);
+        for (self.hooks.items) |approval| freeHookApproval(alloc, approval);
+        self.hooks.deinit(alloc);
+        for (self.unknown_keys.items) |item| {
+            alloc.free(item.key);
+            alloc.free(item.value_json);
+        }
+        self.unknown_keys.deinit(alloc);
         self.* = undefined;
     }
 
@@ -117,6 +136,20 @@ pub const Store = struct {
                 changed = true;
             }
         }
+        var hook_index: usize = 0;
+        while (hook_index < self.hooks.items.len) {
+            var from_repo = false;
+            for (repo_files) |file_path| {
+                if (std.mem.eql(u8, self.hooks.items[hook_index].path, file_path)) {
+                    from_repo = true;
+                    break;
+                }
+            }
+            if (from_repo) {
+                freeHookApproval(alloc, self.hooks.orderedRemove(hook_index));
+                changed = true;
+            } else hook_index += 1;
+        }
         return changed;
     }
 
@@ -149,6 +182,45 @@ pub const Store = struct {
             if (!std.mem.eql(u8, entry.path, source.path)) continue;
             if (!optionalEql(entry.workspace, source.workspace)) continue;
             return index;
+        }
+        return null;
+    }
+
+    /// The hash the person approved for hook `id` in `path`, or null when they never approved it.
+    pub fn hookApprovalOf(self: *const Store, file_path: []const u8, id: []const u8) ?HashHex {
+        const index = self.hookApprovalIndex(file_path, id) orelse return null;
+        return self.hooks.items[index].sha256;
+    }
+
+    /// Records `sha256` as the approved hash of hook `id` in `path`, in place of an earlier one. A new hook past
+    /// `max_entries` is refused with `TrustListFull`. Returns whether the store changed.
+    pub fn approveHook(self: *Store, alloc: std.mem.Allocator, file_path: []const u8, id: []const u8, sha256: Hash) (std.mem.Allocator.Error || error{TrustListFull})!bool {
+        const text = hex(sha256);
+        if (self.hookApprovalIndex(file_path, id)) |index| {
+            const entry = &self.hooks.items[index];
+            if (std.mem.eql(u8, &entry.sha256, &text)) return false;
+            entry.sha256 = text;
+            return true;
+        }
+        if (self.hooks.items.len >= max_entries) return error.TrustListFull;
+        const path_copy = try alloc.dupe(u8, file_path);
+        errdefer alloc.free(path_copy);
+        const id_copy = try alloc.dupe(u8, id);
+        errdefer alloc.free(id_copy);
+        try self.hooks.append(alloc, .{ .path = path_copy, .id = id_copy, .sha256 = text });
+        return true;
+    }
+
+    /// Removes the approval of hook `id` in `file_path`. Returns whether the store changed.
+    pub fn forgetHook(self: *Store, alloc: std.mem.Allocator, file_path: []const u8, id: []const u8) bool {
+        const index = self.hookApprovalIndex(file_path, id) orelse return false;
+        freeHookApproval(alloc, self.hooks.orderedRemove(index));
+        return true;
+    }
+
+    fn hookApprovalIndex(self: *const Store, file_path: []const u8, id: []const u8) ?usize {
+        for (self.hooks.items, 0..) |entry, index| {
+            if (std.mem.eql(u8, entry.path, file_path) and std.mem.eql(u8, entry.id, id)) return index;
         }
         return null;
     }
@@ -187,6 +259,11 @@ pub const Store = struct {
 fn freeApproval(alloc: std.mem.Allocator, approval: Approval) void {
     alloc.free(approval.path);
     if (approval.workspace) |workspace| alloc.free(workspace);
+}
+
+fn freeHookApproval(alloc: std.mem.Allocator, approval: HookApproval) void {
+    alloc.free(approval.path);
+    alloc.free(approval.id);
 }
 
 fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -371,7 +448,33 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) (std.mem.Allocator.Err
         const id = try stringField(item, "id");
         try store.setDisabled(alloc, workspace, id, true);
     };
+    if (try listOf(root, "hooks")) |items| for (items) |item| try readHookApproval(alloc, &store, item);
+    for (root.keys(), root.values()) |key, value| {
+        if (isKnownKey(key)) continue;
+        const value_json = try valueText(alloc, value);
+        errdefer alloc.free(value_json);
+        const key_copy = try alloc.dupe(u8, key);
+        errdefer alloc.free(key_copy);
+        try store.unknown_keys.append(alloc, .{ .key = key_copy, .value_json = value_json });
+    }
     return store;
+}
+
+fn isKnownKey(key: []const u8) bool {
+    for ([_][]const u8{ "version", "trusted", "folders", "approved", "disabled", "hooks" }) |known| {
+        if (std.mem.eql(u8, key, known)) return true;
+    }
+    return false;
+}
+
+fn valueText(alloc: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    json.write(value) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return try out.toOwnedSlice();
 }
 
 /// The items of the list at `key`, or null when the file has none. A list of the wrong shape or past the cap is invalid.
@@ -431,6 +534,20 @@ fn readApproval(alloc: std.mem.Allocator, store: *Store, item: std.json.Value) (
     _ = try store.approve(alloc, .{ .path = file_path, .workspace = workspace }, bytes);
 }
 
+fn readHookApproval(alloc: std.mem.Allocator, store: *Store, item: std.json.Value) (std.mem.Allocator.Error || error{TrustFileInvalid})!void {
+    if (item != .object) return error.TrustFileInvalid;
+    const file_path = try stringField(item, "path");
+    const id = try stringField(item, "id");
+    if (file_path.len == 0 or id.len == 0) return error.TrustFileInvalid;
+    const text = try hashField(item, "sha256");
+    var bytes: Hash = undefined;
+    _ = parseHex(&text, &bytes);
+    _ = store.approveHook(alloc, file_path, id, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TrustListFull => return error.TrustFileInvalid,
+    };
+}
+
 /// A held write lock on a trust file or a run log, from `lockWriters`. `release` ends it.
 pub const WriteLock = struct {
     file: std.Io.File,
@@ -480,6 +597,36 @@ pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32
 /// The file whose lock `lockWriters` takes for the trust file at `file_path`: `<file_path>.lock`. Owned by `alloc`.
 pub fn lockPath(alloc: std.mem.Allocator, file_path: []const u8) ![]u8 {
     return fmt_rt.allocPrint(alloc, "{s}.lock", .{file_path});
+}
+
+const KeepDamagedError = std.mem.Allocator.Error || error{ DamagedPathMissing, DamagedPathNotKept };
+
+/// Moves a damaged trust file, folder, or other entry at `file_path` to a free sibling name such as
+/// `<file_path>.damaged` or `<file_path>.damaged.1`, so the person keeps it, and returns the new path. The caller
+/// owns the result and frees it with `alloc`.
+pub fn keepDamaged(alloc: std.mem.Allocator, file_path: []const u8) KeepDamagedError![]u8 {
+    const io = io_mod.getIo();
+    var attempt: usize = 0;
+    while (attempt < temp_attempts) : (attempt += 1) {
+        const backup = if (attempt == 0)
+            try fmt_rt.allocPrint(alloc, "{s}.damaged", .{file_path})
+        else
+            try fmt_rt.allocPrint(alloc, "{s}.damaged.{d}", .{ file_path, attempt });
+        errdefer alloc.free(backup);
+        if (std.Io.Dir.cwd().statFile(io, backup, .{ .follow_symlinks = false })) |_| {
+            alloc.free(backup);
+            continue;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return error.DamagedPathNotKept,
+        }
+        std.Io.Dir.renameAbsolute(file_path, backup, io) catch |err| switch (err) {
+            error.FileNotFound => return error.DamagedPathMissing,
+            else => return error.DamagedPathNotKept,
+        };
+        return backup;
+    }
+    return error.DamagedPathNotKept;
 }
 
 /// The temp file `save` writes first: a `<file_path>.tmp.<16 hex digits>` with a random name.
@@ -605,6 +752,25 @@ fn writeStore(json: *std.json.Stringify, store: *const Store) std.Io.Writer.Erro
         try json.endObject();
     }
     try json.endArray();
+    try json.objectField("hooks");
+    try json.beginArray();
+    for (store.hooks.items) |approval| {
+        try json.beginObject();
+        try json.objectField("path");
+        try json.write(approval.path);
+        try json.objectField("id");
+        try json.write(approval.id);
+        try json.objectField("sha256");
+        try json.write(&approval.sha256);
+        try json.endObject();
+    }
+    try json.endArray();
+    for (store.unknown_keys.items) |item| {
+        try json.objectField(item.key);
+        try json.beginWriteRaw();
+        try json.writer.writeAll(item.value_json);
+        json.endWriteRaw();
+    }
     try json.endObject();
 }
 
@@ -905,11 +1071,99 @@ test "a saved store loads back with its mode, its folders, its approvals, and it
     try std.testing.expect(loaded.isDisabled("/work/app", "lint"));
 }
 
+test "the hooks list saves, loads, replaces an entry, and keeps a duplicate pair as one entry" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    var store = Store{};
+    defer store.deinit(alloc);
+    try std.testing.expect(try store.approveHook(alloc, "/work/app/.fx/hooks.json", "guard", testHash(1)));
+    try std.testing.expect(!try store.approveHook(alloc, "/work/app/.fx/hooks.json", "guard", testHash(1)));
+    try std.testing.expect(try store.approveHook(alloc, "/work/app/.fx/hooks.json", "lint", testHash(2)));
+    try std.testing.expect(try store.approveHook(alloc, "/work/app/.fx/hooks.json", "guard", testHash(3)));
+    try save(alloc, fixture.file_path, &store);
+
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), fixture.file_path, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+
+    var loaded = try load(alloc, fixture.file_path);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), loaded.hooks.items.len);
+    try std.testing.expectEqualStrings(&hex(testHash(3)), &loaded.hookApprovalOf("/work/app/.fx/hooks.json", "guard").?);
+    try std.testing.expectEqualStrings(&hex(testHash(2)), &loaded.hookApprovalOf("/work/app/.fx/hooks.json", "lint").?);
+    try std.testing.expectEqual(@as(?HashHex, null), loaded.hookApprovalOf("/work/app/.fx/hooks.json", "missing"));
+
+    const dupes = try std.fmt.allocPrint(
+        alloc,
+        "{{\"version\":1,\"hooks\":[{{\"path\":\"/a\",\"id\":\"x\",\"sha256\":\"{s}\"}},{{\"path\":\"/a\",\"id\":\"x\",\"sha256\":\"{s}\"}}]}}",
+        .{ &hex(testHash(1)), &hex(testHash(2)) },
+    );
+    defer alloc.free(dupes);
+    var deduped = try parse(alloc, dupes);
+    defer deduped.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), deduped.hooks.items.len);
+    try std.testing.expectEqualStrings(&hex(testHash(2)), &deduped.hookApprovalOf("/a", "x").?);
+}
+
+test "the hooks list cap refuses one entry too many, and an old file without hooks loads and saves" {
+    const alloc = std.testing.allocator;
+    var too_many: std.ArrayList(u8) = .empty;
+    defer too_many.deinit(alloc);
+    try too_many.appendSlice(alloc, "{\"version\":1,\"hooks\":[");
+    for (0..max_entries + 1) |index| {
+        if (index > 0) try too_many.append(alloc, ',');
+        try too_many.print(alloc, "{{\"path\":\"/a/{d}\",\"id\":\"guard\",\"sha256\":\"{s}\"}}", .{ index, &hex(testHash(1)) });
+    }
+    try too_many.appendSlice(alloc, "]}");
+    try std.testing.expectError(error.TrustFileInvalid, parse(alloc, too_many.items));
+
+    var full = Store{};
+    defer full.deinit(alloc);
+    for (0..max_entries) |index| {
+        var buffer: [32]u8 = undefined;
+        const file_path = try std.fmt.bufPrint(&buffer, "/p/{d}", .{index});
+        try std.testing.expect(try full.approveHook(alloc, file_path, "guard", testHash(1)));
+    }
+    try std.testing.expectError(error.TrustListFull, full.approveHook(alloc, "/p/overflow", "guard", testHash(1)));
+    try std.testing.expect(try full.approveHook(alloc, "/p/0", "guard", testHash(2)));
+
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeFixture(alloc, fixture.file_path, "{\"version\":1,\"approved\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}]}");
+    var old = try load(alloc, fixture.file_path);
+    defer old.deinit(alloc);
+    try std.testing.expect(old.approvalOf(.{ .path = "/work/app/.fx/hooks.json" }) != null);
+    try std.testing.expectEqual(@as(usize, 0), old.hooks.items.len);
+    try save(alloc, fixture.file_path, &old);
+    var saved = try load(alloc, fixture.file_path);
+    defer saved.deinit(alloc);
+    try std.testing.expect(saved.approvalOf(.{ .path = "/work/app/.fx/hooks.json" }) != null);
+    try std.testing.expectEqual(@as(usize, 0), saved.hooks.items.len);
+}
+
+test "unknown top-level keys are kept exactly enough to survive a save" {
+    const alloc = std.testing.allocator;
+    const text =
+        "{\"version\":1,\"future\":{\"hooks\":[1,true,null,\"x\"]},\"empty\":[],\"hooks\":[{\"path\":\"/a\",\"id\":\"guard\",\"sha256\":\"abababababababababababababababababababababababababababababababab\"}]}";
+    var first = try parse(alloc, text);
+    defer first.deinit(alloc);
+    const once = try render(alloc, &first);
+    defer alloc.free(once);
+    try std.testing.expect(std.mem.find(u8, once, "\"future\":{\"hooks\":[1,true,null,\"x\"]}") != null);
+    try std.testing.expect(std.mem.find(u8, once, "\"empty\":[]") != null);
+    var second = try parse(alloc, once);
+    defer second.deinit(alloc);
+    const twice = try render(alloc, &second);
+    defer alloc.free(twice);
+    try std.testing.expectEqualStrings(once, twice);
+}
+
 test "a saved store reads back the same, so a store survives any number of saves" {
     const alloc = std.testing.allocator;
     const digest = hex(testHash(9));
     const text = try alloc.print(
-        "{{\"version\":1,\"trusted\":[{{\"digest\":\"{s}\",\"label\":\"x\",\"identity\":\"\"}}],\"folders\":[\"/a\",\"/b\"],\"approved\":[{{\"path\":\"/a/.fx/hooks.json\",\"hooks_sha256\":\"{s}\"}},{{\"path\":\"/p\",\"workspace\":\"/a\",\"hooks_sha256\":\"{s}\"}}],\"disabled\":[{{\"workspace\":\"/a\",\"id\":\"x\"}}]}}",
+        "{{\"version\":1,\"trusted\":[{{\"digest\":\"{s}\",\"label\":\"x\",\"identity\":\"\"}}],\"folders\":[\"/a\",\"/b\"],\"approved\":[{{\"path\":\"/a/.fx/hooks.json\",\"hooks_sha256\":\"{s}\"}},{{\"path\":\"/p\",\"workspace\":\"/a\",\"hooks_sha256\":\"{s}\"}}],\"disabled\":[{{\"workspace\":\"/a\",\"id\":\"x\"}}],\"hooks\":[]}}",
         .{ digest[0..], digest[0..], digest[0..] },
     );
     defer alloc.free(text);
@@ -941,6 +1195,10 @@ test "a trust file that is not what fx wrote is refused" {
         "{\"version\":1,\"approved\":[{\"path\":\"/a\",\"workspace\":7,\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}]}",
         "{\"version\":1,\"disabled\":\"lint\"}",
         "{\"version\":1,\"disabled\":[{\"workspace\":\"/w\"}]}",
+        "{\"version\":1,\"hooks\":\"guard\"}",
+        "{\"version\":1,\"hooks\":[{\"path\":\"/a\",\"id\":\"guard\"}]}",
+        "{\"version\":1,\"hooks\":[{\"path\":\"/a\",\"id\":\"guard\",\"sha256\":\"zz\"}]}",
+        "{\"version\":1,\"hooks\":[{\"path\":\"\",\"id\":\"guard\",\"sha256\":\"abababababababababababababababababababababababababababababababab\"}]}",
     };
     for (refused) |text| {
         try std.testing.expectError(error.TrustFileInvalid, parse(alloc, text));
