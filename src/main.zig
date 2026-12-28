@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
 const hooks_host = @import("core/hooks_host/hooks_host.zig");
+const folder_trust = @import("core/folder_trust/folder_trust.zig");
 const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
@@ -33171,7 +33172,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     {
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
         defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
+        _ = try folder_trust.apply(alloc, home, &listed);
     }
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -33366,7 +33367,7 @@ const HookHeldFixture = struct {
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.home });
         defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
+        _ = try folder_trust.apply(alloc, self.home, &listed);
     }
 
     /// Submits a pick of `openai/gpt-5-mini` at high effort in the model
@@ -34465,7 +34466,7 @@ test "monitor readmission native App restarts in every mode without a rule and h
     {
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
         defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
+        _ = try folder_trust.apply(alloc, home, &listed);
     }
 
     app.user_hooks = try hooks_host.Runtime.init(alloc, .{

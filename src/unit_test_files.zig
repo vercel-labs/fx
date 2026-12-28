@@ -278,6 +278,8 @@ test {
     _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("core/flight_recorder/segment.zig");
     _ = @import("core/flight_recorder/writer.zig");
+    _ = @import("core/folder_trust/decoder_tests.zig");
+    _ = @import("core/folder_trust/folder_trust.zig");
     _ = @import("core/gateway/catalog_failure_text.zig");
     _ = @import("core/gateway/credits_lookup.zig");
     _ = @import("core/gateway/gateway_provider.zig");

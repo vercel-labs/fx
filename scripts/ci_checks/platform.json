@@ -1617,7 +1617,7 @@
     },
     "fuzz:hook_trust_load": {
       "covers": [
-        "src/core/hooks_host/decoder_tests.zig"
+        "src/core/folder_trust/decoder_tests.zig"
       ],
       "own": [
         "tests/fuzz/corpus/hook_trust_load/"
@@ -1626,7 +1626,7 @@
       "measure": {
         "zig-test": "hook_trust_load"
       },
-      "why": "Fuzz target hook_trust_load covering src/core/hooks_host/decoder_tests.zig."
+      "why": "Fuzz target hook_trust_load covering src/core/folder_trust/decoder_tests.zig."
     },
     "fuzz:host_record_decode": {
       "covers": [
