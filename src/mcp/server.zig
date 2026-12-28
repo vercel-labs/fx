@@ -590,6 +590,7 @@ pub const Server = struct {
         if (r.stdio) return r.proc.stop();
         // The tool list listen ends; the next ready opens it again.
         try r.stepSubs(.{ .cancel = 0 });
+        if (r.legacy != null) r.client.flushIdle();
         if (r.legacy != null) try r.stepLegacy(.close);
         for (&r.logicals) |*l| if (l.used) {
             if (l.id) |id| {
@@ -617,6 +618,7 @@ pub const Server = struct {
         r.legacy = null;
         try r.endElicitations();
         r.newEraRun();
+        r.client.flushIdle();
     }
 
     /// The version requests carry, once detection is done.
@@ -3164,4 +3166,100 @@ test "stepCatalog deduplicates repeated tools_stale events until a fresh listing
     try std.testing.expectEqual(@as(usize, 1), stale_count);
     for (0..10) |_| try r.stepCatalog(.invalidated);
     try std.testing.expect(r.pending() == null);
+}
+const ResetPeer = struct {
+    srv: std.Io.net.Server = undefined,
+    url: [64]u8 = undefined,
+    r: Server = undefined,
+    s1: ?std.Io.net.Stream = null,
+    w: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    tb: ?*std.Io.Writer.Allocating = null,
+    late: ?*std.http.Client.Connection = null,
+    gate_flags: u2 = 0, // bit 0: transport_lost seen, bit 1: s1 readable in drain
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const p: *ResetPeer = @alignCast(@fieldParentPtr("w", w));
+        if (p.tb) |tb| _ = try tb.writer.vtable.drain(&tb.writer, data, splat);
+        for (data) |d| if ((p.gate_flags & 1) == 0 and std.mem.find(u8, d, "transport_lost") != null) {
+            p.gate_flags |= 1;
+            if (p.r.legacy != null) {
+                var fds = [_]std.posix.pollfd{ .{ .fd = p.s1.?.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }, .{ .fd = p.srv.socket.handle, .events = std.posix.POLL.IN, .revents = 0 } };
+                if (((std.posix.poll(&fds, 1_000) catch 0) > 0) and (fds[0].revents != 0)) p.gate_flags |= 2; // asserted below
+            }
+            if (p.late) |lc| p.r.client.http.connection_pool.release(lc, std.testing.io);
+            p.late = null;
+        };
+        return std.Io.Writer.countSplat(data, splat);
+    }
+    fn accept(p: *ResetPeer, body: []const u8, head: ?*[7]u8) !std.Io.net.Stream {
+        var fds = [_]std.posix.pollfd{.{ .fd = p.srv.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 2_000));
+        const s = try p.srv.accept(std.testing.io);
+        errdefer s.close(std.testing.io);
+        var buf: [1024]u8 = undefined;
+        var r = s.reader(std.testing.io, &buf);
+        const first = try r.interface.takeDelimiterInclusive('\n');
+        if (head) |dst| @memcpy(dst, first[0..7]);
+        while ((try r.interface.takeDelimiterInclusive('\n')).len > 2) {}
+        if (first[0] == 'P') try r.interface.discardAll(2);
+        var w = s.writer(std.testing.io, &.{});
+        try w.interface.print("HTTP/1.1 200 OK\r\n{s}Content-Length: {d}\r\nConnection: keep-alive\r\n\r\n{s}", .{ if (body.len > 0) "Content-Type: application/json\r\n" else "", body.len, body });
+        return s;
+    }
+    fn post(p: *ResetPeer, key: u64) !std.Io.net.Stream {
+        var f = try std.testing.io.concurrent(accept, .{ p, "{}", null });
+        errdefer if (f.cancel(std.testing.io)) |s| s.close(std.testing.io) else |_| {};
+        try p.r.client.send(key, .post, "{}", &.{});
+        try std.testing.expectEqual(std.meta.Tag(http.Incoming).ended, std.meta.activeTag(try p.r.client.next(5_000)));
+        return f.await(std.testing.io);
+    }
+};
+test "HTTP reset flushes idle sockets for modern, legacy 2025, and stdio" {
+    for ([_]bool{ false, true }) |is_legacy| {
+        var tb: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer tb.deinit();
+        var p: ResetPeer = .{ .tb = if (is_legacy) null else &tb };
+        p.srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(std.testing.io, .{ .reuse_address = true });
+        defer p.srv.deinit(std.testing.io);
+        try p.r.init(std.testing.io, std.testing.allocator, .{ .link = .{ .http = .{ .url = try std.mem.print(&p.url, "http://127.0.0.1:{d}/mcp", .{p.srv.socket.address.getPort()}), .max_in_flight = 4 } }, .client = .{ .info = .{ .name = "test", .version = "0" } } });
+        defer p.r.deinit();
+        defer if (p.s1) |s| s.close(std.testing.io);
+        defer if (p.late) |lc| http.closeConn(&p.r.client.http.connection_pool, lc);
+        var s_late: ?std.Io.net.Stream = null;
+        defer if (s_late) |s| s.close(std.testing.io);
+        if (!is_legacy) {
+            p.late = try p.r.client.http.connectTcpOptions(.{ .host = .{ .bytes = "127.0.0.1" }, .port = p.srv.socket.address.getPort(), .protocol = .plain });
+            s_late = try p.srv.accept(std.testing.io);
+        }
+        p.s1 = try p.post(1);
+        try std.testing.expectEqual(@as(usize, 1), p.r.client.http.connection_pool.free_len);
+        if (is_legacy) {
+            p.r.legacy_slots = @splat(.{});
+            p.r.legacy = .{ .config = .{}, .requests = &p.r.legacy_slots, .phase = .ready, .sid = 1 };
+            p.r.session_id = try std.testing.allocator.dupe(u8, "s1");
+        }
+        (try p.r.newLogical(.call, .call)).id = 1;
+        var tw: trace.Writer = .init(&p.w);
+        p.r.options.trace = &tw;
+        defer p.r.options.trace = null;
+        try p.r.reset();
+        try http.expectPeerFin(p.s1.?.socket.handle, true);
+        if (!is_legacy) {
+            try std.testing.expectEqual(struct { u2, usize, era.State, u32 }{ 1, 0, .unknown, 2 }, .{ p.gate_flags, p.r.client.http.connection_pool.free_len, p.r.detector.state, p.r.era_run });
+            try http.expectPeerFin(s_late.?.socket.handle, true);
+            for ([_][]const u8{ "\"v\":1", "\"machine\":\"subscription\"", "\"event\":\"cancel\"" }) |tok| try std.testing.expect(std.mem.find(u8, tb.written(), tok) != null);
+        }
+        var head: [7]u8 = undefined;
+        const s2 = if (is_legacy) try p.accept("", &head) else try p.post(2);
+        defer s2.close(std.testing.io);
+        try std.testing.expect(s2.socket.handle != p.s1.?.socket.handle);
+        if (is_legacy) {
+            try std.testing.expectEqualStrings("DELETE ", &head);
+            try http.expectPeerFin(s2.socket.handle, true);
+            try std.testing.expectEqual(struct { u2, std.meta.Tag(http.Incoming), usize }{ 3, .ended, 0 }, .{ p.gate_flags, std.meta.activeTag(try p.r.client.next(5_000)), p.r.client.http.connection_pool.free_len });
+        }
+    }
+    var r: Server = undefined;
+    try stdioTestServer(&r);
+    defer r.deinit();
+    try r.reset();
 }

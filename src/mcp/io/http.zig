@@ -555,6 +555,7 @@ pub const Client = struct {
         var req = (try c.openSent(method, c.uri, .{
             .headers = .{ .content_type = if (body != null) .{ .override = "application/json" } else .default, .accept_encoding = .{ .override = "identity" } },
             .extra_headers = headers,
+            .keep_alive = method != .delete,
             .redirect_behavior = .unhandled,
         }, body)) orelse return .{ .how = .broken };
         defer endRequest(&req);
@@ -701,6 +702,16 @@ pub const Client = struct {
             pool.release(kept, c.io);
         }
         return null;
+    }
+
+    /// Closes every idle socket kept for `c.uri` without changing `last_used_ms`
+    /// or other hosts; plain-HTTP `http_proxy` entries stay under the proxy host.
+    pub fn flushIdle(c: *Client) void {
+        const protection = c.io.swapCancelProtection(.blocked);
+        defer _ = c.io.swapCancelProtection(protection);
+        _ = c.takeKept(c.uri, true) catch |err| switch (err) {
+            error.Canceled => return c.io.recancel(),
+        };
     }
 
     /// Why the last request never went out because its trusted roots did not
@@ -2847,4 +2858,95 @@ test "a URL that std.Uri reads as [::1] but that names more, or that writes the 
     try testing.expectEqual(Ending.complete, try endingOf(&c));
     try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
     try testing.expectEqual(@as(u32, 1), kept.requests.load(.monotonic));
+}
+pub fn expectPeerFin(fd: std.posix.fd_t, closed: bool) !void {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, @intFromBool(closed)), try std.posix.poll(&fds, if (closed) 1_000 else 0));
+    if (!closed) return;
+    var b: [1]u8 = undefined;
+    while (true) {
+        const rc = std.posix.system.recvfrom(fd, &b, 1, std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT, null, null);
+        if (std.posix.errno(rc) != .INTR) return testing.expectEqual(struct { std.posix.E, @TypeOf(rc) }{ .SUCCESS, 0 }, .{ std.posix.errno(rc), rc });
+    }
+}
+pub fn closeConn(pool: *std.http.Client.ConnectionPool, conn: *std.http.Client.Connection) void {
+    conn.closing = true;
+    pool.release(conn, testing.io);
+}
+fn flushCanceled(c: *Client, ready: *Io.Event, done: *std.atomic.Value(bool)) Io.Cancelable!void {
+    ready.set(testing.io);
+    waitUntilCanceled() catch {}; // expected cancel before re-arming
+    testing.io.recancel();
+    c.flushIdle();
+    done.store(true, .release);
+    return testing.io.checkCancel();
+}
+fn checkPool(c: *Client, conns: []const *std.http.Client.Connection, peers: []const Io.net.Stream, nt: usize, no: usize, want_ts: i64) !void {
+    var n: [3]usize = .{ 0, 0, 0 };
+    for ([2]bool{ false, true }) |is_used| {
+        var it = if (is_used) c.http.connection_pool.used.first else c.http.connection_pool.free.first;
+        while (it) |node| : (it = node.next) {
+            const conn: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            try testing.expect(std.mem.findScalar(*std.http.Client.Connection, if (is_used) conns[nt + no ..] else conns[nt .. nt + no], conn) != null);
+            if (is_used) try testing.expect(!conn.closing);
+            n[@intFromBool(is_used)] += 1;
+        }
+    }
+    var back = c.http.connection_pool.free.last;
+    while (back) |node| : (back = node.prev) n[2] += 1;
+    try testing.expectEqual(struct { usize, usize, usize, usize, i64 }{ no, no, conns.len - nt - no, no, want_ts }, .{ c.http.connection_pool.free_len, n[0], n[1], n[2], c.last_used_ms });
+    if (no == 1) try testing.expectEqual([2]?*std.DoublyLinkedList.Node{ &conns[nt].pool_node, &conns[nt].pool_node }, [2]?*std.DoublyLinkedList.Node{ c.http.connection_pool.free.first, c.http.connection_pool.free.last });
+    for (peers, 0..) |s, i| try expectPeerFin(s.socket.handle, i < nt);
+}
+test "flushIdle drains matching idle sockets, preserves cancel, and fuzz invariants" {
+    var prng: std.Random.DefaultPrng = .init(0x4d43_5007);
+    var srv = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 64 });
+    defer srv.deinit(testing.io);
+    for (0..49) |iter| {
+        var url_buf: [64]u8 = undefined;
+        var c: Client = undefined;
+        try c.init(testing.io, testing.allocator, .{ .url = try std.mem.print(&url_buf, "http://{s}:{d}/mcp", .{ if (iter % 2 == 1) "localhost" else "127.0.0.1", srv.socket.address.getPort() }), .max_idle_ms = 60_000 });
+        var peers: [10]Io.net.Stream = undefined;
+        var n_peer: usize = 0;
+        defer {
+            for (peers[0..n_peer]) |s| s.close(testing.io);
+            while (c.http.connection_pool.used.first) |n| closeConn(&c.http.connection_pool, @alignCast(@fieldParentPtr("pool_node", n)));
+            c.deinit();
+        }
+        c.last_used_ms = if (iter == 0) 123_456 else 99_001;
+        if (iter == 0) c.flushIdle();
+        if (iter == 0) try testing.expectEqual(struct { usize, i64 }{ 0, 123_456 }, .{ c.http.connection_pool.free_len, c.last_used_ms });
+        const nt = if (iter == 0) @as(usize, 2) else prng.random().intRangeAtMost(usize, 0, 4);
+        const no = if (iter == 0) @as(usize, 1) else prng.random().intRangeAtMost(usize, 0, 4);
+        const tot = nt + no + if (iter == 0) @as(usize, 1) else prng.random().intRangeAtMost(usize, 0, 2);
+        var conns: [10]*std.http.Client.Connection = undefined;
+        for (0..tot) |i| {
+            const alt = i >= nt and i < nt + no and iter > 0 and prng.random().boolean();
+            conns[i] = try c.http.connectTcpOptions(.{ .host = .{ .bytes = "127.0.0.1" }, .port = srv.socket.address.getPort(), .protocol = .plain, .proxied_host = if (i >= nt and i < nt + no and !alt) .{ .bytes = "other.invalid" } else .{ .bytes = if (iter % 2 == 1) (if (prng.random().boolean()) "LOCALHOST" else "localhost") else "127.0.0.1" }, .proxied_port = if (alt) srv.socket.address.getPort() ^ 1 else srv.socket.address.getPort() });
+            peers[i] = try srv.accept(testing.io);
+            n_peer += 1;
+        }
+        var ord = [8]u8{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        if (iter > 0) prng.random().shuffle(u8, ord[0 .. nt + no]);
+        for (ord[0 .. nt + no]) |k| c.http.connection_pool.release(conns[k], testing.io);
+        try testing.expectEqual(nt + no, c.http.connection_pool.free_len);
+        if (iter == 0) {
+            var ready: Io.Event = .unset;
+            var done: std.atomic.Value(bool) = .init(false);
+            var fut = try testing.io.concurrent(flushCanceled, .{ &c, &ready, &done });
+            errdefer fut.cancel(testing.io) catch {};
+            try waitFor(&ready);
+            var held = true;
+            c.http.connection_pool.mutex.lockUncancelable(testing.io);
+            defer if (held) c.http.connection_pool.mutex.unlock(testing.io);
+            var cf = try testing.io.concurrent(@TypeOf(fut).cancel, .{ &fut, testing.io });
+            while (c.http.connection_pool.mutex.state.load(.acquire) != .contended and !done.load(.acquire)) std.atomic.spinLoopHint();
+            held = false;
+            c.http.connection_pool.mutex.unlock(testing.io);
+            try testing.expectError(error.Canceled, cf.await(testing.io));
+        } else for (0..prng.random().intRangeAtMost(usize, 1, 2)) |_| c.flushIdle();
+        try checkPool(&c, conns[0..tot], peers[0..tot], nt, no, if (iter == 0) 123_456 else 99_001);
+        if (iter == 0) c.flushIdle();
+        if (iter == 0) try checkPool(&c, conns[0..tot], peers[0..tot], nt, no, 123_456);
+    }
 }

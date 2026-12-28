@@ -1575,3 +1575,65 @@ describe("modern MCP Streamable HTTP", () => {
   );
 
 });
+
+describe("MCP HTTP idle pool flush on reset", () => {
+  let srv: ReturnType<typeof createServer> | null = null; const open = new Map<number, { destroy(): void }>();
+  afterEach(async () => { for (const s of open.values()) s.destroy(); open.clear(); if (srv) { const a = srv; srv = null; await new Promise<void>((r) => a.close(() => r())); } });
+  test("closes pooled keep-alive socket on double-loss reset before reopening", async () => {
+    const marker = "lost-marker-secret-value"; let nextId = 0, calls = 0;
+    const closed = new Map<number, Promise<void>>(), events: string[] = [], reqs: Array<{ id: number; method: string }> = [];
+    const reply = (s: { write(d: string | Buffer): unknown }, obj: unknown) => {
+      const b = Buffer.from(JSON.stringify(obj)); s.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.length}\r\nConnection: keep-alive\r\n\r\n`); s.write(b); };
+    srv = createServer((s) => {
+      const id = ++nextId; open.set(id, s); events.push(`open:${id}`);
+      closed.set(id, new Promise<void>((res) => { const d = () => { if (open.delete(id)) { events.push(`close:${id}`); res(); } }; s.once("end", d); s.once("close", d); }));
+      s.on("error", () => {}); let buf = Buffer.alloc(0);
+      s.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        for (;;) {
+          const he = buf.indexOf("\r\n\r\n"); if (he < 0) return;
+          const cl = Number(/^content-length:\s*(\d+)\s*$/im.exec(buf.subarray(0, he).toString("utf8"))?.[1] ?? 0);
+          if (cl === 0) { buf = buf.subarray(he + 4); continue; } else if (buf.length < he + 4 + cl) return;
+          const msg = JSON.parse(buf.subarray(he + 4, he + 4 + cl).toString("utf8")) as { id: number; method: string };
+          buf = buf.subarray(he + 4 + cl); reqs.push({ id, method: msg.method }); events.push(`req:${id}:${msg.method}`);
+          if (msg.method === "server/discover") reply(s, { jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", supportedVersions: [MODERN_MCP_VERSION], capabilities: { tools: {} } } });
+          else if (msg.method === "tools/list") reply(s, {
+            jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }], ttlMs: 60_000, cacheScope: "public" } });
+          else if (msg.method === "tools/call" && ++calls <= 2) s.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
+          else if (msg.method === "tools/call") reply(s, { jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", content: [{ type: "text", text: "fresh-ok" }] } });
+          else reply(s, { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+        }
+      });
+    });
+    await new Promise<void>((r) => srv!.listen(0, "127.0.0.1", r));
+    const root = createRoot("reset-flush", { url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}/mcp` });
+    let closeErr: Error | null = null, preIds = new Set<number>();
+    const deadline = (ms: number) => { let t: ReturnType<typeof setTimeout>; return { p: new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error("pre-reset idle socket stayed open")), ms); }), clear: () => clearTimeout(t) }; };
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("c0", "toolbox", { open: TOOL_NAME }), fakeGatewayToolCall("c1", "toolbox", { run: TOOL_NAME, arguments: { text: marker } }),
+      fakeGatewayToolCall("c2", "toolbox", { run: TOOL_NAME, arguments: { text: marker } }),
+      async () => {
+        preIds = new Set([...reqs.map((r) => r.id), ...open.keys()]);
+        const lostIdx = reqs.map((r, i) => (r.method === "tools/call" ? i : -1)).filter((i) => i >= 0);
+        if (lostIdx.length !== 2 || lostIdx.some((i) => !reqs.slice(0, i).some((r) => r.id === reqs[i]!.id))) closeErr = new Error(`expected 2 reused-socket lost calls: ${JSON.stringify(reqs)}`);
+        else { const d = deadline(2_000); await Promise.race([Promise.all([...preIds].map((id) => closed.get(id)!)), d.p]).catch((e: Error) => { closeErr = e; }).finally(d.clear); }
+        return fakeGatewayToolCall("c3", "toolbox", { run: TOOL_NAME, arguments: { text: "after-reset" } });
+      },
+      fakeGatewayFinalText("done"),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Call echo three times."], { cwd: root.workspace, env: { ...fixtureEnv(root, gateway), FX_TRACE_SCOPES: "mcp,net" }, timeoutMs: 30_000 });
+    if (closeErr || result.code !== 0) throw new Error(`code=${result.code} err=${closeErr?.message} trace=${root.traceLogPath} stderr=${JSON.stringify(result.stderr)}`);
+    expect({ out: JSON.parse(result.stdout).output, c3: toolResultText(gateway.requests[4]!.body, "c3") }).toEqual({ out: expect.stringContaining("done"), c3: expect.stringContaining("fresh-ok") });
+    const callReqs = reqs.map((r, i) => (r.method === "tools/call" ? i : -1)).filter((i) => i >= 0), post = reqs.slice(callReqs[1]! + 1);
+    expect(callReqs).toHaveLength(3);
+    expect(post.some((r) => r.method === "server/discover") && post.every((r) => !preIds.has(r.id))).toBe(true);
+    const secondCallEv = events.map((x, j) => (x.endsWith(":tools/call") ? j : -1)).filter((j) => j >= 0)[1]!, discEv = events.findIndex((e, i) => i > secondCallEv && e.endsWith(":server/discover"));
+    expect(discEv).toBeGreaterThan(secondCallEv);
+    for (const id of preIds) { const ci = events.indexOf(`close:${id}`); expect(ci >= 0 && ci < discEv).toBe(true); }
+    const trace = readFileSync(root.traceLogPath, "utf8"), lines = trace.split("\n"), pfx = "MCP call lost server=fixture transport=http why=stream_ended protocol=2026-07-28 status=200 restarted=";
+    expect(lines.filter((l) => l.includes("MCP call lost")).map((l) => l.slice(l.indexOf("MCP call lost")))).toEqual([`${pfx}false`, `${pfx}true`]);
+    // net logs omit peer addresses; socket-ID and close:<id> checks above prove the MCP socket reopened.
+    expect(lines.slice(lines.findIndex((l) => l.includes("MCP call lost") && l.includes("restarted=true")) + 1).some((l) => l.includes("[net] connect fd=") && l.includes("event=done result=ok"))).toBe(true);
+    for (const text of [trace, result.stdout, result.stderr]) for (const bad of ["fake-mcp-http-key", marker, "after-reset", "why=unknown"]) expect(text).not.toContain(bad);
+  }, 40_000);
+});
