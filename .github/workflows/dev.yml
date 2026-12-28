@@ -730,7 +730,7 @@ jobs:
           package_dir="$RUNNER_TEMP/fx-package-${{ matrix.name }}"
           mkdir -p "$package_dir"
           cp zig-out/bin/fx LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
-          tar -czf fx-${{ matrix.name }}.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C "$package_dir" -cf - fx LICENSE THIRD_PARTY_NOTICES.md | gzip -n > fx-${{ matrix.name }}.tar.gz
           sha256sum fx-${{ matrix.name }}.tar.gz > fx-${{ matrix.name }}.tar.gz.sha256
 
       - name: Upload artifact
@@ -849,7 +849,7 @@ jobs:
           package_dir="$RUNNER_TEMP/fx-package-${{ matrix.name }}"
           mkdir -p "$package_dir"
           cp zig-out/bin/fx LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
-          tar -czf fx-${{ matrix.name }}.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C "$package_dir" -cf - fx LICENSE THIRD_PARTY_NOTICES.md | gzip -n > fx-${{ matrix.name }}.tar.gz
           sha256sum fx-${{ matrix.name }}.tar.gz > fx-${{ matrix.name }}.tar.gz.sha256
 
       - name: Upload artifact
@@ -950,7 +950,7 @@ jobs:
     steps:
       # The scripts come from this workflow's commit, and the version from
       # the commit it publishes.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # The forward-only rule compares this commit with the one the
           # channel names, so it needs main's history.
@@ -968,12 +968,17 @@ jobs:
       # Take only the set this job publishes: main's head's when its gate
       # passed on github.sha, or the green/superseding commit's.
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: ${{ needs.gate.result == 'success' && needs.gate.outputs.sha == github.sha && 'dev-head' || 'dev-green' }}-*
           merge-multiple: true
           path: ${{ runner.temp }}/artifacts
 
+      - name: Sign dev release manifest
+        if: vars.FX_NEW_CI == 'true'
+        env:
+          FX_SIGNING_KEY_BASE64: ${{ secrets.FX_DEV_SIGNING_KEY_BASE64 }}
+        run: test "$(git rev-parse --is-shallow-repository)" = false && ./scripts/sign-release.sh "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/artifacts" dev "dev/${RELEASE_SHA}" "$(git show "${RELEASE_SHA}:src/version.zig" | sed -n 's/^pub const version = "\(.*\)";$/\1/p')" "$(git rev-list --count --first-parent "$RELEASE_SHA")"
       - name: Publish immutable dev artifacts
         if: vars.FX_NEW_CI == 'true'
         env:
@@ -982,10 +987,12 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/artifacts"
 
-          for FILE in fx-*.tar.gz fx-*.tar.gz.sha256; do
-            [ -f "$FILE" ] || continue
+          if grep -Fq "\"pathname\":\"cli/dev/${RELEASE_SHA}/SHA256SUMS\"" <<< "$(curl -fsS -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" -H "x-api-version: 7" "https://blob.vercel-storage.com/?prefix=cli/dev/${RELEASE_SHA}/SHA256SUMS&limit=5" || true)"; then echo "Already published for ${RELEASE_SHA}"; exit 0; fi
+          for p in linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64; do sha256sum --check "fx-${p}.tar.gz.sha256"; done
+          for FILE in fx-linux-aarch64.tar.gz fx-linux-x86_64.tar.gz fx-macos-aarch64.tar.gz fx-macos-x86_64.tar.gz fx-linux-aarch64.tar.gz.sha256 fx-linux-x86_64.tar.gz.sha256 fx-macos-aarch64.tar.gz.sha256 fx-macos-x86_64.tar.gz.sha256 SHA256SUMS.sig SHA256SUMS; do
+            [ -f "$FILE" ] || exit 1
             CONTENT_TYPE="application/octet-stream"
-            [[ "$FILE" == *.sha256 ]] && CONTENT_TYPE="text/plain"
+            [[ "$FILE" == *.sha256 || "$FILE" == SHA256SUMS ]] && CONTENT_TYPE="text/plain"
             [[ "$FILE" == *.tar.gz ]] && CONTENT_TYPE="application/gzip"
 
             HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \

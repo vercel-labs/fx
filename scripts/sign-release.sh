@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail; set +x; export LC_ALL=C; umask 077; shopt -s nullglob
+emit() { [ -z "${FX_SIGN_TRACE_LOG:-}" ] || printf '{"v":"sign.v1","event":"%s"}\n' "$1" 2>/dev/null >> "$FX_SIGN_TRACE_LOG" || true; }
+die() { emit sign.error; printf 'sign-release: %s\n' "$1" >&2; exit 1; }
+[ "$#" -eq 6 ] || die "usage"
+dir=$1 out=$2 ch=$3 ref=$4 ver=$5 build=$6 work=""
+[[ -n "$out" && "$out" != -* && ! -L "$out" ]] || die "bad out"
+trap 'rm -rf -- ${work:+"$work"} "$out/.SHA256SUMS.$$" "$out/.SHA256SUMS.sig.$$"' EXIT
+emit sign.start
+sv='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; dr='^dev/[0-9a-f]{40}$'
+[[ -d "$dir" && ! -L "$dir" && "$ver" =~ $sv ]] || die "bad args"
+case "$ch" in
+  stable) [[ "$ref" == "v$ver" && "$build" == "0" ]] || die "bad stable args" ;;
+  dev) [[ "$ref" =~ $dr && "$build" =~ ^[1-9][0-9]*$ && ${#build} -le 10 && $((10#$build)) -le 4294967295 ]] || die "bad dev args" ;;
+  *) die "bad channel" ;; esac
+ssl="${FX_SIGNING_OPENSSL_BIN:-openssl}"
+case "$("$ssl" pkeyutl -help 2>&1 || true) " in *[[:space:]]-rawin[[:space:]]*) ;; *) die "openssl lacks -rawin" ;; esac
+tars=("$dir"/fx-*.tar.gz); sums=("$dir"/fx-*.tar.gz.sha256); rows=()
+(( ${#tars[@]} == 4 && ${#sums[@]} == 4 )) || die "expected 4 tarballs and sidecars"
+for p in linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64; do
+  name="fx-$p.tar.gz"; f="$dir/$name"; s="$f.sha256"; re="^([0-9a-f]{64})  ${name//./\\.}$"
+  [[ ! -L "$f" && -f "$f" && ! -L "$s" && -f "$s" ]] || die "missing $name"
+  (( $(wc -l < "$s") == 1 && $(wc -c < "$s") == 67 + ${#name} )) || die "bad $name.sha256"
+  IFS= read -r line < "$s" || die "bad $name.sha256"; [[ "$line" =~ $re ]] || die "bad $name.sha256"
+  hex="$("$ssl" dgst -sha256 -r < "$f" | awk '{print $1}')" || die "hash failed"; [[ "$hex" == "${BASH_REMATCH[1]}" ]] || die "checksum mismatch"
+  rows+=("$hex  $ref/$name")
+done; emit sign.input_verified
+work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fx-sign.XXXXXX")"
+printf '%s\n' "# fx-checksums-v1 channel=$ch ref=$ref version=$ver build=$build" "${rows[@]}" > "$work/SHA256SUMS"; emit sign.manifest_written
+[[ -n "${FX_SIGNING_KEY_BASE64:-}" ]] || die "missing key"
+printf '%s' "$FX_SIGNING_KEY_BASE64" | tr -d '[:space:]' | "$ssl" base64 -d -A > "$work/k.pem" 2>/dev/null || die "bad key"; unset FX_SIGNING_KEY_BASE64
+"$ssl" pkey -in "$work/k.pem" -passin pass: -pubout -out "$work/pub.pem" </dev/null >/dev/null 2>&1 || die "bad key"
+[[ "$("$ssl" pkey -pubin -in "$work/pub.pem" -outform DER 2>/dev/null | od -An -tx1 | tr -d '[:space:]')" =~ ^302a300506032b6570032100[0-9a-f]{64}$ ]] || die "bad key"; emit sign.key_loaded
+if ! "$ssl" pkeyutl -sign -inkey "$work/k.pem" -passin pass: -rawin -in "$work/SHA256SUMS" -out "$work/SHA256SUMS.sig" </dev/null >/dev/null 2>&1 || [ "$(wc -c < "$work/SHA256SUMS.sig")" -ne 64 ]; then die "sign failed"; fi; emit sign.signed
+"$ssl" pkeyutl -verify -pubin -inkey "$work/pub.pem" -rawin -in "$work/SHA256SUMS" -sigfile "$work/SHA256SUMS.sig" </dev/null >/dev/null 2>&1 || die "verify failed"; emit sign.self_verified
+mkdir -p -- "$out" 2>/dev/null || die "bad out"; install -m 0644 -- "$work/SHA256SUMS" "$out/.SHA256SUMS.$$" && install -m 0644 -- "$work/SHA256SUMS.sig" "$out/.SHA256SUMS.sig.$$"
+mv -f -- "$out/.SHA256SUMS.$$" "$out/SHA256SUMS" && mv -f -- "$out/.SHA256SUMS.sig.$$" "$out/SHA256SUMS.sig"

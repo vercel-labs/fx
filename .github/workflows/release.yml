@@ -894,8 +894,37 @@ jobs:
             --version "$RELEASE_VERSION" \
             --mode "$PGSO_MODE"
 
+  sign-release:
+    needs: [check-version, verify-release]
+    if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-signing
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sums_sha256: ${{ steps.sign.outputs.sums_sha256 }}
+      sig_sha256: ${{ steps.sign.outputs.sig_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fx-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/archives
+      - id: sign
+        env:
+          FX_SIGNING_KEY_BASE64: ${{ secrets.FX_RELEASE_SIGNING_KEY_BASE64 }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: ./scripts/sign-release.sh "$RUNNER_TEMP/archives" "$RUNNER_TEMP/sigs" stable "$VERSION" "${VERSION#v}" 0 && printf 'sums_sha256=%s\nsig_sha256=%s\n' "$(sha256sum "$RUNNER_TEMP/sigs/SHA256SUMS" | cut -d' ' -f1)" "$(sha256sum "$RUNNER_TEMP/sigs/SHA256SUMS.sig" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-signatures
+          path: ${{ runner.temp }}/sigs
+          if-no-files-found: error
   release:
-    needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release]
+    needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release, sign-release]
     if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -958,6 +987,14 @@ jobs:
             --commit "$GITHUB_SHA" \
             --version "$RELEASE_VERSION" \
             --mode "$PGSO_MODE"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-signatures
+          path: ${{ runner.temp }}/archives
+      - env:
+          SUMS: ${{ needs.sign-release.outputs.sums_sha256 }}
+          SIG: ${{ needs.sign-release.outputs.sig_sha256 }}
+        run: printf '%s  %s\n' "$SUMS" SHA256SUMS "$SIG" SHA256SUMS.sig | (cd "$RUNNER_TEMP/archives" && sha256sum -c -)
 
       - name: Create git tag
         env:
@@ -987,6 +1024,8 @@ jobs:
           files: |
             fx-*.tar.gz
             fx-*.tar.gz.sha256
+            SHA256SUMS
+            SHA256SUMS.sig
 
       - name: Publish to CDN
         env:
@@ -998,10 +1037,10 @@ jobs:
           [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           CDN_BASE="cli"
 
-          for FILE in fx-*.tar.gz fx-*.tar.gz.sha256; do
-            [ -f "$FILE" ] || continue
+          for FILE in fx-*.tar.gz fx-*.tar.gz.sha256 SHA256SUMS.sig SHA256SUMS; do
+            [ -f "$FILE" ] || exit 1
             CONTENT_TYPE="application/octet-stream"
-            [[ "$FILE" == *.sha256 ]] && CONTENT_TYPE="text/plain"
+            [[ "$FILE" == *.sha256 || "$FILE" == SHA256SUMS ]] && CONTENT_TYPE="text/plain"
             [[ "$FILE" == *.tar.gz ]] && [[ "$FILE" != *.sha256 ]] && CONTENT_TYPE="application/gzip"
 
             HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
@@ -1029,3 +1068,4 @@ jobs:
             -H "x-cache-control-max-age: 60" \
             --data-binary "@$RUNNER_TEMP/latest.txt")
           echo "Updated latest.txt to $VERSION ($HTTP_CODE)"
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then echo "::error::Failed to update latest.txt (HTTP $HTTP_CODE)"; exit 1; fi
