@@ -77,11 +77,6 @@ pub const Options = struct {
     notice_sink: ?NoticeSink = null,
 };
 
-const SessionSeen = struct {
-    id: []u8,
-    messages: std.ArrayList([]u8) = .empty,
-};
-
 const NoticeTask = struct {
     hooks: *Hooks,
     arena: std.heap.ArenaAllocator,
@@ -139,7 +134,8 @@ pub const Hooks = struct {
     gate: ?trust.Gate = null,
     snapshots: std.ArrayList(*loader.Snapshot) = .empty,
     active: std.ArrayList(*loader.Snapshot) = .empty,
-    seen: std.ArrayList(SessionSeen) = .empty,
+    /// One key for each message that a session was shown: the session ID, a NUL byte, and the text.
+    seen: std.StringHashMapUnmanaged(void) = .empty,
     log_mutex: std.Io.Mutex = .init,
     trace_mutex: std.Io.Mutex = .init,
     tasks_mutex: std.Io.Mutex = .init,
@@ -183,11 +179,8 @@ pub const Hooks = struct {
         for (self.snapshots.items) |snapshot| snapshot.deinit();
         self.snapshots.deinit(self.alloc);
         self.active.deinit(self.alloc);
-        for (self.seen.items) |*entry| {
-            self.alloc.free(entry.id);
-            for (entry.messages.items) |message| self.alloc.free(message);
-            entry.messages.deinit(self.alloc);
-        }
+        var shown = self.seen.keyIterator();
+        while (shown.next()) |key| self.alloc.free(key.*);
         self.seen.deinit(self.alloc);
         if (self.home) |path| self.alloc.free(path);
         self.* = .{};
@@ -253,45 +246,35 @@ pub const Hooks = struct {
 
     fn activeSnapshot(self: *Hooks, cwd: []const u8) ?*loader.Snapshot {
         for (self.active.items) |snapshot| {
-            if (std.mem.eql(u8, snapshot.workspace_root, cwd)) return snapshot;
+            if (std.mem.eql(u8, snapshot.lookup_key, cwd)) return snapshot;
         }
         return null;
     }
 
+    /// The messages that this session has not seen yet, which now count as seen. On an error none of them does.
     fn dedupeMessages(self: *Hooks, arena: Allocator, session_id: []const u8, messages: []const []const u8) Allocator.Error![]const []const u8 {
-        if (messages.len == 0) return &.{};
+        const fresh = try arena.alloc([]const u8, messages.len);
+        const keys = try arena.alloc([]const u8, messages.len);
         const io = io_mod.getIo();
         self.admin.lockUncancelable(io);
         defer self.admin.unlock(io);
-        var session: ?*SessionSeen = null;
-        for (self.seen.items) |*entry| {
-            if (std.mem.eql(u8, entry.id, session_id)) {
-                session = entry;
-                break;
-            }
-        }
-        if (session == null) {
-            const id_copy = try self.alloc.dupe(u8, session_id);
-            errdefer self.alloc.free(id_copy);
-            try self.seen.append(self.alloc, .{ .id = id_copy });
-            session = &self.seen.items[self.seen.items.len - 1];
-        }
-        var fresh: std.ArrayList([]const u8) = .empty;
+        try self.seen.ensureUnusedCapacity(self.alloc, @intCast(messages.len));
+        var count: usize = 0;
+        errdefer for (keys[0..count]) |key| {
+            _ = self.seen.remove(key);
+            self.alloc.free(key);
+        };
         for (messages) |message| {
-            var already = false;
-            for (session.?.messages.items) |seen_message| {
-                if (std.mem.eql(u8, seen_message, message)) {
-                    already = true;
-                    break;
-                }
+            const key = try std.mem.concat(self.alloc, u8, &.{ session_id, "\x00", message });
+            if (self.seen.getOrPutAssumeCapacity(key).found_existing) {
+                self.alloc.free(key);
+                continue;
             }
-            if (already) continue;
-            const copy = try self.alloc.dupe(u8, message);
-            errdefer self.alloc.free(copy);
-            try session.?.messages.append(self.alloc, copy);
-            try fresh.append(arena, message);
+            keys[count] = key;
+            fresh[count] = message;
+            count += 1;
         }
-        return fresh.toOwnedSlice(arena);
+        return fresh[0..count];
     }
 
     pub fn listens(self: *Hooks, tag: Tag) bool {
@@ -538,19 +521,65 @@ fn answerLogDecision(answer: hooks_lib.Answer) []const u8 {
     };
 }
 
-fn safeTerminal(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    defer out.deinit();
-    out.writer.print("{f}", .{text_utils.terminalSafe(text)}) catch return error.OutOfMemory;
-    return arena.dupe(u8, out.written());
+fn safeText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    return text_utils.dupeTerminalSafeText(arena, text);
+}
+
+fn safeCause(arena: Allocator, cause: hooks_lib.Cause) Allocator.Error!hooks_lib.Cause {
+    return switch (cause) {
+        .exit_code => |value| .{ .exit_code = .{
+            .code = value.code,
+            .stderr_first_line = try safeText(arena, value.stderr_first_line),
+        } },
+        .unknown_key => |value| .{ .unknown_key = try safeText(arena, value) },
+        .not_text => |value| .{ .not_text = try safeText(arena, value) },
+        .duplicate_key => |value| .{ .duplicate_key = try safeText(arena, value) },
+        .wrong_decision => |value| .{ .wrong_decision = try safeText(arena, value) },
+        .missing_program => |value| .{ .missing_program = try safeText(arena, value) },
+        .not_executable => |value| .{ .not_executable = try safeText(arena, value) },
+        .not_a_program => |value| .{ .not_a_program = try safeText(arena, value) },
+        .missing_interpreter => |value| .{ .missing_interpreter = try safeText(arena, value) },
+        .other => |value| .{ .other = try safeText(arena, value) },
+        else => cause,
+    };
+}
+
+fn safeDenial(arena: Allocator, denial: hooks_lib.Denial) Allocator.Error!hooks_lib.Denial {
+    return switch (denial) {
+        .denied => |value| .{ .denied = .{
+            .hook = try safeText(arena, value.hook),
+            .reason = try safeText(arena, value.reason),
+        } },
+        .broken => |value| .{ .broken = .{
+            .hook = try safeText(arena, value.hook),
+            .cause = try safeCause(arena, value.cause),
+        } },
+        .changed => |value| .{ .changed = .{ .hook = try safeText(arena, value.hook) } },
+    };
 }
 
 fn safeOutcome(arena: Allocator, comptime tag: Tag, outcome: hooks_lib.Outcome(tag)) Allocator.Error!hooks_lib.Outcome(tag) {
-    if (outcome.messages.len == 0) return outcome;
     var result = outcome;
-    const messages = try arena.alloc([]const u8, outcome.messages.len);
-    for (outcome.messages, 0..) |message, index| messages[index] = try safeTerminal(arena, message);
-    result.messages = messages;
+    switch (tag) {
+        .pre_tool_use, .user_prompt_submit => {
+            if (outcome.deny) |deny| result.deny = try safeDenial(arena, deny);
+        },
+        else => {},
+    }
+    switch (tag) {
+        .user_prompt_submit, .post_tool_use, .session_start => {
+            if (outcome.context) |context| result.context = try safeText(arena, context);
+        },
+        .stop => {
+            if (outcome.continue_reason) |reason| result.continue_reason = try safeText(arena, reason);
+        },
+        else => {},
+    }
+    if (outcome.messages.len > 0) {
+        const messages = try arena.alloc([]const u8, outcome.messages.len);
+        for (outcome.messages, 0..) |message, index| messages[index] = try safeText(arena, message);
+        result.messages = messages;
+    }
     return result;
 }
 
@@ -558,22 +587,44 @@ fn maskString(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return text_utils.maskSecrets(arena, text);
 }
 
-fn maskJson(arena: Allocator, value: *std.json.Value) Allocator.Error!void {
+fn maskJson(arena: Allocator, value: *std.json.Value) Allocator.Error!bool {
     switch (value.*) {
-        .string => |text| value.* = .{ .string = try maskString(arena, text) },
-        .array => |*list| for (list.items) |*item| try maskJson(arena, item),
-        .object => |*map| for (map.values()) |*item| try maskJson(arena, item),
-        else => {},
+        .string => |text| {
+            value.* = .{ .string = try maskString(arena, text) };
+            return true;
+        },
+        .array => |*list| {
+            for (list.items) |*item| if (!try maskJson(arena, item)) return false;
+            return true;
+        },
+        .object => |*map| {
+            var masked: std.json.ObjectMap = .empty;
+            var iterator = map.iterator();
+            while (iterator.next()) |entry| {
+                const key = try maskString(arena, entry.key_ptr.*);
+                if (masked.contains(key)) return false;
+                var child = entry.value_ptr.*;
+                if (!try maskJson(arena, &child)) return false;
+                try masked.put(arena, key, child);
+            }
+            value.* = .{ .object = masked };
+            return true;
+        },
+        else => return true,
     }
+}
+
+fn maskRawToolInput(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const masked = try maskString(arena, text);
+    return std.json.Stringify.valueAlloc(arena, masked, .{});
 }
 
 fn maskToolInput(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{ .parse_numbers = false }) catch {
-        const masked = try maskString(arena, text);
-        return std.json.Stringify.valueAlloc(arena, masked, .{});
+        return maskRawToolInput(arena, text);
     };
     var value = parsed;
-    try maskJson(arena, &value);
+    if (!try maskJson(arena, &value)) return maskRawToolInput(arena, text);
     return std.json.Stringify.valueAlloc(arena, value, .{});
 }
 
@@ -617,7 +668,7 @@ fn buildEnvironment(arena: Allocator) Allocator.Error!std.process.Environ.Map {
         else => std.process.Environ.Map.init(arena),
     };
     errdefer env.deinit();
-    child_env.apply(&env, .{}, .{ .identity = false }) catch |err| switch (err) {
+    child_env.apply(&env, .{}, .{ .identity = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     if (env.get("PATH") == null) try env.put("PATH", "/usr/bin:/bin");
@@ -2242,6 +2293,19 @@ test "8 at once across 30 hooks from 4 threads" {
     try std.testing.expectEqual(@as(usize, 4 * 2), results);
 }
 
+test "a message that comes twice in one check is shown once" {
+    const alloc = std.testing.allocator;
+    var hooks: Hooks = .{ .alloc = alloc, .enabled = true };
+    defer hooks.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const found = try hooks.dedupeMessages(arena, "one", &.{ "same", "other", "same" });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "same", "other" }), found);
+    try std.testing.expectEqual(@as(usize, 0), (try hooks.dedupeMessages(arena, "one", &.{ "other", "same" })).len);
+    try std.testing.expectEqual(@as(usize, 1), (try hooks.dedupeMessages(arena, "two", &.{"same"})).len);
+}
+
 test "eight chats that check at once each show their messages exactly once" {
     const alloc = std.testing.allocator;
     var world = try TestWorld.init(alloc);
@@ -3555,6 +3619,335 @@ test "random own, project, and trust changes keep check equal to a fresh Hooks" 
             try std.testing.expectEqual(want.trust_state, got.trust_state);
         }
     }
+}
+
+test "failing allocator at every index over init, check, run, notify, and deinit" {
+    const alloc = std.testing.allocator;
+    var world = try TestWorld.init(alloc);
+    defer world.deinit(alloc);
+    try world.writeOwn("{\"hooks\":{\"PreToolUse\":[{\"id\":\"pre\",\"tool\":\"shell\",\"command\":\"/bin/true\"}],\"Notification\":[{\"id\":\"note\",\"command\":\"/bin/true\"}]}}");
+    const scope = makeScope(&world, "sweep");
+
+    var own_probe = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1_000_000 });
+    const own_total = blk: {
+        var h = try Hooks.init(own_probe.allocator(), .{ .enabled = true, .home = world.home });
+        defer h.deinit();
+        var check_arena = std.heap.ArenaAllocator.init(alloc);
+        defer check_arena.deinit();
+        _ = try h.check(check_arena.allocator(), scope);
+        var run_arena = std.heap.ArenaAllocator.init(alloc);
+        defer run_arena.deinit();
+        _ = try h.run(run_arena.allocator(), .pre_tool_use, prePayload("shell", "{}"), scope, .none);
+        h.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+        for (h.tasks.items) |task| task.done.waitUncancelable(io_mod.getIo());
+        break :blk own_probe.alloc_index + 8;
+    };
+    var index: usize = 0;
+    while (index < own_total) : (index += 1) {
+        var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        if (Hooks.init(fail.allocator(), .{ .enabled = true, .home = world.home })) |initial| {
+            var h = initial;
+            var check_arena = std.heap.ArenaAllocator.init(alloc);
+            defer check_arena.deinit();
+            var checked = true;
+            if (h.check(check_arena.allocator(), scope)) |result| {
+                try std.testing.expect(result.stop == null);
+                try std.testing.expect(result.messages.len > 0);
+            } else |err| {
+                try std.testing.expect(err == error.OutOfMemory);
+                checked = false;
+            }
+            if (!checked) {
+                fail.fail_index = std.math.maxInt(usize);
+                var again_arena = std.heap.ArenaAllocator.init(alloc);
+                defer again_arena.deinit();
+                const again = try h.check(again_arena.allocator(), scope);
+                try std.testing.expect(again.stop == null);
+                try std.testing.expect(again.messages.len > 0);
+            } else {
+                var run_arena = std.heap.ArenaAllocator.init(alloc);
+                defer run_arena.deinit();
+                _ = h.run(run_arena.allocator(), .pre_tool_use, prePayload("shell", "{}"), scope, .none) catch |err| {
+                    try std.testing.expect(err == error.OutOfMemory);
+                };
+                h.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+            }
+            for (h.tasks.items) |task| task.done.waitUncancelable(io_mod.getIo());
+            fail.fail_index = std.math.maxInt(usize);
+            h.deinit();
+            try std.testing.expectEqual(fail.allocated_bytes, fail.freed_bytes);
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory);
+            try std.testing.expectEqual(fail.allocated_bytes, fail.freed_bytes);
+        }
+    }
+
+    var caller_probe = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1_000_000 });
+    const caller_total = blk: {
+        var h = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+        defer h.deinit();
+        {
+            var check_arena = std.heap.ArenaAllocator.init(caller_probe.allocator());
+            defer check_arena.deinit();
+            _ = try h.check(check_arena.allocator(), scope);
+        }
+        {
+            var run_arena = std.heap.ArenaAllocator.init(caller_probe.allocator());
+            defer run_arena.deinit();
+            _ = try h.run(run_arena.allocator(), .pre_tool_use, prePayload("shell", "{}"), scope, .none);
+        }
+        callNotifier(&h, scope);
+        for (h.tasks.items) |task| task.done.waitUncancelable(io_mod.getIo());
+        break :blk caller_probe.alloc_index + 8;
+    };
+    index = 0;
+    while (index < caller_total) : (index += 1) {
+        var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        var h = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+        var checked = true;
+        {
+            var check_arena = std.heap.ArenaAllocator.init(fail.allocator());
+            defer check_arena.deinit();
+            if (h.check(check_arena.allocator(), scope)) |result| {
+                try std.testing.expect(result.stop == null);
+                try std.testing.expect(result.messages.len > 0);
+            } else |err| {
+                try std.testing.expect(err == error.OutOfMemory);
+                checked = false;
+            }
+        }
+        if (!checked) {
+            var again_arena = std.heap.ArenaAllocator.init(alloc);
+            defer again_arena.deinit();
+            const again = try h.check(again_arena.allocator(), scope);
+            try std.testing.expect(again.stop == null);
+            try std.testing.expect(again.messages.len > 0);
+        } else {
+            var run_arena = std.heap.ArenaAllocator.init(fail.allocator());
+            defer run_arena.deinit();
+            _ = h.run(run_arena.allocator(), .pre_tool_use, prePayload("shell", "{}"), scope, .none) catch |err| {
+                try std.testing.expect(err == error.OutOfMemory);
+            };
+            callNotifier(&h, scope);
+        }
+        for (h.tasks.items) |task| task.done.waitUncancelable(io_mod.getIo());
+        h.deinit();
+    }
+}
+
+fn callNotifier(hooks: *Hooks, scope: Scope) void {
+    hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+}
+
+test "every hook text field in an outcome is terminal safe once" {
+    const alloc = std.testing.allocator;
+    var world = try TestWorld.init(alloc);
+    defer world.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try ownDir(arena, &world);
+    const deny_esc = try world.script(arena, "deny_esc.sh", dir, "printf '%s' '{\"decision\":\"deny\",\"reason\":\"\\u001b[31mRED\\u001b[0m\"}'");
+    const broken_cause = try world.script(arena, "broken_cause.sh", dir, "printf '%s' '{\"\\u001b\":1}'");
+    const broken_stderr = try world.script(arena, "broken_stderr.sh", dir, "printf '\\377\\376' >&2; exit 2");
+    const ctx_esc = try world.script(arena, "ctx_esc.sh", dir, "printf '%s' '{\"additional_context\":\"c\\u001b[31mRED\"}'");
+    const stop_esc = try world.script(arena, "stop_esc.sh", dir, "printf '%s' '{\"decision\":\"continue\",\"reason\":\"s\\u001b[31m\"}'");
+    const normal_ctx = try world.script(arena, "normal_ctx.sh", dir, "printf '%s' '{\"additional_context\":\"ok\\t tab\\n 日本語 🧑‍💻\"}'");
+    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"deny-esc\",\"tool\":\"shell\",\"command\":\"{s}\"}},{{\"id\":\"broken-stderr\",\"tool\":\"stderr\",\"command\":\"{s}\"}},{{\"id\":\"broken-cause\",\"tool\":\"cause\",\"command\":\"{s}\"}}]," ++
+        "\"SessionStart\":[{{\"id\":\"ctx-esc\",\"command\":\"{s}\"}}],\"Stop\":[{{\"id\":\"stop-esc\",\"command\":\"{s}\"}}],\"UserPromptSubmit\":[{{\"id\":\"normal-ctx\",\"command\":\"{s}\"}}]}}}}", .{ deny_esc, broken_stderr, broken_cause, ctx_esc, stop_esc, normal_ctx }));
+    var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+    defer hooks.deinit();
+    const scope = makeScope(&world, "safe");
+    _ = try hooks.check(arena, scope);
+    try approveAll(&hooks, &world, alloc);
+
+    const deny = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
+    const reason = switch (deny.deny orelse return error.TestUnexpectedResult) {
+        .denied => |value| value.reason,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("\\x1b[31mRED\\x1b[0m", reason);
+
+    const bad = try hooks.run(arena, .pre_tool_use, prePayload("stderr", "{}"), scope, .none);
+    const stderr_line = switch (bad.deny orelse return error.TestUnexpectedResult) {
+        .broken => |value| switch (value.cause) {
+            .exit_code => |exit| exit.stderr_first_line,
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("\\xff\\xfe", stderr_line);
+
+    const unknown = try hooks.run(arena, .pre_tool_use, prePayload("cause", "{}"), scope, .none);
+    const unknown_key = switch (unknown.deny orelse return error.TestUnexpectedResult) {
+        .broken => |value| switch (value.cause) {
+            .unknown_key => |key| key,
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("\\x1b", unknown_key);
+
+    const session = try hooks.run(arena, .session_start, {}, scope, .none);
+    try std.testing.expectEqualStrings("c\\x1b[31mRED", session.context.?);
+    const stop = try hooks.run(arena, .stop, .{ .continuation_active = false }, scope, .none);
+    try std.testing.expectEqualStrings("s\\x1b[31m", stop.continue_reason.?);
+    const normal = try hooks.run(arena, .user_prompt_submit, .{ .prompt = "hi" }, scope, .none);
+    try std.testing.expectEqualStrings("ok\t tab\n 日本語 🧑‍💻", normal.context.?);
+}
+
+test "link and trailing slash use the same project trust and link retarget reloads" {
+    const alloc = std.testing.allocator;
+    var world = try TestWorld.init(alloc);
+    defer world.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const marker = try std.Io.Dir.path.join(arena, &.{ world.root, "ran" });
+    const stdin_file = try std.Io.Dir.path.join(arena, &.{ world.root, "stdin.json" });
+    const script = try world.script(arena, "guard.sh", try std.Io.Dir.path.join(arena, &.{ world.workspace, ".fx" }), try std.fmt.allocPrint(arena, "cat > '{s}'; printf ran > '{s}'; printf '%s' '{{\"decision\":\"allow\"}}'", .{ stdin_file, marker }));
+    try world.writeProject(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    var setup = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+    _ = try setup.check(arena, makeScope(&world, "setup"));
+    try approveAll(&setup, &world, alloc);
+    setup.deinit();
+
+    const slash = try std.fmt.allocPrint(arena, "{s}/", .{world.workspace});
+    const link = try std.Io.Dir.path.join(arena, &.{ world.root, "ws-link" });
+    var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+    defer hooks.deinit();
+    var run_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer run_arena_state.deinit();
+    const run_arena = run_arena_state.allocator();
+    for ([_][]const u8{ slash, link }) |cwd| {
+        if (std.mem.eql(u8, cwd, link)) {
+            try std.Io.Dir.cwd().symLink(io_mod.getIo(), world.workspace, link, .{ .is_directory = true });
+        }
+        if (std.Io.Dir.cwd().access(io_mod.getIo(), marker, .{})) |_| try std.Io.Dir.cwd().deleteFile(io_mod.getIo(), marker) else |_| {}
+        const out = try hooks.run(run_arena, .pre_tool_use, prePayload("shell", "{}"), .{ .session_id = "s1", .cwd = cwd, .agent = "s1" }, .none);
+        try std.testing.expect(out.allow);
+        try std.Io.Dir.cwd().access(io_mod.getIo(), marker, .{});
+        const input = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), stdin_file, run_arena, .limited(1 << 20));
+        const root = (try std.json.parseFromSliceLeaky(std.json.Value, run_arena, input, .{})).object;
+        try std.testing.expectEqualStrings(cwd, root.get("cwd").?.string);
+    }
+
+    const other = try std.Io.Dir.path.join(arena, &.{ world.root, "workspace2" });
+    const other_fx = try std.Io.Dir.path.join(arena, &.{ other, ".fx" });
+    try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), other_fx);
+    try writeFile(try std.Io.Dir.path.join(arena, &.{ other, ".fx", "hooks.json" }), "{not json", 0o600);
+    const trust_file = try folder_trust.path(arena, world.home);
+    var store = try folder_trust.load(alloc, trust_file);
+    defer store.deinit(alloc);
+    _ = try store.trustFolder(alloc, other);
+    try folder_trust.save(alloc, trust_file, &store);
+    plan_retarget: {
+        try std.Io.Dir.cwd().deleteFile(io_mod.getIo(), link);
+        try std.Io.Dir.cwd().symLink(io_mod.getIo(), other, link, .{ .is_directory = true });
+        const checked = try hooks.check(arena, .{ .session_id = "s2", .cwd = link, .agent = "s2" });
+        try std.testing.expect(checked.stop != null);
+        break :plan_retarget;
+    }
+
+    const missing = try std.Io.Dir.path.join(arena, &.{ world.root, "does-not-exist", "folder/" });
+    const missing_check = try hooks.check(arena, .{ .session_id = "s3", .cwd = missing, .agent = "s3" });
+    try std.testing.expect(missing_check.stop == null);
+    const missing_snap = hooks.activeSnapshot(missing) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(missing, missing_snap.workspace_root);
+}
+
+test "tool input masks secrets in keys and falls back on a masked key collision" {
+    const alloc = std.testing.allocator;
+    var world = try TestWorld.init(alloc);
+    defer world.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const capture_file = try std.Io.Dir.path.join(arena, &.{ world.root, "stdin.json" });
+    const script = try world.script(arena, "capture.sh", try ownDir(arena, &world), try std.fmt.allocPrint(arena, "cat > '{s}'", .{capture_file}));
+    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"cap\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+    defer hooks.deinit();
+    const scope = makeScope(&world, "mask");
+    _ = try hooks.check(arena, scope);
+    try approveAll(&hooks, &world, alloc);
+    const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const key_input = try std.fmt.allocPrint(arena, "{{\"{s}\":\"value\",\"nested\":{{\"API_KEY\":\"{s}\"}},\"command\":\"{s}\"}}", .{ secret, secret, secret });
+    _ = try hooks.run(arena, .pre_tool_use, prePayload("shell", key_input), scope, .none);
+    var input = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), capture_file, arena, .limited(1 << 20));
+    var root = (try std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{})).object;
+    try std.testing.expectEqualStrings(scope.cwd, root.get("cwd").?.string);
+    try std.testing.expectEqualStrings(scope.session_id, root.get("session_id").?.string);
+    const tool_input = root.get("tool_input").?.object;
+    try std.testing.expect(tool_input.get(secret) == null);
+    try std.testing.expect(tool_input.get("[redacted]") != null);
+    const nested = tool_input.get("nested").?.object;
+    try std.testing.expectEqualStrings("[redacted]", nested.get("API_KEY").?.string);
+    try std.testing.expectEqualStrings("[redacted]", tool_input.get("command").?.string);
+
+    const token_a = "sk-proj-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const token_b = "sk-proj-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const collision = try std.fmt.allocPrint(arena, "{{\"{s}\":\"1\",\"{s}\":\"2\"}}", .{ token_a, token_b });
+    _ = try hooks.run(arena, .pre_tool_use, prePayload("shell", collision), scope, .none);
+    input = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), capture_file, arena, .limited(1 << 20));
+    root = (try std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{})).object;
+    const masked_input = switch (root.get("tool_input") orelse return error.TestUnexpectedResult) {
+        .string => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.find(u8, masked_input, token_a) == null);
+    try std.testing.expect(std.mem.find(u8, masked_input, token_b) == null);
+    try std.testing.expect(std.mem.find(u8, masked_input, "[redacted]") != null);
+}
+
+test "hook environment removes fx identity variables and sets AI_AGENT and PATH" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("AI_AGENT", "outer");
+    try env.put("FX_SOCKET", "/tmp/outer-socket");
+    try env.put("FX_TOKEN", "outer-token");
+    try env.put("FX_MCP_CALL_SOCKET", "/tmp/outer-mcp-socket");
+    try env.put("FX_MCP_CALL_TOKEN", "outer-mcp-token");
+    const previous = io_mod.environMap();
+    io_mod.setEnvironMap(&env);
+    defer if (previous) |saved| io_mod.setEnvironMap(saved) else io_mod.resetEnvironForTest();
+
+    var built = try buildEnvironment(arena);
+    defer built.deinit();
+    try std.testing.expect(built.get("FX_SOCKET") == null);
+    try std.testing.expect(built.get("FX_TOKEN") == null);
+    try std.testing.expect(built.get("FX_MCP_CALL_SOCKET") == null);
+    try std.testing.expect(built.get("FX_MCP_CALL_TOKEN") == null);
+    try std.testing.expectEqualStrings("fx", built.get("AI_AGENT").?);
+    try std.testing.expectEqualStrings("/usr/bin:/bin", built.get("PATH").?);
+}
+
+test "B01 broken hook message keeps both lines" {
+    const alloc = std.testing.allocator;
+    var world = try TestWorld.init(alloc);
+    defer world.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const broken = try world.script(arena, "broken.sh", try ownDir(arena, &world), "exit 1");
+    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{broken}));
+    var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+    defer hooks.deinit();
+    const scope = makeScope(&world, "b01");
+    _ = try hooks.check(arena, scope);
+    try approveAll(&hooks, &world, alloc);
+    const outcome = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
+    try std.testing.expect(outcome.deny != null);
+    try std.testing.expectEqual(@as(usize, 1), outcome.messages.len);
+    try std.testing.expectEqualStrings(
+        "Hook no-rm broke, so fx blocked shell: it exited with code 1.\nTo continue without it, run: fx hook disable no-rm",
+        outcome.messages[0],
+    );
 }
 
 test "S08 no hook fits: match -, act ask, no result" {
