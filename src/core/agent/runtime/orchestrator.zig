@@ -6313,7 +6313,8 @@ fn activeRootForSelection(
 
 /// Single-door deferral exemption check for scoped-rules gating. Always takes
 /// the unwrapped subject (`toolbox_subjects[i] orelse call`). Dynamic calls
-/// remain fail-closed when unseen rules apply (RULES.md S2).
+/// are not exempted here; `candidateHasApplicableContextDelta` returns `true`
+/// for them whenever their applicable targets introduce unseen rules (RULES S2).
 fn callExemptFromContextDeferral(
     registry: tool_dispatch.Registry,
     subject: ToolCall,
@@ -6335,8 +6336,8 @@ fn candidateHasApplicableContextDelta(
     read_check: *InstructionReadCheck,
 ) !bool {
     switch (candidate.kind) {
-        .advertised_dynamic, .deferred_dynamic, .legacy_target_resolution => return true,
-        .registered => if (candidate.applicable_targets.len == 0) return false,
+        .legacy_target_resolution => return true,
+        .registered, .advertised_dynamic, .deferred_dynamic => if (candidate.applicable_targets.len == 0) return false,
     }
 
     var selected = try context_registry.selectDefaultApplicableContext(arena, .{
@@ -6353,6 +6354,87 @@ fn candidateHasApplicableContextDelta(
     });
     defer selected.deinit(arena);
     return selected.hasUnseenRules();
+}
+
+test "scoped rules gate: callExemptFromContextDeferral and candidateHasApplicableContextDelta seeded properties" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const Stub = struct {
+        threadlocal var s: struct { calls: usize = 0, out: u2 = 0, tgts: []const context_contract.ApplicableTarget = &.{}, del: []const []const u8 = &.{}, ep: []const []const u8 = &.{}, bad: bool = false } = .{};
+        fn eq(a: []const []const u8, b: []const []const u8) bool {
+            if (a.len != b.len) return false;
+            for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+            return true;
+        }
+        fn select(a: Allocator, inp: context_contract.LaterContextInput) context_contract.ProviderError!context_contract.ProviderContext {
+            s.calls += 1;
+            if (inp.targets.len != s.tgts.len or !eq(inp.delivered_sources, s.del) or !eq(inp.evaluated_endpoints, s.ep)) s.bad = true else for (inp.targets, s.tgts) |g, w| if (g.kind != w.kind or !std.mem.eql(u8, g.path, w.path)) {
+                s.bad = true;
+            };
+            return switch (s.out) {
+                0 => .{},
+                1 => .{ .content = try a.dupe(u8, "R"), .reused_only = true },
+                2 => .{ .content = try a.dupe(u8, "R"), .reused_only = false },
+                3 => error.OutOfMemory,
+            };
+        }
+    };
+    defer Stub.s = .{};
+    var provider = context_contract.empty_provider;
+    provider.select_applicable_project_context_fn = Stub.select;
+    const registry: context_contract.Registry = .{ .default_provider = provider };
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var deps = fake.deps();
+    deps.instruction_read_allowed = null;
+    var fixture = support.PromptFixture{};
+    const config = fixture.config();
+    const grants: std.ArrayList(types.PermissionGrant) = .empty;
+    var instructions: runtime_user_hooks.InstructionFilterState = .{};
+    var read_check: InstructionReadCheck = .{ .deps = &deps, .workspace_root = config.workspace_root, .captured_permission_mode = .auto, .local_grants = &grants };
+    const kinds = [_]tool_preparation.CandidateKind{ .registered, .advertised_dynamic, .deferred_dynamic, .legacy_target_resolution };
+    const subjects = [_][]const u8{ "read_file", "write_file", "shell", "mcp_fixture_echo" };
+    const pool = [_]context_contract.ApplicableTarget{ .{ .path = "self/a.txt", .kind = .file }, .{ .path = "self/sub", .kind = .directory }, .{ .path = "sibling/c.txt", .kind = .file }, .{ .path = "sibling/dir", .kind = .directory } };
+    var prng = std.Random.DefaultPrng.init(0x5eed7418);
+    const rng = prng.random();
+    var cov: [15]usize = @splat(0); // 0..3 kind, 4..6 len(0/1/2+), 7..10 outcome, 11 self, 12 sib, 13 ro_ok, 14 ro_dyn
+    for (0..512) |iter| {
+        const ki = rng.uintLessThan(usize, kinds.len);
+        const kind = kinds[ki];
+        cov[ki] += 1;
+        const len = rng.intRangeAtMost(usize, 0, 4);
+        cov[@as(usize, 4) + @min(len, @as(usize, 2))] += 1;
+        var buf: [4]context_contract.ApplicableTarget = undefined;
+        var has_self = false;
+        for (0..len) |i| {
+            buf[i] = pool[rng.uintLessThan(usize, pool.len)];
+            has_self = has_self or std.mem.startsWith(u8, buf[i].path, "self/");
+        }
+        if (len > 0) cov[if (has_self) 11 else 12] += 1;
+        const cand: tool_preparation.Candidate = .{ .kind = kind, .applicable_targets = buf[0..len] };
+        const sname = if (iter % 2 == 0) "read_file" else subjects[rng.uintLessThan(usize, subjects.len)];
+        const subj: ToolCall = .{ .id = "c", .name = sname, .arguments_json = "{}" };
+        const is_dyn = kind == .advertised_dynamic or kind == .deferred_dynamic;
+        try std.testing.expectEqual(!is_dyn and std.mem.eql(u8, sname, "read_file"), callExemptFromContextDeferral(deps.tool_registry, subj, cand));
+        if (std.mem.eql(u8, sname, "read_file")) cov[if (is_dyn) 14 else 13] += 1;
+        var delivery: context_contract.DeliveryState = .{};
+        defer delivery.deinit(alloc);
+        for (0..rng.intRangeAtMost(usize, 0, 2)) |i| try delivery.delivered_sources.append(alloc, try alloc.dupe(u8, if (i == 0) "a/AGENTS.md" else "b/AGENTS.md"));
+        for (0..rng.intRangeAtMost(usize, 0, 2)) |i| try delivery.evaluated_endpoints.append(alloc, try alloc.dupe(u8, if (i == 0) "a" else "b"));
+        Stub.s = .{ .out = rng.int(u2), .tgts = buf[0..len], .del = delivery.delivered_sources.items, .ep = delivery.evaluated_endpoints.items };
+        const res = candidateHasApplicableContextDelta(alloc, registry, config, &delivery, null, &.{}, cand, &instructions, &read_check);
+        try std.testing.expect(!Stub.s.bad);
+        if (kind == .legacy_target_resolution) {
+            try std.testing.expect(Stub.s.calls == 0 and try res);
+        } else if (len == 0) {
+            try std.testing.expect(Stub.s.calls == 0 and !try res);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), Stub.s.calls);
+            cov[@as(usize, 7) + Stub.s.out] += 1;
+            if (Stub.s.out == 3) try std.testing.expectError(error.OutOfMemory, res) else try std.testing.expectEqual(Stub.s.out == 2, try res);
+        }
+    }
+    for (cov) |h| try std.testing.expect(h > 0);
 }
 
 fn appendNotExecutedToolResult(

@@ -28762,4 +28762,150 @@ describe("scoped rules execution gate", () => {
       expect(opCounts[kind]).toBeGreaterThan(0);
     }
   }, 40_000);
+
+  const toolResultIds = (body: string): string[] => (gatewayRequest(body).prompt.flatMap((m) => (Array.isArray(m.content) ? m.content : [])) as Array<Record<string, unknown>>).filter((p) => p.type === "tool-result").map((p) => String(p.toolCallId));
+  const mcpCallLines = (p: string): string[] => (existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : []);
+  const expectScopedBatch = (outs: string[], distinct: ReadonlyArray<readonly [string, string]>, rootDup: readonly string[], label: string, failures: string[]): void => {
+    const last = outs[outs.length - 1]!;
+    if (outs.slice(0, -1).some((o) => occurrenceCount(o, "<scoped-rules") !== 0)) failures.push(`${label} early scoped`);
+    for (const [d, body] of distinct) if (!last.includes(`<scoped-rules from="${d}/AGENTS.md" scope="${d}">`) || !last.includes(body)) failures.push(`${label} tag ${d}`);
+    for (const d of rootDup) if (!last.includes(`<scoped-rules from="${d}/AGENTS.md" scope="${d}" same-as="AGENTS.md">`)) failures.push(`${label} dup ${d}`);
+    if (occurrenceCount(last, "<scoped-rules") !== distinct.length + rootDup.length) failures.push(`${label} scoped cnt`);
+  };
+  const expectTraceResult = (trace: string, id: string, name: string, kind: string, extra?: RegExp): void => {
+    const lines = trace.split("\n").filter((l) => l.includes("event=execution_result") && new RegExp(`(?:^| )call_id=${id}(?: |$)`).test(l));
+    expect(lines, `call_id=${id}`).toHaveLength(1);
+    expect(lines[0]).toMatch(new RegExp(`(?:^| )name=${name}(?: |$)`)); expect(lines[0]).toMatch(new RegExp(`(?:^| )result_kind=${kind}(?: |$)`));
+    if (extra) expect(lines[0]).toMatch(extra);
+  };
+  const withMcpGate = async (label: string, dirs: ReadonlyArray<readonly [string, string, string]>, fn: (ctx: { root: FixtureRoot; tracePath: string; mcp: ReturnType<typeof writeMcpFixture>; run: (gw: GatewayFixture, prompt: string) => ReturnType<typeof runFx> }) => Promise<void>): Promise<void> => {
+    const root = createFixtureRoot(label), tracePath = join(root.root, "trace.log"), mcp = writeMcpFixture(root), gws: GatewayFixture[] = [];
+    for (const [d, rule, body] of dirs) { mkdirSync(join(root.workspace, d), { recursive: true }); writeFileSync(join(root.workspace, d, "AGENTS.md"), rule); writeFileSync(join(root.workspace, d, "a.txt"), body); }
+    const run = (gw: GatewayFixture, prompt: string) => { gws.push(gw); return runFx(["ask", "--json", "--auto", "--no-save", prompt], { cwd: root.workspace, env: gateEnv(root, gw, tracePath), timeoutMs: 30_000 }); };
+    let primaryErr = false;
+    try { await fn({ root, tracePath, mcp, run }); } catch (e) { primaryErr = true; throw e; } finally {
+      for (const gw of gws) gw.stop();
+      try { if (existsSync(mcp.pidPath)) { const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10); try { await waitForProcessExit(pid); } catch (e) { if (isSingleOtherProcess(pid)) try { process.kill(pid, "SIGKILL"); } catch {} if (!primaryErr) throw e; } } } finally { rmSync(root.root, { recursive: true, force: true }); }
+    }
+  };
+
+  test("parallel targetless MCP runs alongside scoped read while write, shell, and denied MCP stay gated", async () => {
+    await withMcpGate("sr-mcp-par", [["sub", "SUB_MCP_RULE\n", "sub-a\n"], ["sub2", "SUB2_MCP_RULE\n", "sub2-a\n"]], async ({ root, tracePath, mcp, run }) => {
+      const f: string[] = [];
+      const gw = startGateGateway((body, step) => {
+        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/a.txt" } }, { id: "w0", name: "write_file", input: { path: "sub/b.txt", content: "no\n" } }, { id: "s0", name: "shell", input: { action: "run", cwd: "sub", command: "pwd" } }, { id: "m0", name: "toolbox", input: { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: "ok" } } }]);
+        if (step === 1) {
+          const outs = ["r0", "w0", "s0", "m0"].map((id) => toolResultOutput(body, id));
+          const [r0, w0, s0, m0] = outs as [string, string, string, string];
+          if (toolResultIds(body).join(",") !== "r0,w0,s0,m0") f.push(`s0 ids=${toolResultIds(body).join(",")}`);
+          if (!r0.includes("sub-a") || r0.includes(DEFERRED_NOTICE)) f.push("r0 bad");
+          if (!w0.includes(DEFERRED_NOTICE) || existsSync(join(root.workspace, "sub/b.txt")) || !s0.includes(DEFERRED_NOTICE)) f.push("w0/s0 bad");
+          if (!m0.includes("unexpected MCP call") || m0.includes(DEFERRED_NOTICE)) f.push(`m0 deferred=${m0.includes(DEFERRED_NOTICE)}`);
+          if (mcpCallLines(mcp.callLogPath).length !== 1 || !mcpCallLines(mcp.callLogPath)[0]!.includes('"ok"')) f.push(`s0 mcp=${mcpCallLines(mcp.callLogPath).length}`);
+          expectScopedBatch(outs, [["sub", "SUB_MCP_RULE"]], [], "s0", f);
+          return toolBatch([{ id: "r1", name: "read_file", input: { path: "sub2/a.txt" } }, { id: "d1", name: DYNAMIC_MCP_TOOL_NAME, input: { text: "direct" } }]);
+        }
+        const outs = ["r1", "d1"].map((id) => toolResultOutput(body, id));
+        if (toolResultIds(body).slice(-2).join(",") !== "r1,d1") f.push("s1 ids");
+        if (!outs[0]!.includes("sub2-a") || outs[0]!.includes(DEFERRED_NOTICE)) f.push("r1 bad");
+        if (outs[1]!.includes(DEFERRED_NOTICE) || !outs[1]!.includes("is not one of the tools in this request") || mcpCallLines(mcp.callLogPath).length !== 1) f.push(`d1 deferred=${outs[1]!.includes(DEFERRED_NOTICE)} mcp=${mcpCallLines(mcp.callLogPath).length}`);
+        expectScopedBatch(outs, [["sub2", "SUB2_MCP_RULE"]], [], "s1", f);
+        return fakeGatewayFinalText("done");
+      });
+      const res = await run(gw, "Run parallel MCP gate check.");
+      expect(res.code, `trace=${tracePath}\n${res.stderr}`).toBe(0); expect(f).toEqual([]);
+      const tr = readFileSync(tracePath, "utf8");
+      for (const [id, name, kind] of [["r0", "read_file", "model_output"], ["w0", "write_file", "context_deferred"], ["s0", "shell", "context_deferred"], ["m0", DYNAMIC_MCP_TOOL_NAME, "model_output"], ["r1", "read_file", "model_output"], ["d1", DYNAMIC_MCP_TOOL_NAME, "error"]] as const) expectTraceResult(tr, id, name, kind);
+    });
+    await withMcpGate("sr-mcp-deny", [["sub", "SUB_MCP_DENY_RULE\n", "deny-a\n"]], async ({ tracePath, mcp, run }) => {
+      const f: string[] = [];
+      let step = 0;
+      const gw = startDynamicFakeGateway((body) => {
+        if (step++ === 0) return toolBatch([{ id: "cr0", name: "read_file", input: { path: "sub/a.txt" } }, { id: "cm0", name: "toolbox", input: { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: "blocked" } } }]);
+        const outs = ["cr0", "cm0"].map((id) => toolResultOutput(body, id));
+        if (!outs[0]!.includes("deny-a") || outs[0]!.includes(DEFERRED_NOTICE)) f.push("cr0 bad");
+        if (!outs[1]!.includes("tool_review_held") || !outs[1]!.includes("review_caution") || outs[1]!.includes(DEFERRED_NOTICE)) f.push("cm0 bad");
+        if (existsSync(mcp.callLogPath)) f.push("cm0 executed");
+        expectScopedBatch(outs, [["sub", "SUB_MCP_DENY_RULE"]], [], "caution", f);
+        return fakeGatewayFinalText("done");
+      }, { classifierDecision: "caution", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const res = await run(gw, "Run caution MCP check.");
+      expect(res.code, `trace=${tracePath}\n${res.stderr}`).toBe(0); expect(f).toEqual([]);
+      expect(gw.classifierRequests).toHaveLength(1); expect(gw.classifierRequests[0]!.body).toContain(DYNAMIC_MCP_TOOL_NAME);
+      const tr = readFileSync(tracePath, "utf8");
+      expect(tr.split("\n").filter((l) => l.includes("event=auto_review_result") && l.includes(`tool_name=${DYNAMIC_MCP_TOOL_NAME}`) && l.includes("decision=caution") && /(?:^| )call_id=cm0(?: |$)/.test(l))).toHaveLength(1);
+      expectTraceResult(tr, "cr0", "read_file", "model_output");
+      expectTraceResult(tr, "cm0", DYNAMIC_MCP_TOOL_NAME, "permission_denied", /(?:^| )reason=review_caution(?: |$)/);
+    });
+  }, 45_000);
+
+  test("seeded outside parallel-batch fuzz verifies targetless MCP and scoped-rules invariants (seed 0x5eed7419)", async () => {
+    let st = 0x5eed7419 >>> 0;
+    const nextU32 = (): number => { st = (st + 0x6d2b79f5) >>> 0; let t = Math.imul(st ^ (st >>> 15), 1 | st); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return (t ^ (t >>> 14)) >>> 0; };
+    const DIRS = ["a", "b", "c"] as const, OPS = ["read", "write", "shell", "mcp"] as const;
+    type Item = { id: string; op: (typeof OPS)[number]; dir: string; call: ToolCallSpec; traceName: string; okKind: string; expectedDeferred: boolean; writeRel?: string };
+    const cov = { mcpWithUnseenDistinct: 0, mcpWithReadOnlyUnseen: 0, mcpBeforeDeferred: 0, mcpAfterDeferred: 0, mcpIdx0WithUnseen: 0, mcpLastWithScopedRules: 0, doubleWriteSameUnseen: 0, readBeforeDefSameDir: 0, deferredNonMcp: 0 }, failures: string[] = [];
+    for (let trial = 0; trial < 16; trial++) {
+      await withMcpGate(`sr-pfuzz-${trial}`, [], async ({ root, tracePath, mcp, run }) => {
+        writeFileSync(join(root.workspace, "AGENTS.md"), "ROOT_FUZZ2_RULE\n");
+        const rKind = new Map<string, "none" | "root_dup" | "distinct">();
+        for (const d of DIRS) {
+          mkdirSync(join(root.workspace, d), { recursive: true });
+          const k = (["none", "root_dup", "distinct"] as const)[nextU32() % 3]!;
+          rKind.set(d, k); writeFileSync(join(root.workspace, d, "read.txt"), `r-${trial}-${d}\n`);
+          if (k !== "none") writeFileSync(join(root.workspace, d, "AGENTS.md"), k === "root_dup" ? "ROOT_FUZZ2_RULE\n" : `F2_${trial}_${d}\n`);
+        }
+        const delivered = new Set<string>(), steps = 2 + (nextU32() % 2), allItems: Item[] = [];
+        let prev: { items: Item[]; unseenDistinct: string[]; unseenRootDup: string[] } | null = null, seq = 0, totalMcp = 0;
+        const gw = startGateGateway((body, step) => {
+          if (prev) {
+            const outs = prev.items.map((x) => toolResultOutput(body, x.id));
+            if (toolResultIds(body).slice(-prev.items.length).join(",") !== prev.items.map((x) => x.id).join(",")) failures.push(`t${trial}s${step} ids`);
+            prev.items.forEach((it, idx) => {
+              const out = outs[idx]!;
+              if (out.includes(DEFERRED_NOTICE) !== it.expectedDeferred) failures.push(`t${trial} ${it.id} def=${out.includes(DEFERRED_NOTICE)} want=${it.expectedDeferred}`);
+              if (it.expectedDeferred && it.writeRel && existsSync(join(root.workspace, it.writeRel))) failures.push(`t${trial} ${it.id} wrote`);
+              if (it.op === "mcp" && !out.includes("unexpected MCP call")) failures.push(`t${trial} ${it.id} mcp out`);
+            });
+            expectScopedBatch(outs, prev.unseenDistinct.map((d) => [d, `F2_${trial}_${d}`]), prev.unseenRootDup, `t${trial}s${step}`, failures);
+            prev = null;
+          }
+          if (step >= steps) return fakeGatewayFinalText("done");
+          const raw = Array.from({ length: 2 + (nextU32() % 3) }, () => ({ op: OPS[nextU32() % 4]!, dir: DIRS[nextU32() % 3]! }));
+          const unseenDistinctSet = new Set<string>(), unseenRootDupSet = new Set<string>(), wCnt = new Map<string, number>();
+          const items: Item[] = raw.map(({ op, dir }) => {
+            const id = `t${trial}_${seq++}_${op[0]}`, rk = rKind.get(dir)!;
+            if (op !== "mcp" && rk !== "none" && !delivered.has(dir)) (rk === "distinct" ? unseenDistinctSet : unseenRootDupSet).add(dir);
+            const expectedDeferred = (op === "write" || op === "shell") && rk === "distinct" && !delivered.has(dir);
+            if (expectedDeferred) { cov.deferredNonMcp += 1; if (op === "write") wCnt.set(dir, (wCnt.get(dir) ?? 0) + 1); }
+            if (op === "read") return { id, op, dir, call: { id, name: "read_file", input: { path: `${dir}/read.txt` } }, traceName: "read_file", okKind: "model_output", expectedDeferred };
+            if (op === "write") { const writeRel = `${dir}/w-${id}.txt`; return { id, op, dir, writeRel, call: { id, name: "write_file", input: { path: writeRel, content: `${id}\n` } }, traceName: "write_file", okKind: "committed_file", expectedDeferred }; }
+            if (op === "shell") return { id, op, dir, call: { id, name: "shell", input: { action: "run", cwd: dir, command: "pwd" } }, traceName: "shell", okKind: "model_output", expectedDeferred };
+            totalMcp += 1;
+            return { id, op, dir, call: { id, name: "toolbox", input: { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: id } } }, traceName: DYNAMIC_MCP_TOOL_NAME, okKind: "model_output", expectedDeferred: false };
+          });
+          const unseenDistinct = [...unseenDistinctSet], unseenRootDup = [...unseenRootDupSet], hasMcp = items.some((x) => x.op === "mcp"), pair = (p: (a: Item, b: Item) => boolean) => items.some((a, i) => items.slice(i + 1).some((b) => p(a, b)));
+          if (hasMcp && unseenDistinct.length > 0) cov.mcpWithUnseenDistinct += 1;
+          if (hasMcp && items.some((x) => x.op === "read" && unseenDistinctSet.has(x.dir))) cov.mcpWithReadOnlyUnseen += 1;
+          if (items[0]!.op === "mcp" && unseenDistinct.length > 0) cov.mcpIdx0WithUnseen += 1;
+          if (items[items.length - 1]!.op === "mcp" && unseenDistinct.length > 0) cov.mcpLastWithScopedRules += 1;
+          if ([...wCnt.values()].some((c) => c >= 2)) cov.doubleWriteSameUnseen += 1;
+          if (pair((a, b) => a.op === "mcp" && b.expectedDeferred)) cov.mcpBeforeDeferred += 1;
+          if (pair((a, b) => a.expectedDeferred && b.op === "mcp")) cov.mcpAfterDeferred += 1;
+          if (pair((a, b) => a.op === "read" && b.expectedDeferred && a.dir === b.dir)) cov.readBeforeDefSameDir += 1;
+          for (const d of [...unseenDistinct, ...unseenRootDup]) delivered.add(d);
+          allItems.push(...items); prev = { items, unseenDistinct, unseenRootDup };
+          return toolBatch(items.map((x) => x.call));
+        });
+        const res = await run(gw, `Seeded parallel fuzz ${trial}.`);
+        expect(res.code, `trial=${trial} trace=${tracePath}\n${res.stderr}`).toBe(0);
+        expect(prev, `trial=${trial}`).toBeNull();
+        expect(failures, `trial=${trial} trace=${tracePath}`).toEqual([]);
+        if (totalMcp === 0) expect(existsSync(mcp.callLogPath)).toBe(false); else expect(mcpCallLines(mcp.callLogPath)).toHaveLength(totalMcp);
+        const trace = readFileSync(tracePath, "utf8");
+        for (const it of allItems) expectTraceResult(trace, it.id, it.traceName, it.expectedDeferred ? "context_deferred" : it.okKind);
+      });
+    }
+    expect([cov.mcpWithUnseenDistinct >= 2, cov.mcpWithReadOnlyUnseen >= 1, cov.mcpBeforeDeferred >= 1, cov.mcpAfterDeferred >= 1, cov.mcpIdx0WithUnseen >= 1, cov.mcpLastWithScopedRules >= 1, cov.doubleWriteSameUnseen >= 1, cov.readBeforeDefSameDir >= 1, cov.deferredNonMcp >= 2], JSON.stringify(cov)).toEqual([true, true, true, true, true, true, true, true, true]);
+  }, 120_000);
 });
