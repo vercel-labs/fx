@@ -1833,7 +1833,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             const session_rt = app_session_runtime.Runtime(App);
             defer session_rt.finishDeferredSessionInputReplay(app, agents.screenAgentOf(app));
-            const defer_enter = byte == '\r' and !app.input_runtime.paste.active() and !command_specs.matchesSlashExact(app.slashRegistry(), std.mem.trim(u8, app.input_runtime.edit_state.input.items, " \t\r\n"), .quit);
+            const defer_enter = byte == '\r' and !app.input_runtime.paste.active();
             if (session_rt.isWaitingOnWorker(agents.screenAgentOf(app)) and !defer_enter and (byte == ctrl_c_byte or byte == 0x1b or app.terminal_input_runtime.hasPendingTerminalAction() or !app.terminal_input_runtime.hasDeferredSessionInput())) {
                 try handleTerminalByteWithLimitsAt(app, byte, arrival_ms, input_limits, max_prompt_history);
                 return;

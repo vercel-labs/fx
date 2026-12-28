@@ -13971,10 +13971,16 @@ test "b9a: draft, cursor, and Enter survive settle to new chat and stay unsent o
     try std.testing.expect(agent.submission.pending == null);
     try std.testing.expectEqual(@as(usize, 0), agent.worker.queuedPromptCount());
 
-    // (c) /quit + Enter exits immediately while waiting on the worker.
+    // (c) /quit + Enter in a burst behind /new waits until /new settles (so switch steering is recorded), then exits; Ctrl+C still exits immediately.
     try app.input_runtime.edit_state.setText(alloc, "");
     try app.newSession(agent);
     for ("/quit\r") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(!app.should_exit);
+    try std.testing.expect(agent.session_persistence.pending_live_session_policy != null);
+    agent.worker.worker_processing = false;
+    try session_rt.settlePendingLiveSessionTransition(&app, agent);
+    try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
+    _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
     try std.testing.expect(app.should_exit);
 }
 
