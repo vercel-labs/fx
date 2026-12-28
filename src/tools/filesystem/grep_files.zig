@@ -353,7 +353,8 @@ fn searchFailure(
     if (tool_result_errors.isFilesystemAccessDenied(err)) {
         return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", absolute_root, err) };
     }
-    return .{ .failure = (try tool_dispatch.failureWithScalar(ctx, "Unable to {s}: {f} ({s})", .{ action, model_context_encoding.scalar(absolute_root), @errorName(err) })).failure };
+    const hint = if (io_mod.dataless_policy.pathFailedOnCloudStorage(absolute_root)) ". It" ++ io_mod.dataless_policy.lookup_hint else "";
+    return .{ .failure = (try tool_dispatch.failureWithScalar(ctx, "Unable to {s}: {f} ({s}){s}", .{ action, model_context_encoding.scalar(absolute_root), @errorName(err), hint })).failure };
 }
 
 fn statRoot(absolute_root: []const u8) anyerror!std.Io.File.Stat {

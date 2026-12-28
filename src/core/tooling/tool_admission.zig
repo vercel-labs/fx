@@ -5333,7 +5333,7 @@ fn isInvalidToolArgumentsError(err: anyerror) bool {
 const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
 /// Follows the cause of a failed path lookup on macOS, where a file that is only in cloud storage fails with an
 /// error that Zig does not name.
-const cloud_storage_hint = " may be in " ++ io_mod.dataless_policy.storage_words ++ " and not downloaded; if so, ask the person to download it.";
+const cloud_storage_hint = io_mod.dataless_policy.lookup_hint;
 
 test "a target failure text never names a null placeholder cwd as the path" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
