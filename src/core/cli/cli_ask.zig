@@ -2464,8 +2464,6 @@ fn takeStartupRead(scope: *AskExitScope, provider: model_provider.ProviderId, pr
 }
 
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
-    const policy = io_mod.dataless_policy.off();
-    defer policy.restore();
     var cfg = initial_cfg;
     var scope: AskExitScope = .{ .alloc = alloc };
     defer scope.release();

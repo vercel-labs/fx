@@ -89,6 +89,14 @@ pub fn pathFailedOnCloudStorage(path: []const u8) bool {
     return false;
 }
 
+/// Whether `path`, or a folder above it, is not downloaded. One stat that never
+/// waits, and no call outside macOS.
+pub fn pathIsOnlyInCloud(path: []const u8) bool {
+    const policy = off();
+    defer policy.restore();
+    return pathFailedOnCloudStorage(path);
+}
+
 test "dataless policy restores the saved thread value" {
     if (comptime !supported) return error.SkipZigTest;
     const original = c.getiopolicy_np(policy_type, scope_thread);

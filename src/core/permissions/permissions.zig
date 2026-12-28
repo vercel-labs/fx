@@ -188,21 +188,21 @@ pub fn permissionTargetForCall(
             break :blk if (path_arg.len == 0 or std.mem.eql(u8, path_arg, "."))
                 arena.dupe(u8, workspace_root)
             else
-                try resolveFileToolPath(arena, workspace_root, call.name, path_arg, .existing);
+                try resolveFileToolPath(arena, workspace_root, call, path_arg, .existing);
         },
         .path_create_parent => blk: {
             const path_arg = try tool_args.requiredStringArg(args, "path");
-            const target_path = try resolveFileToolPath(arena, workspace_root, call.name, path_arg, .create);
+            const target_path = try resolveFileToolPath(arena, workspace_root, call, path_arg, .create);
             break :blk std.Io.Dir.path.dirname(target_path) orelse target_path;
         },
         .path_existing_parent => blk: {
             const path_arg = try tool_args.requiredStringArg(args, "path");
-            const target_path = try resolveFileToolPath(arena, workspace_root, call.name, path_arg, .existing);
+            const target_path = try resolveFileToolPath(arena, workspace_root, call, path_arg, .existing);
             break :blk std.Io.Dir.path.dirname(target_path) orelse target_path;
         },
         .path_existing => blk: {
             const path_arg = try tool_args.requiredStringArg(args, "path");
-            break :blk try resolveFileToolPath(arena, workspace_root, call.name, path_arg, .existing);
+            break :blk try resolveFileToolPath(arena, workspace_root, call, path_arg, .existing);
         },
         .none => try arena.dupe(u8, call.name),
     };
@@ -265,6 +265,8 @@ pub fn permissionTargetsForCall(
         };
         defer request.deinit(scratch);
         if (request.paths()) |paths| {
+            const policy = io_mod.dataless_policy.off();
+            defer policy.restore();
             const targets = try scratch.alloc(ResolvedPermissionCallTarget, paths.len);
             for (paths, 0..) |path, index| {
                 const resolved = try pathing.resolveWorkspaceOrExternalPath(
@@ -324,12 +326,14 @@ pub fn missingPathTargetForCallInScope(
     scope: workspace_access.AccessScope,
     call: types.ToolCall,
 ) ![]const u8 {
+    const policy = modelPathPolicy(call);
+    defer policy.restore();
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const path_arg = try tool_args.requiredStringArg(args, "path");
     return resolveFileToolPath(
         arena,
         scope.primary_directory,
-        call.name,
+        call,
         path_arg,
         .create,
     ) catch |err| {
@@ -508,7 +512,7 @@ pub fn prepareFileMutationTargets(
     var primary_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var secondary_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var bounded_component_scratch: [file_mutation_contract.max_file_target_components]pathing.BoundedFileTargetComponent = undefined;
-    const bounded = pathing.resolveFileMutationTargetBounded(
+    const bounded = resolveModelMutationTarget(
         workspace_root,
         input.path(),
         mode,
@@ -737,6 +741,8 @@ fn walkFileTargetDirectories(
     mode: types.ResolveMode,
     traversal: []file_mutation_contract.TraversalDirectory,
 ) FileTargetEvaluationError!FileTargetWalkResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const zio = io_mod.getIo();
     var current_dir = std.Io.Dir.openDirAbsolute(
         zio,
@@ -1086,6 +1092,29 @@ fn fileTargetRuleDecision(
     return evaluatePathRulesetSet(rules, permissionNameForTool(tool_name), tool_name, pattern) orelse .none;
 }
 
+/// The call id of fx's own check before it reads an instruction file.
+pub const instruction_read_call_id = "fx-instruction-read";
+
+/// A path from the model never waits for a cloud download. fx's own read of an
+/// instruction file does, so that no instruction is left out.
+fn modelPathPolicy(call: types.ToolCall) io_mod.dataless_policy.Guard {
+    if (std.mem.eql(u8, call.id, instruction_read_call_id)) return .{};
+    return io_mod.dataless_policy.off();
+}
+
+fn resolveModelMutationTarget(
+    workspace_root: []const u8,
+    path: []const u8,
+    mode: types.ResolveMode,
+    primary: []u8,
+    secondary: []u8,
+    components: []pathing.BoundedFileTargetComponent,
+) FileTargetResolverError!pathing.BoundedFileTargetResolution {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
+    return pathing.resolveFileMutationTargetBounded(workspace_root, path, mode, primary, secondary, components);
+}
+
 fn workspaceRelativePermissionPath(workspace_root: []const u8, target_path: []const u8) []const u8 {
     if (std.mem.eql(u8, workspace_root, target_path)) return ".";
     if (std.mem.eql(u8, workspace_root, "/")) return target_path[1..];
@@ -1205,14 +1234,10 @@ fn ownedPermissionCallTargets(
     return .{ .items = items };
 }
 
-fn resolveFileToolPath(
-    arena: std.mem.Allocator,
-    workspace_root: []const u8,
-    tool_name: []const u8,
-    path_arg: []const u8,
-    mode: types.ResolveMode,
-) ![]const u8 {
-    if (!allowsExternalPath(tool_name)) {
+fn resolveFileToolPath(arena: std.mem.Allocator, workspace_root: []const u8, call: types.ToolCall, path_arg: []const u8, mode: types.ResolveMode) ![]const u8 {
+    const policy = modelPathPolicy(call);
+    defer policy.restore();
+    if (!allowsExternalPath(call.name)) {
         return pathing.resolveWorkspacePath(arena, workspace_root, path_arg, mode);
     }
 
@@ -5201,7 +5226,7 @@ test "file target evaluator requires approval for unconfigured external target i
     try std.testing.expect(evaluated.prompt_required);
 }
 
-test "file target evaluator propagates only operational failures" {
+test "file target evaluator propagates operational failures and makes an unknown error a failed target" {
     try std.testing.expectError(error.Canceled, normalizeFileTargetResolverError(error.Canceled));
     try std.testing.expectEqual(file_mutation_contract.FileTargetResolutionFailure.filesystem_unavailable, normalizeFileTargetResolverError(error.Unexpected));
     try std.testing.expectError(error.SystemResources, normalizeDirOpenError(error.SystemResources));

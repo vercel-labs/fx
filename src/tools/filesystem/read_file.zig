@@ -160,6 +160,8 @@ fn replaceOwnedPath(alloc: Allocator, input: *Input, owned: []u8) void {
 
 /// Reads the validated file and returns an owned tool result body.
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const input = erased.as(Input);
 
     // Scratch memory returns when the call ends; only the result uses ctx.allocator.

@@ -19,6 +19,7 @@ extern ssize_t __getdirentries64(int, void*, size_t, off_t*);
 static char dir[PATH_MAX], file[PATH_MAX], logp[PATH_MAX], host[64], cwd[PATH_MAX];
 static char* fdp[4096];
 static int ready;
+static int allow_default;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int (*const o_open)(const char*, int, ...) = open;
 static int (*const o_openat)(int, const char*, int, ...) = openat;
@@ -45,10 +46,10 @@ static void ap(char* d, size_t n, const char* s) {
   for (size_t j = 0; s[j] && i + 1 < n; j++) d[i++] = s[j];
   d[i] = 0;
 }
-static void logm(const char* call, const char* p) {
+static void logm(const char* tag, const char* call, const char* p) {
   int fd = o_open(logp, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd < 0) return;
-  dprintf(fd, "BLOCKED call=%s host=%s path=%s\n", call, host, p);
+  dprintf(fd, "%s call=%s host=%s pol=%d path=%s\n", tag, call, host, getiopolicy_np(3, 1), p);
   o_close(fd);
 }
 static int under(const char* p) {
@@ -109,14 +110,21 @@ static int fd_is(int fd, int kind) {
   pthread_mutex_unlock(&mu);
   return hit;
 }
-static void gate(const char* call, const char* p) {
-  if (getiopolicy_np(3, 1) == 1) return;
-  logm(call, p);
+static int gate(const char* call, const char* p) {
+  if (getiopolicy_np(3, 1) == 1) {
+    logm("OFF", call, p);
+    return 0;
+  }
+  if (allow_default) {
+    logm("READ", call, p);
+    return 1;
+  }
+  logm("BLOCKED", call, p);
   for (;;) sleep(1);
 }
 static int fail_under(const char* call, const char* p) {
   if (!under(p)) return 0;
-  gate(call, p);
+  if (gate(call, p)) return 0;
   errno = EDEADLK_CODE;
   return 1;
 }
@@ -131,6 +139,7 @@ __attribute__((constructor)) static void init(void) {
   if (l) cp(logp, sizeof logp, l);
   cp(host, sizeof host, h ? h : "fx");
   if (w) cp(cwd, sizeof cwd, w);
+  if (getenv("FX_CLOUD_OK")) allow_default = 1;
   ready = 1;
 }
 int my_open(const char* p, int fl, ...) {
@@ -181,7 +190,7 @@ int my_fstatat(int d, const char* p, struct stat* b, int f) {
   abs_path(d, p, a, sizeof a);
   if (fail_under("fstatat", a)) return -1;
   int r = o_fstatat(d, p, b, f);
-  if (r == 0 && efile(a)) mark(b);
+  if (r == 0 && (efile(a) || edir(a))) mark(b);
   return r;
 }
 int my_stat(const char* p, struct stat* b) {
@@ -190,7 +199,7 @@ int my_stat(const char* p, struct stat* b) {
   abs_path(AT_FDCWD, p, a, sizeof a);
   if (fail_under("stat", a)) return -1;
   int r = o_stat(p, b);
-  if (r == 0 && efile(a)) mark(b);
+  if (r == 0 && (efile(a) || edir(a))) mark(b);
   return r;
 }
 int my_lstat(const char* p, struct stat* b) {
@@ -199,18 +208,18 @@ int my_lstat(const char* p, struct stat* b) {
   abs_path(AT_FDCWD, p, a, sizeof a);
   if (fail_under("lstat", a)) return -1;
   int r = o_lstat(p, b);
-  if (r == 0 && efile(a)) mark(b);
+  if (r == 0 && (efile(a) || edir(a))) mark(b);
   return r;
 }
 int my_fstat(int fd, struct stat* b) {
   if (!ready) return o_fstat(fd, b);
   int r = o_fstat(fd, b);
-  if (r == 0 && fd_is(fd, 1)) mark(b);
+  if (r == 0 && (fd_is(fd, 1) || fd_is(fd, 2))) mark(b);
   return r;
 }
 static int fb(const char* w, int fd) {
   if (!fd_is(fd, 1)) return 0;
-  gate(w, file);
+  if (gate(w, file)) return 0;
   errno = EDEADLK_CODE;
   return 1;
 }
@@ -233,7 +242,7 @@ ssize_t my_preadv(int fd, const struct iovec* i, int c, off_t o) {
 ssize_t my_gde(int fd, void* b, size_t n, off_t* o) {
   if (!ready) return o_gde(fd, b, n, o);
   if (!fd_is(fd, 2)) return o_gde(fd, b, n, o);
-  gate("getdirentries64", dir);
+  if (gate("getdirentries64", dir)) return o_gde(fd, b, n, o);
   errno = EDEADLK_CODE;
   return -1;
 }

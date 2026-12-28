@@ -8,6 +8,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
+  fakeShellRun,
   startDynamicFakeGateway,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -95,16 +96,31 @@ const tools = [
   ["read_file", { path: "cloud-file.txt" }],
   ["write_file", { path: "cloud/new.txt", content: "new\n" }],
 ] as const;
-function gateway(mode: "seq" | "parallel" | "subagent" | "none" | "grep" | "glob"): Gw {
+function gateway(
+  mode: "seq" | "parallel" | "subagent" | "none" | "grep" | "glob" | "folder" | "shell" | "read",
+  marker = "",
+): Gw {
   let p = 0,
     c = 0;
   const call = (i: number) => fakeGatewayToolCall(`c${i}`, tools[i]![0], tools[i]![1] as object);
   const gw = startDynamicFakeGateway((body) => {
+    if (body.includes('"permission_decision"'))
+      return fakeGatewayToolCall("pd1", "permission_decision", { risk: "low", decision: "clear", rationale: "test" });
+    if (mode === "shell")
+      return p++ === 0 ? fakeShellRun("h1", `touch '${marker}'`) : fakeGatewayFinalText("DONE_HOOK");
+    if (mode === "read")
+      return p++ === 0
+        ? fakeGatewayToolCall("r1", "read_file", { path: "good.txt" })
+        : fakeGatewayFinalText("DONE_READ");
     if (mode === "none") return fakeGatewayFinalText("DONE_NONE");
     if (mode === "grep")
       return p++ === 0
         ? fakeGatewayToolCall("g1", "grep_files", { pattern: "NEEDLE_CLOUD" })
         : fakeGatewayFinalText("DONE_GREP");
+    if (mode === "folder")
+      return p++ === 0
+        ? fakeGatewayToolCall("f1", "glob_files", { pattern: "**/*", path: "cloud" })
+        : fakeGatewayFinalText("DONE_FOLDER");
     if (mode === "glob")
       return p++ === 0
         ? fakeGatewayToolCall("gl1", "glob_files", { pattern: "**/*" })
@@ -219,6 +235,18 @@ async function runAcp(t: Root, gw: Gw, host: string) {
     proc.kill("SIGKILL");
   }
 }
+async function expectBlocked(t: Root, gw: Gw, cloudFile: string) {
+  const r = await runFx(["ask", "--auto", "--json", "--no-save", "run tool"], {
+    cwd: t.ws,
+    env: { ...envFor(t, gw, "a12"), FX_CLOUD_FILE: cloudFile },
+    timeoutMs: DEADLINE,
+  });
+  const log = existsSync(t.log) ? readFileSync(t.log, "utf8") : "";
+  expect(r.timedOut).toBe(true);
+  expect(log).toContain("BLOCKED ");
+  expect(log).toContain(`pol=0 path=${cloudFile}`);
+  expect(toolTexts(gw).length).toBe(0);
+}
 describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
   test.skipIf(!tmuxAvailable())(
     "app in a pty ends a turn with cloud tools",
@@ -290,6 +318,16 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
     T,
   );
   test(
+    "a search that starts in a cloud folder ends and says that it could not read it",
+    async () => {
+      const t = makeRoot("folder"),
+        gw = gateway("folder");
+      await runAsk(t, gw, "folder", "DONE_FOLDER");
+      expect(gw.requests.map((r) => r.body).join("\n")).toContain("could not be read");
+    },
+    T,
+  );
+  test(
     "grep over a root cloud file shows the incomplete note",
     async () => {
       const t = makeRoot("grep-file"),
@@ -297,6 +335,93 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
       await runAsk(t, gw, "grep-file", "DONE_GREP");
       expect(gw.requests.map((r) => r.body).join("\n")).toContain("could not be read");
       expect(readFileSync(t.file, "utf8")).toBe("NEEDLE_CLOUD\n");
+    },
+    T,
+  );
+  const denyShell = {
+    hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", command: "echo no >&2; exit 2" }] }] },
+  };
+  async function trustHook(t: Root) {
+    mkdirSync(join(t.ws, ".fx"), { recursive: true });
+    writeFileSync(join(t.ws, ".fx", "hooks.json"), JSON.stringify(denyShell));
+    writeFileSync(
+      join(t.home, ".fx", "settings.json"),
+      JSON.stringify({
+        permission_mode: "auto",
+        sandbox: "none",
+        session_titles: false,
+        experimental: { hooks: true },
+      }),
+    );
+    const r = await runFx(["hook", "trust"], {
+      cwd: t.ws,
+      env: {
+        HOME: t.home,
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        AI_AGENT: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+      },
+      timeoutMs: T,
+    });
+    expect(r.code).toBe(0);
+  }
+  test(
+    "a turn reads a cloud hook file with the default policy before a tool runs",
+    async () => {
+      const t = makeRoot("a12-hook"),
+        marker = join(t.ws, "ran.txt");
+      await trustHook(t);
+      const hooks = join(t.ws, ".fx", "hooks.json"),
+        gw = gateway("shell", marker);
+      await expectBlocked(t, gw, hooks);
+      expect(existsSync(marker)).toBe(false);
+    },
+    T,
+  );
+  test(
+    "a turn reads a cloud trust file with the default policy before a hook runs",
+    async () => {
+      const t = makeRoot("a12-trust"),
+        marker = join(t.ws, "ran.txt");
+      await trustHook(t);
+      const trust = join(t.home, ".fx", "hooks-trust.json"),
+        gw = gateway("shell", marker);
+      expect(existsSync(trust)).toBe(true);
+      await expectBlocked(t, gw, trust);
+      expect(existsSync(marker)).toBe(false);
+    },
+    T,
+  );
+  test(
+    "settings are read with the default policy, and the deny holds",
+    async () => {
+      const t = makeRoot("a12-settings"),
+        marker = join(t.ws, "ran.txt"),
+        settings = join(t.home, ".fx", "settings.json");
+      writeFileSync(
+        settings,
+        JSON.stringify({
+          permission_mode: "auto",
+          sandbox: "none",
+          session_titles: false,
+          permission: { bash: { "*": "deny" } },
+        }),
+      );
+      const gw = gateway("shell", marker);
+      const r = await runFx(["ask", "--auto", "--json", "--no-save", "run tool"], {
+        cwd: t.ws,
+        env: { ...envFor(t, gw, "a12-settings"), FX_CLOUD_FILE: settings, FX_CLOUD_OK: "1" },
+        timeoutMs: T,
+      });
+      const log = existsSync(t.log) ? readFileSync(t.log, "utf8") : "";
+      expect(r.timedOut).toBe(false);
+      expect(r.code).toBe(0);
+      expect(gw.requests.length).toBeGreaterThan(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(log).toContain("READ ");
+      expect(log).not.toContain("OFF ");
+      expect(log).toContain(`pol=0 path=${settings}`);
     },
     T,
   );
