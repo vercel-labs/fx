@@ -9370,144 +9370,42 @@ test "toolbox open reports a missing skill with the next step" {
     try expectContains(result.model_output, "Use toolbox search to find it.");
 }
 
+fn parseNextOff(out: []const u8) usize {
+    return std.fmt.parseInt(usize, out[std.mem.find(u8, out, "next_offset=\"").? + 13 ..][0..std.mem.findScalar(u8, out[std.mem.find(u8, out, "next_offset=\"").? + 13 ..], '"').?], 10) catch unreachable;
+}
 test "toolbox skill pagination preserves location and gates large-skill hint" {
-    const skill_runtime = @import("../skills/skill_runtime.zig");
-    const builtin_skills = @import("../../builtins/skills.zig");
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "h/.fx/skills/dup/references", "h/ws/.fx/skills/dup", "h/ws/.fx/skills/repo-big", "h/.fx/skills/user-big-2", "h/.fx/skills/user-tight/references" }) |d| try tmp.dir.createDirPath(io_mod.getIo(), d);
-    const H = struct {
-        fn w(dir: std.Io.Dir, rel: []const u8, data: []const u8) !void {
-            var file = try dir.createFile(io_mod.getIo(), rel, .{});
-            defer file.close(io_mod.getIo());
-            try file.writeStreamingAll(io_mod.getIo(), data);
-        }
-        fn nextOff(out: []const u8) !usize {
-            const s = (std.mem.find(u8, out, "next_offset=\"") orelse return error.MissingNextOffset) + "next_offset=\"".len;
-            return std.fmt.parseInt(usize, out[s .. s + (std.mem.findScalar(u8, out[s..], '"') orelse return error.MissingNextOffset)], 10);
-        }
-        fn body(out: []const u8) ![]const u8 {
-            const after = out[(std.mem.find(u8, out, ">\n") orelse return error.MissingTag) + 2 ..];
-            const inner = after[0 .. std.mem.find(u8, after, "\n</skill_content>") orelse return error.MissingTag];
-            return if (std.mem.find(u8, inner, "\n<context_limit ")) |t| inner[0..t] else inner;
-        }
-        fn call(c: Context, ar: Allocator, id: []const u8, args: []const u8) !ToolExecutionResult {
-            return executeToolCall(c, ar, .{ .id = id, .name = "toolbox", .arguments_json = args });
-        }
-        fn checkTrace(trace: []const u8, expected: usize) !void {
-            var resolves: usize = 0;
-            var loads: usize = 0;
-            var lines = std.mem.splitScalar(u8, trace, '\n');
-            while (lines.next()) |line| {
-                if (std.mem.find(u8, line, "event=skill_resolve v=1 ") != null) resolves += 1;
-                if (std.mem.find(u8, line, "event=skill_load v=1 ") == null) continue;
-                loads += 1;
-                try expectContains(line, "reads=1 ");
-                const os = (std.mem.find(u8, line, "output_bytes=") orelse return error.MissingField) + "output_bytes=".len;
-                const ms = (std.mem.find(u8, line, "max_bytes=") orelse return error.MissingField) + "max_bytes=".len;
-                const ob = try std.fmt.parseInt(usize, line[os .. os + (std.mem.findScalar(u8, line[os..], ' ') orelse return error.MissingField)], 10);
-                const mb = try std.fmt.parseInt(usize, line[ms .. ms + (std.mem.findScalar(u8, line[ms..], ' ') orelse return error.MissingField)], 10);
-                if (mb > 0) try std.testing.expect(ob <= mb);
-            }
-            try std.testing.expectEqual(expected, resolves);
-            try std.testing.expectEqual(expected, loads);
-        }
-    };
-    const filler = try a.alloc(u8, 70 * 1024);
-    for (filler, 0..) |*b, i| b.* = if (i % 64 == 63) '\n' else 'a' + @as(u8, @intCast(i % 26));
-    try H.w(tmp.dir, "h/.fx/skills/dup/SKILL.md", "---\nname: dup\ndescription: global dup\n---\n");
-    try H.w(tmp.dir, "h/.fx/skills/dup/references/big.md", filler);
-    try H.w(tmp.dir, "h/ws/.fx/skills/dup/SKILL.md", "---\nname: dup\ndescription: workspace dup\n---\n");
-    try H.w(tmp.dir, "h/ws/.fx/skills/repo-big/SKILL.md", try std.fmt.allocPrint(a, "---\nname: repo-big\ndescription: repo\n---\n{s}", .{filler}));
-    try H.w(tmp.dir, "h/.fx/skills/user-big-2/SKILL.md", try std.fmt.allocPrint(a, "---\nname: user-big-2\ndescription: user2\n---\n{s}", .{filler}));
-    try H.w(tmp.dir, "h/.fx/skills/user-tight/SKILL.md", "---\nname: user-tight\ndescription: tight\n---\n");
-    const open2 = "<skill_content name=\"user-tight\" resource=\"references/tight.md\" offset=\"2000\" next_offset=\"5999\">\n";
-    const tight_buf = try a.alloc(u8, 2000 + (4096 - open2.len - "\n</skill_content>".len - 10));
-    @memset(tight_buf, 'z');
-    try H.w(tmp.dir, "h/.fx/skills/user-tight/references/tight.md", tight_buf);
-    const nul_buf = try a.alloc(u8, 5000);
-    @memset(nul_buf, 'n');
-    nul_buf[4990] = 0;
-    try H.w(tmp.dir, "h/.fx/skills/user-tight/references/nul.md", nul_buf);
-
-    const ws = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/ws");
-    const sdir = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/.fx/skills");
-    const dup_dir = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/.fx/skills/dup");
-    const trace_path = try std.Io.Dir.path.join(a, &.{ try io_mod.dirRealpathAlloc(a, tmp.dir, "h"), "trace.log" });
+    for ([_][]const u8{ "h/s/dup/references", "h/ws/.fx/skills/dup", "h/ws/.fx/skills/repo-big", "h/s/user-big-2", "h/s/user-tight/references" }) |d| try tmp.dir.createDirPath(io_mod.getIo(), d);
+    const filler = std.mem.asBytes(&@as([2240][32]u8, @splat("abcdefghijklmnopqrstuvwxyz01234\n".*)));
+    for ([_][2][]const u8{ .{ "h/s/dup/SKILL.md", "---\nname: dup\ndescription: g\n---\n" }, .{ "h/s/dup/references/big.md", filler }, .{ "h/ws/.fx/skills/dup/SKILL.md", "---\nname: dup\ndescription: w\n---\n" }, .{ "h/ws/.fx/skills/repo-big/SKILL.md", try std.fmt.allocPrint(a, "---\nname: repo-big\ndescription: r\n---\n{s}", .{filler}) }, .{ "h/s/user-big-2/SKILL.md", try std.fmt.allocPrint(a, "---\nname: user-big-2\ndescription: u\n---\n{s}", .{filler}) }, .{ "h/s/user-tight/SKILL.md", "---\nname: user-tight\ndescription: t\n---\n" }, .{ "h/s/user-tight/references/tight.md", &@as([2000 + 4096 - "<skill_content name=\"user-tight\" resource=\"references/tight.md\" offset=\"2000\" next_offset=\"5999\">\n\n</skill_content>".len - 10]u8, @splat('z')) }, .{ "h/s/user-tight/references/nul.md", &(@as([4990]u8, @splat('n')) ++ [_]u8{0} ++ @as([9]u8, @splat('n'))) } }) |kv| try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = kv[0], .data = kv[1] });
+    const p = .{ try io_mod.dirRealpathAlloc(a, tmp.dir, "h/ws"), try io_mod.dirRealpathAlloc(a, tmp.dir, "h/s"), try io_mod.dirRealpathAlloc(a, tmp.dir, "h/s/dup") };
     try setTestHome(null);
     defer io_mod.resetEnvironForTest();
-    var disc = try builtin_skills.loadVisibleSkillsForTool(alloc, ws, sdir);
-    defer disc.deinit(alloc);
-    var section = try skill_runtime.buildSkillPrompt(alloc, disc.skills, disc.diagnostics, .{}, null, ws);
-    defer section.deinit(alloc);
-    const dup_key = (try section.locations.locationOf(a, dup_dir)).?;
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "skills");
-
-    var rt = TestRuntime{ .workspace_root = ws, .skills_dir = sdir, .session_allocator = alloc, .max_tool_result_bytes = 65536 };
-    defer rt.deinit(alloc);
+    const disc = try @import("../../builtins/skills.zig").loadVisibleSkillsForTool(a, p[0], p[1]);
+    var section = try @import("../skills/skill_runtime.zig").buildSkillPrompt(a, disc.skills, disc.diagnostics, .{}, null, p[0]);
+    var rt: TestRuntime = .{ .workspace_root = p[0], .skills_dir = p[1], .session_allocator = a, .max_tool_result_bytes = 65536 };
+    defer rt.deinit(a);
     var ctx = rt.context();
     ctx.skill_locations = &section.locations;
-    ctx.lifecycle_scope.kind = .interactive;
+    const dk = (try section.locations.locationOf(a, p[2])).?;
     const hp = "\nWhen you finish the task, mention once in your own words that skill ";
-
-    const r1 = try H.call(ctx, a, "r1", "{\"open\":\"repo-big\"}");
-    try expectNotContains((try H.call(ctx, a, "r2", try std.fmt.allocPrint(a, "{{\"open\":\"repo-big\",\"offset\":{d}}}", .{try H.nextOff(r1.model_output)}))).model_output, hp);
-
-    const d1 = try H.call(ctx, a, "d1", try std.fmt.allocPrint(a, "{{\"open\":\"{s}\",\"resource\":\"references/big.md\"}}", .{dup_key}));
-    const d1_off = try H.nextOff(d1.model_output);
-    try std.testing.expect(d1_off > 60000 and d1.context_notices.len == 0 and d1.model_output.len <= 65536);
-    try expectNotContains(d1.model_output, hp);
-    const d2 = try H.call(ctx, a, "d2", try std.fmt.allocPrint(a, "{{\"open\":\"{s}\",\"resource\":\"references/big.md\",\"offset\":{d}}}", .{ dup_key, d1_off }));
-    try std.testing.expectEqualStrings(filler, try std.mem.concat(a, u8, &.{ try H.body(d1.model_output), try H.body(d2.model_output) }));
-    const want_hint = try std.fmt.allocPrint(a, "{s}\"dup\" (references/big.md, {d} bytes) is large and offer to make it smaller, without changing it unless the user says yes.", .{ hp, filler.len });
-    try expectContains(d2.model_output[std.mem.find(u8, d2.model_output, "</skill_content>").? + "</skill_content>".len ..], want_hint);
-
-    const u_p1 = try H.call(ctx, a, "u1", "{\"open\":\"user-big-2\"}");
-    const u2_args = try std.fmt.allocPrint(a, "{{\"open\":\"user-big-2\",\"offset\":{d}}}", .{try H.nextOff(u_p1.model_output)});
-    try expectNotContains((try H.call(ctx, a, "u2", u2_args)).model_output, hp);
-    rt.session.reset(alloc);
-    try expectContains((try H.call(ctx, a, "u2a", u2_args)).model_output, hp);
-
-    rt.session.reset(alloc);
-    ctx.lifecycle_scope.kind = .ask;
-    try expectNotContains((try H.call(ctx, a, "sa", u2_args)).model_output, hp);
-    ctx.lifecycle_scope.kind = .subagent;
-    try expectNotContains((try H.call(ctx, a, "ss", u2_args)).model_output, hp);
-    ctx.lifecycle_scope.kind = .acp;
-    ctx.interactive = false;
-    try expectContains((try H.call(ctx, a, "sp", u2_args)).model_output, hp);
-
-    ctx.lifecycle_scope.kind = .interactive;
-    ctx.interactive = true;
-    ctx.context_limits.skill_chunk_bytes = .{ .value = .{ .bytes = 128 }, .source = .command_line };
-    const rc = try H.call(ctx, a, "rc", "{\"open\":\"user-big-2\"}");
-    try std.testing.expect(rc.context_notices.len == 1);
-    try expectContains(rc.context_notices[0], "was cut");
-
-    rt.session.reset(alloc);
-    ctx.context_limits = .{};
-    ctx.agent_settings.max_tool_result_bytes = 4096;
-    const rn = try H.call(ctx, a, "rn", "{\"open\":\"user-tight\",\"resource\":\"references/tight.md\",\"offset\":2000}");
-    try std.testing.expect(rn.model_output.len <= 4096 and std.mem.endsWith(u8, rn.model_output, "</skill_content>"));
-    try expectNotContains(rn.model_output, hp);
-    const rz = try H.call(ctx, a, "rz", "{\"open\":\"user-tight\",\"resource\":\"references/nul.md\",\"offset\":2000}");
-    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, rz.status);
-    try expectNotContains(rz.model_output, hp);
-    ctx.agent_settings.max_tool_result_bytes = 65536;
-    try expectContains((try H.call(ctx, a, "uf", u2_args)).model_output, hp);
-
-    debug_trace.shutdown();
-    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "h/trace.log", a, .limited(1 << 20));
-    try H.checkTrace(trace, 14);
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "resolution=scan"));
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, trace, "hint=shown"));
-    for ([_][]const u8{ "event=skill_resolve v=1 resolution=catalog has_location=true", "mode=whole_to_chunk", "hint=ineligible_source", "hint=shown", "hint=already_shown", "hint=ineligible_surface", "hint=no_room", "limit=skill_chunk_bytes" }) |needle| try expectContains(trace, needle);
+    const p1 = .{ (try executeToolCall(ctx, a, .{ .id = "r1", .name = "toolbox", .arguments_json = "{\"open\":\"repo-big\"}" })).model_output, try executeToolCall(ctx, a, .{ .id = "d1", .name = "toolbox", .arguments_json = try std.fmt.allocPrint(a, "{{\"open\":\"{s}\",\"resource\":\"references/big.md\"}}", .{dk}) }), (try executeToolCall(ctx, a, .{ .id = "u1", .name = "toolbox", .arguments_json = "{\"open\":\"user-big-2\"}" })).model_output };
+    const doff = parseNextOff(p1[1].model_output);
+    try std.testing.expect(doff > 60000 and p1[1].context_notices.len == 0 and p1[1].model_output.len <= 65536 and std.mem.find(u8, p1[1].model_output, hp) == null and std.mem.find(u8, p1[1].model_output, try std.fmt.allocPrint(a, ">\n{s}\n<context_limit ", .{filler[0..doff]})) != null);
+    const u2a = try std.fmt.allocPrint(a, "{{\"open\":\"user-big-2\",\"offset\":{d}}}", .{parseNextOff(p1[2])});
+    for ([_]struct { args: []const u8, k: @TypeOf(ctx.lifecycle_scope.kind), reset: bool, lim: usize, max: usize, hint: bool, cut: bool, suf: ?[]const u8 }{ .{ .args = try std.fmt.allocPrint(a, "{{\"open\":\"repo-big\",\"offset\":{d}}}", .{parseNextOff(p1[0])}), .k = .interactive, .reset = false, .lim = 0, .max = 65536, .hint = false, .cut = false, .suf = null }, .{ .args = try std.fmt.allocPrint(a, "{{\"open\":\"{s}\",\"resource\":\"references/big.md\",\"offset\":{d}}}", .{ dk, doff }), .k = .interactive, .reset = false, .lim = 0, .max = 65536, .hint = true, .cut = false, .suf = try std.fmt.allocPrint(a, ">\n{s}\n</skill_content>{s}\"dup\" (references/big.md, {d} bytes) is large and offer to make it smaller, without changing it unless the user says yes.", .{ filler[doff..], hp, filler.len }) }, .{ .args = u2a, .k = .interactive, .reset = false, .lim = 0, .max = 65536, .hint = false, .cut = false, .suf = null }, .{ .args = u2a, .k = .interactive, .reset = true, .lim = 0, .max = 65536, .hint = true, .cut = false, .suf = null }, .{ .args = u2a, .k = .ask, .reset = true, .lim = 0, .max = 65536, .hint = false, .cut = false, .suf = null }, .{ .args = u2a, .k = .subagent, .reset = false, .lim = 0, .max = 65536, .hint = false, .cut = false, .suf = null }, .{ .args = u2a, .k = .acp, .reset = false, .lim = 0, .max = 65536, .hint = true, .cut = false, .suf = null }, .{ .args = "{\"open\":\"user-big-2\"}", .k = .interactive, .reset = false, .lim = 128, .max = 65536, .hint = false, .cut = true, .suf = null }, .{ .args = "{\"open\":\"user-tight\",\"resource\":\"references/tight.md\",\"offset\":2000}", .k = .interactive, .reset = true, .lim = 0, .max = 4096, .hint = false, .cut = false, .suf = "</skill_content>" }, .{ .args = "{\"open\":\"user-tight\",\"resource\":\"references/nul.md\",\"offset\":2000}", .k = .interactive, .reset = false, .lim = 0, .max = 4096, .hint = false, .cut = false, .suf = null }, .{ .args = u2a, .k = .interactive, .reset = false, .lim = 0, .max = 65536, .hint = true, .cut = false, .suf = null } }) |t| {
+        if (t.reset) rt.session.reset(a);
+        ctx.lifecycle_scope.kind = t.k;
+        ctx.interactive = t.k != .acp;
+        ctx.context_limits = if (t.lim > 0) .{ .skill_chunk_bytes = .{ .value = .{ .bytes = t.lim }, .source = .command_line } } else .{};
+        ctx.agent_settings.max_tool_result_bytes = t.max;
+        const r = try executeToolCall(ctx, a, .{ .id = "c", .name = "toolbox", .arguments_json = t.args });
+        try std.testing.expect(r.status == .success and r.model_output.len <= t.max and (std.mem.find(u8, r.model_output, hp) != null) == t.hint and (!t.cut or (r.context_notices.len == 1 and std.mem.find(u8, r.context_notices[0], "was cut") != null)) and (if (t.suf) |s| std.mem.endsWith(u8, r.model_output, s) else true));
+    }
 }
 
 const vision_test_registry_tools = [_]tool_dispatch.Tool{test_builtin_tools.vision};

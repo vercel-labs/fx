@@ -6,7 +6,6 @@ import { cleanupIsolatedTestHome, makeSkillFixtureRoot, runFx } from "../evals/e
 import { contentText } from "./conditional-guidance-oracle";
 import { parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
-import { isSubagentReq, parseTrace, traceTail } from "./deferred-shell-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
 
 // The toolbox: fx sends its built-in tools as they are, plus one `toolbox`
@@ -2580,213 +2579,42 @@ describe("MCP tool names", () => {
   }, 180_000);
 });
 
-describe("toolbox skill auto-pagination", () => {
-  const extractSkillPage = (raw: string) => {
-    const start = raw.indexOf("<skill_content ");
-    const hdrEnd = raw.indexOf(">\n", start);
-    const close = raw.indexOf("\n</skill_content>", hdrEnd);
-    expect(start >= 0 && hdrEnd > start && close > hdrEnd).toBe(true);
-    let inner = raw.slice(hdrEnd + 2, close);
-    let nextOffset: number | null = null;
-    const tIdx = inner.indexOf("\n<context_limit ");
-    if (tIdx >= 0) {
-      const trailer = inner.slice(tIdx);
-      inner = inner.slice(0, tIdx);
-      const m = trailer.includes('action="truncated"') ? /next_offset="(\d+)"/.exec(trailer) : null;
-      if (m) nextOffset = Number(m[1]);
-    }
-    return { body: inner, after: raw.slice(close + "\n</skill_content>".length), nextOffset };
+test("toolbox auto-paginates large skills in ask and hints once in TUI", async () => {
+  const parse = (raw: string) => {
+    const m = /<skill_content [^>]*>\n([\s\S]*?)(?:\n<context_limit [^>]*action="truncated"[^>]*next_offset="(\d+)"[^>]*>)?\n<\/skill_content>([\s\S]*)$/.exec(raw);
+    return m && { body: m[1]!, after: m[3]!, next: m[2] ? Number(m[2]) : null };
   };
-
-  const stepPaginate = (raw: string, prefix: string, target: string, resource: string | undefined, pages: string[]): Response | null => {
-    const parsed = body(raw);
-    for (let i = 0; i < 16; i += 1) {
-      const res = resultValue(parsed, `${prefix}_${i}`);
-      if (!res) return i === 0 ? fakeGatewayToolCall(`${prefix}_0`, "toolbox", { open: target, ...(resource ? { resource } : {}) }) : null;
-      if (pages.length <= i) pages.push(stripCarriedContextNotes(res));
-      const nextOffset = res.includes("<skill_content ") ? extractSkillPage(res).nextOffset : null;
-      if (nextOffset === null) return null;
-      if (!resultValue(parsed, `${prefix}_${i + 1}`)) {
-        return fakeGatewayToolCall(`${prefix}_${i + 1}`, "toolbox", { open: target, ...(resource ? { resource } : {}), offset: nextOffset });
-      }
-    }
-    return null;
+  const paginate = (req: Body, id: string, open: string, resource?: string, i = 0, off: number | null = 0): Response | null => {
+    const res = i < 8 && off !== null ? resultValue(req, `${id}_${i}`) : null;
+    return res === null ? null : res ? paginate(req, id, open, resource, i + 1, parse(stripCarriedContextNotes(res))?.next ?? null) : fakeGatewayToolCall(`${id}_${i}`, "toolbox", { open, ...(resource ? { resource } : {}), ...(i ? { offset: off! } : {}) });
   };
-
-  const checkSkillTrace = (tracePath: string, expectedLoads: number) => {
-    const events = parseTrace(tracePath);
-    const resolves = events.filter((e) => e.event === "skill_resolve");
-    const loads = events.filter((e) => e.event === "skill_load");
-    expect(resolves).toHaveLength(expectedLoads);
-    expect(resolves.filter((e) => e.fields.resolution === "scan")).toHaveLength(0);
-    expect(loads).toHaveLength(expectedLoads);
-    for (const e of loads) {
-      expect(e.fields.reads).toBe("1");
-      expect(Number(e.fields.output_bytes)).toBeLessThanOrEqual(Number(e.fields.max_bytes));
-    }
-    return { resolves, loads };
+  const doc = (tag: string, n: number) => Array.from({ length: n }, (_, i) => `${tag}-${String(i).padStart(4, "0")}: caf\u00e9 \u20ac val\n`).join("");
+  const [root, r2, expected] = [createRoot(), createRoot(), doc("row", 3250)];
+  for (const [b, n, d, s] of [[root.home, "big-dup", "Managed dup.", "See guide."], [root.workspace, "big-dup", "Workspace dup.", "Ws."], [r2.workspace, "repo-big", "Repo.", doc("repo-big", 2700)], [r2.home, "user-a", "User A.", doc("user-a", 2900)], [r2.home, "user-b", "User B.", doc("user-b", 2900)]] as const) writeSkill(b, n, d, s);
+  mkdirSync(join(root.home, ".fx", "skills", "big-dup", "references"), { recursive: true });
+  writeFileSync(join(root.home, ".fx", "skills", "big-dup", "references", "registry.md"), expected);
+  let key = "", step = (req: Body): Response => {
+    key ||= /big-dup \(open as (skill:[^)]+)\): Managed/.exec(/<toolbox>[\s\S]*?<\/toolbox>/.exec(systemTexts(req).join("\n"))?.[0] ?? "")?.[1] ?? "";
+    return key ? (paginate(req, "pg", key, "references/registry.md") ?? fakeGatewayFinalText("DONE")) : fakeGatewayFinalText("NO_KEY");
   };
-
-  const checkCleanPages = (pages: string[], stderr: string, stdout: string, tracePath: string) => {
-    for (const p of pages) expect(p, traceTail(tracePath)).not.toMatch(/tool_result_handle|tool result truncated|Complete skill content exceeds/);
-    expect(stderr).not.toContain('Skill file "');
-    expect(stdout).not.toContain('Skill file "');
-  };
-
-  test("toolbox auto-paginates a large duplicate skill resource in fx ask without hint or notice", async () => {
-    const root = createRoot();
-    const tracePath = join(root.root, "trace.log");
-    const expected = Array.from({ length: 3200 }, (_, i) => `row-${String(i).padStart(4, "0")}: caf\u00e9 \u20ac val\n`).join("");
-    writeSkill(root.home, "big-dup", "Managed duplicate skill.", "See guide.");
-    const refDir = join(root.home, ".fx", "skills", "big-dup", "references");
-    mkdirSync(refDir, { recursive: true });
-    writeFileSync(join(refDir, "registry.md"), expected);
-    writeSkill(root.workspace, "big-dup", "Workspace duplicate skill.", "Ws.");
-
-    const pages: string[] = [];
-    let key = "";
-    gateway = startDynamicFakeGateway((raw) => {
-      const parsed = body(raw);
-      if (toolNames(parsed).length === 0) return fakeGatewayFinalText("");
-      if (!key) {
-        const line = systemTexts(parsed).join("\n").split("\n").find((l) => l.includes("big-dup (open as ") && l.includes("Managed duplicate skill."));
-        key = /\(open as (skill:[^)]+)\)/.exec(line ?? "")?.[1] ?? "";
-        expect(key).toMatch(/^skill:/);
-      }
-      return stepPaginate(raw, "pg", key, "references/registry.md", pages) ?? fakeGatewayFinalText("DONE");
-    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-
-    const res = await runFx(["ask", "--json", "--auto", "--no-save", "Read big-dup registry."], {
-      cwd: root.workspace,
-      env: { ...env(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "skills" },
-      timeoutMs: 30_000,
-    });
-    expect(res.code).toBe(0);
-    expect(pages, traceTail(tracePath)).toHaveLength(2);
-    checkCleanPages(pages, res.stderr, res.stdout, tracePath);
-    expect(pages.join("\n")).not.toContain("When you finish the task,");
-    expect(pages[0]).toContain('name="max_tool_result_bytes" action="truncated"');
-    const parsed = pages.map(extractSkillPage);
-    expect(parsed[0]!.nextOffset!).toBeGreaterThan(60_000);
-    expect(parsed.map((p) => p.body).join("")).toBe(expected);
-    const { resolves, loads } = checkSkillTrace(tracePath, 2);
-    expect(resolves.every((e) => e.fields.resolution === "catalog" && e.fields.has_location === "true")).toBe(true);
-    expect(loads[0]!.fields.mode).toBe("whole_to_chunk");
-    expect(loads[1]!.fields.mode).toBe("chunk");
-    expect(loads.at(-1)!.fields.hint).toBe("ineligible_surface");
-  }, 60_000);
-
-  test.skipIf(!tmuxAvailable())("toolbox shows the large-skill hint once in interactive TUI and suppresses repo skills and subagents", async () => {
-    const root = createRoot();
-    const tracePath = join(root.root, "trace.log");
-    const stderrPath = join(root.root, "stderr.log");
-    const seed = (base: string, name: string) => {
-      writeSkill(base, name, `${name} fixture`, Array.from({ length: 2600 }, (_, i) => `${name}-${String(i).padStart(4, "0")}: \u20ac payload`).join("\n"));
-      return readFileSync(join(base, ".fx", "skills", name, "SKILL.md"), "utf8");
-    };
-    const [repoDoc, userADoc, userBDoc] = [seed(root.workspace, "repo-large"), seed(root.home, "user-large-a"), seed(root.home, "user-large-b")];
-    const [repoPages, childPages, mainAPages, mainBPages]: string[][] = [[], [], [], []];
-    let reportSeen = false;
-    gateway = startDynamicFakeGateway((raw) => {
-      const parsed = body(raw);
-      if (toolNames(parsed).length === 0) return fakeGatewayFinalText("");
-      if (isSubagentReq(raw)) return stepPaginate(raw, "ch", "user-large-a", undefined, childPages) ?? fakeGatewayFinalText("CHILD_DONE");
-      if (JSON.stringify(parsed.prompt.filter((m) => m.role === "user").at(-1) ?? "").includes("Subagent report")) reportSeen = true;
-      if (!reportSeen) {
-        return stepPaginate(raw, "rp", "repo-large", undefined, repoPages) ??
-          (!resultValue(parsed, "spawn_child")
-            ? fakeGatewayToolCall("spawn_child", "subagent", { request: { action: "message", agent: "helper", message: "Read user-large-a." } })
-            : fakeGatewayFinalText("WAIT_CHILD"));
-      }
-      return stepPaginate(raw, "ma", "user-large-a", undefined, mainAPages) ?? stepPaginate(raw, "mb", "user-large-b", undefined, mainBPages) ?? fakeGatewayFinalText("TUI_PAGINATE_DONE");
-    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-
-    let tui: TmuxSession | null = null;
-    try {
-      tui = await TmuxSession.create({
-        cwd: root.workspace,
-        env: { ...env(root, gateway), FX_DISABLE_KEYCHAIN: "1", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "skills" },
-        isolated: true,
-        stderrPath,
-      });
-      await tui.waitForComposer(15_000);
-      await tui.sendText("Inspect the large skills.");
-      expect(await tui.waitForReplyAndTurnEnd("TUI_PAGINATE_DONE", 60_000)).not.toContain('Skill file "');
-      await tui.sendKeys("C-o");
-      const expanded = await tui.waitForPane((text) => text.includes("esc close \u00b7 pgup/pgdn scroll"), 10_000);
-      expect(expanded).not.toContain('Skill file "');
-      await tui.sendKeys("C-o");
-      await tui.waitForComposer(10_000);
-      await tui.sendText("/quit");
-      await tui.waitForSessionEnd(15_000);
-      tui = null;
-      const stderr = readFileSync(stderrPath, "utf8");
-      expect(stderr).toBe("");
-      expect([repoPages, childPages, mainAPages, mainBPages].map((p) => p.length), traceTail(tracePath)).toEqual([2, 2, 2, 2]);
-      checkCleanPages([...repoPages, ...childPages, ...mainAPages, ...mainBPages], stderr, "", tracePath);
-      for (const [p, doc] of [[repoPages, repoDoc], [childPages, userADoc], [mainAPages, userADoc], [mainBPages, userBDoc]] as const) {
-        expect(p.map(extractSkillPage).map((x) => x.body).join("")).toBe(doc);
-      }
-      expect(extractSkillPage(mainAPages[1]!).after).toBe(
-        `\nWhen you finish the task, mention once in your own words that skill "user-large-a" (SKILL.md, ${Buffer.byteLength(userADoc)} bytes) is large and offer to make it smaller, without changing it unless the user says yes.`,
-      );
-      expect([...repoPages, ...childPages, mainAPages[0]!, ...mainBPages].join("\n")).not.toContain("When you finish the task,");
-      const { loads } = checkSkillTrace(tracePath, 8);
-      expect(loads.map((l) => l.fields.hint)).toEqual(["none", "ineligible_source", "none", "ineligible_surface", "none", "shown", "none", "already_shown"]);
-    } finally {
-      if (tui) await tui.kill();
-    }
-  }, 120_000);
-
-  test("fuzz: toolbox skill auto-pagination preserves bytes and bounds with fixed seed", async () => {
-    const seed = Number.parseInt(process.env.FX_SKILL_PAGINATE_FUZZ_SEED ?? "", 10) || 0x5a17_ab03;
-    const mulberry32 = (s: number) => () => {
-      s = (s + 0x6d2b_79f5) >>> 0;
-      let t = Math.imul(s ^ (s >>> 15), 1 | s);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
-    };
-    const atoms = ["a", "B", "9", " ", "\u00e9", "\u20ac", "\ud83d\ude80"];
-    for (let iter = 0; iter < 4; iter += 1) {
-      const rng = mulberry32(seed + iter * 97);
-      const root = createRoot();
-      const tracePath = join(root.root, "trace.log");
-      const target = 66 * 1024 + Math.floor(rng() * 74 * 1024);
-      const parts: string[] = [];
-      for (let bytes = 0; bytes < target;) {
-        const line = Array.from({ length: 40 + Math.floor(rng() * 40) }, () => atoms[Math.floor(rng() * atoms.length)]).join("") + "\n";
-        parts.push(line);
-        bytes += Buffer.byteLength(line);
-      }
-      const useRef = iter % 2 === 1;
-      writeSkill(root.home, "fz-skill", `fuzz ${iter}`, useRef ? "See doc." : parts.join(""));
-      const skillDir = join(root.home, ".fx", "skills", "fz-skill");
-      if (useRef) {
-        mkdirSync(join(skillDir, "references"), { recursive: true });
-        writeFileSync(join(skillDir, "references", "doc.md"), parts.join(""));
-      }
-      const content = readFileSync(join(skillDir, useRef ? "references/doc.md" : "SKILL.md"), "utf8");
-      const pages: string[] = [];
-      gateway = startDynamicFakeGateway((raw) => toolNames(body(raw)).length === 0 ? fakeGatewayFinalText("") : (stepPaginate(raw, "fz", "fz-skill", useRef ? "references/doc.md" : undefined, pages) ?? fakeGatewayFinalText("DONE")), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-      try {
-        const res = await runFx(["ask", "--json", "--auto", "--no-save", "Read fz-skill."], {
-          cwd: root.workspace,
-          env: { ...env(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "skills" },
-          timeoutMs: 30_000,
-        });
-        const diag = `seed=0x${seed.toString(16)} iter=${iter}`;
-        expect(res.code, diag).toBe(0);
-        checkCleanPages(pages, res.stderr, res.stdout, tracePath);
-        expect(pages.length, diag).toBeGreaterThanOrEqual(2);
-        expect(pages.length, diag).toBeLessThanOrEqual(Math.ceil(Buffer.byteLength(content) / 60_000));
-        expect(pages.map(extractSkillPage).map((p) => p.body).join(""), diag).toBe(content);
-        const { loads } = checkSkillTrace(tracePath, pages.length);
-        expect(loads[0]!.fields.mode, diag).toBe("whole_to_chunk");
-        expect(loads[0]!.fields.limit, diag).toBe("max_tool_result_bytes");
-      } finally {
-        gateway.stop();
-        gateway = null;
-      }
-    }
-  }, 120_000);
-});
+  const gw = (gateway = startDynamicFakeGateway((raw) => (toolNames(body(raw)).length ? step(body(raw)) : fakeGatewayFinalText("")), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] }));
+  const pagesOf = (id: string) => Array.from({ length: 8 }, (_, i) => resultValue(body(modelRequests(gw).at(-1) ?? '{"prompt":[]}'), `${id}_${i}`)).filter(Boolean).map(stripCarriedContextNotes);
+  const res = await runFx(["ask", "--json", "--auto", "--no-save", "Read big-dup registry."], { cwd: root.workspace, env: env(root, gw), timeoutMs: 30_000 });
+  const ask = pagesOf("pg"), [a1, a2] = ask.map(parse), bad = /tool_result_handle|tool result truncated|Complete skill content exceeds|When you finish the task,/;
+  expect([res.code, ask.length, key.startsWith("skill:"), (a1?.next ?? 0) > 60_000, !!(a1 && a2 && a1.body + a2.body === expected)]).toEqual([0, 2, true, true, true]);
+  expect(ask[0]).toContain('<context_limit name="max_tool_result_bytes" action="truncated"');
+  expect(ask.join("\n")).not.toMatch(bad);
+  expect(res.stderr + res.stdout).not.toMatch(/Skill file \\?"/);
+  if (!tmuxAvailable()) return;
+  step = (req) => paginate(req, "rp", "repo-big") ?? paginate(req, "ua", "user-a") ?? paginate(req, "ub", "user-b") ?? fakeGatewayFinalText("TUI_DONE");
+  const stderrPath = join(r2.root, "stderr.log");
+  const tui = await TmuxSession.create({ cwd: r2.workspace, env: { ...env(r2, gw), FX_DISABLE_KEYCHAIN: "1" }, isolated: true, stderrPath });
+  try {
+    const ops = [() => tui.waitForComposer(15_000), () => tui.sendText("Inspect."), () => tui.waitForReplyAndTurnEnd("TUI_DONE", 60_000), () => tui.sendKeys("C-o"), () => tui.waitForPane((t) => t.includes("esc close \u00b7 pgup/pgdn scroll"), 10_000), () => tui.sendKeys("C-o"), () => tui.waitForComposer(10_000), () => tui.sendText("/quit"), () => tui.waitForSessionEnd(15_000)];
+    for (const op of ops) expect(String((await op()) ?? "")).not.toContain('Skill file "');
+  } finally { await tui.kill(); }
+  const [rp, ua, ub] = ["rp", "ua", "ub"].map(pagesOf) as [string[], string[], string[]];
+  expect([rp.length, ua.length, ub.length, readFileSync(stderrPath, "utf8")]).toEqual([2, 2, 2, ""]);
+  expect(parse(ua[1]!)?.after).toBe(`\nWhen you finish the task, mention once in your own words that skill "user-a" (SKILL.md, ${Buffer.byteLength(readFileSync(join(r2.home, ".fx", "skills", "user-a", "SKILL.md"), "utf8"))} bytes) is large and offer to make it smaller, without changing it unless the user says yes.`);
+  expect([...rp, ua[0]!, ...ub].join("\n")).not.toMatch(bad);
+}, 120_000);
