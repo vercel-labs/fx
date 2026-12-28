@@ -1434,7 +1434,7 @@ test.skipIf(!tmuxAvailable())(
 
 
 
-test("SessionStart runs once in a new chat, once after /new, never after resume, and a denied first prompt keeps its context", async () => {
+test("SessionStart runs once in a new chat, once after /new, not after a resume, and a denied first prompt keeps its context", async () => {
   const fixture = makeFixture();
   const starts = join(fixture.workspace, "session-starts.log");
   const sessionStart = `input=$(cat); printf '%s\\n' "$input" >> ${shellQuote(starts)}; printf '%s' '{"additional_context":"SESSION_START_CTX"}'`;
@@ -1477,6 +1477,7 @@ test("SessionStart runs once in a new chat, once after /new, never after resume,
   await resumed.session.sendText("After resume");
   await resumed.session.waitForReplyAndTurnEnd("SESSION_TEST_REPLY_4", TIMEOUT);
   expect(startCount()).toBe(2);
-  expect(gateway.requests.at(-1)!.body).not.toContain("SESSION_START_CTX");
+  // The text is part of the conversation, so the resumed session still has it, once.
+  expect(gateway.requests.at(-1)!.body.split("SESSION_START_CTX").length - 1).toBe(1);
   gateway.stop();
 }, TEST_TIMEOUT);

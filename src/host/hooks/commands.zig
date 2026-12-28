@@ -137,6 +137,7 @@ pub const TrustReview = struct {
     folder_refused: bool = false,
     trust_failed: ?trust.Failure = null,
     trust_folder: bool = false,
+    has_project_file: bool = false,
 
     pub fn isEmpty(self: *const TrustReview) bool {
         return self.rows.len == 0 and !self.trust_folder;
@@ -201,6 +202,7 @@ pub fn reviewTrust(alloc: Allocator, home: []const u8, workspace_root: []const u
         try problems.append(arena, .{ .file = loader.trustDisplay(), .message = text });
     }
     result.problems = try problems.toOwnedSlice(arena);
+    result.has_project_file = snapshot.project.exists;
     result.trust_folder = snapshot.project.exists and !folder_trusted;
     var rows: std.ArrayList(Row) = .empty;
     var reviewed: std.ArrayList(trust.ReviewedHook) = .empty;
@@ -721,39 +723,42 @@ fn mcpFailureMessage(arena: Allocator, home: []const u8, failure: config_runtime
 }
 
 pub fn trustAll(arena: Allocator, home: []const u8, workspace_root: []const u8) Allocator.Error!Outcome(Trusted) {
-    var review = try reviewTrust(arena, home, workspace_root);
-    defer review.deinit();
-    if (review.folder_refused) {
-        const refusal = (try folder_trust.resolvedFolderRefusal(arena, review.workspace)) orelse .filesystem_root;
-        return .{ .failed = try fail(arena, "FolderRefused", "{s}", .{folder_trust.refusalText(refusal)}) };
-    }
-    if (review.fatal) |failure| return .{ .failed = failure };
-    const need_change = review.reviewed.len > 0 or review.trust_folder or review.trust_failed != null;
-    var mcp = false;
-    if (need_change) {
-        var change = trust.approve(arena, home, review.workspace, review.reviewed, .trust) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.HooksChanged => return .{ .failed = try fail(arena, "HooksChanged", "a hook file changed while fx read it; run the command again", .{}) },
-            error.FolderRefused => return .{ .failed = try fail(arena, "FolderRefused", "fx does not trust this folder as a whole.", .{}) },
-            else => return .{ .failed = try errorFailure(arena, err) },
-        };
-        switch (change.mcp) {
-            .none => {},
-            .changed => |value| mcp = value,
-            .failed => |failure| {
-                const message = try mcpFailureMessage(arena, home, failure, "trusted the hooks, but could not trust");
-                change.deinit(arena);
-                return .{ .failed = try fail(arena, "McpTrustNotSaved", "{s}", .{message}) };
-            },
+    var attempt: usize = 0;
+    while (attempt < 5) : (attempt += 1) {
+        // The arena owns the review too: the result borrows its rows.
+        const review = try reviewTrust(arena, home, workspace_root);
+        if (review.folder_refused) {
+            const refusal = (try folder_trust.resolvedFolderRefusal(arena, review.workspace)) orelse .filesystem_root;
+            return .{ .failed = try fail(arena, "FolderRefused", "{s}", .{folder_trust.refusalText(refusal)}) };
         }
-        change.deinit(arena);
+        if (review.fatal) |failure| return .{ .failed = failure };
+        var mcp = false;
+        // A trusted folder goes through again, because its MCP servers may still wait: an earlier save of them can have failed.
+        if (review.reviewed.len > 0 or review.has_project_file or review.trust_failed != null) {
+            var change = trust.approve(arena, home, review.workspace, review.reviewed, .trust) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.HooksChanged => continue,
+                error.FolderRefused => return .{ .failed = try fail(arena, "FolderRefused", "fx does not trust this folder as a whole.", .{}) },
+                else => return .{ .failed = try errorFailure(arena, err) },
+            };
+            defer change.deinit(arena);
+            switch (change.mcp) {
+                .none => {},
+                .changed => |value| mcp = value,
+                .failed => |failure| {
+                    const message = try mcpFailureMessage(arena, home, failure, "trusted the hooks, but could not trust");
+                    return .{ .failed = try fail(arena, "McpTrustNotSaved", "{s}", .{message}) };
+                },
+            }
+        }
+        return .{ .ok = .{
+            .rows = review.rows,
+            .mcp = mcp,
+            .folder = review.workspace,
+            .file = try folder_trust.path(arena, home),
+        } };
     }
-    return .{ .ok = .{
-        .rows = try arena.dupe(Row, review.rows),
-        .mcp = mcp,
-        .folder = try arena.dupe(u8, review.workspace),
-        .file = try folder_trust.path(arena, home),
-    } };
+    return .{ .failed = try fail(arena, "HooksChanged", "a hook file changed while fx read it; run the command again", .{}) };
 }
 
 pub const Untrusted = struct {
