@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import pathlib, re, unittest
+import pathlib, random, re, unittest
 from typing import NamedTuple
 
 from scripts.tests.test_ci_modules import ci_runs_module
@@ -135,6 +135,37 @@ class CodeownersTests(unittest.TestCase):
             with self.subTest(case=case):
                 got = validate_codeowners(bad)
                 self.assertTrue(bad != VALID_TEXT and all(m in got for m in want), (want, got))
+
+    def test_fuzz_parser_validator_and_resolution(self) -> None:
+        rng, lines = random.Random(0x20261228), VALID_TEXT.splitlines()
+        toks = tuple("ab/._- #*?[]!\\@\t\r\n\x00\x0b\x0c\x1b\x7f\u00a0\u2028\u202e\ufeff") + ("\r\n",)
+        bad_ch = "\x00\x01\x07\t\x0b\x0c\r\x1b\x7f\u00a0\u2028\u202e\ufeff\u00e9\udc80\udcff"
+        segs = ("a", "b", "sdk", "scripts", "README.md", ".github", "x-1", "sdk2")
+        edge = ("", " " * 4096, "\n" * 4096, "\r\n" * 1024, "\t" * 4096, "/a " + " " * 2048 + "@x\n")
+        ins = lambda t, c, hi: t[: (q := rng.randint(0, hi))] + c + t[q:]
+        for i in range(800):
+            s = edge[i] if i < len(edge) else rng.randbytes(rng.randint(0, 128)).decode("utf-8", "surrogateescape") if i % 3 == 0 else "".join(rng.choices(toks, k=rng.randint(0, 128)))
+            self.assertEqual((list, list), tuple(map(type, parse_codeowners(s))))
+            canon = s.endswith("\n") and not s.endswith("\n\n") and all(ln == ln.strip(" ") and ln.isascii() and ln.isprintable() for ln in s[:-1].split("\n")) and [ln for ln in s[:-1].split("\n") if ln and not ln.startswith("#")] == lines
+            self.assertEqual(canon, not validate_codeowners(s), (i, repr(s[:160])))
+            rules = [Entry(j + 1, p, ow, f"{p} {' '.join(ow)}") for j in range(rng.randint(0, 8)) for p in (("/" if rng.randrange(2) else "") + "/".join(rng.choices(segs, k=rng.randint(1, 3))) + ("/" if rng.randrange(2) else ""),) for ow in (tuple(f"@o{rng.randrange(5)}" + (f"/t{rng.randrange(3)}" if rng.randrange(3) == 0 else "") for _ in range(rng.randint(1, 3))),)]
+            if rules and all(r.pattern.startswith("/") for r in rules) and len({r.pattern for r in rules}) == len(rules):
+                self.assertEqual((rules, []), parse_codeowners("".join(f"{r.raw}\n" for r in rules)), i)
+            probe = ("/" if rng.randrange(2) else "") + "/".join(rng.choices(segs, k=rng.randint(1, 4))) + ("/" if rng.randrange(4) == 0 else "")
+            trace = match_trace(rules, probe)
+            self.assertEqual((trace[-1].pattern, trace[-1].owners) if trace else None, resolve_owners(rules, probe), (i, probe, rules))
+            ls, k, m = lines.copy(), rng.randrange(len(lines)), i % 8
+            pat = ls[k].split(" ", 1)[0]
+            if m == 0: del ls[k]
+            elif m == 1: j = (k + rng.randrange(1, len(ls))) % len(ls); ls[k], ls[j] = ls[j], ls[k]
+            elif m == 2: ls[k] = ls[k][1:]
+            elif m == 3: ls[k] += f" @u{rng.randrange(9)}"
+            elif m == 4 and rng.randrange(2): ls.insert(k, f"# {rng.choice(bad_ch)}")
+            elif m == 4: ls[k] = ins(ls[k], rng.choice(bad_ch), len(ls[k]))
+            elif m == 5: ls[k] = ins(ls[k], " ", len(ls[k]))
+            elif m == 6: ls[k] = "/" + ls[k][len(pat):] if rng.randrange(8) == 0 else ins(ls[k], rng.choice(("!", "[", "]", "*", "?", "\\", "//")), len(pat))
+            mut = (VALID_TEXT[:-1] if rng.randrange(2) else VALID_TEXT + "\n") if m == 7 else "".join(f"{x}\n" for x in ls)
+            self.assertTrue(mut != VALID_TEXT and validate_codeowners(mut), (i, m, repr(mut)))
 
 
 if __name__ == "__main__":
