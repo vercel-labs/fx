@@ -1,4 +1,5 @@
 const std = @import("std");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -115,15 +116,13 @@ fn prepareInput(ctx: tool_dispatch.DispatchContext, input: *const Input) !skill_
     const locations = if (ctx.skill_locations) |value| value.* else skill_contract.Locations{};
     const location = if (input.location) |value| try locations.resolve(ctx.allocator, value) else null;
     defer if (location) |value| ctx.allocator.free(value);
-    if (location) |path| {
-        for (locations.skills) |skill| {
-            if (!std.mem.eql(u8, skill.path, path)) continue;
-            return skill_invocation.prepareIdentity(ctx.allocator, .{ .skills = locations.skills, .diagnostics = locations.diagnostics }, input.name, path, ctx.max_tool_result_bytes);
-        }
-        if (std.mem.startsWith(u8, input.location.?, "skill:")) {
-            return skill_invocation.prepareIdentity(ctx.allocator, .{ .skills = locations.skills, .diagnostics = locations.diagnostics }, input.name, path, ctx.max_tool_result_bytes);
-        }
-    }
+    const from_catalog = if (location) |path| blk: {
+        if (std.mem.startsWith(u8, input.location.?, "skill:")) break :blk true;
+        for (locations.skills) |skill| if (std.mem.eql(u8, skill.path, path)) break :blk true;
+        break :blk false;
+    } else false;
+    debug_trace.logf("skills", "event=skill_resolve v=1 resolution={s} has_location={} offset={d}", .{ if (from_catalog) @as([]const u8, "catalog") else "scan", input.location != null, input.offset });
+    if (from_catalog) return skill_invocation.prepareIdentity(ctx.allocator, .{ .skills = locations.skills, .diagnostics = locations.diagnostics }, input.name, location, ctx.max_tool_result_bytes);
     var discovery = try builtin_skills.loadVisibleSkillsForTool(ctx.allocator, ctx.workspace_root, ctx.skills_dir);
     defer discovery.deinit(ctx.allocator);
     skill_runtime.traceDiagnostics("skill_tool", discovery.diagnostics);

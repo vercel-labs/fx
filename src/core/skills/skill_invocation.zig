@@ -10,10 +10,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const context_limits = @import("../config/context_limits.zig");
-const test_debug_trace = if (@import("builtin").is_test)
-    @import("../shared/debug_trace.zig")
-else
-    struct {};
+const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 const ambiguous_skill_suffix_fmt = "; {d} additional advertised location{s} omitted by the {d}-byte tool-result limit. Refresh available skills and retry with an advertised name and location.";
@@ -63,6 +60,12 @@ const LoadOptions = struct {
     test_after_candidate_validation: if (@import("builtin").is_test) ?TestLoadHook else void =
         if (@import("builtin").is_test) null else {},
 };
+const HintState = enum { shown, already_shown, ineligible_surface, ineligible_source, no_room, none };
+fn finishLoad(alloc: Allocator, result: ExecuteResult, discovery_notice: *?[]u8, max_tool_result_bytes: ?usize, mode: []const u8, reads: usize, offset: usize, next_offset: usize, limit: []const u8, hint: HintState) error{OutOfMemory}!ExecuteResult {
+    const final = try attachOwnedDiscoveryNotice(alloc, result, discovery_notice, max_tool_result_bytes);
+    debug_trace.logf("skills", "event=skill_load v=1 mode={s} outcome={s} reads={d} offset={d} next_offset={d} output_bytes={d} max_bytes={d} limit={s} hint={t}", .{ mode, if (final == .loaded) "loaded" else "failed", reads, offset, next_offset, final.modelOutput().len, max_tool_result_bytes orelse 0, limit, hint });
+    return final;
+}
 
 const ExecuteOutput = skill_contract.ExecuteOutput;
 
@@ -800,7 +803,9 @@ fn loadByIdentityWithOptions(
     }
 
     const candidate = if (opened_candidate) |*current| current else unreachable;
+    var resource_reads: usize = 0;
     const resource_read = try readSkillResource(alloc, candidate, resource_path, limits.skill_file_bytes, options.cancel_flag);
+    resource_reads += 1;
     defer alloc.free(resource_read.bytes);
     if (options.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
     if (!skill_runtime.resourceIsSkillFile(resource_path)) {
@@ -808,12 +813,12 @@ fn loadByIdentityWithOptions(
     }
     if (options.mode == .whole) {
         if (resource_read.observed_bytes > resource_read.bytes.len) {
-            return attachOwnedDiscoveryNotice(alloc, try contextLimitFailure(alloc, try formatSkillFileBlocked(
+            return finishLoad(alloc, try contextLimitFailure(alloc, try formatSkillFileBlocked(
                 alloc,
                 resource_path,
                 resource_read.observed_bytes,
                 limits.skill_file_bytes,
-            )), &discovery_notice, max_tool_result_bytes);
+            )), &discovery_notice, max_tool_result_bytes, "whole", resource_reads, 0, 0, "skill_file_bytes", .none);
         }
         if (skill_runtime.resourceIsSkillFile(resource_path)) {
             const metadata = switch (skill_contract.resolveMetadata(skill_contract.parseSkillFile(resource_read.bytes), std.Io.Dir.path.basename(skill.path))) {
@@ -823,14 +828,14 @@ fn loadByIdentityWithOptions(
             if (!std.mem.eql(u8, metadata.name, skill.name)) return error.SkillResourceChanged;
         }
         if (limits.skill_chunk_bytes.source != .compiled_default and resource_read.bytes.len > limits.skill_chunk_bytes.effectiveBytes()) {
-            return attachOwnedDiscoveryNotice(alloc, try contextLimitFailure(alloc, try formatSkillChunkBlocked(
+            return finishLoad(alloc, try contextLimitFailure(alloc, try formatSkillChunkBlocked(
                 alloc,
                 skill.name,
                 resource_path,
                 resource_read.bytes.len,
                 limits.skill_chunk_bytes,
                 0,
-            )), &discovery_notice, max_tool_result_bytes);
+            )), &discovery_notice, max_tool_result_bytes, "whole", resource_reads, 0, 0, "skill_chunk_bytes", .none);
         }
         var full: std.Io.Writer.Allocating = .init(alloc);
         defer full.deinit();
@@ -848,7 +853,7 @@ fn loadByIdentityWithOptions(
             defer alloc.free(output);
             const message = try alloc.print("Complete skill content exceeds max_tool_result_bytes ({d} bytes). No complete instructions were loaded.", .{primary_budget});
             defer alloc.free(message);
-            return attachOwnedDiscoveryNotice(alloc, .{ .failure = .{ .model_output = try boundedSkillError(alloc, message, primary_budget) } }, &discovery_notice, max_tool_result_bytes);
+            return finishLoad(alloc, .{ .failure = .{ .model_output = try boundedSkillError(alloc, message, primary_budget) } }, &discovery_notice, max_tool_result_bytes, "whole", resource_reads, 0, 0, "max_tool_result_bytes", .none);
         }
         const notice = if (!std.mem.eql(u8, output, full.written()))
             alloc.dupe(u8, "fx removed unsafe characters from the skill before the model read it\n") catch |err| {
@@ -857,32 +862,32 @@ fn loadByIdentityWithOptions(
             }
         else
             null;
-        return attachOwnedDiscoveryNotice(alloc, .{ .loaded = .{ .model_output = output, .notice = notice, .complete = true } }, &discovery_notice, max_tool_result_bytes);
+        return finishLoad(alloc, .{ .loaded = .{ .model_output = output, .notice = notice, .complete = true } }, &discovery_notice, max_tool_result_bytes, "whole", resource_reads, 0, resource_read.bytes.len, "none", .none);
     }
     if (offset > resource_read.bytes.len or !std.unicode.utf8ValidateSlice(resource_read.bytes[0..offset])) {
-        return attachOwnedDiscoveryNotice(alloc, .{ .failure = .{ .model_output = try alloc.dupe(u8, "skill offset must be at a valid UTF-8 boundary within the selected resource") } }, &discovery_notice, max_tool_result_bytes);
+        return finishLoad(alloc, .{ .failure = .{ .model_output = try alloc.dupe(u8, "skill offset must be at a valid UTF-8 boundary within the selected resource") } }, &discovery_notice, max_tool_result_bytes, "chunk", resource_reads, offset, offset, "none", .none);
     }
     if (offset == resource_read.bytes.len and resource_read.observed_bytes > resource_read.bytes.len) {
-        return attachOwnedDiscoveryNotice(alloc, try contextLimitFailure(alloc, try formatSkillFileBlocked(
+        return finishLoad(alloc, try contextLimitFailure(alloc, try formatSkillFileBlocked(
             alloc,
             resource_path,
             resource_read.observed_bytes,
             limits.skill_file_bytes,
-        )), &discovery_notice, max_tool_result_bytes);
+        )), &discovery_notice, max_tool_result_bytes, "chunk", resource_reads, offset, offset, "skill_file_bytes", .none);
     }
 
     const remaining = resource_read.bytes[offset..];
     const chunk_limit = limits.skill_chunk_bytes;
     const chunk_len = context_limits.lineSafePrefixLength(remaining, chunk_limit.effectiveBytes());
     if (remaining.len > 0 and chunk_len == 0) {
-        return attachOwnedDiscoveryNotice(alloc, try contextLimitFailure(alloc, try formatSkillChunkBlocked(
+        return finishLoad(alloc, try contextLimitFailure(alloc, try formatSkillChunkBlocked(
             alloc,
             skill.name,
             resource_path,
             remaining.len,
             chunk_limit,
             offset,
-        )), &discovery_notice, max_tool_result_bytes);
+        )), &discovery_notice, max_tool_result_bytes, "chunk", resource_reads, offset, offset, "skill_chunk_bytes", .none);
     }
     const next_offset = offset + chunk_len;
     const chunk_truncated = next_offset < resource_read.bytes.len;
@@ -939,7 +944,7 @@ fn loadByIdentityWithOptions(
     else
         null;
 
-    return attachOwnedDiscoveryNotice(alloc, .{ .loaded = .{ .model_output = model_content, .notice = notice } }, &discovery_notice, max_tool_result_bytes);
+    return finishLoad(alloc, .{ .loaded = .{ .model_output = model_content, .notice = notice } }, &discovery_notice, max_tool_result_bytes, "chunk", resource_reads, offset, next_offset, if (chunk_truncated) "skill_chunk_bytes" else if (file_blocked) "skill_file_bytes" else "none", .none);
 }
 
 fn formatDiscoveryNotice(
@@ -2414,9 +2419,9 @@ test "skill invocation preserves strict discovery diagnostics without a profile 
     defer alloc.free(tmp_root);
     const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_root, "skill-tool-trace.log" });
     defer alloc.free(trace_path);
-    test_debug_trace.resetForTest();
-    defer test_debug_trace.resetForTest();
-    try test_debug_trace.configureForTestWithScopes(alloc, trace_path, "skills");
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "skills");
 
     try tmp.dir.createDirPath(io_mod.getIo(), "custom-skills/invalid");
     {
@@ -2448,7 +2453,7 @@ test "skill invocation preserves strict discovery diagnostics without a profile 
         tool_result_limits.default_max_tool_result_bytes,
     );
     defer freeExecuteResult(alloc, result);
-    test_debug_trace.shutdown();
+    debug_trace.shutdown();
 
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
