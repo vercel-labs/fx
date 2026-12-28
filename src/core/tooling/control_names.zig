@@ -23,7 +23,7 @@ const tool_names = @import("../mcp/tool_names.zig");
 /// an MCP server or tool were decided as.
 const retired = [_][]const u8{ "capability_search", "mcp_select_tool" };
 
-pub fn isRetired(name: []const u8) bool {
+fn isRetired(name: []const u8) bool {
     for (retired) |item| if (std.mem.eql(u8, item, name)) return true;
     return false;
 }
@@ -507,11 +507,6 @@ pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: [
     try writer.print("Profile {f} lists {f}, which is not a tool fx has, so fx ignores it.", .{ shown_profile, shown_entry });
     try writeDidYouMean(writer, bang, closest(name, .profile, list));
     return true;
-}
-
-/// Writes what hook `hook` matching `name`, a retired name, misses. Terminal-safe.
-pub fn writeHookMatcherWarning(writer: *std.Io.Writer, hook: []const u8, name: []const u8) std.Io.Writer.Error!void {
-    try writer.print("Hook {f} matches {f}, which is never a tool's name, so that name never makes it run. Match toolbox, which hooks match for every search and open.", .{ text_utils.terminalSafe(hook), text_utils.terminalSafe(name) });
 }
 
 fn writeDidYouMean(writer: *std.Io.Writer, bang: []const u8, suggestion: ?[]const u8) std.Io.Writer.Error!void {

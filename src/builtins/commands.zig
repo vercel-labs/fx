@@ -232,17 +232,26 @@ const replay_option_docs = [_]command_specs.OptionDoc{
     json_option,
 };
 
-/// `fx hook` options for list, show, enable, and disable: `--json` only.
+/// `fx hook` options for list, show, remove, enable, and disable: `--json` only.
 const hook_option_docs = [_]command_specs.OptionDoc{json_option};
 
-/// `--match <value>` for `fx hook test`: the tool name, trigger, or other value hooks match on.
-const hook_match_option = command_specs.OptionDoc{ .flag = "--match <value>", .description = "Tool name, trigger, or other value the hooks match on" };
+/// `--tool <name>` for `fx hook add`: the tool the hook matches.
+const hook_tool_option = command_specs.OptionDoc{ .flag = "--tool <name>", .description = "Tool name the hook matches" };
 
-/// `--input <json>` for `fx hook test`: a JSON object whose keys become the event's fields.
-const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .description = "JSON object whose keys become the event's fields" };
+/// `--project` for `fx hook add`: write to `.fx/hooks.json` instead of the user's file.
+const hook_project_option = command_specs.OptionDoc{ .flag = "--project", .description = "Write the hook to this folder's .fx/hooks.json" };
+
+/// `--` for `fx hook add`: the command and its arguments follow.
+const hook_dash_option = command_specs.OptionDoc{ .flag = "--", .description = "The command and its arguments follow" };
+
+/// `fx hook add` options.
+const hook_add_options = [_]command_specs.OptionDoc{ hook_tool_option, hook_project_option, json_option, hook_dash_option };
+
+/// `--input <json>` for `fx hook test`: the tool input (or event text) to send.
+const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .description = "JSON tool input, or text for other events" };
 
 /// `fx hook test` options.
-const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
+const hook_test_options = [_]command_specs.OptionDoc{ hook_input_option, json_option };
 
 /// How many recent runs `fx hook log` shows when `--limit` is not given. Its
 /// help and its parser read it from here.
@@ -262,18 +271,20 @@ const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .descr
 const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
 
 /// Every flag the `fx hook` parser reads. Each subcommand offers only its own.
-const hook_parse_option_docs = [_]command_specs.OptionDoc{ json_option, hook_match_option, hook_input_option, hook_limit_option };
+const hook_parse_option_docs = [_]command_specs.OptionDoc{ json_option, hook_tool_option, hook_project_option, hook_input_option, hook_limit_option, hook_dash_option };
 
 /// `fx hook` subcommands. `ls` names the list action and is not listed.
 const hook_subcommands = [_]command_specs.SubcommandDoc{
+    .{ .usage = "add ID EVENT [--tool NAME] [--project] -- COMMAND", .description = "Add a hook to your own file, or with --project to this folder's file", .options = &hook_add_options },
+    .{ .usage = "remove ID", .description = "Delete a hook from its file", .options = &hook_option_docs },
     .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_option_docs },
-    .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_option_docs },
-    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_option_docs },
+    .{ .usage = "show ID", .description = "Show one hook: its keys, event, state, and file", .options = &hook_option_docs },
+    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hooks, after a list of each hook", .options = &hook_option_docs },
     .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_option_docs },
     .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_option_docs },
     .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_option_docs },
-    .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
-    .{ .usage = "log", .description = "Show the most recent hook runs: the event, how many hooks ran, and what they decided", .options = &hook_log_options },
+    .{ .usage = "test ID [--input JSON]", .description = "Run one hook on a sample input and show what it answered; the hook command really runs", .options = &hook_test_options },
+    .{ .usage = "log", .description = "Show the most recent hook runs: the event, hook, and decision", .options = &hook_log_options },
 };
 
 /// The `fx mcp` subcommands.
@@ -499,10 +510,10 @@ const top_level_specs_src = [_]TopLevelSpec{
         .token = "hook",
         .aliases = &.{"hooks"},
         .usage = "hook <command> ...",
-        .summary = "List, show, trust, enable, and disable hooks without opening the interactive shell",
+        .summary = "Add, remove, list, show, trust, and test hooks without opening the interactive shell",
         .subcommands = &hook_subcommands,
         .details = &.{
-            "A folder's hooks run only after you trust the folder, and your own hook files only after you approve them.",
+            "A folder's hooks run only after you trust the folder, and your own hooks only after you add or trust them.",
             "A change to a hook file stops its hooks until you trust them again.",
             "A folder's trust covers the scripts its hooks run: a changed script runs without asking again.",
         },
@@ -1038,7 +1049,7 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .allowlist, .command = "/allowlist", .help_entry = "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]", .completion_description = "manage trusted commands, tools, and URLs", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .undo, .command = "/undo", .help_entry = "/undo", .completion_description = "undo the latest tracked file operation", .presentation_category = .session },
     .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|show|add|remove|login|logout|approve|reject]", .completion_description = "manage MCP servers and their logins", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|untrust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
+    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [add|remove|list|show|trust|untrust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product, .show_in_welcome = true },

@@ -108,7 +108,7 @@ pub const EventName = enum {
 };
 
 /// The user events, in enum order. Internal events are left out.
-pub const user_events: [23]EventName = .{
+const user_events: [23]EventName = .{
     .session_start,
     .session_end,
     .user_prompt_submit,

@@ -595,7 +595,7 @@ pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32
 }
 
 /// The file whose lock `lockWriters` takes for the trust file at `file_path`: `<file_path>.lock`. Owned by `alloc`.
-pub fn lockPath(alloc: std.mem.Allocator, file_path: []const u8) ![]u8 {
+fn lockPath(alloc: std.mem.Allocator, file_path: []const u8) ![]u8 {
     return fmt_rt.allocPrint(alloc, "{s}.lock", .{file_path});
 }
 

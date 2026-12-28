@@ -18,3 +18,4 @@ pub const PermissionBy = runner.PermissionBy;
 pub const NoticeSink = runner.NoticeSink;
 pub const Options = runner.Options;
 pub const Hooks = runner.Hooks;
+pub const commands = @import("commands.zig");

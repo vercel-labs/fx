@@ -17,10 +17,10 @@ const Writer = std.Io.Writer;
 const max_file_bytes = hooks_lib.limits.max_file_bytes;
 
 pub const project_display = ".fx/hooks.json";
-fn ownDisplay() []const u8 {
+pub fn ownDisplay() []const u8 {
     return profile_paths.displayText("~/.fx/hooks.json");
 }
-fn trustDisplay() []const u8 {
+pub fn trustDisplay() []const u8 {
     return profile_paths.displayText("~/.fx/hooks-trust.json");
 }
 
@@ -405,7 +405,7 @@ fn loadFile(
     }
 }
 
-fn written(arena: Allocator, comptime func: anytype, args: anytype) Allocator.Error![]const u8 {
+pub fn written(arena: Allocator, comptime func: anytype, args: anytype) Allocator.Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
     defer out.deinit();
     @call(.auto, func, .{&out.writer} ++ args) catch return error.OutOfMemory;
@@ -417,11 +417,19 @@ fn writtenSafe(arena: Allocator, comptime func: anytype, args: anytype) Allocato
     return text_utils.dupeTerminalSafeText(arena, raw);
 }
 
-fn refusalText(arena: Allocator, file_name: []const u8, refused: hooks_lib.Refusal) Allocator.Error![]const u8 {
-    return written(arena, hooks_lib.messages.writeRefusal, .{ file_name, refused });
+pub fn refusalText(arena: Allocator, file_name: []const u8, refused: hooks_lib.Refusal) Allocator.Error![]const u8 {
+    return writtenSafe(arena, hooks_lib.messages.writeRefusal, .{ file_name, refused });
 }
 
-fn oldFormatText(arena: Allocator, file_name: []const u8, old: hooks_lib.OldFormat) Allocator.Error![]const u8 {
+pub fn problemText(arena: Allocator, file_name: []const u8, problem: hooks_lib.Problem) Allocator.Error![]const u8 {
+    return writtenSafe(arena, hooks_lib.messages.writeProblem, .{ file_name, problem });
+}
+
+pub fn duplicateText(arena: Allocator, file_name: []const u8, id: []const u8) Allocator.Error![]const u8 {
+    return writtenSafe(arena, hooks_lib.messages.writeDuplicateAcross, .{ file_name, id, ownDisplay() });
+}
+
+pub fn oldFormatText(arena: Allocator, file_name: []const u8, old: hooks_lib.OldFormat) Allocator.Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
     defer out.deinit();
     hooks_lib.messages.writeOldFormat(&out.writer, file_name, old.new_text, old.removed_events) catch return error.OutOfMemory;
@@ -436,7 +444,7 @@ fn stopWithHint(arena: Allocator, first: []const u8) Allocator.Error![]const u8 
     return std.mem.concat(arena, u8, &.{ first, "\n", hooks_lib.messages.fix_hint });
 }
 
-fn trustFailureReason(failure: trust.Failure) []const u8 {
+pub fn trustFailureReason(failure: trust.Failure) []const u8 {
     return switch (failure) {
         .unsafe => "other users can write it.",
         .not_regular => "it is not a regular file.",
@@ -457,13 +465,13 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         const first = if (snapshot.own.old_format) |old|
             try oldFormatText(arena, ownDisplay(), old)
         else
-            try text_utils.dupeTerminalSafeText(arena, try refusalText(arena, ownDisplay(), snapshot.own.refusal.?));
+            try refusalText(arena, ownDisplay(), snapshot.own.refusal.?);
         stop = try stopWithHint(arena, first);
     } else if (project_bad) {
         const first = if (snapshot.project.old_format) |old|
             try oldFormatText(arena, project_display, old)
         else
-            try text_utils.dupeTerminalSafeText(arena, try refusalText(arena, project_display, snapshot.project.refusal.?));
+            try refusalText(arena, project_display, snapshot.project.refusal.?);
         stop = try stopWithHint(arena, first);
     } else if (snapshot.trust_failed != null and (snapshot.own.exists or snapshot.project.exists)) {
         var raw: Writer.Allocating = .init(arena);
@@ -478,32 +486,29 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         const text = if (snapshot.own.old_format) |old|
             try oldFormatText(arena, ownDisplay(), old)
         else
-            try text_utils.dupeTerminalSafeText(arena, try refusalText(arena, ownDisplay(), snapshot.own.refusal.?));
+            try refusalText(arena, ownDisplay(), snapshot.own.refusal.?);
         try messages.append(arena, text);
     }
     if (snapshot.project.state == .untrusted) {
         const text = if (snapshot.project.old_format) |old|
             try oldFormatText(arena, project_display, old)
         else
-            try text_utils.dupeTerminalSafeText(arena, try refusalText(arena, project_display, snapshot.project.refusal.?));
+            try refusalText(arena, project_display, snapshot.project.refusal.?);
         try messages.append(arena, text);
     }
 
     if (snapshot.own.state == .ok) {
         for (snapshot.own.problems) |problem| {
-            try messages.append(arena, try writtenSafe(arena, hooks_lib.messages.writeProblem, .{ ownDisplay(), problem }));
+            try messages.append(arena, try problemText(arena, ownDisplay(), problem));
         }
     }
     if (snapshot.project.state == .ok) {
         for (snapshot.project.problems) |problem| {
-            try messages.append(arena, try writtenSafe(arena, hooks_lib.messages.writeProblem, .{ project_display, problem }));
+            try messages.append(arena, try problemText(arena, project_display, problem));
         }
     }
     for (snapshot.duplicates) |duplicate| {
-        var raw: Writer.Allocating = .init(arena);
-        defer raw.deinit();
-        hooks_lib.messages.writeDuplicateAcross(&raw.writer, duplicate.file_display, duplicate.id, ownDisplay()) catch return error.OutOfMemory;
-        try messages.append(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
+        try messages.append(arena, try duplicateText(arena, duplicate.file_display, duplicate.id));
     }
 
     var own_new: std.ArrayList([]const u8) = .empty;

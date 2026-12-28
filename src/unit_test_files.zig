@@ -819,6 +819,7 @@ test {
     _ = @import("hooks/match.zig");
     _ = @import("hooks/merge.zig");
     _ = @import("hooks/protocol.zig");
+    _ = @import("host/hooks/commands.zig");
     _ = @import("host/hooks/contract_test.zig");
     _ = @import("host/hooks/loader.zig");
     _ = @import("host/hooks/log.zig");

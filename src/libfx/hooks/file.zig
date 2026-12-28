@@ -108,7 +108,7 @@ fn arrayItems(value: Value) ?[]Value {
     };
 }
 
-fn validId(id: []const u8) bool {
+pub fn validId(id: []const u8) bool {
     if (id.len == 0) return false;
     for (id) |c| if (std.mem.indexOfScalar(u8, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", c) == null) return false;
     return true;
@@ -1829,4 +1829,35 @@ fn shuffledTags(random: std.Random) [std.enums.values(types.Tag).len]types.Tag {
         std.mem.swap(types.Tag, &tags[i], &tags[j]);
     }
     return tags;
+}
+
+test "hook files nested 300, 10000, and 500000 levels are refused without a crash" {
+    for ([_]usize{ 300, 10_000, 500_000 }) |depth| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const bytes = try arena.alloc(u8, depth * 2);
+        @memset(bytes[0..depth], '[');
+        @memset(bytes[depth..], ']');
+        const parsed = try parseFile(arena, bytes);
+        try std.testing.expect(parsed != .hooks);
+    }
+}
+
+test "old-format hook files nested 300, 10000, and 500000 levels are refused without a crash" {
+    for ([_]usize{ 300, 10_000, 500_000 }) |depth| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const list = try arena.alloc(u8, depth * 2);
+        @memset(list[0..depth], '[');
+        @memset(list[depth..], ']');
+        const bytes = try std.mem.concat(arena, u8, &.{
+            "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"g\",\"command\":\"echo ",
+            list,
+            "\"}]}]}}",
+        });
+        const parsed = try parseFile(arena, bytes);
+        try std.testing.expect(parsed != .hooks);
+    }
 }
