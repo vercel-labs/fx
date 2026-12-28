@@ -197,6 +197,8 @@ pub const EndNotice = struct {
 };
 
 pub const PendingRun = struct {
+    /// Non-owning slice aliasing `StartCapturedInput.execution_id` when returned
+    /// by `startCapturedDeferred`; replace with a duplicate to outlive it.
     execution_id: []const u8,
     started_ms: i64,
     yield_time_ms: u32,
@@ -1272,6 +1274,7 @@ pub const Runtime = struct {
         return self.change_seq;
     }
 
+    /// Admits a captured command; `.pending.execution_id` borrows `input.execution_id`.
     pub noinline fn startCapturedDeferred(self: *Runtime, alloc: Allocator, input: *const StartCapturedInput) !DeferredStart {
         if (input.yield_time_ms > contract.max_wait_ceiling_ms) {
             if (input.end_notice) |n| n.send();
@@ -1286,6 +1289,7 @@ pub const Runtime = struct {
             return err;
         };
         const entry = admission.entry;
+        defer self.releaseEntry(entry);
         errdefer if (admission.created) self.cancelUnpublished(entry.execution_id);
         if (!admission.created) {
             if (input.end_notice) |n| n.send();
@@ -1307,7 +1311,13 @@ pub const Runtime = struct {
         const quiet_wait = quiet_notice.beginWait(started_ms, entry.last_output_ms, input.yield_time_ms, limit_ms);
         entry.maybeRefreshBaselineAtWaitStartLocked(quiet_wait.armed, input.yield_time_ms, limit_ms);
         entry.mutex.unlock(zio);
-        return .{ .pending = .{ .execution_id = entry.execution_id, .started_ms = started_ms, .yield_time_ms = input.yield_time_ms, .quiet_wait = quiet_wait, .steer_yield_immediate = input.steer_yield_immediate } };
+        return .{ .pending = .{
+            .execution_id = input.execution_id,
+            .started_ms = started_ms,
+            .yield_time_ms = input.yield_time_ms,
+            .quiet_wait = quiet_wait,
+            .steer_yield_immediate = input.steer_yield_immediate,
+        } };
     }
 
     const CapturedStep = union(enum) { still_running, done: bool, cancelled };
@@ -2214,6 +2224,7 @@ pub const Runtime = struct {
         created: bool,
     };
 
+    /// Caller owns one `active_operations` hold on `entry` and releases it via `releaseEntry`.
     fn admitCaptured(self: *Runtime, input: StartCapturedInput) !AdmissionResult {
         const trace_on = debug_trace.isScopeEnabled(trace_scope);
         var admitted: ?struct { created: bool, active_operations: usize, pending_delete: bool } = null;
@@ -2233,6 +2244,7 @@ pub const Runtime = struct {
             if (!existing.matchesCapturedInput(input)) {
                 return error.ExecutionIdentityConflict;
             }
+            existing.active_operations += 1;
             admitted = .{
                 .created = false,
                 .active_operations = existing.active_operations,
@@ -2259,6 +2271,7 @@ pub const Runtime = struct {
                 return err;
             };
         }
+        entry.active_operations = 1;
         const next = contract.transition(entry.state, entry.barrier, .child_started);
         entry.state = next.state;
         entry.barrier = next.barrier;
@@ -2846,7 +2859,7 @@ const GatedRoute = enum {
 /// Admits the command for `route`, published as a zero-yield run is, whose
 /// worker waits at the closed start gate, in front of its first cancel point,
 /// until the test opens the gate: the order a slow supervisor start gives on
-/// macOS.
+/// macOS. Caller releases the returned entry via `runtime.releaseEntry`.
 fn admitBehindClosedGate(runtime: *Runtime, route: GatedRoute) !*Entry {
     var input = StartCapturedInput{
         .execution_id = gated_execution_id,
@@ -2861,6 +2874,7 @@ fn admitBehindClosedGate(runtime: *Runtime, route: GatedRoute) !*Entry {
     };
     input.authority = testAuthority(input);
     const entry = (try runtime.admitCaptured(input)).entry;
+    errdefer runtime.releaseEntry(entry);
     const zio = io_mod.getIo();
     entry.mutex.lockUncancelable(zio);
     entry.published_running = true;
@@ -2877,6 +2891,7 @@ fn expectStopBeforeStartReportsStopped(route: GatedRoute, mode: Runtime.StopMode
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     const entry = try admitBehindClosedGate(&runtime, route);
+    defer runtime.releaseEntry(entry);
 
     // A zero settle ceiling requests the stop and returns at once, while the
     // worker still waits at the gate. That unsettled answer is not under test.
@@ -2917,7 +2932,8 @@ fn expectNoStopCancelBeforeStartLeavesLost(route: GatedRoute) !void {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
-    _ = try admitBehindClosedGate(&runtime, route);
+    const entry = try admitBehindClosedGate(&runtime, route);
+    defer runtime.releaseEntry(entry);
 
     // Shutdown sets `cancel` with no stop request, then opens the gate and
     // joins the worker.
@@ -5432,6 +5448,7 @@ test "captured waits, stop settle, and quiet durations ignore wall clock jumps" 
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     const entry = try admitBehindClosedGate(&runtime, .shell);
+    defer runtime.releaseEntry(entry);
     defer {
         JumpClock.watched.store(0, .seq_cst);
         JumpClock.virtual_now.store(false, .seq_cst);
