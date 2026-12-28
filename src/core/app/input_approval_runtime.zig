@@ -102,7 +102,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     // first; a yes the gate drops leaves the choice the
                     // person saw.
                     const picked = agent.approval_prompt.decision.choice_index;
-                    const submit_result = try submitPermissionChoice(app, agent, decision, shown_choice, picked, .keys);
+                    const submit_result = try submitPermissionChoice(app, agent, decision, shown_choice, picked);
                     if (submit_result == .blocked) {
                         agent.approval_prompt.decision.choice_index = shown_choice;
                     } else if (submit_result == .submitted and action == .number) {
@@ -230,33 +230,6 @@ pub fn ApprovalRuntime(comptime App: type) type {
             requestActiveSurfaceFrame(app);
         }
 
-        pub const ExternalOutcome = enum { applied, not_shown, no_active_approval };
-
-        /// An answer from the control channel, whose caller already proved
-        /// what its controller saw: the signed wait it answers matches the
-        /// open approval (`approvalMismatch`). A command needs no TUI frame on
-        /// top of that; a file still needs one, as before.
-        pub fn submitExternalDecision(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !ExternalOutcome {
-            if (!agent.approval_prompt.isActive()) return .no_active_approval;
-            // An answer from another surface names its decision, not a key:
-            // the choice it grants is the one whose label must have shown.
-            const shown = agent.approval_prompt.decision.choice_index;
-            const picked: u8 = switch (decision) {
-                .once => 0,
-                .always => 1,
-                else => shown,
-            };
-            return switch (try submitPermissionChoice(app, agent, decision, shown, picked, .signed_wait)) {
-                .submitted => .applied,
-                .blocked => .not_shown,
-            };
-        }
-
-        /// Where an answer came from, which says what proves the person saw
-        /// the approval: a TUI frame for keys, the matched signed wait for the
-        /// control channel.
-        const AnswerSource = enum { keys, signed_wait };
-
         const ChoiceOutcome = enum { submitted, blocked };
 
         /// Whether a committed frame showed `approval` the way a yes needs,
@@ -288,16 +261,13 @@ pub fn ApprovalRuntime(comptime App: type) type {
             decision: ToolPermissionDecision,
             shown_choice: u8,
             picked_choice: u8,
-            source: AnswerSource,
         ) !ChoiceOutcome {
             const request_id = agent.approval_prompt.request.?.id;
-            const file_request = agent.approval_prompt.request.?.file != null;
             // An answer that grants needs the approval on screen, a saved
             // permission change's confirmation included; No, Esc, and Ctrl+C
             // go in the safe direction at any time.
             var affirmative_claimed = false;
-            const needs_frame = source == .keys or file_request;
-            if (needs_frame and (decision == .once or decision == .always)) {
+            if (decision == .once or decision == .always) {
                 admitPendingApprovalResize(app);
                 if (!approvalShownForAffirmative(app, agent.approval_prompt.projection().?, shown_choice, picked_choice)) {
                     requestActiveSurfaceFrame(app);
@@ -555,7 +525,7 @@ test "approval wheel keeps scrolling a committed command review after review syn
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 }
 
-test "submitExternalDecision withdraws answered approval before waking worker" {
+test "handlePermissionAction withdraws answered approval before waking worker" {
     const Event = enum { withdraw, submit };
     const OrderLog = struct {
         items: [4]Event = undefined,
@@ -615,10 +585,7 @@ test "submitExternalDecision withdraws answered approval before waking worker" {
         .label = "shell ls",
     }));
 
-    try std.testing.expectEqual(
-        ApprovalRuntime(OrderApp).ExternalOutcome.applied,
-        try ApprovalRuntime(OrderApp).submitExternalDecision(&app, &app.main_agent, .deny),
-    );
+    try std.testing.expect(try ApprovalRuntime(OrderApp).handlePermissionAction(&app, &app.main_agent, .deny));
     try std.testing.expectEqual(@as(usize, 2), log.len);
     try std.testing.expectEqual(Event.withdraw, log.items[0]);
     try std.testing.expectEqual(Event.submit, log.items[1]);

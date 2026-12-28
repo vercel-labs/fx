@@ -1341,30 +1341,6 @@ pub fn Runtime(comptime App: type) type {
             try body(context, app, agent);
         }
 
-        /// Whether work for main can run on main's own screen now
-        /// (`onMainScreen`). A closed first instance's screen is reset, so it
-        /// is never visited. While a scrollback handoff is pending, the work
-        /// waits, as `tickChildren` does: the handoff's rows still own the
-        /// transcript on the screen, and even with main on screen the work can
-        /// visit another, such as a lent question's subagent
-        /// (`answerLentQuestion`).
-        pub fn mainReachable(app: *App) bool {
-            return firstOpen(app) and !app.shell.sessionScrollbackHandoffPending();
-        }
-
-        /// Runs `body` with main in context and main's own transcript and
-        /// pacer on the screen: at once while main is on screen, and in a
-        /// visit while another agent is. Call it only while `mainReachable`.
-        pub fn onMainScreen(
-            app: *App,
-            context: anytype,
-            comptime body: fn (@TypeOf(context), *App, *agents.Agent) anyerror!void,
-        ) !void {
-            std.debug.assert(mainReachable(app));
-            if (agents.screenAgentOf(app) == &app.main_agent) return body(context, app, &app.main_agent);
-            try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
-        }
-
         /// Runs `body` with `agent` in context and where its draft lives:
         /// null for the composer while `agent` is on screen, or its stashed
         /// draft while it is hidden, with its transcript on the screen as

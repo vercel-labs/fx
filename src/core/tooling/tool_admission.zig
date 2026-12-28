@@ -599,8 +599,6 @@ fn decodeFileMutationInput(
 fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
-        .control_dir => try alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
-        .control_dir_unchecked => try alloc.dupe(u8, "fx cannot check where the control dir is, so no file tool writes until it can; make the folders on its path readable again"),
         else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
 }
@@ -5190,7 +5188,6 @@ fn interactivePermissionRequest(
         .label = label.text,
         .risk_note = label.risk_note,
         .tool_arguments_preview = tool_arguments_preview,
-        .mcp_tool = permission_request.boundedMcpToolName(named.mcp_tool),
     };
 }
 
@@ -7057,18 +7054,6 @@ test "interactive dynamic MCP approval projects bounded terminal-safe arguments 
         .arguments_json = "{\"pattern\":\"*\"}",
     }, null);
     try std.testing.expectEqual(@as(?[]const u8, null), non_dynamic.tool_arguments_preview);
-    try std.testing.expectEqual(@as(?types.McpToolName, null), non_dynamic.mcp_tool);
-
-    // A call its host named carries the server and the tool's own name.
-    const named = try interactivePermissionRequest(input, arena, .{
-        .id = "named",
-        .name = "mcp_example",
-        .arguments_json = "{\"text\":\"hi\"}",
-        .mcp_tool = .{ .server = "example", .tool = "echo" },
-    }, null);
-    try std.testing.expectEqualStrings("example", named.mcp_tool.?.server);
-    try std.testing.expectEqualStrings("echo", named.mcp_tool.?.tool);
-    try std.testing.expectEqualStrings("{\"text\":\"hi\"}", named.tool_arguments_preview.?);
 
     const oversized = try arena.alloc(
         u8,

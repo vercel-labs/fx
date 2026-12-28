@@ -1040,17 +1040,6 @@
       "test_file": "tui-deferred-shell-run-fuzz.test.ts"
     },
     {
-      "name": "verify-tui-control-dir",
-      "argv": [
-        "bun",
-        "test",
-        "--max-concurrency",
-        "1",
-        "./tui-control-dir.test.ts"
-      ],
-      "test_file": "tui-control-dir.test.ts"
-    },
-    {
       "name": "verify-tui-file-picker",
       "argv": [
         "bun",

@@ -719,9 +719,8 @@ fn takeCancelNotice(agent: anytype, notice: CancelNotice) void {
 /// so its pinned line is released and keeps saying "Cancelling…". The slot
 /// keeps that notice until the release returns, so a release that fails
 /// leaves both notices as they were. Every caller has `agent` on the
-/// screen: the keys reach the agent on screen, a lent question's answer
-/// visits its subagent, and the inbox's commands run on main's screen
-/// (`app_control_runtime` `applyCommand`). Off the screen, the release
+/// screen: the keys reach the agent on screen, and a lent question's answer
+/// visits its subagent. Off the screen, the release
 /// would change nothing and the slot would still go to the new notice, the
 /// person's latest cancel, so the earlier line would keep its pin with no
 /// notice left to release it.

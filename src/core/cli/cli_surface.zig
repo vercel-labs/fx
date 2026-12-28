@@ -181,7 +181,7 @@ pub const ResumeTarget = union(enum) {
     }
 };
 
-pub const LaunchModifiers = struct {
+const LaunchModifiers = struct {
     context_limit_overrides: []config_runtime.context_limits.Override = &.{},
     /// `--tool-placement <tool>=<always|on_demand>`, in order; never saved.
     tool_placement_overrides: []config_runtime.tool_placement.Override = &.{},
@@ -202,16 +202,6 @@ pub const LaunchModifiers = struct {
     /// `--instances <n>`: how many fx instances the host opens at startup,
     /// each with its own session.
     instances: ?usize = null,
-    /// `--control-dir <path>`: opt-in external control directory for an
-    /// interactive session. Owned.
-    control_dir: ?[]u8 = null,
-    /// `--control-key-fd <n>`: the inherited file descriptor fx reads the
-    /// control dir's signing key from, once, at startup.
-    control_key_fd: ?i32 = null,
-    /// What fx read from `control_key_fd`, read once before the app starts,
-    /// since an app start can run twice and the fd is closed after the read.
-    /// Owned; zeroed when freed.
-    control_key_input: ?[]u8 = null,
     /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
     /// order given, for the restart in a session's folder (D112), which must
     /// keep every choice of this launch. A relative `--add-dir` is made
@@ -228,11 +218,6 @@ pub const LaunchModifiers = struct {
         if (self.model_override) |model| alloc.free(model);
         if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
-        if (self.control_dir) |dir| alloc.free(dir);
-        if (self.control_key_input) |input| {
-            std.crypto.secureZero(u8, input);
-            alloc.free(input);
-        }
         self.* = .{};
     }
 
@@ -757,8 +742,6 @@ const LaunchFlag = enum {
     yolo,
     profile,
     instances,
-    control_dir,
-    control_key_fd,
 };
 
 const launch_flag_ids = cli_flags.idTable(LaunchFlag, builtin_commands.launch_options);
@@ -796,7 +779,6 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
         if (modifiers.model_override) |model| alloc.free(model);
         if (modifiers.provider_order_override) |order| provider_order.free(alloc, order);
         if (modifiers.profile_name) |name| alloc.free(name);
-        if (modifiers.control_dir) |dir| alloc.free(dir);
     }
 
     var relaunch_words: std.ArrayList([]u8) = .empty;
@@ -824,10 +806,7 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
         };
         const value = match.value orelse "";
         const flag_id = launch_flag_ids[match.index].?;
-        // The control flags are not kept for a restart in a session's folder:
-        // its key fd is read and closed at startup. An upgrade relaunch hands
-        // the control dir over itself (`app_control_runtime.prepareHandoff`).
-        if (flag_id != .instances and flag_id != .control_dir and flag_id != .control_key_fd) {
+        if (flag_id != .instances) {
             const path_flag = flag_id == .add_dir;
             if (path_flag and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
                 launch_folder = io_mod.realpathAlloc(alloc, ".") catch null;
@@ -886,26 +865,8 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
                 if (count == 0) return error.InvalidInstancesValue;
                 modifiers.instances = count;
             },
-            .control_dir => {
-                const trimmed = std.mem.trim(u8, value, " \t\r\n");
-                if (trimmed.len == 0) return error.MissingControlDirValue;
-                const owned = try alloc.dupe(u8, trimmed);
-                if (modifiers.control_dir) |old| alloc.free(old);
-                modifiers.control_dir = owned;
-            },
-            .control_key_fd => {
-                const fd = std.fmt.parseInt(i32, value, 10) catch return error.InvalidControlKeyFdValue;
-                // 0, 1, and 2 are the terminal.
-                if (fd < 3) return error.InvalidControlKeyFdValue;
-                modifiers.control_key_fd = fd;
-            },
         }
     }
-
-    // The control dir accepts only commands signed with the key, so one never
-    // goes without the other.
-    if (modifiers.control_dir != null and modifiers.control_key_fd == null) return error.MissingControlKeyFd;
-    if (modifiers.control_key_fd != null and modifiers.control_dir == null) return error.MissingControlDirForKey;
 
     const override_slice = try overrides.toOwnedSlice(alloc);
     errdefer if (override_slice.len > 0) alloc.free(override_slice);
@@ -2596,11 +2557,6 @@ fn runNonInteractiveWithDeps(
     }
     if (global_args.modifiers.instances != null) {
         try writeStderr(deps, "fx: --instances applies to interactive sessions\n");
-        traceLaunchRejected(alloc, .unsupported_modifier);
-        return usage_failure;
-    }
-    if (global_args.modifiers.control_dir != null) {
-        try writeStderr(deps, "fx: --control-dir applies to interactive sessions\n");
         traceLaunchRejected(alloc, .unsupported_modifier);
         return usage_failure;
     }
@@ -6544,10 +6500,6 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.MissingProfileValue => "--profile requires a profile name",
         error.InvalidProfileName => "--profile names use lowercase letters, digits, '-', or '_'",
         error.InvalidInstancesValue => "--instances takes a whole number of at least 1",
-        error.MissingControlDirValue => "--control-dir requires a directory path",
-        error.MissingControlKeyFd => "--control-dir requires --control-key-fd <n>, the fd fx reads its signing key from",
-        error.MissingControlDirForKey => "--control-key-fd applies only with --control-dir",
-        error.InvalidControlKeyFdValue => "--control-key-fd takes a file descriptor number of at least 3",
         error.InvalidEffortValue => "--effort value is not a valid reasoning effort",
         error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
         error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
@@ -8173,27 +8125,6 @@ test "launch flags may follow the resume word and its target" {
     try std.testing.expectError(error.InvalidFlag, parseInteractiveLaunch(alloc, bad, command_catalog));
     try std.testing.expectEqualStrings("--bogus", launchFlagFailure(bad).?.unknown.flag);
     try std.testing.expectError(error.InvalidResumeArgs, parseInteractiveLaunch(alloc, &.{ "session", "resume", "last", "hello" }, command_catalog));
-}
-
-test "control-dir launch flags parse together, stay out of relaunch_args, and refuse each other's absence" {
-    const alloc = std.testing.allocator;
-    const command_catalog = testCommandCatalog();
-    var parsed = try parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "3" }, command_catalog);
-    const launch = switch (parsed) {
-        .interactive => |*launch| launch,
-        .noninteractive => |*value| {
-            value.deinit(alloc);
-            return error.TestExpectedInteractiveLaunch;
-        },
-    };
-    defer launch.deinit(alloc);
-    try std.testing.expectEqualStrings("/tmp/fx-ctrl", launch.modifiers.control_dir.?);
-    try std.testing.expectEqual(@as(?i32, 3), launch.modifiers.control_key_fd);
-    try std.testing.expectEqual(@as(usize, 0), launch.modifiers.relaunch_args.len);
-    try std.testing.expectError(error.MissingControlDirValue, parseInteractiveLaunch(alloc, &.{ "--control-dir=", "--control-key-fd=3" }, command_catalog));
-    try std.testing.expectError(error.MissingControlKeyFd, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl" }, command_catalog));
-    try std.testing.expectError(error.MissingControlDirForKey, parseInteractiveLaunch(alloc, &.{ "--control-key-fd", "3" }, command_catalog));
-    try std.testing.expectError(error.InvalidControlKeyFdValue, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "1" }, command_catalog));
 }
 
 test "a launch keeps its flags as argv words that start the same launch again in a session's folder (D112)" {
@@ -10268,6 +10199,119 @@ test "runIfRequested rejects removed record flag as unknown input" {
     );
     try std.testing.expectEqual(usage_failure, result);
     try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "fx: unknown flag --record\nusage: fx "));
+}
+
+const LaunchTrace = struct {
+    const pfx = " [cli] event=launch_parse v=1 outcome=rejected reason=";
+    tmp: std.testing.TmpDir,
+    fn start(alloc: Allocator) !LaunchTrace {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+        defer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, path);
+        return .{ .tmp = tmp };
+    }
+    fn deinit(self: *LaunchTrace) void {
+        debug_trace.resetForTest();
+        self.tmp.cleanup();
+    }
+    fn expectLines(self: *const LaunchTrace, alloc: Allocator, count: usize, reason: []const u8) !void {
+        debug_trace.shutdown();
+        const raw = try self.tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+        defer alloc.free(raw);
+        for ([_][]const u8{ "[control]", "SECRET_VAL_42", "sk-test123secret" }) |b| try std.testing.expect(std.mem.find(u8, raw, b) == null);
+        var seen: usize = 0;
+        var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw, "\n"), '\n');
+        while (it.next()) |ln| : (seen += 1) try std.testing.expect(ln.len > pfx.len + reason.len and std.ascii.isDigit(ln[0]) and std.mem.endsWith(u8, ln, reason) and std.mem.endsWith(u8, ln[0 .. ln.len - reason.len], pfx));
+        try std.testing.expectEqual(count, seen);
+    }
+    fn expectReject(alloc: Allocator, args: []const [:0]const u8, flag: ?[]const u8) !void {
+        var cap = CaptureOutput.init(alloc);
+        defer cap.deinit();
+        var res = try runIfRequestedWithDeps(alloc, args, testConfig(), cap.deps());
+        if (res == .interactive) res.interactive.deinit(alloc);
+        try std.testing.expectEqual(usage_failure, res);
+        if (flag) |f| {
+            try std.testing.expectEqualStrings("", cap.stdout.written());
+            const want = try std.mem.concat(alloc, u8, &.{ "fx: unknown flag ", f, "\n", builtin_commands.launch_usage });
+            defer alloc.free(want);
+            try std.testing.expectEqualStrings(want, cap.stderr.written());
+            for (cap.stderr.written()) |b| try std.testing.expect(!((b < 0x20 and b != '\n') or b == 0x7f));
+        }
+    }
+};
+
+test "runIfRequested rejects removed control flags as unknown" {
+    const a, const d, const k, const x = .{ std.testing.allocator, "--control-dir", "--control-key-fd", "/Users/example/x" };
+    const cases = [_]struct { []const [:0]const u8, ?[]const u8, []const u8 }{
+        .{ &.{d}, d, "unknown_flag" },                         .{ &.{ d, x }, d, "unknown_flag" },                  .{ &.{"--control-dir=SECRET_VAL_42"}, d, "unknown_flag" }, .{ &.{k}, k, "unknown_flag" },                        .{ &.{ k, "3" }, k, "unknown_flag" },
+        .{ &.{"--control-key-fd=3"}, k, "unknown_flag" },      .{ &.{ k, "3", d, x }, k, "unknown_flag" },          .{ &.{ d, x, k, "3" }, d, "unknown_flag" },                .{ &.{ d, x, k, "3", "status" }, d, "unknown_flag" }, .{ &.{ d, x, k, "3", "--help" }, d, "unknown_flag" },
+        .{ &.{ d, x, k, "3", "--bogus" }, d, "unknown_flag" }, .{ &.{ "fix it", d, x }, d, "unknown_flag" },        .{ &.{ "-c", d, x }, d, "unknown_flag" },                  .{ &.{ "-r", "last", k, "3" }, k, "unknown_flag" },   .{ &.{ "--instances", "0" }, null, "invalid_option" },
+        .{ &.{"--resume-last"}, null, "removed" },             .{ &.{"--sk-test123secret"}, null, "unknown_flag" }, .{ &.{"-x=SECRET_VAL_42"}, null, "unknown_flag" },
+    };
+    for (cases) |c| {
+        var trace = try LaunchTrace.start(a);
+        defer trace.deinit();
+        try LaunchTrace.expectReject(a, c[0], c[1]);
+        try trace.expectLines(a, 1, c[2]);
+    }
+    for ([_][]const [:0]const u8{ &.{"--help"}, &.{ "completion", "bash" }, &.{ "completion", "zsh" }, &.{ "completion", "fish" } }) |args| {
+        var cap = CaptureOutput.init(a);
+        defer cap.deinit();
+        try std.testing.expectEqual(RunResult.handled_success, try runIfRequestedWithDeps(a, args, testConfig(), cap.deps()));
+        try std.testing.expectEqualStrings("", cap.stderr.written());
+        try std.testing.expect(std.mem.find(u8, cap.stdout.written(), d) == null and std.mem.find(u8, cap.stdout.written(), k) == null);
+    }
+}
+
+test "runIfRequested rejects removed control flags across fixed-seed argv fuzz" {
+    const a = std.testing.allocator;
+    const groups = [_][]const [:0]const u8{ &.{"--ask"}, &.{"--auto"}, &.{"--fast"}, &.{"--no-fast"}, &.{"--no-additional-dirs"}, &.{ "--model", "x" }, &.{ "--effort", "low" }, &.{ "--profile", "dev" }, &.{ "--instances", "2" }, &.{ "--add-dir", "/Users/example/extra" } };
+    const vals = [_][:0]const u8{ "/Users/example/x", "3", "1", "SECRET_VAL_42", "\x1b[31m\x07\r\n", "\x7f\x01\xff" };
+    const eqs = [2][7][:0]const u8{ .{ "--control-dir=/Users/example/x", "--control-dir=3", "--control-dir=1", "--control-dir=SECRET_VAL_42", "--control-dir=\x1b[31m\x07\r\n", "--control-dir=\x7f\x01\xff", "--control-dir=" }, .{ "--control-key-fd=/Users/example/x", "--control-key-fd=3", "--control-key-fd=1", "--control-key-fd=SECRET_VAL_42", "--control-key-fd=\x1b[31m\x07\r\n", "--control-key-fd=\x7f\x01\xff", "--control-key-fd=" } };
+    const prompts = [_][:0]const u8{ "fix it", "wat", "explain code" };
+    var prng = std.Random.DefaultPrng.init(0x5c3a_91e7);
+    const rng = prng.random();
+    var trace = try LaunchTrace.start(a);
+    defer trace.deinit();
+    var buf: [16][:0]const u8 = undefined;
+    for (0..500) |_| {
+        var n: usize = 0;
+        for (0..rng.intRangeAtMost(usize, 0, 2)) |_| {
+            const g = groups[rng.uintLessThan(usize, groups.len)];
+            @memcpy(buf[n..][0..g.len], g);
+            n += g.len;
+        }
+        const rp, const hp = .{ rng.uintLessThan(u8, 3), rng.boolean() };
+        if (rp == 1) buf[n] = "-c" else if (rp == 2) buf[n..][0..2].* = .{ "-r", "last" };
+        n += rp;
+        if (hp) buf[n] = prompts[rng.uintLessThan(usize, prompts.len)];
+        n += @intFromBool(hp);
+        var expected: []const u8 = "";
+        for (0..rng.intRangeAtMost(usize, 1, 2)) |idx| {
+            const fi, const form = .{ rng.uintLessThan(usize, 2), rng.uintLessThan(u8, 4) };
+            const flag: [:0]const u8 = if (fi == 0) "--control-dir" else "--control-key-fd";
+            if (idx == 0) expected = flag;
+            if (form == 1) buf[n..][0..2].* = .{ flag, vals[rng.uintLessThan(usize, vals.len)] } else buf[n] = if (form == 0) flag else eqs[fi][if (form == 2) rng.uintLessThan(usize, vals.len) else vals.len];
+            n += if (form == 1) @as(usize, 2) else 1;
+        }
+        const ht = rng.boolean();
+        if (ht) buf[n] = if (rng.boolean()) "--auto" else "status";
+        n += @intFromBool(ht);
+        const argv, const after = .{ buf[0..n], rp != 0 or hp };
+        if (parseInteractiveLaunch(a, argv, testCommandCatalog())) |ok| {
+            var o = ok;
+            if (o == .interactive) o.interactive.deinit(a) else o.noninteractive.deinit(a);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(if (after) error.InvalidFlag else error.UnknownLaunchFlag, err);
+        if (if (after) launchFlagFailure(argv) else unknownLaunchFlagFailure(argv)) |found| try std.testing.expectEqualStrings(expected, if (found == .unknown) found.unknown.flag else return error.TestExpectedError) else return error.TestExpectedError;
+        try LaunchTrace.expectReject(a, argv, expected);
+    }
+    try trace.expectLines(a, 500, "unknown_flag");
 }
 
 test "global ultrafast launch modifier is ACP-only" {

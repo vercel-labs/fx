@@ -1130,22 +1130,6 @@ pub fn prepareToolExecutionOutput(
     return prepareExecutionOutputIn(arena, .of(config), max_tool_result_bytes, tool_call, execution, capture);
 }
 
-/// Prepares `answer`, the answer a host took for the question `call` asks
-/// while no turn ran, such as one that waited in the control dir for a
-/// stopped turn, as a live answer's result is prepared: within
-/// `max_tool_result_bytes`, its whole body stored in the session behind a
-/// preview's handle when it is larger, and marked as the user's words.
-/// Allocates in `arena`.
-pub fn prepareHostAnswer(
-    arena: Allocator,
-    capability: ?*session_child_store.SessionChildCapability,
-    max_tool_result_bytes: usize,
-    call: ToolCall,
-    answer: []const u8,
-) !result_store.PreparedResult {
-    return prepareExecutionOutputIn(arena, .{ .session_child_capability = capability }, max_tool_result_bytes, call, .{ .status = .success, .model_output = answer }, null);
-}
-
 /// Where a result larger than its limit keeps its whole body: the session's
 /// side files, or a folder. The two fields of `Config` that preparing a
 /// result reads.
@@ -2370,32 +2354,6 @@ test "committed file presentation keeps full-rewrite diff scratch off the histor
 
 fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {
     return .{ .id = id, .name = name, .arguments_json = args };
-}
-
-test "an answer a host took outside a turn keeps the result size limit and stays the user's words" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const long = try arena.alloc(u8, 3000);
-    @memset(long, 'x');
-    const answer = try arena.print("[{{\"question\":\"Paste the note\",\"answer\":\"{s}\"}}]", .{long});
-    const call = toolCall("ask_1", types.user_question_tool_name, "{}");
-    const limit = tool_result_limits.min_configured_tool_result_bytes;
-    const prepared = try prepareHostAnswer(arena, null, limit, call, answer);
-    try std.testing.expect(prepared.memory.truncated);
-    try std.testing.expect(prepared.model_output.len <= limit);
-    try std.testing.expectEqual(answer.len, prepared.memory.output_bytes);
-    try std.testing.expectEqualStrings(answer, prepared.memory.user_answer_text.?);
-
-    var provider_call = call;
-    provider_call.provenance = .provider_executed;
-    const provider_prepared = try prepareHostAnswer(arena, null, limit, provider_call, answer);
-    try std.testing.expect(provider_prepared.memory.user_answer_text == null);
-
-    var payload_call = call;
-    payload_call.provider_result = answer;
-    const payload_prepared = try prepareHostAnswer(arena, null, limit, payload_call, answer);
-    try std.testing.expect(payload_prepared.memory.user_answer_text == null);
 }
 
 test "command sidebands merge without file-view metadata" {
