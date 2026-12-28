@@ -285,19 +285,22 @@ fn fetchResultFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Fai
 fn nonSuccessFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Failure) tool_dispatch.DispatchError![]u8 {
     const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
+    const status_code = @backingInt(failure.status.?);
+    const message = try fmt_rt.allocPrint(alloc, "web_fetch received non-success HTTP status {d}", .{status_code});
+    defer alloc.free(message);
     const preview_len = @min(failure.body.len, max_failure_body_preview_bytes);
     const preview = failure.body[0..preview_len];
     const safe_preview = if (text_utils.isModelSafeText(preview)) preview else "binary or non-utf8 response omitted";
     const details = [_]tool_result_errors.Detail{
         .{ .name = "field", .value = .{ .string = "url" } },
         .{ .name = "url", .value = .{ .shown_url = display_url } },
-        .{ .name = "status", .value = .{ .unsigned = @backingInt(failure.status.?) } },
+        .{ .name = "status", .value = .{ .unsigned = status_code } },
         .{ .name = "body_preview", .value = .{ .string = safe_preview } },
         .{ .name = "body_truncated", .value = .{ .boolean = failure.body.len > preview_len } },
     };
     return try tool_result_errors.toolExecutionFailureJson(alloc, .{
         .tool_name = "web_fetch",
-        .message = "web_fetch received non-success HTTP status",
+        .message = message,
         .details = &details,
         .suggestion = "Use web_fetch only for URLs expected to return a 2xx HTTP response.",
     });
@@ -306,17 +309,28 @@ fn nonSuccessFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Fail
 fn unexpectedEncodingFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Failure) tool_dispatch.DispatchError![]u8 {
     const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
+    const status = failure.status.?;
+    const status_code = @backingInt(status);
+    const non_success = status.class() != .success;
+    const owned_message: ?[]u8 = if (non_success)
+        try fmt_rt.allocPrint(alloc, "web_fetch received non-success HTTP status {d} with unsupported content encoding", .{status_code})
+    else
+        null;
+    defer if (owned_message) |msg| alloc.free(msg);
     const details = [_]tool_result_errors.Detail{
         .{ .name = "field", .value = .{ .string = "url" } },
         .{ .name = "url", .value = .{ .shown_url = display_url } },
-        .{ .name = "status", .value = .{ .unsigned = @backingInt(failure.status.?) } },
+        .{ .name = "status", .value = .{ .unsigned = status_code } },
         .{ .name = "content_encoding", .value = .{ .string = failure.content_encoding.? } },
     };
     return try tool_result_errors.toolExecutionFailureJson(alloc, .{
         .tool_name = "web_fetch",
-        .message = "web_fetch received unsupported content encoding",
+        .message = owned_message orelse "web_fetch received unsupported content encoding",
         .details = &details,
-        .suggestion = "Use a URL that serves identity-encoded text content.",
+        .suggestion = if (non_success)
+            "Use web_fetch only for URLs expected to return a 2xx HTTP response."
+        else
+            "Use a URL that serves identity-encoded text content.",
     });
 }
 
@@ -1534,4 +1548,128 @@ test "web_fetch transport failure redacts signed urls without changing schema" {
     try std.testing.expect(std.mem.find(u8, body, "\"error\":\"TlsConnectionTruncated\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"field\":\"url\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"stage\"") == null);
+}
+
+test "web_fetch reports exact failures for valid and corrupt gzip responses" {
+    const alloc = std.testing.allocator;
+    const url = "https://example.com/error";
+    const non_success_suggestion = "Use web_fetch only for URLs expected to return a 2xx HTTP response.";
+    const identity_suggestion = "Use a URL that serves identity-encoded text content.";
+    const ExpectedDetails = union(enum) {
+        preview: []const u8,
+        encoding: []const u8,
+    };
+    const cases = [_]struct {
+        status: std.http.Status,
+        body: []const u8,
+        compress: bool,
+        message: []const u8,
+        suggestion: []const u8,
+        details: ExpectedDetails,
+    }{
+        .{
+            .status = .not_found,
+            .body = "hello",
+            .compress = true,
+            .message = "web_fetch received non-success HTTP status 404",
+            .suggestion = non_success_suggestion,
+            .details = .{ .preview = "hello" },
+        },
+        .{
+            .status = .forbidden,
+            .body = "forbidden",
+            .compress = true,
+            .message = "web_fetch received non-success HTTP status 403",
+            .suggestion = non_success_suggestion,
+            .details = .{ .preview = "forbidden" },
+        },
+        .{
+            .status = .not_found,
+            .body = "\xff\xfe\x00binary",
+            .compress = true,
+            .message = "web_fetch received non-success HTTP status 404",
+            .suggestion = non_success_suggestion,
+            .details = .{ .preview = "binary or non-utf8 response omitted" },
+        },
+        .{
+            .status = .ok,
+            .body = "not gzip",
+            .compress = false,
+            .message = "web_fetch received unsupported content encoding",
+            .suggestion = identity_suggestion,
+            .details = .{ .encoding = "gzip" },
+        },
+        .{
+            .status = .not_found,
+            .body = "not gzip",
+            .compress = false,
+            .message = "web_fetch received non-success HTTP status 404 with unsupported content encoding",
+            .suggestion = non_success_suggestion,
+            .details = .{ .encoding = "gzip" },
+        },
+        .{
+            .status = .forbidden,
+            .body = "not gzip",
+            .compress = false,
+            .message = "web_fetch received non-success HTTP status 403 with unsupported content encoding",
+            .suggestion = non_success_suggestion,
+            .details = .{ .encoding = "gzip" },
+        },
+    };
+
+    for (cases) |case| {
+        const compressed: ?[]u8 = if (case.compress) blk: {
+            var output = try std.Io.Writer.Allocating.initCapacity(alloc, 64);
+            defer output.deinit();
+            var scratch: [std.compress.flate.max_window_len]u8 = undefined;
+            var compressor = try std.compress.flate.Compress.init(&output.writer, &scratch, .gzip, .fastest);
+            try compressor.writer.writeAll(case.body);
+            try compressor.finish();
+            break :blk try output.toOwnedSlice();
+        } else null;
+        defer if (compressed) |buf| alloc.free(buf);
+
+        var transport = MockTransport{
+            .status = case.status,
+            .body = compressed orelse case.body,
+            .content_encoding = "gzip",
+        };
+        defer transport.deinit(alloc);
+
+        var result = try callUrl(alloc, url, &transport);
+        defer result.deinit(alloc);
+        const body = switch (result) {
+            .rich => return error.TestUnexpectedRichResult,
+            .success => return error.TestExpectedEqual,
+            .failure => |value| value,
+        };
+
+        try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(body));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(usize, 5), err_obj.count());
+        try std.testing.expectEqualStrings("web_fetch", err_obj.get("tool_name").?.string);
+        try std.testing.expectEqualStrings(case.message, err_obj.get("message").?.string);
+        try std.testing.expectEqualStrings(case.suggestion, err_obj.get("suggestion").?.string);
+
+        const details = err_obj.get("details").?.object;
+        try std.testing.expectEqualStrings("url", details.get("field").?.string);
+        try std.testing.expectEqualStrings(url, details.get("url").?.string);
+        try std.testing.expectEqual(@as(i64, @backingInt(case.status)), details.get("status").?.integer);
+        switch (case.details) {
+            .preview => |preview| {
+                try std.testing.expectEqual(@as(usize, 5), details.count());
+                try std.testing.expectEqualStrings(preview, details.get("body_preview").?.string);
+                try std.testing.expectEqual(false, details.get("body_truncated").?.bool);
+                try std.testing.expect(details.get("content_encoding") == null);
+            },
+            .encoding => |encoding| {
+                try std.testing.expectEqual(@as(usize, 4), details.count());
+                try std.testing.expectEqualStrings(encoding, details.get("content_encoding").?.string);
+                try std.testing.expect(details.get("body_preview") == null);
+                try std.testing.expect(details.get("body_truncated") == null);
+            },
+        }
+    }
 }

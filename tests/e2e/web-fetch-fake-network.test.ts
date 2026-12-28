@@ -1236,7 +1236,7 @@ function nextU32(state: { value: number }): number {
   return state.value;
 }
 
-describe("web_fetch loopback zstd responses", () => {
+describe("web_fetch loopback compressed responses", () => {
   let fixtureDir: string | null = null;
   let interposerLib: string | null = null;
   let caPath: string | null = null;
@@ -1267,6 +1267,59 @@ describe("web_fetch loopback zstd responses", () => {
     if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
     fixtureDir = null;
   });
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch reports HTTP 404 and the decoded preview for a gzip error page",
+    async () => {
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch() {
+          return new Response(Bun.gzipSync("Missing manual page"), {
+            status: 404,
+            headers: { "content-type": "text/plain", "content-encoding": "gzip" },
+          });
+        },
+      });
+      const gateway = startFakeGateway([
+        outerWebFetchCall({ url: "https://example.com/manual" }),
+        outerText("not found"),
+      ]);
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Fetch the manual."], {
+          cwd: root.workspace,
+          timeoutMs: TIMEOUT,
+          env: fakeGatewayEnv(root, gateway, {
+            FX_TRACE_LOG: tracePath,
+            SSL_CERT_FILE: caPath!,
+            FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+            [PRELOAD_KEY]: interposerLib!,
+          }),
+        });
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("not found");
+        expect(parsed.tool_calls[0]?.status).toBe("error");
+        expect(gateway.requests, `trace: ${tracePath}`).toHaveLength(2);
+        const { prompt } = JSON.parse(gateway.requests[1].body);
+        const part = prompt.at(-1).content[0];
+        expect(part).toMatchObject({ type: "tool-result", toolName: "web_fetch", output: { type: "error-text" } });
+        expect(JSON.parse(part.output.value).error).toMatchObject({
+          message: "web_fetch received non-success HTTP status 404",
+          details: { status: 404, body_preview: "Missing manual page", body_truncated: false },
+          suggestion: "Use web_fetch only for URLs expected to return a 2xx HTTP response.",
+        });
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   test.skipIf(!SUPPORTS_NET_INTERPOSER)(
     "web_fetch decodes a zstd response whose first three literal streams pass 64 KiB",
