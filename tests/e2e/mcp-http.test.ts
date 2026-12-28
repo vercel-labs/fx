@@ -1577,13 +1577,16 @@ describe("modern MCP Streamable HTTP", () => {
 });
 
 describe("MCP HTTP idle pool flush on reset", () => {
-  let srv: ReturnType<typeof createServer> | null = null; const open = new Map<number, { destroy(): void }>();
+  type Sock = { write(d: string | Buffer): unknown; destroy(): void };
+  let srv: ReturnType<typeof createServer> | null = null;
+  const open = new Map<number, Sock>(), marker = "lost-marker-secret-value", gwOpts = { models: [{ id: MODEL, type: "language" as const, tags: ["tool-use" as const] }] };
+  const emptySse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+  const replyJson = (s: Sock, obj: unknown) => { const b = Buffer.from(JSON.stringify(obj)); s.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.length}\r\nConnection: keep-alive\r\n\r\n`); s.write(b); };
+  const idxOf = (arr: string[], suffix: string) => arr.map((x, i) => (x.endsWith(suffix) ? i : -1)).filter((i) => i >= 0);
   afterEach(async () => { for (const s of open.values()) s.destroy(); open.clear(); if (srv) { const a = srv; srv = null; await new Promise<void>((r) => a.close(() => r())); } });
-  test("closes pooled keep-alive socket on double-loss reset before reopening", async () => {
-    const marker = "lost-marker-secret-value"; let nextId = 0, calls = 0;
+  const startRawMcp = async (onCall: (s: Sock, id: number) => void) => {
+    let nextId = 0;
     const closed = new Map<number, Promise<void>>(), events: string[] = [], reqs: Array<{ id: number; method: string }> = [];
-    const reply = (s: { write(d: string | Buffer): unknown }, obj: unknown) => {
-      const b = Buffer.from(JSON.stringify(obj)); s.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.length}\r\nConnection: keep-alive\r\n\r\n`); s.write(b); };
     srv = createServer((s) => {
       const id = ++nextId; open.set(id, s); events.push(`open:${id}`);
       closed.set(id, new Promise<void>((res) => { const d = () => { if (open.delete(id)) { events.push(`close:${id}`); res(); } }; s.once("end", d); s.once("close", d); }));
@@ -1596,45 +1599,92 @@ describe("MCP HTTP idle pool flush on reset", () => {
           if (cl === 0) { buf = buf.subarray(he + 4); continue; } else if (buf.length < he + 4 + cl) return;
           const msg = JSON.parse(buf.subarray(he + 4, he + 4 + cl).toString("utf8")) as { id: number; method: string };
           buf = buf.subarray(he + 4 + cl); reqs.push({ id, method: msg.method }); events.push(`req:${id}:${msg.method}`);
-          if (msg.method === "server/discover") reply(s, { jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", supportedVersions: [MODERN_MCP_VERSION], capabilities: { tools: {} } } });
-          else if (msg.method === "tools/list") reply(s, {
+          if (msg.method === "server/discover") replyJson(s, { jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", supportedVersions: [MODERN_MCP_VERSION], capabilities: { tools: {} } } });
+          else if (msg.method === "tools/list") replyJson(s, {
             jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }], ttlMs: 60_000, cacheScope: "public" } });
-          else if (msg.method === "tools/call" && ++calls <= 2) s.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
-          else if (msg.method === "tools/call") reply(s, { jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", content: [{ type: "text", text: "fresh-ok" }] } });
-          else reply(s, { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+          else if (msg.method === "tools/call") onCall(s, msg.id);
+          else replyJson(s, { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
         }
       });
     });
     await new Promise<void>((r) => srv!.listen(0, "127.0.0.1", r));
-    const root = createRoot("reset-flush", { url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}/mcp` });
-    let closeErr: Error | null = null, preIds = new Set<number>();
-    const deadline = (ms: number) => { let t: ReturnType<typeof setTimeout>; return { p: new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error("pre-reset idle socket stayed open")), ms); }), clear: () => clearTimeout(t) }; };
+    const waitClosed = (ids: Set<number>) => {
+      let t: ReturnType<typeof setTimeout>;
+      const lim = new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error("pre-reset idle socket stayed open")), 2_000); });
+      return Promise.race([Promise.all([...ids].map((id) => closed.get(id)!)), lim]).then(() => null, (e: Error) => e).finally(() => clearTimeout(t));
+    };
+    const assertReset = (preIds: Set<number>, reqIdx: number, evIdx: number) => {
+      const maxPre = Math.max(...preIds), post = reqs.slice(reqIdx + 1), discEv = events.findIndex((e, i) => i > evIdx && e.endsWith(":server/discover"));
+      expect(post.some((r) => r.method === "server/discover") && post.every((r) => r.id > maxPre)).toBe(true);
+      expect(discEv).toBeGreaterThan(evIdx);
+      for (const id of preIds) { const ci = events.indexOf(`close:${id}`); expect(ci >= 0 && ci < discEv).toBe(true); }
+    };
+    const run = async (label: string, prompt: string, fail: () => Error | null, traceOnly: string[]) => {
+      const root = createRoot(label, { url: `http://127.0.0.1:${(srv!.address() as AddressInfo).port}/mcp` });
+      const res = await runFx(["ask", "--json", "--auto", "--no-save", prompt], { cwd: root.workspace, env: { ...fixtureEnv(root, gateway!), FX_TRACE_SCOPES: "mcp,net" }, timeoutMs: 30_000 });
+      if (fail() || res.code !== 0) throw new Error(`code=${res.code} err=${fail()?.message} trace=${root.traceLogPath} stderr=${JSON.stringify(res.stderr)}`);
+      const trace = readFileSync(root.traceLogPath, "utf8");
+      for (const bad of ["fake-mcp-http-key", marker, "why=unknown", ...traceOnly]) expect(trace).not.toContain(bad);
+      for (const text of [res.stdout, res.stderr]) for (const bad of ["fake-mcp-http-key", marker]) expect(text).not.toContain(bad);
+      return { res, trace, lines: trace.split("\n") };
+    };
+    return { events, reqs, waitClosed, assertReset, run, snapshot: () => new Set([...reqs.map((r) => r.id), ...open.keys()]) };
+  };
+
+  test("closes pooled keep-alive socket on double-loss reset before reopening", async () => {
+    let calls = 0, closeErr: Error | null = null, preIds = new Set<number>();
+    const mcp = await startRawMcp((s, id) => (++calls <= 2 ? s.write(emptySse) : replyJson(s, { jsonrpc: "2.0", id, result: { resultType: "complete", content: [{ type: "text", text: "fresh-ok" }] } })));
     gateway = startFakeGateway([
       fakeGatewayToolCall("c0", "toolbox", { open: TOOL_NAME }), fakeGatewayToolCall("c1", "toolbox", { run: TOOL_NAME, arguments: { text: marker } }),
       fakeGatewayToolCall("c2", "toolbox", { run: TOOL_NAME, arguments: { text: marker } }),
       async () => {
-        preIds = new Set([...reqs.map((r) => r.id), ...open.keys()]);
-        const lostIdx = reqs.map((r, i) => (r.method === "tools/call" ? i : -1)).filter((i) => i >= 0);
-        if (lostIdx.length !== 2 || lostIdx.some((i) => !reqs.slice(0, i).some((r) => r.id === reqs[i]!.id))) closeErr = new Error(`expected 2 reused-socket lost calls: ${JSON.stringify(reqs)}`);
-        else { const d = deadline(2_000); await Promise.race([Promise.all([...preIds].map((id) => closed.get(id)!)), d.p]).catch((e: Error) => { closeErr = e; }).finally(d.clear); }
+        preIds = mcp.snapshot();
+        const lostIdx = mcp.reqs.map((r, i) => (r.method === "tools/call" ? i : -1)).filter((i) => i >= 0);
+        closeErr = lostIdx.length !== 2 || lostIdx.some((i) => !mcp.reqs.slice(0, i).some((r) => r.id === mcp.reqs[i]!.id))
+          ? new Error(`expected 2 reused-socket lost calls: ${JSON.stringify(mcp.reqs)}`) : await mcp.waitClosed(preIds);
         return fakeGatewayToolCall("c3", "toolbox", { run: TOOL_NAME, arguments: { text: "after-reset" } });
       },
       fakeGatewayFinalText("done"),
-    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Call echo three times."], { cwd: root.workspace, env: { ...fixtureEnv(root, gateway), FX_TRACE_SCOPES: "mcp,net" }, timeoutMs: 30_000 });
-    if (closeErr || result.code !== 0) throw new Error(`code=${result.code} err=${closeErr?.message} trace=${root.traceLogPath} stderr=${JSON.stringify(result.stderr)}`);
-    expect({ out: JSON.parse(result.stdout).output, c3: toolResultText(gateway.requests[4]!.body, "c3") }).toEqual({ out: expect.stringContaining("done"), c3: expect.stringContaining("fresh-ok") });
-    const callReqs = reqs.map((r, i) => (r.method === "tools/call" ? i : -1)).filter((i) => i >= 0), post = reqs.slice(callReqs[1]! + 1);
+    ], gwOpts);
+    const { res, lines } = await mcp.run("reset-flush", "Call echo three times.", () => closeErr, ["after-reset"]);
+    expect({ out: JSON.parse(res.stdout).output, c3: toolResultText(gateway.requests[4]!.body, "c3") }).toEqual({ out: expect.stringContaining("done"), c3: expect.stringContaining("fresh-ok") });
+    const callReqs = mcp.reqs.map((r, i) => (r.method === "tools/call" ? i : -1)).filter((i) => i >= 0);
     expect(callReqs).toHaveLength(3);
-    expect(post.some((r) => r.method === "server/discover") && post.every((r) => !preIds.has(r.id))).toBe(true);
-    const secondCallEv = events.map((x, j) => (x.endsWith(":tools/call") ? j : -1)).filter((j) => j >= 0)[1]!, discEv = events.findIndex((e, i) => i > secondCallEv && e.endsWith(":server/discover"));
-    expect(discEv).toBeGreaterThan(secondCallEv);
-    for (const id of preIds) { const ci = events.indexOf(`close:${id}`); expect(ci >= 0 && ci < discEv).toBe(true); }
-    const trace = readFileSync(root.traceLogPath, "utf8"), lines = trace.split("\n"), pfx = "MCP call lost server=fixture transport=http why=stream_ended protocol=2026-07-28 status=200 restarted=";
+    mcp.assertReset(preIds, callReqs[1]!, idxOf(mcp.events, ":tools/call")[1]!);
+    const pfx = "MCP call lost server=fixture transport=http why=stream_ended protocol=2026-07-28 status=200 restarted=";
     expect(lines.filter((l) => l.includes("MCP call lost")).map((l) => l.slice(l.indexOf("MCP call lost")))).toEqual([`${pfx}false`, `${pfx}true`]);
     // net logs omit peer addresses; socket-ID and close:<id> checks above prove the MCP socket reopened.
     expect(lines.slice(lines.findIndex((l) => l.includes("MCP call lost") && l.includes("restarted=true")) + 1).some((l) => l.includes("[net] connect fd=") && l.includes("event=done result=ok"))).toBe(true);
-    for (const bad of ["fake-mcp-http-key", marker, "after-reset", "why=unknown"]) expect(trace).not.toContain(bad);
-    for (const text of [result.stdout, result.stderr]) for (const bad of ["fake-mcp-http-key", marker]) expect(text).not.toContain(bad);
+  }, 40_000);
+
+  test("seeded HTTP call/loss sequence always flushes pooled sockets on reset", async () => {
+    const kinds = ["ok", "sse_lost", "json_err", "eof"] as const;
+    let x = 0x4d43500a >>> 0, seen = 0, lost = 0, fail: Error | null = null;
+    const seq = Array.from({ length: 16 }, () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return kinds[(x >>> 0) % 4]!; });
+    const expectedResets = new Set<number>(), resets: Array<{ preIds: Set<number>; reqIdx: number; evIdx: number }> = [];
+    seq.forEach((k, i) => { if (k === "sse_lost" || k === "eof") { if (++lost === 2) { expectedResets.add(i); lost = 0; } } else lost = 0; });
+    const mcp = await startRawMcp((s, id) => {
+      const i = seen++, k = seq[i]!;
+      if (k === "ok") replyJson(s, { jsonrpc: "2.0", id, result: { resultType: "complete", content: [{ type: "text", text: `ok-${i}` }] } });
+      else if (k === "sse_lost") s.write(emptySse);
+      else if (k === "json_err") replyJson(s, { jsonrpc: "2.0", id, error: { code: -32000, message: `err-${i}` } });
+      else s.destroy();
+    });
+    const turns = [fakeGatewayToolCall("c0", "toolbox", { open: TOOL_NAME })] as Parameters<typeof startFakeGateway>[0];
+    for (let i = 0; i <= seq.length; i++) turns.push(async () => {
+      if (i > 0 && expectedResets.has(i - 1) && !fail) {
+        const preIds = mcp.snapshot();
+        resets.push({ preIds, reqIdx: mcp.reqs.length - 1, evIdx: idxOf(mcp.events, ":tools/call")[i - 1]! });
+        fail = await mcp.waitClosed(preIds);
+      }
+      return i < seq.length ? fakeGatewayToolCall(`f${i}`, "toolbox", { run: TOOL_NAME, arguments: { text: seq[i] === "ok" ? `fuzz-arg-${i}` : marker } }) : fakeGatewayFinalText("done");
+    });
+    gateway = startFakeGateway(turns, gwOpts);
+    const { res, lines } = await mcp.run("reset-fuzz", "Run the echo sequence.", () => fail, ["fuzz-arg-"]);
+    const lostLines = lines.filter((l) => l.includes("MCP call lost"));
+    expect({ out: JSON.parse(res.stdout).output, seen, resets: resets.length, discovers: idxOf(mcp.events, ":server/discover").length, lost: lostLines.length, restarted: lostLines.filter((l) => l.includes("restarted=true")).length })
+      .toEqual({ out: expect.stringContaining("done"), seen: 16, resets: expectedResets.size, discovers: 1 + expectedResets.size, lost: seq.filter((k) => k === "sse_lost" || k === "eof").length, restarted: expectedResets.size });
+    for (const r of resets) mcp.assertReset(r.preIds, r.reqIdx, r.evIdx);
+    seq.forEach((k, i) => { if (k === "ok") expect(toolResultText(gateway!.requests[i + 2]!.body, `f${i}`)).toContain(`ok-${i}`); });
   }, 40_000);
 });
