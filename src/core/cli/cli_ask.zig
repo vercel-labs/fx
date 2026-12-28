@@ -663,7 +663,7 @@ fn postAskReport(
     const text = switch (delivery) {
         .report => |report| try subagent_reports.message(alloc, report, ctx.turn_settings.max_tool_result_bytes),
         // Its children share this host, so their parent is the ask's own agent.
-        .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, ctx.turn_settings.max_tool_result_bytes, null, message.user_typed),
+        .message => |message| try subagent_reports.messageTextWithTaint(alloc, message.agent, message.child_id, message.text, ctx.turn_settings.max_tool_result_bytes, null, message.user_typed, message.peer_tainted),
     };
     ctx.worker.postMail(alloc, .{
         .prompt = text,

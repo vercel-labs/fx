@@ -2180,6 +2180,9 @@ pub const PersistedSteering = struct {
     /// In-memory only: links to `input_accepted` so `Session.writePieces`
     /// appends `input_delivered` in the same batch; never written into item JSON.
     input_id: ?u64 = null,
+    /// In-memory only: true when the steering message carried peer taint;
+    /// persisted taint travels inside the framed text, never as a log field.
+    peer_tainted: bool = false,
 };
 
 /// An instruction file a context note delivered: its absolute path and a
@@ -2625,6 +2628,9 @@ pub const ExecutionMemory = struct {
     files: []FileEvidence = &.{},
     /// User guidance consumed between model steps, with its chronological tool boundary.
     steering: []PersistedSteering = &.{},
+    /// True when an in-turn compaction dropped steering carrying peer taint from
+    /// the prefix of `steering`, so resume keeps the turn tainted.
+    peer_tainted_prefix: bool = false,
     /// Context notes the turn took, in order. At one boundary they come
     /// before that boundary's steering.
     context_notes: []PersistedContextNote = &.{},
@@ -5059,6 +5065,7 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
         .tool_steps = tool_steps,
         .files = files,
         .steering = steering,
+        .peer_tainted_prefix = memory.peer_tainted_prefix,
         .context_notes = context_notes,
         .runtime_context = runtime_context,
         .toolbox_menu = toolbox_menu,
@@ -5181,6 +5188,7 @@ fn dupePersistedSteering(
             .assistant_prefix = assistant_prefix,
             .after_tool_step_count = item.after_tool_step_count,
             .input_id = item.input_id,
+            .peer_tainted = item.peer_tainted,
         };
         copied += 1;
     }

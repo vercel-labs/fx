@@ -3411,7 +3411,7 @@ pub const Session = struct {
             self.language = owned;
         }
         if (derived_title != null) self.titled = true;
-        if (!openingAuthor(turn).framedBySender()) self.fresh = false;
+        self.fresh = false;
     }
 
     /// Whether the open turn belongs to another capture token than `owner`,
@@ -5784,11 +5784,7 @@ pub const Session = struct {
         if (self.first_title) |value| self.alloc.free(value);
         self.first_title = null;
         if (self.root and state.title == null) {
-            if (try deriveTitle(sa, restored.history)) |title| {
-                self.first_title = try self.alloc.dupe(u8, title);
-            } else if (restored.history.len > 0 and !session_display_metadata.hasNonPeerTurn(restored.history)) {
-                self.fresh = true;
-            }
+            if (try deriveTitle(sa, restored.history)) |title| self.first_title = try self.alloc.dupe(u8, title);
         }
         if (state.language != null) {
             const owned = try self.alloc.dupe(u8, restored.language.view());
@@ -6280,9 +6276,7 @@ pub const Session = struct {
                     .interrupted => |entry| entry.user,
                     .compacted_summary => return,
                 };
-                // Another agent's message is no prompt to fork before (D103,
-                // D125).
-                if (user.author.framedBySender()) return;
+                if (user.author == .child) return;
                 const prompt = try sink.alloc.dupe(u8, user.text);
                 errdefer sink.alloc.free(prompt);
                 try sink.points.append(sink.alloc, .{ .turn = number orelse return error.InvalidConversationFrame, .prompt = prompt });
@@ -10205,8 +10199,6 @@ const StoppedTurnScan = struct {
     found: Session.InterruptedRequest = .{ .record = null, .saved_ms = 0 },
     record_seen: bool = false,
     has_prompt: bool = false,
-    /// A linked session's message opened the turn (D125).
-    peer_opened: bool = false,
     marked_closed: bool = false,
     yield_scan: YieldScan = .{},
     /// The newest end read, until the line before it shows whether its
@@ -10293,7 +10285,6 @@ const StoppedTurnScan = struct {
         if (scan.found.saved_ms == 0) scan.found.saved_ms = ts_ms;
         if (std.mem.eql(u8, piece.type, itemType(.turn_completed).?)) return .none;
         if (std.mem.eql(u8, piece.type, itemType(.user).?)) scan.has_prompt = true;
-        if (std.mem.eql(u8, piece.type, author_type) and try decodeAuthor(a, try src.pieceData(a, piece)) == .peer) scan.peer_opened = true;
         if (std.mem.eql(u8, piece.type, closing_type)) scan.marked_closed = true;
         if (std.mem.eql(u8, piece.type, continued_type)) {
             scan.found.crashes = continuedCrashes(a, try src.pieceData(a, piece));
@@ -10318,12 +10309,6 @@ const StoppedTurnScan = struct {
         }
         const stopped = scan.stopped orelse return null;
         if (!scan.has_prompt) return null;
-        // Reading a peer session's message back never starts work: its turn
-        // stays stopped, and the person goes on from it with a message (D125).
-        if (scan.peer_opened) {
-            debug_trace.logf("session", "event=sessions_v2_stopped_turn_not_resumed session={s} turn={d} reason=peer_opened", .{ id, stopped.turn });
-            return null;
-        }
         var found = scan.found;
         found.yielded = scan.yield_scan.yielded();
         // A close marks the turn, or saves its request clean; a closed
@@ -10466,10 +10451,9 @@ fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
     return out.written();
 }
 
-/// Who an `author` item names. Anything other than a readable `user`,
-/// `parent`, or `peer` is read as a subagent's, so no item a reader cannot
-/// read ever counts as the user's words. A release from before D125 reads
-/// `peer` that way too.
+/// Who an `author` item names. Anything other than a readable `user` is
+/// read as a subagent's, so no item a reader cannot read ever counts as the
+/// user's words.
 fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAuthor {
     const Wire = struct { by: []const u8 };
     const wire = json_decode.text_only.parseFromSliceLeaky(Wire, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -10478,7 +10462,6 @@ fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAut
     };
     if (std.mem.eql(u8, wire.by, "user")) return .user;
     if (std.mem.eql(u8, wire.by, "parent")) return .parent;
-    if (std.mem.eql(u8, wire.by, "peer")) return .peer;
     return .child;
 }
 
@@ -12674,70 +12657,6 @@ test "a turn someone other than the user opened keeps its author across a resume
     try testing.expectEqual(types.MessageAuthor.child, restored.history[1].assistant.user.author);
 }
 
-test "a linked session's turn and its busy messages keep the peer, its sender, and only its text across a resume" {
-    var t: TestHome = undefined;
-    try t.init();
-    defer t.deinit();
-    var model = "m".*;
-    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
-    try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("my own PRIVATE-MARK") }, .assistant = @constCast("ok") } }, types.ConversationLanguage.default());
-    const opening = try agent_frame.peerMessage(testing.allocator, .{ .name = "frontend", .peer_id = "peer_1", .message_id = "m1", .text = "Which endpoint? PEER-MARK" });
-    defer testing.allocator.free(opening);
-    const busy = try agent_frame.peerMessage(testing.allocator, .{ .name = "frontend", .peer_id = "peer_1", .message_id = "m2", .text = "Use POST /login" });
-    defer testing.allocator.free(busy);
-    var steering = [_]types.PersistedSteering{.{ .text = busy, .after_tool_step_count = 0 }};
-    const peer: types.UserTurn = .{ .text = opening, .author = .peer };
-    try s.commitTurn(.{ .assistant = .{ .user = peer, .assistant = @constCast("noted"), .execution = .{ .steering = &steering } } }, types.ConversationLanguage.default());
-    const id = try testing.allocator.dupe(u8, s.id());
-    defer testing.allocator.free(id);
-    const author = try firstItemData(t.store.manager, id, author_type);
-    defer testing.allocator.free(author);
-    try testing.expectEqualStrings("{\"by\":\"peer\"}", author);
-    s.close();
-
-    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
-    defer r.close();
-    var restored = try r.restore(testing.allocator);
-    defer restored.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 2), restored.history.len);
-    try testing.expectEqual(types.MessageAuthor.user, restored.history[0].assistant.user.author);
-    const turn = restored.history[1].assistant;
-    try testing.expectEqual(types.MessageAuthor.peer, turn.user.author);
-    try testing.expectEqualStrings(opening, turn.user.text);
-    try testing.expectEqualStrings(busy, turn.execution.steering[0].text);
-    for ([_][]const u8{ turn.user.text, turn.execution.steering[0].text }) |text| {
-        const sender = (try agent_frame.peerSender(testing.allocator, text)).?;
-        defer sender.deinit();
-        try testing.expectEqualStrings("@frontend", sender.value.agent);
-        try testing.expect(std.mem.find(u8, text, "PRIVATE-MARK") == null);
-    }
-}
-
-test "a turn a linked session's message opened is never sent again on resume, and the person's is" {
-    for ([_]types.MessageAuthor{ .user, .peer }) |author| {
-        var t: TestHome = undefined;
-        try t.init();
-        defer t.deinit();
-        var model = "m".*;
-        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-        const text = try agent_frame.peerMessage(testing.allocator, .{ .name = "frontend", .peer_id = "peer_1", .message_id = "m1", .text = "go" });
-        defer testing.allocator.free(text);
-        try s.appendProgressWithRecord(.{ .text = text, .author = author }, .{}, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
-        const id = try testing.allocator.dupe(u8, s.id());
-        defer testing.allocator.free(id);
-        // fx dies with the turn's request on the wire.
-        s.close();
-
-        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
-        defer r.close();
-        try testing.expectEqual(author == .user, (try r.interruptedRequest()) != null);
-        // The stopped turn stays in the history either way.
-        var restored = try r.restore(testing.allocator);
-        defer restored.deinit(testing.allocator);
-        try testing.expectEqual(author, restored.history[0].interrupted.user.author);
-    }
-}
-
 test "the report lines keep only the reports in the caller's arena, not the log they read" {
     var t: TestHome = undefined;
     try t.init();
@@ -13425,12 +13344,9 @@ test "an author item a reader cannot read never counts as the user's" {
     try testing.expectEqual(types.MessageAuthor.user, try decodeAuthor(a, "{\"by\":\"user\"}"));
     try testing.expectEqual(types.MessageAuthor.parent, try decodeAuthor(a, "{\"by\":\"parent\"}"));
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":\"child\"}"));
-    try testing.expectEqual(types.MessageAuthor.peer, try decodeAuthor(a, "{\"by\":\"peer\"}"));
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":\"someone_new\"}"));
-    try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":[112,101,101,114]}"));
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "not json"));
     try testing.expectEqualStrings("{\"by\":\"child\"}", try encodeAuthor(a, .child));
-    try testing.expectEqualStrings("{\"by\":\"peer\"}", try encodeAuthor(a, .peer));
 }
 
 test "a recovery item and a blob reference read back from the form fx writes, and nothing else" {
@@ -20786,7 +20702,7 @@ test "fork points list every turn's prompt, an interrupted one included (D58)" {
     try testing.expect(points[0].turn < points[1].turn and points[1].turn < points[2].turn);
 }
 
-test "fork points leave out turns a subagent's report or message, or a linked session's message, opened, also after a resume (D103, D125)" {
+test "fork points leave out turns a subagent's report or message opened, also after a resume (D103)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -20797,9 +20713,6 @@ test "fork points leave out turns a subagent's report or message, or a linked se
     try s.commitTurn(.{ .assistant = .{ .user = report, .assistant = @constCast("noted") } }, types.ConversationLanguage.default());
     const message: types.UserTurn = .{ .text = @constCast(agent_frame.message_header ++ "{\"agent\":\"reviewer\"}\n"), .author = .child };
     try s.commitTurn(.{ .interrupted = .{ .user = message, .terminal_reason = .cancelled } }, types.ConversationLanguage.default());
-    const peer_text = try agent_frame.peerMessage(testing.allocator, .{ .name = "frontend", .peer_id = "peer_1", .message_id = "m1", .text = "Which endpoint?" });
-    defer testing.allocator.free(peer_text);
-    try s.commitTurn(.{ .assistant = .{ .user = .{ .text = peer_text, .author = .peer }, .assistant = @constCast("POST /login") } }, types.ConversationLanguage.default());
     try commitPrompt(s, "second");
 
     const live = try s.forkPoints(testing.allocator);
@@ -20807,8 +20720,8 @@ test "fork points leave out turns a subagent's report or message, or a linked se
     try testing.expectEqual(@as(usize, 2), live.len);
     try testing.expectEqualStrings("first", live[0].prompt);
     try testing.expectEqualStrings("second", live[1].prompt);
-    // "second" keeps its own turn, so a fork before it still holds the agents' turns.
-    try testing.expect(live[1].turn > live[0].turn + 3);
+    // "second" keeps its own turn, so a fork before it still holds the report's turns.
+    try testing.expect(live[1].turn > live[0].turn + 2);
 
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -31083,5 +30996,88 @@ test "full transcript screen isolation: randomized BlobHost and Store lifetime" 
         };
         debug_trace.shutdown();
         try testing.expectEqual(@as(usize, 1), try countStoreCloseInTrace(alloc, trace_path));
+    }
+}
+
+
+test "peer_tainted_prefix survives compaction trim and superseded cut-copy reload" {
+    const peer_frame = try agent_frame.peerMessage(testing.allocator, .{
+        .name = "alpha",
+        .peer_id = "peer-1",
+        .message_id = "m1",
+        .text = "hi",
+    });
+    defer testing.allocator.free(peer_frame);
+
+    const Mode = enum { clean, trimmed, cut_copy_interrupted, cut_copy_committed };
+    for ([_]Mode{ .clean, .trimmed, .cut_copy_interrupted, .cut_copy_committed }) |mode| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model = "m".*;
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        var closed = false;
+        defer if (!closed) s.close();
+
+        const user: types.UserTurn = .{ .text = @constCast("work") };
+        const steps = try stepsUpTo(a, 2);
+        var steering = [_]types.PersistedSteering{.{
+            .text = if (mode == .clean) @constCast("clean steer") else peer_frame,
+            .after_tool_step_count = 1,
+        }};
+        try s.appendProgress(user, .{ .tool_steps = steps[0..2], .steering = &steering }, .{});
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+
+        if (mode != .clean) {
+            var summary = "summary".*;
+            try s.commitCompaction(
+                .{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 },
+                true,
+                .{ .turns = 0, .tool_steps = 1, .steering = 1 },
+            );
+        }
+
+        if (mode == .cut_copy_interrupted or mode == .cut_copy_committed) {
+            const drifted = try a.dupe(types.ToolExecutionStep, steps[0..2]);
+            drifted[0].tool_calls = try a.dupe(types.ToolCall, &.{.{
+                .id = drifted[0].tool_calls[0].id,
+                .name = "read_file",
+                .arguments_json = "{\"path\":\"cut\"}",
+            }});
+            const cut: types.ExecutionMemory = .{ .tool_steps = steps[1..2], .peer_tainted_prefix = true };
+            const whole: types.ExecutionMemory = .{ .tool_steps = drifted, .steering = &steering };
+            try s.appendProgressWithRecord(user, cut, whole, .{}, .keep);
+            try testing.expect(s.open_cut_copy);
+            try s.appendProgressWithRecord(user, cut, whole, .{}, .keep);
+            try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, peer_tainted_prefix_type));
+            if (mode == .cut_copy_committed) {
+                try s.commitTurn(.{ .assistant = .{
+                    .user = user,
+                    .assistant = @constCast("done"),
+                    .execution = cut,
+                    .saved_execution = whole,
+                } }, types.ConversationLanguage.default());
+                try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, peer_tainted_prefix_type));
+            }
+        } else {
+            try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, peer_tainted_prefix_type));
+        }
+
+        s.close();
+        closed = true;
+
+        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        defer r.close();
+        var restored = try r.restore(testing.allocator);
+        defer restored.deinit(testing.allocator);
+        switch (mode) {
+            .clean => try testing.expect(!restored.history[0].interrupted.execution.peer_tainted_prefix),
+            .trimmed, .cut_copy_interrupted => try testing.expect(restored.history[1].interrupted.execution.peer_tainted_prefix),
+            .cut_copy_committed => try testing.expect(restored.history[1].assistant.execution.peer_tainted_prefix),
+        }
     }
 }
