@@ -47,6 +47,7 @@ export class Box {
     box.tool("bun", `exec ${process.execPath} "$@"`);
     await box.must("hdiutil", "create", "-quiet", "-size", `${diskMb}m`, "-fs", "APFS", "-volname", "fx-sim", box.image);
     await box.powerOn();
+    await box.run("date +%s%3N"); // the first start of perl can take a second
     return box;
   }
 

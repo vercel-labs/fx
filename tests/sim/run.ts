@@ -62,7 +62,7 @@ await Promise.all(Array.from({ length: Math.min(jobs, todo.length) }, async () =
       run.lines.push(`  the first try${why}`);
     }
     runs.push(run);
-    if (!quiet || run.error || (!run.ok && times > 1)) console.log(`${fx}  ${story.name}  ${word(run)}  (${run.seconds.toFixed(0)} s)\n${run.lines.join("\n")}\n`);
+    if (!quiet || !run.ok) console.log(`${fx}  ${story.name}  ${word(run)}  (${run.seconds.toFixed(0)} s)\n${run.lines.join("\n")}\n`);
   }
 }));
 
