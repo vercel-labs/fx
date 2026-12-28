@@ -105,11 +105,11 @@ pub fn turn_end(agent: []const u8) void {
     debug_trace.logf("hook_step", "event=turn_end agent={s}", .{agent});
 }
 
-const Capture = struct {
+pub const Capture = struct {
     tmp: std.testing.TmpDir,
     path: []u8,
 
-    fn start(alloc: std.mem.Allocator) !Capture {
+    pub fn start(alloc: std.mem.Allocator) !Capture {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -120,7 +120,7 @@ const Capture = struct {
         return .{ .tmp = tmp, .path = path };
     }
 
-    fn finish(self: *Capture, alloc: std.mem.Allocator) ![]const []const u8 {
+    pub fn finish(self: *Capture, alloc: std.mem.Allocator) ![]const []const u8 {
         const text = try self.tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 20));
         defer alloc.free(text);
         var lines: std.ArrayList([]const u8) = .empty;
@@ -135,7 +135,7 @@ const Capture = struct {
         return lines.toOwnedSlice(alloc);
     }
 
-    fn stop(self: *Capture, alloc: std.mem.Allocator) void {
+    pub fn stop(self: *Capture, alloc: std.mem.Allocator) void {
         debug_trace.resetForTest();
         alloc.free(self.path);
         self.tmp.cleanup();

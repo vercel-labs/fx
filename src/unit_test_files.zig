@@ -821,7 +821,10 @@ test {
     _ = @import("hooks/merge.zig");
     _ = @import("hooks/protocol.zig");
     _ = @import("host/hooks/contract_test.zig");
+    _ = @import("host/hooks/loader.zig");
+    _ = @import("host/hooks/log.zig");
     _ = @import("host/hooks/process.zig");
+    _ = @import("host/hooks/runner.zig");
     _ = @import("host/hooks/steps.zig");
     _ = @import("host/hooks/trust.zig");
     _ = @import("libfx/hooks_fuzz.zig");

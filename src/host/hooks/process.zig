@@ -24,6 +24,8 @@ pub const Request = struct {
     input: []const u8 = "",
     timeout_seconds: u32,
     owner: process_group.Owner = 0,
+    /// A second cancel flag, such as fx shutting the hooks module down.
+    cancel_extra: ?*const std.atomic.Value(bool) = null,
 };
 
 /// How one hook process ended and what it printed. The output slices are
@@ -65,7 +67,7 @@ fn runWithTimeout(
     cancel: ?*const std.atomic.Value(bool),
     timeout: std.Io.Duration,
 ) Allocator.Error!Finished {
-    if (isCancelled(cancel)) return finished(.stopped);
+    if (isCancelled(cancel) or isCancelled(request.cancel_extra)) return finished(.stopped);
     const deadline = Timestamp.now(io, .awake).addDuration(.{ .raw = timeout, .clock = .awake });
     if (!Timestamp.now(io, .awake).compare(.lt, deadline)) {
         return .{ .exit = .{ .timeout = request.timeout_seconds }, .output = empty_output };
@@ -88,7 +90,7 @@ fn runWithTimeout(
         // The hook's own exit ends the result, also while a child holds the
         // output pipes open.
         if (!process_tree.childIsRunning(owner.pid)) break Stop.exited;
-        if (isCancelled(cancel)) break Stop.cancelled;
+        if (isCancelled(cancel) or isCancelled(request.cancel_extra)) break Stop.cancelled;
         const now = Timestamp.now(io, .awake);
         if (!now.compare(.lt, deadline)) break Stop.timed_out;
         switch (try pollTurn(arena, owner, &collected, request, &stdin_offset, &buffer, waitForMs(deadline, now, wait_ms))) {

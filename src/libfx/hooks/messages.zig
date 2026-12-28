@@ -44,7 +44,48 @@ pub fn writeCause(writer: *Writer, cause: answer.Cause) Writer.Error!void {
     }
 }
 
-/// The message that blocks a tool because a hook broke.
+/// C10: a project hook whose id the own file already uses.
+pub fn writeDuplicateAcross(writer: *Writer, file_name: []const u8, id: []const u8, own_file: []const u8) Writer.Error!void {
+    try writer.print("{s}: the id \"{s}\" is already in {s}. This hook does not run.", .{ file_name, id, own_file });
+}
+
+/// D09: the trust file cannot be read, with the reason words.
+pub fn writeTrustRefused(writer: *Writer, file_name: []const u8, reason: []const u8) Writer.Error!void {
+    try writer.print("fx cannot read {s}: {s}", .{ file_name, reason });
+}
+
+/// D15: hooks the person wrote into their own file by hand wait for trust.
+pub fn writeNewOwnHooks(writer: *Writer, file_name: []const u8, ids: []const []const u8, hint: []const u8) Writer.Error!void {
+    try writer.print("{s} has {d} new hook", .{ file_name, ids.len });
+    if (ids.len != 1) try writer.writeByte('s');
+    try writer.writeAll(" (");
+    for (ids, 0..) |id, index| {
+        if (index > 0) try writer.writeAll(", ");
+        try writer.writeAll(id);
+    }
+    try writer.writeAll(if (ids.len == 1)
+        "). It doesn't run until you trust it. "
+    else
+        "). They don't run until you trust them. ");
+    try writer.writeAll(hint);
+}
+
+/// D01: a folder's project hooks wait for the folder's trust.
+pub fn writeNewProjectHooks(writer: *Writer, count: usize, file_name: []const u8, suffix: []const u8) Writer.Error!void {
+    try writer.print("This folder has {d} hook", .{count});
+    if (count != 1) try writer.writeByte('s');
+    try writer.print(" ({s}). ", .{file_name});
+    try writer.writeAll(if (count == 1)
+        "It doesn't run until you trust this folder"
+    else
+        "They don't run until you trust this folder");
+    try writer.writeAll(suffix);
+}
+
+/// D07: an approved hook that is gone from its file.
+pub fn writeGoneHook(writer: *Writer, id: []const u8, file_name: []const u8) Writer.Error!void {
+    try writer.print("Hook {s} is no longer in {s}.", .{ id, file_name });
+}
 pub fn writeHookBlocked(writer: *Writer, id: []const u8, tool: []const u8, cause: answer.Cause) Writer.Error!void {
     try writer.print("Hook {s} broke, so fx blocked {s}: ", .{ id, tool });
     try writeCause(writer, cause);
@@ -208,4 +249,27 @@ fn writeGrouped(writer: *Writer, value: usize) Writer.Error!void {
         if (index > 0 and (text.len - index) % 3 == 0) try writer.writeByte(',');
         try writer.writeByte(digit);
     }
+}
+
+test "the loader messages have the exact texts of behaviors.md" {
+    const alloc = std.testing.allocator;
+    var out: Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeDuplicateAcross(&out.writer, ".fx/hooks.json", "guard", "~/.fx/hooks.json");
+    try out.writer.writeByte('\n');
+    try writeTrustRefused(&out.writer, "~/.fx/hooks-trust.json", "it is not valid JSON.");
+    try out.writer.writeByte('\n');
+    try writeNewOwnHooks(&out.writer, "~/.fx/hooks.json", &.{"no-rm"}, "Run fx hook trust.");
+    try out.writer.writeByte('\n');
+    try writeNewProjectHooks(&out.writer, 1, ".fx/hooks.json", ". Run /trust.");
+    try out.writer.writeByte('\n');
+    try writeGoneHook(&out.writer, "no-rm", "~/.fx/hooks.json");
+    try std.testing.expectEqualStrings(
+        ".fx/hooks.json: the id \"guard\" is already in ~/.fx/hooks.json. This hook does not run.\n" ++
+            "fx cannot read ~/.fx/hooks-trust.json: it is not valid JSON.\n" ++
+            "~/.fx/hooks.json has 1 new hook (no-rm). It doesn't run until you trust it. Run fx hook trust.\n" ++
+            "This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder. Run /trust.\n" ++
+            "Hook no-rm is no longer in ~/.fx/hooks.json.",
+        out.written(),
+    );
 }

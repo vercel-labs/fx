@@ -42,6 +42,9 @@ const PreToolUse = struct {
     tool_name: []const u8,
     /// The tool input as JSON text.
     tool_input: []const u8,
+    /// For an MCP tool, the name permission rules use beside the tool name.
+    /// Hook matching tests both names; stdin still carries only `tool_name`.
+    tool_permission_name: ?[]const u8 = null,
 };
 
 const PostToolUse = struct {
@@ -50,10 +53,16 @@ const PostToolUse = struct {
     /// The tool input as JSON text.
     tool_input: []const u8,
     tool_result: []const u8,
+    /// For an MCP tool, the name permission rules use beside the tool name.
+    tool_permission_name: ?[]const u8 = null,
 };
 
 const UserPromptSubmit = struct { prompt: []const u8 };
-const Stop = struct { continuation_active: bool };
+const Stop = struct {
+    continuation_active: bool,
+    /// How often Stop hooks continued this turn so far. At 3 no hook starts.
+    continuations: u8 = 0,
+};
 const Notification = struct { kind: NotificationKind, message: []const u8 };
 
 /// The payload of one event. `session_start` has no payload of its own.
