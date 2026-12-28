@@ -822,6 +822,7 @@ test {
     _ = @import("hooks/merge.zig");
     _ = @import("hooks/protocol.zig");
     _ = @import("host/hooks/contract_test.zig");
+    _ = @import("host/hooks/process.zig");
     _ = @import("host/hooks/steps.zig");
     _ = @import("main.zig");
     _ = @import("mcp/auth/client.zig");

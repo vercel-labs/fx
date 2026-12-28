@@ -736,8 +736,18 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         OwnImports(
             "src/host/hooks",
             "The host hooks module may import only std, its own files, the libfx hooks module, and the shared helpers it runs on:",
-            names=frozenset({"std", "libfx_hooks"}),
-            paths=("src/core/shared/debug_trace.zig", "src/core/shared/input_loop_guard.zig"),
+            names=frozenset({"std", "builtin", "libfx_hooks"}),
+            paths=(
+                "src/core/shared/debug_trace.zig",
+                "src/core/shared/input_loop_guard.zig",
+                "src/core/shared/net_connect.zig",
+                "src/core/shared/poll_once.zig",
+                "src/core/shared/process_group.zig",
+                "src/core/execution/process_tree.zig",
+                "src/core/shared/testing_fifo.zig",
+                "src/core/shared/testing_pid.zig",
+                "src/core/shared/testing_signal_storm.zig",
+            ),
         ),
     ),
     "indexer": (
