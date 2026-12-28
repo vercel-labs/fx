@@ -8,11 +8,11 @@
      src/core/hooks_host/trust.zig, decide
        a repo file's hooks need the folder's trust, and every file's hooks run
        only while the hash the person approved is the hash of its hooks now
-     src/core/hooks_host/folder_trust.zig, review and apply
+     src/core/folder_trust/folder_trust.zig, review and apply
        the trust step lists each file that does not run and records the folder
        and each listed file's hash; apply reads each file again under the trust
        file's lock and refuses the step when one changed since the review
-     src/core/hooks_host/folder_trust.zig, untrust
+     src/core/folder_trust/folder_trust.zig, untrust
        forgets the folder and the approvals of its repo files
      src/core/hooks_host/loader.zig, load and Snapshot.runnable
        each load (at start and at each turn's refresh) decides each file once;
