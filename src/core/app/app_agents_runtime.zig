@@ -6760,7 +6760,7 @@ const ApprovalAttentionTest = struct {
         approval_lender: ?*ChildAgent = null,
         attention_count: usize = 0,
 
-        pub fn dispatchAttentionRequired(self: *App, _: *agents.Agent, _: u64, _: @import("../hooks/hooks.zig").AttentionKind) void {
+        pub fn dispatchAttentionRequired(self: *App, _: *agents.Agent, _: u64, _: @import("../notifications/notification_contract.zig").AttentionKind) void {
             self.attention_count += 1;
         }
     };

@@ -1435,7 +1435,6 @@ const AcpContext = struct {
                 .resolve_fn = resolveModelOverride,
             },
             .interactive = false,
-            .lifecycle_view = self.state.lifecycle_view,
             .lifecycle_scope = .{
                 .kind = .acp,
                 .workspace_root = session.workspace_root,
@@ -2699,7 +2698,6 @@ fn handleManualCompact(
         if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
     }
     var user_hooks = runtime_user_hooks.TurnHooks.init(.{
-        .view = state.lifecycle_view,
         .scope = .{
             .kind = .acp,
             .workspace_root = session.workspace_root,
@@ -3420,7 +3418,6 @@ pub fn handlePromptWithInputId(
     scope.complete_title_task = true;
     scope.unused_v2_input_id = null;
     const first_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, &deps, null, .{
-        .view = state.lifecycle_view,
         .scope = .{
             .kind = .acp,
             .workspace_root = session.workspace_root,
@@ -3801,7 +3798,6 @@ pub fn runSubagentChild(
         .context_registry = state.cfg.context_registry,
         .context_enabled = state.context_enabled,
         .project_context = project_context.modelVisibleBytes(),
-        .lifecycle_view = state.lifecycle_view,
         .workspace_capture = childCaptureTarget(state),
         .user_hooks = state.hooksRuntime(),
         .hooks_trust_required = true,
@@ -6152,7 +6148,6 @@ fn runReportTurns(
         var report_deps = deps.*;
         report_deps.cache_warmer_epoch = sign_in.warming_epoch;
         const report_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, &report_deps, null, .{
-            .view = state.lifecycle_view,
             .scope = .{
                 .kind = .acp,
                 .workspace_root = session.workspace_root,
@@ -12534,7 +12529,6 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                         .grants = &.{},
                     };
                     _ = try agent_runtime.processAgentPrompt(&state.active_session.?.session_rt.agent, &deps, null, .{
-                        .view = state.lifecycle_view,
                         .scope = .{ .kind = .acp, .workspace_root = ws, .session_id = "session_1" },
                         .outcome_allocator = test_alloc,
                     }, config, job);

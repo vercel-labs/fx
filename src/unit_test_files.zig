@@ -295,10 +295,6 @@ test {
     _ = @import("core/github/git_context.zig");
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
-    _ = @import("core/hooks/common.zig");
-    _ = @import("core/hooks/definitions.zig");
-    _ = @import("core/hooks/prompt.zig");
-    _ = @import("core/hooks/runtime.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/hooks_host/exit_signals.zig");
     _ = @import("core/hooks_host/folder_trust.zig");

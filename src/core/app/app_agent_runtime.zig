@@ -28,7 +28,6 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
-const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
@@ -622,7 +621,6 @@ pub fn Runtime(comptime App: type) type {
                     .save_bridge_call_fn = app_callbacks.Bindings(App).saveNestedBridgeCall,
                 },
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
-                .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
                 .trace_chat = traceChat(app, agent),
                 .program_identity = if (childRun(agent)) |run| run.programIdentity() else null,
@@ -1166,9 +1164,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn monitorNeedsHookCheck(app: *App) bool {
-            if (comptime @hasField(App, "lifecycle_view")) {
-                if (app.lifecycle_view.hasPreToolUse()) return true;
-            }
             if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
                 // A missing native runtime means setup failed, not that hooks are off.
                 const rt = userHooks(app) orelse return true;
@@ -2997,24 +2992,27 @@ const FakeApp = struct {
         .provider = test_builtin_gateway.default_web_search_provider,
     }),
     web_search_models_path: []const u8 = "/models",
-    lifecycle_runtime: hooks.Runtime,
-    lifecycle_view: hooks.RuntimeView,
+    lifecycle_view: runtime_lifecycle.RuntimeView = .{},
+    user_hooks: ?runtime_lifecycle.UserHooksRuntime = null,
     tool_registry: tool_dispatch.Registry = test_tool_registry,
     context_registry: context_contract.Registry = test_context_registry,
     /// Holds what a test's tool contexts copy, until the app ends.
     context_arena: std.heap.ArenaAllocator,
 
     fn init(alloc: Allocator) !FakeApp {
-        var lifecycle_runtime = hooks.Runtime.init(alloc);
-        const lifecycle_view = lifecycle_runtime.freeze();
         var app = FakeApp{
             .alloc = alloc,
-            .lifecycle_runtime = lifecycle_runtime,
-            .lifecycle_view = lifecycle_view,
             .main_agent = .{ .context_snapshot = try makeTestContextSnapshot(alloc, "test.default_context", "project context") },
             .context_arena = std.heap.ArenaAllocator.init(alloc),
         };
         errdefer app.agent().context_snapshot.deinit(alloc);
+        if (comptime !host_target.is_wasm) {
+            app.user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+                .enabled = false,
+                .home = null,
+                .workspace_root = "/tmp/workspace",
+            });
+        }
         var credential = credentials.Credential{
             .token = try alloc.dupe(u8, "api-key"),
             .source = .ai_gateway_api_key,
@@ -3103,7 +3101,9 @@ const FakeApp = struct {
         self.web_search_runtime.deinit();
         self.agent().session.deinit(self.alloc);
         self.agent().change_tracker.deinit(self.alloc);
-        self.lifecycle_runtime.deinit();
+        if (comptime !host_target.is_wasm) {
+            if (self.user_hooks) |*rt| rt.deinit();
+        }
         self.context_arena.deinit();
     }
 
@@ -6048,32 +6048,19 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     try std.testing.expect(denied_out.execution_authority == null);
     app.permission_engine.replaceRules(alloc, .{});
 
-    // 5. Active PreToolUse hooks are never bypassed: even exact approval or yolo mode holds.
-    const PreHook = struct {
-        fn run(_: *anyopaque, _: hooks.PreToolUseInput) hooks.HandlerError!hooks.PreToolUseAction {
-            return .continue_;
-        }
-    };
-    var hook_ctx: u8 = 0;
-    var hooked_runtime = hooks.Runtime.init(alloc);
-    defer hooked_runtime.deinit();
-    try hooked_runtime.registerPreToolUse(.{
-        .name = "guard",
-        .ctx = @ptrCast(&hook_ctx),
-        .run = PreHook.run,
-    });
-    const saved_view = app.lifecycle_view;
-    app.lifecycle_view = hooked_runtime.freeze();
-    defer app.lifecycle_view = saved_view;
+    // 5. Active user hooks are never bypassed: even exact approval or yolo mode holds.
+    if (comptime !host_target.is_wasm) {
+        app.user_hooks.?.enabled = true;
+        const hook_held = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
+        try std.testing.expectEqual(ToolPermissionDecision.permission_required, hook_held.decision);
+        try std.testing.expect(hook_held.execution_authority == null);
 
-    const hook_held = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, hook_held.decision);
-    try std.testing.expect(hook_held.execution_authority == null);
-
-    app.permission_engine.mode = .yolo;
-    const yolo_hook_held = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, yolo_hook_held.decision);
-    try std.testing.expect(yolo_hook_held.execution_authority == null);
+        app.permission_engine.mode = .yolo;
+        const yolo_hook_held = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
+        try std.testing.expectEqual(ToolPermissionDecision.permission_required, yolo_hook_held.decision);
+        try std.testing.expect(yolo_hook_held.execution_authority == null);
+        app.user_hooks.?.enabled = false;
+    }
 
     try std.testing.expectEqual(@as(usize, 0), ForbiddenAgent.stream_calls);
     try std.testing.expect(app.main_agent.worker.pending_permission_request_shared == null);

@@ -13,7 +13,6 @@ const settings_catalog = @import("../config/settings_catalog.zig");
 const setting_change = @import("../config/setting_change.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
-const hooks_view = @import("../hooks/hooks.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
@@ -327,7 +326,6 @@ const testing = std.testing;
 /// A lifecycle with the given hooks runtime, for a test. Trust stays on, as it does on every surface.
 fn testLifecycle(workspace: []const u8, runtime: ?*runtime_lifecycle.UserHooksRuntime) runtime_lifecycle.LifecycleContext {
     return .{
-        .view = hooks_view.RuntimeView.empty(),
         .scope = .{ .kind = .interactive, .workspace_root = workspace },
         .outcome_allocator = testing.allocator,
         .user_hooks = runtime,

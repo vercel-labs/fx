@@ -1,14 +1,18 @@
 const std = @import("std");
 const agent_runtime = @import("../../core/agent/agent_runtime.zig");
-const hooks = @import("../../core/hooks/hooks.zig");
+const runtime_lifecycle = @import("../../core/agent/runtime/lifecycle.zig");
 const notification_contract = @import("../../core/notifications/notification_contract.zig");
 const notification_sound = @import("../../core/notifications/sound.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
 
 const Preferences = notification_contract.Preferences;
 const Kind = notification_contract.Kind;
 const Cue = notification_contract.Cue;
 const Notification = notification_contract.Notification;
+
+const turn_end_handler_name = "fx.sound.turn_end";
+const attention_handler_name = "fx.sound.attention_required";
 
 const ReadyNotifications = struct {
     turn_end_success: usize = 0,
@@ -65,7 +69,7 @@ pub const State = struct {
     fn enabledForScope(
         self: *const State,
         kind: Kind,
-        scope: hooks.ScopeKind,
+        scope: runtime_lifecycle.ScopeKind,
     ) bool {
         return scope == .interactive and self.enabled(kind);
     }
@@ -120,22 +124,17 @@ pub const State = struct {
 
 fn Runtime(comptime App: type) type {
     return struct {
-        pub fn configure(app: *App) !void {
+        pub fn configure(app: *App) void {
             app.notifications.configure(.{
                 .ctx = app,
                 .emit = emitInteractiveBell,
             });
-            try app.lifecycle_runtime.registerPostTurnEnd(.{
-                .name = "fx.sound.turn_end",
-                .ctx = app,
-                .run = postTurnEndHandler,
-            });
-            try app.lifecycle_runtime.registerAttentionRequired(.{
-                .name = "fx.sound.attention_required",
-                .ctx = app,
-                .run = attentionRequiredHandler,
-            });
-            app.lifecycle_view = app.lifecycle_runtime.freeze();
+            app.lifecycle_view = .{
+                .post_turn_end = postTurnEndHandler,
+                .post_turn_end_ctx = app,
+                .attention_required = attentionRequiredHandler,
+                .attention_required_ctx = app,
+            };
         }
 
         pub fn setPreferences(
@@ -234,7 +233,7 @@ fn Runtime(comptime App: type) type {
             app: *App,
             session_id: ?[]const u8,
             turn_id: u64,
-            kind: hooks.AttentionKind,
+            kind: notification_contract.AttentionKind,
         ) void {
             agent_runtime.dispatchAttentionRequiredCheckpoint(.{
                 .view = app.lifecycle_view,
@@ -252,9 +251,12 @@ fn Runtime(comptime App: type) type {
 
         fn postTurnEndHandler(
             raw: *anyopaque,
-            input: hooks.PostTurnEndInput,
-        ) hooks.HandlerError!void {
+            input: runtime_lifecycle.PostTurnEndInput,
+        ) void {
             const app: *App = @ptrCast(@alignCast(raw));
+            const started_ms = io_mod.milliTimestamp();
+            traceHandler(input.invocation, "PostTurnEnd", turn_end_handler_name, .start, started_ms);
+            defer traceHandler(input.invocation, "PostTurnEnd", turn_end_handler_name, .finish, started_ms);
             if (!app.notifications.enabledForScope(
                 .turn_end,
                 input.invocation.scope.kind,
@@ -270,9 +272,12 @@ fn Runtime(comptime App: type) type {
 
         fn attentionRequiredHandler(
             raw: *anyopaque,
-            input: hooks.AttentionRequiredInput,
-        ) hooks.HandlerError!void {
+            input: runtime_lifecycle.AttentionRequiredInput,
+        ) void {
             const app: *App = @ptrCast(@alignCast(raw));
+            const started_ms = io_mod.milliTimestamp();
+            traceHandler(input.invocation, "AttentionRequired", attention_handler_name, .start, started_ms);
+            defer traceHandler(input.invocation, "AttentionRequired", attention_handler_name, .finish, started_ms);
             if (!app.notifications.enabledForScope(
                 .attention_required,
                 input.invocation.scope.kind,
@@ -321,6 +326,55 @@ fn Runtime(comptime App: type) type {
     };
 }
 
+fn handlerTraceContext(invocation: runtime_lifecycle.Invocation) debug_trace.TraceContext {
+    return .{
+        .turn_id = invocation.turn_id orelse 0,
+        .subagent_id = invocation.scope.subagent_id orelse 0,
+    };
+}
+
+/// `tests/e2e/notifications.test.ts` reads these trace lines to confirm dispatch.
+fn traceHandler(
+    invocation: runtime_lifecycle.Invocation,
+    lifecycle_event: []const u8,
+    handler: []const u8,
+    outcome: enum { start, finish },
+    started_ms: i64,
+) void {
+    switch (outcome) {
+        .start => debug_trace.eventf(
+            "hooks",
+            "handler_start",
+            handlerTraceContext(invocation),
+            "lifecycle_event={s} handler={s} scope={s}",
+            .{ lifecycle_event, handler, @tagName(invocation.scope.kind) },
+        ),
+        .finish => {
+            const duration_ms = elapsedSince(started_ms, io_mod.milliTimestamp());
+            debug_trace.eventf(
+                "hooks",
+                "handler_finish",
+                handlerTraceContext(invocation),
+                "lifecycle_event={s} handler={s} scope={s} duration_ms={d} outcome=ok",
+                .{ lifecycle_event, handler, @tagName(invocation.scope.kind), duration_ms },
+            );
+        },
+    }
+}
+
+/// Milliseconds from `started_ms` to `now_ms`: never negative, and saturated
+/// rather than overflow on a clock at the ends of i64.
+fn elapsedSince(started_ms: i64, now_ms: i64) i64 {
+    if (now_ms <= started_ms) return 0;
+    return std.math.sub(i64, now_ms, started_ms) catch std.math.maxInt(i64);
+}
+
+test "a handler's duration never overflows on clocks at the ends of i64" {
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), elapsedSince(std.math.minInt(i64), std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(i64, 0), elapsedSince(std.math.maxInt(i64), std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(i64, 5), elapsedSince(10, 15));
+}
+
 pub fn provider(comptime App: type) notification_contract.Provider {
     const Adapter = ProviderAdapter(App);
     return .{
@@ -343,7 +397,7 @@ fn ProviderAdapter(comptime App: type) type {
 
         fn configure(raw: *anyopaque) notification_contract.ConfigureError!void {
             const app: *App = @ptrCast(@alignCast(raw));
-            try Concrete.configure(app);
+            Concrete.configure(app);
         }
 
         fn setPreferences(raw: *anyopaque, next: Preferences) void {
@@ -390,7 +444,7 @@ fn ProviderAdapter(comptime App: type) type {
             raw: *anyopaque,
             session_id: ?[]const u8,
             turn_id: u64,
-            kind: hooks.AttentionKind,
+            kind: notification_contract.AttentionKind,
         ) void {
             const app: *App = @ptrCast(@alignCast(raw));
             Concrete.dispatchAttentionRequired(app, session_id, turn_id, kind);
@@ -407,7 +461,7 @@ test "turn-end delivery waits for paced presentation while attention remains imm
 
     try std.testing.expect(state.enabled(.turn_end));
     try std.testing.expect(state.enabled(.attention_required));
-    for ([_]hooks.ScopeKind{ .ask, .acp, .subagent }) |scope| {
+    for ([_]runtime_lifecycle.ScopeKind{ .ask, .acp, .subagent }) |scope| {
         try std.testing.expect(!state.enabledForScope(.turn_end, scope));
         try std.testing.expect(!state.enabledForScope(.attention_required, scope));
     }

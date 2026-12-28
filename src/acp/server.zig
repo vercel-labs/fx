@@ -41,7 +41,6 @@ const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const catalog_failure_text = @import("../core/gateway/catalog_failure_text.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
-const hooks = @import("../core/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 pub const mcp_call_lease = @import("mcp_call_lease.zig");
@@ -538,8 +537,6 @@ pub const ServerState = struct {
     terminate_connection: bool = false,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{}),
-    lifecycle_runtime: hooks.Runtime = hooks.Runtime.init(std.heap.c_allocator),
-    lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     /// The user's hooks runtime for this connection, or null when hooks are off or on Wasm.
     user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
     /// Set when the connection ends, so the sessions it closes report the reason exit.
@@ -668,7 +665,6 @@ pub const ServerState = struct {
         self.report_calls.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
-        self.lifecycle_runtime.deinit();
         if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.deinit();
         }
@@ -1783,8 +1779,6 @@ fn serve(
         try debug_trace.configure(.{ .file_path = path });
     }
 
-    var lifecycle_runtime = hooks.Runtime.init(alloc);
-    const lifecycle_view = lifecycle_runtime.freeze();
     var state = ServerState{
         .alloc = alloc,
         .cfg = cfg,
@@ -1797,8 +1791,6 @@ fn serve(
             cfg.process_provider,
         ),
         .managed_executions = managed_execution.Runtime.init(alloc),
-        .lifecycle_runtime = lifecycle_runtime,
-        .lifecycle_view = lifecycle_view,
     };
     defer state.deinit();
     // The wasm host keeps its sessions in the JS host's store (D63), and
@@ -7030,7 +7022,6 @@ pub fn applySessionMode(registry: mode_registry.Registry, session: *ActiveSessio
 /// The lifecycle for a setting or model change on `session`, built the way a turn builds its own.
 pub fn connectionLifecycle(state: *ServerState, session: *ActiveSessionState, alloc: Allocator) runtime_lifecycle.LifecycleContext {
     return .{
-        .view = state.lifecycle_view,
         .scope = .{
             .kind = .acp,
             .workspace_root = session.workspace_root,

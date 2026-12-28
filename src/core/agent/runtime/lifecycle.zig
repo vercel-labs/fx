@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
-const hooks = @import("../../hooks/hooks.zig");
+const notification_contract = @import("../../notifications/notification_contract.zig");
 const types = @import("../../shared/types.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const host_target = @import("../../hosts/target.zig");
@@ -12,16 +12,77 @@ const child_env = @import("../../child_env/child_env.zig");
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
 
-const PreToolUseDispatchError = Allocator.Error || error{
-    Cancelled,
-    LifecycleFailedClosed,
-};
-
 pub const UserHooksRuntime = if (host_target.is_wasm) opaque {} else hooks_host.Runtime;
 
+pub const ScopeKind = enum {
+    interactive,
+    ask,
+    acp,
+    subagent,
+};
+
+pub const Scope = struct {
+    kind: ScopeKind,
+    workspace_root: []const u8,
+    session_id: ?[]const u8 = null,
+    subagent_id: ?u64 = null,
+};
+
+pub const Invocation = struct {
+    scope: Scope,
+    turn_id: ?u64 = null,
+};
+
+pub const AttentionKind = notification_contract.AttentionKind;
+
+pub const PostTurnEndInput = struct {
+    invocation: Invocation,
+    outcome: types.TurnPresentationOutcome,
+    provider_disposition: ?types.ProviderCompletionDisposition = null,
+    /// Every message the turn answered was a monitor's event, none the
+    /// person's or another agent's.
+    monitor_events_only: bool = false,
+};
+
+pub const AttentionRequiredInput = struct {
+    invocation: Invocation,
+    kind: AttentionKind,
+};
+
+/// The notification callbacks a surface binds for its turns: the terminal
+/// sounds at the end of a turn and when fx needs the person.
+pub const RuntimeView = struct {
+    post_turn_end: ?*const fn (*anyopaque, PostTurnEndInput) void = null,
+    post_turn_end_ctx: ?*anyopaque = null,
+    attention_required: ?*const fn (*anyopaque, AttentionRequiredInput) void = null,
+    attention_required_ctx: ?*anyopaque = null,
+
+    pub fn empty() RuntimeView {
+        return .{};
+    }
+
+    pub fn hasPostTurnEnd(self: RuntimeView) bool {
+        return self.post_turn_end != null;
+    }
+
+    pub fn hasAttentionRequired(self: RuntimeView) bool {
+        return self.attention_required != null;
+    }
+
+    pub fn runPostTurnEnd(self: RuntimeView, input: PostTurnEndInput) void {
+        const handler = self.post_turn_end orelse return;
+        handler(self.post_turn_end_ctx.?, input);
+    }
+
+    pub fn runAttentionRequired(self: RuntimeView, input: AttentionRequiredInput) void {
+        const handler = self.attention_required orelse return;
+        handler(self.attention_required_ctx.?, input);
+    }
+};
+
 pub const LifecycleContext = struct {
-    view: hooks.RuntimeView,
-    scope: hooks.Scope,
+    view: RuntimeView = .{},
+    scope: Scope,
     /// Must be the same allocator that frees the `Agent` (owns the kept toolbox menu), never a per-turn arena.
     outcome_allocator: Allocator,
     /// The user's hooks runtime, or null when this surface runs none.
@@ -47,14 +108,6 @@ pub const LifecycleContext = struct {
     }
 };
 
-const StopCheckpoint = struct {
-    turn_id: u64,
-    step_index: usize,
-    assistant_text: []const u8,
-    provider_disposition: types.ProviderCompletionDisposition,
-    can_continue: bool,
-};
-
 const PostTurnEndCheckpoint = struct {
     turn_id: u64,
     outcome: types.TurnPresentationOutcome,
@@ -64,19 +117,12 @@ const PostTurnEndCheckpoint = struct {
 
 const AttentionRequiredCheckpoint = struct {
     turn_id: u64,
-    kind: hooks.AttentionKind,
-};
-
-const PreToolUseCheckpoint = struct {
-    turn_id: u64,
-    step_index: usize,
-    call: ToolCall,
+    kind: AttentionKind,
 };
 
 pub const PreparedToolBlockKind = enum {
     malformed_arguments,
     lifecycle_block,
-    lifecycle_failed_closed,
     route_unavailable,
     required_vision,
 };
@@ -113,7 +159,6 @@ pub const PreparedToolCall = union(enum) {
 
 test "agent trace names a subagent's parent and leaves the main agent without one" {
     const main_context = LifecycleContext{
-        .view = hooks.RuntimeView.empty(),
         .scope = .{ .kind = .interactive, .workspace_root = "/tmp/fx-test", .session_id = "main_1" },
         .outcome_allocator = std.testing.allocator,
     };
@@ -122,7 +167,6 @@ test "agent trace names a subagent's parent and leaves the main agent without on
     try std.testing.expect(main_trace.parent_session_id == null);
 
     const child_context = LifecycleContext{
-        .view = hooks.RuntimeView.empty(),
         .scope = .{ .kind = .subagent, .workspace_root = "/tmp/fx-test", .session_id = "child_1", .subagent_id = 1 },
         .outcome_allocator = std.testing.allocator,
         .parent_session_id = "main_1",
@@ -138,29 +182,11 @@ test "PreparedToolCall exposes only consuming blocked output access" {
 
 test "non-object function arguments are blocked before hooks with safe replay input" {
     const alloc = std.testing.allocator;
-    const Capture = struct {
-        calls: usize = 0,
-        fn run(raw: *anyopaque, _: hooks.PreToolUseInput) hooks.HandlerError!hooks.PreToolUseAction {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            return .continue_;
-        }
-    };
-    var capture = Capture{};
-    var runtime = hooks.Runtime.init(alloc);
-    defer runtime.deinit();
-    try runtime.registerPreToolUse(.{ .name = "observe", .ctx = &capture, .run = Capture.run });
-    const context = LifecycleContext{
-        .view = runtime.freeze(),
-        .scope = .{ .kind = .ask, .workspace_root = "/fixture" },
-        .outcome_allocator = alloc,
-    };
     for ([_][]const u8{ "[]", "[1]", "42", "null", "true", "\"text\"" }) |arguments| {
         const call = ToolCall{ .id = "rejected", .name = "read_file", .arguments_json = arguments };
-        var prepared = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, call);
+        var prepared = try prepareToolCallForLifecycle(alloc, call);
         defer prepared.deinit(alloc);
         try std.testing.expect(prepared == .blocked);
-        try std.testing.expectEqual(@as(usize, 0), capture.calls);
         try std.testing.expectEqualStrings("{}", prepared.call().arguments_json);
         try std.testing.expectEqualStrings("rejected", prepared.call().id);
         try std.testing.expectEqualStrings("read_file", prepared.call().name);
@@ -170,7 +196,7 @@ test "non-object function arguments are blocked before hooks with safe replay in
     }
 
     const arguments = " {\"items\":[1,{\"nested\":true}]} ";
-    var valid = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
+    var valid = try prepareToolCallForLifecycle(alloc, .{
         .id = "valid",
         .name = "read_file",
         .arguments_json = arguments,
@@ -178,7 +204,6 @@ test "non-object function arguments are blocked before hooks with safe replay in
     defer valid.deinit(alloc);
     try std.testing.expect(valid == .ready);
     try std.testing.expectEqualStrings(arguments, valid.call().arguments_json);
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
 }
 
 test "non-object calls blocked by policy retain the policy result and safe replay input" {
@@ -194,12 +219,7 @@ test "non-object calls blocked by policy retain the policy result and safe repla
 
 test "non-object provider-executed input remains provider owned" {
     const alloc = std.testing.allocator;
-    const context = LifecycleContext{
-        .view = hooks.RuntimeView.empty(),
-        .scope = .{ .kind = .ask, .workspace_root = "/fixture" },
-        .outcome_allocator = alloc,
-    };
-    var prepared = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
+    var prepared = try prepareToolCallForLifecycle(alloc, .{
         .id = "native",
         .name = "native_tool",
         .arguments_json = "[]",
@@ -213,11 +233,7 @@ test "non-object provider-executed input remains provider owned" {
 }
 
 fn checkNonObjectPreparationAllocationFailures(alloc: Allocator) !void {
-    var prepared = try prepareToolCallForLifecycle(alloc, .{
-        .view = hooks.RuntimeView.empty(),
-        .scope = .{ .kind = .ask, .workspace_root = "/fixture" },
-        .outcome_allocator = alloc,
-    }, null, 1, 0, .{ .id = "call", .name = "read_file", .arguments_json = "[1]" });
+    var prepared = try prepareToolCallForLifecycle(alloc, .{ .id = "call", .name = "read_file", .arguments_json = "[1]" });
     defer prepared.deinit(alloc);
     try std.testing.expect(prepared == .blocked);
     try std.testing.expectEqualStrings("{}", prepared.call().arguments_json);
@@ -238,13 +254,8 @@ fn expectMalformedFeedback(model_output: []const u8, failure: []const u8, raw: [
 
 test "malformed function arguments report the diagnosed input they replaced" {
     const alloc = std.testing.allocator;
-    const context = LifecycleContext{
-        .view = hooks.RuntimeView.empty(),
-        .scope = .{ .kind = .ask, .workspace_root = "/fixture" },
-        .outcome_allocator = alloc,
-    };
     const raw = "{\"path\":\"src/main.zig\",\"offset\":";
-    var from_raw = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
+    var from_raw = try prepareToolCallForLifecycle(alloc, .{
         .id = "raw",
         .name = "read_file",
         .arguments_json = raw,
@@ -257,7 +268,7 @@ test "malformed function arguments report the diagnosed input they replaced" {
 
     const provider_raw = "{\"path\":\"a\",}";
     const provider_diagnostic = try types.ToolArgumentDiagnostic.diagnose(alloc, provider_raw);
-    var from_provider = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
+    var from_provider = try prepareToolCallForLifecycle(alloc, .{
         .id = "provider",
         .name = "read_file",
         .arguments_json = "{}",
@@ -270,11 +281,7 @@ test "malformed function arguments report the diagnosed input they replaced" {
 }
 
 fn checkMalformedPreparationAllocationFailures(alloc: Allocator) !void {
-    var prepared = try prepareToolCallForLifecycle(alloc, .{
-        .view = hooks.RuntimeView.empty(),
-        .scope = .{ .kind = .ask, .workspace_root = "/fixture" },
-        .outcome_allocator = alloc,
-    }, null, 1, 0, .{ .id = "call", .name = "read_file", .arguments_json = "{\"path\":[[[" });
+    var prepared = try prepareToolCallForLifecycle(alloc, .{ .id = "call", .name = "read_file", .arguments_json = "{\"path\":[[[" });
     defer prepared.deinit(alloc);
     try std.testing.expect(prepared == .blocked);
     try std.testing.expect(prepared.call().argument_diagnostic != null);
@@ -286,31 +293,8 @@ test "malformed preparation cleans every failed allocation" {
 
 pub noinline fn prepareToolCallForLifecycle(
     result_allocator: Allocator,
-    lifecycle: LifecycleContext,
-    cancel_flag: ?*std.atomic.Value(bool),
-    turn_id: u64,
-    step_index: usize,
     call: ToolCall,
 ) !PreparedToolCall {
-    return prepareToolCallFromCheckpoint(
-        result_allocator,
-        lifecycle,
-        cancel_flag,
-        .{
-            .turn_id = turn_id,
-            .step_index = step_index,
-            .call = call,
-        },
-    );
-}
-
-fn prepareToolCallFromCheckpoint(
-    result_allocator: Allocator,
-    lifecycle: LifecycleContext,
-    cancel_flag: ?*std.atomic.Value(bool),
-    checkpoint: PreToolUseCheckpoint,
-) !PreparedToolCall {
-    const call = checkpoint.call;
     if (call.provenance == .provider_executed) {
         return .{ .provider_executed = try types.dupeToolCall(result_allocator, call) };
     }
@@ -332,51 +316,7 @@ fn prepareToolCallFromCheckpoint(
             null,
         );
     }
-
-    var outcome = dispatchPreToolUseCheckpoint(
-        lifecycle,
-        cancel_flag,
-        checkpoint,
-    ) catch |err| {
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.Cancelled => error.Cancelled,
-            error.LifecycleFailedClosed => makePreparedBlocked(
-                result_allocator,
-                call,
-                .lifecycle_failed_closed,
-                null,
-            ),
-        };
-    };
-    defer outcome.deinit(lifecycle.outcome_allocator);
-    if (cancelRequested(cancel_flag)) return error.Cancelled;
-
-    return preparedCallFromPreToolUseOutcome(result_allocator, call, outcome);
-}
-
-pub fn dispatchStopCheckpoint(
-    lifecycle: LifecycleContext,
-    cancel_flag: ?*std.atomic.Value(bool),
-    checkpoint: StopCheckpoint,
-) error{Cancelled}!hooks.StopOutcome {
-    if (cancelRequested(cancel_flag)) return error.Cancelled;
-    var outcome = lifecycle.view.runStop(
-        lifecycle.outcome_allocator,
-        .{
-            .invocation = .{
-                .scope = lifecycle.scope,
-                .turn_id = checkpoint.turn_id,
-            },
-            .step_index = checkpoint.step_index,
-            .assistant_text = checkpoint.assistant_text,
-            .provider_disposition = checkpoint.provider_disposition,
-            .can_continue = checkpoint.can_continue,
-        },
-    );
-    errdefer outcome.deinit(lifecycle.outcome_allocator);
-    if (cancelRequested(cancel_flag)) return error.Cancelled;
-    return outcome;
+    return .{ .ready = try types.dupeToolCall(result_allocator, call) };
 }
 
 pub fn dispatchPostTurnEndCheckpoint(
@@ -413,64 +353,6 @@ pub fn dispatchAttentionRequiredCheckpoint(
     }
 }
 
-fn dispatchPreToolUseCheckpoint(
-    lifecycle: LifecycleContext,
-    cancel_flag: ?*std.atomic.Value(bool),
-    checkpoint: PreToolUseCheckpoint,
-) PreToolUseDispatchError!hooks.PreToolUseOutcome {
-    if (cancelRequested(cancel_flag)) return error.Cancelled;
-    return lifecycle.view.runPreToolUse(
-        lifecycle.outcome_allocator,
-        preToolUseInputFromCheckpoint(lifecycle.scope, checkpoint),
-    ) catch |err| {
-        if (cancelRequested(cancel_flag)) return error.Cancelled;
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.HandlerFailed,
-            error.Cancelled,
-            error.InvalidHandlerOutput,
-            error.HandlerOutputTooLarge,
-            => error.LifecycleFailedClosed,
-        };
-    };
-}
-
-fn preToolUseInputFromCheckpoint(scope: hooks.Scope, checkpoint: PreToolUseCheckpoint) hooks.PreToolUseInput {
-    return .{
-        .invocation = .{
-            .scope = scope,
-            .turn_id = checkpoint.turn_id,
-        },
-        .step_index = checkpoint.step_index,
-        .call_id = checkpoint.call.id,
-        .tool_name = checkpoint.call.name,
-        .arguments_json = checkpoint.call.arguments_json,
-    };
-}
-
-fn preparedCallFromPreToolUseOutcome(
-    alloc: Allocator,
-    call: ToolCall,
-    outcome: hooks.PreToolUseOutcome,
-) !PreparedToolCall {
-    return switch (outcome) {
-        .unchanged => .{ .ready = try types.dupeToolCall(alloc, call) },
-        .rewritten => |arguments_json| .{
-            .ready = try dupeToolCallWithArguments(
-                alloc,
-                call,
-                arguments_json,
-            ),
-        },
-        .blocked => |reason| try makePreparedBlocked(
-            alloc,
-            call,
-            .lifecycle_block,
-            reason,
-        ),
-    };
-}
-
 /// Returns an owned copy for an already-blocked call, never for execution.
 pub fn dupeBlockedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
     var replay = call;
@@ -503,10 +385,6 @@ pub fn makePreparedBlocked(
             call.name,
             reason.?,
         ),
-        .lifecycle_failed_closed => try tool_result_errors.preToolUseFailedClosedJson(
-            alloc,
-            call.name,
-        ),
         .route_unavailable, .required_vision => unreachable,
     };
     return .{ .blocked = .{
@@ -514,23 +392,4 @@ pub fn makePreparedBlocked(
         .model_output = model_output,
         .kind = kind,
     } };
-}
-
-fn cancelRequested(cancel_flag: ?*std.atomic.Value(bool)) bool {
-    return if (cancel_flag) |flag| flag.load(.seq_cst) else false;
-}
-
-fn dupeToolCallWithArguments(
-    alloc: Allocator,
-    call: ToolCall,
-    arguments_json: []const u8,
-) !ToolCall {
-    var copy = try types.dupeToolCall(alloc, call);
-    errdefer types.freeToolCall(alloc, copy);
-    const rewritten = try alloc.dupe(u8, arguments_json);
-    alloc.free(copy.arguments_json);
-    copy.arguments_json = rewritten;
-    copy.argument_integrity = .valid;
-    copy.argument_diagnostic = null;
-    return copy;
 }
