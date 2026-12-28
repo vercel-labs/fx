@@ -97,7 +97,7 @@ const tools = [
   ["write_file", { path: "cloud/new.txt", content: "new\n" }],
 ] as const;
 function gateway(
-  mode: "seq" | "parallel" | "subagent" | "none" | "grep" | "glob" | "folder" | "shell" | "read",
+  mode: "seq" | "parallel" | "subagent" | "none" | "grep" | "glob" | "folder" | "row" | "shell" | "read",
   marker = "",
 ): Gw {
   let p = 0,
@@ -117,6 +117,10 @@ function gateway(
       return p++ === 0
         ? fakeGatewayToolCall("g1", "grep_files", { pattern: "NEEDLE_CLOUD" })
         : fakeGatewayFinalText("DONE_GREP");
+    if (mode === "row")
+      return p++ === 0
+        ? fakeGatewayToolCall("r1", "read_file", { path: "cloud/a.txt" })
+        : fakeGatewayFinalText("DONE_ROW");
     if (mode === "folder")
       return p++ === 0
         ? fakeGatewayToolCall("f1", "glob_files", { pattern: "**/*", path: "cloud" })
@@ -192,7 +196,7 @@ async function runAsk(t: Root, gw: Gw, host: string, marker: string) {
   if (r.code !== 0) throw new Error(`${host} exited ${r.code} signal=${r.signal}: ${r.stderr}`);
   expect(r.stdout).toContain(marker);
 }
-async function runApp(t: Root, gw: Gw, host: string, marker: string) {
+async function runApp(t: Root, gw: Gw, host: string, marker: string, row?: string) {
   const s = await TmuxSession.create({ isolated: true, cwd: t.ws, env: envFor(t, gw, host), width: 100, height: 30 });
   sessions.push(s);
   await s.waitForComposer(10_000);
@@ -202,6 +206,7 @@ async function runApp(t: Root, gw: Gw, host: string, marker: string) {
   } catch {
     throw new Error(`${host} hung at ${DEADLINE}ms: ${blocked(t)}`);
   }
+  if (row) expect(await s.capturePane()).toContain(row);
 }
 async function runAcp(t: Root, gw: Gw, host: string) {
   const proc = spawnFx(["acp"], { cwd: t.ws, env: envFor(t, gw, host), stdio: ["pipe", "pipe", "pipe"] });
@@ -255,6 +260,15 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
         gw = gateway("seq");
       await runApp(t, gw, "app", "DONE_SEQ");
       assertCloud(t, gw);
+    },
+    T,
+  );
+  test(
+    "the row of a failed read says that the file may be only in cloud storage",
+    async () => {
+      const t = makeRoot("row");
+      const row = "● Couldn't read a.txt · may be only in cloud storage, such as iCloud";
+      await runApp(t, gateway("row"), "row", "DONE_ROW", row);
     },
     T,
   );
