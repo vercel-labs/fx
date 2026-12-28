@@ -1205,6 +1205,7 @@ pub const Catalog = struct {
         defer c.mutex.unlock(c.io);
         for (c.servers, c.lists) |s, l| {
             if (!c.allowsServer(access, s.name) or !tool_search.queryContainsCompleteIdentity(named, s.name)) continue;
+            if (l.state == .needs_login or s.held == .missing_env) debug_trace.logf("mcp", "event=server_unavailable_matched targeted={s} exact={s}", .{ if (request.server != null) "yes" else "no", if (request.server) |req| (if (std.mem.eql(u8, s.name, req)) "yes" else "no") else "na" });
             if (l.state == .needs_login) {
                 const how = signIn(c.runtime.options.slash_commands, s.source);
                 const refused = try c.runtime.loginReason(alloc, s.name);

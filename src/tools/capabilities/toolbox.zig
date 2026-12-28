@@ -29,6 +29,7 @@ const model_context_encoding = @import("../../core/shared/model_context_encoding
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -264,6 +265,7 @@ fn alsoListedAs(ctx: tool_dispatch.DispatchContext, name: []const u8) ?toolbox_c
 }
 
 fn serverChangedFailure(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator.Error!tool_dispatch.ToolResult {
+    debug_trace.logf("toolbox", "event=listed_server_unavailable call={s} reason=view_changed", .{ctx.tool_call_id});
     return tool_dispatch.failureWithScalar(
         ctx,
         "MCP server {f} is not available to this work: {s}",
@@ -280,6 +282,7 @@ fn changedServer(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator
 }
 
 fn nothingNamed(ctx: tool_dispatch.DispatchContext, noun: []const u8, name: []const u8) Allocator.Error!tool_dispatch.ToolResult {
+    debug_trace.logf("toolbox", "event=entry_not_found call={s}", .{ctx.tool_call_id});
     return tool_dispatch.failureWithScalar(
         ctx,
         "No {s} named {f} is in the toolbox menu. Use toolbox search to find it.",
@@ -336,6 +339,7 @@ const SmallServerPage = union(enum) {
 /// bigger one gives its list, and the model searches it for the tools it
 /// needs rather than loading every schema.
 fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
+    debug_trace.logf("toolbox", "event=server_lookup_started call={s}", .{ctx.tool_call_id});
     const capability = ctx.mcp_call_capability orelse return null;
     var cancel = std.atomic.Value(bool).init(false);
     const flag = ctx.cancel_flag orelse &cancel;
@@ -497,6 +501,7 @@ fn openSkillOrNothing(ctx: tool_dispatch.DispatchContext, input: *const Input) t
     const result = try openSkill(ctx, input);
     if (result != .failure or !skill_invocation.isNotFound(result.failure)) return result;
     result.deinit(ctx.allocator);
+    debug_trace.logf("toolbox", "event=entry_not_found call={s}", .{ctx.tool_call_id});
     return tool_dispatch.failureWithScalar(
         ctx,
         "Nothing named {f} is in the toolbox menu. Use toolbox search to find it.",
