@@ -43,6 +43,31 @@ test "the libfx hooks front door exports the contract" {
     _ = @typeInfo(hooks_lib.Answered);
 }
 
+test "the host hooks trust module exports its contract" {
+    const trust = @import("trust.zig");
+    _ = trust.own_file_relative;
+    _ = trust.project_file_relative;
+    _ = &trust.ownFilePath;
+    _ = &trust.projectFilePath;
+    _ = &trust.hookHash;
+    _ = &trust.goneHooks;
+    _ = @typeInfo(trust.State);
+    _ = @typeInfo(trust.Failure);
+    _ = @typeInfo(trust.Load);
+    _ = @typeInfo(trust.ReviewedHook);
+    _ = @typeInfo(trust.McpResult);
+    _ = @typeInfo(trust.Change);
+    _ = @typeInfo(trust.FolderTrust);
+    _ = @typeInfo(trust.Gate);
+    _ = &trust.load;
+    _ = &trust.state;
+    _ = &trust.approve;
+    _ = &trust.forget;
+    _ = &trust.forgetHook;
+    _ = &trust.disable;
+    _ = &trust.enable;
+}
+
 test "the host hooks front door returns no outcome for each event" {
     const alloc = std.testing.allocator;
     const scope: host.Scope = .{ .session_id = "session-1", .cwd = "/project" };

@@ -46,6 +46,7 @@ pub const WaitKind = enum {
     mcp_owner_request,
     mcp_credentials_restored,
     mcp_retired_wait,
+    file_read,
 };
 
 const WaitKinds = std.EnumSet(WaitKind);
