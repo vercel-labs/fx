@@ -11,8 +11,7 @@ OpenTelemetry SDK, or a collector.
 
 ## Separate observation from control
 
-`src/core/hooks/hooks.zig` already owns product hooks such as `PreToolUse` that
-can modify or reject work. Instrumentation must not reuse that control contract.
+The user's hook engine in `src/hooks/hooks.zig` owns product hooks such as `PreToolUse` that can modify or reject work; instrumentation must not reuse that control contract.
 The existing SDK `onEvent` reports diagnostics, and turn iterators report UI
 output. Neither is a complete semantic execution stream.
 

@@ -93,6 +93,7 @@ test {
     _ = @import("core/agent/runtime/tests/gateway_flow.zig");
     _ = @import("core/agent/runtime/tests/interruption_flow.zig");
     _ = @import("core/agent/runtime/tests/tool_flow.zig");
+    _ = @import("core/agent/runtime/tests/user_stop_hooks.zig");
     _ = @import("core/agent/runtime/text_completion.zig");
     _ = @import("core/agent/runtime/tool_admission.zig");
     _ = @import("core/agent/runtime/tool_batch.zig");
@@ -293,10 +294,6 @@ test {
     _ = @import("core/github/git_context.zig");
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
-    _ = @import("core/hooks/common.zig");
-    _ = @import("core/hooks/definitions.zig");
-    _ = @import("core/hooks/prompt.zig");
-    _ = @import("core/hooks/runtime.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/hooks_host/exit_signals.zig");
     _ = @import("core/hooks_host/folder_trust.zig");

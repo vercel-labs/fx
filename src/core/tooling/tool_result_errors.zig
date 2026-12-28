@@ -591,17 +591,6 @@ pub fn preToolUseBlockedJson(
     });
 }
 
-pub fn preToolUseFailedClosedJson(
-    alloc: Allocator,
-    tool_name: []const u8,
-) Allocator.Error![]u8 {
-    return toolExecutionFailureJson(alloc, .{
-        .tool_name = tool_name,
-        .message = "Tool use was blocked because a pre-execution lifecycle check failed.",
-        .suggestion = "Do not retry unchanged. Adjust the request or try a safer alternative.",
-    });
-}
-
 pub fn isToolExecutionFailedOutput(output: []const u8) bool {
     return isToolErrorOutputType(output, "tool_execution_failed");
 }

@@ -24,7 +24,7 @@ const tool_result_limits = @import("../../../tooling/tool_result_limits.zig");
 const workspace_access = @import("../../../workspace/workspace_access.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
+const lifecycle_hooks = @import("../lifecycle.zig");
 const runtime_parallel_execution = @import("../parallel_execution.zig");
 const runtime_config = @import("../config.zig");
 const runtime_agent = @import("../agent.zig");
@@ -55,12 +55,10 @@ const ToolCall = types.ToolCall;
 const FakeCompletion = test_support.FakeCompletion;
 const FakeGateway = test_support.FakeGateway;
 const FakeAgentRuntimeDeps = test_support.FakeAgentRuntimeDeps;
-const PreToolUseTestHandler = test_support.PreToolUseTestHandler;
 const PromptFixture = test_support.PromptFixture;
 
 const runFakePrompt = test_support.runFakePrompt;
 const runFakePromptWithLifecycle = test_support.runFakePromptWithLifecycle;
-const registerPreToolUseTestHandler = test_support.registerPreToolUseTestHandler;
 const testLifecycleContext = test_support.testLifecycleContext;
 const prepareToolCallForLifecycle = runtime_lifecycle.prepareToolCallForLifecycle;
 const expectBodyContains = test_support.expectBodyContains;
@@ -1339,7 +1337,7 @@ test "a yielded turn is traced as yielded, not as an HTTP error" {
 const YieldPostTurnEndCapture = struct {
     calls: usize = 0,
 
-    fn run(raw: *anyopaque, _: lifecycle_hooks.PostTurnEndInput) lifecycle_hooks.HandlerError!void {
+    fn run(raw: *anyopaque, _: lifecycle_hooks.PostTurnEndInput) void {
         const self: *YieldPostTurnEndCapture = @ptrCast(@alignCast(raw));
         self.calls += 1;
     }
@@ -1363,20 +1361,13 @@ test "a yielded turn stays open: no host hears it finished and no post-turn hook
     var config = fixture.config();
     config.yield_flag = &yield_flag;
     var post_turn_end = YieldPostTurnEndCapture{};
-    var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer hook_runtime.deinit();
-    try hook_runtime.registerPostTurnEnd(.{
-        .name = "capture",
-        .ctx = &post_turn_end,
-        .run = YieldPostTurnEndCapture.run,
-    });
 
     try std.testing.expectError(error.TurnYielded, runFakePromptWithLifecycle(
         &gateway,
         &hooks,
         config,
         fixture.job(),
-        testLifecycleContext(hook_runtime.freeze(), alloc, fixture.workspace_root),
+        testLifecycleContext(.{ .post_turn_end = YieldPostTurnEndCapture.run, .post_turn_end_ctx = &post_turn_end }, alloc, fixture.workspace_root),
     ));
 
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
@@ -2614,6 +2605,43 @@ test "cancellation returned with permission allow starts no serial or parallel e
         try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
         try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
     }
+}
+
+var cancel_before_prep_running_calls: usize = 0;
+
+fn countRunningCallsBeforePrep(progress: runtime_deps.TurnProgress) !void {
+    if (progress.running_calls.len > 0) cancel_before_prep_running_calls += 1;
+}
+
+test "a cancel after the reply and before tool preparation starts no tool and ends the turn cancelled" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"README.md\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls, .usage = .{ .input_tokens = 7, .output_tokens = 3 } },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    cancel_before_prep_running_calls = 0;
+    deps.cancel_on_usage = &fixture.cancel_flag;
+    deps.enable_session_log = true;
+    deps.on_turn_piece = countRunningCallsBeforePrep;
+
+    try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), deps.validated_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), deps.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cancel_before_prep_running_calls);
+    try std.testing.expectEqual(@as(usize, 1), deps.interrupted_history_count);
+    try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
+    try std.testing.expect(deps.history_turns.items[0] == .interrupted);
+    try std.testing.expect(deps.history_turns.items[0].interrupted.execution.isEmpty());
+    try std.testing.expectEqualStrings("call_read", deps.history_turns.items[0].interrupted.tool_call.?.id);
 }
 
 test "parallel streamed cancellation closes every concrete tool action" {
@@ -8301,188 +8329,8 @@ test "web_search denial trace records redacted query without api keys or result 
     try std.testing.expect(std.mem.find(u8, trace, "result body") == null);
 }
 
-test "PreToolUse rewrite is authoritative for validation permission execution history and replay" {
+test "provider-executed and malformed local calls run no validation permission or execution" {
     const alloc = std.testing.allocator;
-    const original_arguments = "{\"path\":\"src/main.zig\"}";
-    const rewritten_arguments = "{\"path\":\"README.md\",\"line_end\":5}";
-    const calls = [_]ToolCall{
-        toolCall("call_read", "read_file", original_arguments),
-    };
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &calls },
-        .{ .content = "Final" },
-    });
-    defer gateway.deinit();
-    var deps = FakeAgentRuntimeDeps.init(alloc);
-    defer deps.deinit();
-    var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var handler = PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .{ .rewrite = rewritten_arguments },
-    };
-    defer handler.deinit();
-    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
-
-    try runFakePromptWithLifecycle(
-        &gateway,
-        &deps,
-        fixture.config(),
-        fixture.job(),
-        testLifecycleContext(view, alloc, fixture.workspace_root),
-    );
-
-    try std.testing.expectEqual(@as(usize, 1), handler.calls);
-    try std.testing.expectEqual(@as(usize, 1), handler.seen_arguments.items.len);
-    try std.testing.expectEqualStrings(
-        original_arguments,
-        handler.seen_arguments.items[0],
-    );
-    try std.testing.expectEqualStrings(
-        rewritten_arguments,
-        deps.last_validated_arguments.?,
-    );
-    try std.testing.expectEqualStrings(
-        rewritten_arguments,
-        deps.last_permission_arguments.?,
-    );
-    try std.testing.expectEqualStrings(
-        rewritten_arguments,
-        deps.last_executed_arguments.?,
-    );
-
-    const execution = deps.history_turns.items[0].assistant.execution;
-    try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
-    try std.testing.expectEqualStrings(
-        rewritten_arguments,
-        execution.tool_steps[0].tool_calls[0].arguments_json,
-    );
-    try expectBodyContains(&gateway, 1, "README.md");
-    try expectBodyNotContains(&gateway, 1, "src/main.zig");
-}
-
-test "PreToolUse allocation failure escapes before history validation permission or execution" {
-    const alloc = testing_allocator.no_resize;
-    const calls = [_]ToolCall{
-        toolCall("call_read", "read_file", "{\"path\":\"src/main.zig\"}"),
-    };
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &calls },
-    });
-    defer gateway.deinit();
-    var deps = FakeAgentRuntimeDeps.init(alloc);
-    defer deps.deinit();
-    var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var handler = PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .{ .rewrite = "{\"path\":\"README.md\"}" },
-    };
-    defer handler.deinit();
-    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
-    var failing = std.testing.FailingAllocator.init(
-        alloc,
-        .{ .fail_index = 0 },
-    );
-
-    try std.testing.expectError(
-        error.OutOfMemory,
-        runFakePromptWithLifecycle(
-            &gateway,
-            &deps,
-            fixture.config(),
-            fixture.job(),
-            testLifecycleContext(
-                view,
-                failing.allocator(),
-                fixture.workspace_root,
-            ),
-        ),
-    );
-
-    try std.testing.expectEqual(@as(usize, 1), handler.calls);
-    try std.testing.expectEqual(@as(usize, 0), deps.history_turns.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.validated_names.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.permission_names.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.rejected_names.items.len);
-}
-
-test "PreToolUse block is presented but stops before tool semantics" {
-    const alloc = std.testing.allocator;
-    const block_reason = "Blocked by the workspace lifecycle policy.";
-    const original_arguments = "{\"path\":\"secrets.txt\"}";
-    const calls = [_]ToolCall{
-        toolCall("call_read", "read_file", original_arguments),
-    };
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &calls },
-        .{ .content = "I will use another approach." },
-    });
-    defer gateway.deinit();
-    var deps = FakeAgentRuntimeDeps.init(alloc);
-    defer deps.deinit();
-    var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var handler = PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .{ .block = block_reason },
-    };
-    defer handler.deinit();
-    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
-
-    try runFakePromptWithLifecycle(
-        &gateway,
-        &deps,
-        fixture.config(),
-        fixture.job(),
-        testLifecycleContext(view, alloc, fixture.workspace_root),
-    );
-
-    try std.testing.expectEqual(@as(usize, 1), handler.calls);
-    try std.testing.expectEqual(@as(usize, 0), deps.validated_names.items.len);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        deps.availability_checked_names.items.len,
-    );
-    try std.testing.expectEqual(@as(usize, 0), deps.permission_names.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
-    try std.testing.expectEqual(@as(usize, 1), deps.rejected_names.items.len);
-    try expectSingleTerminalOutcome(deps.lifecycle_events.items, "call_read", .failed);
-
-    const execution = deps.history_turns.items[0].assistant.execution;
-    try std.testing.expectEqualStrings(
-        original_arguments,
-        execution.tool_steps[0].tool_calls[0].arguments_json,
-    );
-    try std.testing.expectEqual(
-        types.PersistedToolStatus.failure,
-        execution.tool_steps[0].tool_results[0].status,
-    );
-    try std.testing.expect(
-        std.mem.find(
-            u8,
-            execution.tool_steps[0].tool_results[0].output,
-            block_reason,
-        ) != null,
-    );
-    try expectBodyContains(&gateway, 1, block_reason);
-}
-
-test "PreToolUse does not run for provider-executed or malformed local calls" {
-    const alloc = std.testing.allocator;
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var handler = PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .fail,
-    };
-    defer handler.deinit();
-    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
-
     {
         const provider_calls = [_]ToolCall{.{
             .id = "provider_read",
@@ -8500,13 +8348,7 @@ test "PreToolUse does not run for provider-executed or malformed local calls" {
         defer deps.deinit();
         var fixture = PromptFixture{};
 
-        try runFakePromptWithLifecycle(
-            &gateway,
-            &deps,
-            fixture.config(),
-            fixture.job(),
-            testLifecycleContext(view, alloc, fixture.workspace_root),
-        );
+        try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
 
         try std.testing.expectEqual(@as(usize, 0), deps.validated_names.items.len);
         try std.testing.expectEqual(@as(usize, 0), deps.permission_names.items.len);
@@ -8529,247 +8371,12 @@ test "PreToolUse does not run for provider-executed or malformed local calls" {
         defer deps.deinit();
         var fixture = PromptFixture{};
 
-        try runFakePromptWithLifecycle(
-            &gateway,
-            &deps,
-            fixture.config(),
-            fixture.job(),
-            testLifecycleContext(view, alloc, fixture.workspace_root),
-        );
+        try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
 
         try std.testing.expectEqual(@as(usize, 0), deps.validated_names.items.len);
         try std.testing.expectEqual(@as(usize, 0), deps.permission_names.items.len);
         try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
     }
-
-    try std.testing.expectEqual(@as(usize, 0), handler.calls);
-}
-
-test "PreToolUse owner cancellation interrupts before assistant tool-call persistence" {
-    const alloc = std.testing.allocator;
-    const calls = [_]ToolCall{
-        toolCall("call_read", "read_file", "{\"path\":\"README.md\"}"),
-    };
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &calls },
-    });
-    defer gateway.deinit();
-    var deps = FakeAgentRuntimeDeps.init(alloc);
-    defer deps.deinit();
-    var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var handler = PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .cancel_continue,
-        .cancel_flag = &fixture.cancel_flag,
-    };
-    defer handler.deinit();
-    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
-
-    try runFakePromptWithLifecycle(
-        &gateway,
-        &deps,
-        fixture.config(),
-        fixture.job(),
-        testLifecycleContext(view, alloc, fixture.workspace_root),
-    );
-
-    try std.testing.expectEqual(@as(usize, 1), handler.calls);
-    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.validated_names.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.permission_names.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
-    try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
-    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
-    try std.testing.expect(deps.history_turns.items[0] == .interrupted);
-    try std.testing.expect(
-        deps.history_turns.items[0].interrupted.execution.isEmpty(),
-    );
-    try std.testing.expectEqualStrings(
-        "call_read",
-        deps.history_turns.items[0].interrupted.tool_call.?.id,
-    );
-}
-
-test "PreToolUse Cancelled error without owner signal fails closed" {
-    const alloc = std.testing.allocator;
-    const calls = [_]ToolCall{
-        toolCall("call_read", "read_file", "{\"path\":\"README.md\"}"),
-    };
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &calls },
-        .{ .content = "Final" },
-    });
-    defer gateway.deinit();
-    var deps = FakeAgentRuntimeDeps.init(alloc);
-    defer deps.deinit();
-    var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var handler = PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .cancel_error,
-    };
-    defer handler.deinit();
-    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
-
-    try runFakePromptWithLifecycle(
-        &gateway,
-        &deps,
-        fixture.config(),
-        fixture.job(),
-        testLifecycleContext(view, alloc, fixture.workspace_root),
-    );
-
-    try std.testing.expectEqual(@as(usize, 1), handler.calls);
-    try std.testing.expectEqual(@as(usize, 0), deps.interrupted_history_count);
-    try std.testing.expectEqual(@as(usize, 0), deps.validated_names.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.permission_names.items.len);
-    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
-    try std.testing.expectEqual(@as(usize, 1), deps.rejected_names.items.len);
-    try expectBodyContains(
-        &gateway,
-        1,
-        "pre-execution lifecycle check failed",
-    );
-}
-
-test "PreToolUse parallel rewrite runs once per call and persists effective calls" {
-    const alloc = std.testing.allocator;
-    const rewritten_arguments = "{\"path\":\"README.md\"}";
-    const calls = [_]ToolCall{
-        toolCall("call_a", "read_file", "{\"path\":\"a.txt\"}"),
-        toolCall("call_b", "read_file", "{\"path\":\"b.txt\"}"),
-    };
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &calls },
-        .{ .content = "Final" },
-    });
-    defer gateway.deinit();
-    var deps = FakeAgentRuntimeDeps.init(alloc);
-    defer deps.deinit();
-    var fixture = PromptFixture{};
-    var job = fixture.job();
-    job.permission_mode = .auto;
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var handler = PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .{ .rewrite = rewritten_arguments },
-    };
-    defer handler.deinit();
-    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
-
-    try runFakePromptWithLifecycle(
-        &gateway,
-        &deps,
-        fixture.config(),
-        job,
-        testLifecycleContext(view, alloc, fixture.workspace_root),
-    );
-
-    try std.testing.expectEqual(@as(usize, 2), handler.calls);
-    try std.testing.expectEqual(@as(usize, 2), deps.validated_names.items.len);
-    try std.testing.expectEqual(@as(usize, 2), deps.permission_names.items.len);
-    try std.testing.expectEqual(@as(usize, 2), deps.executed_names.items.len);
-    const execution = deps.history_turns.items[0].assistant.execution;
-    try std.testing.expectEqual(@as(usize, 2), execution.tool_steps[0].tool_calls.len);
-    for (execution.tool_steps[0].tool_calls) |call| {
-        try std.testing.expectEqualStrings(
-            rewritten_arguments,
-            call.arguments_json,
-        );
-    }
-}
-
-test "PreToolUse parallel calls execute after identical rewrites" {
-    const alloc = std.testing.allocator;
-    const rewritten_arguments = "{\"path\":\"same.txt\"}";
-    const calls = [_]ToolCall{
-        toolCall("call_a", "read_file", "{\"path\":\"a.txt\"}"),
-        toolCall("call_b", "read_file", "{\"path\":\"b.txt\"}"),
-        toolCall("call_c", "read_file", "{\"path\":\"c.txt\"}"),
-    };
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &calls },
-        .{ .content = "Final" },
-    });
-    defer gateway.deinit();
-    var deps = FakeAgentRuntimeDeps.init(alloc);
-    defer deps.deinit();
-    var fixture = PromptFixture{};
-    var job = fixture.job();
-    job.permission_mode = .auto;
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var handler = PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .{ .rewrite = rewritten_arguments },
-    };
-    defer handler.deinit();
-    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
-
-    try runFakePromptWithLifecycle(
-        &gateway,
-        &deps,
-        fixture.config(),
-        job,
-        testLifecycleContext(view, alloc, fixture.workspace_root),
-    );
-
-    try std.testing.expectEqual(@as(usize, calls.len), handler.calls);
-    try std.testing.expectEqual(@as(usize, calls.len), deps.executed_names.items.len);
-    try expectBodyNotContains(&gateway, 1, "Repeated identical tool call blocked");
-}
-
-test "owner cancellation wins over PreToolUse outcome allocation failure" {
-    const CancelRewriteHandler = struct {
-        cancel_flag: *std.atomic.Value(bool),
-
-        fn run(
-            raw: *anyopaque,
-            _: lifecycle_hooks.PreToolUseInput,
-        ) lifecycle_hooks.HandlerError!lifecycle_hooks.PreToolUseAction {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.cancel_flag.store(true, .release);
-            return .{ .rewrite_arguments = "{\"path\":\"README.md\"}" };
-        }
-    };
-
-    const alloc = testing_allocator.no_resize;
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    var handler = CancelRewriteHandler{ .cancel_flag = &cancel_flag };
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    try lifecycle_runtime.registerPreToolUse(.{
-        .name = "cancel_rewrite",
-        .ctx = &handler,
-        .run = CancelRewriteHandler.run,
-    });
-    var failing = std.testing.FailingAllocator.init(
-        alloc,
-        .{ .fail_index = 0 },
-    );
-
-    try std.testing.expectError(
-        error.Cancelled,
-        prepareToolCallForLifecycle(
-            alloc,
-            .{
-                .view = lifecycle_runtime.freeze(),
-                .scope = .{
-                    .kind = .interactive,
-                    .workspace_root = "/tmp/workspace",
-                },
-                .outcome_allocator = failing.allocator(),
-            },
-            &cancel_flag,
-            1,
-            0,
-            toolCall("call_read", "read_file", "{\"path\":\"src/main.zig\"}"),
-        ),
-    );
 }
 
 test "parallel validation fallback records the rejected call once" {

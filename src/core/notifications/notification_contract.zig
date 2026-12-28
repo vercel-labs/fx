@@ -1,7 +1,21 @@
 const std = @import("std");
-const hooks = @import("../hooks/hooks.zig");
 
-pub const ConfigureError = std.mem.Allocator.Error || hooks.RegistrationError;
+const RegistrationError = error{
+    EmptyHandlerName,
+    HandlerNameTooLong,
+    InvalidHandlerName,
+    DuplicateHandlerName,
+    RuntimeFrozen,
+};
+
+pub const ConfigureError = std.mem.Allocator.Error || RegistrationError;
+
+/// Why fx needs the person: an approval, a question, or a route-recovery choice.
+pub const AttentionKind = enum {
+    permission,
+    question,
+    route_recovery,
+};
 
 pub const Preferences = struct {
     turn_end: bool = false,
@@ -44,5 +58,5 @@ pub const Provider = struct {
     play_cue: *const fn (*anyopaque, Cue) void,
     play_max_cue: *const fn (*anyopaque, Cue) void,
     /// The session id names the agent whose turn needs attention.
-    dispatch_attention_required: *const fn (*anyopaque, ?[]const u8, u64, hooks.AttentionKind) void,
+    dispatch_attention_required: *const fn (*anyopaque, ?[]const u8, u64, AttentionKind) void,
 };

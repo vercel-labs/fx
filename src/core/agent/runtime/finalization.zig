@@ -1,6 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const hooks = @import("../../hooks/hooks.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -637,6 +637,30 @@ pub const TerminalText = struct {
     synthetic_empty: types.SyntheticEmpty = .none,
 };
 
+/// Joins two visible parts with one newline when both are non-empty.
+pub fn joinVisibleSegments(
+    alloc: Allocator,
+    first: ?[]const u8,
+    second: ?[]const u8,
+) Allocator.Error![]u8 {
+    const earlier = first orelse "";
+    const later = second orelse "";
+    if (earlier.len == 0) return alloc.dupe(u8, later);
+    if (later.len == 0) return alloc.dupe(u8, earlier);
+    return fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ earlier, later });
+}
+
+test "visible segments join with one newline" {
+    const joined = try joinVisibleSegments(
+        std.testing.allocator,
+        "first",
+        "second",
+    );
+    defer std.testing.allocator.free(joined);
+
+    try std.testing.expectEqualStrings("first\nsecond", joined);
+}
+
 /// The candidate is already retained as an original response. History borrows
 /// only current text; the caller owns the joined presentation.
 pub fn stopTerminalText(
@@ -644,7 +668,7 @@ pub fn stopTerminalText(
     candidate: ?[]const u8,
     current: ?[]const u8,
 ) Allocator.Error!TerminalText {
-    const presentation = try hooks.prompt.joinVisibleSegments(alloc, candidate, current);
+    const presentation = try joinVisibleSegments(alloc, candidate, current);
     return .{
         .history = current orelse "",
         .presentation = presentation,
@@ -878,7 +902,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     defer fake.deinit();
     var runtime_deps = fake.deps();
 
-    var guard = TurnFinalizationGuard.init(&runtime_deps, 7, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    var guard = TurnFinalizationGuard.init(&runtime_deps, 7, support.testLifecycleContext(lifecycle_runtime.RuntimeView.empty(), alloc, "/tmp"));
     defer guard.deinit();
     var summary = TurnSummaryAccumulator.init(0, "hello");
     var trace: PromptFinishTrace = .{ .ctx = .{} };
@@ -936,12 +960,12 @@ test "TurnFinalizationGuard emits recovered_from_retry only on completed outcome
     }.push;
     runtime_deps.turn_ends_by_explicit_cancel = null;
     runtime_deps.stop_steering_detached_commands = null;
-    var ok_guard = TurnFinalizationGuard.init(&runtime_deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    var ok_guard = TurnFinalizationGuard.init(&runtime_deps, 1, support.testLifecycleContext(lifecycle_runtime.RuntimeView.empty(), alloc, "/tmp"));
     defer ok_guard.deinit();
     ok_guard.noteRecoveredFromRetry();
     try ok_guard.finish(.completed, null, null);
     try std.testing.expect(capture.last.?.recovered_from_retry);
-    var fail_guard = TurnFinalizationGuard.init(&runtime_deps, 2, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    var fail_guard = TurnFinalizationGuard.init(&runtime_deps, 2, support.testLifecycleContext(lifecycle_runtime.RuntimeView.empty(), alloc, "/tmp"));
     defer fail_guard.deinit();
     fail_guard.noteRecoveredFromRetry();
     try fail_guard.finish(.failed, null, null);

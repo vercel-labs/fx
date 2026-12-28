@@ -25,7 +25,7 @@ const runtime_deps = @import("../deps.zig");
 const runtime_tool_contracts = @import("../tool_contracts.zig");
 const vision_executor = @import("../vision_executor.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
+const lifecycle_hooks = @import("../lifecycle.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const prompt_context = @import("../prompt_context.zig");
@@ -1614,17 +1614,6 @@ test "required Vision rejects non-Vision before effects and stays required until
     defer vision_runtime.deinit();
     var executor = VisionAndReadExecutor{ .vision = vision_runtime.delegate() };
     hooks.execute_delegate = executor.delegate();
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var pre_tool = test_support.PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .continue_,
-    };
-    defer pre_tool.deinit();
-    const lifecycle_view = try test_support.registerPreToolUseTestHandler(
-        &lifecycle_runtime,
-        &pre_tool,
-    );
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.model = @constCast("zai/glm-5.2");
@@ -1636,7 +1625,7 @@ test "required Vision rejects non-Vision before effects and stays required until
     config.advertised_tool_names = &terminal_advertised_names;
     config.advertised_functions = &terminal_advertised_functions;
     var lifecycle = test_support.testLifecycleContext(
-        lifecycle_view,
+        lifecycle_hooks.RuntimeView.empty(),
         alloc,
         config.workspace_root,
     );
@@ -1662,15 +1651,6 @@ test "required Vision rejects non-Vision before effects and stays required until
     try expectBodyContains(&gateway, 2, "\"type\":\"file\"");
     try expectBodyContains(&gateway, 4, "ordinary read contents");
 
-    try std.testing.expectEqual(@as(usize, 2), pre_tool.calls);
-    try std.testing.expectEqualStrings(
-        "{\"image_ids\":[1],\"focus\":\"inspect\"}",
-        pre_tool.seen_arguments.items[0],
-    );
-    try std.testing.expectEqualStrings(
-        "{\"path\":\"after-vision.txt\"}",
-        pre_tool.seen_arguments.items[1],
-    );
     try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
     try std.testing.expectEqualStrings("vision", hooks.permission_names.items[0]);
     try std.testing.expectEqualStrings("read_file", hooks.permission_names.items[1]);
@@ -1749,17 +1729,6 @@ test "required Vision mixed response executes Vision and rejects non-Vision sibl
     defer vision_runtime.deinit();
     var executor = VisionAndReadExecutor{ .vision = vision_runtime.delegate() };
     hooks.execute_delegate = executor.delegate();
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var pre_tool = test_support.PreToolUseTestHandler{
-        .alloc = alloc,
-        .action = .continue_,
-    };
-    defer pre_tool.deinit();
-    const lifecycle_view = try test_support.registerPreToolUseTestHandler(
-        &lifecycle_runtime,
-        &pre_tool,
-    );
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.model = @constCast("zai/glm-5.2");
@@ -1773,7 +1742,7 @@ test "required Vision mixed response executes Vision and rejects non-Vision sibl
         &hooks,
         config,
         job,
-        test_support.testLifecycleContext(lifecycle_view, alloc, config.workspace_root),
+        test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root),
     );
 
     try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
@@ -1786,7 +1755,6 @@ test "required Vision mixed response executes Vision and rejects non-Vision sibl
     try std.testing.expectEqualStrings("call_mixed_vision", hooks.executed_call_ids.items[0]);
     try std.testing.expectEqualStrings("call_mixed_read_after", hooks.executed_call_ids.items[1]);
     try expectNoLifecycleForCall(hooks.lifecycle_events.items, "call_mixed_read_blocked");
-    try std.testing.expectEqual(@as(usize, 2), pre_tool.calls);
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_names.items.len);
     try std.testing.expectEqualStrings("read_file", hooks.rejected_names.items[0]);
     try std.testing.expectEqual(@as(usize, 1), vision_runtime.execution_count);
@@ -12732,15 +12700,12 @@ test "a paragraph break after a tool with no row never moves the provider's sign
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         var fixture = PromptFixture{};
-        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer lifecycle_runtime.deinit();
-        var handler = test_support.StopTestHandler{ .alloc = alloc, .action = .{ .continue_once = "verify the answer" } };
-        defer handler.deinit();
-        const view = try test_support.registerStopTestHandler(&lifecycle_runtime, &handler);
+        var stop_hook = try test_support.UserStopHook.init(alloc, .continue_once, "verify the answer");
+        defer stop_hook.deinit(alloc);
 
-        try test_support.runFakePromptWithLifecycle(&gateway, &hooks, fixture.config(), fixture.job(), test_support.testLifecycleContext(view, alloc, fixture.workspace_root));
+        try test_support.runFakePromptWithLifecycle(&gateway, &hooks, fixture.config(), fixture.job(), stop_hook.lifecycle(alloc));
 
-        try std.testing.expectEqual(@as(usize, 1), handler.calls);
+        try std.testing.expectEqual(@as(usize, 2), try stop_hook.runs(alloc));
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
         try expectBodyContains(&gateway, 1, "verify the answer");
         try expectReplyKeepsItsReplay(&gateway, 1, "The answer is 2.", reply);
