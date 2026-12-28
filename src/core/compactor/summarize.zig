@@ -188,9 +188,9 @@ pub const Model = struct {
     summarize_fn: *const fn (context: *anyopaque, alloc: Allocator, prompt: Prompt) ModelError![]u8,
 };
 
-pub const Error = ModelError || error{
-    StoreFailed,
-    SessionPersistenceUncertain,
+const SaveError = error{ StoreFailed, SessionPersistenceUncertain, NoSpaceLeft, DiskQuota, AccessDenied, ReadOnlyFileSystem, FileTooBig, TooLarge, InputOutput, BlobStoreClosed };
+
+pub const Error = ModelError || SaveError || error{
     NothingToCompact,
     EmptySummary,
     /// The compacted conversation code built breaks its own shape, a bug; it
@@ -407,7 +407,7 @@ fn foldable(previous: Compacted) bool {
 /// status and open entries describe the work as it stood then, so they leave
 /// the view with it, and the request asks the model to write again those
 /// still in force. `arena` owns the result.
-fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store, toolbox_name: ?[]const u8) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
+fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store, toolbox_name: ?[]const u8) (SaveError || error{OutOfMemory})!struct { earlier: Compacted, fold: Fold } {
     const number = previous.ledger_count + 1;
     const text = try checkpoint.render(arena, previous, toolbox_name);
     try saveRecord(arena, store, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
@@ -458,7 +458,7 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
 /// fold with notes does, keeping the summary it had; no model is asked.
 /// Without a store it cannot be saved, so it stays. `arena` owns what this
 /// adds; the rest is borrowed from `compacted`.
-fn foldWithoutNotes(alloc: Allocator, arena: Allocator, compacted: Compacted, request: Request, store: ?compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!Compacted {
+fn foldWithoutNotes(alloc: Allocator, arena: Allocator, compacted: Compacted, request: Request, store: ?compacted_records.Store) (SaveError || error{OutOfMemory})!Compacted {
     const saved = store orelse return compacted;
     const previous = request.earlier orelse return compacted;
     if (!previous.saved or !foldable(previous)) return compacted;
@@ -669,9 +669,8 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     if (open_index) |index| if (store) |saved| {
         const before = if (index == 0) if (earlier.open) |part| part.last_part else 0 else 0;
         open_part = (compacted_records.highestSaved(scratch, saved) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
-            else => return error.StoreFailed,
+            error.FileNotFound => return error.StoreFailed,
+            else => |save_err| return save_err,
         }).parts + 1;
         const content = try fmt_rt.allocPrint(scratch, "P{d} part of the turn in progress; follows P{d}\n{s}", .{ open_part, before, turns[index].text });
         try saveRecord(scratch, saved, .{ .kind = .part, .number = open_part }, content);
@@ -1243,14 +1242,15 @@ fn tokens(texts: []const []const u8) usize {
 
 /// Saves one record unchanged. A number is never saved twice with different
 /// content.
-fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!void {
-    compacted_records.save(alloc, store, id, content) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
-        else => {
-            trace.log(true, "saving compacted {s} {d} failed err={s}", .{ @tagName(id.kind), id.number, @errorName(err) });
-            return error.StoreFailed;
-        },
+fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) (SaveError || error{OutOfMemory})!void {
+    compacted_records.save(alloc, store, id, content) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.SessionPersistenceUncertain) return error.SessionPersistenceUncertain;
+        trace.log(true, "saving compacted {s} {d} failed err={s}", .{ @tagName(id.kind), id.number, @errorName(err) });
+        return switch (err) {
+            error.FileNotFound => error.StoreFailed,
+            else => |save_err| save_err,
+        };
     };
 }
 
@@ -4499,6 +4499,96 @@ test "model and store failures return errors without leaking" {
     defer unused.deinit();
     try testing.expectError(error.StoreFailed, compact(testing.allocator, .{ .model = "m", .turns = &sample }, unused.model(), broken_store.store()));
     try testing.expectEqual(@as(usize, 0), unused.calls);
+}
+
+test "summarize preserves save error cause from highestSaved and saveRecord" {
+    const StoreError = compacted_records.Store.Error;
+    const FailingStore = struct {
+        fail_list: ?StoreError = null,
+        fail_write: ?StoreError = null,
+        list_calls: usize = 0,
+        write_calls: usize = 0,
+
+        fn from(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn write(ctx: *anyopaque, _: Allocator, _: []const u8, _: []const u8) StoreError!void {
+            const self = from(ctx);
+            self.write_calls += 1;
+            if (self.fail_write) |err| return err;
+        }
+        fn list(ctx: *anyopaque, _: Allocator) StoreError![]const []const u8 {
+            const self = from(ctx);
+            self.list_calls += 1;
+            if (self.fail_list) |err| return err;
+            return &.{};
+        }
+        fn read(_: *anyopaque, _: Allocator, _: []const u8, _: usize) StoreError![]const u8 {
+            return error.FileNotFound;
+        }
+        fn store(self: *@This()) compacted_records.Store {
+            return .{ .context = self, .vtable = &.{ .write = write, .list = list, .read = read } };
+        }
+        fn storeError(comptime target: []const u8) ?StoreError {
+            inline for (comptime @typeInfo(StoreError).error_set.error_names.?) |name| {
+                if (comptime std.mem.eql(u8, name, target)) return @field(StoreError, name);
+            }
+            return null;
+        }
+        fn expectPreserved(injected: StoreError, expected_name: []const u8) !void {
+            // highestSaved() path via last_turn_open = true -> store.list()
+            {
+                var failing: @This() = .{ .fail_list = injected };
+                var unused = FakeModel{};
+                defer unused.deinit();
+                if (compact(testing.allocator, .{ .model = "m", .turns = &sample, .last_turn_open = true }, unused.model(), failing.store())) |res| {
+                    var owned = res;
+                    owned.deinit();
+                    return error.TestUnexpectedResult;
+                } else |err| {
+                    try testing.expectEqualStrings(expected_name, @errorName(err));
+                }
+                try testing.expectEqual(@as(usize, 1), failing.list_calls);
+                try testing.expectEqual(@as(usize, 0), unused.calls);
+            }
+            // saveRecord() path via store.write()
+            {
+                var failing: @This() = .{ .fail_write = injected };
+                var unused = FakeModel{};
+                defer unused.deinit();
+                if (compact(testing.allocator, .{ .model = "m", .turns = &sample }, unused.model(), failing.store())) |res| {
+                    var owned = res;
+                    owned.deinit();
+                    return error.TestUnexpectedResult;
+                } else |err| {
+                    try testing.expectEqualStrings(expected_name, @errorName(err));
+                }
+                try testing.expectEqual(@as(usize, 1), failing.write_calls);
+                try testing.expectEqual(@as(usize, 0), unused.calls);
+            }
+        }
+    };
+
+    // Exercise both paths before the widened-set loop so the harness is checked on base HEAD.
+    try FailingStore.expectPreserved(error.SessionPersistenceUncertain, "SessionPersistenceUncertain");
+
+    const causes = .{
+        "NoSpaceLeft",
+        "DiskQuota",
+        "AccessDenied",
+        "ReadOnlyFileSystem",
+        "FileTooBig",
+        "TooLarge",
+        "InputOutput",
+        "BlobStoreClosed",
+    };
+    inline for (causes) |name| {
+        if (comptime FailingStore.storeError(name)) |injected| {
+            try FailingStore.expectPreserved(injected, name);
+        } else {
+            try testing.expectEqualStrings(name, "missing from Store.Error");
+        }
+    }
 }
 
 test "compaction survives every allocation failure" {

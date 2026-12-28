@@ -782,6 +782,7 @@ pub const Session = struct {
             s.link(source, entry.name, target, entry.name) catch |err| switch (err) {
                 error.AlreadyExists => {},
                 error.NoSpace => return error.NoSpaceLeft,
+                error.DiskQuota => return error.DiskQuota,
                 else => try copyBlob(session.env, source, target, entry.name),
             };
         }
@@ -919,7 +920,7 @@ pub const Session = struct {
             // Refused before it touched the file: the log is whole, and the
             // open turn's mark still fits in its reserve (D117). Read before
             // `markFailed`, which moves the phase and so `live` with it.
-            const clean = err == error.NoSpace and live.log.status == .open and !mark;
+            const clean = (err == error.NoSpace or err == error.DiskQuota) and live.log.status == .open and !mark;
             // A write that tore is cut back to where its batch began, so a
             // later open finds none of the batch's lines: a prompt's item
             // never lands without its delivered marker (D123,
@@ -1334,12 +1335,13 @@ pub const max_blob_bytes: usize = 512 << 20;
 
 /// An I/O fault as one byte, so a sync on another thread can hand its cause
 /// to the next append through an atomic.
-const FaultCode = enum(u8) { none, io, no_space, access_denied, read_only, too_big };
+const FaultCode = enum(u8) { none, io, no_space, disk_quota, access_denied, read_only, too_big };
 
 fn faultCode(fault: storage.IoFault) FaultCode {
     return switch (fault) {
         error.Io => .io,
         error.NoSpaceLeft => .no_space,
+        error.DiskQuota => .disk_quota,
         error.AccessDenied => .access_denied,
         error.ReadOnlyFileSystem => .read_only,
         error.FileTooBig => .too_big,
@@ -1351,6 +1353,7 @@ fn asIoFault(err: AppendError) ?storage.IoFault {
     return switch (err) {
         error.Io => error.Io,
         error.NoSpaceLeft => error.NoSpaceLeft,
+        error.DiskQuota => error.DiskQuota,
         error.AccessDenied => error.AccessDenied,
         error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
         error.FileTooBig => error.FileTooBig,
@@ -1363,6 +1366,7 @@ fn faultFromCode(code: u8) ?storage.IoFault {
         .none => null,
         .io => error.Io,
         .no_space => error.NoSpaceLeft,
+        .disk_quota => error.DiskQuota,
         .access_denied => error.AccessDenied,
         .read_only => error.ReadOnlyFileSystem,
         .too_big => error.FileTooBig,
@@ -1370,7 +1374,7 @@ fn faultFromCode(code: u8) ?storage.IoFault {
 }
 
 test "a fault code round trips every I/O fault, and none is no fault" {
-    const faults = [_]storage.IoFault{ error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig };
+    const faults = [_]storage.IoFault{ error.Io, error.NoSpaceLeft, error.DiskQuota, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig };
     for (faults) |fault| try std.testing.expectEqual(fault, faultFromCode(@backingInt(faultCode(fault))).?);
     try std.testing.expectEqual(@as(?storage.IoFault, null), faultFromCode(@backingInt(FaultCode.none)));
 }
@@ -4593,8 +4597,7 @@ const session_tests = struct {
 
     test "an open whose upgrade snapshot fails to write, on a full disk, a quota or an I/O error, cuts it back and goes on, and the next open writes it (D114)" {
         if (!hooks) return error.SkipZigTest;
-        // A quota reads as NoSpace too (`storage.translate`).
-        for ([_]storage.Error{ error.NoSpace, error.Io }) |cause| {
+        for ([_]storage.Error{ error.NoSpace, error.DiskQuota, error.Io }) |cause| {
             var t: TestEnv = undefined;
             t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
             defer t.deinit();
