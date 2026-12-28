@@ -1136,6 +1136,7 @@ fn buildCrashReport(app: anytype, fatal: anyerror) !BuiltTrace {
 /// The snapshot `snapshot` takes, and with `fatal` the one a crash report
 /// takes. `alloc` owns it.
 fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snapshot {
+    @branchHint(.cold);
     const App = @TypeOf(app.*);
     // Read once, so every age check in this trace uses the same time.
     const now_ms = io_mod.milliTimestamp();

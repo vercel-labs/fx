@@ -2229,7 +2229,8 @@ pub const RequestEstimate = struct {
     /// An image identity is a hash, which is seldom UTF-8, so `std.json`
     /// writes it as an array of numbers, which the session log's text-only
     /// reader refuses. The estimate holds no text, so it reads with
-    /// `std.json` itself, in both forms.
+    /// `json_decode.innerParse` (without `text_only`, over a
+    /// `*std.json.Scanner` source), in both forms.
     pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RequestEstimate {
         const Wire = struct {
             serialized_bytes: u64,
@@ -2239,7 +2240,7 @@ pub const RequestEstimate = struct {
             compaction_count: ?u64 = null,
             image_order: ?ImageOrderDigest = null,
         };
-        const wire = try std.json.innerParse(Wire, alloc, source, options);
+        const wire = try json_decode.innerParse(Wire, alloc, source, options);
         var estimate: RequestEstimate = undefined;
         inline for (@typeInfo(RequestEstimate).@"struct".field_names) |name| @field(estimate, name) = @field(wire, name);
         return estimate;
@@ -5849,7 +5850,7 @@ pub fn freeImageAttachment(alloc: std.mem.Allocator, attachment: ImageAttachment
     if (attachment.blob_path) |path| alloc.free(path);
 }
 
-pub fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAttachment) void {
+pub noinline fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAttachment) void {
     if (attachments.len == 0) return;
     for (attachments) |attachment| freeImageAttachment(alloc, attachment);
     alloc.free(attachments);

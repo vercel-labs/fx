@@ -82,6 +82,7 @@ pub const Output = struct {
 /// `setting`, found at `setting_origin`, in `arena`, and whether the verb
 /// failed.
 pub fn render(arena: Allocator, options: Options, setting: ?[]const u8, setting_origin: SettingOrigin) !Output {
+    @branchHint(.cold);
     if (options.verb == .schema) {
         var text: std.Io.Writer.Allocating = .init(arena);
         try themes.writeSchema(&text.writer);

@@ -280,6 +280,7 @@ pub fn run(
     admission: domain.AdmissionSnapshot,
     cancel: *std.atomic.Value(bool),
 ) execution.ServiceError!execution.RunOutcome {
+    @branchHint(.cold);
     var arena_state = std.heap.ArenaAllocator.init(turn.alloc);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();

@@ -2827,11 +2827,15 @@ fn cloneTerminalFailure(
     ctx: tool_dispatch.DispatchContext,
     result: terminal_contracts.Result,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    if (result == .success) return runtimeFailure(ctx, error.InvalidTerminalResult);
+    const failure = switch (result) {
+        .success => return runtimeFailure(ctx, error.InvalidTerminalResult),
+        .failure => |value| value,
+    };
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
-    text_utils.writeJsonCompact(result, &out.writer) catch
-        return error.OutOfMemory;
+    out.writer.writeAll("{\"failure\":") catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(failure, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeByte('}') catch return error.OutOfMemory;
     return .{ .failure = try out.toOwnedSlice() };
 }
 

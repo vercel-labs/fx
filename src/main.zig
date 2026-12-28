@@ -244,7 +244,6 @@ const PermissionGrant = types.PermissionGrant;
 const PermissionEngine = permissions.PermissionEngine;
 const WorkItem = worker_runtime.WorkItem;
 const WorkerRuntime = worker_runtime.WorkerRuntime;
-const SessionRuntime = session_runtime.SessionRuntime;
 const PromptHistoryRuntime = prompt_history_runtime.PromptHistoryRuntime;
 const ToolExecutionResult = agent_runtime.ToolExecutionResult;
 const ApprovalScreenState = footer_runtime.ApprovalScreenState;
@@ -952,15 +951,18 @@ const App = struct {
             .alloc = alloc,
             .auth = undefined,
             .usage_dashboard = undefined,
+            .web_search_runtime = undefined,
             .input_runtime = undefined,
-            .shell = TranscriptRuntime.init(),
+            .terminal_input_runtime = undefined,
+            .main_agent = undefined,
+            .instances = undefined,
+            .main_screen = undefined,
+            .shell = undefined,
             .lifecycle_runtime = hooks.Runtime.init(alloc),
             .terminal_client = terminal_client_runtime.Runtime.init(if (comptime host_target.is_wasm)
                 process_provider.unavailable_provider
             else
                 shell_process_provider.provider),
-
-            .main_agent = .{ .session_persistence = undefined, .session = undefined },
         };
         auth_runtime.Runtime.initIntoWithMode(
             &app.auth,
@@ -979,10 +981,17 @@ const App = struct {
         if (comptime !host_profile.cooperative_agent) {
             if (io_mod.homeDir()) |home| app.model_cache.keepCopiesUnder(home);
         }
-        app_session_runtime.initPersistence(&app.main_agent.session_persistence);
+        web_search_runtime.Runtime.initInto(&app.web_search_runtime, .{
+            .provider = if (host_profile.web_search) builtin_providers.native.gateway.fx_search else null,
+        });
         InputRuntime.initInto(&app.input_runtime);
-        SessionRuntime.initInto(&app.main_agent.session, max_history_turns);
+        app.terminal_input_runtime.initInto();
+        app.main_agent.initInto();
+        app_session_runtime.initPersistence(&app.main_agent.session_persistence);
         app.main_agent.worker.trace_agent = "main";
+        app.instances.initInto();
+        app.main_screen.initInto();
+        app.shell.initInto();
         if (comptime host_profile.js_host_workspace) {
             app.workspace_host = js_host_workspace.Runtime.init(alloc) catch |err| blk: {
                 if (err != error.WorkspaceUnavailable) {

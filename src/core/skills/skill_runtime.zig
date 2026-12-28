@@ -9,6 +9,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const io_mod = @import("../shared/io.zig");
 const list_window = @import("../shared/list_window.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const pathing = @import("../workspace/pathing.zig");
 const skill_contract = @import("skill_contract.zig");
@@ -37,10 +38,10 @@ pub const BoundedPromptSection = struct {
     locations: skill_contract.Locations = .{},
 
     pub fn deinit(self: *BoundedPromptSection, alloc: Allocator) void {
-        alloc.free(self.text);
-        if (self.notice) |notice| alloc.free(notice);
-        if (self.diagnostic_notice) |notice| alloc.free(notice);
-        if (self.locations.roots.len > 0) alloc.free(self.locations.roots);
+        mem_utils.free(alloc, self.text);
+        if (self.notice) |notice| mem_utils.free(alloc, notice);
+        if (self.diagnostic_notice) |notice| mem_utils.free(alloc, notice);
+        if (self.locations.roots.len > 0) mem_utils.free(alloc, self.locations.roots);
         self.* = undefined;
     }
 };
@@ -327,7 +328,7 @@ const SkillRoot = struct {
 
 fn freeSkillRoots(alloc: Allocator, roots: []const SkillRoot) void {
     for (roots) |root| {
-        alloc.free(root.path);
+        mem_utils.free(alloc, root.path);
     }
 }
 
@@ -337,7 +338,7 @@ const SkillEntry = struct {
 };
 
 fn freeSkillEntries(alloc: Allocator, entries: *std.ArrayList(SkillEntry)) void {
-    for (entries.items) |entry| alloc.free(entry.name);
+    for (entries.items) |entry| mem_utils.free(alloc, entry.name);
     entries.deinit(alloc);
 }
 
@@ -356,7 +357,7 @@ fn collectSkillEntries(
         if (entry.kind != .directory and !linked) continue;
         const name = try alloc.dupe(u8, entry.name);
         entries.append(alloc, .{ .name = name, .linked = linked }) catch |err| {
-            alloc.free(name);
+            mem_utils.free(alloc, name);
             return err;
         };
     }
@@ -376,7 +377,7 @@ const CanonicalSkillPaths = struct {
 
     fn deinit(self: *CanonicalSkillPaths, alloc: Allocator) void {
         var keys = self.paths.keyIterator();
-        while (keys.next()) |path| alloc.free(@constCast(path.*));
+        while (keys.next()) |path| mem_utils.free(alloc, @constCast(path.*));
         self.paths.deinit(alloc);
         self.* = .{};
     }
@@ -387,10 +388,10 @@ const CanonicalSkillPaths = struct {
             return true;
         };
         if (self.paths.contains(canonical_path)) {
-            alloc.free(canonical_path);
+            mem_utils.free(alloc, canonical_path);
             return false;
         }
-        errdefer alloc.free(canonical_path);
+        errdefer mem_utils.free(alloc, canonical_path);
         try self.paths.put(alloc, canonical_path, {});
         return true;
     }
@@ -509,7 +510,7 @@ pub fn loadVisibleSkills(
     }
     var diagnostics: std.ArrayList(SkillDiagnostic) = .empty;
     errdefer {
-        for (diagnostics.items) |diagnostic| alloc.free(diagnostic.path);
+        for (diagnostics.items) |diagnostic| mem_utils.free(alloc, diagnostic.path);
         diagnostics.deinit(alloc);
     }
     var canonical_skill_paths: CanonicalSkillPaths = .{};
@@ -598,12 +599,12 @@ fn collectRootFingerprints(
     var filled: usize = 0;
     errdefer {
         for (fingerprints[0..filled]) |*root| root.deinit(alloc);
-        if (fingerprints.len > 0) alloc.free(fingerprints);
+        if (fingerprints.len > 0) mem_utils.free(alloc, fingerprints);
     }
     while (filled < roots.items.len) : (filled += 1) {
         const root = roots.items[filled];
         const path = try alloc.dupe(u8, root.path);
-        errdefer alloc.free(path);
+        errdefer mem_utils.free(alloc, path);
         var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const missing = (err == error.FileNotFound or err == error.NotDir) and try rootPathIsMissing(alloc, root);
@@ -651,7 +652,7 @@ fn candidateDirectoryDigestFromDir(
         const stat = if (entry.linked) linked: {
             const read_authority = root.read_authority orelse continue;
             const candidate_path = try std.Io.Dir.path.join(alloc, &.{ root.path, entry.name });
-            defer alloc.free(candidate_path);
+            defer mem_utils.free(alloc, candidate_path);
             var candidate_dir = openContainedDir(
                 alloc,
                 candidate_path,
@@ -736,7 +737,7 @@ fn appendOwnedRoot(
     read_authority: ?[]const u8,
 ) !void {
     if (containsRootPath(roots.items, path)) {
-        alloc.free(path);
+        mem_utils.free(alloc, path);
         return;
     }
 
@@ -746,7 +747,7 @@ fn appendOwnedRoot(
         .root_read_authority = root_read_authority,
         .read_authority = read_authority,
     }) catch |err| {
-        alloc.free(path);
+        mem_utils.free(alloc, path);
         return err;
     };
 }
@@ -758,7 +759,7 @@ fn openContainedDir(
     options: std.Io.Dir.OpenOptions,
 ) !std.Io.Dir {
     const canonical_path = try io_mod.realpathAlloc(alloc, logical_path);
-    defer alloc.free(canonical_path);
+    defer mem_utils.free(alloc, canonical_path);
     if (!try canonicalPathHasReadAuthority(alloc, read_authority, canonical_path)) {
         return error.PathOutsideReadAuthority;
     }
@@ -807,7 +808,7 @@ pub fn setConfiguredSymlinkAuthorities(paths: []const []const u8) error{OutOfMem
     const alloc = std.heap.c_allocator;
     var next: std.ArrayList([]u8) = .empty;
     errdefer {
-        for (next.items) |item| alloc.free(item);
+        for (next.items) |item| mem_utils.free(alloc, item);
         next.deinit(alloc);
     }
     for (paths) |path| {
@@ -817,7 +818,7 @@ pub fn setConfiguredSymlinkAuthorities(paths: []const []const u8) error{OutOfMem
             else => try alloc.dupe(u8, path),
         };
         next.append(alloc, canonical) catch |err| {
-            alloc.free(canonical);
+            mem_utils.free(alloc, canonical);
             return err;
         };
     }
@@ -829,8 +830,8 @@ pub fn setConfiguredSymlinkAuthorities(paths: []const []const u8) error{OutOfMem
     configured_symlink_authorities = owned;
     configured_symlink_authorities_mutex.unlock(zio);
 
-    for (previous) |item| alloc.free(item);
-    if (previous.len > 0) alloc.free(previous);
+    for (previous) |item| mem_utils.free(alloc, item);
+    if (previous.len > 0) mem_utils.free(alloc, previous);
 }
 
 fn pathInsideConfiguredSymlinkAuthorities(canonical_path: []const u8) bool {
@@ -854,7 +855,7 @@ fn externalSymlinkAuthorities(alloc: Allocator) ![][]const u8 {
 
     var authorities: std.ArrayList([]const u8) = .empty;
     errdefer {
-        for (authorities.items) |item| alloc.free(item);
+        for (authorities.items) |item| mem_utils.free(alloc, item);
         authorities.deinit(alloc);
     }
 
@@ -865,9 +866,9 @@ fn externalSymlinkAuthorities(alloc: Allocator) ![][]const u8 {
         if (!std.Io.Dir.path.isAbsolute(trimmed)) continue;
         if (pathContainsDotDot(trimmed)) continue;
         const owned = try alloc.dupe(u8, trimmed);
-        errdefer alloc.free(owned);
+        errdefer mem_utils.free(alloc, owned);
         authorities.append(alloc, owned) catch |err| {
-            alloc.free(owned);
+            mem_utils.free(alloc, owned);
             return err;
         };
     }
@@ -883,8 +884,8 @@ fn pathContainsDotDot(path: []const u8) bool {
 }
 
 fn freeExternalAuthorities(alloc: Allocator, authorities: [][]const u8) void {
-    for (authorities) |authority| alloc.free(authority);
-    if (authorities.len > 0) alloc.free(authorities);
+    for (authorities) |authority| mem_utils.free(alloc, authority);
+    if (authorities.len > 0) mem_utils.free(alloc, authorities);
 }
 
 fn containsRootPath(roots: []const SkillRoot, path: []const u8) bool {
@@ -947,7 +948,7 @@ fn openSkillRoot(
 /// `symlink outside authorized folder` instead of `not a directory`.
 fn classifyUnfollowedRootSymlink(alloc: Allocator, path: []const u8) anyerror {
     const canonical = io_mod.realpathAlloc(alloc, path) catch |err| return err;
-    alloc.free(canonical);
+    mem_utils.free(alloc, canonical);
     return error.PathOutsideReadAuthority;
 }
 
@@ -1034,7 +1035,7 @@ fn openPrimarySkillFileWithOptions(
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 return .{ .rejected = null };
             };
-            defer alloc.free(preflight_path);
+            defer mem_utils.free(alloc, preflight_path);
             if (!try canonicalPathHasReadAuthority(alloc, authority, preflight_path)) return .{ .rejected = null };
             const preflight_stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), preflight_path, .{ .follow_symlinks = false }) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1054,7 +1055,7 @@ fn openPrimarySkillFileWithOptions(
                 file.close(io_mod.getIo());
                 return .{ .rejected = null };
             };
-            defer alloc.free(opened_path);
+            defer mem_utils.free(alloc, opened_path);
             if (!try canonicalPathHasReadAuthority(alloc, authority, opened_path)) {
                 file.close(io_mod.getIo());
                 return .{ .rejected = null };
@@ -1076,7 +1077,7 @@ fn appendSkillCandidate(
     linked: bool,
 ) Allocator.Error!void {
     const candidate_path = try std.Io.Dir.path.join(alloc, &.{ root.path, entry_name });
-    defer alloc.free(candidate_path);
+    defer mem_utils.free(alloc, candidate_path);
 
     var candidate_dir = if (linked) linked_candidate: {
         const read_authority = root.read_authority orelse {
@@ -1144,22 +1145,22 @@ fn appendSkillCandidate(
     defer candidate.deinit(alloc);
 
     const skill_name = try alloc.dupe(u8, candidate.metadata.name);
-    errdefer alloc.free(skill_name);
+    errdefer mem_utils.free(alloc, skill_name);
     const description = try alloc.alloc(u8, candidate.metadata.description_len());
-    errdefer alloc.free(description);
+    errdefer mem_utils.free(alloc, description);
     candidate.metadata.write_description(description);
     const path = try alloc.dupe(u8, candidate_path);
-    errdefer alloc.free(path);
+    errdefer mem_utils.free(alloc, path);
     const read_authority = if (root.read_authority) |authority|
         try alloc.dupe(u8, authority)
     else
         null;
-    errdefer if (read_authority) |authority| alloc.free(authority);
+    errdefer if (read_authority) |authority| mem_utils.free(alloc, authority);
     const root_read_authority = if (root.root_read_authority) |authority|
         try alloc.dupe(u8, authority)
     else
         null;
-    errdefer if (root_read_authority) |authority| alloc.free(authority);
+    errdefer if (root_read_authority) |authority| mem_utils.free(alloc, authority);
 
     try skills.append(alloc, .{
         .name = skill_name,
@@ -1179,7 +1180,7 @@ const CurrentSkillMetadata = struct {
     metadata: skill_contract.SkillMetadata,
 
     fn deinit(self: CurrentSkillMetadata, alloc: Allocator) void {
-        alloc.free(self.content);
+        mem_utils.free(alloc, self.content);
     }
 };
 
@@ -1205,13 +1206,13 @@ fn inspectSkillCandidateFile(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return if (err == error.StreamTooLong) .oversized else .unreadable;
     };
-    errdefer alloc.free(content);
+    errdefer mem_utils.free(alloc, content);
 
     const parsed = skill_contract.parseSkillFile(content);
     const metadata = switch (skill_contract.resolveMetadata(parsed, fallback_name)) {
         .valid => |value| value,
         .invalid => |cause| {
-            alloc.free(content);
+            mem_utils.free(alloc, content);
             return .{ .invalid = cause };
         },
     };
@@ -1302,7 +1303,7 @@ fn appendSkillDiagnostic(
         .cause = cause,
         .reason = reason,
     }) catch |err| {
-        alloc.free(owned_path);
+        mem_utils.free(alloc, owned_path);
         return err;
     };
 }
@@ -1712,14 +1713,14 @@ const RootFingerprint = struct {
         @splat(0),
 
     fn deinit(self: *RootFingerprint, alloc: Allocator) void {
-        alloc.free(self.path);
+        mem_utils.free(alloc, self.path);
         self.* = undefined;
     }
 };
 
 fn freeRootFingerprints(alloc: Allocator, roots: []RootFingerprint) void {
     for (roots) |*root| root.deinit(alloc);
-    if (roots.len > 0) alloc.free(roots);
+    if (roots.len > 0) mem_utils.free(alloc, roots);
 }
 
 const LoadedCatalog = struct {
@@ -1730,10 +1731,10 @@ const LoadedCatalog = struct {
     root_fingerprints: []RootFingerprint = &.{},
 
     pub fn deinit(self: *LoadedCatalog, alloc: Allocator) void {
-        if (self.dir.len > 0) alloc.free(self.dir);
+        if (self.dir.len > 0) mem_utils.free(alloc, self.dir);
         if (self.skill_backing) |backing| {
-            alloc.free(backing);
-            if (self.skills.len > 0) alloc.free(self.skills);
+            mem_utils.free(alloc, backing);
+            if (self.skills.len > 0) mem_utils.free(alloc, self.skills);
         } else {
             freeSkills(alloc, self.skills);
         }
@@ -1796,7 +1797,7 @@ const PendingRefresh = struct {
     home: []u8,
 
     fn deinit(self: *PendingRefresh) void {
-        self.alloc.free(self.home);
+        mem_utils.free(self.alloc, self.home);
         self.* = undefined;
     }
 };
@@ -1835,7 +1836,7 @@ fn refreshKnownCatalog(
     )) return .full_discovery;
 
     const changed = try alloc.alloc(bool, base.items.len);
-    defer alloc.free(changed);
+    defer mem_utils.free(alloc, changed);
     var changed_count: usize = 0;
     for (base.items, 0..) |skill, index| {
         const stat = statKnownSkill(skill) catch return .full_discovery;
@@ -1849,7 +1850,7 @@ fn refreshKnownCatalog(
     if (changed_count > 8) return .full_discovery;
 
     const replacements = try alloc.alloc(?Skill, base.items.len);
-    defer alloc.free(replacements);
+    defer mem_utils.free(alloc, replacements);
     @memset(replacements, null);
     errdefer for (replacements) |maybe_skill| {
         if (maybe_skill) |skill| freeSkill(alloc, skill);
@@ -1927,22 +1928,22 @@ fn loadKnownSkill(alloc: Allocator, previous: Skill) !?Skill {
     };
     defer candidate.deinit(alloc);
     const name = try alloc.dupe(u8, candidate.metadata.name);
-    errdefer alloc.free(name);
+    errdefer mem_utils.free(alloc, name);
     const description = try alloc.alloc(u8, candidate.metadata.description_len());
-    errdefer alloc.free(description);
+    errdefer mem_utils.free(alloc, description);
     candidate.metadata.write_description(description);
     const path = try alloc.dupe(u8, previous.path);
-    errdefer alloc.free(path);
+    errdefer mem_utils.free(alloc, path);
     const authority = if (previous.read_authority) |value|
         try alloc.dupe(u8, value)
     else
         null;
-    errdefer if (authority) |value| alloc.free(value);
+    errdefer if (authority) |value| mem_utils.free(alloc, value);
     const root_authority = if (previous.root_read_authority) |value|
         try alloc.dupe(u8, value)
     else
         null;
-    errdefer if (root_authority) |value| alloc.free(value);
+    errdefer if (root_authority) |value| mem_utils.free(alloc, value);
     return .{
         .name = name,
         .description = description,
@@ -1961,8 +1962,8 @@ const CompactSkills = struct {
     backing: []u8,
 
     fn deinit(self: CompactSkills, alloc: Allocator) void {
-        alloc.free(self.backing);
-        if (self.skills.len > 0) alloc.free(self.skills);
+        mem_utils.free(alloc, self.backing);
+        if (self.skills.len > 0) mem_utils.free(alloc, self.skills);
     }
 };
 
@@ -1991,9 +1992,9 @@ fn compactCloneSkills(
         }
     }
     const skills = try alloc.alloc(Skill, source.len);
-    errdefer if (skills.len > 0) alloc.free(skills);
+    errdefer if (skills.len > 0) mem_utils.free(alloc, skills);
     const backing = try alloc.alloc(u8, byte_count);
-    errdefer alloc.free(backing);
+    errdefer mem_utils.free(alloc, backing);
     var cursor: usize = 0;
     for (source, replacements, 0..) |current, replacement, index| {
         const skill = replacement orelse current;
@@ -2044,7 +2045,7 @@ fn cloneRootFingerprints(
     var filled: usize = 0;
     errdefer {
         for (copy[0..filled]) |*root| root.deinit(alloc);
-        if (copy.len > 0) alloc.free(copy);
+        if (copy.len > 0) mem_utils.free(alloc, copy);
     }
     while (filled < roots.len) : (filled += 1) {
         copy[filled] = roots[filled];
@@ -2070,8 +2071,8 @@ const RefreshAction = union(enum) {
     pub fn deinit(self: *RefreshAction, alloc: Allocator) void {
         switch (self.*) {
             .list, .startup_notice => {},
-            .show => |value| alloc.free(value),
-            .notice => |value| alloc.free(value),
+            .show => |value| mem_utils.free(alloc, value),
+            .notice => |value| mem_utils.free(alloc, value),
         }
         self.* = undefined;
     }
@@ -2161,8 +2162,8 @@ const CatalogRefreshTask = struct {
         home: []u8,
 
         fn deinit(self: *ChainedRefresh, alloc: Allocator) void {
-            alloc.free(self.workspace_root);
-            alloc.free(self.home);
+            mem_utils.free(alloc, self.workspace_root);
+            mem_utils.free(alloc, self.home);
             self.* = undefined;
         }
     };
@@ -2179,11 +2180,11 @@ const CatalogRefreshTask = struct {
         const task = try alloc.create(CatalogRefreshTask);
         errdefer alloc.destroy(task);
         const owned_workspace = try alloc.dupe(u8, workspace_root);
-        errdefer alloc.free(owned_workspace);
+        errdefer mem_utils.free(alloc, owned_workspace);
         const owned_home = try alloc.dupe(u8, home);
-        errdefer alloc.free(owned_home);
+        errdefer mem_utils.free(alloc, owned_home);
         const owned_skills_dir = try alloc.dupe(u8, skills_dir);
-        errdefer alloc.free(owned_skills_dir);
+        errdefer mem_utils.free(alloc, owned_skills_dir);
         task.* = .{
             .alloc = alloc,
             .workspace_root = owned_workspace,
@@ -2253,7 +2254,7 @@ const CatalogRefreshTask = struct {
             .home = undefined,
         };
         next.home = self.alloc.dupe(u8, home) catch |err| {
-            self.alloc.free(next.workspace_root);
+            mem_utils.free(self.alloc, next.workspace_root);
             return err;
         };
         if (self.chained) |*older| {
@@ -2301,8 +2302,8 @@ const CatalogRefreshTask = struct {
         self.catalog = null;
         self.unchanged = false;
         self.failure = null;
-        self.alloc.free(self.workspace_root);
-        self.alloc.free(self.home);
+        mem_utils.free(self.alloc, self.workspace_root);
+        mem_utils.free(self.alloc, self.home);
         self.workspace_root = next.workspace_root;
         self.home = next.home;
         self.generation = next.generation;
@@ -2355,7 +2356,7 @@ const CatalogRefreshTask = struct {
         );
         errdefer freeRootFingerprints(self.alloc, roots);
         const dir = try self.alloc.dupe(u8, self.skills_dir);
-        errdefer self.alloc.free(dir);
+        errdefer mem_utils.free(self.alloc, dir);
         var catalog = LoadedCatalog{
             .dir = dir,
             .skills = discovery.skills,
@@ -2384,9 +2385,9 @@ const CatalogRefreshTask = struct {
         self.stop();
         if (self.chained) |*next| next.deinit(self.alloc);
         if (self.catalog) |*catalog| catalog.deinit(self.alloc);
-        self.alloc.free(self.workspace_root);
-        self.alloc.free(self.home);
-        self.alloc.free(self.skills_dir);
+        mem_utils.free(self.alloc, self.workspace_root);
+        mem_utils.free(self.alloc, self.home);
+        mem_utils.free(self.alloc, self.skills_dir);
         self.base_catalog.deinit();
         const alloc = self.alloc;
         alloc.destroy(self);
@@ -2890,7 +2891,7 @@ pub const Runtime = struct {
             self.active_catalog = null;
             catalog.release();
         } else {
-            if (self.dir.len > 0) alloc.free(self.dir);
+            if (self.dir.len > 0) mem_utils.free(alloc, self.dir);
             freeSkills(alloc, self.items);
             freeSkillDiagnostics(alloc, self.diagnostics);
         }
@@ -2948,7 +2949,7 @@ pub const Runtime = struct {
                 stale = active;
             }
         } else {
-            if (self.dir.len > 0) alloc.free(self.dir);
+            if (self.dir.len > 0) mem_utils.free(alloc, self.dir);
             freeSkills(alloc, self.items);
             freeSkillDiagnostics(alloc, self.diagnostics);
         }
@@ -3168,13 +3169,13 @@ fn attachCatalogDiagnostics(
     var result = section;
     errdefer result.deinit(alloc);
     const marker = (try discoveryWarningMarker(alloc, diagnostics)) orelse return result;
-    defer alloc.free(marker);
+    defer mem_utils.free(alloc, marker);
     const marked_text = try std.mem.concat(alloc, u8, &.{ marker, result.text });
-    alloc.free(result.text);
+    mem_utils.free(alloc, result.text);
     result.text = marked_text;
 
     var diagnostic_notice: std.Io.Writer.Allocating = .init(alloc);
-    defer diagnostic_notice.deinit();
+    defer mem_utils.deinit_writer_allocating(&diagnostic_notice);
     try writeDiagnosticSummary(alloc, &diagnostic_notice.writer, diagnostics);
     result.diagnostic_notice = try diagnostic_notice.toOwnedSlice();
     return result;
@@ -3332,7 +3333,7 @@ const NaturalLanguageSkillReference = struct {
     name_start_count: usize,
 
     fn deinit(self: *NaturalLanguageSkillReference, alloc: Allocator) void {
-        alloc.free(self.normalized_prompt);
+        mem_utils.free(alloc, self.normalized_prompt);
         self.* = undefined;
     }
 
@@ -3359,7 +3360,7 @@ fn parseNaturalLanguageSkillReference(alloc: Allocator, prompt: []const u8) !?Na
     const reference_start = naturalLanguageReferenceStart(prompt) orelse return null;
     const normalized_prompt = try normalizeReferenceText(alloc, reference_start);
     const name_start = naturalLanguageSkillNameStart(normalized_prompt) orelse {
-        alloc.free(normalized_prompt);
+        mem_utils.free(alloc, normalized_prompt);
         return null;
     };
 
@@ -3479,7 +3480,7 @@ pub fn buildSkillPrompt(
     var visible: std.ArrayList(Skill) = .empty;
     defer visible.deinit(alloc);
     var identity_scratch = std.heap.ArenaAllocator.init(alloc);
-    defer identity_scratch.deinit();
+    defer mem_utils.deinit_arena(identity_scratch);
     var withheld: usize = 0;
     for (skills) |skill| {
         if (!try tool_result_limits.modelProjectionPreservesText(identity_scratch.allocator(), skill.name) or
@@ -3516,7 +3517,7 @@ pub fn buildSkillPrompt(
                 if (withheld == 1) " was" else "s were",
                 if (withheld == 1) "its name or path" else "their names or paths",
             });
-            if (section.notice) |previous| alloc.free(previous);
+            if (section.notice) |previous| mem_utils.free(alloc, previous);
             section.notice = notice;
         }
     }
@@ -3564,10 +3565,10 @@ const SkillPromptEntry = struct {
     description_end: usize = 0,
     description_limited: bool,
 
-    fn deinit(self: SkillPromptEntry, alloc: Allocator) void {
-        alloc.free(self.prefix);
-        alloc.free(self.description);
-        alloc.free(self.suffix);
+    noinline fn deinit(self: SkillPromptEntry, alloc: Allocator) void {
+        mem_utils.free(alloc, self.prefix);
+        mem_utils.free(alloc, self.description);
+        mem_utils.free(alloc, self.suffix);
     }
 };
 
@@ -3602,6 +3603,7 @@ fn renderSkillPrompt(
     namespace: u64,
     workspace_root: ?[]const u8,
 ) !BoundedPromptSection {
+    @branchHint(.cold);
     if (skills.len == 0) return .{ .text = try alloc.dupe(u8, "") };
     const budget = SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window);
     const header =
@@ -3614,7 +3616,7 @@ fn renderSkillPrompt(
     defer roots.deinit(alloc);
     var root_lines: std.ArrayList([]u8) = .empty;
     defer {
-        for (root_lines.items) |line| alloc.free(line);
+        for (root_lines.items) |line| mem_utils.free(alloc, line);
         root_lines.deinit(alloc);
     }
     var entries: std.ArrayList(SkillPromptEntry) = .empty;
@@ -3630,28 +3632,28 @@ fn renderSkillPrompt(
             }
             const index = roots.items.len;
             var line: std.Io.Writer.Allocating = .init(alloc);
-            defer line.deinit();
+            defer mem_utils.deinit_writer_allocating(&line);
             try line.writer.print("Root {d}: ", .{index});
             try model_context_encoding.writeScalar(&line.writer, shownPath(workspace_root, root));
             try line.writer.writeByte('\n');
             const owned = try line.toOwnedSlice();
-            errdefer alloc.free(owned);
+            errdefer mem_utils.free(alloc, owned);
             try roots.append(alloc, root);
             try root_lines.append(alloc, owned);
             break :index index;
         };
         var prefix: std.Io.Writer.Allocating = .init(alloc);
-        defer prefix.deinit();
+        defer mem_utils.deinit_writer_allocating(&prefix);
         try prefix.writer.writeAll("- ");
         try model_context_encoding.writeScalar(&prefix.writer, skill.name);
         try prefix.writer.writeAll(": ");
         const owned_prefix = try prefix.toOwnedSlice();
-        errdefer alloc.free(owned_prefix);
+        errdefer mem_utils.free(alloc, owned_prefix);
 
         var description: std.Io.Writer.Allocating = .init(alloc);
-        defer description.deinit();
+        defer mem_utils.deinit_writer_allocating(&description);
         const safe_description = try tool_result_limits.prepareSanitizedOutput(alloc, skill.description);
-        defer alloc.free(safe_description);
+        defer mem_utils.free(alloc, safe_description);
         var description_limited = false;
         if (limits.skill_description_bytes.source == .compiled_default) {
             const cut = catalogDescriptionCut(safe_description, context_limits.catalog_skill_description_characters);
@@ -3668,15 +3670,15 @@ fn renderSkillPrompt(
             description_limited = observed > description.written().len;
         }
         const owned_description = try description.toOwnedSlice();
-        errdefer alloc.free(owned_description);
+        errdefer mem_utils.free(alloc, owned_description);
 
         var suffix: std.Io.Writer.Allocating = .init(alloc);
-        defer suffix.deinit();
+        defer mem_utils.deinit_writer_allocating(&suffix);
         try suffix.writer.print(" (location: skill:{x:0>16}:{d}/", .{ namespace, root_index });
         try (std.Uri.Component{ .raw = std.Io.Dir.path.basename(skill.path) }).formatEscaped(&suffix.writer);
         try suffix.writer.writeAll(")\n");
         const owned_suffix = try suffix.toOwnedSlice();
-        errdefer alloc.free(owned_suffix);
+        errdefer mem_utils.free(alloc, owned_suffix);
         try entries.append(alloc, .{
             .prefix = owned_prefix,
             .description = owned_description,
@@ -3749,7 +3751,7 @@ fn renderSkillPrompt(
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     if (minimum_cost <= budget.limit and output_bytes <= context_limits.emergency_ceiling_bytes) {
         try out.writer.writeAll(header);
         for (root_lines.items[0..retained_roots]) |line| try out.writer.writeAll(line);
@@ -3771,11 +3773,11 @@ fn renderSkillPrompt(
         if (entry.description_end < entry.description.len) catalog_shortened += 1;
     }
     const text = try out.toOwnedSlice();
-    errdefer alloc.free(text);
+    errdefer mem_utils.free(alloc, text);
     const owned_roots = try alloc.dupe([]const u8, roots.items[0..retained_roots]);
-    errdefer alloc.free(owned_roots);
+    errdefer mem_utils.free(alloc, owned_roots);
     var notices: std.Io.Writer.Allocating = .init(alloc);
-    defer notices.deinit();
+    defer mem_utils.deinit_writer_allocating(&notices);
     if (description_shortened > 0) try writeDescriptionsShortened(&notices.writer, description_shortened, limits);
     const description_notice_bytes = notices.written().len;
     const budget_unit = if (budget.characters) "characters" else "bytes";
@@ -3841,14 +3843,14 @@ const LimitedDescription = struct {
 /// encoded bytes, so its encoding is the catalog's.
 pub fn limitedSkillDescription(alloc: Allocator, description: []const u8, limits: context_limits.Values) !LimitedDescription {
     const safe = try tool_result_limits.prepareSanitizedOutput(alloc, description);
-    defer alloc.free(safe);
+    defer mem_utils.free(alloc, safe);
     if (limits.skill_description_bytes.source == .compiled_default) {
         const cut = catalogDescriptionCut(safe, context_limits.catalog_skill_description_characters);
         if (!cut.shortened) return .{ .text = try alloc.dupe(u8, safe), .limited = false };
         return .{ .text = try std.mem.concat(alloc, u8, &.{ safe[0..cut.end], description_cut_marker }), .limited = true };
     }
     var encoded: std.Io.Writer.Allocating = .init(alloc);
-    defer encoded.deinit();
+    defer mem_utils.deinit_writer_allocating(&encoded);
     const observed = try writeBoundedEncodedScalar(alloc, &encoded.writer, safe, limits.skill_description_bytes.effectiveBytes());
     return .{
         .text = try model_context_encoding.decodeScalarAlloc(alloc, encoded.written()),
@@ -3977,7 +3979,7 @@ fn writeBoundedSkillName(alloc: Allocator, writer: *std.Io.Writer, name: []const
 
 fn writeBoundedEncodedScalar(alloc: Allocator, writer: *std.Io.Writer, value: []const u8, max_bytes: usize) !usize {
     var encoded: std.Io.Writer.Allocating = .init(alloc);
-    defer encoded.deinit();
+    defer mem_utils.deinit_writer_allocating(&encoded);
     try model_context_encoding.writeScalar(&encoded.writer, value);
     const observed = encoded.written().len;
     var prefix_len = context_limits.utf8PrefixLength(encoded.written(), max_bytes);
@@ -3991,23 +3993,23 @@ fn writeBoundedEncodedScalar(alloc: Allocator, writer: *std.Io.Writer, value: []
 }
 
 pub fn freeSkill(alloc: Allocator, skill: Skill) void {
-    alloc.free(skill.name);
-    alloc.free(skill.description);
-    alloc.free(skill.path);
-    if (skill.read_authority) |read_authority| alloc.free(read_authority);
-    if (skill.root_read_authority) |root_read_authority| alloc.free(root_read_authority);
+    mem_utils.free(alloc, skill.name);
+    mem_utils.free(alloc, skill.description);
+    mem_utils.free(alloc, skill.path);
+    if (skill.read_authority) |read_authority| mem_utils.free(alloc, read_authority);
+    if (skill.root_read_authority) |root_read_authority| mem_utils.free(alloc, root_read_authority);
 }
 
 pub fn freeSkills(alloc: Allocator, skills: []Skill) void {
     for (skills) |skill| freeSkill(alloc, skill);
     if (skills.len == 0) return;
-    alloc.free(skills);
+    mem_utils.free(alloc, skills);
 }
 
 pub fn freeSkillDiagnostics(alloc: Allocator, diagnostics: []SkillDiagnostic) void {
-    for (diagnostics) |diagnostic| alloc.free(diagnostic.path);
+    for (diagnostics) |diagnostic| mem_utils.free(alloc, diagnostic.path);
     if (diagnostics.len == 0) return;
-    alloc.free(diagnostics);
+    mem_utils.free(alloc, diagnostics);
 }
 
 fn staticSkill(name: []const u8, description: []const u8, source: SkillSource) Skill {

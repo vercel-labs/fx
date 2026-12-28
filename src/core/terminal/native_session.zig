@@ -973,6 +973,7 @@ const SupportedRegistry = struct {
         cancelled: *const std.atomic.Value(bool),
         partial_write: *PartialWrite,
     ) Allocator.Error!contracts.OwnedResult {
+        @branchHint(.cold);
         return switch (request) {
             .start => |value| self.start(value, cancelled),
             .read => |value| self.read(value),
