@@ -598,23 +598,25 @@ pub fn composeHintRow(
     }
     // The right side reads status, then the background work, then the agent
     // indicator, as in "update ready: ctrl+g to reload · 1 subagent working ·
-    // 1 monitor · fx 1/3 ↓". When the row is short the background work first
-    // drops its verb, then gives way as one, so no count hides another. It
-    // gives way before the status, which names a key to press.
+    // 1 monitor · fx 1/3 ↓". A fresh status note shows for its short time
+    // above the long statuses, which keep their own order and return when the
+    // note goes. Only a hidden agent's waiting note outranks it. When the row
+    // is short the background work first drops its verb, then gives way as
+    // one, so no count hides another. It gives way before the status, which
+    // names a key to press.
     var note_buf: [max_status_line_len]u8 = undefined;
     const fitted_note = fitStatusNote(ctx.status_note, ctx.agent_label, width, &note_buf);
-    const shows_note = ctx.waiting_note.len == 0 and ctx.upgrade_status.len == 0 and ctx.gate_status.len == 0 and
-        ctx.hook_status.len == 0 and ctx.status_note.len > 0;
+    const shows_note = ctx.waiting_note.len == 0 and ctx.status_note.len > 0;
     const status_text = if (ctx.waiting_note.len > 0)
         ctx.waiting_note
+    else if (ctx.status_note.len > 0)
+        fitted_note
     else if (ctx.upgrade_status.len > 0)
         ctx.upgrade_status
     else if (ctx.gate_status.len > 0)
         ctx.gate_status
     else if (ctx.hook_status.len > 0)
         ctx.hook_status
-    else if (ctx.status_note.len > 0)
-        fitted_note
     else if (ctx.trace_status.len > 0)
         ctx.trace_status
     else
@@ -2797,12 +2799,12 @@ test "compose hint row shows a status note in place of the trace status, in red 
     try std.testing.expectEqualStrings("Failed to copy to clipboard.", hintRowRightText(failed.items, &right_buf));
     try std.testing.expect(std.mem.find(u8, failed.items, ui_render.red_style) != null);
 
-    // A running /hook command keeps the row, and a gone note gives it back to the trace status.
+    // A fresh note keeps the row over a running /hook command, and a gone note gives it back to the trace status.
     ctx.hook_status = "Running /hook test… Esc twice stops it";
     var hook = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer hook.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("Running /hook test… Esc twice stops it", hintRowRightText(hook.items, &right_buf));
-    try std.testing.expect(std.mem.find(u8, hook.items, ui_render.red_style) == null);
+    try std.testing.expectEqualStrings("Failed to copy to clipboard.", hintRowRightText(hook.items, &right_buf));
+    try std.testing.expect(std.mem.find(u8, hook.items, ui_render.red_style) != null);
     ctx.hook_status = "";
     ctx.status_note = "";
     var gone = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
@@ -2810,6 +2812,64 @@ test "compose hint row shows a status note in place of the trace status, in red 
     try std.testing.expectEqualStrings("Preparing trace…", hintRowRightText(gone.items, &right_buf));
 }
 
+const LongStatus = enum { upgrade, gate, hook, trace, mcp };
+fn setLongStatus(ctx: *RenderContext, field: LongStatus, text: []const u8) void {
+    switch (field) {
+        .upgrade => ctx.upgrade_status = text,
+        .gate => ctx.gate_status = text,
+        .hook => ctx.hook_status = text,
+        .trace => ctx.trace_status = text,
+        .mcp => ctx.mcp_status = text,
+    }
+}
+test "compose hint row shows a fresh note over every long state and returns the state text" {
+    const cases = [_]struct { field: LongStatus, text: []const u8 }{
+        .{ .field = .upgrade, .text = "Update ready: ctrl+g to reload" },
+        .{ .field = .upgrade, .text = "Update ready · restarts when idle · ctrl+g to cancel" },
+        .{ .field = .upgrade, .text = "Restart pending · ctrl+g to cancel" },
+        .{ .field = .upgrade, .text = "Update failed" },
+        .{ .field = .gate, .text = "Checking hooks for the model change… Esc twice stops it" },
+        .{ .field = .hook, .text = "Running /hook test… Esc twice stops it" },
+        .{ .field = .trace, .text = "Preparing trace…" },
+        .{ .field = .mcp, .text = "MCP: 1 server needs sign-in" },
+    };
+    const note = "Trace saved. Review and redact it before sharing.";
+    for (cases) |case| {
+        var input = InputRuntime{};
+        defer input.deinit(std.testing.allocator);
+        var ctx = testRenderContext(&input);
+        var right_buf: [512]u8 = undefined;
+        setLongStatus(&ctx, case.field, case.text);
+        ctx.status_note = note;
+        var noted = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+        defer noted.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(note, hintRowRightText(noted.items, &right_buf));
+        ctx.status_note = "";
+        var returned = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+        defer returned.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.text, hintRowRightText(returned.items, &right_buf));
+    }
+}
+test "compose hint row without a note shows update, gate, hook, trace, and mcp in that order" {
+    const states = [_]struct { field: LongStatus, text: []const u8 }{
+        .{ .field = .upgrade, .text = "Update ready: ctrl+g to reload" },
+        .{ .field = .gate, .text = "Checking hooks for the permission mode… Esc twice stops it" },
+        .{ .field = .hook, .text = "Running /hook test… Esc twice stops it" },
+        .{ .field = .trace, .text = "Preparing trace…" },
+        .{ .field = .mcp, .text = "MCP: 1 server needs sign-in" },
+    };
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    var right_buf: [512]u8 = undefined;
+    for (states) |state| setLongStatus(&ctx, state.field, state.text);
+    for (states) |state| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(state.text, hintRowRightText(row.items, &right_buf));
+        setLongStatus(&ctx, state.field, "");
+    }
+}
 test "compose hint row cuts a status note that would not fit, and keeps the model name" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);

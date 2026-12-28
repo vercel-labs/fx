@@ -629,7 +629,7 @@ pub fn Handlers(comptime App: type) type {
                 try write_trace_notice(app, .@"error", "Failed to build trace.");
                 return;
             };
-            if (comptime @hasField(App, "status_note")) app.status_note.clear();
+            try write_trace_notice(app, .neutral, app_trace_job_runtime.status_text);
             app.shell.render_requests.request(.footer);
         }
 
