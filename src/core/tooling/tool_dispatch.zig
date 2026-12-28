@@ -313,6 +313,10 @@ pub const DispatchContext = struct {
     /// Set when a later ready call in the same assistant batch is still slated
     /// to execute, so a short captured `run` yield keeps its requested duration.
     has_trailing_ready_call: bool = false,
+    /// Set when an earlier call in the same step already yielded for steering,
+    /// so `shell` yields with a zero-millisecond grace window while retaining
+    /// steering-detach bookkeeping.
+    steer_yield_immediate: bool = false,
     output_chunk_lifecycle_id: ?core_types.ToolLifecycleId = null,
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,

@@ -1121,6 +1121,7 @@ fn callRun(
         .yield_time_ms = input.yield_time_ms,
         .cancel_flag = ctx.cancel_flag,
         .tool_yield_flag = ctx.tool_yield_flag,
+        .steer_yield_immediate = ctx.steer_yield_immediate,
     }) catch |err| {
         if (err == error.Cancelled and
             ctx.cancel_flag != null and
@@ -2017,6 +2018,7 @@ fn callInteract(
         yield_time_ms,
         ctx.cancel_flag,
         ctx.tool_yield_flag,
+        ctx.steer_yield_immediate,
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
     return finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
@@ -2735,7 +2737,7 @@ fn waitTtyExitOrYield(
     var authority = reloadTerminalAuthority(ctx, session_id) catch |err|
         return .{ .failure = try runtimeFailure(ctx, err) };
     defer authority.deinit();
-    const yield_grace_ms = managed_execution.steerYieldGraceMs();
+    const yield_grace_ms: i64 = if (ctx.steer_yield_immediate) 0 else managed_execution.steerYieldGraceMs();
     var waited: ParsedTerminalExecution = .{ .result = terminal_action_executor.execute(.{
         .alloc = ctx.allocator,
         .lifecycle_allocator = ctx.lifecycle_allocator,

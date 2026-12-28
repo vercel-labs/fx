@@ -149,6 +149,9 @@ pub const StartCapturedInput = struct {
     /// When set, `startCaptured` stops waiting before `yield_time_ms` and
     /// returns the command running (`steerYieldDue`). It never stops it.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// When true, skip the steering-yield grace window (`yield_grace_ms = 0`)
+    /// while still returning via the steering-yield path.
+    steer_yield_immediate: bool = false,
     /// Where the agent that starts the command runs (`child_env`). Copied
     /// before `startCaptured` returns.
     identity: child_env.Identity = .{},
@@ -1247,7 +1250,7 @@ pub const Runtime = struct {
         entry.start_gate.set(io_mod.getIo());
 
         const started_ms = io_mod.awakeMilliTimestamp();
-        const yield_grace_ms = if (input.tool_yield_flag != null) steerYieldGraceMs() else 0;
+        const yield_grace_ms: i64 = if (input.tool_yield_flag != null and !input.steer_yield_immediate) steerYieldGraceMs() else 0;
         const poll_ms = capturedWaitPollMs();
         const zio = io_mod.getIo();
         // The wait ends at its yield, when the command ends, or at a steering
@@ -1608,7 +1611,7 @@ pub const Runtime = struct {
     ) !PreparedSnapshot {
         // `waitOrYield` without steering, for callers no steering reaches,
         // such as tests.
-        return self.waitOrYield(alloc, execution_id, wait_ceiling_ms, cancel_flag, null);
+        return self.waitOrYield(alloc, execution_id, wait_ceiling_ms, cancel_flag, null, false);
     }
 
     /// `wait`, which also returns the command running once `tool_yield_flag`
@@ -1620,6 +1623,7 @@ pub const Runtime = struct {
         wait_ceiling_ms: u32,
         cancel_flag: ?*std.atomic.Value(bool),
         tool_yield_flag: ?*const std.atomic.Value(bool),
+        steer_yield_immediate: bool,
     ) !PreparedSnapshot {
         if (wait_ceiling_ms > contract.max_wait_ceiling_ms) {
             return error.InvalidWaitCeiling;
@@ -1643,7 +1647,7 @@ pub const Runtime = struct {
         // yield, never early for quiet (`quiet_notice.poll`).
         const limit_ms = quietLimitMs();
         const wait_started_ms = io_mod.awakeMilliTimestamp();
-        const yield_grace_ms = if (tool_yield_flag != null) steerYieldGraceMs() else 0;
+        const yield_grace_ms: i64 = if (tool_yield_flag != null and !steer_yield_immediate) steerYieldGraceMs() else 0;
         var quiet_wait = quiet_notice.beginWait(wait_started_ms, entry.last_output_ms, wait_ceiling_ms, limit_ms);
         entry.maybeRefreshBaselineAtWaitStartLocked(quiet_wait.armed, wait_ceiling_ms, limit_ms);
         entry.mutex.unlock(zio);
@@ -3238,7 +3242,7 @@ test "steering yield returns a captured command running and keeps it running" {
     // as many polls, and the command still runs.
     const wait_timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     const wait_started_ms = io_mod.awakeMilliTimestamp();
-    var followed = try runtime.waitOrYield(alloc, input.execution_id, state_wait_ms, null, &yield_flag);
+    var followed = try runtime.waitOrYield(alloc, input.execution_id, state_wait_ms, null, &yield_flag, false);
     defer followed.deinit(alloc);
     try std.testing.expect(try Trace.has(alloc, trace_path, "wait yielded for steering execution=managed-steer-yield "));
     try std.testing.expect(io_mod.awakeMilliTimestamp() - wait_started_ms >= steerYieldGraceMs());
@@ -3613,7 +3617,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer wait_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.Cancelled,
-            runtime.waitOrYield(alloc, wait_execution_id, state_wait_ms, &wait_cancel, null),
+            runtime.waitOrYield(alloc, wait_execution_id, state_wait_ms, &wait_cancel, null, false),
         );
     }
     try std.testing.expect(!wait_timed_out.load(.seq_cst));
@@ -3647,7 +3651,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer preempt_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.WaitPreempted,
-            runtime.waitOrYield(alloc, preempt_execution_id, state_wait_ms, null, null),
+            runtime.waitOrYield(alloc, preempt_execution_id, state_wait_ms, null, null, false),
         );
     }
     try std.testing.expect(!preempt_timed_out.load(.seq_cst));
@@ -5319,7 +5323,7 @@ test "captured waits, stop settle, and quiet durations ignore wall clock jumps" 
     JumpClock.watched.store(@intFromPtr(&entry.worker_done), .seq_cst);
     JumpClock.jump_delta_ms.store(1_000_000, .seq_cst);
 
-    var waited = try runtime.waitOrYield(alloc, gated_execution_id, 50, null, null);
+    var waited = try runtime.waitOrYield(alloc, gated_execution_id, 50, null, null, false);
     defer {
         // Cleanup-only retry; the happy path commits below before `stop_with_ceiling`.
         runtime.commitDelivery(waited.snapshot.execution_id, waited.reservation_id) catch {};

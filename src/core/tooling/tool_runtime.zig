@@ -251,6 +251,7 @@ pub const Context = struct {
     command_replay_capture: ?*command_replay_store.Capture = null,
     command_replay_unavailable: bool = false,
     has_trailing_ready_call: bool = false,
+    steer_yield_immediate: bool = false,
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
@@ -556,6 +557,7 @@ pub fn executeToolCallAuthorized(
     execution_ctx.command_replay_capture = request.command_replay_capture;
     execution_ctx.command_replay_unavailable = request.command_replay_unavailable;
     execution_ctx.has_trailing_ready_call = request.has_trailing_ready_call;
+    execution_ctx.steer_yield_immediate = request.steer_yield_immediate;
 
     const started_at_ms = io_mod.milliTimestamp();
     // The trace lists the call while it runs; its tool record comes when it
@@ -2608,6 +2610,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .cancel_flag = runtimeCancelFlag(ctx),
         .tool_yield_flag = &ctx.worker.tool_yield_requested,
         .has_trailing_ready_call = ctx.has_trailing_ready_call,
+        .steer_yield_immediate = ctx.steer_yield_immediate,
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,

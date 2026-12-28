@@ -215,6 +215,9 @@ pub const ToolExecutionRequest = struct {
     /// True when a later ready call in the same assistant batch is still slated
     /// to execute, letting `shell` skip its solo-run yield floor.
     has_trailing_ready_call: bool = false,
+    /// True when an earlier call in the same step already yielded for steering,
+    /// so subsequent `shell` calls yield without waiting out the grace window.
+    steer_yield_immediate: bool = false,
 };
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;

@@ -272,8 +272,26 @@ pub fn isLiveAuthorityNotExecuted(execution: *const ToolExecutionResult) bool {
         std.mem.eql(u8, execution.model_output, types.deferred_tool_result_output);
 }
 
+pub noinline fn recordToolActivity(
+    hooks: *const AgentRuntimeDeps,
+    call: ToolCall,
+    phase: runtime_deps.ToolActivityPhase,
+    step_ctx: TraceContext,
+) void {
+    const recorder = hooks.tool_activity_recorder orelse return;
+    recorder.record(call.id, call.name, phase) catch |err| {
+        debug_trace.eventf("subagent", "tool_activity_projection_lag", step_ctx, "call_id={s} tool_name={s} phase={s} outcome={s}", .{ call.id, call.name, @tagName(phase), @errorName(err) });
+    };
+}
+
+const ParallelAssemblyResult = struct {
+    cancelled_call: ?ToolCall = null,
+    any_yielded_for_steering: bool = false,
+};
+
 pub fn assembleParallelToolResults(
     arena: Allocator,
+    presentation_alloc: Allocator,
     hooks: *const AgentRuntimeDeps,
     config: runtime_config.Config,
     max_tool_result_bytes: usize,
@@ -285,24 +303,78 @@ pub fn assembleParallelToolResults(
     parallel_calls: []const ToolCall,
     precomputed_results: []const ?ToolExecutionResult,
     precomputed_prepared: []const ?result_store.PreparedResult,
-    parallel_attempts: []const runtime_parallel_execution.ParallelToolAttempt,
+    parallel_attempts: []runtime_parallel_execution.ParallelToolAttempt,
     parallel_status_started: []const bool,
     parallel_status_terminalized: []const bool,
     precomputed_skip_escalation: []const bool,
+    display_targets: []const ?[]const u8,
+    shell_failure_retry: ?*runtime_tool_admission.ShellExecutionFailureRetryState,
     turn_id: u64,
     advertised_dynamic_tool_names: []const []const u8,
     step_ctx: TraceContext,
-) !?ToolCall {
+) !ParallelAssemblyResult {
     var parallel_result_index: usize = 0;
-    var cancelled_call: ?ToolCall = null;
+    var outcome: ParallelAssemblyResult = .{};
     for (parallel_calls, precomputed_results, 0..) |original_call, precomputed, original_index| {
+        const display_target: ?[]const u8 = if (original_index < display_targets.len) display_targets[original_index] else null;
+        const is_command = runtime_tool_presentation.activityKindForCall(hooks.tool_registry, original_call) == .command;
+        const lifecycle_id: types.ToolLifecycleId = .{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = original_call.id };
+        var pending_commit: @FieldType(ToolExecutionResult, "result_commit") = null;
+        defer if (pending_commit) |commit| commit.cancel();
         const execution = precomputed orelse blk: {
-            const attempt = parallel_attempts[parallel_result_index];
+            const attempt = &parallel_attempts[parallel_result_index];
             parallel_result_index += 1;
-            switch (attempt) {
-                .completed => |result| break :blk result.execution,
+            switch (attempt.*) {
+                .completed => |*result| {
+                    if (result.execution.yielded_for_steering) outcome.any_yielded_for_steering = true;
+                    pending_commit = result.execution.result_commit;
+                    result.execution.result_commit = null;
+                    var moved = result.execution;
+                    // Clear before handing off to `processCommittedFileResult` or `push_diff_block`
+                    // so `ParallelRunResult.deinit` cannot double-free `diff_entry`.
+                    result.execution.diff_entry = null;
+                    moved.result_commit = null;
+                    if (moved.committed_file_handoff != null) {
+                        runtime_parallel_execution.reportInnerToolUsage(hooks, original_call.name, moved);
+                        recordToolActivity(hooks, original_call, if (moved.status == .success) .succeeded else .failed, step_ctx);
+                        try processCommittedFileResult(
+                            hooks,
+                            presentation_alloc,
+                            arena,
+                            config,
+                            max_tool_result_bytes,
+                            within_turn_suffix,
+                            completed_tool_names,
+                            batch,
+                            original_call,
+                            original_call,
+                            moved,
+                            null,
+                            parallel_status_started[original_index],
+                            display_target,
+                            runtime_parallel_execution.isBuiltinFileMutationCall(hooks.tool_registry, original_call),
+                            turn_id,
+                            advertised_dynamic_tool_names,
+                            step_ctx,
+                        );
+                        if (pending_commit) |commit| {
+                            pending_commit = null;
+                            try commit.commit();
+                        }
+                        continue;
+                    }
+                    if (moved.tool_result_memory_prepared or moved.deferred_tool_completion != null) {
+                        if (moved.diff_entry) |payload| diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
+                        return error.InvalidPreparedToolExecutionResult;
+                    }
+                    if (moved.diff_entry) |payload| {
+                        moved.diff_entry = null;
+                        try hooks.push_diff_block(hooks.ctx, payload);
+                    }
+                    break :blk moved;
+                },
                 .cancelled => {
-                    if (cancelled_call == null) cancelled_call = original_call;
+                    if (outcome.cancelled_call == null) outcome.cancelled_call = original_call;
                     _ = try provisional_statuses.finishDeniedCall(
                         hooks,
                         provisional_alloc,
@@ -310,10 +382,11 @@ pub fn assembleParallelToolResults(
                         turn_id,
                         original_call,
                         parallel_status_started[original_index],
-                        null,
+                        display_target,
                         "Cancelled",
                         advertised_dynamic_tool_names,
                     );
+                    if (is_command) try hooks.push_command_output_complete(hooks.ctx, lifecycle_id);
                     continue;
                 },
             }
@@ -324,6 +397,7 @@ pub fn assembleParallelToolResults(
             try prepareParallelResult(arena, config, max_tool_result_bytes, original_call, execution);
         const safe_tool_output = prepared.model_output;
         if (precomputed == null) {
+            if (shell_failure_retry) |retry| try retry.observe(arena, original_call, execution);
             runtime_parallel_execution.reportInnerToolUsage(hooks, original_call.name, execution);
             _ = try provisional_statuses.finishExecutedCall(
                 hooks,
@@ -332,34 +406,16 @@ pub fn assembleParallelToolResults(
                 turn_id,
                 original_call,
                 parallel_status_started[original_index],
-                null,
+                display_target,
                 execution,
                 safe_tool_output,
                 prepared.memory,
                 null,
                 advertised_dynamic_tool_names,
             );
+            if (is_command) try hooks.push_command_output_complete(hooks.ctx, lifecycle_id);
             debug_trace.eventf("tool", "after_tool_execution", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ original_call.id, original_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
-            if (hooks.tool_activity_recorder) |recorder| {
-                const phase: runtime_deps.ToolActivityPhase = if (execution.status == .success)
-                    .succeeded
-                else
-                    .failed;
-                recorder.record(original_call.id, original_call.name, phase) catch |err| {
-                    debug_trace.eventf(
-                        "subagent",
-                        "tool_activity_projection_lag",
-                        step_ctx,
-                        "call_id={s} tool_name={s} phase={s} outcome={s}",
-                        .{
-                            original_call.id,
-                            original_call.name,
-                            @tagName(phase),
-                            @errorName(err),
-                        },
-                    );
-                };
-            }
+            recordToolActivity(hooks, original_call, if (execution.status == .success) .succeeded else .failed, step_ctx);
         } else if (original_call.argument_integrity != .valid) {
             _ = try provisional_statuses.finishExecutedCall(
                 hooks,
@@ -422,47 +478,52 @@ pub fn assembleParallelToolResults(
         }
         debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ original_call.id, original_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
         // Subsumes `isLiveAuthorityNotExecuted` (also `.failure_kind == .denied`).
-        const is_denied = precomputed != null and execution.failure_kind == .denied;
-        try appendToolResultContent(
-            arena,
-            within_turn_suffix,
-            completed_tool_names,
-            batch,
-            original_call,
-            safe_tool_output,
-            prepared.memory,
-            if (is_denied) .{
-                .increment_total = false,
-                .increment_error = false,
-                .status = .failure,
-            } else .{
-                .increment_error = execution.status == .failure or tool_result_errors.isToolOutputError(safe_tool_output),
-                .record_completion = execution.status == .success,
-                .post_hook = precomputed == null,
-                .status = runtime_execution_memory.persistedStatusForCurrentFxLocalResult(
-                    execution.status,
-                    safe_tool_output,
-                ),
-                .escalate = precomputed == null or !precomputed_skip_escalation[original_index],
-            },
-        );
+        if (precomputed == null) {
+            try appendOrdinaryExecutedResult(hooks.tool_registry, arena, within_turn_suffix, completed_tool_names, batch, original_call, safe_tool_output, prepared.memory, execution);
+        } else {
+            const is_denied = execution.failure_kind == .denied;
+            try appendToolResultContent(
+                arena,
+                within_turn_suffix,
+                completed_tool_names,
+                batch,
+                original_call,
+                safe_tool_output,
+                prepared.memory,
+                if (is_denied) .{
+                    .increment_total = false,
+                    .increment_error = false,
+                    .status = .failure,
+                } else .{
+                    .increment_error = execution.status == .failure or tool_result_errors.isToolOutputError(safe_tool_output),
+                    .record_completion = execution.status == .success,
+                    .post_hook = false,
+                    .status = runtime_execution_memory.persistedStatusForCurrentFxLocalResult(execution.status, safe_tool_output),
+                    .escalate = !precomputed_skip_escalation[original_index],
+                },
+            );
+        }
+        if (pending_commit) |commit| {
+            pending_commit = null;
+            try commit.commit();
+        }
     }
-    return cancelled_call;
+    return outcome;
 }
 
-pub fn processCommittedFileResult(
+pub noinline fn processCommittedFileResult(
     hooks: *const AgentRuntimeDeps,
     presentation_allocator: Allocator,
     history_allocator: Allocator,
+    config: runtime_config.Config,
+    max_tool_result_bytes: usize,
     within_turn_suffix: *std.ArrayList(ChatMessage),
     completed_tool_names: *std.ArrayList([]u8),
     batch: *StepBatchState,
     tool_call: ToolCall,
     execution_call: ToolCall,
     execution: ToolExecutionResult,
-    model_output: []const u8,
-    result_memory: types.ToolResultMemory,
-    committed_file_tool_name: []u8,
+    reserved_tool_name: ?[]u8,
     status_started: bool,
     display_target: ?[]const u8,
     is_file_mutation: bool,
@@ -470,9 +531,19 @@ pub fn processCommittedFileResult(
     advertised_dynamic_tool_names: []const []const u8,
     step_ctx: TraceContext,
 ) !void {
+    defer if (execution.diff_entry) |payload| diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
     if (!is_file_mutation) {
         return error.InvalidCommittedFileExecutionResult;
     }
+    const committed_file_tool_name = reserved_tool_name orelse
+        try reserveCommittedFileBookkeeping(history_allocator, within_turn_suffix, completed_tool_names, tool_call.name);
+    var prepared = try runtime_execution_memory.prepareToolModelOutput(history_allocator, config, max_tool_result_bytes, tool_call, execution.model_output);
+    runtime_execution_memory.applyToolResultMemory(&prepared.memory, execution.tool_result_memory);
+    const model_output = prepared.model_output;
+    const result_memory = if (reserved_tool_name == null)
+        try types.dupeToolResultMemory(history_allocator, prepared.memory)
+    else
+        prepared.memory;
     const handoff = execution.committed_file_handoff orelse unreachable;
     const committed_contract_degraded =
         execution.status != .success or
@@ -496,9 +567,6 @@ pub fn processCommittedFileResult(
                 if (execution.finish_turn) "true" else "false",
             },
         );
-        if (execution.diff_entry) |payload| {
-            diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
-        }
     }
 
     var prepared_memory = result_memory;

@@ -69,6 +69,8 @@
   { "file": "tui-mcp-deny-rules.test.ts", "weight": 6 },
   { "file": "tui-native-clear-recovery.test.ts", "weight": 38 },
   { "file": "tui-network-recovery-rsi.test.ts", "weight": 46 },
+  { "file": "tui-parallel-tools-step1-fuzz.test.ts", "weight": 60 },
+  { "file": "tui-parallel-tools-step1.test.ts", "weight": 90 },
   { "file": "tui-permissions.test.ts", "weight": 106 },
   { "file": "tui-permissions-panel.test.ts", "weight": 31 },
   { "file": "tui-performance.test.ts", "weight": 7 },

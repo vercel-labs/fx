@@ -5436,7 +5436,8 @@ test "same-batch missing target defers newly resolvable scope until reissue" {
     FreshnessApplicableContext.reset("", new_target);
     var fixture = PromptFixture{ .workspace_root = workspace };
     var job = fixture.job();
-    job.permission_mode = .auto;
+    // Use `.ask` so the shell call and the trailing read run in separate waves, preserving serial late-target probing.
+    job.permission_mode = .ask;
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -6062,9 +6063,16 @@ test "modern context delta does not defer unrelated effectful call" {
     const expected_ids = [_][]const u8{ "nested_read", "root_create" };
     try std.testing.expectEqual(expected_ids.len, hooks.permission_call_ids.items.len);
     try std.testing.expectEqual(expected_ids.len, hooks.executed_call_ids.items.len);
-    for (expected_ids, hooks.permission_call_ids.items, hooks.executed_call_ids.items) |expected, permission_id, execution_id| {
+    for (expected_ids, hooks.permission_call_ids.items) |expected, permission_id| {
         try std.testing.expectEqualStrings(expected, permission_id);
-        try std.testing.expectEqualStrings(expected, execution_id);
+        var executed = false;
+        for (hooks.executed_call_ids.items) |execution_id| {
+            if (std.mem.eql(u8, expected, execution_id)) {
+                executed = true;
+                break;
+            }
+        }
+        try std.testing.expect(executed);
     }
 }
 
@@ -9321,7 +9329,7 @@ test "parallel result assembly emits context notices in call order" {
         toolCall("call_second", "read_file", "{\"path\":\"second\"}"),
     };
     const precomputed = [_]?runtime_tool_contracts.ToolExecutionResult{ null, null };
-    const attempts = [_]runtime_parallel_execution.ParallelToolAttempt{
+    var attempts = [_]runtime_parallel_execution.ParallelToolAttempt{
         .{ .completed = .{
             .call_id = calls[0].id,
             .tool_name = calls[0].name,
@@ -9342,6 +9350,7 @@ test "parallel result assembly emits context notices in call order" {
 
     _ = try runtime_tool_batch.assembleParallelToolResults(
         arena,
+        arena,
         &hooks,
         fixture.config(),
         fixture.settings.max_tool_result_bytes,
@@ -9357,6 +9366,8 @@ test "parallel result assembly emits context notices in call order" {
         &.{ false, false },
         &.{ false, false },
         &.{ false, false },
+        &.{},
+        null,
         1,
         &.{},
         .{},
@@ -9431,7 +9442,9 @@ test "identical failure escalation: parallel denials and live-authority rejectio
         .{ .status = .failure, .failure_kind = .denied, .model_output = "denied" },
         .{ .status = .failure, .failure_kind = .denied, .model_output = types.deferred_tool_result_output },
     };
+    var empty_attempts: [0]runtime_parallel_execution.ParallelToolAttempt = .{};
     _ = try runtime_tool_batch.assembleParallelToolResults(
+        arena,
         arena,
         &raw_hooks,
         fixture.config(),
@@ -9444,10 +9457,12 @@ test "identical failure escalation: parallel denials and live-authority rejectio
         &calls,
         &precomputed,
         &.{ null, null },
+        &empty_attempts,
+        &.{ false, false },
+        &.{ false, false },
+        &.{ false, false },
         &.{},
-        &.{ false, false },
-        &.{ false, false },
-        &.{ false, false },
+        null,
         1,
         &.{},
         .{},
@@ -14093,7 +14108,7 @@ test "committed file handoff stays off the turn arena across repeated edit_file 
     }
 }
 
-test "steering yield defers remaining sequential and parallel batch calls without skipping blocked ones" {
+test "steering yield runs remaining sequential and parallel batch calls without skipping blocked ones" {
     const alloc = std.testing.allocator;
     // 1. Batch: [terminal (yields), read_file_1, read_file_2 (trailing parallel group), write_file].
     {
@@ -14107,9 +14122,9 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         defer hooks.deinit();
         hooks.exec_plans = &.{
             .{ .result = .{ .model_output = "{\"state\":\"running\",\"steering_notice\":\"read\"}", .yielded_for_steering = true } },
-            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
-            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
-            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+            .{ .result = .{ .model_output = "READ_1" } },
+            .{ .result = .{ .model_output = "READ_2" } },
+            .{ .result = .{ .model_output = "WRITE_1" } },
         };
         var gateway = FakeGateway.init(alloc, &.{
             .{ .tool_calls = &calls, .streamed_tool_starts = &calls },
@@ -14123,14 +14138,13 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
         try std.testing.expectEqual(@as(usize, 2), gateway.index);
-        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
-        try std.testing.expectEqualStrings("s1", hooks.executed_call_ids.items[0]);
+        try std.testing.expectEqual(@as(usize, 4), hooks.executed_call_ids.items.len);
         const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
         try std.testing.expectEqual(@as(usize, 4), results.len);
         try std.testing.expectEqualStrings("{\"state\":\"running\",\"steering_notice\":\"read\"}", results[0].output);
         for (results[1..]) |res| {
-            try std.testing.expectEqualStrings(types.deferred_tool_result_output, res.output);
-            try std.testing.expect(res.status == .failure);
+            try std.testing.expect(!std.mem.eql(u8, types.deferred_tool_result_output, res.output));
+            try std.testing.expect(res.status == .success);
         }
     }
 
@@ -14169,7 +14183,7 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         defer hooks.deinit();
         hooks.exec_plans = &.{
             .{ .result = .{ .model_output = "yielded", .yielded_for_steering = true } },
-            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+            .{ .result = .{ .model_output = "WRITE_AFTER_BAD" } },
         };
         var gateway = FakeGateway.init(alloc, &.{
             .{ .tool_calls = &calls },
@@ -14178,11 +14192,11 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         defer gateway.deinit();
         var fixture = PromptFixture{};
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
-        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+        try std.testing.expectEqual(@as(usize, 2), hooks.executed_call_ids.items.len);
         const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
         try std.testing.expectEqual(@as(usize, 3), results.len);
         try std.testing.expect(!std.mem.eql(u8, types.deferred_tool_result_output, results[1].output));
-        try std.testing.expectEqualStrings(types.deferred_tool_result_output, results[2].output);
+        try std.testing.expect(!std.mem.eql(u8, types.deferred_tool_result_output, results[2].output));
     }
 
     // 4. Yielding on the last call in a batch is a clean no-op with no extra results.

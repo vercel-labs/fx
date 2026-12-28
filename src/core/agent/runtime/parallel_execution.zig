@@ -5,6 +5,9 @@ const build_options = @import("build_options");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const types = @import("../../shared/types.zig");
+const diff = @import("../../output/diff.zig");
+const command_admission = @import("../../permissions/command_admission.zig");
+const tool_args = @import("../../tooling/tool_args.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_projection = @import("../../tooling/tool_projection.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -82,29 +85,6 @@ fn appendUniqueNames(
     return true;
 }
 
-/// Leading subagent calls that may run together. Calls to one subagent run
-/// in the order written, so the group ends before a call to a subagent
-/// already in it, and a call whose subagent can't be read runs alone
-/// (`tests/tla/subagent/StopMessage.tla` StopRunsFirst). `alloc` holds the
-/// names only while the group is formed.
-fn parallelSubagentPrefixLen(alloc: Allocator, registry: tool_dispatch.Registry, calls: []const ToolCall) usize {
-    if (comptime !builtin_tools_built) return 0;
-    var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    var named: std.ArrayList([]const u8) = .empty;
-    var len: usize = 0;
-    while (len < calls.len and isSubagentCall(registry, calls[len])) : (len += 1) {
-        switch (subagentTarget(arena, calls[len])) {
-            .none => {},
-            .unknown => return if (len == 0) 1 else len,
-            .named => |name| if (!appendUniqueNames(arena, &named, &.{name})) return if (len == 0) 1 else len,
-            .many => |names| if (!appendUniqueNames(arena, &named, names)) return if (len == 0) 1 else len,
-        }
-    }
-    return len;
-}
-
 /// Host tool calls that may run together, up to the first writer. A build
 /// without threads runs them one at a time.
 fn isConcurrentHostCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
@@ -114,18 +94,49 @@ fn isConcurrentHostCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
     return tool.executor_kind == .host and tool.host_concurrent;
 }
 
-/// Each running host call holds one of the host's pending requests, which
-/// journal barriers and permission prompts share, so a group stays well
-/// below that limit. Later calls form the next group.
-const max_parallel_host_calls = 16;
-
-fn parallelHostPrefixLen(registry: tool_dispatch.Registry, calls: []const ToolCall) usize {
-    var len: usize = 0;
-    while (len < calls.len and len < max_parallel_host_calls and isConcurrentHostCall(registry, calls[len])) : (len += 1) {}
-    return len;
+fn isShellCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
+    if (comptime !builtin_tools_built) return false;
+    if (call.provider_result != null) return false;
+    const tool = registry.lookup(call.name) orelse return false;
+    return tool.executor_kind == .terminal and std.mem.eql(u8, tool.name, "shell");
 }
 
-const GroupKind = enum { none, read_only, subagent, host };
+pub fn isBuiltinFileMutationCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
+    if (comptime !builtin_tools_built) return false;
+    if (call.provider_result != null) return false;
+    const tool = registry.lookup(call.name) orelse return false;
+    return tool.executor_kind == .write_file or tool.executor_kind == .edit_file;
+}
+
+const ShellTarget = union(enum) { none, session: []const u8, unknown };
+
+fn shellTarget(arena: Allocator, call: ToolCall) ShellTarget {
+    if (comptime !builtin_tools_built) return .unknown;
+    // Calls with invalid argument integrity are settled as blocked before execution.
+    if (call.argument_integrity != .valid) return .none;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{}) catch return .unknown;
+    if (parsed != .object) return .unknown;
+    const obj = (tool_args.unwrapRequest(arena, parsed.object) catch return .unknown) orelse parsed.object;
+    const action = switch (obj.get("action") orelse return .unknown) {
+        .string => |s| s,
+        else => return .unknown,
+    };
+    if (std.mem.eql(u8, action, "run")) return .none;
+    if (std.mem.eql(u8, action, "interact") or std.mem.eql(u8, action, "stop")) {
+        return switch (obj.get("session_id") orelse return .unknown) {
+            .string => |s| if (s.len > 0) .{ .session = s } else .unknown,
+            else => .unknown,
+        };
+    }
+    return .unknown;
+}
+
+/// Maximum number of calls executed concurrently in a single fork-join wave.
+/// Later calls form the next wave.
+pub const max_parallel_calls = 16;
+const max_parallel_host_calls = max_parallel_calls;
+
+const GroupKind = enum { none, read_only, subagent, host, mixed };
 
 pub const LeadingGroup = struct {
     kind: GroupKind = .none,
@@ -137,19 +148,56 @@ pub fn leadingParallelGroup(
     registry: tool_dispatch.Registry,
     calls: []const ToolCall,
 ) LeadingGroup {
-    const read_only_len = parallelReadOnlyPrefixLen(registry, calls);
-    if (read_only_len > 0) return .{ .kind = .read_only, .len = read_only_len };
-    const subagent_len = parallelSubagentPrefixLen(alloc, registry, calls);
-    if (subagent_len > 0) return .{ .kind = .subagent, .len = subagent_len };
-    const host_len = parallelHostPrefixLen(registry, calls);
-    if (host_len > 0) return .{ .kind = .host, .len = host_len };
-    return .{};
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var named: std.ArrayList([]const u8) = .empty;
+    var sessions: [max_parallel_calls][]const u8 = undefined;
+    var session_count: usize = 0;
+    var group_kind: GroupKind = .none;
+    var len: usize = 0;
+    while (len < calls.len and len < max_parallel_calls) : (len += 1) {
+        const call = calls[len];
+        var item_kind: GroupKind = undefined;
+        var conflicts = false;
+        if (isReadOnlyCall(registry, call)) {
+            item_kind = .read_only;
+        } else if (isSubagentCall(registry, call)) {
+            item_kind = .subagent;
+            conflicts = switch (subagentTarget(arena, call)) {
+                .none => false,
+                .unknown => true,
+                .named => |name| !appendUniqueNames(arena, &named, &.{name}),
+                .many => |names| !appendUniqueNames(arena, &named, names),
+            };
+        } else if (isShellCall(registry, call)) {
+            item_kind = .mixed;
+            switch (shellTarget(arena, call)) {
+                .none => {},
+                .unknown => conflicts = true,
+                .session => |sid| if (tool_projection.containsName(sessions[0..session_count], sid) or session_count >= sessions.len) {
+                    conflicts = true;
+                } else {
+                    sessions[session_count] = sid;
+                    session_count += 1;
+                },
+            }
+        } else if (isBuiltinFileMutationCall(registry, call)) {
+            item_kind = .mixed;
+        } else if (isConcurrentHostCall(registry, call)) {
+            item_kind = .host;
+        } else break;
+        if (conflicts) return if (len == 0) .{ .kind = item_kind, .len = 1 } else .{ .kind = group_kind, .len = len };
+        group_kind = if (len == 0) item_kind else if (group_kind == item_kind) group_kind else .mixed;
+    }
+    return if (len == 0) .{} else .{ .kind = group_kind, .len = len };
 }
 
 const ParallelToolResult = struct {
     call_id: []const u8,
     tool_name: []const u8,
     execution: ToolExecutionResult,
+    owned_arena: ?std.heap.ArenaAllocator = null,
 };
 
 pub const ParallelToolAttempt = union(enum) {
@@ -162,7 +210,7 @@ pub const ParallelRunResult = struct {
     first_cancelled_index: ?usize = null,
 
     pub fn deinit(self: *ParallelRunResult, alloc: Allocator) void {
-        for (self.attempts) |attempt| freeParallelToolAttempt(alloc, attempt);
+        for (self.attempts) |*attempt| freeParallelToolAttempt(alloc, attempt);
         alloc.free(self.attempts);
         self.* = undefined;
     }
@@ -171,10 +219,13 @@ pub const ParallelRunResult = struct {
 /// Per-call admission snapshot forwarded to `executeToolCall`. Slices are
 /// borrowed from the owning turn arena until the parallel batch joins.
 pub const AdmittedParallelCall = struct {
+    authority: command_admission.ToolExecutionAuthority = .ordinary,
     live_authority: ?LiveToolAuthority = null,
     permission_mode: ?types.PermissionMode = null,
     session_grants: []const PermissionGrant = &.{},
     classification_complete: bool = false,
+    has_trailing_ready_call: bool = false,
+    steer_yield_immediate: bool = false,
 };
 
 pub const ParallelHookExecContext = struct {
@@ -225,7 +276,7 @@ const ParallelCompletionState = struct {
 };
 
 const ParallelWorkerSlot = struct {
-    arena_state: std.heap.ArenaAllocator,
+    arena_state: ?std.heap.ArenaAllocator,
     thread: ?std.Thread = null,
     result: ?ToolExecutionResult = null,
     err: ?anyerror = null,
@@ -242,7 +293,7 @@ pub fn runSequentialCalls(
     const attempts = try alloc.alloc(ParallelToolAttempt, calls.len);
     var initialized: usize = 0;
     errdefer {
-        for (attempts[0..initialized]) |attempt| freeParallelToolAttempt(alloc, attempt);
+        for (attempts[0..initialized]) |*attempt| freeParallelToolAttempt(alloc, attempt);
         alloc.free(attempts);
     }
 
@@ -254,10 +305,10 @@ pub fn runSequentialCalls(
             if (first_cancelled_index == null) first_cancelled_index = index;
             break :cancelled .cancelled;
         } else completed: {
-            // Freed only after the result below copies it.
-            var failure_output: ?[]const u8 = null;
-            defer if (failure_output) |output| alloc.free(output);
-            var execution = options.execute(options.exec_ctx, alloc, call, index) catch |err| blk: {
+            var slot_arena: ?std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(alloc);
+            defer if (slot_arena) |*a| a.deinit();
+            const call_alloc = slot_arena.?.allocator();
+            var execution = options.execute(options.exec_ctx, call_alloc, call, index) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;
                 // A call the turn's cancel ended is cancelled, as in
@@ -267,21 +318,25 @@ pub fn runSequentialCalls(
                     first_cancelled_index = index;
                     break :completed .cancelled;
                 }
-                const output = options.format_error(options.format_ctx, alloc, call.name, err) catch
-                    try fmt_rt.allocPrint(alloc, "Tool execution failed: {s}", .{@errorName(err)});
-                failure_output = output;
+                const output = options.format_error(options.format_ctx, call_alloc, call.name, err) catch
+                    try fmt_rt.allocPrint(call_alloc, "Tool execution failed: {s}", .{@errorName(err)});
                 break :blk ToolExecutionResult{
                     .status = .failure,
                     .model_output = output,
                 };
             };
-            defer releaseMoveOwned(&execution, alloc);
+            defer releaseMoveOwned(&execution, call_alloc);
             if (execution.cancelled and try turnCancelled(options)) {
                 first_cancelled_index = index;
                 break :completed .cancelled;
             }
+            if (execution.committed_file_handoff != null and !hasUnsupportedPayload(execution)) {
+                break :completed .{
+                    .completed = try moveParallelToolResult(alloc, call, &execution, &slot_arena),
+                };
+            }
             break :completed .{
-                .completed = try duplicateParallelToolResult(alloc, alloc, call, &execution),
+                .completed = try duplicateParallelToolResult(alloc, call_alloc, call, &execution),
             };
         };
         attempts[index] = attempt;
@@ -305,8 +360,10 @@ pub fn runParallelCalls(
     defer {
         for (slots) |*slot| {
             if (slot.thread) |thread| thread.join();
-            if (slot.result) |*result| releaseMoveOwned(result, slot.arena_state.allocator());
-            slot.arena_state.deinit();
+            if (slot.arena_state) |*slot_arena| {
+                if (slot.result) |*result| releaseMoveOwned(result, slot_arena.allocator());
+                slot_arena.deinit();
+            }
         }
     }
 
@@ -315,7 +372,7 @@ pub fn runParallelCalls(
     @memset(initialized, false);
     const attempts = try alloc.alloc(ParallelToolAttempt, calls.len);
     errdefer {
-        for (attempts, initialized) |attempt, is_initialized| {
+        for (attempts, initialized) |*attempt, is_initialized| {
             if (is_initialized) freeParallelToolAttempt(alloc, attempt);
         }
         alloc.free(attempts);
@@ -381,7 +438,7 @@ fn parallelWorkerMain(
         slot.owner_cancelled_at_error = true;
         return;
     }
-    const worker_alloc = slot.arena_state.allocator();
+    const worker_alloc = slot.arena_state.?.allocator();
     const result = options.execute(options.exec_ctx, worker_alloc, call, index) catch |err| {
         slot.err = err;
         slot.owner_cancelled_at_error =
@@ -439,11 +496,14 @@ fn materializeParallelAttempt(
             .execution = .{ .status = .failure, .model_output = output },
         } };
     }
-    const source_alloc = slot.arena_state.allocator();
+    const source_alloc = slot.arena_state.?.allocator();
     const execution = &slot.result.?;
     if (execution.cancelled and slot.owner_cancelled_at_error) {
         releaseMoveOwned(execution, source_alloc);
         return .cancelled;
+    }
+    if (execution.committed_file_handoff != null and !hasUnsupportedPayload(execution.*)) {
+        return .{ .completed = try moveParallelToolResult(alloc, call, execution, &slot.arena_state) };
     }
     return .{ .completed = try duplicateParallelToolResult(alloc, source_alloc, call, execution) };
 }
@@ -490,19 +550,20 @@ fn assertExhaustiveFieldGroups(comptime T: type, comptime groups: []const []cons
 }
 
 comptime {
-    // ToolExecutionRequest (31 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
+    // ToolExecutionRequest (32 fields): shared, per_call, worker_alloc, omitted_by_contract.
     assertExhaustiveFieldGroups(ToolExecutionRequest, &.{
         &.{ "skill_locations", "credential", "root_user_intent_context", "root_user_evidence_complete", "authorized_image_catalog", "current_turn_messages", "advertised_dynamic_tool_names", "agent_settings", "toolbox_behind", "toolbox_mcp_servers", "presentation_group_id", "trace_turn_id", "trace_step_id" },
-        &.{ "call", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id" },
-        &.{ "call_allocator", "result_allocator" },
-        &.{ "observer", "handoff_allocator", "authority", "root_user_messages", "expected_mcp_runtime_generation", "expected_mcp_binding", "command_timeout_started_ms", "command_replay_capture", "command_replay_unavailable", "has_trailing_ready_call" },
+        &.{ "call", "authority", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id", "has_trailing_ready_call", "steer_yield_immediate" },
+        &.{ "call_allocator", "result_allocator", "handoff_allocator" },
+        &.{ "observer", "root_user_messages", "expected_mcp_runtime_generation", "expected_mcp_binding", "command_timeout_started_ms", "command_replay_capture", "command_replay_unavailable" },
     });
-    // ToolExecutionResult (26 fields): copy_value, dupe_owned, reject, reject_and_release.
+    // ToolExecutionResult (26 fields): copy_value, dupe_owned, move_owned, reject, reject_and_release.
     assertExhaustiveFieldGroups(ToolExecutionResult, &.{
-        &.{ "model_content_kind", "status", "cancelled", "failure_kind", "web_search_completion", "web_fetch_completion", "inner_usage" },
+        &.{ "model_content_kind", "status", "cancelled", "failure_kind", "web_search_completion", "web_fetch_completion", "inner_usage", "tool_result_memory_prepared", "yielded_for_steering" },
         &.{ "model_output", "display_output", "status_detail", "system_notice", "interactive_notice", "context_notices", "command_result_json", "subagent_completion", "tool_result_memory" },
-        &.{ "diff_entry", "finish_turn", "selected_dynamic_tools", "retired_dynamic_tool_names", "tool_result_memory_prepared", "committed_file_handoff", "deferred_tool_completion", "yielded_for_steering" },
-        &.{ "command_replay_capture", "result_commit" },
+        &.{ "diff_entry", "committed_file_handoff", "result_commit" },
+        &.{ "finish_turn", "selected_dynamic_tools", "retired_dynamic_tool_names", "deferred_tool_completion" },
+        &.{"command_replay_capture"},
     });
 }
 
@@ -517,18 +578,29 @@ noinline fn releaseMoveOwned(result: *ToolExecutionResult, source_alloc: Allocat
         commit.cancel();
         result.result_commit = null;
     }
+    if (result.diff_entry) |payload| {
+        diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
+        result.diff_entry = null;
+    }
 }
 
 pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, index: usize) !ToolExecutionResult {
     const exec_ctx: *ParallelHookExecContext = @ptrCast(@alignCast(ctx));
     std.debug.assert(index < exec_ctx.admitted_calls.len);
     const admitted = exec_ctx.admitted_calls[index];
+    var call_arena_state: ?std.heap.ArenaAllocator = if (admitted.authority == .file_mutation)
+        std.heap.ArenaAllocator.init(std.heap.c_allocator)
+    else
+        null;
+    defer if (call_arena_state) |*arena_state| arena_state.deinit();
+    const call_alloc = if (call_arena_state) |*arena_state| arena_state.allocator() else alloc;
     return exec_ctx.hooks.executeToolCall(.{
         .skill_locations = exec_ctx.skill_locations,
-        .call_allocator = alloc,
+        .call_allocator = call_alloc,
         .result_allocator = alloc,
+        .handoff_allocator = alloc,
         .call = call,
-        .authority = .ordinary,
+        .authority = admitted.authority,
         .credential = exec_ctx.credential,
         .permission_mode = admitted.permission_mode,
         .root_user_intent_context = exec_ctx.root_user_intent_context,
@@ -546,7 +618,40 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .presentation_group_id = exec_ctx.presentation_group_id,
         .trace_turn_id = exec_ctx.turn_id,
         .trace_step_id = exec_ctx.step_id,
+        .has_trailing_ready_call = admitted.has_trailing_ready_call,
+        .steer_yield_immediate = admitted.steer_yield_immediate,
     });
+}
+
+fn hasUnsupportedPayload(execution: ToolExecutionResult) bool {
+    return execution.finish_turn or
+        execution.selected_dynamic_tools.len != 0 or
+        execution.retired_dynamic_tool_names.len != 0 or
+        execution.deferred_tool_completion != null or
+        execution.command_replay_capture != null;
+}
+
+/// Transfers ownership of `slot_arena` into the returned result without deep-copying
+/// committed file handoff slices. Caller frees via `freeParallelToolResult`.
+noinline fn moveParallelToolResult(
+    alloc: Allocator,
+    call: ToolCall,
+    execution: *ToolExecutionResult,
+    slot_arena: *?std.heap.ArenaAllocator,
+) Allocator.Error!ParallelToolResult {
+    const call_id = try alloc.dupe(u8, call.id);
+    errdefer alloc.free(call_id);
+    const tool_name = try alloc.dupe(u8, call.name);
+    const moved = execution.*;
+    execution.* = .{ .model_output = "" };
+    const owned = slot_arena.*;
+    slot_arena.* = null;
+    return .{
+        .call_id = call_id,
+        .tool_name = tool_name,
+        .execution = moved,
+        .owned_arena = owned,
+    };
 }
 
 pub fn parallelHookFormatError(ctx: *anyopaque, alloc: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -560,19 +665,11 @@ noinline fn duplicateParallelToolResult(
     call: ToolCall,
     execution: *ToolExecutionResult,
 ) Allocator.Error!ParallelToolResult {
-    const has_unsupported = execution.diff_entry != null or
-        execution.finish_turn or
-        execution.selected_dynamic_tools.len != 0 or
-        execution.retired_dynamic_tool_names.len != 0 or
-        execution.tool_result_memory_prepared or
-        execution.committed_file_handoff != null or
-        execution.deferred_tool_completion != null or
-        execution.command_replay_capture != null or
-        execution.result_commit != null or
-        execution.yielded_for_steering;
+    const has_unsupported = hasUnsupportedPayload(execution.*) or execution.committed_file_handoff != null;
     if (has_unsupported) {
         releaseMoveOwned(execution, source_alloc);
     }
+    errdefer releaseMoveOwned(execution, source_alloc);
 
     const call_id = try alloc.dupe(u8, call.id);
     errdefer alloc.free(call_id);
@@ -598,6 +695,8 @@ noinline fn duplicateParallelToolResult(
         .web_search_completion = execution.web_search_completion,
         .web_fetch_completion = execution.web_fetch_completion,
         .inner_usage = execution.inner_usage,
+        .tool_result_memory_prepared = execution.tool_result_memory_prepared,
+        .yielded_for_steering = execution.yielded_for_steering,
     };
     errdefer freeOwnedToolExecutionResult(alloc, &duplicated_execution);
     if (execution.display_output) |display| {
@@ -623,6 +722,10 @@ noinline fn duplicateParallelToolResult(
     if (execution.subagent_completion) |status| {
         duplicated_execution.subagent_completion = try duplicateSubagentStatus(alloc, status);
     }
+    duplicated_execution.result_commit = execution.result_commit;
+    execution.result_commit = null;
+    duplicated_execution.diff_entry = execution.diff_entry;
+    execution.diff_entry = null;
 
     return .{
         .call_id = call_id,
@@ -664,16 +767,22 @@ pub fn reportInnerToolUsage(hooks: *const AgentRuntimeDeps, tool_name: []const u
     report(hooks.ctx, tool_name, usage);
 }
 
-fn freeParallelToolAttempt(alloc: Allocator, attempt: ParallelToolAttempt) void {
-    switch (attempt) {
-        .completed => |result| freeParallelToolResult(alloc, result),
+fn freeParallelToolAttempt(alloc: Allocator, attempt: *ParallelToolAttempt) void {
+    switch (attempt.*) {
+        .completed => |*result| freeParallelToolResult(alloc, result),
         .cancelled => {},
     }
 }
 
-fn freeParallelToolResult(alloc: Allocator, result: ParallelToolResult) void {
+fn freeParallelToolResult(alloc: Allocator, result: *ParallelToolResult) void {
     alloc.free(result.call_id);
     alloc.free(result.tool_name);
+    if (result.owned_arena) |*owned| {
+        releaseMoveOwned(&result.execution, owned.allocator());
+        owned.deinit();
+        result.owned_arena = null;
+        return;
+    }
     freeOwnedToolExecutionResult(alloc, &result.execution);
 }
 
@@ -690,6 +799,8 @@ noinline fn freeOwnedToolExecutionResult(alloc: Allocator, result: *const ToolEx
         alloc.free(status.model);
         if (status.session_title) |title| alloc.free(title);
     }
+    if (result.result_commit) |commit| commit.cancel();
+    if (result.diff_entry) |payload| diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
 }
 
 fn duplicateContextNotices(alloc: Allocator, notices: []const []const u8) Allocator.Error![]const []const u8 {
@@ -916,8 +1027,8 @@ test "parallel classifier keeps one leading registered subagent group" {
     };
 
     const group = leadingParallelGroup(std.testing.allocator, registry, &calls);
-    try std.testing.expectEqual(GroupKind.subagent, group.kind);
-    try std.testing.expectEqual(@as(usize, 2), group.len);
+    try std.testing.expectEqual(GroupKind.mixed, group.kind);
+    try std.testing.expectEqual(@as(usize, 3), group.len);
 }
 
 test "a status or wait with an empty agent names no subagent, as one without the key" {
@@ -1401,13 +1512,13 @@ fn checkParallelResultDuplicationAllocationFailures(alloc: Allocator) !void {
             .model_view_covers_full_file = true,
         },
     };
-    const duplicated = try duplicateParallelToolResult(
+    var duplicated = try duplicateParallelToolResult(
         alloc,
         alloc,
         call,
         &execution,
     );
-    defer freeParallelToolResult(alloc, duplicated);
+    defer freeParallelToolResult(alloc, &duplicated);
     try std.testing.expectEqual(execution.model_content_kind, duplicated.execution.model_content_kind);
     try std.testing.expectEqualStrings("plain contents", duplicated.execution.display_output.?);
     try std.testing.expectEqual(runtime_tool_contracts.ToolFailureKind.preflight, duplicated.execution.failure_kind);
@@ -1560,6 +1671,7 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
             },
         }
         expected = index + 1;
+        if (expected == max_parallel_calls) break :group;
     }
     const group = leadingParallelGroup(std.testing.allocator, registry, calls.items);
     try std.testing.expectEqual(GroupKind.subagent, group.kind);
@@ -1692,8 +1804,8 @@ test "parallel batch contract: duplicateParallelToolResult preserves display_out
         .failure_kind = .preflight,
         .cancelled = true,
     };
-    const duplicated = try duplicateParallelToolResult(alloc, alloc, call, &execution);
-    defer freeParallelToolResult(alloc, duplicated);
+    var duplicated = try duplicateParallelToolResult(alloc, alloc, call, &execution);
+    defer freeParallelToolResult(alloc, &duplicated);
     const display = duplicated.execution.display_output orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("plain text", display);
     try std.testing.expectEqual(runtime_tool_contracts.ToolFailureKind.preflight, duplicated.execution.failure_kind);
@@ -1726,14 +1838,14 @@ test "parallel batch contract: duplicateParallelToolResult rejects and releases 
                 .command_replay_capture = capture,
                 .result_commit = .{ .context = &commit, .identity = 7, .commit_fn = Commit.commit, .cancel_fn = Commit.cancel },
             };
-            const res = duplicateParallelToolResult(dest_alloc, src_alloc, toolCall("c1", "read_file", "{}"), &exec) catch |err| {
+            var res = duplicateParallelToolResult(dest_alloc, src_alloc, toolCall("c1", "read_file", "{}"), &exec) catch |err| {
                 try std.testing.expectEqual(@as(usize, 1), commit.cancels);
                 try std.testing.expect(capture.state == .consumed);
                 try std.testing.expect(exec.command_replay_capture == null);
                 try std.testing.expect(exec.result_commit == null);
                 return err;
             };
-            defer freeParallelToolResult(dest_alloc, res);
+            defer freeParallelToolResult(dest_alloc, &res);
             try std.testing.expectEqual(@as(usize, 1), commit.cancels);
             try std.testing.expect(capture.state == .consumed);
             try std.testing.expectEqual(runtime_tool_contracts.ToolExecutionStatus.failure, res.execution.status);
@@ -1741,11 +1853,12 @@ test "parallel batch contract: duplicateParallelToolResult rejects and releases 
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 
-    // yielded_for_steering is rejected as an unsupported side-effect payload.
+    // yielded_for_steering is preserved alongside parallel results.
     var yielded: ToolExecutionResult = .{ .model_output = "running", .yielded_for_steering = true };
-    const rejected = try duplicateParallelToolResult(alloc, alloc, call, &yielded);
-    defer freeParallelToolResult(alloc, rejected);
-    try std.testing.expectEqual(runtime_tool_contracts.ToolExecutionStatus.failure, rejected.execution.status);
+    var preserved = try duplicateParallelToolResult(alloc, alloc, call, &yielded);
+    defer freeParallelToolResult(alloc, &preserved);
+    try std.testing.expectEqual(runtime_tool_contracts.ToolExecutionStatus.success, preserved.execution.status);
+    try std.testing.expect(preserved.execution.yielded_for_steering);
 }
 
 test "parallel batch contract: parallelWorkerMain propagates fatal errors and owner-cancelled execution" {

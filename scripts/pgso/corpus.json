@@ -829,6 +829,28 @@
       "test_file": "tui-network-recovery-rsi.test.ts"
     },
     {
+      "name": "verify-tui-parallel-tools-step1",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-parallel-tools-step1.test.ts"
+      ],
+      "test_file": "tui-parallel-tools-step1.test.ts"
+    },
+    {
+      "name": "verify-tui-parallel-tools-step1-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-parallel-tools-step1-fuzz.test.ts"
+      ],
+      "test_file": "tui-parallel-tools-step1-fuzz.test.ts"
+    },
+    {
       "name": "verify-tui-gateway-stream-lifecycle",
       "argv": [
         "bun",

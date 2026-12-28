@@ -189,14 +189,14 @@ const CommitClaim = struct {
     claimed: std.atomic.Value(bool) = .init(false),
 };
 
-var target_resolution_check_count: usize = 0;
+var target_resolution_check_count: std.atomic.Value(usize) = .init(0);
 
 pub fn resetTargetResolutionCheckCountForTest() void {
-    if (builtin.is_test) target_resolution_check_count = 0;
+    if (builtin.is_test) target_resolution_check_count.store(0, .monotonic);
 }
 
 pub fn targetResolutionCheckCountForTest() usize {
-    return if (builtin.is_test) target_resolution_check_count else 0;
+    return if (builtin.is_test) target_resolution_check_count.load(.monotonic) else 0;
 }
 
 const AfterTargetStatHook = *const fn (dir: std.Io.Dir, name: []const u8) void;
@@ -1370,7 +1370,7 @@ fn resolvedTargetMatches(
     input: file_mutation_contract.FileMutationInput,
     policy: PolicyEvaluatedFileTargets,
 ) FileMutationPrepareError!bool {
-    if (builtin.is_test) target_resolution_check_count += 1;
+    if (builtin.is_test) _ = target_resolution_check_count.fetchAdd(1, .monotonic);
     var primary_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var secondary_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var component_scratch: [file_mutation_contract.max_file_target_components]pathing.BoundedFileTargetComponent =

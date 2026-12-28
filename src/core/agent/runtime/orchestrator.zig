@@ -1,6 +1,7 @@
 const std = @import("std");
 const experiment_build = @import("../../config/experiment_build.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
+const name_fold = @import("../../shared/name_fold.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -4701,12 +4702,7 @@ fn traceDroppedPersonNote(step_ctx: TraceContext, call_id: []const u8, note: ?[]
     debug_trace.eventf("subagent", "permission_note_dropped", step_ctx, "call_id={s} bytes={d} reason={s}", .{ call_id, text.len, reason });
 }
 
-fn recordToolActivity(deps: *const AgentRuntimeDeps, call: ToolCall, phase: runtime_deps.ToolActivityPhase, step_ctx: TraceContext) void {
-    const recorder = deps.tool_activity_recorder orelse return;
-    recorder.record(call.id, call.name, phase) catch |err| {
-        debug_trace.eventf("subagent", "tool_activity_projection_lag", step_ctx, "call_id={s} tool_name={s} phase={s} outcome={s}", .{ call.id, call.name, @tagName(phase), @errorName(err) });
-    };
-}
+const recordToolActivity = runtime_tool_batch.recordToolActivity;
 
 noinline fn revalidateLiveToolAuthority(
     deps: *const AgentRuntimeDeps,
@@ -4792,9 +4788,12 @@ noinline fn settleParallelPermissionDenied(
     arena: Allocator,
     turn_id: u64,
     parallel_call: ToolCall,
-    status_started: bool,
+    status_started: *bool,
+    start_if_deferred: bool,
+    display_target: ?[]const u8,
     status_terminalized: *bool,
     precomputed_slot: *?ToolExecutionResult,
+    feedback_slot: *?[]const u8,
     permission_outcome: *const command_admission.PermissionOutcome,
     turn_review_cache: *runtime_tool_admission.TurnReviewCache,
     user_hooks: *runtime_user_hooks.TurnHooks,
@@ -4807,12 +4806,152 @@ noinline fn settleParallelPermissionDenied(
     const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and user_hooks.permissionDenied(arena, parallel_call, permission_outcome.mcp_permission, @tagName(reason));
     if (!hook_retry) try turn_review_cache.remember(arena, parallel_call, permission_outcome.*);
     const denied_output = try permissionDeniedModelOutput(arena, parallel_call.name, reason, permission_outcome.*);
-    status_terminalized.* = try provisional_statuses.finishDeniedCall(deps, provisional_alloc, arena, turn_id, parallel_call, status_started, null, runtime_tool_admission.permissionDeniedStatusLabel(reason), advertised_dynamic_tool_names);
+    if (!status_started.* and start_if_deferred) {
+        status_started.* = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, provisional_statuses.presentation_group_id, parallel_call, display_target, advertised_dynamic_tool_names);
+    }
+    status_terminalized.* = try provisional_statuses.finishDeniedCall(deps, provisional_alloc, arena, turn_id, parallel_call, status_started.*, display_target, runtime_tool_admission.permissionDeniedStatusLabel(reason), advertised_dynamic_tool_names);
     tool_dispatch.traceDeniedWebSearch(step_ctx, parallel_call, reason);
     recordToolActivity(deps, parallel_call, .denied, step_ctx);
     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=permission_denied reason={s} model_output_bytes={d}", .{ parallel_call.id, parallel_call.name, @tagName(reason), denied_output.len });
     precomputed_slot.* = .{ .status = .failure, .model_output = denied_output, .failure_kind = .denied, .tool_result_memory = reviewFeedbackMemory(reason) };
+    feedback_slot.* = permission_outcome.feedback;
     if (hook_retry) try runtime_tool_batch.appendToolNotice(arena, step_batch, try runtime_user_hooks.deniedRetryNote(arena, parallel_call));
+}
+
+noinline fn validateExecutionAuthorityKind(
+    registry: tool_dispatch.Registry,
+    scratch: Allocator,
+    call: ToolCall,
+    is_file_mutation: bool,
+    execution_authority: command_admission.ToolExecutionAuthority,
+) !void {
+    if (try tooling_tool_admission.callUsesCommandAuthority(registry, scratch, call)) {
+        if (execution_authority != .run_command) return error.InvalidRunCommandExecutionAuthority;
+    } else if (is_file_mutation) {
+        if (execution_authority != .file_mutation) return error.InvalidFileMutationExecutionAuthority;
+    } else if (std.mem.eql(u8, call.name, "vision")) {
+        switch (execution_authority) {
+            .ordinary, .vision_paths => {},
+            .run_command, .file_mutation => return error.InvalidVisionExecutionAuthority,
+        }
+    } else if (execution_authority != .ordinary) {
+        return error.UnexpectedCommandExecutionAuthority;
+    }
+}
+
+noinline fn applyApprovedAlwaysGrants(
+    arena: Allocator,
+    deps: *const AgentRuntimeDeps,
+    local_grants: *std.ArrayList(PermissionGrant),
+    workspace_root: []const u8,
+    call: ToolCall,
+    permission_outcome: command_admission.PermissionOutcome,
+    execution_authority: command_admission.ToolExecutionAuthority,
+    advertised_dynamic_tool_names: []const []const u8,
+) !void {
+    if (execution_authority == .file_mutation) {
+        const offer = execution_authority.file_mutation.grant_offer orelse
+            return error.MissingToolExecutionAuthority;
+        try runtime_tool_admission.applyFrozenFileMutationSessionGrants(
+            arena,
+            deps,
+            local_grants,
+            offer.grants,
+            permission_outcome.human_approval.shell_epoch,
+        );
+    } else if (execution_authority == .vision_paths) {
+        for (execution_authority.vision_paths.targets) |target| {
+            try runtime_tool_admission.applyInitialSessionGrants(
+                deps,
+                arena,
+                local_grants,
+                workspace_root,
+                call,
+                permission_outcome.mcp_permission,
+                target.canonical_path,
+                permission_outcome.human_approval.shell_epoch,
+            );
+        }
+    } else {
+        const target_path = try deps.permission_target_for_call(deps.ctx, arena, call, advertised_dynamic_tool_names);
+        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, local_grants, workspace_root, call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
+    }
+}
+
+noinline fn prepareFileMutationForCall(
+    alloc: Allocator,
+    deps: *const AgentRuntimeDeps,
+    config: Config,
+    call: ToolCall,
+    maybe_preparation: ?*tool_preparation.Result,
+    out_prepared: *?tooling_tool_admission.PreparedFileMutationCall,
+) !PreparedCallFreshness {
+    const admission = try tooling_tool_admission.prepareFileMutationCallForExecution(
+        alloc,
+        call,
+        .{
+            .tool_registry = deps.tool_registry,
+            .workspace_root = config.workspace_root,
+            .access_scope = config.access_scope,
+        },
+    );
+    const freshness = fileMutationAdmissionFreshness(admission, maybe_preparation);
+    switch (admission) {
+        .prepared => |prepared| out_prepared.* = prepared,
+        .target_resolution_failure, .tool_failure, .not_file_mutation => {},
+    }
+    return freshness;
+}
+
+const FileWriteSnapshot = struct {
+    target_id: ?file_mutation_contract.FileIdentity,
+    anchor_id: file_mutation_contract.FileIdentity,
+    anchor_end: usize,
+    key_path: []const u8,
+
+    noinline fn clone(alloc: Allocator, targets: file_mutation_contract.ResolvedFileMutationTargets) Allocator.Error!FileWriteSnapshot {
+        var target_id: ?file_mutation_contract.FileIdentity = null;
+        for (targets.items) |item| if (item.kind == .target) {
+            target_id = item.expected_identity;
+            break;
+        };
+        if (target_id) |id| if (id.kind == .sym_link) {
+            target_id = pathing.pathIdentity(targets.canonical_target_path) catch id;
+        };
+        // Two writes share any `.create` parent directory iff they share the first missing one.
+        var key_end = targets.canonical_target_path.len;
+        for (targets.traversal_directories) |dir| if (dir.state == .create) {
+            key_end = dir.path_end;
+            break;
+        };
+        return .{
+            .target_id = target_id,
+            .anchor_id = targets.anchor.identity,
+            .anchor_end = targets.anchor.path_end,
+            .key_path = try alloc.dupe(u8, targets.canonical_target_path[0..key_end]),
+        };
+    }
+
+    noinline fn conflictsWith(a: FileWriteSnapshot, b: FileWriteSnapshot) bool {
+        if (a.target_id != null and b.target_id != null and
+            a.target_id.?.device == b.target_id.?.device and a.target_id.?.inode == b.target_id.?.inode) return true;
+        const same_anchor = a.anchor_id.device == b.anchor_id.device and a.anchor_id.inode == b.anchor_id.inode;
+        return name_fold.eql(a.key_path[if (same_anchor) a.anchor_end else 0..], b.key_path[if (same_anchor) b.anchor_end else 0..]);
+    }
+};
+
+noinline fn buildExecutionGrants(
+    alloc: Allocator,
+    one_time: *std.ArrayList(PermissionGrant),
+    base_grants: []const PermissionGrant,
+    outcome: command_admission.PermissionOutcome,
+) Allocator.Error![]const PermissionGrant {
+    const auth = outcome.execution_authority orelse return base_grants;
+    if (outcome.decision != .once or auth != .file_mutation) return base_grants;
+    one_time.clearRetainingCapacity();
+    try one_time.appendSlice(alloc, base_grants);
+    try runtime_tool_admission.appendOnceFileMutationExecutionGrants(alloc, one_time, auth.file_mutation, outcome.human_approval.shell_epoch);
+    return if (one_time.items.len > base_grants.len) try alloc.dupe(PermissionGrant, one_time.items) else base_grants;
 }
 
 fn rejectPermissionForLiveAuthority(
@@ -5479,6 +5618,7 @@ fn parallelApplicableTargetsFresh(
     preparations: []?tool_preparation.Result,
 ) Allocator.Error!bool {
     for (calls, preparations) |call, *maybe_preparation| {
+        if (runtime_parallel_execution.isBuiltinFileMutationCall(deps.tool_registry, call)) continue;
         if (maybe_preparation.*) |*preparation| {
             if (!try preparedCallApplicableTargetsFresh(
                 arena,
@@ -15393,6 +15533,7 @@ const StepExitScope = struct {
 const AdmittedParallelSlot = struct {
     group_index: usize,
     call: ToolCall,
+    is_file_mutation: bool = false,
     live_authority: ?runtime_deps.ResolvedLiveToolAuthority,
     permission_mode: types.PermissionMode,
     permission_outcome: command_admission.PermissionOutcome,
@@ -15403,6 +15544,7 @@ const AdmittedParallelSlot = struct {
 /// Resources owned by one parallel tool-batch execution inside `processQueuedPromptLoop`.
 const ParallelBatchScope = struct {
     const GroupKind = @FieldType(runtime_parallel_execution.LeadingGroup, "kind");
+    const max_calls = runtime_parallel_execution.max_parallel_calls;
     const StartedGroup = struct {
         kind: GroupKind,
         count: usize,
@@ -15410,11 +15552,20 @@ const ParallelBatchScope = struct {
     };
 
     arena: Allocator,
+    turn_arena: Allocator,
     parallel_run_arena: ?std.heap.ArenaAllocator = null,
     executable_calls: std.ArrayList(ToolCall) = .empty,
     executable_calls_live: bool = false,
     executable_admitted: []runtime_parallel_execution.AdmittedParallelCall = &.{},
     admitted_slots: if (live_tool_authority_built) []AdmittedParallelSlot else void = if (live_tool_authority_built) &.{} else {},
+    non_live_outcomes: if (!live_tool_authority_built) [max_calls]command_admission.PermissionOutcome else void = if (!live_tool_authority_built) undefined else {},
+    prepared_file_mutations: [max_calls]?tooling_tool_admission.PreparedFileMutationCall = @splat(null),
+    write_snapshots: [max_calls]?FileWriteSnapshot = @splat(null),
+    batch_calls: [max_calls]ToolCall = undefined,
+    display_targets: [max_calls]?[]const u8 = @splat(null),
+    external_identities: [max_calls]?tooling_tool_admission.FileMutationActionIdentity = @splat(null),
+    feedbacks: [max_calls]?[]const u8 = @splat(null),
+    one_time_grants_scratch: std.ArrayList(PermissionGrant) = .empty,
     parallel_run: ?runtime_parallel_execution.ParallelRunResult = null,
     started_group: ?StartedGroup = null,
 
@@ -15441,6 +15592,13 @@ const ParallelBatchScope = struct {
             run.deinit(run_alloc);
         }
         if (self.parallel_run_arena) |a| mem_utils.deinit_arena(a);
+        for (&self.prepared_file_mutations) |*slot| {
+            if (slot.*) |*prepared| {
+                prepared.deinit(self.turn_arena);
+                slot.* = null;
+            }
+        }
+        mem_utils.deinitList(self.arena, &self.one_time_grants_scratch);
         if (comptime live_tool_authority_built) {
             mem_utils.free(self.arena, self.admitted_slots);
         }
@@ -20161,8 +20319,7 @@ fn processQueuedPromptLoop(
                 null,
             );
 
-            var parallel_group = if (!steering_yielded and
-                successful_vision_mode != .required)
+            var parallel_group = if (successful_vision_mode != .required)
                 runtime_parallel_execution.leadingParallelGroup(
                     arena,
                     deps.tool_registry,
@@ -20171,8 +20328,18 @@ fn processQueuedPromptLoop(
             else
                 runtime_parallel_execution.LeadingGroup{};
             for (0..parallel_group.len) |offset| {
-                if (context_deferred_calls[tool_call_index + offset]) {
+                const idx = tool_call_index + offset;
+                const unprepared_write = preparation_batch.preparations[idx] == null and
+                    runtime_parallel_execution.isBuiltinFileMutationCall(deps.tool_registry, effective_tool_calls[idx]);
+                if (context_deferred_calls[idx] or unprepared_write) {
                     parallel_group.len = offset;
+                    if (parallel_group.kind == .mixed and offset > 0) {
+                        parallel_group = runtime_parallel_execution.leadingParallelGroup(
+                            arena,
+                            deps.tool_registry,
+                            effective_tool_calls[tool_call_index .. tool_call_index + offset],
+                        );
+                    }
                     break;
                 }
             }
@@ -20191,7 +20358,7 @@ fn processQueuedPromptLoop(
                         root_action_permission_mode == .yolo;
                 } else false,
                 // Each call is reviewed before the group starts.
-                .subagent, .host => true,
+                .subagent, .host, .mixed => true,
             };
             const parallel_candidate_len = if (parallel_permission_eligible)
                 parallel_group.len
@@ -20221,6 +20388,7 @@ fn processQueuedPromptLoop(
             if (parallel_len > 1) parallel_batch: {
                 for (0..parallel_len) |offset| {
                     std.debug.assert(!context_deferred_calls[tool_call_index + offset]);
+                    std.debug.assert(toolbox_subjects[tool_call_index + offset] == null);
                 }
                 const remaining_calls = effective_tool_calls[tool_call_index..];
                 const parallel_calls = remaining_calls[0..parallel_len];
@@ -20293,12 +20461,16 @@ fn processQueuedPromptLoop(
                                     terminal,
                                 );
                                 // Match the serial path: pre-execution validation failures do not escalate.
-                                precomputed_skip_escalation[group_index] = terminal.kind == .validation_failure;
+                                if (terminal.kind == .validation_failure) {
+                                    precomputed_skip_escalation[group_index] = true;
+                                    try terminal_validation_retry.observe(arena, parallel_call, precomputed_results[group_index].?.model_output);
+                                }
                                 continue;
                             },
                         }
                     }
                     if (try runtime_tool_admission.registeredToolValidationFailure(deps, arena, parallel_call)) |failure| {
+                        try terminal_validation_retry.observe(arena, parallel_call, failure.model_output);
                         precomputed_results[group_index] = failure;
                         precomputed_skip_escalation[group_index] = true;
                         continue;
@@ -20309,8 +20481,9 @@ fn processQueuedPromptLoop(
                     }
                 }
 
-                var parallel_scope: ParallelBatchScope = .{ .arena = tool_call_arena };
+                var parallel_scope: ParallelBatchScope = .{ .arena = tool_call_arena, .turn_arena = arena };
                 defer parallel_scope.release();
+                @memcpy(parallel_scope.batch_calls[0..parallel_calls.len], parallel_calls);
                 parallel_scope.executable_calls_live = true;
                 const executable_calls = &parallel_scope.executable_calls;
                 parallel_scope.executable_admitted = try tool_call_arena.alloc(runtime_parallel_execution.AdmittedParallelCall, parallel_calls.len);
@@ -20330,7 +20503,7 @@ fn processQueuedPromptLoop(
                     .owned_api_key = &owned_refreshed_api_key,
                     .trace_ctx = step_ctx,
                 };
-                for (parallel_calls, precomputed_results, 0..) |parallel_call, precomputed, group_index| {
+                admit: for (parallel_calls, precomputed_results, 0..) |parallel_call, precomputed, group_index| {
                     if (precomputed != null) {
                         debug_trace.eventf("tool", "tool_call", step_ctx, "call_id={s} name={s}", .{ parallel_call.id, parallel_call.name });
                         continue;
@@ -20340,8 +20513,33 @@ fn processQueuedPromptLoop(
                         return;
                     }
 
+                    const call_is_file_mutation = runtime_parallel_execution.isBuiltinFileMutationCall(deps.tool_registry, parallel_call);
+                    var call_live_authority_target: ?[]const u8 = null;
+                    if (call_is_file_mutation) {
+                        const maybe_prep = if (preparation_batch.preparations[tool_call_index + group_index]) |*preparation| preparation else null;
+                        const call_freshness = prepareFileMutationForCall(arena, deps, config, parallel_call, maybe_prep, &parallel_scope.prepared_file_mutations[group_index]) catch |err| {
+                            return settleFailedContextGate(deps, &stream_ctx.provisional_statuses, stream_ctx.alloc, turn_id, remaining_calls[group_index..], advertised_dynamic_tool_names, err);
+                        };
+                        if (call_freshness != .fresh) {
+                            admitted_len = group_index;
+                            break :admit;
+                        }
+                        if (parallel_scope.prepared_file_mutations[group_index]) |*prepared| {
+                            const snapshot = try FileWriteSnapshot.clone(tool_call_arena, prepared.targets);
+                            for (parallel_scope.write_snapshots[0..group_index]) |maybe_prev| {
+                                if (maybe_prev) |prev_snapshot| if (prev_snapshot.conflictsWith(snapshot)) {
+                                    admitted_len = group_index;
+                                    break :admit;
+                                };
+                            }
+                            parallel_scope.write_snapshots[group_index] = snapshot;
+                            parallel_scope.external_identities[group_index] = prepared.externalActionIdentity();
+                            call_live_authority_target = try tool_call_arena.dupe(u8, prepared.targetPath());
+                        }
+                    }
+
                     const target_override = if (comptime live_tool_authority_built)
-                        (if (parallel_call.toolbox_lookup) |lookup| lookup.target else null)
+                        call_live_authority_target orelse (if (parallel_call.toolbox_lookup) |lookup| lookup.target else null)
                     else
                         null;
                     var call_live_authority: ?runtime_deps.ResolvedLiveToolAuthority = null;
@@ -20375,16 +20573,18 @@ fn processQueuedPromptLoop(
                         if (live_rejected_or_failed) continue;
                     }
 
+                    const iter_root_live_mode = snapshotRootPermissionMode(deps);
                     const action_permission_mode = if (comptime live_tool_authority_built)
                         permissionModeForAction(
                             job.permission_mode,
-                            root_live_permission_mode,
+                            iter_root_live_mode,
                             if (call_live_authority) |resolved| resolved.authority.permission_mode else null,
                         )
                     else
-                        root_action_permission_mode;
+                        permissionModeForAction(job.permission_mode, iter_root_live_mode, null);
+                    const call_is_read_only = runtime_parallel_execution.isReadOnlyCall(deps.tool_registry, parallel_call);
                     if (comptime live_tool_authority_built) {
-                        if (parallel_group.kind == .read_only and action_permission_mode == .ask) {
+                        if ((parallel_group.kind == .read_only or (parallel_group.kind == .mixed and call_is_read_only)) and action_permission_mode == .ask) {
                             if (group_index == 0) prefetched_live_authority = call_live_authority;
                             admitted_len = group_index;
                             break;
@@ -20413,12 +20613,27 @@ fn processQueuedPromptLoop(
                         (if (call_live_authority) |resolved| resolved.authority.grants else local_grants.items)
                     else
                         local_grants.items;
-                    if (!runtime_tool_admission.deferVisibleLifecycleUntilAfterPermission(parallel_call.name)) {
-                        parallel_status_started[group_index] = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, parallel_call, null, advertised_dynamic_tool_names);
+                    var parallel_call_exec = parallel_call;
+                    if (deps.resolve_command_placement) |resolve| {
+                        parallel_call_exec.command_placement = try resolve(deps.ctx, arena, parallel_call_exec);
+                    }
+                    const defer_auto_command = try runtime_tool_admission.deferCapturedCommandLifecycleForAutoPermissionNotice(
+                        deps.tool_registry,
+                        arena,
+                        parallel_call_exec,
+                        action_permission_mode,
+                        lifecycle.scope.kind == .interactive,
+                    );
+                    if (!runtime_tool_admission.deferVisibleLifecycleUntilAfterPermission(parallel_call_exec.name) and !defer_auto_command) {
+                        parallel_status_started[group_index] = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, parallel_call_exec, parallel_scope.display_targets[group_index], advertised_dynamic_tool_names);
                     }
 
+                    const parallel_preserved_denial = if (parallel_scope.external_identities[group_index]) |identity|
+                        turn_file_mutation_denials.preservedOutcome(identity)
+                    else
+                        null;
                     const parallel_preserved_review_hold = if (action_permission_mode == .auto)
-                        turn_review_cache.cached(parallel_call)
+                        turn_review_cache.cached(parallel_call_exec)
                     else
                         null;
                     const parallel_review_attempt_available = action_permission_mode != .auto or
@@ -20438,20 +20653,22 @@ fn processQueuedPromptLoop(
                         &review_wait_line,
                         &parallel_review_refresher,
                     );
-                    if (parallel_preserved_review_hold) |hold| {
-                        debug_trace.eventf(
-                            "permission",
-                            "turn_permission_denial_preserved",
-                            step_ctx,
-                            "call_id={s} tool_name={s}",
-                            .{ parallel_call.id, parallel_call.name },
-                        );
-                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, config.trace_chat);
+                    const effective_parallel_preserved = parallel_preserved_denial orelse parallel_preserved_review_hold;
+                    if (effective_parallel_preserved != null) {
+                        debug_trace.eventf("permission", "turn_permission_denial_preserved", step_ctx, "call_id={s} tool_name={s}", .{ parallel_call.id, parallel_call.name });
                     }
-                    const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
+                    if (parallel_preserved_denial == null) if (parallel_preserved_review_hold) |hold| {
+                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, config.trace_chat);
+                    };
+                    const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (effective_parallel_preserved) |outcome|
                         outcome
+                    else if (parallel_scope.prepared_file_mutations[group_index]) |*prepared|
+                        runtime_tool_admission.requestPreparedFileMutationPermissionTraced(deps, arena, parallel_call_exec, prepared, parallel_review_context, action_permission_mode, action_grants, if (live_tool_authority_built) (if (call_live_authority) |resolved| resolved.authority else null) else null, advertised_dynamic_tool_names, config.workspace_root, step_ctx) catch |err| blk: {
+                            if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
+                            break :blk null;
+                        }
                     else
-                        runtime_tool_admission.requestToolPermissionTraced(deps, arena, parallel_call, parallel_review_context, action_permission_mode, action_grants, if (live_tool_authority_built) (if (call_live_authority) |resolved| resolved.authority else null) else null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
+                        runtime_tool_admission.requestToolPermissionTraced(deps, arena, parallel_call_exec, parallel_review_context, action_permission_mode, action_grants, if (live_tool_authority_built) (if (call_live_authority) |resolved| resolved.authority else null) else null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
                             if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                             break :blk null;
                         };
@@ -20459,7 +20676,7 @@ fn processQueuedPromptLoop(
                         const initial_outcome = maybe_parallel_permission orelse break :checked null;
                         if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
                         if (comptime live_tool_authority_built) {
-                            break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(parallel_call), parallel_call, target_override, &parallel_review_context, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
+                            break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(parallel_call), parallel_call_exec, target_override, &parallel_review_context, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
                         }
                         break :checked initial_outcome;
                     };
@@ -20474,6 +20691,9 @@ fn processQueuedPromptLoop(
                         return;
                     }
                     const permission_outcome = checked_parallel_permission.?;
+                    if (parallel_scope.external_identities[group_index]) |identity| {
+                        try turn_file_mutation_denials.rememberHumanDenial(arena, identity, permission_outcome);
+                    }
                     if (permission_outcome.tool_failure) |failure_output| {
                         const failure: ToolExecutionResult = .{
                             .status = .failure,
@@ -20483,28 +20703,32 @@ fn processQueuedPromptLoop(
                             .failure_kind = .preflight,
                         };
                         precomputed_results[group_index] = failure;
-                        if (live_tool_authority_built and deps.live_tool_authority != null and parallel_preserved_review_hold == null and admitted_slot_count > 0) latest_generation_stale = true;
+                        if (live_tool_authority_built and deps.live_tool_authority != null and effective_parallel_preserved == null and admitted_slot_count > 0) latest_generation_stale = true;
                         continue;
                     }
                     const decision = permission_outcome.decision;
                     if (decision.isDenied()) {
-                        try settleParallelPermissionDenied(deps, &stream_ctx.provisional_statuses, stream_ctx.alloc, arena, turn_id, parallel_call, parallel_status_started[group_index], &parallel_status_terminalized[group_index], &precomputed_results[group_index], &permission_outcome, &turn_review_cache, &user_hooks, &step_batch, advertised_dynamic_tool_names, step_ctx);
-                        if (live_tool_authority_built and deps.live_tool_authority != null and parallel_preserved_review_hold == null and admitted_slot_count > 0) latest_generation_stale = true;
+                        try settleParallelPermissionDenied(deps, &stream_ctx.provisional_statuses, stream_ctx.alloc, arena, turn_id, parallel_call_exec, &parallel_status_started[group_index], call_is_file_mutation or defer_auto_command, parallel_scope.display_targets[group_index], &parallel_status_terminalized[group_index], &precomputed_results[group_index], &parallel_scope.feedbacks[group_index], &permission_outcome, &turn_review_cache, &user_hooks, &step_batch, advertised_dynamic_tool_names, step_ctx);
+                        if (live_tool_authority_built and deps.live_tool_authority != null and effective_parallel_preserved == null and admitted_slot_count > 0) latest_generation_stale = true;
                         continue;
                     }
 
-                    if (decision == .always) {
-                        const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
-                    }
-
-                    if (!parallel_status_started[group_index]) {
-                        parallel_status_started[group_index] = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, parallel_call, null, advertised_dynamic_tool_names);
-                    }
                     const parallel_authority = permission_outcome.execution_authority orelse
                         return error.MissingToolExecutionAuthority;
-                    if (parallel_authority != .ordinary) {
-                        return error.UnexpectedCommandExecutionAuthority;
+                    try validateExecutionAuthorityKind(deps.tool_registry, tool_call_arena, parallel_call_exec, call_is_file_mutation, parallel_authority);
+                    if (try runtime_tool_presentation.fileMutationDisplayPath(tool_call_arena, parallel_authority)) |display_path| {
+                        parallel_scope.display_targets[group_index] = display_path;
+                    }
+                    if (runtime_tool_presentation.commandPlacementFromAuthority(parallel_authority)) |approved_placement| {
+                        parallel_call_exec.command_placement = approved_placement;
+                    }
+                    parallel_scope.batch_calls[group_index] = parallel_call_exec;
+
+                    if (!parallel_status_started[group_index]) {
+                        parallel_status_started[group_index] = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, parallel_call_exec, parallel_scope.display_targets[group_index], advertised_dynamic_tool_names);
+                    }
+                    if (decision == .always) {
+                        try applyApprovedAlwaysGrants(arena, deps, &local_grants, config.workspace_root, parallel_call_exec, permission_outcome, parallel_authority, advertised_dynamic_tool_names);
                     }
                     const classification_complete = if (preparation_batch.preparations[tool_call_index + group_index]) |preparation|
                         switch (preparation) {
@@ -20516,17 +20740,21 @@ fn processQueuedPromptLoop(
                     if (comptime live_tool_authority_built) {
                         parallel_scope.admitted_slots[admitted_slot_count] = .{
                             .group_index = group_index,
-                            .call = parallel_call,
+                            .call = parallel_call_exec,
+                            .is_file_mutation = call_is_file_mutation,
                             .live_authority = call_live_authority,
-                            .permission_mode = permissionModeForAction(job.permission_mode, root_live_permission_mode, if (call_live_authority) |resolved| resolved.authority.permission_mode else null),
+                            .permission_mode = permissionModeForAction(job.permission_mode, iter_root_live_mode, if (call_live_authority) |resolved| resolved.authority.permission_mode else null),
                             .permission_outcome = permission_outcome,
                             .classification_complete = classification_complete,
                             .target_override = target_override,
                         };
                         admitted_slot_count += 1;
                     } else {
-                        try executable_calls.append(tool_call_arena, parallel_call);
+                        try executable_calls.append(tool_call_arena, parallel_call_exec);
+                        parallel_scope.non_live_outcomes[executable_admitted_count] = permission_outcome;
+                        parallel_scope.feedbacks[group_index] = permission_outcome.feedback;
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
+                            .authority = parallel_authority,
                             .permission_mode = action_permission_mode,
                             .classification_complete = classification_complete,
                         };
@@ -20536,6 +20764,9 @@ fn processQueuedPromptLoop(
 
                 // First call flipped to `.ask`; fall through to the serial path using `prefetched_live_authority`.
                 if (admitted_len == 0) break :parallel_batch;
+                if (admitted_len < parallel_calls.len and parallel_group.kind == .mixed) {
+                    parallel_group = runtime_parallel_execution.leadingParallelGroup(arena, deps.tool_registry, parallel_calls[0..admitted_len]);
+                }
                 const admitted_parallel_calls = parallel_calls[0..admitted_len];
                 const admitted_later_calls = remaining_calls[admitted_len..];
                 const admitted_precomputed_results = precomputed_results[0..admitted_len];
@@ -20576,44 +20807,63 @@ fn processQueuedPromptLoop(
                                 return;
                             };
                             if (slot.live_authority) |resolved| latest_generation = resolved.authority.generation;
+                            if (parallel_scope.external_identities[slot.group_index]) |identity| {
+                                try turn_file_mutation_denials.rememberHumanDenial(arena, identity, revalidated);
+                            }
                             if (revalidated.tool_failure) |failure_output| {
                                 admitted_precomputed_results[slot.group_index] = .{ .status = .failure, .model_output = failure_output, .display_output = revalidated.display_output, .status_detail = "preflight failed", .failure_kind = .preflight };
                                 latest_generation_stale = true;
                                 continue;
                             }
                             if (revalidated.decision.isDenied()) {
-                                try settleParallelPermissionDenied(deps, &stream_ctx.provisional_statuses, stream_ctx.alloc, arena, turn_id, slot.call, admitted_status_started[slot.group_index], &admitted_status_terminalized[slot.group_index], &admitted_precomputed_results[slot.group_index], &revalidated, &turn_review_cache, &user_hooks, &step_batch, advertised_dynamic_tool_names, step_ctx);
+                                try settleParallelPermissionDenied(deps, &stream_ctx.provisional_statuses, stream_ctx.alloc, arena, turn_id, slot.call, &admitted_status_started[slot.group_index], false, parallel_scope.display_targets[slot.group_index], &admitted_status_terminalized[slot.group_index], &admitted_precomputed_results[slot.group_index], &parallel_scope.feedbacks[slot.group_index], &revalidated, &turn_review_cache, &user_hooks, &step_batch, advertised_dynamic_tool_names, step_ctx);
                                 latest_generation_stale = true;
                                 continue;
                             }
+                            const revalidated_authority = revalidated.execution_authority orelse return error.MissingToolExecutionAuthority;
+                            try validateExecutionAuthorityKind(deps.tool_registry, tool_call_arena, slot.call, slot.is_file_mutation, revalidated_authority);
                             if (revalidated.decision == .always and slot.permission_outcome.decision != .always) {
-                                const target_path = try deps.permission_target_for_call(deps.ctx, arena, slot.call, advertised_dynamic_tool_names);
-                                try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, slot.call, revalidated.mcp_permission, target_path, revalidated.human_approval.shell_epoch);
+                                try applyApprovedAlwaysGrants(arena, deps, &local_grants, config.workspace_root, slot.call, revalidated, revalidated_authority, advertised_dynamic_tool_names);
                             }
-                            if ((revalidated.execution_authority orelse return error.MissingToolExecutionAuthority) != .ordinary) return error.UnexpectedCommandExecutionAuthority;
                             slot.permission_outcome = revalidated;
-                            slot.permission_mode = permissionModeForAction(job.permission_mode, root_live_permission_mode, if (slot.live_authority) |resolved| resolved.authority.permission_mode else null);
+                            slot.permission_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), if (slot.live_authority) |resolved| resolved.authority.permission_mode else null);
                         }
                         if (!changed) break;
                     }
 
                     for (admitted_slots) |slot| {
                         if (admitted_precomputed_results[slot.group_index] != null) continue;
-                        if (parallel_group.kind == .read_only and slot.permission_mode == .ask) has_ask_read_only_state = true;
-                        try executable_calls.append(tool_call_arena, slot.call);
+                        const slot_is_read_only = runtime_parallel_execution.isReadOnlyCall(deps.tool_registry, slot.call);
+                        if ((parallel_group.kind == .read_only or (parallel_group.kind == .mixed and slot_is_read_only)) and slot.permission_mode == .ask) has_ask_read_only_state = true;
+                        const slot_authority = slot.permission_outcome.execution_authority orelse return error.MissingToolExecutionAuthority;
+                        var slot_call = slot.call;
+                        if (runtime_tool_presentation.commandPlacementFromAuthority(slot_authority)) |approved_placement| {
+                            slot_call.command_placement = approved_placement;
+                        }
+                        parallel_scope.batch_calls[slot.group_index] = slot_call;
+                        const base_grants = if (slot.live_authority) |resolved| resolved.authority.grants else local_grants.items;
+                        const slot_grants = try buildExecutionGrants(tool_call_arena, &parallel_scope.one_time_grants_scratch, base_grants, slot.permission_outcome);
+                        parallel_scope.feedbacks[slot.group_index] = slot.permission_outcome.feedback;
+                        try executable_calls.append(tool_call_arena, slot_call);
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
+                            .authority = slot_authority,
                             .live_authority = if (slot.live_authority) |resolved| resolved.authority else null,
                             .permission_mode = slot.permission_mode,
-                            .session_grants = if (slot.live_authority) |resolved| resolved.authority.grants else local_grants.items,
+                            .session_grants = slot_grants,
                             .classification_complete = slot.classification_complete,
                         };
                         executable_admitted_count += 1;
                     }
                 } else {
                     // Populate after admission so a later `.always` grant cannot invalidate an earlier slice.
-                    for (parallel_scope.executable_admitted[0..executable_admitted_count]) |*entry| {
-                        entry.session_grants = local_grants.items;
+                    for (parallel_scope.executable_admitted[0..executable_admitted_count], 0..) |*entry, idx| {
+                        entry.session_grants = try buildExecutionGrants(tool_call_arena, &parallel_scope.one_time_grants_scratch, local_grants.items, parallel_scope.non_live_outcomes[idx]);
                     }
+                }
+                const has_later_ready = hasTrailingReadyCall(prepared_tool_calls, preparation_batch.preparations, context_deferred_calls, tool_call_index + admitted_len - 1);
+                for (parallel_scope.executable_admitted[0..executable_admitted_count]) |*entry| {
+                    entry.has_trailing_ready_call = has_later_ready or executable_admitted_count > 1;
+                    entry.steer_yield_immediate = steering_yielded;
                 }
                 const has_ask_read_only = if (comptime live_tool_authority_built) has_ask_read_only_state else false;
 
@@ -20638,27 +20888,9 @@ fn processQueuedPromptLoop(
                             "call_id={s} name={s}",
                             .{ executable_call.id, executable_call.name },
                         );
-                        if (deps.tool_activity_recorder) |recorder| {
-                            recorder.record(
-                                executable_call.id,
-                                executable_call.name,
-                                .started,
-                            ) catch |err| {
-                                debug_trace.eventf(
-                                    "subagent",
-                                    "tool_activity_projection_lag",
-                                    step_ctx,
-                                    "call_id={s} tool_name={s} phase=started outcome={s}",
-                                    .{
-                                        executable_call.id,
-                                        executable_call.name,
-                                        @errorName(err),
-                                    },
-                                );
-                            };
-                        }
+                        recordToolActivity(deps, executable_call, .started, step_ctx);
                     }
-                    if (!has_ask_read_only) parallel_scope.beginGroup(parallel_group.kind, executable_calls.items.len, step_ctx);
+                    if (!has_ask_read_only and admitted_len > 1) parallel_scope.beginGroup(parallel_group.kind, executable_calls.items.len, step_ctx);
                     const parallel_execution_root_user_context = try buildToolExecutionRootUserContext(
                         arena,
                         root_user_intent_context,
@@ -20688,7 +20920,7 @@ fn processQueuedPromptLoop(
                         .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                         .step_ctx = step_ctx,
                     };
-                    const attempt_observer: ?runtime_parallel_execution.ParallelAttemptObserver = if (parallel_group.kind == .subagent)
+                    const attempt_observer: ?runtime_parallel_execution.ParallelAttemptObserver = if (parallel_group.kind == .subagent or parallel_group.kind == .mixed)
                         .{ .ctx = &completion_publisher, .notify = ParallelSubagentCompletionPublisher.notify }
                     else
                         null;
@@ -20715,7 +20947,7 @@ fn processQueuedPromptLoop(
                             .format_error = runtime_parallel_execution.parallelHookFormatError,
                             .cancel_flag = config.cancel_flag,
                             .attempt_observer = attempt_observer,
-                            .sequential = has_ask_read_only,
+                            .sequential = has_ask_read_only or executable_calls.items.len <= 1,
                         });
                     }
                 }
@@ -20758,8 +20990,11 @@ fn processQueuedPromptLoop(
                         ),
                     }
                 }
-                const cancelled_call = try runtime_tool_batch.assembleParallelToolResults(
+                var empty_attempts: [0]runtime_parallel_execution.ParallelToolAttempt = .{};
+                const attempts_slice = if (parallel_run.*) |run| run.attempts else &empty_attempts;
+                const assembly = try runtime_tool_batch.assembleParallelToolResults(
                     arena,
+                    tool_call_arena,
                     deps,
                     config,
                     job.agent_settings.max_tool_result_bytes,
@@ -20768,17 +21003,32 @@ fn processQueuedPromptLoop(
                     &step_batch,
                     &stream_ctx.provisional_statuses,
                     stream_ctx.alloc,
-                    admitted_parallel_calls,
+                    parallel_scope.batch_calls[0..admitted_len],
                     admitted_precomputed_results,
                     admitted_prepared,
-                    if (parallel_run.*) |run| run.attempts else &.{},
+                    attempts_slice,
                     admitted_status_started,
                     admitted_status_terminalized,
                     admitted_skip_escalation,
+                    parallel_scope.display_targets[0..admitted_len],
+                    &shell_execution_failure_retry,
                     turn_id,
                     advertised_dynamic_tool_names,
                     step_ctx,
                 );
+                const cancelled_call = assembly.cancelled_call;
+                if (assembly.any_yielded_for_steering) steering_yielded = true;
+                var attempt_idx: usize = 0;
+                for (admitted_parallel_calls, admitted_precomputed_results, 0..) |parallel_call, precomputed, group_index| {
+                    const was_cancelled = if (precomputed == null) blk: {
+                        const cancelled = attempts_slice[attempt_idx] == .cancelled;
+                        attempt_idx += 1;
+                        break :blk cancelled;
+                    } else false;
+                    if (!was_cancelled) if (parallel_scope.feedbacks[group_index]) |feedback| {
+                        try appendPermissionFeedbackAfterToolResult(deps, arena, &step_batch, parallel_call.id, &.{feedback});
+                    };
+                }
                 parallel_scope.finishGroup();
                 // A group that ran to its end as the step's last calls ends the
                 // step as a last single call does: the step's end reads the
@@ -20946,24 +21196,6 @@ fn processQueuedPromptLoop(
                     &within_turn_suffix,
                     &completed_tool_names,
                     &step_batch,
-                );
-                continue;
-            }
-            if (steering_yielded) {
-                try appendNotExecutedToolResult(
-                    deps,
-                    &stream_ctx.provisional_statuses,
-                    stream_ctx.alloc,
-                    arena,
-                    turn_id,
-                    tool_call,
-                    advertised_dynamic_tool_names,
-                    step_ctx,
-                    &within_turn_suffix,
-                    &completed_tool_names,
-                    &step_batch,
-                    "steering_yield_deferred",
-                    types.deferred_tool_result_output,
                 );
                 continue;
             }
@@ -21326,14 +21558,17 @@ fn processQueuedPromptLoop(
             const call_freshness: PreparedCallFreshness = if (is_file_mutation and
                 preparation_batch.preparations[tool_call_index] != null)
             fresh: {
-                const admission = tooling_tool_admission.prepareFileMutationCallForExecution(
+                const maybe_prep = if (preparation_batch.preparations[tool_call_index]) |*preparation|
+                    preparation
+                else
+                    null;
+                const freshness = prepareFileMutationForCall(
                     arena,
+                    deps,
+                    config,
                     tool_call,
-                    .{
-                        .tool_registry = deps.tool_registry,
-                        .workspace_root = config.workspace_root,
-                        .access_scope = config.access_scope,
-                    },
+                    maybe_prep,
+                    prepared_file_mutation,
                 ) catch |err| {
                     return settleFailedContextGate(
                         deps,
@@ -21345,15 +21580,6 @@ fn processQueuedPromptLoop(
                         err,
                     );
                 };
-                const maybe_prep = if (preparation_batch.preparations[tool_call_index]) |*preparation|
-                    preparation
-                else
-                    null;
-                const freshness = fileMutationAdmissionFreshness(admission, maybe_prep);
-                switch (admission) {
-                    .prepared => |prepared| prepared_file_mutation.* = prepared,
-                    .target_resolution_failure, .tool_failure, .not_file_mutation => {},
-                }
                 break :fresh freshness;
             } else if (preparation_batch.preparations[tool_call_index]) |*preparation|
                 preparedCallApplicableTargetsFreshness(
@@ -21469,17 +21695,7 @@ fn processQueuedPromptLoop(
                         "call_id={s} tool_name={s} generation={d} outcome={s}",
                         .{ tool_call.id, tool_call.name, decided.authority.generation, outcome },
                     );
-                    if (deps.tool_activity_recorder) |recorder| {
-                        recorder.record(tool_call.id, tool_call.name, .denied) catch |err| {
-                            debug_trace.eventf(
-                                "subagent",
-                                "tool_activity_projection_lag",
-                                step_ctx,
-                                "call_id={s} tool_name={s} phase=denied outcome={s}",
-                                .{ tool_call.id, tool_call.name, @errorName(err) },
-                            );
-                        };
-                    }
+                    recordToolActivity(deps, tool_call, .denied, step_ctx);
                     try appendNotExecutedToolResult(
                         deps,
                         &stream_ctx.provisional_statuses,
@@ -21861,17 +22077,7 @@ fn processQueuedPromptLoop(
                     null,
                     step_ctx,
                 );
-                if (deps.tool_activity_recorder) |recorder| {
-                    recorder.record(tool_call.id, tool_call.name, .denied) catch |err| {
-                        debug_trace.eventf(
-                            "subagent",
-                            "tool_activity_projection_lag",
-                            step_ctx,
-                            "call_id={s} tool_name={s} phase=denied outcome={s}",
-                            .{ tool_call.id, tool_call.name, @errorName(err) },
-                        );
-                    };
-                }
+                recordToolActivity(deps, tool_call, .denied, step_ctx);
                 continue;
             }
 
@@ -21885,24 +22091,13 @@ fn processQueuedPromptLoop(
                 );
                 return error.MissingToolExecutionAuthority;
             };
-            if (try tooling_tool_admission.callUsesCommandAuthority(
+            try validateExecutionAuthorityKind(
                 deps.tool_registry,
                 call_allocator,
                 tool_call,
-            )) {
-                if (execution_authority != .run_command) return error.InvalidRunCommandExecutionAuthority;
-            } else if (is_file_mutation) {
-                if (execution_authority != .file_mutation) {
-                    return error.InvalidFileMutationExecutionAuthority;
-                }
-            } else if (std.mem.eql(u8, tool_call.name, "vision")) {
-                switch (execution_authority) {
-                    .ordinary, .vision_paths => {},
-                    .run_command, .file_mutation => return error.InvalidVisionExecutionAuthority,
-                }
-            } else if (execution_authority != .ordinary) {
-                return error.UnexpectedCommandExecutionAuthority;
-            }
+                is_file_mutation,
+                execution_authority,
+            );
             const file_display_path = try runtime_tool_presentation.fileMutationDisplayPath(
                 call_allocator,
                 execution_authority,
@@ -21932,56 +22127,21 @@ fn processQueuedPromptLoop(
             // find (`src/core/agent/runtime/tests/tool_flow.zig`, "a subagent's
             // always approval of a command stores the session grant").
             if (decision == .always) {
-                if (execution_authority == .file_mutation) {
-                    const offer = execution_authority.file_mutation.grant_offer orelse
-                        return error.MissingToolExecutionAuthority;
-                    try runtime_tool_admission.applyFrozenFileMutationSessionGrants(
-                        arena,
-                        deps,
-                        &local_grants,
-                        offer.grants,
-                        permission_outcome.human_approval.shell_epoch,
-                    );
-                } else if (execution_authority == .vision_paths) {
-                    for (execution_authority.vision_paths.targets) |target| {
-                        try runtime_tool_admission.applyInitialSessionGrants(
-                            deps,
-                            arena,
-                            &local_grants,
-                            config.workspace_root,
-                            tool_call,
-                            permission_outcome.mcp_permission,
-                            target.canonical_path,
-                            permission_outcome.human_approval.shell_epoch,
-                        );
-                    }
-                } else {
-                    const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
-                }
+                try applyApprovedAlwaysGrants(
+                    arena,
+                    deps,
+                    &local_grants,
+                    config.workspace_root,
+                    tool_call,
+                    permission_outcome,
+                    execution_authority,
+                    advertised_dynamic_tool_names,
+                );
             }
 
             tool_scope.one_time_execution_grants_live = true;
-            const one_time_execution_grants = &tool_scope.one_time_execution_grants;
-            var execution_grants: []const PermissionGrant = if (live_authority) |resolved|
-                resolved.authority.grants
-            else
-                local_grants.items;
-            if (decision == .once and execution_authority == .file_mutation) {
-                try one_time_execution_grants.appendSlice(
-                    arena,
-                    execution_grants,
-                );
-                try runtime_tool_admission.appendOnceFileMutationExecutionGrants(
-                    arena,
-                    one_time_execution_grants,
-                    execution_authority.file_mutation,
-                    permission_outcome.human_approval.shell_epoch,
-                );
-                if (one_time_execution_grants.items.len > execution_grants.len) {
-                    execution_grants = one_time_execution_grants.items;
-                }
-            }
+            const base_execution_grants: []const PermissionGrant = if (live_authority) |resolved| resolved.authority.grants else local_grants.items;
+            const execution_grants = try buildExecutionGrants(arena, &tool_scope.one_time_execution_grants, base_execution_grants, permission_outcome);
 
             if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
@@ -22029,17 +22189,7 @@ fn processQueuedPromptLoop(
 
             debug_trace.eventf("tool", "before_tool_execution", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
             debug_trace.eventf("tool", "execution_start", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
-            if (deps.tool_activity_recorder) |recorder| {
-                recorder.record(tool_call.id, tool_call.name, .started) catch |err| {
-                    debug_trace.eventf(
-                        "subagent",
-                        "tool_activity_projection_lag",
-                        step_ctx,
-                        "call_id={s} tool_name={s} phase=started outcome={s}",
-                        .{ tool_call.id, tool_call.name, @errorName(err) },
-                    );
-                };
-            }
+            recordToolActivity(deps, tool_call, .started, step_ctx);
             const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             const expected_mcp_binding = for (advertised_dynamic_tools) |tool| {
@@ -22090,6 +22240,7 @@ fn processQueuedPromptLoop(
                     context_deferred_calls,
                     tool_call_index,
                 ),
+                .steer_yield_immediate = steering_yielded,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;
@@ -22222,51 +22373,21 @@ fn processQueuedPromptLoop(
                 }
             }
 
-            if (deps.tool_activity_recorder) |recorder| {
-                recorder.record(
-                    tool_call.id,
-                    tool_call.name,
-                    if (execution.status == .success) .succeeded else .failed,
-                ) catch |err| {
-                    debug_trace.eventf(
-                        "subagent",
-                        "tool_activity_projection_lag",
-                        step_ctx,
-                        "call_id={s} tool_name={s} phase={s} outcome={s}",
-                        .{
-                            tool_call.id,
-                            tool_call.name,
-                            if (execution.status == .success) "succeeded" else "failed",
-                            @errorName(err),
-                        },
-                    );
-                };
-            }
+            recordToolActivity(deps, tool_call, if (execution.status == .success) .succeeded else .failed, step_ctx);
 
             if (execution.committed_file_handoff != null) {
-                var prepared = try runtime_execution_memory.prepareToolModelOutput(
-                    arena,
-                    config,
-                    job.agent_settings.max_tool_result_bytes,
-                    tool_call,
-                    execution.model_output,
-                );
-                runtime_execution_memory.applyToolResultMemory(
-                    &prepared.memory,
-                    execution.tool_result_memory,
-                );
                 try runtime_tool_batch.processCommittedFileResult(
                     deps,
                     call_allocator,
                     arena,
+                    config,
+                    job.agent_settings.max_tool_result_bytes,
                     &within_turn_suffix,
                     &completed_tool_names,
                     &step_batch,
                     tool_call,
                     execution_call,
                     execution,
-                    prepared.model_output,
-                    prepared.memory,
                     committed_file_tool_name.?,
                     status_started,
                     file_display_path,
