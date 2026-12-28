@@ -5,18 +5,16 @@ const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const http_pool = @import("../shared/http_pool.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
-const SwapTarget = enum { app, preferences };
-const SnapshotSource = enum { live, admission };
 var trace_gen: std.atomic.Value(u64) = .init(0);
 
 pub const Runtime = struct {
     const Self = @This();
 
     alloc: Allocator,
-    /// Safe to copy by value only while unlocked and unshared (before worker threads start).
-    mutex: std.Io.Mutex = .init,
+    mutex: std.Io.Mutex = .init, // Copy by value only while unlocked and unshared (before worker threads start); main thread is sole writer.
     active_provider: model_provider.ProviderId = .gateway,
     model: std.ArrayList(u8) = .empty,
     definitions: @import("../config/configured_provider.zig").Registry = .{},
@@ -83,12 +81,14 @@ pub const Runtime = struct {
         target_provider: model_provider.ProviderId,
         owned_model: *[]u8,
     ) void {
-        const had_old = self.model.capacity > 0;
-        self.model.deinit(self.alloc);
+        self.mutex.lockUncancelable(io_mod.getIo());
+        const old = self.model.allocatedSlice();
         self.model = .fromOwnedSlice(owned_model.*);
         owned_model.* = &.{};
         self.active_provider = target_provider;
-        traceUnfixed(.app, true, had_old);
+        self.mutex.unlock(io_mod.getIo());
+        self.alloc.free(old);
+        tracePublish(.app, true, old.len > 0);
     }
 
     /// A provider choice counts even when it leaves the selection as it was,
@@ -156,13 +156,6 @@ fn subagentPreferences(app: anytype, agent: anytype) ?*const session_codec.Durab
     return null;
 }
 
-fn subagentPreferencesMut(app: anytype, agent: anytype) ?*session_codec.DurableSessionPreferences {
-    if (comptime !tracksSubagentPreferences(@TypeOf(app.*))) return null;
-    if (agent == &app.main_agent) return null;
-    if (agent.session_persistence.session_preferences) |*preferences| return preferences;
-    return null;
-}
-
 /// The provider of the agent on screen, for main-loop screen code.
 pub fn provider(app: anytype) model_provider.ProviderId {
     return providerOf(app, screenAgentIfTracked(app));
@@ -184,41 +177,45 @@ pub fn providerOf(app: anytype, agent: anytype) model_provider.ProviderId {
     @compileError("app must own provider_selection");
 }
 
-pub fn providerCopy(app: anytype, agent: anytype) model_provider.ProviderId {
-    traceSnapshot(.live, false, true, 1);
-    return providerOf(app, agent);
+fn selectionMutex(app: anytype) ?*std.Io.Mutex {
+    return if (comptime @typeInfo(@TypeOf(app)) == .pointer and @hasField(@TypeOf(app.*), "provider_selection") and @hasField(@FieldType(@TypeOf(app.*), "provider_selection"), "mutex")) &app.provider_selection.mutex else null;
 }
-
+pub fn providerCopy(app: anytype, agent: anytype) model_provider.ProviderId {
+    if (selectionMutex(app)) |mu| mu.lockUncancelable(io_mod.getIo());
+    const p = providerOf(app, agent);
+    if (selectionMutex(app)) |mu| mu.unlock(io_mod.getIo());
+    debug_trace.eventf("provider", "selection.snapshot", .{}, "v=1 source=live locked={} owned=true reads=1", .{selectionMutex(app) != null});
+    return p;
+}
 /// Copies `agent`'s provider and model under the selection lock; `alloc` owns `model`.
 pub fn selectionCopy(app: anytype, agent: anytype, alloc: Allocator) Allocator.Error!model_provider.ProviderSelection {
-    _ = alloc;
-    traceSnapshot(.live, false, false, 2);
-    return .{ .provider = providerOf(app, agent), .model = modelOf(app, agent) };
+    if (selectionMutex(app)) |mu| mu.lockUncancelable(io_mod.getIo());
+    const res: Allocator.Error!model_provider.ProviderSelection = if (alloc.dupe(u8, modelOf(app, agent))) |model_copy| .{ .provider = providerOf(app, agent), .model = model_copy } else |err| err;
+    if (selectionMutex(app)) |mu| mu.unlock(io_mod.getIo());
+    const copy = try res;
+    debug_trace.eventf("provider", "selection.snapshot", .{}, "v=1 source=live locked={} owned=true reads=1", .{selectionMutex(app) != null});
+    return copy;
 }
-
-pub noinline fn traceSnapshot(source: SnapshotSource, locked: bool, owned: bool, reads: u8) void {
-    debug_trace.eventf("provider", "selection.snapshot", .{}, "v=1 source={t} locked={} owned={} reads={d}", .{ source, locked, owned, reads });
+pub fn publishPreferences(app: anytype, alloc: Allocator, slot: *?session_codec.DurableSessionPreferences, next: session_codec.DurableSessionPreferences) void {
+    if (selectionMutex(app)) |mu| mu.lockUncancelable(io_mod.getIo());
+    const prev = slot.*;
+    slot.* = next;
+    if (selectionMutex(app)) |mu| mu.unlock(io_mod.getIo());
+    const old: []const u8 = if (prev) |p| if (p.model.len > 0 and p.model.ptr != next.model.ptr) p.model else &.{} else &.{};
+    alloc.free(old);
+    if (comptime @typeInfo(@TypeOf(app)) == .pointer) if (if (prev) |p| p.model.ptr != next.model.ptr or p.model.len != next.model.len or !p.provider.same_authority(next.provider) else true) tracePublish(.preferences, selectionMutex(app) != null, old.len > 0);
 }
-
-pub noinline fn traceUnfixed(target: SwapTarget, atomic: bool, freed: bool) void {
+pub fn replacePreferencesModel(app: anytype, slot: *?session_codec.DurableSessionPreferences, next_provider: ?model_provider.ProviderId, value: []const u8) !void {
+    var next = slot.* orelse return;
+    next.model = try app.alloc.dupe(u8, value);
+    if (next_provider) |p| next.provider = p;
+    publishPreferences(app, app.alloc, slot, next);
+}
+noinline fn tracePublish(target: enum { app, preferences }, synced: bool, freed: bool) void {
     if (!debug_trace.isScopeEnabled("provider")) return;
     const gen = trace_gen.fetchAdd(1, .monotonic) + 1;
-    if (freed) debug_trace.eventf("provider", "selection.free", .{}, "v=1 target={t} gen={d} synced=false after_swap=false", .{ target, gen });
-    debug_trace.eventf("provider", "selection.swap", .{}, "v=1 target={t} gen={d} synced=false atomic={}", .{ target, gen, atomic });
-}
-
-fn replacePreferencesUnfixed(
-    app: anytype,
-    preferences: *session_codec.DurableSessionPreferences,
-    next_provider: ?model_provider.ProviderId,
-    value: []const u8,
-) !void {
-    const owned = try app.alloc.dupe(u8, value);
-    const had_old = preferences.model.len > 0;
-    app.alloc.free(preferences.model);
-    preferences.model = owned;
-    if (next_provider) |selected_provider| preferences.provider = selected_provider;
-    traceUnfixed(.preferences, next_provider == null, had_old);
+    debug_trace.eventf("provider", "selection.swap", .{}, "v=1 target={t} gen={d} synced={} atomic=true", .{ target, gen, synced });
+    if (freed) debug_trace.eventf("provider", "selection.free", .{}, "v=1 target={t} gen={d} synced={} after_swap=true", .{ target, gen, synced });
 }
 
 /// `agent`'s model: its own session's preference when it keeps one, else the
@@ -228,11 +225,7 @@ fn replacePreferencesUnfixed(
 pub fn replaceModelFor(app: anytype, agent: anytype, value: []const u8) !void {
     const App = @TypeOf(app.*);
     if (comptime tracksSubagentPreferences(App) and @hasField(App, "main_agent")) {
-        if (agent != &app.main_agent) {
-            const preferences = subagentPreferencesMut(app, agent) orelse return;
-            try replacePreferencesUnfixed(app, preferences, null, value);
-            return;
-        }
+        if (agent != &app.main_agent) return replacePreferencesModel(app, &agent.session_persistence.session_preferences, null, value);
     }
     return replaceAppModel(app, value);
 }
@@ -245,20 +238,13 @@ pub fn replaceSelectionFor(
 ) !void {
     const App = @TypeOf(app.*);
     if (comptime tracksSubagentPreferences(App) and @hasField(App, "main_agent")) {
-        if (agent != &app.main_agent) {
-            const preferences = subagentPreferencesMut(app, agent) orelse return;
-            try replacePreferencesUnfixed(app, preferences, selected_provider, value);
-            return;
-        }
+        if (agent != &app.main_agent) return replacePreferencesModel(app, &agent.session_persistence.session_preferences, selected_provider, value);
     }
     return replaceAppSelection(app, selected_provider, value);
 }
 
 pub fn replaceModel(app: anytype, value: []const u8) !void {
-    if (subagentPreferencesMut(app, screenAgentIfTracked(app))) |preferences| {
-        try replacePreferencesUnfixed(app, preferences, null, value);
-        return;
-    }
+    if (comptime tracksSubagentPreferences(@TypeOf(app.*))) if (screenAgentIfTracked(app) != &app.main_agent and screenAgentIfTracked(app).session_persistence.session_preferences != null) return replacePreferencesModel(app, &screenAgentIfTracked(app).session_persistence.session_preferences, null, value);
     return replaceAppModel(app, value);
 }
 
@@ -285,10 +271,7 @@ pub fn replaceSelection(
     selected_provider: model_provider.ProviderId,
     value: []const u8,
 ) !void {
-    if (subagentPreferencesMut(app, screenAgentIfTracked(app))) |preferences| {
-        try replacePreferencesUnfixed(app, preferences, selected_provider, value);
-        return;
-    }
+    if (comptime tracksSubagentPreferences(@TypeOf(app.*))) if (screenAgentIfTracked(app) != &app.main_agent and screenAgentIfTracked(app).session_persistence.session_preferences != null) return replacePreferencesModel(app, &screenAgentIfTracked(app).session_persistence.session_preferences, selected_provider, value);
     return replaceAppSelection(app, selected_provider, value);
 }
 
@@ -424,4 +407,193 @@ test "ensureGatewayHttpPool allocates one PoolPair once and frees it on deinit" 
     try std.testing.expectEqual(@as(usize, 0), first.side_call.freeConnectionCount());
     runtime.ensureGatewayHttpPool();
     try std.testing.expectEqual(first, runtime.gateway_http_pool.?);
+}
+
+const test_io = if (builtin.is_test) @import("../shared/io.zig") else void;
+pub const TestLockAllocator = if (builtin.is_test) struct {
+    s: struct { child: Allocator, mutex: *std.Io.Mutex, live_ptr: ?*const [*]u8 = null, alloc_locked: bool = false, free_unlocked: bool = false },
+    c: struct { a: usize = 0, f: usize = 0, au: usize = 0, fl: usize = 0, lv: usize = 0 } = .{},
+    pub fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = a, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = f } };
+    }
+    fn note(self: *@This(), on: bool, len: usize, want_lock: bool, ptr: ?[*]u8) void {
+        if (!on or len == 0) return;
+        const u = self.s.mutex.tryLock();
+        if (u) self.s.mutex.unlock(test_io.getIo());
+        if (want_lock) self.c.a += 1 else self.c.f += 1;
+        if (want_lock) self.c.au += @intFromBool(u) else self.c.fl += @intFromBool(!u);
+        self.c.lv += @intFromBool(ptr != null and self.s.live_ptr != null and self.s.live_ptr.?.* == ptr.?);
+    }
+    fn a(ctx: *anyopaque, n: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.note(self.s.alloc_locked, n, true, null);
+        return self.s.child.rawAlloc(n, al, ra);
+    }
+    fn f(ctx: *anyopaque, b: []u8, al: std.mem.Alignment, ra: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.note(self.s.free_unlocked, b.len, false, b.ptr);
+        self.s.child.rawFree(b, al, ra);
+    }
+} else void;
+pub const TestProviderTrace = if (builtin.is_test) struct {
+    s: struct { tmp: std.testing.TmpDir, path: []u8 },
+    pub fn start(alloc: Allocator) !@This() {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir = try test_io.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(dir);
+        const path = try std.Io.Dir.path.join(alloc, &.{ dir, "p.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, "provider");
+        return .{ .s = .{ .tmp = tmp, .path = path } };
+    }
+    pub fn finish(self: *const @This(), alloc: Allocator, max_bytes: usize) ![]u8 {
+        debug_trace.shutdown();
+        var file = try std.Io.Dir.openFileAbsolute(test_io.getIo(), self.s.path, .{});
+        defer file.close(test_io.getIo());
+        return test_io.readFileToEnd(alloc, &file, max_bytes);
+    }
+    pub fn deinit(self: *@This(), alloc: Allocator) void {
+        debug_trace.resetForTest();
+        alloc.free(self.s.path);
+        self.s.tmp.cleanup();
+    }
+} else void;
+const SyncTestApp = struct { alloc: Allocator, main_agent: agents.Agent = .{}, screen_owner: ?*agents.Agent = null, provider_selection: Runtime };
+pub fn expectTestSelectionTrace(alloc: Allocator, log: []const u8, want_swaps: usize, want_frees: usize, min_snaps: usize, forbid: []const []const u8) !void {
+    if (comptime !builtin.is_test) return;
+    const find = std.mem.find;
+    for (forbid) |needle| try std.testing.expect(find(u8, log, needle) == null);
+    var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
+    defer seen.deinit(alloc);
+    var st: struct { n: [3]usize = .{ 0, 0, 0 }, it: std.mem.SplitIterator(u8, .scalar) } = .{ .it = std.mem.splitScalar(u8, log, '\n') };
+    while (st.it.next()) |line| {
+        if (find(u8, line, "[provider] event=selection.") == null) continue;
+        try std.testing.expect(find(u8, line, "v=1") != null);
+        const is_swap = find(u8, line, "event=selection.swap") != null;
+        if (is_swap or find(u8, line, "event=selection.free") != null) {
+            const gp = (find(u8, line, "gen=") orelse return error.TestExpectedTraceField) + 4;
+            const key = (@as(u128, @intFromBool(find(u8, line, "target=app") != null)) << 64) | try std.fmt.parseInt(u64, line[gp .. gp + (std.mem.findScalar(u8, line[gp..], ' ') orelse line.len - gp)], 10);
+            try std.testing.expect(find(u8, line, "synced=true") != null and (find(u8, line, "target=app") != null or find(u8, line, "target=preferences") != null) and if (is_swap) find(u8, line, "atomic=true") != null else find(u8, line, "after_swap=true") != null and seen.contains(key));
+            if (is_swap) try seen.put(alloc, key, {});
+            st.n[@intFromBool(!is_swap)] += 1;
+        } else if (find(u8, line, "event=selection.snapshot") != null) {
+            try std.testing.expect(find(u8, line, "locked=true owned=true reads=1") != null);
+            st.n[2] += 1;
+        }
+    }
+    try std.testing.expect(st.n[0] == want_swaps and st.n[1] == want_frees and st.n[2] >= min_snaps);
+}
+fn expectProbeBlocks(app: *SyncTestApp, child: *agents.Agent, op: enum { adopt, snap, prov, child_replace }) !void {
+    const ev = @import("../shared/testing_event.zig");
+    var st: struct { s: std.Io.Event = .unset, d: std.Io.Event = .unset, u: bool = false, th: @import("../shared/testing_threads.zig").Starter = .{}, ar: std.heap.ArenaAllocator, b: []u8 } = .{ .ar = .init(app.alloc), .b = if (op == .adopt) try app.alloc.dupe(u8, "probe/next") else &.{} };
+    defer st.ar.deinit();
+    defer if (st.b.len > 0) app.alloc.free(st.b);
+    const W = struct {
+        fn run(a: *SyncTestApp, c: *agents.Agent, w: @TypeOf(op), p: @TypeOf(&st)) void {
+            p.s.set(test_io.getIo());
+            switch (w) {
+                .adopt => a.provider_selection.adoptOwned(.google, &p.b),
+                .snap => _ = selectionCopy(a, &a.main_agent, p.ar.allocator()) catch {},
+                .prov => _ = providerCopy(a, &a.main_agent),
+                .child_replace => replaceModelFor(a, c, "probe/child") catch {},
+            }
+            p.d.set(test_io.getIo());
+        }
+    };
+    app.provider_selection.mutex.lockUncancelable(test_io.getIo());
+    const t = try st.th.spawn(W.run, .{ app, child, op, &st });
+    defer t.join();
+    defer if (!st.u) app.provider_selection.mutex.unlock(test_io.getIo());
+    try std.testing.expect(ev.setInTime(&st.s));
+    const early = ev.setWithin(&st.d, 10);
+    app.provider_selection.mutex.unlock(test_io.getIo());
+    st.u = true;
+    try std.testing.expect(!early and ev.setInTime(&st.d));
+}
+fn finishTraceCheck(trace: *const TestProviderTrace, alloc: Allocator, max: usize, sw: usize, fr: usize, sn: usize, forbid: []const []const u8) !void {
+    const log = try trace.finish(alloc, max);
+    defer alloc.free(log);
+    try expectTestSelectionTrace(alloc, log, sw, fr, sn, forbid);
+}
+test "provider selection sync: replaces after swap and unlock and snapshots own copies" {
+    const base = std.testing.allocator;
+    var s: struct { app: SyncTestApp, child: agents.Agent = .{}, trace: TestProviderTrace } = .{ .app = .{ .alloc = base, .provider_selection = .init(base) }, .trace = try .start(base) };
+    defer s.app.provider_selection.deinit();
+    defer s.trace.deinit(base);
+    try replaceSelectionFor(&s.app, &s.app.main_agent, .gateway, "gw/init");
+    s.child.session_persistence.session_preferences = try testPreferences(base, "gw/child");
+    defer base.free(s.child.session_persistence.session_preferences.?.model);
+    var chk: TestLockAllocator = .{ .s = .{ .child = base, .mutex = &s.app.provider_selection.mutex, .alloc_locked = true } };
+    var a: struct { r: std.heap.ArenaAllocator, c: std.heap.ArenaAllocator } = .{ .r = .init(chk.allocator()), .c = .init(chk.allocator()) };
+    defer a.r.deinit();
+    defer a.c.deinit();
+    const rs = try selectionCopy(&s.app, &s.app.main_agent, a.r.allocator());
+    const cs = try selectionCopy(&s.app, &s.child, a.c.allocator());
+    try std.testing.expect(rs.model.ptr != s.app.provider_selection.model.items.ptr and cs.model.ptr != s.child.session_persistence.session_preferences.?.model.ptr and chk.c.a >= 2 and chk.c.au == 0);
+    chk = .{ .s = .{ .child = base, .mutex = &s.app.provider_selection.mutex, .live_ptr = &s.app.provider_selection.model.items.ptr, .free_unlocked = true } };
+    s.app.provider_selection.alloc = chk.allocator();
+    defer s.app.provider_selection.alloc = base;
+    try replaceModelFor(&s.app, &s.app.main_agent, "gw/root-replacement-longer");
+    try replaceSelectionFor(&s.app, &s.app.main_agent, .codex, "cx/root-final-longer");
+    chk.s.live_ptr = &s.child.session_persistence.session_preferences.?.model.ptr;
+    s.app.alloc = chk.allocator();
+    defer s.app.alloc = base;
+    try replaceSelectionFor(&s.app, &s.child, .grok, "gk/child-replacement-longer");
+    chk.s.free_unlocked = false;
+    try std.testing.expect(chk.c.f == 3 and chk.c.lv == 0 and chk.c.fl == 0 and std.mem.eql(u8, "gw/init", rs.model) and std.mem.eql(u8, "gw/child", cs.model) and providerCopy(&s.app, &s.app.main_agent).eql(.codex) and providerCopy(&s.app, &s.child).eql(.grok));
+    try finishTraceCheck(&s.trace, base, 64 * 1024, 4, 3, 4, &.{ "gw/", "cx/", "gk/" });
+    inline for (.{ .adopt, .snap, .prov, .child_replace }) |op| try expectProbeBlocks(&s.app, &s.child, op);
+}
+test "provider selection sync: fixed-seed concurrent updates stay valid and leak-free" {
+    const base = std.testing.allocator;
+    var s: struct { app: SyncTestApp, child: agents.Agent = .{}, cfg_b: model_provider.ProviderId = .{ .configured = .{ .bytes = @splat(0), .len = 37, .binding = @as([32]u8, @splat(0x22)) } } } = .{ .app = .{ .alloc = base, .provider_selection = .init(base) } };
+    defer s.app.provider_selection.deinit();
+    @memset(s.cfg_b.configured.bytes[0..37], 'b');
+    const pairs = [_]model_provider.ProviderSelection{ .{ .provider = .gateway, .model = "gw/a" }, .{ .provider = .gateway, .model = "gw/long-0123456789" }, .{ .provider = .codex, .model = "cx/a" }, .{ .provider = .codex, .model = "cx/long-0123456789" }, .{ .provider = .{ .configured = .{ .bytes = @splat('a'), .len = 64, .binding = @as([32]u8, @splat(0x11)) } }, .model = "ca/alpha-0123456789" }, .{ .provider = s.cfg_b, .model = "cb/beta" } };
+    s.child.session_persistence.session_preferences = try testPreferences(base, pairs[0].model);
+    defer base.free(s.child.session_persistence.session_preferences.?.model);
+    // Gate concurrent reads behind held-mutex probes so an unfixed build fails cleanly instead of racing.
+    inline for (.{ .adopt, .snap, .prov }) |op| try expectProbeBlocks(&s.app, &s.child, op);
+    try replaceSelectionFor(&s.app, &s.app.main_agent, pairs[0].provider, pairs[0].model);
+    const R = struct {
+        fn run(a: *SyncTestApp, c: *agents.Agent, tbl: []const model_provider.ProviderSelection, done: *std.atomic.Value(bool), bad: *std.atomic.Value(bool), cap: usize) void {
+            var ar: std.heap.ArenaAllocator = .init(a.alloc);
+            defer ar.deinit();
+            var k: usize = 0;
+            while (true) : (k += 1) {
+                const tgt = if (k & 1 == 0) &a.main_agent else c;
+                const snap = selectionCopy(a, tgt, ar.allocator()) catch return bad.store(true, .release);
+                const pr = providerCopy(a, tgt);
+                var ok: [2]bool = .{ false, false };
+                for (tbl) |p| ok = .{ ok[0] or (snap.provider.same_authority(p.provider) and std.mem.eql(u8, snap.model, p.model)), ok[1] or pr.same_authority(p.provider) };
+                if (!ok[0] or !ok[1]) return bad.store(true, .release);
+                _ = ar.reset(.retain_capacity);
+                if (done.load(.acquire) or (cap > 0 and k + 1 >= cap)) return;
+            }
+        }
+    };
+    var w: struct { prng: std.Random.DefaultPrng = .init(0x4b1d8f23), cur: [2]usize = .{ 0, 0 } } = .{};
+    inline for (.{ .{ 64, true }, .{ 2000, false } }) |ph| {
+        var trace: TestProviderTrace = if (ph[1]) try .start(base) else undefined;
+        defer if (ph[1]) trace.deinit(base);
+        var fl: struct { done: std.atomic.Value(bool) = .init(false), bad: std.atomic.Value(bool) = .init(false) } = .{};
+        {
+            const ts = [2]std.Thread{ try std.Thread.spawn(.{}, R.run, .{ &s.app, &s.child, &pairs, &fl.done, &fl.bad, if (ph[1]) @as(usize, 64) else 0 }), try std.Thread.spawn(.{}, R.run, .{ &s.app, &s.child, &pairs, &fl.done, &fl.bad, if (ph[1]) @as(usize, 64) else 0 }) };
+            defer for (ts) |t| t.join();
+            defer fl.done.store(true, .release);
+            for (0..ph[0]) |_| {
+                const sl: usize = @intFromBool(w.prng.random().boolean());
+                const idx = if (w.cur[sl] < 4 and w.prng.random().boolean()) w.cur[sl] ^ 1 else w.prng.random().uintLessThan(usize, pairs.len);
+                if (w.cur[sl] < 4 and idx == w.cur[sl] ^ 1) try replaceModelFor(&s.app, if (sl == 0) &s.app.main_agent else &s.child, pairs[idx].model) else if (sl == 0 and idx >= 4) {
+                    var owned = try base.dupe(u8, pairs[idx].model);
+                    s.app.provider_selection.adoptOwned(pairs[idx].provider, &owned);
+                } else try replaceSelectionFor(&s.app, if (sl == 0) &s.app.main_agent else &s.child, pairs[idx].provider, pairs[idx].model);
+                w.cur[sl] = idx;
+            }
+        }
+        try std.testing.expect(!fl.bad.load(.acquire));
+        if (ph[1]) try finishTraceCheck(&trace, base, 512 * 1024, ph[0], ph[0], 4, &.{ "gw/", "cx/", "ca/", "cb/" });
+    }
 }

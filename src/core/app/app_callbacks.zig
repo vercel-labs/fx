@@ -444,7 +444,7 @@ pub fn Bindings(comptime App: type) type {
         pub fn agentRuntimeDeps(app: *App, agent: *AppAgent) agent_runtime.AgentRuntimeDeps {
             var deps: agent_runtime.AgentRuntimeDeps = .{
                 .ctx = @ptrCast(agent),
-                .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
+                .agent_stream_provider = if (comptime !@hasDecl(App, "providerSet") and @hasDecl(App, "agentStreamProvider"))
                     app.agentStreamProvider(agent)
                 else
                     agent_stream_provider.unavailable_provider,
@@ -1180,7 +1180,7 @@ pub fn Bindings(comptime App: type) type {
             // Checked before any cached list is read, so a provider whose catalog
             // is not authoritative never rejects an override.
             if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
-            if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
+            if (!app.providerSet().select(provider_runtime.providerCopy(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
                 // Wait a moment for a still-loading catalog so early delegation
                 // does not skip matching. Cancellation, and a catalog still
@@ -1253,7 +1253,7 @@ pub fn Bindings(comptime App: type) type {
                 return app.resolvedModelCapabilities(model);
             }
             if (comptime @hasDecl(App, "providerSet")) {
-                return app.providerSet().select(provider_runtime.providerOf(app, agent)).fallbackModelCapabilities(model);
+                return app.providerSet().select(provider_runtime.providerCopy(app, agent)).fallbackModelCapabilities(model);
             }
             return model_capabilities.capabilitiesForModel(model);
         }
@@ -1297,7 +1297,7 @@ pub fn Bindings(comptime App: type) type {
                 return app.resolvedModelCapabilities(model);
             }
             if (comptime @hasDecl(App, "providerSet")) {
-                return app.providerSet().select(provider_runtime.providerOf(app, agent)).fallbackModelCapabilities(model);
+                return app.providerSet().select(provider_runtime.providerCopy(app, agent)).fallbackModelCapabilities(model);
             }
             return model_capabilities.capabilitiesForModel(model);
         }

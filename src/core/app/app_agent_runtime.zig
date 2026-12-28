@@ -269,6 +269,8 @@ pub fn Runtime(comptime App: type) type {
                 .grants = &.{},
                 .rules = try app_permission_runtime.Runtime(App).rulesCopy(app, rules_arena),
             };
+            const selection: model_provider.ProviderSelection = if (childRun(agent)) |run| .{ .provider = run.admission.provider, .model = run.admission.model } else try provider_runtime.selectionCopy(app, agent, rules_arena);
+            if (childRun(agent) != null) debug_trace.eventf("provider", "selection.snapshot", .{}, "v=1 source=admission locked=false owned=false reads=0", .{});
             return toolContextWithAuthority(
                 app,
                 agent,
@@ -280,6 +282,7 @@ pub fn Runtime(comptime App: type) type {
                 gateway_retry_count,
                 gateway_chat_url,
                 authority,
+                selection,
             );
         }
 
@@ -472,6 +475,7 @@ pub fn Runtime(comptime App: type) type {
             gateway_chat_url: []const u8,
             admission: subagent_domain.AdmissionSnapshot,
         ) tool_runtime.Context {
+            debug_trace.eventf("provider", "selection.snapshot", .{}, "v=1 source=admission locked=false owned=false reads=0", .{});
             return toolContextWithAuthority(
                 app,
                 agent,
@@ -487,6 +491,7 @@ pub fn Runtime(comptime App: type) type {
                     .grants = admission.grants,
                     .rules = admission.rules,
                 },
+                .{ .provider = admission.provider, .model = admission.model },
             );
         }
 
@@ -501,6 +506,7 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
             authority: ToolAuthorityView,
+            selection: model_provider.ProviderSelection,
         ) tool_runtime.Context {
             const host_workspace = appHostWorkspaceInfo(app);
             const workspace = turnWorkspace(app);
@@ -510,9 +516,10 @@ pub fn Runtime(comptime App: type) type {
                     app_session_runtime.Runtime(App).childCapability(agent)
                 else
                     null;
-            const selected_provider = provider_runtime.providerOf(app, agent);
+            const selected_provider = selection.provider;
+            const provider_bundle = if (comptime @hasDecl(App, "providerSet")) app.providerSet().select(selected_provider) else {};
             const provider_capabilities = if (comptime @hasDecl(App, "providerSet"))
-                app.providerSet().select(selected_provider).capabilities
+                provider_bundle.capabilities
             else if (selected_provider == .gateway)
                 provider_set.Bundle.Capabilities{ .fx_search = true, .vision_fallback = true }
             else
@@ -533,10 +540,7 @@ pub fn Runtime(comptime App: type) type {
                 // "a tool call keeps the sign-in a refresh replaces, and web
                 // search follows the app's").
                 .api_key = "",
-                .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
-                    app.agentStreamProvider(agent)
-                else
-                    agent_stream_provider.unavailable_provider,
+                .agent_stream_provider = if (comptime @hasDecl(App, "providerSet")) provider_bundle.agent_stream_or_unavailable() else if (comptime @hasDecl(App, "agentStreamProvider")) app.agentStreamProvider(agent) else agent_stream_provider.unavailable_provider,
                 .gateway_team = null,
                 .credential_source = app.auth.credentialSource(),
                 .account_id = null,
@@ -547,7 +551,7 @@ pub fn Runtime(comptime App: type) type {
                     app.auth.secretStore()
                 else
                     host.unavailable_secret_store,
-                .model = provider_runtime.modelOf(app, agent),
+                .model = selection.model,
                 .gateway_retry_count = gateway_retry_count,
                 .gateway_chat_url = gateway_chat_url,
                 .agent_step_limit = app.agent_step_limit,
@@ -594,7 +598,7 @@ pub fn Runtime(comptime App: type) type {
                     .allow_sandboxed => .allow_sandboxed,
                     .prompt => .prompt,
                 } else .none,
-                .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
+                .permission_reviewer_provider = if (comptime @hasDecl(App, "providerSet")) provider_bundle.permission_reviewer else if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
                 .tracker = &agent.change_tracker,
                 .mcp_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onMcpProgress },
                 .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onCommandStatus } else null,
@@ -618,7 +622,7 @@ pub fn Runtime(comptime App: type) type {
                 ctx.web_fetch_progress = .{ .context = @ptrCast(agent), .on_progress = app_callbacks.Bindings(App).onWebFetchProgress };
             }
             if (comptime @hasField(App, "web_search_runtime")) {
-                if (provider_capabilities.fx_search) {
+                if (provider_capabilities.fx_search and !(childRun(agent) != null or (if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false))) {
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
                 }
                 ctx.web_search_runtime_ready = false;
@@ -646,7 +650,6 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime agents.hasAgentField(App, "mcp_call")) ctx.mcp_call_agent = mcpCallAgent(agent);
             if (childRun(agent)) |run| applyChildToolContext(app, &ctx, run);
-            provider_runtime.traceSnapshot(.live, false, false, 2 + @as(u8, @intFromBool(@hasDecl(App, "agentStreamProvider"))) + @as(u8, @intFromBool(@hasDecl(App, "permissionReviewerProvider"))));
             return ctx;
         }
 
@@ -1326,20 +1329,19 @@ pub fn Runtime(comptime App: type) type {
             ctx.account_id = credential.accountId();
             ctx.gateway_team = credential.tenant();
             if (comptime @hasField(App, "web_search_runtime") and agents.hasAgentField(App, "session")) {
-                if (ctx.provider_capabilities.fx_search) {
+                const child = childRun(agent) != null or (if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false);
+                if (ctx.provider_capabilities.fx_search and !child) {
                     app.web_search_runtime.configure(.{
                         .api_key = credential_secret,
                         .credential_source = credential_source,
                         .gateway_team = credential.tenant(),
-                        .worker_model = provider_runtime.modelOf(app, agent),
+                        .worker_model = ctx.model,
                         .gateway_retry_count = gateway_retry_count,
                         .gateway_chat_url = gateway_chat_url,
                     });
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
-                }
-                const child = childRun(agent) != null or (if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false);
-                const configured = ctx.provider_capabilities.fx_search;
-                debug_trace.eventf("provider", "selection.lease_apply", .{}, "v=1 child={} web_search={} source={s}", .{ child, configured, if (configured) @as([]const u8, "live") else "none" });
+                } else if (child) ctx.web_search_backend = null;
+                debug_trace.eventf("provider", "selection.lease_apply", .{}, "v=1 child={} web_search={} source={s}", .{ child, ctx.provider_capabilities.fx_search and !child, if (ctx.provider_capabilities.fx_search and !child) @as([]const u8, "snapshot") else "none" });
             }
         }
 
@@ -2829,8 +2831,7 @@ const FakeApp = struct {
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     workspace_root: []const u8 = "/tmp/workspace",
     auth: auth_runtime.Runtime = .{},
-    selected_model: std.ArrayList(u8) = .empty,
-    selected_provider: model_provider.ProviderId = .gateway,
+    provider_selection: provider_runtime.Runtime,
     permission_engine: permissions.PermissionEngine = .{},
     agent_step_limit: usize = 8,
     fast_mode: bool = true,
@@ -2895,6 +2896,7 @@ const FakeApp = struct {
         const lifecycle_view = lifecycle_runtime.freeze();
         var app = FakeApp{
             .alloc = alloc,
+            .provider_selection = .init(alloc),
             .lifecycle_runtime = lifecycle_runtime,
             .lifecycle_view = lifecycle_view,
             .main_agent = .{ .context_snapshot = try makeTestContextSnapshot(alloc, "test.default_context", "project context") },
@@ -2908,7 +2910,7 @@ const FakeApp = struct {
         defer credential.deinit(alloc);
         _ = app.auth.adoptCredential(alloc, &credential);
         errdefer app.auth.deinit(alloc);
-        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.provider_selection.replaceModel("test-model");
         return app;
     }
 
@@ -2978,7 +2980,7 @@ const FakeApp = struct {
 
     fn deinit(self: *FakeApp) void {
         self.auth.deinit(self.alloc);
-        self.selected_model.deinit(self.alloc);
+        self.provider_selection.deinit();
         self.read_rule_patterns.deinit(self.alloc);
         self.menu_servers.deinit(self.alloc);
         if (self.reload_rules) |*rules| rules.deinit(self.alloc);
@@ -3526,7 +3528,7 @@ test "app prompt projection configures web search then blocks native execution" 
     var messages: std.ArrayList(ChatMessage) = .empty;
     defer messages.deinit(arena);
     try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
-    try app.appendRuntimeContextMessage(app.agent(), arena, app.selected_model.items, &messages);
+    try app.appendRuntimeContextMessage(app.agent(), arena, app.provider_selection.selection().model, &messages);
 
     {
         var live = try app.web_search_runtime.inputsSnapshot(alloc);
@@ -3575,7 +3577,7 @@ test "app prompt projection configures web search then blocks native execution" 
         var live = try app.web_search_runtime.inputsSnapshot(alloc);
         defer live.deinit(alloc);
         try std.testing.expectEqualStrings(turn_key, live.api_key);
-        try std.testing.expectEqualStrings(app.selected_model.items, live.worker_model);
+        try std.testing.expectEqualStrings(app.provider_selection.selection().model, live.worker_model);
         try std.testing.expectEqual(@as(usize, 2), live.gateway_retry_count);
         try std.testing.expectEqualStrings(test_gateway_chat_url, live.gateway_chat_url);
     }
@@ -3608,7 +3610,7 @@ test "app ChatGPT route removes Gateway-backed auxiliary capabilities" {
     };
     defer credential.deinit(alloc);
     _ = app.auth.adoptCredential(alloc, &credential);
-    app.selected_provider = .codex;
+    try app.provider_selection.replaceSelection(.codex, "test-model");
 
     const ctx = try Runtime(FakeApp).toolContext(
         &app,
@@ -4154,7 +4156,7 @@ test "app agent runtime appends static and transient context through configured 
     app.permission_engine.mode = .auto;
 
     try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
-    try Runtime(FakeApp).appendTransientRuntimeContextMessage(&app, (&app).agent(), arena, app.selected_model.items, &messages);
+    try Runtime(FakeApp).appendTransientRuntimeContextMessage(&app, (&app).agent(), arena, app.provider_selection.selection().model, &messages);
 
     try std.testing.expectEqual(@as(usize, 2), messages.items.len);
     try std.testing.expectEqual(types.ChatRole.system, messages.items[0].role);
@@ -6818,4 +6820,52 @@ test "subagent openMcpCall resolution rejects ended turn, replaced turn, and can
     bridge = built.bridge;
     hook.mode = .cancel_only;
     try std.testing.expectError(error.AgentEnded, Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, &cancel));
+}
+
+test "provider selection sync: toolContext copies model into caller arena" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var trace = try provider_runtime.TestProviderTrace.start(alloc);
+    defer trace.deinit(alloc);
+    const live_ptr = app.provider_selection.model.items.ptr;
+    const ctx = try testToolContext(&app);
+    // Check non-aliasing before mutating so an unfixed borrowed slice fails without reading freed memory.
+    try std.testing.expect(ctx.model.ptr != live_ptr);
+    try provider_runtime.replaceModelFor(&app, app.agent(), "replacement/much-longer-model-name-0123456789");
+    try std.testing.expectEqualStrings("test-model", ctx.model);
+    const log = try trace.finish(alloc, 16 * 1024);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "event=selection.snapshot v=1 source=live locked=true owned=true reads=1") != null and std.mem.find(u8, log, "test-model") == null and std.mem.find(u8, log, "replacement/") == null);
+}
+test "provider selection sync: applyCredentialLease skips subagent web search and uses snapshot for root" {
+    const alloc = std.testing.allocator;
+    var s: struct { app: FakeApp, trace: provider_runtime.TestProviderTrace } = .{ .app = try .init(alloc), .trace = undefined };
+    defer s.app.deinit();
+    s.app.web_search_runtime.configure(.{ .api_key = "root-key", .credential_source = .ai_gateway_api_key, .worker_model = "root/model", .gateway_retry_count = 1, .gateway_chat_url = test_gateway_chat_url });
+    var ctx = try testToolContext(&s.app);
+    s.trace = try .start(alloc);
+    defer s.trace.deinit(alloc);
+    defer if (s.app.main_agent.child_run) |*r| r.deinit(alloc);
+    s.app.main_agent.child_run = .{ .child_id = try alloc.dupe(u8, "child"), .admission = try subagent_domain.captureAdmission(alloc, .{ .parent_id = "parent", .source_id = "parent", .model = "sub/model", .effort = .auto }), .authority_resolver = undefined };
+    for ([_]bool{ true, false }) |has_run| {
+        s.app.main_agent.role = if (has_run) .instance else .subagent;
+        ctx.web_search_backend = null;
+        Runtime(FakeApp).applyCredentialLease(&s.app, s.app.agent(), &ctx, .{ .direct = .{ .secret_bytes = "child-key", .source = .ai_gateway_api_key } }, 2, test_gateway_chat_url);
+        var snap = try s.app.web_search_runtime.inputsSnapshot(alloc);
+        defer snap.deinit(alloc);
+        try std.testing.expect(ctx.web_search_backend == null and std.mem.eql(u8, "child-key", ctx.api_key) and std.mem.eql(u8, "root-key", snap.api_key) and std.mem.eql(u8, "root/model", snap.worker_model));
+        if (s.app.main_agent.child_run) |*r| r.deinit(alloc);
+        s.app.main_agent.child_run = null;
+    }
+    s.app.main_agent.role = .instance;
+    try provider_runtime.replaceModelFor(&s.app, s.app.agent(), "live/model");
+    ctx.model = "ctx-snapshot/model";
+    Runtime(FakeApp).applyCredentialLease(&s.app, s.app.agent(), &ctx, .{ .direct = .{ .secret_bytes = "next-key", .source = .ai_gateway_api_key } }, 2, test_gateway_chat_url);
+    var snap = try s.app.web_search_runtime.inputsSnapshot(alloc);
+    defer snap.deinit(alloc);
+    const log = try s.trace.finish(alloc, 16 * 1024);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.eql(u8, "next-key", snap.api_key) and std.mem.eql(u8, "ctx-snapshot/model", snap.worker_model) and std.mem.count(u8, log, "event=selection.lease_apply v=1 child=true web_search=false source=none") == 2 and std.mem.count(u8, log, "event=selection.lease_apply v=1 child=false web_search=true source=snapshot") == 1);
+    for ([_][]const u8{ "source=live", "root-key", "child-key", "next-key", "root/model", "sub/model", "ctx-snapshot/model", "live/model" }) |needle| try std.testing.expect(std.mem.find(u8, log, needle) == null);
 }

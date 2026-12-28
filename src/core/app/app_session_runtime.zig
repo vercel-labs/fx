@@ -893,11 +893,7 @@ pub fn Runtime(comptime App: type) type {
                     .ultrafast_mode = configured_ultrafast_mode,
                 },
             );
-            try replaceSessionPreferences(
-                app,
-                agent,
-                agent.session_persistence.workspace_preferences.?,
-            );
+            try replaceSessionPreferences(app, agent, agent.session_persistence.workspace_preferences.?);
             agent.session_persistence.fast_mode_model_bound = fast_mode_model_bound;
             if (agent.session_persistence.process_model_override) |model| {
                 app.alloc.free(model);
@@ -1088,19 +1084,12 @@ pub fn Runtime(comptime App: type) type {
         /// Saves the launch's provider and model into `agent`'s open session,
         /// once its catalog let the session keep them (`settleLaunchPair`).
         fn saveLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            if (agent.session_persistence.session_preferences == null) return;
             // A later instance runs its preferences' model, which the launch's
             // `--model`, `--provider`, or `FX_MODEL` set already
             // (`applyProcessModelOverride`), so only its saved session takes
             // the pair.
-            if (!isLaterInstance(app, agent)) {
-                const model = app.alloc.dupe(u8, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
-                const had_old = preferences.model.len > 0;
-                app.alloc.free(preferences.model);
-                preferences.provider = pair.provider;
-                preferences.model = model;
-                provider_runtime.traceUnfixed(.preferences, true, had_old);
-            }
+            if (!isLaterInstance(app, agent)) provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, pair.provider, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
             commitJsHostSnapshot(app, agent, "preferences", .keep);
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
@@ -1116,19 +1105,15 @@ pub fn Runtime(comptime App: type) type {
         /// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
         pub fn saveStartModel(app: *App, agent: *AppAgent, model: []const u8) void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const owned = app.alloc.dupe(u8, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
-            const had_old = preferences.model.len > 0;
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
-            provider_runtime.traceUnfixed(.preferences, true, had_old);
+            provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, null, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            const saved_prefs = agent.session_persistence.session_preferences orelse return;
             commitJsHostSnapshot(app, agent, "preferences", .keep);
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;
             var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
             defer saved.deinit(app.alloc);
-            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = preferences.provider, .model = model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
+            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = saved_prefs.provider, .model = saved_prefs.model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
         /// Saves `preferences` into `agent`'s open session.
@@ -1149,13 +1134,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn applyProcessModelOverride(app: *App, agent: *AppAgent) !void {
             const model = agent.session_persistence.process_model_override orelse return;
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const owned = try app.alloc.dupe(u8, model);
-            const had_old = preferences.model.len > 0;
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
-            if (agent.session_persistence.process_provider_override) |provider| preferences.provider = provider;
-            provider_runtime.traceUnfixed(.preferences, true, had_old);
+            try provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, agent.session_persistence.process_provider_override, model);
         }
 
         /// The v2 store's notice that converting a v1 session is slow, as a
@@ -1454,11 +1433,7 @@ pub fn Runtime(comptime App: type) type {
             // A session that carries the preferences of the one before has
             // the launch's flags in them already, with any change made since.
             if (carried == null) try takeLaunchChoices(app.alloc, &preferences, agent.session_persistence.launch_choices);
-            try replaceSessionPreferences(
-                app,
-                agent,
-                preferences,
-            );
+            try replaceSessionPreferences(app, agent, preferences);
             var permission_state = try agent.session.snapshotPermissionState(app.alloc);
             defer permission_state.deinit(app.alloc);
             agent.session_persistence.v2 = session_adapter.Session.create(app.alloc, v2_store, app.workspace_root, .app, .{
@@ -1489,11 +1464,7 @@ pub fn Runtime(comptime App: type) type {
                 return error.SessionPreferencesUnavailable;
             // Borrows the launch's model; both copies below own theirs.
             const preferences = if (carried == null) seed.withRunChoices(agent.session_persistence.launch_choices) else seed;
-            try replaceSessionPreferences(
-                app,
-                agent,
-                preferences,
-            );
+            try replaceSessionPreferences(app, agent, preferences);
             var state = try freshState(app, agent, preferences);
             errdefer state.deinit(app.alloc);
             if (agent.session_persistence.js_host_session) |*owner| owner.deinit(app.alloc);
@@ -2035,13 +2006,7 @@ pub fn Runtime(comptime App: type) type {
         /// sessions. The session saves the pair it carried
         /// (`commitRuntimePreferences`).
         fn keepRunPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) !void {
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const owned = try app.alloc.dupe(u8, pair.model);
-            const had_old = preferences.model.len > 0;
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
-            preferences.provider = pair.provider;
-            provider_runtime.traceUnfixed(.preferences, true, had_old);
+            try provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, pair.provider, pair.model);
         }
 
         fn releaseLiveSessionTransitionHold(app: *App, agent: *AppAgent) void {
@@ -4459,11 +4424,7 @@ pub fn Runtime(comptime App: type) type {
                 state.permission_state,
             );
             updateStaleShellHandles(app, agent, state.history);
-            try replaceSessionPreferences(
-                app,
-                agent,
-                state.preferences,
-            );
+            try replaceSessionPreferences(app, agent, state.preferences);
             agent.effort = state.preferences.effort;
             // Its own fast mode from its saved preferences, which started from
             // main's. The child is in context, so this is its own slot.
@@ -4514,11 +4475,7 @@ pub fn Runtime(comptime App: type) type {
                 if (agent.session_persistence.process_provider_override == null) pair.provider = state.preferences.provider;
             }
             const preferences = state.preferences.withRunChoices(choices);
-            try replaceSessionPreferences(
-                app,
-                agent,
-                preferences,
-            );
+            try replaceSessionPreferences(app, agent, preferences);
             try restoreRuntimePreferences(app, agent, preferences, resume_model);
             // The session's pair with the launch's flags, never the run's
             // model `restoreRuntimePreferences` laid over a later instance's.
@@ -5671,6 +5628,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (result.settings_error == null and !subagent) {
                 applyPreferencePatch(
+                    null,
                     app.alloc,
                     &agent.session_persistence.workspace_preferences,
                     patch,
@@ -9547,18 +9505,8 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.fast_mode_model_bound;
         }
 
-        fn replaceSessionPreferences(
-            app: *App,
-            agent: *AppAgent,
-            source: session_codec.DurableSessionPreferences,
-        ) !void {
-            const had_old = if (agent.session_persistence.session_preferences) |preferences| preferences.model.len > 0 else false;
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                source,
-            );
-            provider_runtime.traceUnfixed(.preferences, true, had_old);
+        fn replaceSessionPreferences(app: *App, agent: *AppAgent, source: session_codec.DurableSessionPreferences) !void {
+            provider_runtime.publishPreferences(app, app.alloc, &agent.session_persistence.session_preferences, try source.dupe(app.alloc));
         }
 
         fn applySessionPreferencePatch(
@@ -9566,13 +9514,12 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             patch: SessionPreferencePatch,
         ) !void {
-            const had_old = if (agent.session_persistence.session_preferences) |preferences| preferences.model.len > 0 else false;
             try applyPreferencePatch(
+                app,
                 app.alloc,
                 &agent.session_persistence.session_preferences,
                 patch,
             );
-            if (patch.model != null or patch.provider != null) provider_runtime.traceUnfixed(.preferences, true, patch.model != null and had_old);
         }
 
         fn warnDegraded(app: *App, agent: *AppAgent, err: anyerror) !void {
@@ -9779,21 +9726,18 @@ test "restored fast mode remains bound only for the configured model selection" 
 }
 
 fn applyPreferencePatch(
+    app: anytype,
     alloc: Allocator,
     target: *?session_codec.DurableSessionPreferences,
     patch: SessionPreferencePatch,
 ) !void {
     var current = target.* orelse return error.SessionPreferencesUnavailable;
     if (patch.provider) |provider| current.provider = provider;
-    if (patch.model) |model| {
-        const replacement = try alloc.dupe(u8, model);
-        alloc.free(current.model);
-        current.model = replacement;
-    }
+    if (patch.model) |model| current.model = try alloc.dupe(u8, model);
     if (patch.effort) |effort| current.effort = effort;
     if (patch.fast_mode) |fast_mode| current.fast_mode = fast_mode;
     if (patch.ultrafast_mode) |ultrafast_mode| current.ultrafast_mode = ultrafast_mode;
-    target.* = current;
+    provider_runtime.publishPreferences(app, alloc, target, current);
 }
 
 const TestHome = struct {
@@ -22479,4 +22423,32 @@ test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same 
     var distinct = base;
     distinct.assistant = @constCast("Next step prose.");
     try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(distinct, no_calls));
+}
+
+test "provider selection sync: applySessionPreferencePatch swaps child model before free" {
+    const base = std.testing.allocator;
+    const PatchApp = struct { alloc: Allocator, main_agent: agents.Agent = .{}, screen_owner: ?*agents.Agent = null, provider_selection: provider_runtime.Runtime };
+    var st: struct { app: PatchApp, child: agents.Agent = .{}, cap: TraceCapture, ar: std.heap.ArenaAllocator } = .{ .app = .{ .alloc = base, .provider_selection = .init(base) }, .cap = undefined, .ar = .init(base) };
+    defer st.app.provider_selection.deinit();
+    defer st.ar.deinit();
+    try provider_runtime.replaceSelectionFor(&st.app, &st.app.main_agent, .gateway, "main/model");
+    st.child.session_persistence.session_preferences = .{ .provider = .gateway, .model = try base.dupe(u8, "child/old"), .effort = .auto, .fast_mode = false };
+    defer base.free(st.child.session_persistence.session_preferences.?.model);
+    st.cap = try TraceCapture.start(base, "provider");
+    defer st.cap.deinit(base);
+    defer debug_trace.resetForTest();
+    const before = try provider_runtime.selectionCopy(&st.app, &st.child, st.ar.allocator());
+    try std.testing.expect(before.model.ptr != st.child.session_persistence.session_preferences.?.model.ptr);
+    var chk: provider_runtime.TestLockAllocator = .{ .s = .{ .child = base, .mutex = &st.app.provider_selection.mutex, .live_ptr = &st.child.session_persistence.session_preferences.?.model.ptr, .free_unlocked = true } };
+    st.app.alloc = chk.allocator();
+    defer st.app.alloc = base;
+    try Runtime(PatchApp).applySessionPreferencePatch(&st.app, &st.child, .{ .provider = .codex, .model = "child/new-longer-model", .fast_mode = true });
+    try Runtime(PatchApp).applySessionPreferencePatch(&st.app, &st.child, .{ .effort = .literal("low"), .fast_mode = false });
+    chk.s.free_unlocked = false;
+    try std.testing.expect(chk.c.f == 1 and chk.c.lv == 0 and chk.c.fl == 0 and !st.child.session_persistence.session_preferences.?.fast_mode and provider_runtime.providerCopy(&st.app, &st.child).eql(.codex));
+    try std.testing.expect(std.mem.eql(u8, "child/old", before.model) and std.mem.eql(u8, "child/new-longer-model", st.child.session_persistence.session_preferences.?.model) and std.mem.eql(u8, "main/model", provider_runtime.modelOf(&st.app, &st.app.main_agent)));
+    const log = try st.cap.finish(base);
+    defer base.free(log);
+    try provider_runtime.expectTestSelectionTrace(base, log, 1, 1, 2, &.{ "child/", "main/" });
+    try std.testing.expect(std.mem.find(u8, log, "target=preferences") != null);
 }

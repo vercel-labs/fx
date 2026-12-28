@@ -3844,13 +3844,6 @@ const App = struct {
         try app_permission_runtime.Runtime(App).allowForSession(self, agent, tool_name, target_path, shell_epoch);
     }
 
-    /// The safety reviewer of `agent`'s provider.
-    pub fn permissionReviewerProvider(self: *const App, agent: *const agents.Agent) ?permission_auto_classifier.Provider {
-        return self.providerSet()
-            .select(provider_runtime.providerOf(self, agent))
-            .permission_reviewer;
-    }
-
     pub fn providerSet(self: *const App) provider_set.Set {
         if (self.provider_selection.model_requests_blocked) return .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} };
         if (comptime host_target.is_wasm) {
@@ -4102,7 +4095,7 @@ const App = struct {
 
     /// The capabilities of `model` under `agent`'s provider.
     pub fn resolvedModelCapabilitiesOf(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.Capabilities {
-        const provider = provider_runtime.providerOf(self, agent);
+        const provider = provider_runtime.providerCopy(self, agent);
         const bundle = self.providerSet().select(provider);
         // Loading is read before the entry, so a catalog that lands in between shows as listed, which decides.
         const loading = self.isModelCacheLoading();
@@ -4134,7 +4127,7 @@ const App = struct {
     /// Whether a turn that checks a launch effort reads `agent`'s
     /// provider's catalog. Without one it waits for nothing.
     fn launchEffortReadsCatalog(self: *App, agent: *agents.Agent) bool {
-        return self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
+        return self.providerSet().select(provider_runtime.providerCopy(self, agent)).model_catalog != null;
     }
 
     /// Must be called after init() returns so the loader thread captures
