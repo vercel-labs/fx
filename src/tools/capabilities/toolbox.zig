@@ -1160,27 +1160,10 @@ test "toolbox checks kind, limit, and cursor where each goes" {
     try std.testing.expectEqual(toolbox_core.Kind.mcp_server, kinded.as(Input).kind.?);
 }
 
-const test_mcp_note = "\nNote: an MCP server with this name also exists; open it with kind \"mcp_server\".";
-const test_tool_note = "\nNote: a tool with this name also exists; open it with kind \"tool\".";
-const test_io = @import("../../core/shared/io.zig");
-
-fn initTrace(a: Allocator, dir: std.Io.Dir, sub: []const u8) !void {
-    const r = try test_io.dirRealpathAlloc(a, dir, ".");
-    defer a.free(r);
-    const p = try std.Io.Dir.path.join(a, &.{ r, sub });
-    defer a.free(p);
-    debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(a, p, "toolbox");
-}
-
-fn countTrace(a: Allocator, dir: std.Io.Dir, sub: []const u8, want: []const []const u8) !usize {
-    const data = try dir.readFileAlloc(std.testing.io, sub, a, .limited(256 * 1024));
-    defer a.free(data);
-    var n: usize = 0;
-    var ls = std.mem.splitScalar(u8, data, '\n');
+fn countTrace(a: Allocator, dir: std.Io.Dir, want: []const []const u8) !usize {
+    var n: usize, var ls = .{ 0, std.mem.splitScalar(u8, try dir.readFileAlloc(std.testing.io, "t.log", a, .limited(256 * 1024)), '\n') };
     while (ls.next()) |line| {
-        var m: usize = 0;
-        var it = std.mem.splitScalar(u8, line, ' ');
+        var m: usize, var it = .{ 0, std.mem.splitScalar(u8, line, ' ') };
         while (it.next()) |t| for (want, 0..) |w, i| {
             m |= if (std.mem.eql(u8, t, w)) @as(usize, 1) << @intCast(i) else 0;
         };
@@ -1188,57 +1171,35 @@ fn countTrace(a: Allocator, dir: std.Io.Dir, sub: []const u8, want: []const []co
     }
     return n;
 }
-
 fn openText(ctx: tool_dispatch.DispatchContext, args: []const u8) !struct { ok: bool, text: []u8 } {
     const in = (try decodeForTest(args)).input;
-    defer in.deinit(ctx.allocator);
-    return switch (try open(ctx, in.as(Input))) {
-        .success => |t| .{ .ok = true, .text = t },
-        .failure => |t| .{ .ok = false, .text = t },
-        .rich => error.TestUnexpectedResult,
-    };
+    defer in.deinit(std.testing.allocator);
+    const res = try open(ctx, in.as(Input));
+    return if (res == .success) .{ .ok = true, .text = res.success } else if (res == .failure) .{ .ok = false, .text = res.failure } else error.TestUnexpectedResult;
 }
-
 test "a skill sharing a name with a server or tool opens the skill with a bounded note, and kind picks the other" {
-    const alloc = std.testing.allocator;
-    const sc = @import("../../core/skills/skill_contract.zig");
-    var arena_s = std.heap.ArenaAllocator.init(alloc);
-    defer arena_s.deinit();
-    const pa = arena_s.allocator();
-    var tmp = std.testing.tmpDir(.{});
+    const skill_contract = @import("../../core/skills/skill_contract.zig");
+    var arena, var tmp = .{ std.heap.ArenaAllocator.init(std.testing.allocator), std.testing.tmpDir(.{}) };
+    defer arena.deinit();
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "s/linear");
-    try tmp.dir.createDirPath(std.testing.io, "s/install_skill");
-    for ([_][2][]const u8{ .{ "s/linear/SKILL.md", "---\nname: linear\ndescription: d\n---\nLINEAR_SKILL\n" }, .{ "s/linear/ref.md", "REF_BODY\n" }, .{ "s/install_skill/SKILL.md", "---\nname: install_skill\ndescription: d\n---\nINSTALL_SKILL\n" } }) |f| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
-    const sdir = try test_io.dirRealpathAlloc(pa, tmp.dir, "s");
+    const alloc, const pa = .{ std.testing.allocator, arena.allocator() };
+    for ([_][]const u8{ "linear", "install_skill" }) |d| try tmp.dir.createDirPath(std.testing.io, d);
+    for ([_][2][]const u8{ .{ "linear/SKILL.md", "---\nname: linear\ndescription: d\n---\nLINEAR_SKILL\n" }, .{ "linear/ref.md", "REF_BODY\n" }, .{ "install_skill/SKILL.md", "---\nname: install_skill\ndescription: d\n---\nINSTALL_SKILL\n" } }) |f| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
+    debug_trace.resetForTest();
     defer debug_trace.resetForTest();
-    try initTrace(alloc, tmp.dir, "t.log");
-    const locs: sc.Locations = .{ .namespace = 7, .roots = &.{sdir}, .skills = &.{ .{ .name = "linear", .description = "d", .path = try test_io.dirRealpathAlloc(pa, tmp.dir, "s/linear"), .source = .global_fx }, .{ .name = "install_skill", .description = "d", .path = try test_io.dirRealpathAlloc(pa, tmp.dir, "s/install_skill"), .source = .global_fx } } };
-    var ck: tool_dispatch.ModelContentKind = .ordinary;
-    var ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .scratch_allocator = alloc, .skills_dir = sdir, .skill_locations = &locs, .toolbox_mcp_servers = &.{"linear"}, .toolbox_behind = &.{"install_skill"}, .model_content_kind_sink = &ck };
+    const sdir = try @import("../../core/shared/io.zig").dirRealpathAlloc(pa, tmp.dir, ".");
+    try debug_trace.configureForTestWithScopes(pa, try std.Io.Dir.path.join(pa, &.{ sdir, "t.log" }), "toolbox");
+    const locs: skill_contract.Locations = .{ .namespace = 7, .roots = &.{sdir}, .skills = &.{ .{ .name = "linear", .description = "d", .path = try std.Io.Dir.path.join(pa, &.{ sdir, "linear" }), .source = .global_fx }, .{ .name = "install_skill", .description = "d", .path = try std.Io.Dir.path.join(pa, &.{ sdir, "install_skill" }), .source = .global_fx } } };
+    var ck, var ctx = .{ tool_dispatch.ModelContentKind.ordinary, tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc, .skills_dir = sdir, .skill_locations = &locs, .toolbox_mcp_servers = &.{"linear"}, .toolbox_behind = &.{"install_skill"} } };
     const base = try openText(ctx, "{\"open\":\"linear\",\"kind\":\"skill\"}");
     defer alloc.free(base.text);
-    try std.testing.expect(base.ok);
-    const bl = base.text.len;
-    for ([_]struct { id: []const u8, args: []const u8, ok: bool, cap: usize = 64 * 1024, has: []const u8, has2: []const u8 = "", no: []const u8 = "", want_ev: []const []const u8 = &.{}, no_ev: []const []const u8 = &.{} }{
-        .{ .id = "c1", .args = "{\"open\":\"linear\"}", .ok = true, .has = "LINEAR_SKILL", .has2 = test_mcp_note, .want_ev = &.{ "event=shared_name_opened", "call=c1", "other=mcp_server", "note=appended" }, .no_ev = &.{ "event=server_lookup_started", "event=entry_not_found" } },
-        .{ .id = "c2", .args = "{\"open\":\"install_skill\"}", .ok = true, .has = "INSTALL_SKILL", .has2 = test_tool_note, .want_ev = &.{ "event=shared_name_opened", "call=c2", "other=tool", "note=appended" }, .no_ev = &.{"event=server_lookup_started"} },
-        .{ .id = "c3", .args = "{\"open\":\"linear\",\"resource\":\"ref.md\"}", .ok = true, .has = "REF_BODY", .no = "Note:", .no_ev = &.{ "event=shared_name_opened", "event=server_lookup_started" } },
-        .{ .id = "c4", .args = "{\"open\":\"linear\",\"offset\":0}", .ok = true, .has = "LINEAR_SKILL", .no = "Note:", .no_ev = &.{ "event=shared_name_opened", "event=server_lookup_started" } },
-        .{ .id = "c5", .args = "{\"open\":\"linear\"}", .ok = true, .cap = bl + test_mcp_note.len, .has = test_mcp_note, .want_ev = &.{ "event=shared_name_opened", "call=c5", "note=appended" } },
-        .{ .id = "c6", .args = "{\"open\":\"linear\"}", .ok = true, .cap = bl + test_mcp_note.len - 1, .has = "LINEAR_SKILL", .no = "Note:", .want_ev = &.{ "event=shared_name_opened", "call=c6", "note=omitted_limit" } },
-        .{ .id = "c7", .args = "{\"open\":\"linear\",\"kind\":\"mcp_server\"}", .ok = false, .has = "MCP server linear is not available right now. Ask the user to check it with fx mcp.", .want_ev = &.{ "event=listed_server_unavailable", "call=c7", "reason=unavailable" }, .no_ev = &.{"event=entry_not_found"} },
-        .{ .id = "c8", .args = "{\"open\":\"missing\",\"kind\":\"mcp_server\"}", .ok = false, .has = "No MCP server named missing", .want_ev = &.{ "event=entry_not_found", "call=c8" }, .no_ev = &.{"event=listed_server_unavailable"} },
-        .{ .id = "c9", .args = "{\"open\":\"linear\",\"kind\":\"tool\"}", .ok = false, .has = "No tool named linear" },
-    }) |c| {
-        ck = .ordinary;
-        ctx.tool_call_id = c.id;
-        ctx.max_tool_result_bytes = c.cap;
+    const bl, const note = .{ base.text.len, "\nNote: an MCP server with this name also exists; open it with kind \"mcp_server\"." };
+    for ([_]struct { id: []const u8, args: []const u8, ok: bool, cap: usize = 64 * 1024, has: []const u8, has2: []const u8 = "", no: []const u8 = "", want_ev: []const []const u8 = &.{}, no_ev: []const []const u8 = &.{} }{ .{ .id = "c1", .args = "{\"open\":\"linear\"}", .ok = true, .has = "LINEAR_SKILL", .has2 = note, .want_ev = &.{ "event=shared_name_opened", "call=c1", "other=mcp_server", "note=appended" }, .no_ev = &.{ "event=server_lookup_started", "event=entry_not_found" } }, .{ .id = "c2", .args = "{\"open\":\"install_skill\"}", .ok = true, .has = "INSTALL_SKILL", .has2 = "\nNote: a tool with this name also exists; open it with kind \"tool\".", .want_ev = &.{ "event=shared_name_opened", "call=c2", "other=tool", "note=appended" }, .no_ev = &.{"event=server_lookup_started"} }, .{ .id = "c3", .args = "{\"open\":\"linear\",\"resource\":\"ref.md\"}", .ok = true, .has = "REF_BODY", .no = "Note:", .no_ev = &.{ "event=shared_name_opened", "event=server_lookup_started" } }, .{ .id = "c4", .args = "{\"open\":\"linear\",\"offset\":0}", .ok = true, .has = "LINEAR_SKILL", .no = "Note:", .no_ev = &.{ "event=shared_name_opened", "event=server_lookup_started" } }, .{ .id = "c5", .args = "{\"open\":\"linear\"}", .ok = true, .cap = bl + note.len, .has = note, .want_ev = &.{ "event=shared_name_opened", "call=c5", "note=appended" } }, .{ .id = "c6", .args = "{\"open\":\"linear\"}", .ok = true, .cap = bl + note.len - 1, .has = "LINEAR_SKILL", .no = "Note:", .want_ev = &.{ "event=shared_name_opened", "call=c6", "note=omitted_limit" } }, .{ .id = "c7", .args = "{\"open\":\"linear\",\"kind\":\"mcp_server\"}", .ok = false, .has = "MCP server linear is not available right now. Ask the user to check it with fx mcp.", .want_ev = &.{ "event=listed_server_unavailable", "call=c7", "reason=unavailable" }, .no_ev = &.{"event=entry_not_found"} }, .{ .id = "c8", .args = "{\"open\":\"missing\",\"kind\":\"mcp_server\"}", .ok = false, .has = "No MCP server named missing", .want_ev = &.{ "event=entry_not_found", "call=c8" }, .no_ev = &.{"event=listed_server_unavailable"} }, .{ .id = "c9", .args = "{\"open\":\"linear\",\"kind\":\"tool\"}", .ok = false, .has = "No tool named linear" } }) |c| {
+        ck, ctx.tool_call_id, ctx.max_tool_result_bytes, ctx.model_content_kind_sink = .{ .ordinary, c.id, c.cap, &ck };
         const r = try openText(ctx, c.args);
         defer alloc.free(r.text);
-        try std.testing.expect(r.ok == c.ok and std.mem.find(u8, r.text, c.has) != null and (c.has2.len == 0 or std.mem.find(u8, r.text, c.has2) != null) and (c.no.len == 0 or std.mem.find(u8, r.text, c.no) == null) and (!std.mem.eql(u8, c.id, "c6") or (r.text.len == bl and ck == .complete_skill)));
-        if (c.want_ev.len > 0) try std.testing.expectEqual(@as(usize, 1), try countTrace(alloc, tmp.dir, "t.log", c.want_ev));
-        for (c.no_ev) |ev| try std.testing.expectEqual(@as(usize, 0), try countTrace(alloc, tmp.dir, "t.log", &.{ ev, try pa.print("call={s}", .{c.id}) }));
+        try std.testing.expect(base.ok and r.ok == c.ok and std.mem.find(u8, r.text, c.has) != null and (c.has2.len == 0 or std.mem.find(u8, r.text, c.has2) != null) and (c.no.len == 0 or std.mem.find(u8, r.text, c.no) == null) and (!std.mem.eql(u8, c.id, "c5") or (r.text.len == bl + note.len and ck == .complete_skill)) and (!std.mem.eql(u8, c.id, "c6") or (r.text.len == bl and ck == .complete_skill)) and (c.want_ev.len == 0 or try countTrace(pa, tmp.dir, c.want_ev) == 1));
+        for (c.no_ev) |ev| try std.testing.expectEqual(@as(usize, 0), try countTrace(pa, tmp.dir, &.{ ev, try pa.print("call={s}", .{c.id}) }));
     }
 }
 
@@ -1389,7 +1350,6 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         cancel_on_lookup: bool = false,
         view_changed: bool = false,
         call_id: []const u8 = "t",
-
         fn accessChanged(raw: *anyopaque, _: tool_mcp_runtime.Access) bool {
             return @as(*@This(), @ptrCast(@alignCast(raw))).view_changed;
         }
@@ -1578,10 +1538,14 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
     }
 
     // 6. server_not_found on a listed server reports unavailability, not missing.
-    var tdir = std.testing.tmpDir(.{});
+    var ta, var tdir = .{ std.heap.ArenaAllocator.init(alloc), std.testing.tmpDir(.{}) };
+    defer ta.deinit();
     defer tdir.cleanup();
+    debug_trace.resetForTest();
     defer debug_trace.resetForTest();
-    try initTrace(alloc, tdir.dir, "t.log");
+    const tpa = ta.allocator();
+    const troot = try @import("../../core/shared/io.zig").dirRealpathAlloc(tpa, tdir.dir, ".");
+    try debug_trace.configureForTestWithScopes(tpa, try std.Io.Dir.path.join(tpa, &.{ troot, "t.log" }), "toolbox");
     {
         var fake: FakeMcp = .{ .call_id = "u6" };
         const page = try mcp_tool_search.renderServerNotFound(alloc);
@@ -1593,8 +1557,7 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         try std.testing.expect(!res.ok);
         try std.testing.expectEqualStrings("MCP server gone is not available right now. Ask the user to check it with fx mcp.", res.text);
         try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
-        try std.testing.expectEqual(@as(usize, 1), try countTrace(alloc, tdir.dir, "t.log", &.{ "event=listed_server_unavailable", "call=u6", "reason=unavailable" }));
-        try std.testing.expectEqual(@as(usize, 0), try countTrace(alloc, tdir.dir, "t.log", &.{ "event=entry_not_found", "call=u6" }));
+        try std.testing.expect(try countTrace(tpa, tdir.dir, &.{ "event=listed_server_unavailable", "call=u6", "reason=unavailable" }) == 1 and try countTrace(tpa, tdir.dir, &.{ "event=entry_not_found", "call=u6" }) == 0);
     }
 
     // 7. authentication_required for a different server (e.g. "db" vs "db.docs" or "DB") does not leak.
@@ -1707,72 +1670,22 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
     }
 
     // 13-14. Listed lookup failure (scalar encoding, blank fallback, view_changed wins) and unlisted lookup failure.
-    var cancel13 = std.atomic.Value(bool).init(false);
-    for ([_]struct { id: []const u8, srv: []const u8, args: []const u8, se: ?anyerror, bytes: []const u8, vc: bool, want: []const u8, disp: ?[]const u8, ev: []const []const u8, no: []const []const u8 }{
-        .{ .id = "u13a", .srv = "s", .args = "{\"open\":\"s\",\"kind\":\"mcp_server\"}", .se = error.TransientFailure, .bytes = "MCP server 'a<b' failed &lt;ok&gt;", .vc = false, .want = "MCP server 'a&lt;b' failed &amp;lt;ok&amp;gt;", .disp = "MCP server 'a<b' failed &lt;ok&gt;", .ev = &.{ "event=listed_server_unavailable", "call=u13a", "reason=lookup_failed" }, .no = &.{ "event=entry_not_found", "call=u13a" } },
-        .{ .id = "u13b", .srv = "s", .args = "{\"open\":\"s\",\"kind\":\"mcp_server\"}", .se = error.TransientFailure, .bytes = "   ", .vc = false, .want = "MCP server s is not available right now. Ask the user to check it with fx mcp.", .disp = null, .ev = &.{ "event=listed_server_unavailable", "call=u13b", "reason=unavailable" }, .no = &.{ "event=entry_not_found", "call=u13b" } },
-        .{ .id = "u13c", .srv = "s", .args = "{\"open\":\"s\",\"kind\":\"mcp_server\"}", .se = error.TransientFailure, .bytes = "boom", .vc = true, .want = "MCP server s is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, .disp = null, .ev = &.{ "event=listed_server_unavailable", "call=u13c", "reason=view_changed" }, .no = &.{ "reason=lookup_failed", "call=u13c" } },
-        .{ .id = "u14", .srv = "other", .args = "{\"open\":\"absent\",\"kind\":\"mcp_server\"}", .se = null, .bytes = "nope", .vc = false, .want = "No MCP server named absent is in the toolbox menu. Use toolbox search to find it.", .disp = null, .ev = &.{ "event=entry_not_found", "call=u14" }, .no = &.{ "event=listed_server_unavailable", "call=u14" } },
-    }) |c| {
-        var fk: FakeMcp = .{ .call_id = c.id, .search_error = c.se, .lookup_outcome = .{ .status = .failed, .bytes = c.bytes }, .view_changed = c.vc };
-        const r = try openCase(alloc, &fk, &.{c.srv}, c.args, null, &cancel13);
+    for ([_]struct { id: []const u8, srv: []const u8, args: []const u8, se: ?anyerror, bytes: []const u8, vc: bool, want: []const u8, disp: ?[]const u8, ev: []const []const u8, no: []const []const u8 }{ .{ .id = "u13a", .srv = "s", .args = "{\"open\":\"s\",\"kind\":\"mcp_server\"}", .se = error.TransientFailure, .bytes = "MCP server 'a<b' failed &lt;ok&gt;", .vc = false, .want = "MCP server 'a&lt;b' failed &amp;lt;ok&amp;gt;", .disp = "MCP server 'a<b' failed &lt;ok&gt;", .ev = &.{ "event=listed_server_unavailable", "call=u13a", "reason=lookup_failed" }, .no = &.{ "event=entry_not_found", "call=u13a" } }, .{ .id = "u13b", .srv = "s", .args = "{\"open\":\"s\",\"kind\":\"mcp_server\"}", .se = error.TransientFailure, .bytes = "   ", .vc = false, .want = "MCP server s is not available right now. Ask the user to check it with fx mcp.", .disp = null, .ev = &.{ "event=listed_server_unavailable", "call=u13b", "reason=unavailable" }, .no = &.{ "event=entry_not_found", "call=u13b" } }, .{ .id = "u13c", .srv = "s", .args = "{\"open\":\"s\",\"kind\":\"mcp_server\"}", .se = error.TransientFailure, .bytes = "boom", .vc = true, .want = "MCP server s is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, .disp = null, .ev = &.{ "event=listed_server_unavailable", "call=u13c", "reason=view_changed" }, .no = &.{ "reason=lookup_failed", "call=u13c" } }, .{ .id = "u14", .srv = "other", .args = "{\"open\":\"absent\",\"kind\":\"mcp_server\"}", .se = null, .bytes = "nope", .vc = false, .want = "No MCP server named absent is in the toolbox menu. Use toolbox search to find it.", .disp = null, .ev = &.{ "event=entry_not_found", "call=u14" }, .no = &.{ "event=listed_server_unavailable", "call=u14" } } }) |c| {
+        var fk, var c13 = .{ FakeMcp{ .call_id = c.id, .search_error = c.se, .lookup_outcome = .{ .status = .failed, .bytes = c.bytes }, .view_changed = c.vc }, std.atomic.Value(bool).init(false) };
+        const r = try openCase(alloc, &fk, &.{c.srv}, c.args, null, &c13);
         defer r.deinit(alloc);
-        try std.testing.expect(!r.ok and std.mem.eql(u8, c.want, r.text) and (c.disp == null or std.mem.eql(u8, c.disp.?, r.display.?)));
-        try std.testing.expect(try countTrace(alloc, tdir.dir, "t.log", c.ev) == 1 and try countTrace(alloc, tdir.dir, "t.log", c.no) == 0);
+        try std.testing.expect(!r.ok and std.mem.eql(u8, c.want, r.text) and (c.disp == null or std.mem.eql(u8, c.disp.?, r.display.?)) and try countTrace(tpa, tdir.dir, c.ev) == 1 and try countTrace(tpa, tdir.dir, c.no) == 0);
     }
-}
-
-test "toolbox open fixed-seed fuzz preserves shared-name and listed-server invariants" {
-    const alloc = std.testing.allocator;
-    const sc = @import("../../core/skills/skill_contract.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "s/alpha");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "s/alpha/SKILL.md", .data = "---\nname: alpha\ndescription: d\n---\nALPHA_BODY\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "s/alpha/ref.md", .data = "R\n" });
-    const sdir = try test_io.dirRealpathAlloc(alloc, tmp.dir, "s");
-    defer alloc.free(sdir);
-    const spath = try test_io.dirRealpathAlloc(alloc, tmp.dir, "s/alpha");
-    defer alloc.free(spath);
-    defer debug_trace.resetForTest();
-    try initTrace(alloc, tmp.dir, "fuzz.log");
-    const locs: sc.Locations = .{ .namespace = 3, .roots = &.{sdir}, .skills = &.{.{ .name = "alpha", .description = "d", .path = spath, .source = .global_fx }} };
-    const St = struct { page: []const u8, err: bool, out: mcp_call_capability.CallOutcome, vc: bool, sc: usize = 0, lc: usize = 0 };
-    const Cb = struct {
-        fn sr(p: *anyopaque, a: Allocator, _: tool_mcp_runtime.SearchRequest, _: core_types.PermissionRuleSet, _: @import("../../core/config/context_limits.zig").Values, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.SearchResult {
-            const s: *St = @ptrCast(@alignCast(p));
-            s.sc += 1;
-            return if (s.err) error.TransientFailure else .{ .model_output = try a.dupe(u8, s.page) };
-        }
-        fn lk(p: *anyopaque, _: Allocator, _: mcp_call_capability.Lookup, _: *std.atomic.Value(bool)) anyerror!mcp_call_capability.CallOutcome {
-            const s: *St = @ptrCast(@alignCast(p));
-            s.lc += 1;
-            return s.out;
-        }
-        fn ch(p: *anyopaque, _: tool_mcp_runtime.Access) bool {
-            return @as(*St, @ptrCast(@alignCast(p))).vc;
-        }
-    };
-    const pages = [_][]const u8{ "{\"tools\":[{\"name\":\"mcp_alpha_a\",\"arguments\":{\"type\":\"object\"}}],\"count\":1,\"total_matches\":1}", "{\"tools\":[],\"state\":\"server_not_found\"}", "{\"tools\":[],\"count\":0,\"authentication_required\":{\"server\":\"db\",\"interactive\":false,\"environment\":\"PROD_DB_SECRET\"}}", "{\"tools\":[],\"count\":0,\"state\":\"server_failed\",\"error\":\"   \"}", "{\"tools\":[],\"count\":0,\"authentication_required\":{\"interactive\":true,\"message\":\"login\"}}", "{\"tools\":[],\"count\":0}" };
-    const args_t = [_][]const u8{ "{\"open\":\"alpha\"}", "{\"open\":\"alpha\",\"resource\":\"ref.md\"}", "{\"open\":\"alpha\",\"kind\":\"skill\"}", "{\"open\":\"alpha\",\"kind\":\"skill\",\"resource\":\"ref.md\"}", "{\"open\":\"alpha\",\"kind\":\"mcp_server\"}", "{\"open\":\"alpha\",\"kind\":\"mcp_server\",\"resource\":\"ref.md\"}", "{\"open\":\"alpha\",\"kind\":\"tool\"}", "{\"open\":\"alpha\",\"kind\":\"tool\",\"resource\":\"ref.md\"}" };
-    const outs = [_]mcp_call_capability.CallOutcome{ .{ .status = .ok, .bytes = "t\td\n" }, .{ .status = .failed, .bytes = "boom" }, .{ .status = .failed, .bytes = "   " } };
-    const caps = [_]usize{ 64 * 1024, 512, 260, 128 };
-    const kinds = [_]?toolbox_core.Kind{ null, .skill, .mcp_server, .tool };
+    try tdir.dir.createDirPath(std.testing.io, "alpha");
+    for ([_][2][]const u8{ .{ "alpha/SKILL.md", "---\nname: alpha\ndescription: d\n---\nALPHA_BODY\n" }, .{ "alpha/ref.md", "R\n" } }) |f| try tdir.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
+    const locs: @import("../../core/skills/skill_contract.zig").Locations = .{ .namespace = 3, .roots = &.{troot}, .skills = &.{.{ .name = "alpha", .description = "d", .path = try std.Io.Dir.path.join(tpa, &.{ troot, "alpha" }), .source = .global_fx }} };
     var prng = std.Random.DefaultPrng.init(0x5a17_7001);
-    const rng = prng.random();
+    const rng, const pages, const args_t, const outs, const caps, const kinds = .{ prng.random(), [_][]const u8{ "{\"tools\":[{\"name\":\"mcp_alpha_a\",\"arguments\":{\"type\":\"object\"}}],\"count\":1,\"total_matches\":1}", "{\"tools\":[],\"state\":\"server_not_found\"}", "{\"tools\":[],\"count\":0,\"authentication_required\":{\"server\":\"db\",\"interactive\":false,\"environment\":\"PROD_DB_SECRET\"}}", "{\"tools\":[],\"count\":0,\"state\":\"server_failed\",\"error\":\"   \"}", "{\"tools\":[],\"count\":0,\"authentication_required\":{\"interactive\":true,\"message\":\"login\"}}", "{\"tools\":[],\"count\":0}" }, [_][]const u8{ "{\"open\":\"alpha\"}", "{\"open\":\"alpha\",\"resource\":\"ref.md\"}", "{\"open\":\"alpha\",\"kind\":\"skill\"}", "{\"open\":\"alpha\",\"kind\":\"skill\",\"resource\":\"ref.md\"}", "{\"open\":\"alpha\",\"kind\":\"mcp_server\"}", "{\"open\":\"alpha\",\"kind\":\"mcp_server\",\"resource\":\"ref.md\"}", "{\"open\":\"alpha\",\"kind\":\"tool\"}", "{\"open\":\"alpha\",\"kind\":\"tool\",\"resource\":\"ref.md\"}" }, [_]mcp_call_capability.CallOutcome{ .{ .status = .ok, .bytes = "t\td\n" }, .{ .status = .failed, .bytes = "boom" }, .{ .status = .failed, .bytes = "   " } }, [_]usize{ 64 * 1024, 512, 260, 128 }, [_]?toolbox_core.Kind{ null, .skill, .mcp_server, .tool } };
     for (0..128) |i| {
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fuzz.log", .data = "" });
-        const hs, const is, const ib, const ki, const hr, const hc, const pk = .{ rng.boolean(), rng.boolean(), rng.boolean(), rng.uintLessThan(usize, 4), rng.uintLessThan(usize, 2), rng.boolean(), rng.uintLessThan(usize, 7) };
-        const kd, const cap = .{ kinds[ki], caps[rng.uintLessThan(usize, 4)] };
-        var f: St = .{ .page = if (pk < 6) pages[pk] else "", .err = pk == 6, .out = outs[rng.uintLessThan(usize, 3)], .vc = rng.boolean() };
-        var ck: tool_dispatch.ModelContentKind = .ordinary;
-        var cb: [16]u8 = undefined;
-        const ctok = std.fmt.bufPrint(&cb, "call=fz{d}", .{i}) catch unreachable;
-        const r = try openText(.{ .allocator = alloc, .scratch_allocator = alloc, .tool_call_id = ctok[5..], .skills_dir = if (hs) sdir else "", .skill_locations = if (hs) &locs else null, .toolbox_mcp_servers = if (is) &.{"alpha"} else &.{}, .toolbox_behind = if (ib) &.{"alpha"} else &.{}, .mcp_call_capability = if (hc) .{ .context = &f, .authorize_fn = BallastFixture.authorize, .call_fn = BallastFixture.callTool, .lookup_fn = Cb.lk } else null, .mcp_ctx = &f, .mcp_search_tools = Cb.sr, .mcp_access_changed = Cb.ch, .max_tool_result_bytes = cap, .model_content_kind_sink = &ck }, args_t[ki * 2 + hr]);
+        const hs, const is, const ib, const ki, const hr, const hc, const pk, const cap, const ctok = .{ rng.boolean(), rng.boolean(), rng.boolean(), rng.uintLessThan(usize, 4), rng.uintLessThan(usize, 2), rng.boolean(), rng.uintLessThan(usize, 7), caps[rng.uintLessThan(usize, 4)], try tpa.print("call=fz{d}", .{i}) };
+        var f, var ck = .{ FakeMcp{ .page = if (pk < 6) pages[pk] else "", .search_error = if (pk == 6) error.TransientFailure else null, .lookup_outcome = outs[rng.uintLessThan(usize, 3)], .view_changed = rng.boolean() }, tool_dispatch.ModelContentKind.ordinary };
+        const r = try openText(.{ .allocator = alloc, .scratch_allocator = alloc, .tool_call_id = ctok[5..], .skills_dir = if (hs) troot else "", .skill_locations = if (hs) &locs else null, .toolbox_mcp_servers = if (is) &.{"alpha"} else &.{}, .toolbox_behind = if (ib) &.{"alpha"} else &.{}, .mcp_call_capability = if (hc) .{ .context = &f, .authorize_fn = FakeMcp.authorize, .call_fn = FakeMcp.callTool, .lookup_fn = FakeMcp.lookup } else null, .mcp_ctx = &f, .mcp_search_tools = FakeMcp.search, .mcp_access_changed = FakeMcp.accessChanged, .max_tool_result_bytes = cap, .model_content_kind_sink = &ck }, args_t[ki * 2 + hr]);
         defer alloc.free(r.text);
-        try std.testing.expect(std.mem.find(u8, r.text, "PROD_DB_SECRET") == null and (!(ck == .complete_skill and r.ok) or r.text.len <= cap));
-        if (hs and kd == null) try std.testing.expect(f.sc == 0 and f.lc == 0 and try countTrace(alloc, tmp.dir, "fuzz.log", &.{ "event=server_lookup_started", ctok }) == 0);
-        if (is and !r.ok and (kd == .mcp_server or (kd == null and !hs and !ib))) try std.testing.expect(std.mem.find(u8, r.text, "No MCP server named") == null and std.mem.find(u8, r.text, "Nothing named") == null and try countTrace(alloc, tmp.dir, "fuzz.log", &.{ "event=entry_not_found", ctok }) == 0);
-        if (!is and kd == .mcp_server and !r.ok) try std.testing.expectEqual(@as(usize, 0), try countTrace(alloc, tmp.dir, "fuzz.log", &.{ "event=listed_server_unavailable", ctok }));
+        try std.testing.expect(std.mem.find(u8, r.text, "PROD_DB_SECRET") == null and (!(ck == .complete_skill and r.ok) or r.text.len <= cap) and (!(hs and kinds[ki] == null) or (f.search_calls == 0 and f.lookup_calls == 0 and try countTrace(tpa, tdir.dir, &.{ "event=server_lookup_started", ctok }) == 0)) and (!(is and !r.ok and (kinds[ki] == .mcp_server or (kinds[ki] == null and !hs and !ib))) or (std.mem.find(u8, r.text, "No MCP server named") == null and std.mem.find(u8, r.text, "Nothing named") == null and try countTrace(tpa, tdir.dir, &.{ "event=entry_not_found", ctok }) == 0)) and (!(!is and kinds[ki] == .mcp_server and !r.ok) or try countTrace(tpa, tdir.dir, &.{ "event=listed_server_unavailable", ctok }) == 0));
     }
 }
