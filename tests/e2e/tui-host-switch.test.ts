@@ -2750,7 +2750,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.waitForPane((pane) => !pane.includes("esc back"), 10_000);
           // Lead, the helper's parent, waits on it.
           await showAgent(session, "lead");
-          await session.waitForPane((pane) => /\u2022 Waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/.test(pane), 15_000);
+          await session.waitForPane((pane) => /\u2022 Waiting on 1 subagent \(\d+s\)/.test(pane), 15_000);
           helper.release();
           // The helper's report wakes lead, and lead's row goes once
           // nothing it started still works.
@@ -2789,7 +2789,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.waitForReplyAndTurnEnd("NOTE_MAIN_IDLE", 30_000);
           await until("the helper's request", () => helperAsked);
           await session.resizeWindow(80, 40);
-          await session.waitForPane((pane) => statusRow(pane).includes("1 subagent working"), 15_000);
+          await session.waitForPane((pane) => pane.includes("Waiting on 1 subagent") && statusRow(pane).includes("main \u2193"), 15_000);
           // A copy target that does not exist: a warning note, which shows for 8 seconds.
           await session.sendText("/copy missing");
           const shown = await session.waitForPane((pane) => statusRow(pane).includes("Copy target not found"), 5_000);
@@ -4512,17 +4512,18 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendText("SWITCH_USER plan it");
         await session.waitForReplyAndTurnEnd("LIST_MAIN_WAITING", 30_000);
         await until("the reviewer's turn", () => childCalls >= 1);
-        // Idle main says it waits on its subagent above the composer, with
-        // a running clock and the list's key, and the footer still counts
-        // the subagents working beside the list's key.
-        const waitRow = /\u2022 Waiting on 1 subagent \((\d+)s\) \u00b7 \u2193 to view/;
-        const waiting = await session.waitForPane((pane) => waitRow.test(pane) && pane.includes("1 subagent working \u00b7 main \u2193"), 15_000);
-        expect(waiting).toContain("1 subagent working \u00b7 main \u2193");
+        // Idle main prefixes its turn summary with the wait status and running
+        // clock, and the footer keeps only the list's key (one place only).
+        const waitRow = /\u2022 Waiting on 1 subagent \((\d+)s\)/;
+        const hintRow = (pane: string) => (pane.trimEnd().split("\n").at(-1) ?? "").trimEnd();
+        const waiting = await session.waitForPane((pane) => waitRow.test(pane) && hintRow(pane).endsWith("main \u2193") && !hintRow(pane).includes("1 subagent working"), 15_000);
+        expect(hintRow(waiting)).toContain("main \u2193");
+        expect(hintRow(waiting)).not.toContain("1 subagent working");
         // The clock advances, and the bullet blinks: it turns into a space
         // and back.
         const firstSeconds = Number(waitRow.exec(waiting)![1]);
         await session.waitForPane((pane) => Number(waitRow.exec(pane)?.[1] ?? firstSeconds) > firstSeconds, 5_000);
-        await session.waitForPane((pane) => /^\s*Waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/m.test(pane), 5_000);
+        await session.waitForPane((pane) => /^\s*Waiting on 1 subagent \(\d+s\)/m.test(pane), 5_000);
         await session.waitForPane((pane) => waitRow.test(pane), 5_000);
         await session.sendKeys("Down");
         // The reviewer's title is the title model's, from its task, as main's is.
@@ -4545,31 +4546,15 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "a prompt sent while main waits on its subagent keeps the activity row's bullet in every frame, whatever the animation phase",
     async () => {
-      // The "Waiting on 1 subagent" row animates. The first frame of a prompt
-      // sent then is the wait's grace, which paints with the phase that row
-      // left. Sent in the bullet's off half, the grace once painted a blank
-      // row for a frame (`render_input.frameActivityBlink`).
+      // The inline "Waiting on 1 subagent" row blinks on its 500 ms beat
+      // (no 50 ms animation_phase spin while idle). Sending a prompt during
+      // either half of the blink must show the grace Working row on every
+      // frame until the reply arrives (`render_input.frameActivityBlink`).
       const reviewer = held();
       const folder = mkdtempSync(join(tmpdir(), "fx-grace-bullet-"));
       const tracePath = join(folder, "trace.log");
-      const traceText = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
-      // The bullet shows in the first half of each 20-phase blink, as
-      // `render_request.markerBlinkVisible`.
-      const bulletOff = (phase: number) => (((phase + 8) % 20) + 20) % 20 >= 10;
-      const phases = (trace: string, step: string) =>
-        [...trace.matchAll(new RegExp(`\\[frame_schedule\\] ${step} .*?animation_phase=(-?\\d+)(?: animation_generation=(\\d+))?`, "g"))];
-      // The phase the newest prompt's first frame paints with: the committed
-      // one, or the next when the frame is an animation step.
-      const firstFramePhase = (trace: string) => {
-        const lines = trace.split("\n");
-        const installed = lines.findLastIndex((line) => line.includes("pending_prompt_installed"));
-        if (installed < 0) return null;
-        const begin = phases(lines.slice(installed).join("\n"), "attempt_begin")[0];
-        if (!begin) return null;
-        const committed = Number(begin[1]);
-        return Number(begin[2] ?? 0) === 0 ? committed : committed + 1 > 31 ? -8 : committed + 1;
-      };
-      const waitRow = /\u2022 Waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/;
+      const waitRow = /\u2022 Waiting on 1 subagent \(\d+s\)/;
+      const darkWaitRow = /^ {4}Waiting on 1 subagent \(\d+s\)/m;
       let childCalls = 0;
       // Each round's reply waits until its turn's row shows, so the frames
       // between the send and the reply are painted.
@@ -4593,27 +4578,17 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.waitForReplyAndTurnEnd("GRACE_MAIN_WAITING", 30_000);
           await until("the reviewer's turn", () => childCalls >= 1);
 
-          // Each round sends a prompt while the wait row animates in the
-          // bullet's off half, until one's first frame paints in it.
-          let offRounds = 0;
-          const sent: number[] = [];
-          for (let round = 1; round <= 4 && offRounds === 0; round += 1) {
-            await session.waitForPane((pane) => waitRow.test(pane) && hasEmptyComposer(pane), 15_000);
-            await until("a wait row frame in the bullet's off half", () => {
-              const last = phases(traceText(), "attempt_end outcome=committed").at(-1);
-              const phase = last ? Number(last[1]) : NaN;
-              return Number.isFinite(phase) && bulletOff(phase) && bulletOff(phase + 5);
-            }, 10_000);
+          // Send once while the bullet is in its dark half and once while lit.
+          const sent = [1, 2];
+          for (const round of sent) {
+            const target = round === 1 ? darkWaitRow : waitRow;
+            await session.waitForPane((pane) => target.test(pane) && hasEmptyComposer(pane), 15_000);
             roundReply = held();
             await session.sendText(`GRACE_PROMPT_${round} hello`);
             await session.waitForPane((pane) => /^\s*\u2022? ?Working\b/m.test(pane), 15_000);
             roundReply.release();
             await session.waitForReplyAndTurnEnd(`GRACE_REPLY_${round}`, 30_000);
-            sent.push(round);
-            const phase = firstFramePhase(traceText());
-            if (phase !== null && bulletOff(phase)) offRounds += 1;
           }
-          expect(offRounds).toBeGreaterThan(0);
           reviewer.release();
           await session.waitForPane((pane) => !pane.includes("subagent working") && !waitRow.test(pane), 30_000);
           await session.sendText("/quit");
@@ -4682,7 +4657,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("SWITCH_USER plan it");
           await session.waitForReplyAndTurnEnd("HOLD_MAIN_WAITING", 30_000);
           await until("the reviewer's turn", () => childCalls >= 1);
-          await session.waitForPane((pane) => /\u2022 Waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/.test(pane), 15_000);
+          await session.waitForPane((pane) => /\u2022 Waiting on 1 subagent \(\d+s\)/.test(pane), 15_000);
 
           // Main's turn has ended while the reviewer still works: no turn-end
           // sound has played, and the program status still reads working.
@@ -4993,7 +4968,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendText("SWITCH_USER plan it");
         await session.waitForReplyAndTurnEnd("PURPOSE_MAIN_WAITING", 30_000);
         await until("the auditor's turn", () => childCalls >= 1);
-        await session.waitForPane((pane) => pane.includes("1 subagent working"), 15_000);
+        await session.waitForPane((pane) => pane.includes("Waiting on 1 subagent"), 15_000);
         // Down opens the list only once main's turn is over and its composer is empty.
         await session.waitForComposer(15_000);
         await session.sendKeys("Down");
@@ -5252,7 +5227,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("SWITCH_USER start both workers");
           await session.waitForReplyAndTurnEnd("ORDER_MAIN_IDLE", 30_000);
           await until("both workers' requests", () => started.reviewer && started.tester);
-          await session.waitForPane((pane) => /\u2022 Waiting on 2 subagents \(\d+s\) \u00b7 \u2193 to view/.test(pane), 15_000);
+          await session.waitForPane((pane) => /\u2022 Waiting on 2 subagents \(\d+s\)/.test(pane), 15_000);
           await session.sendKeys("Down");
           const initial = await session.waitForPane((pane) =>
             subagentRow("reviewer", "working").test(pane)
@@ -5742,7 +5717,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("SWITCH_USER plan it");
           await session.waitForReplyAndTurnEnd("PURPOSE_MAIN_WAITING", 30_000);
           await until("the auditor's turn", () => childCalls >= 1);
-          await session.waitForPane((pane) => pane.includes("1 subagent working"), 15_000);
+          await session.waitForPane((pane) => pane.includes("Waiting on 1 subagent"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendKeys("Down");
 
