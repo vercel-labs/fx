@@ -1099,6 +1099,12 @@
       "iterations": 5000000
     },
     {
+      "name": "live_session_wait_notice",
+      "module": "fx",
+      "test": "live session wait notices keep debounce, once-per-wait, and wake bounds on fuzzed sequences",
+      "iterations": 5000000
+    },
+    {
       "name": "subagent_task_line",
       "module": "fx",
       "test": "trace subagent records stay valid JSON lines and never show part of a planted secret for fuzzed text",

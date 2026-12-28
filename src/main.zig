@@ -2594,7 +2594,11 @@ const App = struct {
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
             .open_ui_waiting = self.openUiWaitingForBackground() or self.shell.historyFillHeld(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
-            .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
+            .status_note_wake_ms = blk: {
+                const note_wake = self.status_note.wakeMs(io_mod.milliTimestamp());
+                const wait_wake = SessionAppRuntime.pendingWaitWakeMs(self.screenAgent());
+                break :blk if (note_wake) |a| (if (wait_wake) |b| @min(a, b) else a) else wait_wake;
+            },
             .draft_wake_ms = if (comptime host_profile.durable_sessions)
                 SessionAppRuntime.draftWakeMs(self, io_mod.milliTimestamp())
             else
@@ -5910,10 +5914,12 @@ const App = struct {
         InputAppRuntime.syncDecisionPasteEvents(self);
         if (!InputAppRuntime.holdFrameForFileListing(self, self.screenAgent(), app_permission_runtime.monotonicMillis())) try self.flushRequestedFrame();
         if (comptime !host_target.is_wasm) {
-            const was_waiting = self.screenAgent().session_persistence.pending_live_session_policy != null;
-            try SessionAppRuntime.settlePendingLiveSessionTransition(self, self.screenAgent());
+            const screen = self.screenAgent();
+            const was_waiting = screen.session_persistence.pending_live_session_policy != null;
+            const was_notice = screen.session_persistence.pending_live_session_wait_notice_shown;
+            try SessionAppRuntime.settlePendingLiveSessionTransition(self, screen);
             const flushed = try InputAppRuntime.flushDeferredSessionInput(self, input_limits, max_prompt_history);
-            if (flushed or (was_waiting and self.screenAgent().session_persistence.pending_live_session_policy == null)) try self.flushRequestedFrame();
+            if (flushed or (was_waiting and screen.session_persistence.pending_live_session_policy == null) or screen.session_persistence.pending_live_session_wait_notice_shown != was_notice) try self.flushRequestedFrame();
         }
     }
 
@@ -13982,6 +13988,72 @@ test "b9a: draft, cursor, and Enter survive settle to new chat and stay unsent o
     try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
     _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
     try std.testing.expect(app.should_exit);
+}
+
+test "b9c: loopTimeoutFacts merges pendingWaitWakeMs and loopCommitFrame flushes when notice flips" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 100,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    try app.shell.enableShadowVt(alloc);
+    const agent = app.screenAgent();
+    defer {
+        agent.worker.worker_processing = false;
+        agent.worker.requestStop();
+    }
+
+    // Idle: no wait wake.
+    try std.testing.expectEqual(@as(?i32, null), app.loopTimeoutFacts().status_note_wake_ms);
+
+    // Start busy /new: wake is bounded <= 200 ms, and before delay no notice flashes.
+    agent.worker.worker_processing = true;
+    try app.newSession(agent);
+    const wake = app.loopTimeoutFacts().status_note_wake_ms.?;
+    try std.testing.expect(wake >= 0 and wake <= 200);
+    // Min with an earlier existing status_note expiry wins.
+    app.status_note.show(.{ .topic = "session", .tone = .neutral, .body = "earlier" }, io_mod.milliTimestamp());
+    app.status_note.until_ms = io_mod.milliTimestamp() + 25;
+    if (wake > 25) try std.testing.expect(app.loopTimeoutFacts().status_note_wake_ms.? <= 25);
+    app.status_note.clear();
+
+    // Fast tick before delay: notice never flashes.
+    try app.flushRequestedFrame();
+    try App.loopCommitFrame(&app);
+    try std.testing.expect(!agent.session_persistence.pending_live_session_wait_notice_shown);
+    try std.testing.expectEqual(@as(usize, 0), app.status_note.len);
+    try std.testing.expect(!app.shell.render_requests.hasPending());
+
+    // Once elapsed >= 200 ms, loopCommitFrame sets notice once, flushes the footer request, and clears pendingWaitWakeMs.
+    const operation_control = @import("core/mcp/operation_control.zig");
+    agent.session_persistence.pending_live_session_wait = .{ .worker = operation_control.monotonicMillis(io_mod.getIo()) -| 250 };
+    try std.testing.expectEqual(@as(?i32, 0), app_session_runtime.Runtime(App).pendingWaitWakeMs(agent));
+    try App.loopCommitFrame(&app);
+    try std.testing.expect(agent.session_persistence.pending_live_session_wait_notice_shown);
+    try std.testing.expect(std.mem.find(u8, app.status_note.buf[0..app.status_note.len], "Waiting for the current turn to stop") != null);
+    try std.testing.expect(!app.shell.render_requests.hasPending());
+    const shown_ms = app.status_note.shown_ms;
+    try std.testing.expectEqual(@as(?i32, null), app_session_runtime.Runtime(App).pendingWaitWakeMs(agent));
+
+    // Repeated tick does not re-emit the notice.
+    try App.loopCommitFrame(&app);
+    try std.testing.expectEqual(shown_ms, app.status_note.shown_ms);
+
+    // Cancel clears the wait notice and resets the flag.
+    try app_session_runtime.Runtime(App).cancelPendingLiveSessionForEscape(&app, agent);
+    try std.testing.expect(!agent.session_persistence.pending_live_session_wait_notice_shown);
+    try std.testing.expectEqual(@as(usize, 0), app.status_note.len);
 }
 
 test "deferred paste settles before input from the next delivery epoch" {

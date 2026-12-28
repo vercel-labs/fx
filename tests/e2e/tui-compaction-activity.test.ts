@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -3632,6 +3632,135 @@ async function runSubagentPermissionTransition(mode: "unescalated" | "escalated_
   }
 }
 
+const TRANSITION_WAIT_NOTICE_TEXT = "Waiting for the current turn to stop";
+const TRANSITION_WAIT_HOLD_PY = [
+  "import os, signal, sys",
+  "signal.signal(signal.SIGINT, signal.SIG_IGN)",
+  "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+  "open(sys.argv[1], 'w').close()",
+  "fd = os.open(sys.argv[2], os.O_RDONLY)",
+  "os.read(fd, 1)",
+  "os.close(fd)",
+].join("; ");
+
+async function runSlowOrFastWaitNotice(mode: "slow_settle" | "slow_esc" | "fast_settle") {
+  const root = createIsolatedTestHome();
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const ready = join(root, "ready");
+  const fifo = join(root, "gate.fifo");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  execFileSync("mkfifo", [fifo]);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false }));
+
+  const held = createHeldSseStream();
+  held.sendRaw(sseData({ type: "text-delta", id: "fast_1", delta: "STREAM_FAST_START " }));
+  let reqs = 0;
+  const gateway = startDynamicFakeGateway((raw) => {
+    const ping = /PING_WN_[A-Z0-9_]+/.exec(raw);
+    if (ping) return fakeGatewayFinalText(ping[0].replace("PING_", "PONG_"));
+    reqs += 1;
+    if (reqs === 1 && mode !== "fast_settle") {
+      return fakeGatewayToolCall("hold_1", "shell", {
+        action: "run",
+        command: `python3 -c ${shellQuote(TRANSITION_WAIT_HOLD_PY)} ${shellQuote(ready)} ${shellQuote(fifo)}`,
+      });
+    }
+    if (reqs === 1) return held.response;
+    return fakeGatewayFinalText("WN_OK");
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    TERM: "xterm-256color",
+    TMPDIR: root,
+    ...transitionLoopbackEnv(home, gateway, FAKE_GATEWAY_MODEL),
+  };
+  const pty = createTransitionTerminal(110, 24);
+  let proc: ReturnType<typeof bunSpawnFx> | null = null;
+  let cleaned = false;
+  const releaseFifo = () => {
+    try {
+      const fd = openSync(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+      try { writeSync(fd, "x"); } finally { closeSync(fd); }
+    } catch {}
+  };
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    pendingTransitionCleanups.delete(cleanup);
+    held.close();
+    releaseFifo();
+    if (proc && proc.exitCode === null) {
+      try { process.kill(proc.pid, "SIGKILL"); } catch {}
+      await proc.exited;
+    }
+    pty.close();
+    gateway.stop();
+    cleanupIsolatedTestHome(root);
+  };
+  pendingTransitionCleanups.add(cleanup);
+  try {
+    proc = bunSpawnFx(["--auto"], { cwd: workspace, env, terminal: pty.terminal });
+    const isAlive = () => proc !== null && proc.exitCode === null;
+    expect(await waitForPredicate(() => pty.plain().includes("Run /help") || !isAlive(), 10_000, 5)).toBe(true);
+    pty.write("READY_WN");
+    expect(await waitForPredicate(() => pty.plain().includes("READY_WN") || !isAlive(), 5_000, 1)).toBe(true);
+    pty.write("\x15run notice test\r");
+    if (mode === "fast_settle") {
+      expect(await waitForPredicate(() => pty.plain().includes("STREAM_FAST_START") || !isAlive(), 10_000, 2)).toBe(true);
+    } else {
+      expect(await waitForPredicate(() => existsSync(ready) || !isAlive(), 10_000, 5)).toBe(true);
+    }
+    const origIds = savedSessionIds(home);
+    expect(origIds.length).toBe(1);
+    const origId = origIds[0]!;
+
+    const cmdOff = pty.output().length;
+    const cmdStart = performance.now();
+    pty.write("\x15/new\r");
+    if (mode === "fast_settle") {
+      expect(await waitForPredicate(() => pty.plain(cmdOff).includes("Run /help for commands"), 2_000, 1)).toBe(true);
+      const elapsed = performance.now() - cmdStart;
+      expect(elapsed, `fast /new took ${elapsed}ms`).toBeLessThan(200);
+      expect(pty.plain(cmdOff), "fast /new flashed wait notice").not.toContain(TRANSITION_WAIT_NOTICE_TEXT);
+      expect(anySessionLogContains(home, TRANSITION_WAIT_NOTICE_TEXT)).toBe(false);
+    } else {
+      const saw = await waitForPredicate(() => pty.plain(cmdOff).includes(TRANSITION_WAIT_NOTICE_TEXT), 600, 5);
+      const seenAt = performance.now() - cmdStart;
+      expect(saw, `${mode}: wait notice did not appear within 600ms; tail=${JSON.stringify(pty.plain(cmdOff).slice(-250))}`).toBe(true);
+      expect(seenAt, `${mode}: wait notice flashed too early at ${seenAt}ms`).toBeGreaterThanOrEqual(150);
+      expect(pty.plain(cmdOff)).toContain("Esc to cancel");
+      if (mode === "slow_esc") {
+        const escOff = pty.output().length;
+        pty.write("\x1b");
+        expect(await waitForPredicate(() => pty.plain(escOff).includes("Session change cancelled"), 2_000, 5)).toBe(true);
+        const afterOff = pty.output().length;
+        releaseFifo();
+        pty.write("AFTER_ESC_PROBE");
+        expect(await waitForPredicate(() => pty.plain(afterOff).includes("AFTER_ESC_PROBE"), 1_000, 2)).toBe(true);
+        expect(pty.plain(afterOff), "wait notice leaked into output after Esc").not.toContain(TRANSITION_WAIT_NOTICE_TEXT);
+        expect(savedSessionIds(home)).toEqual([origId]);
+      } else {
+        releaseFifo();
+        expect(await waitForPredicate(() => pty.plain(cmdOff).includes("Run /help for commands"), 3_000, 5)).toBe(true);
+        const afterOff = pty.output().length;
+        const tok = "PING_WN_SLOW_SETTLE";
+        pty.write(`${tok}\r`);
+        expect(await waitForPredicate(() => pty.plain(afterOff).includes("PONG_WN_SLOW_SETTLE"), 10_000, 5)).toBe(true);
+        expect(pty.plain(afterOff), "wait notice leaked into output after settle").not.toContain(TRANSITION_WAIT_NOTICE_TEXT);
+        assertDistinctSessionHasMarker(home, origId, tok, mode);
+      }
+      expect(anySessionLogContains(home, TRANSITION_WAIT_NOTICE_TEXT)).toBe(false);
+    }
+    expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
+    expect(existsSync(crashReportPath(home))).toBe(false);
+  } finally {
+    await cleanup();
+  }
+}
+
 describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition stays responsive", () => {
   test("session transition stays responsive: control /new after rapid input burst without pending prompt", async () => {
     await runUndrainedPromptTransition("none", "/new");
@@ -3835,6 +3964,33 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
       expect(existsSync(crashReportPath(home))).toBe(false);
     } finally {
       await cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: slow /new wait shows debounced wait notice and clears on settle", async () => {
+    await runSlowOrFastWaitNotice("slow_settle");
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: slow /new wait shows debounced wait notice and clears on Esc", async () => {
+    await runSlowOrFastWaitNotice("slow_esc");
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: fast /new does not flash wait notice", async () => {
+    await runSlowOrFastWaitNotice("fast_settle");
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: fixed-seed fuzz (seed=70092028) fast and slow /new wait notice", async () => {
+    let state = 70092028 >>> 0;
+    const nextU32 = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const modes = ["fast_settle", "slow_settle", "slow_esc"] as const;
+    for (let i = 0; i < 3; i += 1) {
+      const m = i === 0 ? "slow_settle" : i === 1 ? "fast_settle" : modes[nextU32() % modes.length]!;
+      await runSlowOrFastWaitNotice(m);
     }
   }, TRANSITION_TEST_TIMEOUT_MS);
 });

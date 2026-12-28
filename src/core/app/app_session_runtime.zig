@@ -166,6 +166,8 @@ fn copyableCount(children: []const session_adapter.Child) usize {
 const Allocator = std.mem.Allocator;
 const live_session_handoff_timeout_ms: u64 = 2_000;
 const live_session_worker_cancel_timeout_ms: u64 = 5_000;
+const live_session_wait_notice_delay_ms: u64 = 200;
+const live_session_wait_notice_body = "Waiting for the current turn to stop · Esc to cancel";
 
 const LiveSessionTransitionEvent = union(enum) {
     request: BackgroundSessionPolicy,
@@ -191,6 +193,15 @@ fn liveSessionWaitTimeout(wait: LiveSessionWait, processing: bool, now_ms: u64) 
         .worker => |started| if (processing and now_ms -| started >= live_session_worker_cancel_timeout_ms) .worker else null,
         .geometry => |started| if (!processing and now_ms -| started >= live_session_handoff_timeout_ms) .geometry else null,
     };
+}
+
+fn liveSessionWaitNoticeDue(wait: LiveSessionWait, processing: bool, now_ms: u64) bool {
+    return processing and wait == .worker and now_ms -| wait.worker >= live_session_wait_notice_delay_ms;
+}
+
+fn liveSessionWaitWakeMs(wait: LiveSessionWait, processing: bool, notice_shown: bool, now_ms: u64) ?i32 {
+    if (!processing or wait != .worker or notice_shown) return null;
+    return @intCast(live_session_wait_notice_delay_ms -| (now_ms -| wait.worker));
 }
 
 /// Whether a frame painted the transcript entry `entry_id`. Entries paint in
@@ -502,6 +513,88 @@ test "pending live session targets keep defer, coalesce, and cancel invariants o
 
 test "every saved input of the pending_live_session_target fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").pending_live_session_target, 256);
+}
+
+test "b9c: debounced wait notice due, wakeMs, once-per-wait, and clear on settle/cancel" {
+    const delay = live_session_wait_notice_delay_ms;
+    try std.testing.expectEqual(@as(u64, 200), delay);
+    // Not waiting on .worker or not processing -> not due, wake is null.
+    try std.testing.expect(!liveSessionWaitNoticeDue(.{ .geometry = 1_000 }, false, 2_000));
+    try std.testing.expect(!liveSessionWaitNoticeDue(.{ .worker = 1_000 }, false, 2_000));
+    try std.testing.expectEqual(@as(?i32, null), liveSessionWaitWakeMs(.{ .geometry = 1_000 }, false, false, 1_000));
+    try std.testing.expectEqual(@as(?i32, null), liveSessionWaitWakeMs(.{ .worker = 1_000 }, false, false, 1_000));
+    // Before delay (including backward clock jitter) -> not due, bounded remaining wake.
+    try std.testing.expect(!liveSessionWaitNoticeDue(.{ .worker = 1_000 }, true, 900));
+    try std.testing.expectEqual(@as(?i32, 200), liveSessionWaitWakeMs(.{ .worker = 1_000 }, true, false, 900));
+    try std.testing.expect(!liveSessionWaitNoticeDue(.{ .worker = 1_000 }, true, 1_199));
+    try std.testing.expectEqual(@as(?i32, 1), liveSessionWaitWakeMs(.{ .worker = 1_000 }, true, false, 1_199));
+    // At/after delay -> due, wake is 0 until shown, then null once shown.
+    try std.testing.expect(liveSessionWaitNoticeDue(.{ .worker = 1_000 }, true, 1_200));
+    try std.testing.expectEqual(@as(?i32, 0), liveSessionWaitWakeMs(.{ .worker = 1_000 }, true, false, 1_200));
+    try std.testing.expectEqual(@as(?i32, null), liveSessionWaitWakeMs(.{ .worker = 1_000 }, true, true, 1_200));
+    try std.testing.expectEqual(@as(?i32, null), liveSessionWaitWakeMs(.{ .worker = 1_000 }, true, true, 4_000));
+}
+
+test "live session wait notices keep debounce, once-per-wait, and wake bounds on fuzzed sequences" {
+    const Fuzz = struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [256]u8 = undefined;
+            const len: usize = @intCast(smith.slice(&buf));
+            var wait: ?LiveSessionWait = null;
+            var shown = false;
+            var emissions: usize = 0;
+            var now: u64 = 10_000;
+            var i: usize = 0;
+            while (i < len) : (i += 1) {
+                const op = buf[i];
+                const step: u64 = if (i + 1 < len) buf[i + 1] else 0;
+                if ((op & 0x80) != 0) now -|= step else now +|= step;
+                const processing = (op & 0x40) != 0;
+                switch (op & 3) {
+                    0 => { // start .worker wait
+                        wait = .{ .worker = now };
+                        shown = false;
+                        emissions = 0;
+                    },
+                    1 => { // tick / settle check
+                        if (wait) |w| {
+                            if (liveSessionWaitWakeMs(w, processing, shown, now)) |wake| {
+                                try std.testing.expect(wake >= 0);
+                                try std.testing.expect(wake <= @as(i32, @intCast(live_session_wait_notice_delay_ms)));
+                            }
+                            if (liveSessionWaitNoticeDue(w, processing, now) and !shown) {
+                                try std.testing.expect(w == .worker and processing);
+                                try std.testing.expect(now -| w.worker >= live_session_wait_notice_delay_ms);
+                                shown = true;
+                                emissions += 1;
+                            }
+                            if (shown) try std.testing.expectEqual(@as(?i32, null), liveSessionWaitWakeMs(w, processing, shown, now));
+                            try std.testing.expect(emissions <= 1);
+                        }
+                    },
+                    2 => { // flip to .geometry
+                        if (wait != null) {
+                            wait = .{ .geometry = now };
+                            shown = false;
+                            emissions = 0;
+                        }
+                    },
+                    else => { // cancel / settle complete
+                        wait = null;
+                        shown = false;
+                        emissions = 0;
+                    },
+                }
+            }
+        }
+    };
+    try std.testing.fuzz({}, Fuzz.run, .{
+        .corpus = &(@import("fuzz_seed").slices(.{ "", "\x00\x00\x41\xc8", "\x00\x00\xc1\x32\x41\xc8\x41\x64\x03\x00" }) ++ @import("fuzz_corpus").live_session_wait_notice.*),
+    });
+}
+
+test "every saved input of the live_session_wait_notice fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").live_session_wait_notice, 256);
 }
 
 fn nextImageIdForResume(alloc: Allocator, history: []const types.HistoryTurn) !usize {
@@ -1654,9 +1747,28 @@ pub fn Runtime(comptime App: type) type {
             }
             agent.session_persistence.pending_live_session_target = .fresh;
         }
+        pub fn pendingWaitWakeMs(agent: *AppAgent) ?i32 {
+            if (!isWaitingOnWorker(agent)) return null;
+            return liveSessionWaitWakeMs(agent.session_persistence.pending_live_session_wait.?, agent.worker.isProcessing(), agent.session_persistence.pending_live_session_wait_notice_shown, operation_control.monotonicMillis(io_mod.getIo()));
+        }
+
+        fn clearPendingWaitNotice(app: *App, agent: *AppAgent) void {
+            if (!agent.session_persistence.pending_live_session_wait_notice_shown) return;
+            agent.session_persistence.pending_live_session_wait_notice_shown = false;
+            if (comptime @hasField(App, "status_note")) {
+                if (std.mem.eql(u8, app.status_note.buf[0..app.status_note.len], live_session_wait_notice_body)) {
+                    app.status_note.clear();
+                    app.shell.render_requests.request(.footer);
+                }
+            }
+        }
+
         fn beginPendingLiveSessionTarget(app: *App, agent: *AppAgent, policy: BackgroundSessionPolicy, target: session_persistence.PendingLiveSessionTarget) void {
             _ = takeSwitchHolds(app, agent);
-            if (agent.session_persistence.pending_live_session_policy == null) agent.session_persistence.pending_live_session_wait = .{ .worker = operation_control.monotonicMillis(io_mod.getIo()) };
+            if (agent.session_persistence.pending_live_session_policy == null) {
+                agent.session_persistence.pending_live_session_wait = .{ .worker = operation_control.monotonicMillis(io_mod.getIo()) };
+                agent.session_persistence.pending_live_session_wait_notice_shown = false;
+            }
             agent.session_persistence.pending_live_session_policy = policy;
             agent.session_persistence.pending_live_session_target = target;
             agent.worker.requestTurnCancel();
@@ -1685,6 +1797,7 @@ pub fn Runtime(comptime App: type) type {
             if (previous_policy == null) {
                 const now = operation_control.monotonicMillis(io_mod.getIo());
                 agent.session_persistence.pending_live_session_wait = if (processing) .{ .worker = now } else .{ .geometry = now };
+                agent.session_persistence.pending_live_session_wait_notice_shown = false;
             }
             if (previous_policy) |previous| {
                 discardPendingTarget(app, agent, "superseded");
@@ -1832,7 +1945,10 @@ pub fn Runtime(comptime App: type) type {
             const now = operation_control.monotonicMillis(io_mod.getIo());
             const was_worker_wait = isWaitingOnWorker(agent);
             var wait = agent.session_persistence.pending_live_session_wait orelse if (processing) LiveSessionWait{ .worker = now } else LiveSessionWait{ .geometry = now };
-            if (wait == .worker and !processing) wait = .{ .geometry = now };
+            if (wait == .worker and !processing) {
+                wait = .{ .geometry = now };
+                clearPendingWaitNotice(app, agent);
+            }
             agent.session_persistence.pending_live_session_wait = wait;
             if (liveSessionWaitTimeout(wait, processing, now)) |timeout| {
                 switch (timeout) {
@@ -1840,6 +1956,10 @@ pub fn Runtime(comptime App: type) type {
                     .geometry => try cancelPendingLiveSessionForTimeout(app, agent),
                 }
                 return;
+            }
+            if (liveSessionWaitNoticeDue(wait, processing, now) and !agent.session_persistence.pending_live_session_wait_notice_shown) {
+                agent.session_persistence.pending_live_session_wait_notice_shown = true;
+                try status_note.showOn(app, .{ .topic = "session", .tone = .neutral, .body = live_session_wait_notice_body });
             }
             errdefer {
                 agent.session_persistence.pending_live_session_wait = null;
@@ -2225,6 +2345,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn releaseLiveSessionTransitionHold(app: *App, agent: *AppAgent) void {
+            clearPendingWaitNotice(app, agent);
             if (comptime @hasField(App, "terminal_input_runtime")) {
                 if (comptime @hasDecl(@TypeOf(app.terminal_input_runtime), "hasDeferredSessionInput") and
                     @hasDecl(@TypeOf(app.terminal_input_runtime), "allowCurrentDeferredSessionInputForReplay"))
