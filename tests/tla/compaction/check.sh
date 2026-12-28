@@ -134,6 +134,64 @@
 #   compaction-hold-witness-no-overflow-while-held
 #                                          an overflow comes while held  WitnessNoOverflowWhileHeld
 #
+# BackgroundCompaction.tla models background compaction across completed turns
+# (production code not landed yet): single job per session, process-wide MaxJobs
+# cap including unfinished/unreaped leftJobs, endless retries with capped
+# backoff (RULES D3), permanent auth/other blocks (RULES D4), loud stop on
+# SessionPersistenceUncertain (RULES H1), deferred between-turn drain before
+# step-0 save, atomic quit with cancel row and single owner (RULES P2, RULES D7),
+# snapshot-attributed usage, and hard-limit sync. background-compaction.cfg is
+# the design and must pass.
+#
+#   background-compaction-witness-retry-succeeds
+#                                          retry after backoff splices   WitnessNoRetrySucceeds
+#   background-compaction-witness-retry-at-cap
+#                                          retries keep firing at cap    WitnessNoRetryAtCap
+#   background-compaction-witness-auth-lifted-by-sync
+#                                          sync clears auth block        WitnessNoAuthLiftedBySync
+#   background-compaction-witness-quit-mid-job
+#                                          quit while job runs           WitnessNoQuitMidJob
+#   background-compaction-witness-quit-during-backoff
+#                                          quit during retry wait        WitnessNoQuitDuringBackoff
+#   background-compaction-witness-between-turn-splice
+#                                          idle finish drains & splices  WitnessNoBetweenTurnSplice
+#   background-compaction-witness-uncertain-stops
+#                                          uncertain save stops chat     WitnessNoUncertainStops
+#   background-compaction-mutation-stale-splice
+#                                          splices stale snapshot        NoStaleSplice
+#   background-compaction-mutation-lost-turns
+#                                          drops post-snapshot turns     NoLostPostSnapshotTurns
+#   background-compaction-mutation-write-outside-splice
+#                                          writes record outside splice  NoWriteOutsideSplice
+#   background-compaction-mutation-stale-kept-turns
+#                                          writes snapshot kept_turns    KeptTurnsParity
+#   background-compaction-mutation-swap-on-save-fail
+#                                          swaps prefix on save failure  SaveBeforeSwap
+#   background-compaction-mutation-chat-continues-after-uncertain
+#                                          starts turn while latched     NoContinueWhenSessionLatched
+#   background-compaction-mutation-uncertain-quiet
+#                                          omits main error on latch     UncertainShowsMainError
+#   background-compaction-mutation-retry-ignores-backoff
+#                                          retries before BackoffTick    NoRetryBeforeBackoff
+#   background-compaction-mutation-retry-exceeds-cap
+#                                          exceeds MaxStage              RetryStageBounded
+#   background-compaction-mutation-auth-resets-on-turn
+#                                          normal turn clears auth block NoRetryOnAuthWithoutReset
+#   background-compaction-mutation-perm-resets-on-config
+#                                          config clears perm block      NoRetryOnPermWithoutCompaction
+#   background-compaction-mutation-quit-no-cancel-row
+#                                          quit omits cancel row         QuitNeverWaitsAndLogsCancel
+#   background-compaction-mutation-quit-drops-owner
+#                                          quit drops leftJobs owner     QuitNeverWaitsAndLogsCancel
+#   background-compaction-mutation-between-turn-writes-disk
+#                                          idle finish writes disk       BetweenTurnNoDiskWrite
+#   background-compaction-mutation-between-turn-drops-record
+#                                          drain drops Ctrl+O record     BetweenTurnNoDiskWrite
+#   background-compaction-mutation-usage-uses-current
+#                                          usage uses current configVer  UsageUsesSnapshotConfig
+#   background-compaction-mutation-cap-excludes-left-jobs
+#                                          cap ignores leftJobs          ProcessCapRespected
+#
 # Usage: ./check.sh [config ...]
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
@@ -194,4 +252,29 @@ CompactionHold compaction-hold-mutation-counts-every StopOnlyAtCap -deadlock
 CompactionHold compaction-hold-witness-never-stops WitnessNeverStops -deadlock
 CompactionHold compaction-hold-witness-no-overflow-while-held WitnessNoOverflowWhileHeld -deadlock
 CompactionHold compaction-hold-mutation-before-compacted NoCompactionLoop -deadlock
+BackgroundCompaction background-compaction - -deadlock
+BackgroundCompaction background-compaction-witness-retry-succeeds WitnessNoRetrySucceeds -deadlock
+BackgroundCompaction background-compaction-witness-retry-at-cap WitnessNoRetryAtCap -deadlock
+BackgroundCompaction background-compaction-witness-auth-lifted-by-sync WitnessNoAuthLiftedBySync -deadlock
+BackgroundCompaction background-compaction-witness-quit-mid-job WitnessNoQuitMidJob -deadlock
+BackgroundCompaction background-compaction-witness-quit-during-backoff WitnessNoQuitDuringBackoff -deadlock
+BackgroundCompaction background-compaction-witness-between-turn-splice WitnessNoBetweenTurnSplice -deadlock
+BackgroundCompaction background-compaction-witness-uncertain-stops WitnessNoUncertainStops -deadlock
+BackgroundCompaction background-compaction-mutation-stale-splice NoStaleSplice -deadlock
+BackgroundCompaction background-compaction-mutation-lost-turns NoLostPostSnapshotTurns -deadlock
+BackgroundCompaction background-compaction-mutation-write-outside-splice NoWriteOutsideSplice -deadlock
+BackgroundCompaction background-compaction-mutation-stale-kept-turns KeptTurnsParity -deadlock
+BackgroundCompaction background-compaction-mutation-swap-on-save-fail SaveBeforeSwap -deadlock
+BackgroundCompaction background-compaction-mutation-chat-continues-after-uncertain NoContinueWhenSessionLatched -deadlock
+BackgroundCompaction background-compaction-mutation-uncertain-quiet UncertainShowsMainError -deadlock
+BackgroundCompaction background-compaction-mutation-retry-ignores-backoff NoRetryBeforeBackoff -deadlock
+BackgroundCompaction background-compaction-mutation-retry-exceeds-cap RetryStageBounded -deadlock
+BackgroundCompaction background-compaction-mutation-auth-resets-on-turn NoRetryOnAuthWithoutReset -deadlock
+BackgroundCompaction background-compaction-mutation-perm-resets-on-config NoRetryOnPermWithoutCompaction -deadlock
+BackgroundCompaction background-compaction-mutation-quit-no-cancel-row QuitNeverWaitsAndLogsCancel -deadlock
+BackgroundCompaction background-compaction-mutation-quit-drops-owner QuitNeverWaitsAndLogsCancel -deadlock
+BackgroundCompaction background-compaction-mutation-between-turn-writes-disk BetweenTurnNoDiskWrite -deadlock
+BackgroundCompaction background-compaction-mutation-between-turn-drops-record BetweenTurnNoDiskWrite -deadlock
+BackgroundCompaction background-compaction-mutation-usage-uses-current UsageUsesSnapshotConfig -deadlock
+BackgroundCompaction background-compaction-mutation-cap-excludes-left-jobs ProcessCapRespected -deadlock
 VERDICTS

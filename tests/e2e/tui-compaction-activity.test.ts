@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
@@ -2168,3 +2168,484 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     expect(full).not.toMatch(RECORD_ID);
   }, 180_000);
 });
+
+const asyncFlagInBuildZig = readFileSync(resolve(import.meta.dir, "../../build.zig"), "utf8").includes("async-compaction");
+const shouldRunAsyncCompaction = (bin: string) => !asyncFlagInBuildZig || readFileSync(bin).includes("bg_snapshot");
+const asyncCompactionBin = FX_BIN;
+const skipAsyncCompactionTui = !tmuxAvailable() || (existsSync(asyncCompactionBin) && !shouldRunAsyncCompaction(asyncCompactionBin));
+
+// With `context_window = 128_000` and `max_tokens = 8_192`, `usable = 119_808`
+// and default `auto_compact_percent = 80` (`compact_at = 95_846`, `duePoint ≈
+// 96_740`). Two seed turns of 3,400 lines place Turn 3 at ~92.5k estimated
+// tokens (~77% of usable): above 72% (`86_261` usable / `87_513` duePoint /
+// `92_160` window) and below 80% so foreground auto-compaction does not run.
+const ASYNC_SEED_LINES = 3_400;
+const ASYNC_TURN3_PROMPT = "Give a short status update.";
+const ASYNC_TURN3_DONE = "TURN3_OK_6a29";
+const ASYNC_TURN4_PROMPT = "Follow up with one short line.";
+const ASYNC_TURN4_DONE = "TURN4_OK_8b41";
+const ASYNC_ALT_MODEL = "fixture/alt-model";
+// Exact TUI main-screen text rendered via `activity_status.compactionFeedbackLabel`
+// (`src/core/output/activity_status.zig:66`) when `compaction_activity` settles
+// with `publication == .uncertain` and `app_process_runtime.zig:300` marks the
+// error handled (matching `tests/e2e/sessions.test.ts:2089, 2265`).
+const ASYNC_UNCERTAIN_TEXT = "Compaction could not confirm saved context. Reopen the session before retrying.";
+const ASYNC_HANDOFF_LARGE = [
+  HANDOFF,
+  ...Array.from({ length: 120 }, (_, i) => `F${i + 2}: retained fact ${i + 2} alpha beta gamma delta epsilon zeta eta theta.`),
+].join("\n");
+
+let cachedShLimitBlock: number | undefined;
+function shLimitBlock(root: string): number {
+  if (cachedShLimitBlock !== undefined) return cachedShLimitBlock;
+  const probe = join(root, `ulimit-probe-${process.pid}`);
+  Bun.spawnSync(["/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > ${shellQuote(probe)}`]);
+  cachedShLimitBlock = statSync(probe).size;
+  rmSync(probe, { force: true });
+  expect(cachedShLimitBlock).toBeGreaterThan(0);
+  return cachedShLimitBlock;
+}
+
+function isCompactionSummaryRequest(raw: string): boolean {
+  const request = JSON.parse(raw);
+  return (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+    raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+}
+
+function normalizePane(text: string): string {
+  return text.replace(/\s+/g, " ");
+}
+
+async function waitForTurnSettled(
+  terminal: InstanceType<typeof TmuxSession>,
+  done: string,
+  onPane?: (pane: string) => void,
+  timeoutMs = 20_000,
+): Promise<string> {
+  return terminal.waitForPane((pane) => {
+    onPane?.(pane);
+    return pane.includes(done) && hasEmptyComposer(pane) && turnSettled(pane);
+  }, timeoutMs);
+}
+
+async function readCtrlOBottom(
+  terminal: InstanceType<typeof TmuxSession>,
+  predicate: (pane: string) => boolean = () => true,
+  timeoutMs = 10_000,
+): Promise<string> {
+  await terminal.sendKeys("C-o");
+  await terminal.waitForText("esc close", 5_000);
+  await terminal.sendKeys("End");
+  const pane = await terminal.waitForPane(
+    (text) => text.includes("esc close") && predicate(text),
+    timeoutMs,
+  );
+  await terminal.sendKeys("C-o");
+  await terminal.waitForComposer(5_000);
+  return pane;
+}
+
+async function asyncCompactionFixture(options: {
+  summaryMode: "hold" | "unauthorized" | "hold-large";
+  holdTurn3?: boolean;
+  extraModels?: Array<{ id: string; context_window: number; max_tokens: number }>;
+  turn4Reply?: string;
+}) {
+  const root = mkdtempSync(join(tmpdir(), "fx-tui-bgc-"));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
+  }));
+
+  const seedLine = "history alpha beta gamma delta sample line\n";
+  const seedReply = (turn: number) =>
+    `${turn === 1 ? HEAD : `HISTORY_MIDDLE_${turn}`}\n${nonRepeatingText(seedLine.length * ASYNC_SEED_LINES, turn * 1000, seedLine)}SEED_DONE_${turn}${turn === 2 ? `\n${TAIL}` : ""}`;
+  const handoff = options.summaryMode === "hold-large" ? ASYNC_HANDOFF_LARGE : HANDOFF;
+  const summaryHold = heldFakeGatewayFinalText();
+  const turn3Hold = heldFakeGatewayFinalText();
+  let summaryHoldReleased = false;
+  let turn3HoldUsed = false;
+  let phase: "seed" | "live" = "seed";
+  let summaries = 0;
+  let ordinary = 0;
+  const requests: object[] = [];
+  let terminal: InstanceType<typeof TmuxSession> | undefined;
+  let launchIndex = 0;
+  let lastTracePath = "";
+  const tapes: string[] = [];
+  const stderrPaths: string[] = [];
+
+  const gateway = startDynamicFakeGateway((raw) => {
+    const summary = isCompactionSummaryRequest(raw);
+    requests.push({
+      phase, summary, at: Date.now(), bytes: raw.length,
+      head: raw.includes(HEAD), tail: raw.includes(TAIL), handoff: raw.includes("INTERNAL_HANDOFF_4e12"),
+      turn3: raw.includes(ASYNC_TURN3_PROMPT), turn4: raw.includes(ASYNC_TURN4_PROMPT),
+    });
+    if (summary) {
+      summaries++;
+      if (options.summaryMode === "unauthorized") {
+        return Response.json({ error: { message: "Invalid API key" } }, { status: 401 });
+      }
+      if (phase === "live" && summaries === 1) return summaryHold.response;
+      // Follow-up compaction notes requests need a fresh Response body.
+      return fakeGatewayFinalText(handoff);
+    }
+    if (phase === "seed") {
+      const seedRead = `seed-read-${ordinary + 1}`;
+      if (!raw.includes(`"${seedRead}"`)) return fakeGatewayToolCall(seedRead, "read_file", { path: "seed-notes.txt" });
+      ordinary++;
+      // Omit `usage` so `fx` keeps its text estimate instead of scaling to 3 tokens.
+      return fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: seedReply(ordinary) },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }
+    ordinary++;
+    if (raw.includes(ASYNC_TURN4_PROMPT)) return fakeGatewayFinalText(options.turn4Reply ?? ASYNC_TURN4_DONE);
+    if (options.holdTurn3 && !turn3HoldUsed) {
+      turn3HoldUsed = true;
+      return turn3Hold.response;
+    }
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: ASYNC_TURN3_DONE },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }, {
+    models: [
+      { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000, max_tokens: 8_192 },
+      ...(options.extraModels ?? []).map((m) => ({ ...m, type: "language" as const, tags: ["tool-use"] })),
+    ],
+  });
+
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    TERM: "xterm-256color", AI_GATEWAY_API_KEY: "synthetic-ac-key",
+    FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
+    FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+
+  let sessionId = "";
+  let eventsPath = "";
+  let seedLogBytes = 0;
+
+  async function seedAsk(args: string[]) {
+    const child = bunSpawnFx(args, {
+      bin: asyncCompactionBin, cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    const timer = setTimeout(() => child.kill(), 30_000);
+    try {
+      const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      expect(code).toBe(0);
+      expect(stderr).toBe("Reading seed-notes.txt\n");
+      return JSON.parse(stdout);
+    } finally { clearTimeout(timer); }
+  }
+
+  async function launch(launchOpts?: { recordTape?: boolean; limitBytes?: number; traceScopes?: string }) {
+    const index = ++launchIndex;
+    const stderr = join(root, `terminal-${index}.stderr`);
+    const trace = join(root, `terminal-${index}.trace`);
+    stderrPaths.push(stderr);
+    lastTracePath = trace;
+    const terminalEnv: Record<string, string> = {
+      ...env,
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: launchOpts?.traceScopes ?? "input,worker,session,scroll,agent,gateway,context_compaction",
+    };
+    let tape: string | undefined;
+    if (launchOpts?.recordTape) {
+      tape = join(root, `terminal-${index}.fxtape`);
+      tapes.push(tape);
+      terminalEnv.FX_RECORD = tape;
+      terminalEnv.FX_DEBUG_RECORD_SILENT_BANNER = "1";
+    }
+    const limitPrefix = launchOpts?.limitBytes !== undefined
+      ? `/bin/sh -c ${shellQuote(`trap '' XFSZ; ulimit -f ${Math.ceil(launchOpts.limitBytes / shLimitBlock(root))}; exec "$0" "$@"`)} `
+      : "";
+    const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([k, v]) => shellQuote(`${k}=${v}`)).join(" ")} ${limitPrefix}${shellQuote(asyncCompactionBin)} --resume ${shellQuote(sessionId)}`;
+    terminal = await TmuxSession.create({
+      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      stderrPath: stderr, width: 120, height: 40, minimumHistoryLines: 25_000, startupWaitMs: 0,
+    });
+    await terminal.waitForStableComposer(20_000);
+    await terminal.sendLiteral("startup-input-handshake");
+    await terminal.waitForText("startup-input-handshake", 5_000);
+    await terminal.sendKeys("C-u");
+    await terminal.waitForComposer(5_000);
+    return { terminal, trace, tape };
+  }
+
+  async function close(timeoutMs = 5_000, checkStderr = true) {
+    if (!terminal) return;
+    expect(terminal.paneStatus()).toEqual({ dead: false, status: null });
+    await terminal.sendText("/quit");
+    expect(await terminal.waitForSessionEnd(timeoutMs)).toBe(true);
+    await terminal.kill();
+    terminal = undefined;
+    if (checkStderr) {
+      for (const path of stderrPaths) expect(readFileSync(path, "utf8")).toBe("");
+    }
+  }
+
+  async function cleanup(passed: boolean) {
+    if (!passed && existsSync(root)) {
+      writeFileSync(join(root, "requests.json"), JSON.stringify({
+        summaryMode: options.summaryMode, phase, summaries, ordinary,
+        seedLogBytes, currentLogBytes: eventsPath && existsSync(eventsPath) ? statSync(eventsPath).size : 0,
+        requests, paneStatus: terminal?.paneStatus(),
+      }, null, 2));
+      if (terminal) {
+        writeFileSync(join(root, "failure.pane.txt"), await terminal.capturePane());
+        writeFileSync(join(root, "failure.scrollback.ansi"), await terminal.captureFullScrollbackEscapes());
+      }
+      console.error(`async-compaction T4 evidence retained: ${root} (trace: ${lastTracePath}); summaries=${summaries}, ordinary=${ordinary}`);
+    }
+    summaryHold.dispose();
+    turn3Hold.dispose();
+    await terminal?.kill();
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+  }
+
+  try {
+    for (let turn = 1; turn <= 2; turn++) {
+      const reply = await seedAsk(["ask", "--json", "--auto", ...(sessionId ? ["--resume", sessionId] : []), `Seed turn ${turn}.`]);
+      if (sessionId) expect(reply.session_id).toBe(sessionId);
+      else sessionId = reply.session_id;
+      expect(sessionId).toBeTruthy();
+      expect(ordinary).toBe(turn);
+    }
+    eventsPath = join(sessionDir(home, sessionId), "log.jsonl");
+    seedLogBytes = statSync(eventsPath).size;
+    expect(summaries).toBe(0);
+    expect(checkpoints(readFileSync(eventsPath))).toBe(0);
+    phase = "live";
+    return {
+      root, eventsPath, seedLogBytes, launch, close, cleanup, tapes,
+      releaseSummary: () => { summaryHoldReleased = true; summaryHold.release(handoff); },
+      isSummaryReleased: () => summaryHoldReleased,
+      durable: () => checkpoints(readFileSync(eventsPath)),
+      counts: () => ({ summaries, ordinary }),
+      lastRequest: () => gateway.requests.at(-1)!.body,
+      traceText: (path = lastTracePath) => (existsSync(path) ? readFileSync(path, "utf8") : ""),
+    };
+  } catch (error) { await cleanup(false); throw error; }
+}
+
+// Phase 2 T4 real-binary TUI behavior checks for background compaction (RULES V3, V6).
+test.skipIf(skipAsyncCompactionTui)(
+  "[dev-experiment:async-compaction] T4 TUI shows no compacting indicator or pause during bg compaction and swap (E2, A1, A3, A5)",
+  async () => {
+    const f = await asyncCompactionFixture({ summaryMode: "hold" });
+    let passed = false;
+    try {
+      const { terminal, trace, tape } = await f.launch({ recordTape: true });
+      const assertNoIndicator = (pane: string) => {
+        expect(pane).not.toMatch(ACTIVITY);
+        expect(pane).not.toContain("Compacting");
+      };
+
+      await terminal.sendText(ASYNC_TURN3_PROMPT);
+      await waitForTurnSettled(terminal, ASYNC_TURN3_DONE, assertNoIndicator, 20_000);
+      await until(() => f.counts().summaries >= 1, "held background compaction request", 8_000);
+      // Turn 3 completed while the background compaction summary was still held.
+      expect(f.isSummaryReleased()).toBe(false);
+      expect(f.durable()).toBe(0);
+
+      f.releaseSummary();
+      await until(() => f.traceText(trace).includes("event=provider_completed"), "background compaction completion", 15_000);
+
+      await terminal.sendText(ASYNC_TURN4_PROMPT);
+      await waitForTurnSettled(terminal, ASYNC_TURN4_DONE, assertNoIndicator, 20_000);
+
+      const scrollback = await terminal.captureFullScrollbackEscapes();
+      expect(scrollback).not.toMatch(ACTIVITY);
+      expect(scrollback).not.toContain("Compacting");
+      expect(f.durable()).toBe(1);
+      const turn4Body = f.lastRequest();
+      expect(turn4Body).toContain("INTERNAL_HANDOFF_4e12");
+      expect(turn4Body).toContain(ASYNC_TURN3_DONE);
+      expect(turn4Body).not.toContain(HEAD);
+
+      await f.close();
+      expect(tape).toBeTruthy();
+      expect(tapeHoldsText(tape!, "Compacting")).toBe(false);
+      passed = true;
+    } finally { await f.cleanup(passed); }
+  },
+  90_000,
+);
+
+test.skipIf(skipAsyncCompactionTui)(
+  "[dev-experiment:async-compaction] T4 TUI close mid-job exits without waiting; cancel row is live-only between turns and persisted on open turn (E9, A7, D-2: a)",
+  async () => {
+    // Part (a): between-turn `/quit` while a hung bg compaction is running exits
+    // promptly without waiting; under D-2: a (`BetweenTurnNoDiskWrite`), the
+    // cancel row is live-only and is NOT persisted across `--resume`.
+    const fIdle = await asyncCompactionFixture({ summaryMode: "hold" });
+    let idlePassed = false;
+    try {
+      const { terminal } = await fIdle.launch();
+      await terminal.sendText(ASYNC_TURN3_PROMPT);
+      await waitForTurnSettled(terminal, ASYNC_TURN3_DONE, undefined, 20_000);
+      await until(() => fIdle.counts().summaries >= 1, "held background compaction request", 8_000);
+      expect(fIdle.isSummaryReleased()).toBe(false);
+
+      // Clean `/quit` while the background summary stream never responds (RULES D6, P2).
+      const quitStarted = performance.now();
+      await fIdle.close(5_000);
+      expect(performance.now() - quitStarted).toBeLessThan(5_000);
+      expect(fIdle.isSummaryReleased()).toBe(false);
+      expect(fIdle.durable()).toBe(0);
+
+      const { terminal: reopened } = await fIdle.launch();
+      const full = await readCtrlOBottom(reopened);
+      expect(normalizePane(full)).not.toContain("cancelled (compaction)");
+      await fIdle.close();
+      idlePassed = true;
+    } finally { await fIdle.cleanup(idlePassed); }
+
+    // Part (b): open-turn `/quit` while Turn 3 and a hung bg compaction are both
+    // active exits promptly and DOES persist `cancelled (compaction)` across `--resume`.
+    const fOpen = await asyncCompactionFixture({ summaryMode: "hold", holdTurn3: true });
+    let openPassed = false;
+    try {
+      const { terminal } = await fOpen.launch();
+      await terminal.sendText(ASYNC_TURN3_PROMPT);
+      await terminal.waitForText(/Working \(/, 10_000);
+      await until(() => fOpen.counts().summaries >= 1, "held background compaction request (open turn)", 8_000);
+      expect(fOpen.isSummaryReleased()).toBe(false);
+
+      const quitStarted = performance.now();
+      await fOpen.close(5_000);
+      expect(performance.now() - quitStarted).toBeLessThan(5_000);
+      expect(fOpen.isSummaryReleased()).toBe(false);
+      expect(fOpen.durable()).toBe(0);
+
+      const { terminal: reopened } = await fOpen.launch();
+      const full = await readCtrlOBottom(reopened, (pane) => normalizePane(pane).includes("cancelled (compaction)"), 10_000);
+      expect(normalizePane(full)).toContain("cancelled (compaction)");
+      await fOpen.close();
+      openPassed = true;
+    } finally { await fOpen.cleanup(openPassed); }
+  },
+  120_000,
+);
+
+test.skipIf(skipAsyncCompactionTui)(
+  "[dev-experiment:async-compaction] T4 TUI Ctrl+O shows not used and 401 failure without main-screen notice (A6, D2, B5, T-C)",
+  async () => {
+    // Part 1: 401 on background compaction stays off the main screen and appears in Ctrl+O.
+    const authFixture = await asyncCompactionFixture({ summaryMode: "unauthorized" });
+    let authPassed = false;
+    try {
+      const { terminal, trace } = await authFixture.launch();
+      await terminal.sendText(ASYNC_TURN3_PROMPT);
+      await waitForTurnSettled(terminal, ASYNC_TURN3_DONE, undefined, 20_000);
+      await until(() => authFixture.counts().summaries >= 1, "background compaction 401 request", 8_000);
+      await until(
+        () => /event=(?:summary_transport_failed|transaction_failed)/.test(authFixture.traceText(trace)),
+        "background compaction 401 failure trace",
+        15_000,
+      );
+
+      const scrollback = await terminal.captureFullScrollbackEscapes();
+      expect(scrollback).not.toMatch(ACTIVITY);
+      expect(scrollback).not.toContain("Compacting");
+      expect(scrollback).not.toMatch(/Compaction failed|Compaction was not started|Check authentication|Request failed|unauthorized|\b401\b/i);
+      expect(authFixture.durable()).toBe(0);
+
+      const ctrlO = await readCtrlOBottom(terminal, (pane) => pane.includes("unauthorized"), 10_000);
+      const normalized = normalizePane(ctrlO);
+      expect(normalized).toMatch(/Error · .*unauthorized.*\(compaction\)/);
+      await authFixture.close();
+      authPassed = true;
+    } finally { await authFixture.cleanup(authPassed); }
+
+    // Part 2: completed background compaction discarded on model switch records `not used (compaction)`.
+    const discardFixture = await asyncCompactionFixture({
+      summaryMode: "hold",
+      extraModels: [{ id: ASYNC_ALT_MODEL, context_window: 256_000, max_tokens: 8_192 }],
+    });
+    let discardPassed = false;
+    try {
+      const { terminal, trace } = await discardFixture.launch();
+      await terminal.sendText(ASYNC_TURN3_PROMPT);
+      await waitForTurnSettled(terminal, ASYNC_TURN3_DONE, undefined, 20_000);
+      await until(() => discardFixture.counts().summaries >= 1, "held background compaction request", 8_000);
+      discardFixture.releaseSummary();
+      await until(() => discardFixture.traceText(trace).includes("event=provider_completed"), "background compaction completion", 15_000);
+
+      await terminal.sendText(`/model ${ASYNC_ALT_MODEL}`);
+      await terminal.waitForPane((pane) => pane.includes("alt-model") && hasEmptyComposer(pane), 10_000);
+      await terminal.sendText(ASYNC_TURN4_PROMPT);
+      await waitForTurnSettled(terminal, ASYNC_TURN4_DONE, undefined, 20_000);
+      expect(discardFixture.lastRequest()).not.toContain("INTERNAL_HANDOFF_4e12");
+      expect(discardFixture.durable()).toBe(0);
+
+      const ctrlO = await readCtrlOBottom(terminal, (pane) => normalizePane(pane).includes("not used (compaction)"), 10_000);
+      const normalized = normalizePane(ctrlO);
+      expect(normalized).toContain("not used (compaction)");
+      expect(normalized).not.toContain("cancelled (compaction)");
+      await discardFixture.close();
+      discardPassed = true;
+    } finally { await discardFixture.cleanup(discardPassed); }
+  },
+  120_000,
+);
+
+test.skipIf(skipAsyncCompactionTui)(
+  "[dev-experiment:async-compaction] T4 TUI SessionPersistenceUncertain on bg swap shows main-screen error and stops (RULES H1, contract G1)",
+  async () => {
+    const f = await asyncCompactionFixture({
+      summaryMode: "hold-large",
+      turn4Reply: "TURN4_SHOULD_NOT_SEND",
+    });
+    let passed = false;
+    try {
+      // `session_manager/log.zig` writes `log.jsonl` through an already-open fd,
+      // so `chmod` after open does not fail writes on POSIX. Match
+      // `tests/e2e/sessions.test.ts`: cap file size with `ulimit -f` and ignore
+      // SIGXFSZ so Turn 3 (~2 KB) and Turn 4 start (~0.5 KB) fit while the swap's
+      // `compacted` line (~19 KB) fails with EFBIG -> `SessionPersistenceUncertain`.
+      const { terminal, trace } = await f.launch({
+        recordTape: false,
+        limitBytes: f.seedLogBytes + 8 * 1024,
+        traceScopes: "context_compaction,session",
+      });
+      await terminal.sendText(ASYNC_TURN3_PROMPT);
+      await waitForTurnSettled(terminal, ASYNC_TURN3_DONE, undefined, 20_000);
+      expect(normalizePane(await terminal.capturePane())).not.toContain("Couldn't save");
+      await until(() => f.counts().summaries >= 1, "held background compaction request", 8_000);
+      expect(f.durable()).toBe(0);
+
+      f.releaseSummary();
+      await until(() => f.traceText(trace).includes("event=provider_completed"), "background compaction completion", 15_000);
+
+      const ordinaryBeforeTurn4 = f.counts().ordinary;
+      await terminal.sendText(ASYNC_TURN4_PROMPT);
+      const pane = await terminal.waitForPane(
+        (text) => normalizePane(text).includes(ASYNC_UNCERTAIN_TEXT) && hasEmptyComposer(text),
+        20_000,
+      );
+      const normalized = normalizePane(pane);
+      expect(normalized).toContain(ASYNC_UNCERTAIN_TEXT);
+      expect(normalized).not.toContain("TURN4_SHOULD_NOT_SEND");
+      expect(f.counts().ordinary).toBe(ordinaryBeforeTurn4);
+      expect(f.durable()).toBe(0);
+      expect(readFileSync(f.eventsPath, "utf8").endsWith("\n")).toBe(true);
+
+      await f.close(5_000, false);
+      passed = true;
+    } finally { await f.cleanup(passed); }
+  },
+  90_000,
+);
