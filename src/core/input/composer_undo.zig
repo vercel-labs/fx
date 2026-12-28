@@ -135,6 +135,7 @@ pub const State = struct {
             self.edit.insertSliceAssumeCapacity(transition.replacement);
             self.entities.shiftForInsert(alloc, transition.start, transition.replacement.len);
         }
+        self.entities.prunePeerMentions(alloc, self.edit.input.items);
         _ = self.edit.setCursor(transition.cursor_after);
         self.vertical_navigation.reset();
         self.picker.reconcileInlinePickerAfterEdit(self.edit);

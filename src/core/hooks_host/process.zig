@@ -92,12 +92,16 @@ fn runWithClock(
     defer env.deinit();
     // The event agent's chat and names, as every program of that agent gets
     // them, so the ones fx inherited from an outer fx are removed.
+    const tell_identity = experiments.on(.child_cooperation);
     try child_env.apply(&env, .{
         .session_id = request.session_id,
         .agent = request.agent,
         .parent_session_id = session_layout.outerChat(base_env),
         .executable = self_exe.programPath(),
-    }, .{ .identity = experiments.on(.child_cooperation) });
+    }, .{
+        .identity = tell_identity,
+        .agent = tell_identity or experiments.on(.walkie_talkie),
+    });
     for (request.env) |entry| try env.put(entry.name, entry.value);
     if (awakeMs(io, clock) >= deadline) return .timed_out;
 
@@ -631,11 +635,15 @@ test "a hook sees the chat and the subagent its event names, never ones fx inher
     }
 }
 
-test "while child_cooperation is off, a hook learns no chat, agent, outer chat, or fx path, not even inherited ones" {
+test "while child_cooperation is off, a hook learns no chat, outer chat, or fx path, and learns FX_AGENT only while walkie_talkie is on" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    const prev_child = experiments.on(.child_cooperation);
+    const prev_wt = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.child_cooperation, prev_child);
+    defer experiments.forceForTest(.walkie_talkie, prev_wt);
     experiments.forceForTest(.child_cooperation, false);
-    defer experiments.forceForTest(.child_cooperation, true);
+    experiments.forceForTest(.walkie_talkie, false);
     var env = try testEnv(alloc);
     defer env.deinit();
     try env.put("FX_SESSION_ID", "outer-session");
@@ -656,6 +664,22 @@ test "while child_cooperation is off, a hook learns no chat, agent, outer chat, 
     });
     defer freeResult(alloc, result);
     try std.testing.expectEqualStrings("unset/unset/unset/unset", result.exited.stdout);
+
+    experiments.forceForTest(.walkie_talkie, true);
+    const wt_result = try run(alloc, io, &env, live_groups.newOwner(), .{
+        .argv = &.{ "/bin/sh", "-c", "printf %s \"${FX_SESSION_ID-unset}/${FX_AGENT-unset}/${FX_PARENT_SESSION_ID-unset}/${FX_BIN-unset}\"" },
+        .stdin = "",
+        .cwd = "/tmp",
+        .session_id = "chat-1",
+        .agent = "reviewer",
+        .env = &.{},
+        .timeout_ms = 5000,
+        .stdout_limit = 1024 * 1024,
+        .stderr_limit = 64 * 1024,
+        .cancel = null,
+    });
+    defer freeResult(alloc, wt_result);
+    try std.testing.expectEqualStrings("unset/reviewer/unset/unset", wt_result.exited.stdout);
 }
 
 test "a hook starts in the directory it is given" {
