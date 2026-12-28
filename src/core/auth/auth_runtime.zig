@@ -6606,24 +6606,18 @@ test "authorityEpoch advances only on authority changes" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
-
     const start = authorityEpoch();
     try std.testing.expect(start >= 2);
-
-    var initial = try makeTestCredential(alloc, "token-a", .fx_login, "team_123", "vercel-labs");
-    defer initial.deinit(alloc);
-    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.adoptPreparedCredential(alloc, &initial));
-    try std.testing.expectEqual(start +% 1, authorityEpoch());
-
-    var rotated = try makeTestCredential(alloc, "token-b", .fx_login, "team_123", "vercel-labs");
-    defer rotated.deinit(alloc);
-    try std.testing.expectEqual(auth_transition.CredentialChange.secret_only, runtime.adoptPreparedCredential(alloc, &rotated));
-    try std.testing.expectEqual(start +% 1, authorityEpoch());
-
-    var moved = try makeTestCredential(alloc, "token-c", .fx_login, "team_456", "other-team");
-    defer moved.deinit(alloc);
-    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.adoptPreparedCredential(alloc, &moved));
-    try std.testing.expectEqual(start +% 2, authorityEpoch());
+    for ([_]struct { tok: []const u8, id: []const u8, slug: []const u8, change: auth_transition.CredentialChange, delta: u32 }{
+        .{ .tok = "token-a", .id = "team_123", .slug = "vercel-labs", .change = .authority, .delta = 1 },
+        .{ .tok = "token-b", .id = "team_123", .slug = "vercel-labs", .change = .secret_only, .delta = 1 },
+        .{ .tok = "token-c", .id = "team_456", .slug = "other-team", .change = .authority, .delta = 2 },
+    }) |c| {
+        var cred = try makeTestCredential(alloc, c.tok, .fx_login, c.id, c.slug);
+        defer cred.deinit(alloc);
+        try std.testing.expectEqual(c.change, runtime.adoptPreparedCredential(alloc, &cred));
+        try std.testing.expectEqual(start +% c.delta, authorityEpoch());
+    }
 }
 
 test "a login read again from the store keeps its key when only how its team reads changed, and nothing else" {

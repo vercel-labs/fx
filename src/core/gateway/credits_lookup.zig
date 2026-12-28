@@ -621,56 +621,25 @@ test "credits lookup preserves its start-time tenant across renewal and fills te
     if (builtin.single_threaded) return error.SkipZigTest;
     const stored_login_testing = @import("../auth/stored_login_testing.zig");
     const Recorder = struct {
-        credential: [64]u8 = undefined,
-        credential_len: usize = 0,
-        tenant: [64]u8 = undefined,
-        tenant_len: usize = 0,
-        has_tenant: bool = false,
-
-        fn provider(self: *@This()) gateway_provider.CreditsProvider {
-            return .{ .context = self, .fetch_fn = fetch };
-        }
-
+        want_tenant: []const u8,
+        ok: bool = false,
         fn fetch(raw: ?*anyopaque, alloc: std.mem.Allocator, input: gateway_provider.CreditsLookupInput) output_contracts.CreditsSnapshot {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (input.credential) |value| {
-                @memcpy(self.credential[0..value.len], value);
-                self.credential_len = value.len;
-            }
-            if (input.tenant) |value| {
-                @memcpy(self.tenant[0..value.len], value);
-                self.tenant_len = value.len;
-                self.has_tenant = true;
-            } else {
-                self.has_tenant = false;
-            }
+            self.ok = std.mem.eql(u8, input.credential orelse "", "fresh-access") and std.mem.eql(u8, input.tenant orelse "", self.want_tenant);
             return .{ .balance = alloc.dupe(u8, "12") catch null };
         }
     };
-
-    const alloc = std.testing.allocator;
     var home: stored_login_testing.StoredLoginHome = undefined;
-    try home.install(alloc);
+    try home.install(std.testing.allocator);
     defer home.deinit();
     try home.store("fresh-access", "team_renewed", stored_login_testing.far_future_ms);
-
-    const renewal: Renewal = .{ .transport = CancelledRenewal.provider, .source = .fx_login, .account_id = null };
-    for ([_]struct { start: ?[]const u8, want: []const u8 }{
-        .{ .start = "team_start", .want = "team_start" },
-        .{ .start = null, .want = "team_renewed" },
-    }) |case| {
-        var recorder: Recorder = .{};
+    for ([_]struct { start: ?[]const u8, want: []const u8 }{ .{ .start = "team_start", .want = "team_start" }, .{ .start = null, .want = "team_renewed" } }) |c| {
+        var rec: Recorder = .{ .want_tenant = c.want };
         var lookup: Lookup = .{};
         defer lookup.deinit();
-        try std.testing.expectEqual(Start.started, try lookup.start(recorder.provider(), .{
-            .credential = "old-access",
-            .tenant = case.start,
-        }, renewal, 0));
+        try std.testing.expectEqual(Start.started, try lookup.start(.{ .context = &rec, .fetch_fn = Recorder.fetch }, .{ .credential = "old-access", .tenant = c.start }, .{ .transport = CancelledRenewal.provider, .source = .fx_login, .account_id = null }, 0));
         var result = takeWhenDone(&lookup);
         defer result.deinit();
-        try std.testing.expect(result.renewed != null);
-        try std.testing.expectEqualStrings("fresh-access", recorder.credential[0..recorder.credential_len]);
-        try std.testing.expect(recorder.has_tenant);
-        try std.testing.expectEqualStrings(case.want, recorder.tenant[0..recorder.tenant_len]);
+        try std.testing.expect(result.renewed != null and rec.ok);
     }
 }

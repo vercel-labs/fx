@@ -4130,133 +4130,68 @@ test "every saved input of the login_picker_keys fuzz target starts with the len
 }
 
 test "sameCredentialState accepts same-account rotation and rejects mismatched identity or metadata" {
-    const mk = struct {
-        fn build(account: ?[]const u8, issuer: []const u8, client_id: []const u8, scope: []const u8, token_type: []const u8, access: []const u8, refresh: []const u8, expires: i64) oauth_session.Session {
-            return .{
-                .issuer = @constCast(issuer),
-                .client_id = @constCast(client_id),
-                .access_token = @constCast(access),
-                .refresh_token = @constCast(refresh),
-                .expires_at_ms = expires,
-                .scope = @constCast(scope),
-                .token_type = @constCast(token_type),
-                .account_id = if (account) |id| @constCast(id) else null,
-            };
-        }
-    }.build;
-    const base = mk("acct_1", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100);
-    // Same non-empty account_id allows rotated tokens and expiry.
-    try std.testing.expect(sameCredentialState(base, mk("acct_1", "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200)));
-    // Case-flipped or distinct account_id is rejected even with matching tokens.
-    try std.testing.expect(!sameCredentialState(base, mk("ACCT_1", "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200)));
-    try std.testing.expect(!sameCredentialState(base, mk("acct_2", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100)));
-    // Empty or null account_id rejects rotated tokens; null keeps exact token and expiry equality.
-    try std.testing.expect(!sameCredentialState(
-        mk("", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
-        mk("", "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200),
-    ));
-    try std.testing.expect(!sameCredentialState(
-        mk("", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
-        mk("", "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
-    ));
-    try std.testing.expect(!sameCredentialState(
-        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
-        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200),
-    ));
-    try std.testing.expect(!sameCredentialState(base, mk(null, "https://iss", "cid", "openid", "Bearer", "tok_b", "ref_b", 200)));
-    try std.testing.expect(sameCredentialState(
-        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
-        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
-    ));
-    try std.testing.expect(!sameCredentialState(
-        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 100),
-        mk(null, "https://iss", "cid", "openid", "Bearer", "tok_a", "ref_a", 101),
-    ));
-    // Any metadata mismatch is rejected even when account_id matches.
-    try std.testing.expect(!sameCredentialState(base, mk("acct_1", "https://other", "cid", "openid", "Bearer", "tok_a", "ref_a", 100)));
-    try std.testing.expect(!sameCredentialState(base, mk("acct_1", "https://iss", "cid2", "openid", "Bearer", "tok_a", "ref_a", 100)));
-    try std.testing.expect(!sameCredentialState(base, mk("acct_1", "https://iss", "cid", "openid email", "Bearer", "tok_a", "ref_a", 100)));
-    try std.testing.expect(!sameCredentialState(base, mk("acct_1", "https://iss", "cid", "openid", "DPoP", "tok_a", "ref_a", 100)));
+    const Case = struct { la: ?[]const u8 = "acct_1", ra: ?[]const u8 = "acct_1", iss: []const u8 = "https://iss", cid: []const u8 = "cid", scope: []const u8 = "openid", typ: []const u8 = "Bearer", rot: bool = false, exp: i64 = 100, want: bool };
+    for ([_]Case{
+        .{ .rot = true, .exp = 200, .want = true },
+        .{ .ra = "ACCT_1", .rot = true, .exp = 200, .want = false },
+        .{ .ra = "acct_2", .want = false },
+        .{ .la = "", .ra = "", .rot = true, .exp = 200, .want = false },
+        .{ .la = "", .ra = "", .want = false },
+        .{ .la = null, .ra = null, .rot = true, .exp = 200, .want = false },
+        .{ .ra = null, .rot = true, .exp = 200, .want = false },
+        .{ .la = null, .ra = null, .want = true },
+        .{ .la = null, .ra = null, .exp = 101, .want = false },
+        .{ .iss = "https://other", .want = false },
+        .{ .cid = "cid2", .want = false },
+        .{ .scope = "openid email", .want = false },
+        .{ .typ = "DPoP", .want = false },
+    }) |c| {
+        const left: oauth_session.Session = .{ .issuer = @constCast("https://iss"), .client_id = @constCast("cid"), .access_token = @constCast("tok_a"), .refresh_token = @constCast("ref_a"), .expires_at_ms = 100, .scope = @constCast("openid"), .token_type = @constCast("Bearer"), .account_id = if (c.la) |id| @constCast(id) else null };
+        const right: oauth_session.Session = .{ .issuer = @constCast(c.iss), .client_id = @constCast(c.cid), .access_token = @constCast(@as([]const u8, if (c.rot) "tok_b" else "tok_a")), .refresh_token = @constCast(@as([]const u8, if (c.rot) "ref_b" else "ref_a")), .expires_at_ms = c.exp, .scope = @constCast(c.scope), .token_type = @constCast(c.typ), .account_id = if (c.ra) |id| @constCast(id) else null };
+        try std.testing.expectEqual(c.want, sameCredentialState(left, right));
+    }
 }
 
 const same_credential_state_buffer_bytes = 512;
 
 fn fuzzSameCredentialState(_: void, smith: *std.testing.Smith) anyerror!void {
+    const t = std.testing;
     var buffer: [same_credential_state_buffer_bytes]u8 = undefined;
-    const len: usize = @intCast(smith.slice(&buffer));
-    const input = buffer[0..len];
+    const input = buffer[0..@intCast(smith.slice(&buffer))];
     const flags: u8 = if (input.len > 0) input[0] else 0;
     const expires_delta: i64 = if (input.len > 1) @as(i64, input[1]) else 0;
     var rest: []const u8 = if (input.len > 2) input[2..] else "";
-    var fields: [14][]u8 = undefined;
-    for (&fields) |*slot| {
-        if (std.mem.findScalar(u8, rest, 0)) |nul| {
-            slot.* = @constCast(rest[0..nul]);
-            rest = rest[nul + 1 ..];
-        } else {
-            slot.* = @constCast(rest);
-            rest = "";
-        }
+    var f: [14][]u8 = undefined;
+    for (&f) |*slot| {
+        const nul = std.mem.findScalar(u8, rest, 0) orelse rest.len;
+        slot.* = @constCast(rest[0..nul]);
+        rest = if (nul < rest.len) rest[nul + 1 ..] else "";
     }
-    const left: oauth_session.Session = .{
-        .issuer = fields[0],
-        .client_id = fields[1],
-        .scope = fields[2],
-        .token_type = fields[3],
-        .account_id = if ((flags & 1) != 0) fields[4] else null,
-        .access_token = fields[5],
-        .refresh_token = fields[6],
-        .expires_at_ms = 1_000,
-    };
-    const right: oauth_session.Session = .{
-        .issuer = fields[7],
-        .client_id = fields[8],
-        .scope = fields[9],
-        .token_type = fields[10],
-        .account_id = if ((flags & 2) != 0) fields[11] else null,
-        .access_token = fields[12],
-        .refresh_token = fields[13],
-        .expires_at_ms = 1_000 + expires_delta,
-    };
-
+    const left: oauth_session.Session = .{ .issuer = f[0], .client_id = f[1], .scope = f[2], .token_type = f[3], .account_id = if ((flags & 1) != 0) f[4] else null, .access_token = f[5], .refresh_token = f[6], .expires_at_ms = 1_000 };
+    const right: oauth_session.Session = .{ .issuer = f[7], .client_id = f[8], .scope = f[9], .token_type = f[10], .account_id = if ((flags & 2) != 0) f[11] else null, .access_token = f[12], .refresh_token = f[13], .expires_at_ms = 1_000 + expires_delta };
     const ab = sameCredentialState(left, right);
-    try std.testing.expectEqual(ab, sameCredentialState(right, left));
-    try std.testing.expectEqual(left.account_id == null or left.account_id.?.len > 0, sameCredentialState(left, left));
-    try std.testing.expectEqual(right.account_id == null or right.account_id.?.len > 0, sameCredentialState(right, right));
-
-    const same_meta = std.mem.eql(u8, left.issuer, right.issuer) and
-        std.mem.eql(u8, left.client_id, right.client_id) and
-        std.mem.eql(u8, left.scope, right.scope) and
-        std.mem.eql(u8, left.token_type, right.token_type);
-    const same_secret = left.expires_at_ms == right.expires_at_ms and
-        std.mem.eql(u8, left.access_token, right.access_token) and
-        std.mem.eql(u8, left.refresh_token, right.refresh_token);
-
+    try t.expectEqual(ab, sameCredentialState(right, left));
+    for ([_]oauth_session.Session{ left, right }) |s| try t.expectEqual(s.account_id == null or s.account_id.?.len > 0, sameCredentialState(s, s));
+    const same_meta = std.mem.eql(u8, left.issuer, right.issuer) and std.mem.eql(u8, left.client_id, right.client_id) and std.mem.eql(u8, left.scope, right.scope) and std.mem.eql(u8, left.token_type, right.token_type);
+    const same_secret = left.expires_at_ms == right.expires_at_ms and std.mem.eql(u8, left.access_token, right.access_token) and std.mem.eql(u8, left.refresh_token, right.refresh_token);
     if (ab) {
-        try std.testing.expect(same_meta);
+        try t.expect(same_meta);
         if (!same_secret) {
-            try std.testing.expect(left.account_id != null and right.account_id != null);
-            try std.testing.expect(left.account_id.?.len > 0);
-            try std.testing.expectEqualStrings(left.account_id.?, right.account_id.?);
+            try t.expect(left.account_id != null and right.account_id != null and left.account_id.?.len > 0);
+            try t.expectEqualStrings(left.account_id.?, right.account_id.?);
         }
     }
     if (same_meta) if (left.account_id) |l| if (right.account_id) |r| if (l.len > 0 and std.mem.eql(u8, l, r)) {
-        try std.testing.expect(ab);
+        try t.expect(ab);
         var flipped_buf: [same_credential_state_buffer_bytes]u8 = undefined;
         @memcpy(flipped_buf[0..r.len], r);
-        var changed = false;
-        for (flipped_buf[0..r.len]) |*byte| {
-            if ((byte.* >= 'a' and byte.* <= 'z') or (byte.* >= 'A' and byte.* <= 'Z')) {
-                byte.* ^= 0x20;
-                changed = true;
-                break;
-            }
-        }
-        if (changed) {
+        for (flipped_buf[0..r.len]) |*byte| if (std.ascii.isAlphabetic(byte.*)) {
+            byte.* ^= 0x20;
             var flipped = right;
             flipped.account_id = flipped_buf[0..r.len];
-            try std.testing.expect(!sameCredentialState(left, flipped));
-        }
+            try t.expect(!sameCredentialState(left, flipped));
+            break;
+        };
     };
 }
 

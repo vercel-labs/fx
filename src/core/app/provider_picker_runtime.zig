@@ -2952,51 +2952,29 @@ fn planSelectedForTest(app: *ColumnTestApp, query: ?Query) bool {
 
 test "provider picker allows only vercel oauth team path while busy and refuses cross-provider or api-key picks" {
     const alloc = std.testing.allocator;
-    const rt = Runtime(ColumnTestApp);
     var app = ColumnTestApp.init(alloc);
     defer app.deinit();
     app.auth.busy = true;
-
-    // Without live team switching, busy refusal fires eagerly before column status or selection.
-    app.auth.inventory_refresh_active = true;
-    try app.input_runtime.textReplacementState().replace(alloc, "/provider ");
-    try std.testing.expect(try rt.submit(&app));
-    try std.testing.expectEqual(@as(usize, 1), app.auth.busy_refusals);
-    app.auth.inventory_refresh_active = false;
-    try app.input_runtime.textReplacementState().replace(alloc, "/provider no-such-provider");
-    try std.testing.expect(try rt.submit(&app));
-    try std.testing.expectEqual(@as(usize, 2), app.auth.busy_refusals);
-
-    // With live team switching enabled, only vercel -> oauth -> team passes while busy.
-    app.auth.can_switch_team_while_busy = true;
-    app.auth.busy_refusals = 0;
-
-    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel");
-    try std.testing.expect(try rt.submit(&app));
-    try std.testing.expectEqual(@as(usize, 0), app.auth.busy_refusals);
-    try std.testing.expectEqualStrings("/provider vercel ", app.input_runtime.edit_state.input.items);
-
-    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel oauth");
-    try std.testing.expect(try rt.submit(&app));
-    try std.testing.expectEqual(@as(usize, 0), app.auth.busy_refusals);
-    try std.testing.expect(app.auth.teams != null);
-
-    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel oauth acme");
-    try std.testing.expect(try rt.submit(&app));
-    try std.testing.expectEqual(@as(usize, 0), app.auth.busy_refusals);
-    try std.testing.expectEqual(@as(usize, 1), app.auth.handoffs);
-
-    for ([_][]const u8{
-        "/provider codex",
-        "/provider google",
-        "/provider vercel api-key",
-        "/provider google api-key",
-        "/provider google plan",
-    }, 1..) |blocked, expected| {
-        try app.input_runtime.textReplacementState().replace(alloc, blocked);
-        try std.testing.expect(try rt.submit(&app));
-        try std.testing.expectEqual(expected, app.auth.busy_refusals);
-        try std.testing.expectEqualStrings(blocked, app.input_runtime.edit_state.input.items);
+    for ([_]struct { input: []const u8, live: bool = true, refresh: bool = false, refused: bool = true, want: ?[]const u8 = null, teams: bool = false, handoffs: usize = 0 }{
+        .{ .input = "/provider ", .live = false, .refresh = true },
+        .{ .input = "/provider no-such-provider", .live = false },
+        .{ .input = "/provider vercel", .refused = false, .want = "/provider vercel " },
+        .{ .input = "/provider vercel oauth", .refused = false, .teams = true },
+        .{ .input = "/provider vercel oauth acme", .refused = false, .handoffs = 1 },
+        .{ .input = "/provider codex", .handoffs = 1 },
+        .{ .input = "/provider google", .handoffs = 1 },
+        .{ .input = "/provider vercel api-key", .handoffs = 1 },
+        .{ .input = "/provider google api-key", .handoffs = 1 },
+        .{ .input = "/provider google plan", .handoffs = 1 },
+    }) |c| {
+        const before = app.auth.busy_refusals;
+        app.auth.can_switch_team_while_busy = c.live;
+        app.auth.inventory_refresh_active = c.refresh;
+        try app.input_runtime.textReplacementState().replace(alloc, c.input);
+        try std.testing.expect(try Runtime(ColumnTestApp).submit(&app));
+        try std.testing.expectEqual(before + @intFromBool(c.refused), app.auth.busy_refusals);
+        if (c.want) |w| try std.testing.expectEqualStrings(w, app.input_runtime.edit_state.input.items) else if (c.refused) try std.testing.expectEqualStrings(c.input, app.input_runtime.edit_state.input.items);
+        if (c.teams) try std.testing.expect(app.auth.teams != null);
+        try std.testing.expectEqual(c.handoffs, app.auth.handoffs);
     }
-    try std.testing.expectEqual(@as(usize, 1), app.auth.handoffs);
 }

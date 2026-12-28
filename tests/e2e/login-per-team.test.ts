@@ -61,10 +61,10 @@ type Sent = { prompt: string; token: string; team: string; at: number };
  * the Vercel account its `id_token` names, if any. */
 type Grant = { login: string; account?: string };
 
-const worlds: World[] = [];
+const worlds: Array<{ home: string; sessions: TmuxSession[]; gateway: { stop(): void }; issuer: { stop(): void } }> = [];
 afterEach(async () => {
   for (const world of worlds.splice(0)) {
-    for (const session of world.sessions.splice(0).reverse()) await session.kill();
+    for (const session of world.sessions.splice(0).reverse()) await session.kill().catch(() => {});
     world.gateway.stop();
     world.issuer.stop();
     cleanupIsolatedTestHome(world.home);
@@ -109,8 +109,8 @@ function startIssuer(teams: Team[], options: IssuerOptions = {}) {
   const requests: Array<{ path: string; authorization: string }> = [];
   let refreshMode: "rotate" | "refuse" = "rotate";
   let revocationsFail = false;
-  const pending = new Set<() => void>();
-  let nextRefreshHold: { onArrive: () => void; gate: Promise<void> } | null = null;
+  let refreshHold: { onArrive: () => void; gate: PromiseWithResolvers<boolean> } | null = null;
+  let activeHold: PromiseWithResolvers<boolean> | null = null;
 
   const issue = (login: string, account?: string) => {
     const generation = (generations.get(login) ?? 0) + 1;
@@ -123,89 +123,89 @@ function startIssuer(teams: Team[], options: IssuerOptions = {}) {
   };
   const invalidGrant = () => Response.json({ error: "invalid_grant", error_description: "refresh token revoked" }, { status: 400 });
 
-  const handle = async (request: Request): Promise<Response> => {
-    const url = new URL(request.url);
-    const base = `http://127.0.0.1:${server.port}`;
-    requests.push({ path: url.pathname, authorization: request.headers.get("authorization") ?? "" });
-    switch (url.pathname) {
-      case "/.well-known/openid-configuration":
-        return Response.json({
-          issuer: base,
-          device_authorization_endpoint: `${base}/oauth/device`,
-          token_endpoint: `${base}/oauth/token`,
-          revocation_endpoint: `${base}/oauth/revoke`,
-          ...(options.userinfo ? { userinfo_endpoint: `${base}/userinfo` } : {}),
-        });
-      case "/userinfo": {
-        if (options.userinfoDown?.()) return new Response("service unavailable", { status: 503 });
-        const account = accessAccounts.get((request.headers.get("authorization") ?? "").replace(/^Bearer /, ""));
-        if (!options.userinfo || !account) return Response.json({ error: "invalid_token" }, { status: 401 });
-        return Response.json({ sub: account });
-      }
-      case "/oauth/device": {
-        const n = codes.length + 1;
-        codes.push({ deviceCode: `device-${n}`, userCode: `CODE-${n}`, redeemed: false });
-        return Response.json({
-          device_code: `device-${n}`,
-          user_code: `CODE-${n}`,
-          verification_uri: `${base}/verify`,
-          verification_uri_complete: `${base}/verify?code=CODE-${n}`,
-          expires_in: 300,
-          interval: 1,
-        });
-      }
-      case "/oauth/token": {
-        const form = await request.formData();
-        let issued: { access: string; refresh: string; account?: string };
-        if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code") {
-          const code = codes.find((entry) => entry.deviceCode === form.get("device_code"));
-          if (!code) return invalidGrant();
-          if (!code.grant) return Response.json({ error: "authorization_pending" }, { status: 400 });
-          if (code.redeemed) return invalidGrant();
-          code.redeemed = true;
-          issued = issue(code.grant.login, code.grant.account);
-        } else {
-          if (nextRefreshHold) {
-            const hold = nextRefreshHold;
-            nextRefreshHold = null;
-            hold.onArrive();
-            await hold.gate;
-          }
-          const presented = String(form.get("refresh_token"));
-          const entry = refreshTokens.get(presented);
-          refreshes.push(entry?.login ?? presented);
-          if (!entry) return invalidGrant();
-          if (entry.spent) {
-            reusedRefreshTokens.push(presented);
-            return invalidGrant();
-          }
-          entry.spent = true;
-          if (refreshMode === "refuse") return invalidGrant();
-          issued = issue(entry.login, entry.account);
-        }
-        return Response.json({
-          access_token: issued.access,
-          refresh_token: issued.refresh,
-          expires_in: 3600,
-          scope: "openid offline_access use:ai-gateway",
-          token_type: "Bearer",
-          ...(issued.account ? { id_token: idToken(base, issued.account) } : {}),
-        });
-      }
-      case "/v2/teams":
-        return Response.json({ teams });
-      case "/oauth/revoke":
-        if (revocationsFail) return Response.json({ error: "server_error" }, { status: 500 });
-        return Response.json({ revoked: true });
-      default:
-        return new Response("not found", { status: 404 });
-    }
-  };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 0,
-    fetch: (request) => untilStopped(pending, handle(request), "fake issuer stopped"),
+    async fetch(request) {
+      const url = new URL(request.url);
+      const base = `http://127.0.0.1:${server.port}`;
+      requests.push({ path: url.pathname, authorization: request.headers.get("authorization") ?? "" });
+      switch (url.pathname) {
+        case "/.well-known/openid-configuration":
+          return Response.json({
+            issuer: base,
+            device_authorization_endpoint: `${base}/oauth/device`,
+            token_endpoint: `${base}/oauth/token`,
+            revocation_endpoint: `${base}/oauth/revoke`,
+            ...(options.userinfo ? { userinfo_endpoint: `${base}/userinfo` } : {}),
+          });
+        case "/userinfo": {
+          if (options.userinfoDown?.()) return new Response("service unavailable", { status: 503 });
+          const account = accessAccounts.get((request.headers.get("authorization") ?? "").replace(/^Bearer /, ""));
+          if (!options.userinfo || !account) return Response.json({ error: "invalid_token" }, { status: 401 });
+          return Response.json({ sub: account });
+        }
+        case "/oauth/device": {
+          const n = codes.length + 1;
+          codes.push({ deviceCode: `device-${n}`, userCode: `CODE-${n}`, redeemed: false });
+          return Response.json({
+            device_code: `device-${n}`,
+            user_code: `CODE-${n}`,
+            verification_uri: `${base}/verify`,
+            verification_uri_complete: `${base}/verify?code=CODE-${n}`,
+            expires_in: 300,
+            interval: 1,
+          });
+        }
+        case "/oauth/token": {
+          const form = await request.formData();
+          let issued: { access: string; refresh: string; account?: string };
+          if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code") {
+            const code = codes.find((entry) => entry.deviceCode === form.get("device_code"));
+            if (!code) return invalidGrant();
+            if (!code.grant) return Response.json({ error: "authorization_pending" }, { status: 400 });
+            if (code.redeemed) return invalidGrant();
+            code.redeemed = true;
+            issued = issue(code.grant.login, code.grant.account);
+          } else {
+            if (refreshHold) {
+              const hold = refreshHold;
+              refreshHold = null;
+              activeHold = hold.gate;
+              hold.onArrive();
+              if (await hold.gate.promise) return new Response("fake issuer stopped", { status: 503 });
+            }
+            const presented = String(form.get("refresh_token"));
+            const entry = refreshTokens.get(presented);
+            refreshes.push(entry?.login ?? presented);
+            if (!entry) return invalidGrant();
+            if (entry.spent) {
+              reusedRefreshTokens.push(presented);
+              return invalidGrant();
+            }
+            entry.spent = true;
+            if (refreshMode === "refuse") return invalidGrant();
+            issued = issue(entry.login, entry.account);
+          }
+          return Response.json({
+            access_token: issued.access,
+            refresh_token: issued.refresh,
+            expires_in: 3600,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+            ...(issued.account ? { id_token: idToken(base, issued.account) } : {}),
+          });
+        }
+        case "/v2/teams":
+          return Response.json({ teams });
+        case "/oauth/revoke":
+          if (revocationsFail) return Response.json({ error: "server_error" }, { status: 500 });
+          return Response.json({ revoked: true });
+        default:
+          return new Response("not found", { status: 404 });
+      }
+    },
   });
   return {
     url: `http://127.0.0.1:${server.port}`,
@@ -232,23 +232,14 @@ function startIssuer(teams: Team[], options: IssuerOptions = {}) {
     /** Holds the next refresh-token exchange until the returned barrier resolves. */
     holdNextRefresh() {
       let arrived = false;
-      const gate = Promise.withResolvers<void>();
-      nextRefreshHold = {
-        onArrive: () => { arrived = true; },
-        gate: gate.promise,
-      };
-      return {
-        isArrived: () => arrived,
-        release: () => gate.resolve(),
-        clear: () => {
-          nextRefreshHold = null;
-          gate.resolve();
-        },
-      };
+      const gate = Promise.withResolvers<boolean>();
+      refreshHold = { onArrive: () => { arrived = true; }, gate };
+      return { isArrived: () => arrived, release: () => gate.resolve(false), clear: () => { refreshHold = null; gate.resolve(false); } };
     },
     stop() {
+      refreshHold?.gate.resolve(true);
+      activeHold?.resolve(true);
       server.stop(true);
-      endPending(pending);
     },
   };
 }
@@ -295,7 +286,7 @@ function answerOf(prompt: string): string {
   return `ANSWER-${prompt.match(/c\d+-\d+/)?.[0] ?? "?"}`;
 }
 
-function fxEnv(world: World, name: string): Record<string, string | undefined> {
+function fxEnv(world: { home: string; issuer: { url: string }; gateway: { baseUrl: string; chatUrl: string } }, name: string): Record<string, string | undefined> {
   return {
     HOME: world.home,
     AI_GATEWAY_API_KEY: undefined,
@@ -338,7 +329,7 @@ function writeOldRecord(
 }
 
 /** Saves `login` for `team` in the login store, as a new fx's sign-in does. */
-function seedKeyedLogin(world: World, login: { access: string; refresh: string }, team: Team): void {
+function seedKeyedLogin(world: Pick<World, "home" | "issuer">, login: { access: string; refresh: string }, team: Team, account_id?: string): void {
   signInKeyedFxLogin(world.home, {
     issuer: world.issuer.url,
     client_id: CLIENT_ID,
@@ -349,6 +340,7 @@ function seedKeyedLogin(world: World, login: { access: string; refresh: string }
     token_type: "Bearer",
     team_id: team.id,
     team_slug: team.slug,
+    ...(account_id ? { account_id } : {}),
   });
 }
 
@@ -1355,401 +1347,143 @@ const TEAM_PLAY: Team = { id: "team_play", slug: "internal-playground", name: "I
 const TEAM_EAM: Team = { id: "team_eam", slug: "early-access-models", name: "Early Access Models" };
 const THREE_TEAMS: readonly Team[] = [TEAM_LABS, TEAM_PLAY, TEAM_EAM];
 const LIVE_ACCOUNT = "acct_switch";
-const TEAM_BALANCES: Record<string, string> = {
-  [TEAM_LABS.id]: "100.00",
-  [TEAM_PLAY.id]: "200.00",
-  [TEAM_EAM.id]: "300.00",
-};
+const TEAM_BALANCES: Record<string, string> = { [TEAM_LABS.id]: "100.00", [TEAM_PLAY.id]: "200.00", [TEAM_EAM.id]: "300.00" };
 const PROVIDER_BUSY_NOTICE = "Provider switching is unavailable until active and queued work finishes.";
 const SESSION_CHANGED_NOTICE = "The fx login session changed before the team could be saved.";
-const LIVE_FUZZ_SEED = 20261228;
-const LIVE_FUZZ_ITERATIONS = 12;
+const SEED = 20261228;
+const LIVE_ITERATIONS = 12;
 
-type LiveGatewayKind = "completion" | "compaction" | "models" | "credits" | "title" | "classifier" | "evaluation" | "other";
+type LiveKind = "completion" | "compaction" | "models" | "credits" | "title" | "classifier" | "evaluation" | "other";
+type LiveRec = { seq: number; at: number; teamHeader: string | null; teamIdQuery: string | null; token: string; kind: LiveKind; agent: string; prompt: string; body: string; status: number; aborted: boolean };
+type LiveHandler = (ctx: { rec: LiveRec; latestUser: string; hasToolResult: (id: string) => boolean }) => Response | Promise<Response> | null;
+type LiveWorld = { home: string; fxHome: string; workspace: string; issuer: ReturnType<typeof startIssuer>; gateway: ReturnType<typeof startLiveGateway>; sessions: TmuxSession[]; stderrPaths: string[]; tracePaths: string[] };
 
-type LiveGatewayRecord = {
-  seq: number;
-  at: number;
-  method: string;
-  pathname: string;
-  teamHeader: string | null;
-  teamIdQuery: string | null;
-  token: string;
-  kind: LiveGatewayKind;
-  agent: string;
-  prompt: string;
-  body: string;
-  status: number;
-  aborted: boolean;
-  note: string;
+const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const readTrace = (path: string) => { try { return readFileSync(path, "utf8"); } catch { return ""; } };
+const busyCount = (path: string) => readTrace(path).split(PROVIDER_BUSY_NOTICE).length - 1;
+const mkdirPrivate = (p: string) => { mkdirSync(p, { recursive: true, mode: 0o700 }); chmodSync(p, 0o700); };
+const writePrivate = (p: string, data: string) => { writeFileSync(p, data, { mode: 0o600 }); chmodSync(p, 0o600); };
+const expectCleanIssuer = (w: LiveWorld) => {
+  expect(w.issuer.requests.filter((r) => r.path === "/oauth/device")).toEqual([]);
+  expect(w.issuer.reusedRefreshTokens).toEqual([]);
 };
-
-type LiveGatewayContext = {
-  rec: LiveGatewayRecord;
-  parsed: any;
-  latestUser: string;
-  hasToolResult: (callId: string) => boolean;
-};
-
-type LiveGatewayHandler = (ctx: LiveGatewayContext) => Response | Promise<Response> | null;
-
-function mulberry32(seed: number): () => number {
-  let state = seed >>> 0;
+const mulberry32 = (seed: number) => {
+  let s = seed >>> 0;
   return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let value = Math.imul(state ^ (state >>> 15), 1 | state);
-    value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
-    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+    s = (s + 0x6d2b79f5) >>> 0;
+    let v = Math.imul(s ^ (s >>> 15), 1 | s);
+    v = (v + Math.imul(v ^ (v >>> 7), 61 | v)) ^ v;
+    return ((v ^ (v >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function countOccurrences(text: string, needle: string): number {
-  if (needle.length === 0) return 0;
-  return text.split(needle).length - 1;
-}
-
-function readTraceSafe(path: string): string {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return "";
-  }
-}
-
-function parseSubagentName(parsed: any): string | null {
-  if (typeof parsed?.system === "string") {
-    const match = parsed.system.match(/You are the subagent "([^"]+)"/);
-    if (match) return match[1]!;
-  }
-  const prompt = parsed?.prompt;
-  if (!Array.isArray(prompt)) return null;
-  for (const message of prompt) {
-    if (message?.role !== "system" && message?.role !== "developer") continue;
-    const text = typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "");
-    const match = text.match(/You are the subagent "([^"]+)"/);
-    if (match) return match[1]!;
-  }
+};
+const msgText = (m: any) => typeof m?.content === "string" ? m.content : JSON.stringify(m?.content ?? "");
+const parseSubagentName = (parsed: any): string | null => {
+  const sys = [parsed?.system, ...(Array.isArray(parsed?.prompt) ? parsed.prompt.filter((m: any) => m?.role === "system" || m?.role === "developer").map(msgText) : [])];
+  for (const s of sys) { const m = typeof s === "string" ? s.match(/You are the subagent "([^"]+)"/) : null; if (m) return m[1]!; }
   return null;
-}
-
-function hasToolResultInPrompt(parsed: any, callId: string): boolean {
-  const prompt = parsed?.prompt;
-  if (!Array.isArray(prompt)) return false;
-  for (const message of prompt) {
-    if (message?.role !== "tool") continue;
-    const parts = Array.isArray(message.content) ? message.content : [];
-    for (const part of parts) {
-      if (part?.toolCallId === callId || part?.tool_call_id === callId) return true;
-    }
-  }
-  return false;
-}
-
-function latestUserPromptText(parsed: any): string {
-  const prompt = parsed?.prompt;
-  if (!Array.isArray(prompt)) return "";
-  for (let i = prompt.length - 1; i >= 0; i -= 1) {
-    const message = prompt[i];
-    if (message?.role !== "user") continue;
-    return typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "");
-  }
-  return "";
-}
-
-function extractLiveTag(text: string): string | null {
-  const matches = text.match(/\b(?:MAIN_TURN_\d+|QUEUED_TURN_\d+|FUZZ_(?:POST_|Q_)?\d+|LIVE_[A-Z0-9_]+)\b/g);
-  return matches?.at(-1) ?? null;
-}
+};
+const hasToolResultInPrompt = (parsed: any, id: string): boolean =>
+  Array.isArray(parsed?.prompt) && parsed.prompt.some((m: any) => m?.role === "tool" && Array.isArray(m.content) && m.content.some((x: any) => x?.toolCallId === id || x?.tool_call_id === id));
+const latestUserText = (parsed: any): string =>
+  Array.isArray(parsed?.prompt) ? msgText([...parsed.prompt].reverse().find((m: any) => m?.role === "user")) : "";
 
 function tryReleaseFifo(path: string, ignoreErrors = false): boolean {
   let fd: number | undefined;
-  try {
-    fd = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK);
-    writeFileSync(fd, "go\n");
-    return true;
-  } catch (err) {
-    if (ignoreErrors) return false;
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "ENXIO" || code === "EAGAIN") return false;
-    throw err;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
+  try { fd = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK); writeFileSync(fd, "go\n"); return true; }
+  catch (err) { const code = (err as NodeJS.ErrnoException)?.code; if (ignoreErrors || code === "ENXIO" || code === "EAGAIN") return false; throw err; }
+  finally { if (fd !== undefined) closeSync(fd); }
 }
 
-function startLiveGateway(options: { contextWindow?: number } = {}) {
-  let seqCounter = 0;
-  const wire: LiveGatewayRecord[] = [];
-  const handlers: LiveGatewayHandler[] = [];
-  const refusedTokens = new Set<string>();
+function startLiveGateway(contextWindow?: number) {
+  let seq = 0;
+  const wire: LiveRec[] = [];
+  const handlers: LiveHandler[] = [];
   const pending = new Set<() => void>();
-
   const handle = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const headers = new Headers(request.headers);
     const token = bearer(headers);
-    const rec: LiveGatewayRecord = {
-      seq: ++seqCounter,
-      at: Date.now(),
-      method: request.method,
-      pathname: url.pathname,
-      teamHeader: headers.get("x-vercel-ai-gateway-team"),
-      teamIdQuery: url.searchParams.get("teamId"),
-      token,
-      kind: "other",
-      agent: "-",
-      prompt: "-",
-      body: "",
-      status: 0,
-      aborted: false,
-      note: "",
-    };
-    request.signal.addEventListener("abort", () => {
-      rec.aborted = true;
-    });
+    const rec: LiveRec = { seq: ++seq, at: Date.now(), teamHeader: headers.get("x-vercel-ai-gateway-team"), teamIdQuery: url.searchParams.get("teamId"), token, kind: "other", agent: "-", prompt: "-", body: "", status: 0, aborted: false };
+    request.signal.addEventListener("abort", () => { rec.aborted = true; });
     wire.push(rec);
-
-    if (url.pathname.endsWith("/models")) {
-      rec.kind = "models";
-      rec.agent = "catalog";
-      if (token.length === 0 || refusedTokens.has(token)) {
-        rec.status = 401;
-        return unauthorized();
-      }
+    const deny = () => { rec.status = 401; return unauthorized(); };
+    if (url.pathname.endsWith("/models") || url.pathname.endsWith("/credits")) {
+      const isModels = url.pathname.endsWith("/models");
+      rec.kind = isModels ? "models" : "credits";
+      rec.agent = isModels ? "catalog" : "credits";
+      if (!token) return deny();
       rec.status = 200;
-      return Response.json({
-        data: [{
-          id: FAKE_GATEWAY_MODEL,
-          type: "language",
-          tags: ["tool-use"],
-          ...(options.contextWindow ? { context_window: options.contextWindow } : {}),
-        }],
-      });
+      return isModels
+        ? Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], ...(contextWindow ? { context_window: contextWindow } : {}) }] })
+        : Response.json({ balance: TEAM_BALANCES[rec.teamIdQuery ?? ""] ?? "0.00", total_used: "10.00" });
     }
-
-    if (url.pathname.endsWith("/credits")) {
-      rec.kind = "credits";
-      rec.agent = "credits";
-      if (token.length === 0 || refusedTokens.has(token)) {
-        rec.status = 401;
-        return unauthorized();
-      }
-      rec.status = 200;
-      return Response.json({
-        balance: TEAM_BALANCES[rec.teamIdQuery ?? ""] ?? "0.00",
-        total_used: "10.00",
-      });
-    }
-
     if (request.method === "POST" && url.pathname === "/v4/ai/evaluation-model") {
-      rec.body = await request.text();
-      rec.kind = "evaluation";
-      rec.status = 200;
-      return Response.json({
-        answers: { decision: { type: "choice", choice: "clear", probabilities: { clear: 0.99, caution: 0.01 } } },
-        rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-        usage: { inputTokens: 100, outputTokens: 10 },
-        warnings: [],
-        providerMetadata: { typesafe: { confidence: { decision: 0.97 } } },
-      });
+      rec.body = await request.text(); rec.kind = "evaluation"; rec.status = 200;
+      return Response.json({ answers: { decision: { type: "choice", choice: "clear", probabilities: { clear: 0.99, caution: 0.01 } } }, rounding: { probabilityDecimals: 2, scoreDecimals: 2 }, usage: { inputTokens: 100, outputTokens: 10 }, warnings: [], providerMetadata: { typesafe: { confidence: { decision: 0.97 } } } });
     }
-
-    if (request.method !== "POST") {
-      rec.status = 404;
-      return new Response("not found", { status: 404 });
-    }
-
-    const body = await request.text();
-    rec.body = body;
-
-    if (body.includes("\"permission_decision\"")) {
-      rec.kind = "classifier";
-      rec.status = 200;
-      return fakeGatewayPermissionDecision("clear");
-    }
-
-    if (body.includes(TITLE_GENERATION_MARKER)) {
-      rec.kind = "title";
-      rec.agent = "title";
-      rec.status = 200;
-      return fakeGatewayTitleDefault();
-    }
-
+    if (request.method !== "POST") { rec.status = 404; return new Response("not found", { status: 404 }); }
+    const body = rec.body = await request.text();
+    if (body.includes('"permission_decision"')) { rec.kind = "classifier"; rec.status = 200; return fakeGatewayPermissionDecision("clear"); }
+    if (body.includes(TITLE_GENERATION_MARKER)) { rec.kind = "title"; rec.agent = "title"; rec.status = 200; return fakeGatewayTitleDefault(); }
     let parsed: any = {};
-    try {
-      parsed = JSON.parse(body);
-    } catch {
-      parsed = {};
-    }
+    try { parsed = JSON.parse(body); } catch {}
     rec.agent = parseSubagentName(parsed) ?? "main";
-    const isCompaction =
-      (parsed?.toolChoice?.type === "none" && Array.isArray(parsed?.tools) && parsed.tools.length === 0) ||
-      body.includes("Write the compaction notes") ||
-      body.includes("Your notes on the turns above left some out");
+    const isCompaction = (parsed?.toolChoice?.type === "none" && Array.isArray(parsed?.tools) && parsed.tools.length === 0) || body.includes("Write the compaction notes") || body.includes("Your notes on the turns above left some out");
     rec.kind = isCompaction ? "compaction" : "completion";
-    const latestUser = latestUserPromptText(parsed);
-    const hasToolResult = (callId: string) => hasToolResultInPrompt(parsed, callId);
-
+    const latestUser = latestUserText(parsed);
+    const hasToolResult = (id: string) => hasToolResultInPrompt(parsed, id);
     for (let i = handlers.length - 1; i >= 0; i -= 1) {
-      const response = await handlers[i]!({ rec, parsed, latestUser, hasToolResult });
-      if (response) {
-        if (rec.status === 0) rec.status = response.status;
-        return response;
-      }
+      const response = await handlers[i]!({ rec, latestUser, hasToolResult });
+      if (response) { if (rec.status === 0) rec.status = response.status; return response; }
     }
-
-    if (token.length === 0 || refusedTokens.has(token)) {
-      rec.status = 401;
-      return unauthorized();
-    }
-
+    if (!token) return deny();
+    rec.status = 200;
     if (latestUser.includes("Subagent report (untrusted agent output")) {
-      const reportMatch = latestUser.match(/ANSWER-([A-Z0-9_]+)/);
-      rec.prompt = reportMatch ? `REPORT-${reportMatch[1]}` : "REPORT";
-      rec.status = 200;
+      const m = latestUser.match(/ANSWER-([A-Z0-9_]+)/);
+      rec.prompt = m ? `REPORT-${m[1]}` : "REPORT";
       return fakeGatewayFinalText(`ACK-${rec.prompt}`);
     }
-
-    if (isCompaction) {
-      rec.prompt = "COMPACT";
-      rec.status = 200;
-      return fakeGatewayFinalText("Facts:\nF1: COMPACT_SUMMARY_OK preserve history.");
-    }
-
-    const tag = extractLiveTag(latestUser) ?? "UNKNOWN";
-    rec.prompt = tag;
-    rec.status = 200;
-    return fakeGatewayFinalText(`ANSWER-${tag}`);
+    if (isCompaction) { rec.prompt = "COMPACT"; return fakeGatewayFinalText("Facts:\nF1: COMPACT_SUMMARY_OK preserve history."); }
+    rec.prompt = latestUser.match(/\b(?:MAIN_TURN_\d+|QUEUED_TURN_\d+|FUZZ_(?:POST_|Q_)?\d+|LIVE_[A-Z0-9_]+)\b/g)?.at(-1) ?? "UNKNOWN";
+    return fakeGatewayFinalText(`ANSWER-${rec.prompt}`);
   };
-
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    idleTimeout: 0,
-    fetch: (request) => untilStopped(pending, handle(request), "fake gateway stopped"),
-  });
-
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch: (req) => untilStopped(pending, handle(req), "fake gateway stopped") });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
     chatUrl: `http://127.0.0.1:${server.port}/v4/ai/language-model`,
     wire,
-    refusedTokens,
-    addHandler(handler: LiveGatewayHandler) {
-      handlers.push(handler);
-      return () => {
-        const index = handlers.indexOf(handler);
-        if (index >= 0) handlers.splice(index, 1);
-      };
-    },
-    stop() {
-      server.stop(true);
-      endPending(pending);
-    },
+    addHandler(h: LiveHandler) { handlers.push(h); return () => { const i = handlers.indexOf(h); if (i >= 0) handlers.splice(i, 1); }; },
+    stop() { server.stop(true); endPending(pending); },
   };
 }
 
-type LiveWorld = {
-  home: string;
-  fxHome: string;
-  workspace: string;
-  issuer: ReturnType<typeof startIssuer>;
-  gateway: ReturnType<typeof startLiveGateway>;
-  sessions: TmuxSession[];
-  stderrPaths: string[];
-  tracePaths: string[];
-};
+async function startLiveChat(world: LiveWorld, name: string, extraEnv: Record<string, string | undefined> = {}) {
+  const stderrPath = join(world.home, `${name}-stderr.log`);
+  const tracePath = join(world.home, `${name}-trace.log`);
+  writePrivate(stderrPath, "");
+  world.stderrPaths.push(stderrPath);
+  world.tracePaths.push(tracePath);
+  // Leave models/credits override URLs unset so requests keep ?teamId=.
+  const env = { ...fxEnv(world, name), FX_HOME: world.fxHome, FX_SOUND: "0", FX_TEST_GATEWAY_MODELS_URL: undefined, FX_TEST_GATEWAY_CREDITS_URL: undefined, FX_TRACE_SCOPES: "auth,gateway,session,recovery,credits,context_compaction,subagent,provider,worker,ui", ...extraEnv };
+  const chat = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: world.workspace, env, stderrPath, width: 100, height: 30, isolated: true });
+  world.sessions.push(chat);
+  await chat.waitForComposer(TIMEOUT);
+  return { chat, tracePath, stderrPath };
+}
 
-const liveWorlds: LiveWorld[] = [];
-afterEach(async () => {
-  for (const world of liveWorlds.splice(0)) {
-    for (const session of world.sessions.splice(0).reverse()) await session.kill().catch(() => {});
-    world.gateway.stop();
-    world.issuer.stop();
-    cleanupIsolatedTestHome(world.home);
-  }
-});
-
-function startLiveWorld(initialTeam: Team, options: { contextWindow?: number } = {}): LiveWorld {
+async function bootLiveWorld(initialTeam: Team, opts: { contextWindow?: number; note?: [string, string]; env?: Record<string, string | undefined>; name?: string } = {}) {
   const home = createIsolatedTestHome();
   chmodSync(home, 0o700);
   const fxHome = join(home, ".fx");
   const workspace = join(home, "workspace");
-  mkdirSync(fxHome, { recursive: true, mode: 0o700 });
-  chmodSync(fxHome, 0o700);
-  mkdirSync(workspace, { recursive: true, mode: 0o700 });
-  chmodSync(workspace, 0o700);
+  mkdirPrivate(fxHome); mkdirPrivate(workspace);
   const issuer = startIssuer([...THREE_TEAMS], { userinfo: true });
-  const gateway = startLiveGateway(options);
-  const seeded = issuer.seed("s1", LIVE_ACCOUNT);
-  signInKeyedFxLogin(home, {
-    issuer: issuer.url,
-    client_id: CLIENT_ID,
-    access_token: seeded.access,
-    refresh_token: seeded.refresh,
-    expires_at_ms: Date.now() + 60 * 60 * 1000,
-    scope: "openid offline_access use:ai-gateway",
-    token_type: "Bearer",
-    team_id: initialTeam.id,
-    team_slug: initialTeam.slug,
-    account_id: LIVE_ACCOUNT,
-  });
+  const gateway = startLiveGateway(opts.contextWindow);
   const world: LiveWorld = { home, fxHome, workspace, issuer, gateway, sessions: [], stderrPaths: [], tracePaths: [] };
-  liveWorlds.push(world);
-  return world;
-}
-
-function liveFxEnv(world: LiveWorld, name: string, extra: Record<string, string | undefined> = {}): Record<string, string | undefined> {
-  // Leave models and credits override URLs unset so requests keep ?teamId=.
-  return {
-    HOME: world.home,
-    FX_HOME: world.fxHome,
-    AI_GATEWAY_API_KEY: undefined,
-    VERCEL_OIDC_TOKEN: undefined,
-    FX_SOUND: "0",
-    FX_DISABLE_KEYCHAIN: "1",
-    FX_TEST_SKIP_ONBOARDING: "1",
-    FX_AUTO_UPGRADE: "0",
-    FX_NO_OPEN_BROWSER: "1",
-    FX_OAUTH_CLIENT_ID: CLIENT_ID,
-    FX_TEST_OAUTH_ISSUER_URL: world.issuer.url,
-    FX_GATEWAY_BASE_URL: world.gateway.baseUrl,
-    FX_GATEWAY_CHAT_URL: world.gateway.chatUrl,
-    FX_TEST_GATEWAY_MODELS_URL: undefined,
-    FX_TEST_GATEWAY_CREDITS_URL: undefined,
-    FX_MODEL: FAKE_GATEWAY_MODEL,
-    FX_TRACE_LOG: join(world.home, `${name}-trace.log`),
-    FX_TRACE_SCOPES: "auth,gateway,session,recovery,credits,context_compaction,subagent,provider,worker,ui",
-    ...extra,
-  };
-}
-
-async function startLiveChat(
-  world: LiveWorld,
-  name: string,
-  extraEnv: Record<string, string | undefined> = {},
-): Promise<{ chat: TmuxSession; tracePath: string; stderrPath: string }> {
-  const stderrPath = join(world.home, `${name}-stderr.log`);
-  const tracePath = join(world.home, `${name}-trace.log`);
-  writeFileSync(stderrPath, "", { mode: 0o600 });
-  chmodSync(stderrPath, 0o600);
-  world.stderrPaths.push(stderrPath);
-  world.tracePaths.push(tracePath);
-  const chat = await TmuxSession.create({
-    cmd: [FX_BIN].map(shellQuote).join(" "),
-    cwd: world.workspace,
-    env: liveFxEnv(world, name, extraEnv),
-    stderrPath,
-    width: 100,
-    height: 30,
-    isolated: true,
-  });
-  world.sessions.push(chat);
-  await chat.waitForComposer(TIMEOUT);
-  return { chat, tracePath, stderrPath };
+  seedKeyedLogin(world, issuer.seed("s1", LIVE_ACCOUNT), initialTeam, LIVE_ACCOUNT);
+  worlds.push(world);
+  if (opts.note) writePrivate(join(workspace, opts.note[0]), opts.note[1]);
+  return { world, ...(await startLiveChat(world, opts.name ?? "winA", opts.env)) };
 }
 
 async function withLiveReport(world: LiveWorld, body: () => Promise<void>): Promise<void> {
@@ -1757,708 +1491,310 @@ async function withLiveReport(world: LiveWorld, body: () => Promise<void>): Prom
     await body();
     for (const path of world.stderrPaths) expect(readFileSync(path, "utf8"), path).toBe("");
   } catch (err) {
-    const wireSummary = world.gateway.wire
-      .filter((entry) => entry.kind !== "models" && entry.kind !== "title" && entry.kind !== "classifier" && entry.kind !== "evaluation")
-      .map((entry) => `${entry.seq}:${entry.kind}:${entry.agent}:${entry.prompt}:hdr=${entry.teamHeader ?? "-"}:q=${entry.teamIdQuery ?? "-"}:tok=${entry.token}:st=${entry.status}:abort=${entry.aborted}`);
-    console.log(`wire: ${JSON.stringify(wireSummary)}`);
-    console.log(`issuer refreshes=${JSON.stringify(world.issuer.refreshes)} reused=${JSON.stringify(world.issuer.reusedRefreshTokens)} device=${world.issuer.requests.filter((r) => r.path === "/oauth/device").length}`);
-    for (const session of world.sessions) {
-      const pane = await session.capturePane().catch(() => "(gone)");
-      console.log(`--- pane ${session.name}\n${pane}`);
-    }
-    for (const path of world.tracePaths) {
-      console.log(`trace path: ${path}`);
-    }
+    const summary = world.gateway.wire.filter((e) => !["models", "title", "classifier", "evaluation"].includes(e.kind))
+      .map((e) => `${e.seq}:${e.kind}:${e.agent}:${e.prompt}:hdr=${e.teamHeader ?? "-"}:q=${e.teamIdQuery ?? "-"}:tok=${e.token}:st=${e.status}:abort=${e.aborted}`);
+    console.log(`wire: ${JSON.stringify(summary)}\nissuer refreshes=${JSON.stringify(world.issuer.refreshes)} reused=${JSON.stringify(world.issuer.reusedRefreshTokens)} device=${world.issuer.requests.filter((r) => r.path === "/oauth/device").length}`);
+    for (const s of world.sessions) console.log(`--- pane ${s.name}\n${await s.capturePane().catch(() => "(gone)")}`);
+    for (const path of world.tracePaths) console.log(`trace path: ${path}`);
     throw err;
   }
 }
 
-async function openLiveProviderMenu(
-  chat: TmuxSession,
-  tracePath: string,
-  command: "/provider" | "/login" = "/provider",
-): Promise<{ opened: boolean; busy: boolean; pane: string }> {
-  const prevBusy = countOccurrences(readTraceSafe(tracePath), PROVIDER_BUSY_NOTICE);
+async function openLiveProviderMenu(chat: TmuxSession, tracePath: string, command: "/provider" | "/login" = "/provider") {
+  const prevBusy = busyCount(tracePath);
+  const sawBusy = (s: string) => busyCount(tracePath) > prevBusy || (prevBusy === 0 && s.includes(PROVIDER_BUSY_NOTICE));
   await chat.sendText(command);
-  const pane = await chat.waitForPane(
-    (shown) =>
-      (shown.includes("vercel") && shown.includes("codex")) ||
-      countOccurrences(readTraceSafe(tracePath), PROVIDER_BUSY_NOTICE) > prevBusy ||
-      (prevBusy === 0 && shown.includes(PROVIDER_BUSY_NOTICE)),
-    10_000,
-  );
+  const pane = await chat.waitForPane((s) => (s.includes("vercel") && s.includes("codex")) || sawBusy(s), 10_000);
   const opened = pane.includes("vercel") && pane.includes("codex");
-  const busy = !opened && (
-    countOccurrences(readTraceSafe(tracePath), PROVIDER_BUSY_NOTICE) > prevBusy ||
-    (prevBusy === 0 && pane.includes(PROVIDER_BUSY_NOTICE))
-  );
-  return { opened, busy, pane };
+  return { opened, busy: !opened && sawBusy(pane), pane };
 }
 
-type LiveSwitchResult = {
-  ok: boolean;
-  busy: boolean;
-  sessionChanged: boolean;
-  stage: "open" | "notice";
-  pane: string;
-};
-
-async function switchLiveTeam(
-  chat: TmuxSession,
-  tracePath: string,
-  target: Team,
-  options: {
-    anchor: string;
-    command?: "/provider" | "/login";
-    onBeforeEnter?: () => Promise<void>;
-    onAfterEnter?: () => Promise<void>;
-  },
-): Promise<LiveSwitchResult> {
-  const command = options.command ?? "/provider";
-  const prevBusy = countOccurrences(readTraceSafe(tracePath), PROVIDER_BUSY_NOTICE);
+async function switchLiveTeam(chat: TmuxSession, tracePath: string, target: Team, opts: { anchor: string; command?: "/provider" | "/login"; onBeforeEnter?: () => Promise<void>; onAfterEnter?: () => Promise<void> }) {
+  const command = opts.command ?? "/provider";
+  const prevBusy = busyCount(tracePath);
   const menu = await openLiveProviderMenu(chat, tracePath, command);
-  if (!menu.opened) {
-    return { ok: false, busy: menu.busy, sessionChanged: false, stage: "open", pane: menu.pane };
-  }
+  if (!menu.opened) return { ok: false, busy: menu.busy, sessionChanged: false, stage: "open" as const, pane: menu.pane };
   await chat.sendKeys("Enter");
-  await chat.waitForPane((shown) => shown.includes("oauth") && shown.includes("api-key"), TIMEOUT);
+  await chat.waitForPane((s) => s.includes("oauth") && s.includes("api-key"), TIMEOUT);
   await chat.sendKeys("Enter");
-  await chat.waitForPane(
-    (shown) => !shown.includes("loading teams...") && THREE_TEAMS.every((team) => shown.includes(team.slug)),
-    TIMEOUT,
-  );
+  await chat.waitForPane((s) => !s.includes("loading teams...") && THREE_TEAMS.every((t) => s.includes(t.slug)), TIMEOUT);
   await chat.sendLiteral(target.slug);
-  const otherSlugs = THREE_TEAMS.filter((team) => team.id !== target.id).map((team) => team.slug);
-  await chat.waitForPane((shown) => {
-    const start = shown.lastIndexOf(command);
-    const tail = start >= 0 ? shown.slice(start) : shown;
-    return tail.includes(target.slug) && otherSlugs.every((slug) => !tail.includes(slug));
-  }, TIMEOUT);
-
-  if (options.onBeforeEnter) await options.onBeforeEnter();
+  const others = THREE_TEAMS.filter((t) => t.id !== target.id).map((t) => t.slug);
+  await chat.waitForPane((s) => { const tail = s.slice(Math.max(0, s.lastIndexOf(command))); return tail.includes(target.slug) && others.every((slug) => !tail.includes(slug)); }, TIMEOUT);
+  await opts.onBeforeEnter?.();
   await chat.sendKeys("Enter");
-  if (options.onAfterEnter) await options.onAfterEnter();
-
+  await opts.onAfterEnter?.();
   const changed = `Changed Vercel team to ${target.name}`;
   const using = `Using Vercel team ${target.name}`;
-  const outcomePattern = new RegExp(
-    `${escapeRegExp(options.anchor)}[\\s\\S]*?(?:${escapeRegExp(changed)}|${escapeRegExp(using)}|${escapeRegExp(PROVIDER_BUSY_NOTICE)}|${escapeRegExp(SESSION_CHANGED_NOTICE)})`,
-  );
-  const scrollback = await chat.waitForScrollbackText(outcomePattern, TIMEOUT);
-  const anchorIndex = scrollback.lastIndexOf(options.anchor);
-  const tail = anchorIndex >= 0 ? scrollback.slice(anchorIndex) : scrollback;
-  const pane = await chat.capturePane();
-  const busy = tail.includes(PROVIDER_BUSY_NOTICE) || countOccurrences(readTraceSafe(tracePath), PROVIDER_BUSY_NOTICE) > prevBusy;
+  const scrollback = await chat.waitForScrollbackText(new RegExp(`${reEsc(opts.anchor)}[\\s\\S]*?(?:${[changed, using, PROVIDER_BUSY_NOTICE, SESSION_CHANGED_NOTICE].map(reEsc).join("|")})`), TIMEOUT);
+  const tail = scrollback.slice(Math.max(0, scrollback.lastIndexOf(opts.anchor)));
+  const busy = tail.includes(PROVIDER_BUSY_NOTICE) || busyCount(tracePath) > prevBusy;
   const sessionChanged = tail.includes(SESSION_CHANGED_NOTICE);
-  const ok = !busy && !sessionChanged && (tail.includes(changed) || tail.includes(using));
-  return { ok, busy, sessionChanged, stage: "notice", pane };
+  return { ok: !busy && !sessionChanged && (tail.includes(changed) || tail.includes(using)), busy, sessionChanged, stage: "notice" as const, pane: await chat.capturePane() };
 }
 
-/** Holds an SSE response after emitting text and a blocking `read_file` tool
- * start so a prompt submitted mid-stream queues without cancelling the stream. */
+async function sendLiveTurn(world: LiveWorld, chat: TmuxSession, prompt: string, tag: string, wantTeam: Team, label?: string) {
+  await chat.sendText(prompt);
+  await chat.waitForReplyAndTurnEnd(`ANSWER-${tag}`, TIMEOUT);
+  const req = world.gateway.wire.findLast((e) => e.prompt === tag);
+  expect(req?.teamHeader, label).toBe(wantTeam.id);
+  return req;
+}
+
+/** Holds an SSE stream after text and a `read_file` tool start so mid-stream prompts queue. */
 function heldFakeToolStream(initialText: string, callId: string, filePath: string) {
-  const encoder = new TextEncoder();
+  const enc = new TextEncoder();
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let closed = false;
-  let released = false;
-  const encode = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    try { controller?.close(); } catch {}
-  };
-  const enqueue = (chunk: Uint8Array) => {
-    if (closed || !controller) return;
-    try { controller.enqueue(chunk); } catch { closed = true; }
-  };
+  let closed = false, released = false;
+  const close = () => { if (!closed) { closed = true; try { controller?.close(); } catch {} } };
+  const emit = (chunk: string | object) => { if (!closed && controller) try { controller.enqueue(enc.encode(typeof chunk === "string" ? chunk : `data: ${JSON.stringify(chunk)}\n\n`)); } catch { closed = true; } };
   const finish = () => {
     if (closed || !controller) return;
-    enqueue(encode({ type: "tool-input-delta", id: callId, delta: JSON.stringify({ path: filePath }) }));
-    enqueue(encode({ type: "tool-call", toolCallId: callId, toolName: "read_file", input: { path: filePath } }));
-    enqueue(encode({
-      type: "finish",
-      finishReason: { unified: "tool-calls", raw: "tool-calls" },
-      usage: { inputTokens: { total: 4 }, outputTokens: { total: 6 } },
-    }));
-    enqueue(encoder.encode("data: [DONE]\n\n"));
+    emit({ type: "tool-input-delta", id: callId, delta: JSON.stringify({ path: filePath }) });
+    emit({ type: "tool-call", toolCallId: callId, toolName: "read_file", input: { path: filePath } });
+    emit({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 4 }, outputTokens: { total: 6 } } });
+    emit("data: [DONE]\n\n");
     close();
   };
-  const response = new Response(
-    new ReadableStream<Uint8Array>({
-      start(streamController) {
-        controller = streamController;
-        if (closed) {
-          streamController.close();
-          return;
-        }
-        enqueue(encode({ type: "text-delta", id: "answer_1", delta: initialText }));
-        enqueue(encode({ type: "tool-input-start", id: callId, toolName: "read_file" }));
-        if (released) finish();
-      },
-      cancel() {
-        closed = true;
-      },
-    }),
-    { headers: { "content-type": "text/event-stream" } },
-  );
-  return {
-    response,
-    release() {
-      released = true;
-      finish();
-    },
-    dispose: close,
-  };
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(c) { controller = c; if (closed) { c.close(); return; } emit({ type: "text-delta", id: "answer_1", delta: initialText }); emit({ type: "tool-input-start", id: callId, toolName: "read_file" }); if (released) finish(); },
+    cancel() { closed = true; },
+  }), { headers: { "content-type": "text/event-stream" } });
+  return { response, release: () => { released = true; finish(); }, dispose: close };
 }
 
-tmuxTest(
-  "live team switch while main streams finishes the active turn on the old team and sends a queued prompt and next turn on the new team",
-  async () => {
-    const world = startLiveWorld(TEAM_LABS);
-    await withLiveReport(world, async () => {
-      const notePath = join(world.workspace, "note.txt");
-      writeFileSync(notePath, "queued prompt note\n", { mode: 0o600 });
-      chmodSync(notePath, 0o600);
-      const { chat: winA, tracePath } = await startLiveChat(world, "winA");
-      const held = heldFakeToolStream("STREAM_CHUNK_1 ", "call_main_turn_1_read", "note.txt");
-      const state = {
-        turn1Req: null as LiveGatewayRecord | null,
-        turn2Req: null as LiveGatewayRecord | null,
-        turn3Req: null as LiveGatewayRecord | null,
-      };
-      const removeHandler = world.gateway.addHandler(({ rec, latestUser }) => {
-        if (rec.agent !== "main" || rec.kind !== "completion") return null;
-        if (latestUser.includes("MAIN_TURN_1") && state.turn1Req === null) {
-          rec.prompt = "MAIN_TURN_1";
-          rec.status = 200;
-          state.turn1Req = rec;
-          return held.response;
-        }
-        if (latestUser.includes("QUEUED_TURN_2") && state.turn2Req === null) {
-          rec.prompt = "QUEUED_TURN_2";
-          rec.status = 200;
-          state.turn2Req = rec;
-          return fakeGatewayFinalText("ANSWER-QUEUED_TURN_2");
-        }
-        if (latestUser.includes("MAIN_TURN_3") && state.turn3Req === null) {
-          rec.prompt = "MAIN_TURN_3";
-          rec.status = 200;
-          state.turn3Req = rec;
-          return fakeGatewayFinalText("ANSWER-MAIN_TURN_3");
-        }
-        return null;
-      });
-      try {
-        await winA.sendText("MAIN_TURN_1 start streaming.");
-        await winA.waitForPane(
-          (pane) => state.turn1Req !== null && pane.includes("STREAM_CHUNK_1") && (pane.includes("Running") || pane.includes("Reading") || pane.includes("read_file")),
-          TIMEOUT,
-        );
-        expect(state.turn1Req!.teamHeader).toBe(TEAM_LABS.id);
+async function runQueuedSwitch(world: LiveWorld, chat: TmuxSession, tracePath: string, o: { tag: string; queuedTag: string; callId: string; chunk: string; prompt: string; queuedPrompt: string; anchor: string; current: Team; target: Team; label?: string }) {
+  const held = heldFakeToolStream(o.chunk, o.callId, "note.txt");
+  let req: LiveRec | null = null, queuedReq: LiveRec | null = null;
+  const remove = world.gateway.addHandler(({ rec, latestUser }) => {
+    if (rec.agent !== "main" || rec.kind !== "completion") return null;
+    if (latestUser.includes(o.tag) && !req) { rec.prompt = o.tag; rec.status = 200; req = rec; return held.response; }
+    if (latestUser.includes(o.queuedTag) && !queuedReq) { rec.prompt = o.queuedTag; rec.status = 200; queuedReq = rec; return fakeGatewayFinalText(`ANSWER-${o.queuedTag}`); }
+    return null;
+  });
+  try {
+    await chat.sendText(o.prompt);
+    await chat.waitForPane((p) => req !== null && p.includes(o.chunk.trim()) && (p.includes("Running") || p.includes("Reading") || p.includes("read_file")), TIMEOUT);
+    expect(req!.teamHeader, o.label).toBe(o.current.id);
+    const traceAt = readTrace(tracePath).length;
+    await chat.sendText(o.queuedPrompt);
+    await chat.waitForPane((p) => p.includes(o.queuedTag) && readTrace(tracePath).slice(traceAt).includes("steering_admission"), TIMEOUT);
+    expect(readTrace(tracePath).slice(traceAt), o.label).toContain("interrupt_model=false");
+    expect(req!.aborted, o.label).toBe(false);
+    expect(queuedReq?.seq ?? null, o.label).toBeNull();
+    const sw = await switchLiveTeam(chat, tracePath, o.target, { anchor: o.anchor });
+    expect(sw.pane, o.label).not.toContain("Provider switching is unavailable");
+    expect(sw.busy, `${o.label ?? ""} stage=${sw.stage}`).toBe(false);
+    expect(sw.ok, `${o.label ?? ""} stage=${sw.stage}`).toBe(true);
+    expect(req!.aborted, o.label).toBe(false);
+    expect(queuedReq?.seq ?? null, o.label).toBeNull();
+    held.release();
+    await chat.waitForPane(() => queuedReq !== null, TIMEOUT);
+    await chat.waitForReplyAndTurnEnd(`ANSWER-${o.queuedTag}`, TIMEOUT);
+    expect([req!.aborted, req!.teamHeader, queuedReq!.teamHeader], o.label).toEqual([false, o.current.id, o.target.id]);
+  } finally { held.dispose(); remove(); }
+}
 
-        const traceBeforeQueue = readTraceSafe(tracePath).length;
-        await winA.sendText("QUEUED_TURN_2 run after first turn.");
-        await winA.waitForPane(
-          (pane) =>
-            pane.includes("QUEUED_TURN_2") &&
-            readTraceSafe(tracePath).slice(traceBeforeQueue).includes("steering_admission"),
-          TIMEOUT,
-        );
-        const queueTrace = readTraceSafe(tracePath).slice(traceBeforeQueue);
-        expect(queueTrace).toContain("interrupt_model=false");
-        expect(state.turn1Req!.aborted).toBe(false);
-        expect(state.turn2Req?.seq ?? null).toBeNull();
+tmuxTest("live team switch while main streams finishes active turn on old team and sends queued and next turns on new team", async () => {
+  const { world, chat: winA, tracePath } = await bootLiveWorld(TEAM_LABS, { note: ["note.txt", "queued prompt note\n"] });
+  await withLiveReport(world, async () => {
+    await runQueuedSwitch(world, winA, tracePath, { tag: "MAIN_TURN_1", queuedTag: "QUEUED_TURN_2", callId: "call_main_turn_1_read", chunk: "STREAM_CHUNK_1 ", prompt: "MAIN_TURN_1 start streaming.", queuedPrompt: "QUEUED_TURN_2 run after first turn.", anchor: "MAIN_TURN_1", current: TEAM_LABS, target: TEAM_PLAY });
+    expect(await winA.captureFullScrollback()).not.toContain("Provider switching is unavailable");
+    await sendLiveTurn(world, winA, "MAIN_TURN_3 follow up turn.", "MAIN_TURN_3", TEAM_PLAY);
+    expectCleanIssuer(world);
+  });
+}, TEST_TIMEOUT);
 
-        const switched = await switchLiveTeam(winA, tracePath, TEAM_PLAY, { anchor: "STREAM_CHUNK_1" });
-        expect(switched.pane).not.toContain("Provider switching is unavailable");
-        expect(switched.busy, `stage=${switched.stage}`).toBe(false);
-        expect(switched.ok, `stage=${switched.stage}`).toBe(true);
-        expect(state.turn1Req!.aborted).toBe(false);
-        expect(state.turn2Req?.seq ?? null).toBeNull();
-
-        held.release();
-        await winA.waitForPane(() => state.turn2Req !== null, TIMEOUT);
-        await winA.waitForReplyAndTurnEnd("ANSWER-QUEUED_TURN_2", TIMEOUT);
-        expect(state.turn1Req!.aborted).toBe(false);
-        expect(state.turn1Req!.teamHeader).toBe(TEAM_LABS.id);
-        expect(state.turn2Req!.teamHeader).toBe(TEAM_PLAY.id);
-
-        const scrollback = await winA.captureFullScrollback();
-        expect(scrollback).not.toContain("Provider switching is unavailable");
-
-        await winA.sendText("MAIN_TURN_3 follow up turn.");
-        await winA.waitForReplyAndTurnEnd("ANSWER-MAIN_TURN_3", TIMEOUT);
-        expect(state.turn3Req?.teamHeader).toBe(TEAM_PLAY.id);
-        expect(world.issuer.requests.filter((request) => request.path === "/oauth/device")).toEqual([]);
-        expect(world.issuer.reusedRefreshTokens).toEqual([]);
-      } finally {
-        held.dispose();
-        removeHandler();
+tmuxTest("live team switch during a running subagent shell command sends the tool-result request on the new team within thirty seconds", async () => {
+  const { world, chat: winA, tracePath } = await bootLiveWorld(TEAM_PLAY, { env: { FX_PERMISSION_MODE: "full-access" } });
+  await withLiveReport(world, async () => {
+    const startedPath = join(world.workspace, "s1-started");
+    const gatePath = join(world.workspace, "s1-gate");
+    const madeFifo = Bun.spawnSync(["mkfifo", gatePath]);
+    expect(madeFifo.exitCode, madeFifo.stderr.toString()).toBe(0);
+    chmodSync(gatePath, 0o600);
+    let childReq1: LiveRec | null = null, childReq2: LiveRec | null = null, sawShellOutput = false;
+    const remove = world.gateway.addHandler(({ rec, latestUser, hasToolResult }) => {
+      if (rec.agent === "main" && latestUser.includes("LIVE_SHELL_PARENT") && !hasToolResult("call_live_spawn")) {
+        rec.prompt = "LIVE_SHELL_PARENT";
+        return fakeGatewayToolCall("call_live_spawn", "subagent", { request: { action: "message", agent: "s1", message: "LIVE_SHELL_CHILD run command" } });
       }
-    });
-  },
-  TEST_TIMEOUT,
-);
-
-tmuxTest(
-  "live team switch during a running subagent shell command sends the subagent tool-result request on the new team within thirty seconds",
-  async () => {
-    const world = startLiveWorld(TEAM_PLAY);
-    await withLiveReport(world, async () => {
-      const { chat: winA, tracePath } = await startLiveChat(world, "winA", {
-        FX_PERMISSION_MODE: "full-access",
-      });
-      const startedPath = join(world.workspace, "s1-started");
-      const gatePath = join(world.workspace, "s1-gate");
-      const madeFifo = Bun.spawnSync(["mkfifo", gatePath]);
-      expect(madeFifo.exitCode, madeFifo.stderr.toString()).toBe(0);
-      chmodSync(gatePath, 0o600);
-
-      let childReq1: LiveGatewayRecord | null = null;
-      let childReq2: LiveGatewayRecord | null = null;
-      let sawShellOutput = false;
-      const removeHandler = world.gateway.addHandler(({ rec, latestUser, hasToolResult }) => {
-        if (rec.agent === "main" && latestUser.includes("LIVE_SHELL_PARENT") && !hasToolResult("call_live_spawn")) {
-          rec.prompt = "LIVE_SHELL_PARENT";
-          return fakeGatewayToolCall("call_live_spawn", "subagent", {
-            request: { action: "message", agent: "s1", message: "LIVE_SHELL_CHILD run command" },
-          });
-        }
-        if (rec.agent === "s1" && !hasToolResult("call_live_shell")) {
-          rec.prompt = "LIVE_SHELL_CHILD_1";
-          childReq1 = rec;
-          return fakeShellRun(
-            "call_live_shell",
-            `: > ${shellQuote(startedPath)} && read -r _ < ${shellQuote(gatePath)} && echo SHELL_DONE_LIVE`,
-            { profile: "clean" },
-          );
-        }
-        if (rec.agent === "s1" && hasToolResult("call_live_shell")) {
-          rec.prompt = "LIVE_SHELL_CHILD_2";
-          childReq2 = rec;
-          sawShellOutput = rec.body.includes("SHELL_DONE_LIVE");
-          return fakeGatewayFinalText("ANSWER-LIVE_SHELL_CHILD");
-        }
-        return null;
-      });
-      try {
-        await winA.sendText("LIVE_SHELL_PARENT start child.");
-        await winA.waitForPane(() => childReq1 !== null && existsSync(startedPath), TIMEOUT);
-        await winA.waitForReplyAndTurnEnd("ANSWER-LIVE_SHELL_PARENT", TIMEOUT);
-        expect(childReq1!.teamHeader).toBe(TEAM_PLAY.id);
-        expect(childReq2?.seq ?? null).toBeNull();
-
-        const switched = await switchLiveTeam(winA, tracePath, TEAM_EAM, { anchor: "ANSWER-LIVE_SHELL_PARENT" });
-        expect(switched.ok, `stage=${switched.stage} busy=${switched.busy}`).toBe(true);
-        const switchedAt = Date.now();
-        expect(childReq2?.seq ?? null).toBeNull();
-
-        await winA.waitForPane(() => tryReleaseFifo(gatePath), TIMEOUT);
-        await winA.waitForPane(() => childReq2 !== null, TIMEOUT);
-        await winA.waitForReplyAndTurnEnd("ACK-REPORT-LIVE_SHELL_CHILD", TIMEOUT);
-
-        expect(sawShellOutput).toBe(true);
-        expect(childReq2!.at - switchedAt).toBeLessThan(30_000);
-        expect(childReq2!.teamHeader).toBe(TEAM_EAM.id);
-        expect(world.issuer.requests.filter((request) => request.path === "/oauth/device")).toEqual([]);
-        expect(world.issuer.reusedRefreshTokens).toEqual([]);
-      } finally {
-        tryReleaseFifo(gatePath, true);
-        removeHandler();
+      if (rec.agent === "s1" && !hasToolResult("call_live_shell")) {
+        rec.prompt = "LIVE_SHELL_CHILD_1"; childReq1 = rec;
+        return fakeShellRun("call_live_shell", `: > ${shellQuote(startedPath)} && read -r _ < ${shellQuote(gatePath)} && echo SHELL_DONE_LIVE`, { profile: "clean" });
       }
+      if (rec.agent === "s1" && hasToolResult("call_live_shell")) {
+        rec.prompt = "LIVE_SHELL_CHILD_2"; childReq2 = rec; sawShellOutput = rec.body.includes("SHELL_DONE_LIVE");
+        return fakeGatewayFinalText("ANSWER-LIVE_SHELL_CHILD");
+      }
+      return null;
     });
-  },
-  TEST_TIMEOUT,
-);
+    try {
+      await winA.sendText("LIVE_SHELL_PARENT start child.");
+      await winA.waitForPane(() => childReq1 !== null && existsSync(startedPath), TIMEOUT);
+      await winA.waitForReplyAndTurnEnd("ANSWER-LIVE_SHELL_PARENT", TIMEOUT);
+      expect([childReq1!.teamHeader, childReq2?.seq ?? null]).toEqual([TEAM_PLAY.id, null]);
+      const sw = await switchLiveTeam(winA, tracePath, TEAM_EAM, { anchor: "ANSWER-LIVE_SHELL_PARENT" });
+      expect(sw.ok, `stage=${sw.stage} busy=${sw.busy}`).toBe(true);
+      const switchedAt = Date.now();
+      expect(childReq2?.seq ?? null).toBeNull();
+      await winA.waitForPane(() => tryReleaseFifo(gatePath), TIMEOUT);
+      await winA.waitForPane(() => childReq2 !== null, TIMEOUT);
+      await winA.waitForReplyAndTurnEnd("ACK-REPORT-LIVE_SHELL_CHILD", TIMEOUT);
+      expect([sawShellOutput, childReq2!.teamHeader]).toEqual([true, TEAM_EAM.id]);
+      expect(childReq2!.at - switchedAt).toBeLessThan(30_000);
+      expectCleanIssuer(world);
+    } finally { tryReleaseFifo(gatePath, true); remove(); }
+  });
+}, TEST_TIMEOUT);
 
-tmuxTest(
-  "live team switch with the team list already open succeeds across a concurrent subagent token refresh without a session-changed error",
-  async () => {
-    const world = startLiveWorld(TEAM_EAM);
-    await withLiveReport(world, async () => {
-      const { chat: winA, tracePath } = await startLiveChat(world, "winA", {
-        FX_PERMISSION_MODE: "full-access",
-        FX_TEST_AUTH_LOCK_CONTENTION: "1",
+tmuxTest("live team switch with the team list already open succeeds across a concurrent subagent token refresh without a session-changed error", async () => {
+  const { world, chat: winA, tracePath } = await bootLiveWorld(TEAM_EAM, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_AUTH_LOCK_CONTENTION: "1" } });
+  await withLiveReport(world, async () => {
+    const contentionPath = join(world.fxHome, "auth-lock-contention");
+    const gate401 = Promise.withResolvers<void>();
+    let attempts = 0, childReq1: LiveRec | null = null, childReq2: LiveRec | null = null, traceOffset = 0;
+    const remove = world.gateway.addHandler(async ({ rec, latestUser, hasToolResult }) => {
+      if (rec.agent === "main" && latestUser.includes("LIVE_REFRESH_PARENT") && !hasToolResult("call_refresh_spawn")) {
+        rec.prompt = "LIVE_REFRESH_PARENT";
+        return fakeGatewayToolCall("call_refresh_spawn", "subagent", { request: { action: "message", agent: "s1", message: "LIVE_REFRESH_CHILD renew" } });
+      }
+      if (rec.agent === "s1" && latestUser.includes("LIVE_REFRESH_CHILD")) {
+        rec.prompt = `LIVE_REFRESH_CHILD_${++attempts}`;
+        if (attempts === 1) { childReq1 = rec; await gate401.promise; rec.status = 401; return unauthorized(); }
+        childReq2 = rec;
+        return fakeGatewayFinalText("ANSWER-LIVE_REFRESH_CHILD");
+      }
+      return null;
+    });
+    const refreshHold = world.issuer.holdNextRefresh();
+    try {
+      await winA.sendText("LIVE_REFRESH_PARENT launch child.");
+      await winA.waitForPane(() => childReq1 !== null, TIMEOUT);
+      await winA.waitForReplyAndTurnEnd("ANSWER-LIVE_REFRESH_PARENT", TIMEOUT);
+      const sw = await switchLiveTeam(winA, tracePath, TEAM_LABS, {
+        anchor: "ANSWER-LIVE_REFRESH_PARENT",
+        onBeforeEnter: async () => { rmSync(contentionPath, { force: true }); gate401.resolve(); await winA.waitForPane(() => refreshHold.isArrived(), TIMEOUT); traceOffset = readTrace(tracePath).length; },
+        onAfterEnter: async () => { await winA.waitForPane(() => (existsSync(contentionPath) && readFileSync(contentionPath, "utf8").includes("contended")) || readTrace(tracePath).slice(traceOffset).includes("fx login lock waiting"), TIMEOUT); refreshHold.release(); },
       });
-      const contentionPath = join(world.fxHome, "auth-lock-contention");
-      const gate401 = Promise.withResolvers<void>();
-      let childAttempts = 0;
-      let childReq1: LiveGatewayRecord | null = null;
-      let childReq2: LiveGatewayRecord | null = null;
-      let nextReq: LiveGatewayRecord | null = null;
-      const removeHandler = world.gateway.addHandler(async ({ rec, latestUser, hasToolResult }) => {
-        if (rec.agent === "main" && latestUser.includes("LIVE_REFRESH_PARENT") && !hasToolResult("call_refresh_spawn")) {
-          rec.prompt = "LIVE_REFRESH_PARENT";
-          return fakeGatewayToolCall("call_refresh_spawn", "subagent", {
-            request: { action: "message", agent: "s1", message: "LIVE_REFRESH_CHILD renew" },
-          });
-        }
-        if (rec.agent === "s1" && latestUser.includes("LIVE_REFRESH_CHILD")) {
-          childAttempts += 1;
-          rec.prompt = `LIVE_REFRESH_CHILD_${childAttempts}`;
-          if (childAttempts === 1) {
-            childReq1 = rec;
-            await gate401.promise;
-            rec.status = 401;
-            return unauthorized();
-          }
-          childReq2 = rec;
-          return fakeGatewayFinalText("ANSWER-LIVE_REFRESH_CHILD");
-        }
-        if (rec.agent === "main" && latestUser.includes("LIVE_REFRESH_NEXT")) {
-          rec.prompt = "LIVE_REFRESH_NEXT";
-          nextReq = rec;
-          return fakeGatewayFinalText("ANSWER-LIVE_REFRESH_NEXT");
-        }
-        return null;
-      });
-      const refreshHold = world.issuer.holdNextRefresh();
-      let traceOffset = 0;
-      try {
-        await winA.sendText("LIVE_REFRESH_PARENT launch child.");
-        await winA.waitForPane(() => childReq1 !== null, TIMEOUT);
-        await winA.waitForReplyAndTurnEnd("ANSWER-LIVE_REFRESH_PARENT", TIMEOUT);
+      expect(sw.pane).not.toContain(SESSION_CHANGED_NOTICE);
+      expect([sw.sessionChanged, sw.ok], `stage=${sw.stage} busy=${sw.busy}`).toEqual([false, true]);
+      await winA.waitForPane(() => childReq2 !== null, TIMEOUT);
+      await winA.waitForReplyAndTurnEnd("ACK-REPORT-LIVE_REFRESH_CHILD", TIMEOUT);
+      expect(childReq2!.token).not.toBe(childReq1!.token);
+      expect(world.issuer.refreshes.length).toBeGreaterThanOrEqual(1);
+      const nextReq = await sendLiveTurn(world, winA, "LIVE_REFRESH_NEXT verify team.", "LIVE_REFRESH_NEXT", TEAM_LABS);
+      expect(nextReq?.token).toBe(childReq2!.token);
+      expectCleanIssuer(world);
+    } finally { gate401.resolve(); refreshHold.clear(); remove(); }
+  });
+}, TEST_TIMEOUT);
 
-        const switched = await switchLiveTeam(winA, tracePath, TEAM_LABS, {
-          anchor: "ANSWER-LIVE_REFRESH_PARENT",
-          onBeforeEnter: async () => {
-            rmSync(contentionPath, { force: true });
-            gate401.resolve();
-            await winA.waitForPane(() => refreshHold.isArrived(), TIMEOUT);
-            traceOffset = readTraceSafe(tracePath).length;
-          },
-          onAfterEnter: async () => {
-            await winA.waitForPane(
-              () =>
-                (existsSync(contentionPath) && readFileSync(contentionPath, "utf8").includes("contended")) ||
-                readTraceSafe(tracePath).slice(traceOffset).includes("fx login lock waiting"),
-              TIMEOUT,
-            );
-            refreshHold.release();
-          },
+tmuxTest("live team switch updates manual compaction follow-up and credits, keeps cross-provider switching blocked while streaming, and isolates another window", async () => {
+  const { world, chat: winB } = await bootLiveWorld(TEAM_EAM, { contextWindow: 32_768, note: ["seed-notes.txt", "seed notes for compaction\n"], name: "winB" });
+  await withLiveReport(world, async () => {
+    await sendLiveTurn(world, winB, "LIVE_WINB_BASE check initial team.", "LIVE_WINB_BASE", TEAM_EAM);
+    const winBScrollBefore = await winB.captureFullScrollback();
+    const { chat: winA, tracePath: winATrace } = await startLiveChat(world, "winA", { FX_PERMISSION_MODE: "full-access" });
+    const seedLine = "history alpha beta gamma delta sample line\n";
+    const compactHold = heldFakeGatewayFinalText(), streamHold = heldFakeGatewayFinalText();
+    let compactCount = 0, compactReq1: LiveRec | null = null, streamReq: LiveRec | null = null;
+    const compactFollowUps: LiveRec[] = [];
+    const bigReply = (delta: string) => fakeGatewaySse([{ type: "text-delta", id: "answer_1", delta }, { type: "finish", finishReason: { unified: "stop", raw: "stop" } }]);
+    const remove = world.gateway.addHandler(({ rec, latestUser, hasToolResult }) => {
+      if (rec.kind === "compaction") {
+        rec.prompt = `LIVE_COMPACT_${++compactCount}`; rec.status = 200;
+        if (compactCount === 1) { compactReq1 = rec; compactHold.send("Facts:\nF1: COMPACT_PART_1 "); return compactHold.response; }
+        compactFollowUps.push(rec); return fakeGatewayFinalText("Facts:\nF2: COMPACT_FOLLOWUP_OK");
+      }
+      if (rec.agent !== "main") return null;
+      if (latestUser.includes("LIVE_COMPACT_SEED_1") && !hasToolResult("call_seed_read")) { rec.prompt = "LIVE_COMPACT_SEED_1_READ"; return fakeGatewayToolCall("call_seed_read", "read_file", { path: "seed-notes.txt" }); }
+      if (latestUser.includes("LIVE_COMPACT_SEED_1")) { rec.prompt = "LIVE_COMPACT_SEED_1_REPLY"; return bigReply(`SEED1_HEAD\n${nonRepeatingText(seedLine.length * 800, 1000, seedLine)}SEED1_TAIL`); }
+      if (latestUser.includes("LIVE_COMPACT_SEED_2")) { rec.prompt = "LIVE_COMPACT_SEED_2_REPLY"; return bigReply(`SEED2_HEAD\n${nonRepeatingText(seedLine.length * 250, 2000, seedLine)}SEED2_TAIL`); }
+      if (latestUser.includes("LIVE_CROSS_STREAM") && !streamReq) { rec.prompt = "LIVE_CROSS_STREAM"; rec.status = 200; streamReq = rec; streamHold.send("CROSS_STREAM_CHUNK_1 "); return streamHold.response; }
+      return null;
+    });
+    try {
+      for (const [prompt, marker] of [["LIVE_COMPACT_SEED_1 first seed turn.", "SEED1_TAIL"], ["LIVE_COMPACT_SEED_2 second seed turn.", "SEED2_TAIL"]] as const) {
+        await winA.sendText(prompt); await winA.waitForReplyAndTurnEnd(marker, TIMEOUT);
+      }
+      await winA.sendText("/compact");
+      const promptPane = await winA.waitForPane((p) => compactReq1 !== null || (/Yes/i.test(p) && /No/i.test(p) && /compact/i.test(p)), TIMEOUT);
+      if (!compactReq1 && /Yes/i.test(promptPane)) { await winA.sendKeys("Enter"); await winA.waitForPane(() => compactReq1 !== null, TIMEOUT); }
+      expect(compactReq1!.teamHeader).toBe(TEAM_EAM.id);
+      const sw = await switchLiveTeam(winA, winATrace, TEAM_LABS, { anchor: "SEED2_TAIL" });
+      expect(sw.ok, `stage=${sw.stage} busy=${sw.busy}`).toBe(true);
+      compactHold.release("COMPACT_PART_2");
+      await winA.waitForPane((p) => compactFollowUps.length >= 1 && /Context compacted/i.test(p), TIMEOUT);
+      expect(compactReq1!.aborted).toBe(false);
+      for (const f of compactFollowUps) expect(f.teamHeader).toBe(TEAM_LABS.id);
+      const creditsBefore = world.gateway.wire.filter((e) => e.kind === "credits").length;
+      await winA.sendText("/credits");
+      await winA.waitForPane(() => world.gateway.wire.filter((e) => e.kind === "credits").length > creditsBefore, TIMEOUT);
+      const latestCredits = world.gateway.wire.findLast((e) => e.kind === "credits");
+      expect([latestCredits?.teamIdQuery, latestCredits?.teamHeader]).toEqual([TEAM_LABS.id, null]);
+      await winA.sendText("LIVE_CROSS_STREAM hold while testing cross-provider.");
+      await winA.waitForPane((p) => streamReq !== null && p.includes("CROSS_STREAM_CHUNK_1"), TIMEOUT);
+      expect(streamReq!.teamHeader).toBe(TEAM_LABS.id);
+      const busyBefore = busyCount(winATrace);
+      expect((await openLiveProviderMenu(winA, winATrace, "/provider")).opened, "provider picker opens for team selection while streaming").toBe(true);
+      await winA.sendLiteral("codex"); await winA.waitForText("/provider codex", TIMEOUT); await winA.sendKeys("Enter");
+      await winA.waitForPane((p) => p.includes(PROVIDER_BUSY_NOTICE) || busyCount(winATrace) > busyBefore, TIMEOUT);
+      await winA.sendKeys("C-u"); expect(streamReq!.aborted).toBe(false);
+      streamHold.release("CROSS_STREAM_DONE"); await winA.waitForReplyAndTurnEnd("CROSS_STREAM_DONE", TIMEOUT);
+      expect(streamReq!.aborted).toBe(false);
+      await sendLiveTurn(world, winA, "LIVE_AFTER_REFUSAL verify team unchanged.", "LIVE_AFTER_REFUSAL", TEAM_LABS);
+      expect((await winB.captureFullScrollback()).slice(winBScrollBefore.length)).toBe("");
+      await sendLiveTurn(world, winB, "LIVE_WINB_AFTER verify isolation.", "LIVE_WINB_AFTER", TEAM_EAM);
+      expect(await winB.captureFullScrollback()).not.toMatch(LOGIN_NOTICE);
+      expectCleanIssuer(world);
+    } finally { compactHold.dispose(); streamHold.dispose(); remove(); }
+  });
+}, TEST_TIMEOUT);
+
+tmuxTest("live team switch fixed-seed sequence across idle, busy-main, and queued-prompt switches keeps post-switch requests on the latest team", async () => {
+  const { world, chat: winA, tracePath } = await bootLiveWorld(TEAM_LABS, { note: ["note.txt", "fuzz queued note\n"] });
+  await withLiveReport(world, async () => {
+    const rng = mulberry32(SEED);
+    const modes = ["idle", "busy-main", "queued-prompt"] as const;
+    let current: Team = TEAM_LABS, lastAnchor = "ANSWER-LIVE_FUZZ_BASE";
+    await sendLiveTurn(world, winA, "LIVE_FUZZ_BASE establish baseline.", "LIVE_FUZZ_BASE", TEAM_LABS);
+    for (let i = 0; i < LIVE_ITERATIONS; i += 1) {
+      const target = THREE_TEAMS[Math.floor(rng() * THREE_TEAMS.length)]!;
+      const mode = modes[Math.floor(rng() * modes.length)]!;
+      const tag = `FUZZ_${i}`, label = `iter=${i} mode=${mode} target=${target.id}`;
+      if (mode === "idle") {
+        const sw = await switchLiveTeam(winA, tracePath, target, { anchor: lastAnchor });
+        expect(sw.ok, `${label} stage=${sw.stage} busy=${sw.busy}`).toBe(true);
+        await sendLiveTurn(world, winA, `${tag} idle.`, tag, target, label);
+        lastAnchor = `ANSWER-${tag}`;
+      } else if (mode === "busy-main") {
+        const held = heldFakeGatewayFinalText(), postTag = `FUZZ_POST_${i}`;
+        let req: LiveRec | null = null;
+        const remove = world.gateway.addHandler(({ rec, latestUser }) => {
+          if (rec.agent !== "main" || rec.kind !== "completion" || !latestUser.includes(tag) || req) return null;
+          rec.prompt = tag; rec.status = 200; req = rec; held.send(`CHUNK-${tag} `); return held.response;
         });
-
-        expect(switched.pane).not.toContain(SESSION_CHANGED_NOTICE);
-        expect(switched.sessionChanged).toBe(false);
-        expect(switched.ok, `stage=${switched.stage} busy=${switched.busy}`).toBe(true);
-
-        await winA.waitForPane(() => childReq2 !== null, TIMEOUT);
-        await winA.waitForReplyAndTurnEnd("ACK-REPORT-LIVE_REFRESH_CHILD", TIMEOUT);
-        expect(childReq2!.token).not.toBe(childReq1!.token);
-        expect(world.issuer.refreshes.length).toBeGreaterThanOrEqual(1);
-        expect(world.issuer.reusedRefreshTokens).toEqual([]);
-
-        await winA.sendText("LIVE_REFRESH_NEXT verify team.");
-        await winA.waitForReplyAndTurnEnd("ANSWER-LIVE_REFRESH_NEXT", TIMEOUT);
-        expect(nextReq?.teamHeader).toBe(TEAM_LABS.id);
-        expect(nextReq?.token).toBe(childReq2!.token);
-        expect(world.issuer.requests.filter((request) => request.path === "/oauth/device")).toEqual([]);
-      } finally {
-        gate401.resolve();
-        refreshHold.clear();
-        removeHandler();
+        try {
+          await winA.sendText(`${tag} busy.`);
+          await winA.waitForPane((p) => req !== null && p.includes(`CHUNK-${tag}`), TIMEOUT);
+          expect(req!.teamHeader, label).toBe(current.id);
+          const sw = await switchLiveTeam(winA, tracePath, target, { anchor: `${tag} busy.` });
+          expect(sw.ok, `${label} stage=${sw.stage} busy=${sw.busy}`).toBe(true);
+          expect(req!.aborted, label).toBe(false);
+          held.release(`DONE-${tag}`); await winA.waitForReplyAndTurnEnd(`DONE-${tag}`, TIMEOUT);
+          expect(req!.aborted, label).toBe(false);
+          await sendLiveTurn(world, winA, `${postTag} verify.`, postTag, target, label);
+          lastAnchor = `ANSWER-${postTag}`;
+        } finally { held.dispose(); remove(); }
+      } else {
+        const queuedTag = `FUZZ_Q_${i}`;
+        await runQueuedSwitch(world, winA, tracePath, { tag, queuedTag, callId: `call_fuzz_read_${i}`, chunk: `CHUNK-${tag} `, prompt: `${tag} before queue.`, queuedPrompt: `${queuedTag} queued.`, anchor: `${tag} before queue.`, current, target, label });
+        lastAnchor = `ANSWER-${queuedTag}`;
       }
-    });
-  },
-  TEST_TIMEOUT,
-);
-
-tmuxTest(
-  "live team switch updates manual compaction follow-up and credits, keeps cross-provider switching blocked while streaming, and isolates another window",
-  async () => {
-    const world = startLiveWorld(TEAM_EAM, { contextWindow: 32_768 });
-    await withLiveReport(world, async () => {
-      const seedPath = join(world.workspace, "seed-notes.txt");
-      writeFileSync(seedPath, "seed notes for compaction\n", { mode: 0o600 });
-      chmodSync(seedPath, 0o600);
-
-      const { chat: winB } = await startLiveChat(world, "winB");
-      await winB.sendText("LIVE_WINB_BASE check initial team.");
-      await winB.waitForReplyAndTurnEnd("ANSWER-LIVE_WINB_BASE", TIMEOUT);
-      const winBBaseReq = world.gateway.wire.find((entry) => entry.prompt === "LIVE_WINB_BASE");
-      expect(winBBaseReq?.teamHeader).toBe(TEAM_EAM.id);
-      const winBScrollBefore = await winB.captureFullScrollback();
-
-      const { chat: winA, tracePath: winATrace } = await startLiveChat(world, "winA", {
-        FX_PERMISSION_MODE: "full-access",
-      });
-      const seedLine = "history alpha beta gamma delta sample line\n";
-      const compactHold = heldFakeGatewayFinalText();
-      const streamHold = heldFakeGatewayFinalText();
-      const observed = {
-        compactCount: 0,
-        compactReq1: null as LiveGatewayRecord | null,
-        compactFollowUps: [] as LiveGatewayRecord[],
-        streamReq: null as LiveGatewayRecord | null,
-        afterRefusalReq: null as LiveGatewayRecord | null,
-      };
-      const removeHandler = world.gateway.addHandler(({ rec, latestUser, hasToolResult }) => {
-        if (rec.kind === "compaction") {
-          observed.compactCount += 1;
-          rec.prompt = `LIVE_COMPACT_${observed.compactCount}`;
-          if (observed.compactCount === 1) {
-            rec.status = 200;
-            observed.compactReq1 = rec;
-            compactHold.send("Facts:\nF1: COMPACT_PART_1 ");
-            return compactHold.response;
-          }
-          rec.status = 200;
-          observed.compactFollowUps.push(rec);
-          return fakeGatewayFinalText("Facts:\nF2: COMPACT_FOLLOWUP_OK");
-        }
-        if (rec.agent !== "main") return null;
-        if (latestUser.includes("LIVE_COMPACT_SEED_1") && !hasToolResult("call_seed_read")) {
-          rec.prompt = "LIVE_COMPACT_SEED_1_READ";
-          return fakeGatewayToolCall("call_seed_read", "read_file", { path: "seed-notes.txt" });
-        }
-        if (latestUser.includes("LIVE_COMPACT_SEED_1") && hasToolResult("call_seed_read")) {
-          rec.prompt = "LIVE_COMPACT_SEED_1_REPLY";
-          return fakeGatewaySse([
-            { type: "text-delta", id: "answer_1", delta: `SEED1_HEAD\n${nonRepeatingText(seedLine.length * 800, 1000, seedLine)}SEED1_TAIL` },
-            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
-          ]);
-        }
-        if (latestUser.includes("LIVE_COMPACT_SEED_2")) {
-          rec.prompt = "LIVE_COMPACT_SEED_2_REPLY";
-          return fakeGatewaySse([
-            { type: "text-delta", id: "answer_1", delta: `SEED2_HEAD\n${nonRepeatingText(seedLine.length * 250, 2000, seedLine)}SEED2_TAIL` },
-            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
-          ]);
-        }
-        if (latestUser.includes("LIVE_CROSS_STREAM") && observed.streamReq === null) {
-          rec.prompt = "LIVE_CROSS_STREAM";
-          rec.status = 200;
-          observed.streamReq = rec;
-          streamHold.send("CROSS_STREAM_CHUNK_1 ");
-          return streamHold.response;
-        }
-        if (latestUser.includes("LIVE_AFTER_REFUSAL") && observed.afterRefusalReq === null) {
-          rec.prompt = "LIVE_AFTER_REFUSAL";
-          rec.status = 200;
-          observed.afterRefusalReq = rec;
-          return fakeGatewayFinalText("ANSWER-LIVE_AFTER_REFUSAL");
-        }
-        return null;
-      });
-      try {
-        await winA.sendText("LIVE_COMPACT_SEED_1 first seed turn.");
-        await winA.waitForReplyAndTurnEnd("SEED1_TAIL", TIMEOUT);
-        await winA.sendText("LIVE_COMPACT_SEED_2 second seed turn.");
-        await winA.waitForReplyAndTurnEnd("SEED2_TAIL", TIMEOUT);
-
-        await winA.sendText("/compact");
-        const compactPromptPane = await winA.waitForPane(
-          (pane) => observed.compactReq1 !== null || (/Yes/i.test(pane) && /No/i.test(pane) && /compact/i.test(pane)),
-          TIMEOUT,
-        );
-        if (observed.compactReq1 === null && /Yes/i.test(compactPromptPane)) {
-          await winA.sendKeys("Enter");
-          await winA.waitForPane(() => observed.compactReq1 !== null, TIMEOUT);
-        }
-        expect(observed.compactReq1!.teamHeader).toBe(TEAM_EAM.id);
-
-        const switched = await switchLiveTeam(winA, winATrace, TEAM_LABS, { anchor: "SEED2_TAIL" });
-        expect(switched.ok, `stage=${switched.stage} busy=${switched.busy}`).toBe(true);
-
-        compactHold.release("COMPACT_PART_2");
-        await winA.waitForPane(
-          (pane) => observed.compactFollowUps.length >= 1 && /Context compacted/i.test(pane),
-          TIMEOUT,
-        );
-        expect(observed.compactReq1!.aborted).toBe(false);
-        expect(observed.compactFollowUps.length).toBeGreaterThanOrEqual(1);
-        for (const followUp of observed.compactFollowUps) {
-          expect(followUp.teamHeader).toBe(TEAM_LABS.id);
-        }
-
-        const creditsBefore = world.gateway.wire.filter((entry) => entry.kind === "credits").length;
-        await winA.sendText("/credits");
-        await winA.waitForPane(
-          () => world.gateway.wire.filter((entry) => entry.kind === "credits").length > creditsBefore,
-          TIMEOUT,
-        );
-        const latestCredits = world.gateway.wire.filter((entry) => entry.kind === "credits").at(-1);
-        expect(latestCredits?.teamIdQuery).toBe(TEAM_LABS.id);
-        expect(latestCredits?.teamHeader).toBeNull();
-
-        await winA.sendText("LIVE_CROSS_STREAM hold while testing cross-provider.");
-        await winA.waitForPane((pane) => observed.streamReq !== null && pane.includes("CROSS_STREAM_CHUNK_1"), TIMEOUT);
-        expect(observed.streamReq!.teamHeader).toBe(TEAM_LABS.id);
-
-        const busyBefore = countOccurrences(readTraceSafe(winATrace), PROVIDER_BUSY_NOTICE);
-        const menu = await openLiveProviderMenu(winA, winATrace, "/provider");
-        expect(menu.opened, "provider picker opens for team selection while streaming").toBe(true);
-        await winA.sendLiteral("codex");
-        await winA.waitForText("/provider codex", TIMEOUT);
-        await winA.sendKeys("Enter");
-        await winA.waitForPane(
-          (pane) =>
-            pane.includes(PROVIDER_BUSY_NOTICE) ||
-            countOccurrences(readTraceSafe(winATrace), PROVIDER_BUSY_NOTICE) > busyBefore,
-          TIMEOUT,
-        );
-        await winA.sendKeys("C-u");
-        expect(observed.streamReq!.aborted).toBe(false);
-
-        streamHold.release("CROSS_STREAM_DONE");
-        await winA.waitForReplyAndTurnEnd("CROSS_STREAM_DONE", TIMEOUT);
-        expect(observed.streamReq!.aborted).toBe(false);
-
-        await winA.sendText("LIVE_AFTER_REFUSAL verify team unchanged.");
-        await winA.waitForReplyAndTurnEnd("ANSWER-LIVE_AFTER_REFUSAL", TIMEOUT);
-        expect(observed.afterRefusalReq?.teamHeader).toBe(TEAM_LABS.id);
-
-        const winBScrollIdle = await winB.captureFullScrollback();
-        expect(winBScrollIdle.slice(winBScrollBefore.length)).toBe("");
-        await winB.sendText("LIVE_WINB_AFTER verify isolation.");
-        await winB.waitForReplyAndTurnEnd("ANSWER-LIVE_WINB_AFTER", TIMEOUT);
-        const winBAfterReq = world.gateway.wire.find((entry) => entry.prompt === "LIVE_WINB_AFTER");
-        expect(winBAfterReq?.teamHeader).toBe(TEAM_EAM.id);
-        expect(await winB.captureFullScrollback()).not.toMatch(LOGIN_NOTICE);
-        expect(world.issuer.requests.filter((request) => request.path === "/oauth/device")).toEqual([]);
-        expect(world.issuer.reusedRefreshTokens).toEqual([]);
-      } finally {
-        compactHold.dispose();
-        streamHold.dispose();
-        removeHandler();
-      }
-    });
-  },
-  TEST_TIMEOUT,
-);
-
-tmuxTest(
-  "live team switch fixed-seed sequence across idle, busy-main, and queued-prompt switches keeps every post-switch request on the latest team",
-  async () => {
-    const world = startLiveWorld(TEAM_LABS);
-    await withLiveReport(world, async () => {
-      const notePath = join(world.workspace, "note.txt");
-      writeFileSync(notePath, "fuzz queued note\n", { mode: 0o600 });
-      chmodSync(notePath, 0o600);
-      const { chat: winA, tracePath } = await startLiveChat(world, "winA");
-      const rng = mulberry32(LIVE_FUZZ_SEED);
-      const modes = ["idle", "busy-main", "queued-prompt"] as const;
-      let currentTeam: Team = TEAM_LABS;
-      let lastAnchor = "LIVE_FUZZ_BASE";
-
-      await winA.sendText("LIVE_FUZZ_BASE establish baseline.");
-      await winA.waitForReplyAndTurnEnd("ANSWER-LIVE_FUZZ_BASE", TIMEOUT);
-      expect(world.gateway.wire.find((entry) => entry.prompt === "LIVE_FUZZ_BASE")?.teamHeader).toBe(TEAM_LABS.id);
-      lastAnchor = "ANSWER-LIVE_FUZZ_BASE";
-
-      for (let i = 0; i < LIVE_FUZZ_ITERATIONS; i += 1) {
-        const target = THREE_TEAMS[Math.floor(rng() * THREE_TEAMS.length)]!;
-        const mode = modes[Math.floor(rng() * modes.length)]!;
-        const tag = `FUZZ_${i}`;
-
-        if (mode === "idle") {
-          const switched = await switchLiveTeam(winA, tracePath, target, { anchor: lastAnchor });
-          expect(switched.ok, `iter=${i} mode=${mode} target=${target.id} stage=${switched.stage} busy=${switched.busy}`).toBe(true);
-          await winA.sendText(`${tag} idle.`);
-          await winA.waitForReplyAndTurnEnd(`ANSWER-${tag}`, TIMEOUT);
-          const sentReq = world.gateway.wire.find((entry) => entry.prompt === tag);
-          expect(sentReq?.teamHeader, `iter=${i} mode=${mode}`).toBe(target.id);
-          currentTeam = target;
-          lastAnchor = `ANSWER-${tag}`;
-        } else if (mode === "busy-main") {
-          const held = heldFakeGatewayFinalText();
-          const postTag = `FUZZ_POST_${i}`;
-          const state = { req: null as LiveGatewayRecord | null, postReq: null as LiveGatewayRecord | null };
-          const removeHandler = world.gateway.addHandler(({ rec, latestUser }) => {
-            if (rec.agent !== "main" || rec.kind !== "completion") return null;
-            if (latestUser.includes(tag) && state.req === null) {
-              rec.prompt = tag;
-              rec.status = 200;
-              state.req = rec;
-              held.send(`CHUNK-${tag} `);
-              return held.response;
-            }
-            if (latestUser.includes(postTag) && state.postReq === null) {
-              rec.prompt = postTag;
-              rec.status = 200;
-              state.postReq = rec;
-              return fakeGatewayFinalText(`ANSWER-${postTag}`);
-            }
-            return null;
-          });
-          try {
-            await winA.sendText(`${tag} busy.`);
-            await winA.waitForPane((pane) => state.req !== null && pane.includes(`CHUNK-${tag}`), TIMEOUT);
-            expect(state.req!.teamHeader, `iter=${i} mode=${mode}`).toBe(currentTeam.id);
-            const switched = await switchLiveTeam(winA, tracePath, target, { anchor: `${tag} busy.` });
-            expect(switched.ok, `iter=${i} mode=${mode} target=${target.id} stage=${switched.stage} busy=${switched.busy}`).toBe(true);
-            expect(state.req!.aborted, `iter=${i} mode=${mode}`).toBe(false);
-            held.release(`DONE-${tag}`);
-            await winA.waitForReplyAndTurnEnd(`DONE-${tag}`, TIMEOUT);
-            expect(state.req!.aborted, `iter=${i} mode=${mode}`).toBe(false);
-            currentTeam = target;
-            await winA.sendText(`${postTag} verify.`);
-            await winA.waitForReplyAndTurnEnd(`ANSWER-${postTag}`, TIMEOUT);
-            expect(state.postReq?.teamHeader, `iter=${i} mode=${mode}`).toBe(target.id);
-            lastAnchor = `ANSWER-${postTag}`;
-          } finally {
-            held.dispose();
-            removeHandler();
-          }
-        } else {
-          const callId = `call_fuzz_read_${i}`;
-          const held = heldFakeToolStream(`CHUNK-${tag} `, callId, "note.txt");
-          const queuedTag = `FUZZ_Q_${i}`;
-          const state = { req: null as LiveGatewayRecord | null, queuedReq: null as LiveGatewayRecord | null };
-          const removeHandler = world.gateway.addHandler(({ rec, latestUser }) => {
-            if (rec.agent !== "main" || rec.kind !== "completion") return null;
-            if (latestUser.includes(tag) && state.req === null) {
-              rec.prompt = tag;
-              rec.status = 200;
-              state.req = rec;
-              return held.response;
-            }
-            if (latestUser.includes(queuedTag) && state.queuedReq === null) {
-              rec.prompt = queuedTag;
-              rec.status = 200;
-              state.queuedReq = rec;
-              return fakeGatewayFinalText(`ANSWER-${queuedTag}`);
-            }
-            return null;
-          });
-          try {
-            await winA.sendText(`${tag} before queue.`);
-            await winA.waitForPane(
-              (pane) => state.req !== null && pane.includes(`CHUNK-${tag}`) && (pane.includes("Running") || pane.includes("Reading") || pane.includes("read_file")),
-              TIMEOUT,
-            );
-            const traceBeforeQueue = readTraceSafe(tracePath).length;
-            await winA.sendText(`${queuedTag} queued.`);
-            await winA.waitForPane(
-              (pane) =>
-                pane.includes(queuedTag) &&
-                readTraceSafe(tracePath).slice(traceBeforeQueue).includes("steering_admission"),
-              TIMEOUT,
-            );
-            expect(readTraceSafe(tracePath).slice(traceBeforeQueue), `iter=${i} mode=${mode}`).toContain("interrupt_model=false");
-            expect(state.queuedReq?.seq ?? null, `iter=${i} mode=${mode}`).toBeNull();
-            const switched = await switchLiveTeam(winA, tracePath, target, { anchor: `${tag} before queue.` });
-            expect(switched.ok, `iter=${i} mode=${mode} target=${target.id} stage=${switched.stage} busy=${switched.busy}`).toBe(true);
-            expect(state.req!.aborted, `iter=${i} mode=${mode}`).toBe(false);
-            held.release();
-            await winA.waitForPane(() => state.queuedReq !== null, TIMEOUT);
-            await winA.waitForReplyAndTurnEnd(`ANSWER-${queuedTag}`, TIMEOUT);
-            expect(state.req!.aborted, `iter=${i} mode=${mode}`).toBe(false);
-            expect(state.req!.teamHeader, `iter=${i} mode=${mode}`).toBe(currentTeam.id);
-            expect(state.queuedReq!.teamHeader, `iter=${i} mode=${mode}`).toBe(target.id);
-            currentTeam = target;
-            lastAnchor = `ANSWER-${queuedTag}`;
-          } finally {
-            held.dispose();
-            removeHandler();
-          }
-        }
-
-        expect(winA.isAlive(), `iter=${i} mode=${mode}`).toBe(true);
-        expect(world.issuer.requests.filter((request) => request.path === "/oauth/device")).toEqual([]);
-        expect(world.issuer.reusedRefreshTokens).toEqual([]);
-      }
-    });
-  },
-  TEST_TIMEOUT,
-);
+      current = target;
+      expect(winA.isAlive(), label).toBe(true);
+      expectCleanIssuer(world);
+    }
+  });
+}, TEST_TIMEOUT);
