@@ -187,16 +187,17 @@ for (const { message, code = "invalid_request", sent, shows } of [
   const refusal = () => Response.json({ error: { code: "invalid_request", message: "Function calling is not enabled. gm-model-key" } }, { status: 400 });
   // fx keeps the answered turn in the session, so it ends with end_turn, as its
   // other kept failures do (tests/tla/acp/AcpStopReasons.tla).
-  for (const [answer, stopReason, shows] of [
+  for (const [answer, stopReason, shows, model = "gemini-3.1-flash-image"] of [
     [() => onlyImage, "end_turn", /gemini-3\.1-flash-image answered with only an image or other media, which fx cannot show\. Choose a chat model\./],
     [refusal, "refused", /gemini-3\.1-flash-image is not made for chat\. Choose a chat model\./],
+    [refusal, "refused", /Gemini request failed \(HTTP 400\)\./, "gemini-4-hydrogen"],
   ]) {
     const world = googleWorld({ answer });
-    const { result, text, turnEvents } = await runTurn({ model: "gemini-3.1-flash-image", fetch: world.fetch, credentials: () => ({ apiKey: "gm-model-key" }) }, "draw a cat");
+    const { result, text, turnEvents } = await runTurn({ model, fetch: world.fetch, credentials: () => ({ apiKey: "gm-model-key" }) }, "draw a cat");
     assert.equal(world.log.length, 1);
     assert.match(text + JSON.stringify(turnEvents), shows);
     assert.equal(result.stopReason, stopReason);
-    assert.doesNotMatch(text, /Done\./);
+    assert.doesNotMatch(text, /Done\.|Google says/);
     assertNoSecrets(turnEvents, ["gm-model-key"]);
   }
 }

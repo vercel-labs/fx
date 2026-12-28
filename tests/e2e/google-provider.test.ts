@@ -615,10 +615,21 @@ describe("Google provider (Gemini API key)", () => {
       const result = await runFx(["ask", "--provider", "google", "--model", MODEL, "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
       expect(result.code).toBe(1);
       expect(f.requests).toHaveLength(1);
-      expect(result.stderr).toContain(`Gemini request failed (HTTP 400). ${message}`);
+      expect(result.stderr).toContain(`HTTP 400: Google says: ${message}`);
+      expect(result.stderr).not.toContain("Gemini request failed");
       expect(result.stderr).not.toContain(TEST_API_KEY);
     }
   }, TIMEOUT);
+
+  test("a chat model's refusal without a reason shows no raw answer", async () => {
+    for (const body of ["", "<html>Bad Request</html>", '{"error":{"code":"invalid_request"}}']) {
+      const f = createGeminiFixture(() => new Response(body, { status: 400 }));
+      const result = await runFx(["ask", "--provider", "google", "--model", MODEL, "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+      expect(result.code).toBe(1);
+      expect(result.stderr.trim()).toBe("fx ask: HTTP 400: Gemini request failed (HTTP 400).");
+    }
+  }, TIMEOUT);
+
   test("sends 21 oversized and 101 small attached images directly to Gemini without the 20-image cliff or 100-image cap", async () => {
     const f = createGeminiFixture(() => textTurnResponse("ALL_SEEN"));
     const wideBase = solidPng(3420, 2224);
