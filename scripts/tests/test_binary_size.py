@@ -424,7 +424,7 @@ def checkout_fetches_full_history(workflow: str) -> bool:
 BASE_STEP = "      - name: Name the base commit\n"
 SAVE_STEP = "      - name: Save head binary\n"
 KEEP_STEP = "      - name: Keep head binary for later pull requests\n"
-SAVE_USES = "        uses: actions/cache/save@v4\n"
+SAVE_USES = "        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4\n"
 
 
 def keep_before_save(workflow: str) -> str:
@@ -736,9 +736,11 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         # actions/cache folds the path list into the cache version, so a save
         # and a restore with different paths never meet.
         cache_steps = re.findall(
-            r"uses: actions/cache/(save|restore)@v4\n\s+with:\n\s+path: (.+)\n",
+            r"(?m)^(?:      - |        )uses: actions/cache/(save|restore)@([^\s#]+)(?:[ \t]+(?:#.*)?)?\n\s+with:\n\s+path: (.+)\n",
             self.compare,
         )
+        self.assertEqual({"0057852bfaa89a56745cba8c7296529d2fc39830"}, {ref for _, ref, _ in cache_steps})
+        cache_steps = [(kind, path) for kind, _, path in cache_steps]
         self.assertEqual(
             [
                 ("restore", "${{ runner.temp }}/fx-binary-size-base-bin"),
@@ -757,7 +759,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
             keep_before_save(broken)
         decoy = self.compare.replace(
             "          set -euo pipefail\n          mkdir -p",
-            "          set -euo pipefail\n          # uses: actions/cache/save@v4\n          mkdir -p",
+            f"          set -euo pipefail\n          # {SAVE_USES.strip()}\n          mkdir -p",
             1,
         )
         self.assertNotEqual(self.compare, decoy)

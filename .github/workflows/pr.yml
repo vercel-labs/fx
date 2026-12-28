@@ -3466,7 +3466,7 @@ jobs:
       EXPECTED_FILE: ${{ format('ELF 64-bit LSB.*{0}', matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64') }}
       EVIDENCE_NAME: linux-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -3507,7 +3507,7 @@ jobs:
           echo "base=$base_version" >> "$GITHUB_OUTPUT"
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ steps.zig-versions.outputs.head }}
           use-cache: false
@@ -3555,7 +3555,7 @@ jobs:
       - name: Check whether head binary is already cached
         id: head-cache
         if: github.event_name == 'push'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
@@ -3563,7 +3563,7 @@ jobs:
 
       - name: Save head binary
         if: github.event_name == 'push' && steps.head-cache.outputs.cache-hit != 'true' && vars.FX_NEW_CI == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
@@ -3580,7 +3580,7 @@ jobs:
 
       - name: Restore base binary
         id: base-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
@@ -3589,7 +3589,7 @@ jobs:
       # attribution when the base pins another Zig than the head.
       - name: Setup base Zig
         if: steps.base-cache.outputs.cache-hit != 'true' || steps.zig-versions.outputs.head != steps.zig-versions.outputs.base
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ steps.zig-versions.outputs.base }}
           use-cache: false
@@ -3721,7 +3721,7 @@ jobs:
 
       - name: Upload size growth attribution
         if: ${{ !cancelled() && steps.linux-report.outputs.needs_attribution == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-size-attribution-${{ env.EVIDENCE_NAME }}
           path: |

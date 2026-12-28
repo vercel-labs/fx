@@ -147,7 +147,7 @@ def build_hash_line(text: str) -> str:
     return lines[0]
 
 
-CHECKOUT_STEP = "      - uses: actions/checkout@v4\n"
+CHECKOUT_STEP = "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n"
 BUILD_HASH_ENV = "          BUILD_HASH: "
 
 
@@ -187,7 +187,7 @@ class WorkflowTests(unittest.TestCase):
     def test_a_comment_left_where_checkout_was_is_not_checkout(self) -> None:
         # Checkout moved after the hash, with a comment of its line left in
         # its place.
-        moved = self.job.replace(CHECKOUT_STEP, "      # - uses: actions/checkout@v4\n", 1) + CHECKOUT_STEP
+        moved = self.job.replace(CHECKOUT_STEP, f"      # {CHECKOUT_STEP.lstrip()}", 1) + CHECKOUT_STEP
         self.assertNotEqual(self.job + CHECKOUT_STEP, moved)
         self.assertFalse(checkout_comes_first(moved))
 
