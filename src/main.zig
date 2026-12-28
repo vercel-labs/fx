@@ -32830,9 +32830,16 @@ fn openQueuedPickers(stages: *AnsweredWaitStages, picker: *?usize) void {
     };
 }
 
-fn lenderName(lender: ?*app_agents_runtime.ChildAgent) []const u8 {
-    return if (lender) |child| child.displayName() else "none";
-}
+/// Where a random order was, for the test to print when it fails.
+const AnsweredWaitSpot = struct {
+    step: usize = 0,
+    op: u8 = 0,
+    at: usize = 0,
+    stages: AnsweredWaitStages = @splat(.idle),
+    picker: ?usize = null,
+    card: ?usize = null,
+    question: ?usize = null,
+};
 
 /// Runs one random order of answers, worker steps, pickers, stops and passes
 /// over three subagents, and checks each pass against the rules of
@@ -32840,7 +32847,7 @@ fn lenderName(lender: ?*app_agents_runtime.ChildAgent) []const u8 {
 /// what it opens is over (CardYieldsToPicker, OneAtATime), the oldest item is
 /// lent otherwise (OldestFirst, ShownWhenFree), and the footer never asks for
 /// an answered wait (FooterQuietForShown).
-fn runAnsweredWaitOrder(seed: u64) !void {
+fn runAnsweredWaitOrder(seed: u64, spot: *AnsweredWaitSpot) !void {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -32870,7 +32877,7 @@ fn runAnsweredWaitOrder(seed: u64) !void {
         const at = rand.uintLessThan(usize, names.len);
         const asker = &askers[at];
         const op = rand.uintLessThan(u8, 9);
-        errdefer std.debug.print("seed={x} step={d} op={d} at={s} stages={any} picker={?d}\n", .{ seed, step, op, names[at], stages, picker });
+        spot.* = .{ .step = step, .op = op, .at = at, .stages = stages, .picker = picker };
         switch (op) {
             0 => if (stages[at] == .idle) {
                 if (rand.boolean()) {
@@ -32970,14 +32977,24 @@ fn runAnsweredWaitOrder(seed: u64) !void {
         const item = if (held) null else oldest;
         const card = if (item) |one| (if (one.asks) null else one.child) else null;
         const question = if (item) |one| (if (one.asks) one.child else null) else null;
-        errdefer std.debug.print("card={s} question={s}\n", .{ lenderName(app.wait_card_lender), lenderName(app.question_lender) });
+        spot.stages = stages;
+        spot.picker = picker;
+        for (&askers, 0..) |*one, index| {
+            if (app.wait_card_lender == one.child) spot.card = index;
+            if (app.question_lender == one.child) spot.question = index;
+        }
         try std.testing.expect(app.wait_card_lender == card);
         try std.testing.expect(app.question_lender == question);
     }
 }
 
 test "wait card: in any order of answers, pickers, stops and passes, a card shows only for a wait that is the person's" {
-    for (0..300) |index| try runAnsweredWaitOrder(0x5936_0000 + index);
+    for (0..300) |index| {
+        const seed = 0x5936_0000 + index;
+        var spot: AnsweredWaitSpot = .{};
+        errdefer std.debug.print("seed={x} {any}\n", .{ seed, spot });
+        try runAnsweredWaitOrder(seed, &spot);
+    }
 }
 
 test "wait card: a view's picker for one subagent lends no other item" {
