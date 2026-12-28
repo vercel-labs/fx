@@ -156,7 +156,7 @@ const Loaded = struct {
             error.OutOfMemory => return err,
             error.FileNotFound => .{},
             else => blk: {
-                debug_trace.logf("core", "session catalog cache ignored err={s}", .{@errorName(err)});
+                debug_trace.logf("core", "session catalog cache ignored err={t}", .{err});
                 break :blk .{};
             },
         };
@@ -280,7 +280,7 @@ fn encodeRows(alloc: Allocator, rows_in: []const Row) ![]u8 {
 
 /// A listing never fails because its rows could not be written; it says why.
 fn logNotWritten(err: anyerror) void {
-    debug_trace.logf("core", "session catalog cache not written err={s}", .{@errorName(err)});
+    debug_trace.logf("core", "session catalog cache not written err={t}", .{err});
 }
 
 fn putInt(alloc: Allocator, out: *std.ArrayList(u8), comptime T: type, value: T) !void {

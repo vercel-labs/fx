@@ -747,7 +747,7 @@ const Run = struct {
             error.FileNotFound => return null,
             else => {
                 keepCancel(self.io, err);
-                debug_trace.logf("workspace", "event=workspace_capture_index_progress_unreadable err={s}", .{@errorName(err)});
+                debug_trace.logf("workspace", "event=workspace_capture_index_progress_unreadable err={t}", .{err});
                 return null;
             },
         };
@@ -755,7 +755,7 @@ const Run = struct {
         var buf: [64]u8 = undefined;
         const n = file.readPositionalAll(self.io, &buf, 0) catch |err| {
             keepCancel(self.io, err);
-            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unreadable err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unreadable err={t}", .{err});
             return null;
         };
         return CatchUp.parse(buf[0..n]);
@@ -773,13 +773,13 @@ const Run = struct {
         std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = temporary, .data = text, .flags = .{ .permissions = .fromMode(0o600) } }) catch |err| {
             keepCancel(self.io, err);
             removeTemporaryProgress(self.io, temporary);
-            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unsaved err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unsaved err={t}", .{err});
             return;
         };
         std.Io.Dir.renameAbsolute(temporary, self.progress_file, self.io) catch |err| {
             keepCancel(self.io, err);
             removeTemporaryProgress(self.io, temporary);
-            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unsaved err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unsaved err={t}", .{err});
         };
     }
 
@@ -798,7 +798,7 @@ const Run = struct {
             error.FileNotFound => {},
             else => {
                 keepCancel(self.io, err);
-                debug_trace.logf("workspace", "event=workspace_capture_index_progress_kept err={s}", .{@errorName(err)});
+                debug_trace.logf("workspace", "event=workspace_capture_index_progress_kept err={t}", .{err});
             },
         };
     }
@@ -950,7 +950,7 @@ fn copyableIndex(io: std.Io, path: []const u8) bool {
 
 /// Logs a failure outside git that a capture reports as `io_error`.
 fn logIoError(step: []const u8, path: []const u8, err: anyerror) void {
-    debug_trace.logf("workspace", "event=workspace_capture_failed step={s} path={s} err={s}", .{ step, path, @errorName(err) });
+    debug_trace.logf("workspace", "event=workspace_capture_failed step={s} path={s} err={t}", .{ step, path, err });
 }
 
 /// Whether `path` is `root` or inside it; both absolute and resolved.
@@ -1279,7 +1279,7 @@ const OwnPacks = struct {
                     io.recancel();
                     return error.Canceled;
                 },
-                else => debug_trace.logf("workspace", "event=workspace_capture_pack_skipped dir={s} name={s} err={s}", .{ pack_dir, entry.name, @errorName(err) }),
+                else => debug_trace.logf("workspace", "event=workspace_capture_pack_skipped dir={s} name={s} err={t}", .{ pack_dir, entry.name, err }),
             }
         }
         return .{ .scratch = scratch, .indexes = indexes.items };
@@ -1328,7 +1328,7 @@ fn removeStaleTemporaryPack(io: std.Io, dir: std.Io.Dir, pack_dir: []const u8, n
         debug_trace.logf("workspace", "event=workspace_capture_temp_pack_removed dir={s} name={s} age_ms={d}", .{ pack_dir, name, age_ms });
     } else |err| {
         keepCancel(io, err);
-        debug_trace.logf("workspace", "event=workspace_capture_temp_pack_remove_failed dir={s} name={s} err={s}", .{ pack_dir, name, @errorName(err) });
+        debug_trace.logf("workspace", "event=workspace_capture_temp_pack_remove_failed dir={s} name={s} err={t}", .{ pack_dir, name, err });
     }
 }
 
@@ -1875,7 +1875,7 @@ fn removeTemporaryStores(io: std.Io, store_dir: []const u8) void {
                 debug_trace.logf("workspace", "event=workspace_capture_temp_store_removed store={s} name={s}", .{ store_dir, entry.name });
             } else |err| {
                 keepCancel(io, err);
-                debug_trace.logf("workspace", "event=workspace_capture_temp_store_remove_failed store={s} name={s} err={s}", .{ store_dir, entry.name, @errorName(err) });
+                debug_trace.logf("workspace", "event=workspace_capture_temp_store_remove_failed store={s} name={s} err={t}", .{ store_dir, entry.name, err });
             }
         }
     }

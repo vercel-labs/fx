@@ -296,8 +296,8 @@ pub fn cleanupSnapshotDir(path: []const u8) void {
     var parent = openDirectoryNoFollow(parent_path) catch |err| {
         debug_trace.logf(
             "images",
-            "event=snapshot_directory_cleanup_failed err={s}",
-            .{@errorName(err)},
+            "event=snapshot_directory_cleanup_failed err={t}",
+            .{err},
         );
         return;
     };
@@ -305,8 +305,8 @@ pub fn cleanupSnapshotDir(path: []const u8) void {
     parent.deleteTree(io_mod.getIo(), name) catch |err| {
         debug_trace.logf(
             "images",
-            "event=snapshot_directory_cleanup_failed err={s}",
-            .{@errorName(err)},
+            "event=snapshot_directory_cleanup_failed err={t}",
+            .{err},
         );
     };
 }
@@ -982,7 +982,7 @@ fn writeFittedCopy(
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidPng, error.UnsupportedPng, error.CannotFit => {
-            debug_trace.logf("images", "event=image_fit_skipped reason={s} bytes={d}", .{ @errorName(err), source.size_bytes });
+            debug_trace.logf("images", "event=image_fit_skipped reason={t} bytes={d}", .{ err, source.size_bytes });
             return null;
         },
     };
@@ -1465,8 +1465,8 @@ fn deleteSnapshotFile(dir: std.Io.Dir, name: []const u8, reason: []const u8) voi
         error.FileNotFound => {},
         else => debug_trace.logf(
             "images",
-            "event=snapshot_cleanup_failed reason={s} err={s}",
-            .{ reason, @errorName(err) },
+            "event=snapshot_cleanup_failed reason={s} err={t}",
+            .{ reason, err },
         ),
     };
 }
@@ -1484,8 +1484,8 @@ fn deleteSnapshotPath(path: []const u8, reason: []const u8) void {
     var parent = openDirectoryNoFollow(parent_path) catch |err| {
         debug_trace.logf(
             "images",
-            "event=snapshot_cleanup_failed reason={s} err={s}",
-            .{ reason, @errorName(err) },
+            "event=snapshot_cleanup_failed reason={s} err={t}",
+            .{ reason, err },
         );
         return;
     };
@@ -2329,7 +2329,7 @@ pub fn extractInlineImageAttachments(
             error.NotRegularFile,
             error.UnsupportedImageType,
             => {
-                debug_trace.logf("images", "event=inline_image_promotion_skipped reason={s}", .{@errorName(err)});
+                debug_trace.logf("images", "event=inline_image_promotion_skipped reason={t}", .{err});
                 continue;
             },
             else => return err,
@@ -2516,7 +2516,7 @@ fn runBoundedChildExit(argv: []const []const u8, budget: CaptureBudget) !?u8 {
         const reaped = process_group.reapIfExited(&child, spawned.slot) catch return error.ProcessNotFound;
         if (reaped) |term| return if (term == .exited) term.exited else null;
         budget.check() catch |err| {
-            debug_trace.logf("images", "event=clipboard_export_stopped reason={s}", .{@errorName(err)});
+            debug_trace.logf("images", "event=clipboard_export_stopped reason={t}", .{err});
             return err;
         };
         io_mod.sleep(bounded_child_poll_ns);

@@ -237,7 +237,7 @@ const Task = struct {
                     self.finished();
                     return;
                 }
-                debug_trace.logf("credits", "lookup could not renew source={t} err={s}", .{ renewal.source, @errorName(err) });
+                debug_trace.logf("credits", "lookup could not renew source={t} err={t}", .{ renewal.source, err });
                 const message = if (auth_runtime.classifyCredentialFailure(renewal.source, err).requiresSignIn())
                     renewal_sign_in_message
                 else

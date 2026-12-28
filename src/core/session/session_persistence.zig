@@ -922,7 +922,7 @@ pub const SessionPickerLoad = struct {
             page.limit,
             task.request.active_id,
         ) catch |err| {
-            debug_trace.logf("core", "session picker first page not read err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "session picker first page not read err={t}", .{err});
             return;
         } orelse {
             debug_trace.logf("core", "session picker first page unknown", .{});
@@ -951,12 +951,12 @@ pub const SessionPickerLoad = struct {
                 var part: session_catalog_cache.ActionableSessionCatalog = .{};
                 part.summaries.ensureTotalCapacity(alloc, listed.len) catch |err| {
                     // The rows then show with the whole listing.
-                    debug_trace.logf("core", "session picker first part dropped err={s}", .{@errorName(err)});
+                    debug_trace.logf("core", "session picker first part dropped err={t}", .{err});
                     return;
                 };
                 for (listed) |summary| {
                     part.summaries.appendAssumeCapacity(session_summary_codec.cloneSessionSummary(alloc, summary) catch |err| {
-                        debug_trace.logf("core", "session picker first part dropped err={s}", .{@errorName(err)});
+                        debug_trace.logf("core", "session picker first part dropped err={t}", .{err});
                         part.deinit(alloc);
                         return;
                     });
@@ -974,7 +974,7 @@ pub const SessionPickerLoad = struct {
             &task.cancel_requested,
             FirstPart{ .task = task },
         ) catch |err| {
-            debug_trace.logf("core", "session picker catalog stopped err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "session picker catalog stopped err={t}", .{err});
             task.failure = err;
             return;
         };
@@ -1218,7 +1218,7 @@ pub const SessionPickerOpen = struct {
                 error.OutOfMemory => return err,
                 else => {
                     // The open reports a session it cannot read.
-                    debug_trace.logf("session", "event=picker_open_folder_unread err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=picker_open_folder_unread err={t}", .{err});
                     return false;
                 },
             };
@@ -3139,7 +3139,7 @@ pub const Persistence = struct {
         self.fork_copies.shrinkRetainingCapacity(kept);
         const task = turn_capture.ForkCopy.start(home, source_id, fork, copies) orelse return;
         self.fork_copies.append(alloc, task) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={t}", .{err});
             task.leave();
         };
     }

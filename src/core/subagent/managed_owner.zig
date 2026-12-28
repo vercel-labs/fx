@@ -496,7 +496,7 @@ pub const Owner = struct {
         var lock = self.state_store.acquireLock();
         defer lock.release();
         return self.state_store.setRunningReportRule(child_id, rule) catch |err| {
-            debug_trace.logf("subagent", "report rule not set child_id={s} rule={s} err={s}", .{ child_id, @tagName(rule), @errorName(err) });
+            debug_trace.logf("subagent", "report rule not set child_id={s} rule={s} err={t}", .{ child_id, @tagName(rule), err });
             return false;
         };
     }
@@ -2608,7 +2608,7 @@ fn refusedStart(slot: *Slot, work_id: []u8, err: anyerror) OneOutcome {
         defer slot.owner.mutex.unlock(io_mod.getIo());
         break :blk slot.begun_messages;
     };
-    debug_trace.eventf("mailbox", "start_refused", .{}, "child={s} work_id={s} messages={d} error={s}", .{ slot.child_id, work_id, messages, @errorName(err) });
+    debug_trace.eventf("mailbox", "start_refused", .{}, "child={s} work_id={s} messages={d} error={t}", .{ slot.child_id, work_id, messages, err });
     return .{
         .work_id = work_id,
         .outcome = .failed,
@@ -2674,8 +2674,8 @@ fn failedOutcome(work_id: []u8, stage: []const u8, err: anyerror) OneOutcome {
 fn unstartedFailure(child_id: []const u8, work_id: ?[]const u8, stage: []const u8, err: anyerror) void {
     debug_trace.logf(
         "subagent",
-        "failed start could not be ended child_id={s} work_id={s} stage={s} err={s}: the work may still be marked running in the registry, and the child may refuse messages until fx restarts",
-        .{ child_id, work_id orelse "unknown", stage, @errorName(err) },
+        "failed start could not be ended child_id={s} work_id={s} stage={s} err={t}: the work may still be marked running in the registry, and the child may refuse messages until fx restarts",
+        .{ child_id, work_id orelse "unknown", stage, err },
     );
 }
 

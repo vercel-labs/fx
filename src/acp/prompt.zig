@@ -715,18 +715,18 @@ const AcpContext = struct {
             for (&tail.streams.values, &tail.plain.values) |*output, *plain| {
                 if (output.pending_len == 0) continue;
                 const text = output.finish(self.alloc) catch |err| {
-                    debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
+                    debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={t}", .{ tail.call_id, err });
                     continue;
                 };
                 defer mem_utils.free(self.alloc, text);
                 const shown = plain.strip(self.alloc, text) catch |err| {
-                    debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
+                    debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={t}", .{ tail.call_id, err });
                     continue;
                 };
                 defer mem_utils.free(self.alloc, shown);
                 if (shown.len == 0) continue;
                 self.sendToolCallOutputText(tail.call_id, shown) catch |err| {
-                    debug_trace.logf("acp", "held command output not sent at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
+                    debug_trace.logf("acp", "held command output not sent at turn end call_id={s} err={t}", .{ tail.call_id, err });
                 };
             }
         }
@@ -890,7 +890,7 @@ const AcpContext = struct {
     fn refuseAfterContentFilter(self: *AcpContext) void {
         self.applyRefusalStopReason();
         self.sendOwnText(self.operationalMessageId(), content_filter_refusal_text) catch |err| {
-            debug_trace.logf("acp", "content filter refusal text not sent err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "content filter refusal text not sent err={t}", .{err});
         };
     }
 
@@ -907,7 +907,7 @@ const AcpContext = struct {
         // The session keeps the record as a setting (D46).
         const target = session.sink.toolIdentityTarget();
         session.tool_identities.remember(self.state.alloc, target, name, identity) catch |err| {
-            debug_trace.logf("acp", "tool identity not recorded for replay tool={s} err={s}", .{ name, @errorName(err) });
+            debug_trace.logf("acp", "tool identity not recorded for replay tool={s} err={t}", .{ name, err });
         };
     }
 
@@ -1084,14 +1084,14 @@ const AcpContext = struct {
             while (cards.next()) |entry| {
                 if (entry.value_ptr.state != .published or entry.value_ptr.card == .finished) continue;
                 open_ids.append(self.alloc, entry.key_ptr.*) catch |err| {
-                    debug_trace.logf("acp", "tool call card finish list truncated call_id={s} err={s}", .{ entry.key_ptr.*, @errorName(err) });
+                    debug_trace.logf("acp", "tool call card finish list truncated call_id={s} err={t}", .{ entry.key_ptr.*, err });
                     break;
                 };
             }
         }
         for (open_ids.items) |call_id| {
             self.sendToolCallFinal(call_id, if (std.mem.eql(u8, text, "Cancelled")) .cancelled else .failed, text, null) catch |err| {
-                debug_trace.logf("acp", "tool call card left open call_id={s} err={s}", .{ call_id, @errorName(err) });
+                debug_trace.logf("acp", "tool call card left open call_id={s} err={t}", .{ call_id, err });
             };
         }
     }
@@ -1109,7 +1109,7 @@ const AcpContext = struct {
         const call = entry.call orelse return;
         if (call.call_id.len == 0) return;
         self.sendReportUpdate(call.call_id, entry.prompt.prompt) catch |err| {
-            debug_trace.logf("acp", "report update not sent call_id={s} err={s}", .{ call.call_id, @errorName(err) });
+            debug_trace.logf("acp", "report update not sent call_id={s} err={t}", .{ call.call_id, err });
         };
         // A hook client learns how the work ended, as it learned it began.
         if (self.observer) |observer| if (call.outcome) |outcome| observer.emit(.{ .delegation = .{
@@ -1508,7 +1508,7 @@ const ResumeRerun = struct {
             .output = text,
         } });
         self.ctx.sendToolCallOutcome(acp_id, failed, text, null) catch |err| {
-            debug_trace.logf("session", "event=libfx_resume_rerun_result_unpublished call={s} err={s}", .{ call.id, @errorName(err) });
+            debug_trace.logf("session", "event=libfx_resume_rerun_result_unpublished call={s} err={t}", .{ call.id, err });
         };
         return outcome;
     }
@@ -2457,7 +2457,7 @@ const ManualCompactUsage = struct {
     fn writeSession(self: *const ManualCompactUsage, receipt: *const session_usage.Receipt) void {
         const write = self.deps.record_usage orelse return;
         write(self.deps.ctx, receipt.reply(self.provider.label(), types.billingOf(self.credential_source))) catch |err| {
-            debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={t}", .{err});
         };
     }
 };
@@ -2468,7 +2468,7 @@ const ManualCompactUsage = struct {
 /// text inside the `/compact` prompt. The model never reads it.
 fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_stream_provider.Provider, model: []const u8) void {
     const note = agent_runtime.manualCompactionNote(arena, route, model, .stop_prompt) catch |err| {
-        debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
+        debug_trace.logf("acp", "manual compaction note not built: {t}", .{err});
         return;
     } orelse return;
     sendManualCompactionInfo(ctx, note);
@@ -2480,7 +2480,7 @@ fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_str
 fn sendManualCompactionInfo(ctx: *AcpContext, text: []const u8) void {
     const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, text) else ctx.sendNoticeAsText(ctx.operationalMessageId(), text);
     // A closed client or no memory drops the text; the compaction still answers its prompt.
-    sent catch |err| debug_trace.logf("acp", "dropped manual compaction text: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    sent catch |err| debug_trace.logf("acp", "dropped manual compaction text: bytes={d}: {t}", .{ text.len, err });
 }
 
 /// How the person answered `compaction_note.local_compaction_question`.
@@ -2533,7 +2533,7 @@ fn askLocalCompaction(ctx: *AcpContext, alloc: Allocator, cancel_flag: *const st
     };
     // A failed update costs only the card's status: the answer is decided.
     finishLocalCompactionCard(ctx, alloc, card_id, if (answer == .cancelled) .failed else .completed, shown) catch |err|
-        debug_trace.logf("acp", "compaction question card not finished: {s}", .{@errorName(err)});
+        debug_trace.logf("acp", "compaction question card not finished: {t}", .{err});
     return answer;
 }
 
@@ -2676,7 +2676,7 @@ fn handleManualCompact(
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (pre_compact.blocked_notice) |notice| {
         deps.pushHookNotice(.warning, notice) catch |err| {
-            debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "compaction block notice dropped: {t}", .{err});
         };
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
@@ -2787,7 +2787,7 @@ fn handleRename(
         defer session.session_write_mutex.unlock(io_mod.getIo());
         session.sink.rename(title) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            debug_trace.logf("session", "event=title_rename_save_failed surface=acp err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=title_rename_save_failed surface=acp err={t}", .{err});
             return .{ .rpc_error = .{
                 .code = ErrorCode.internal_error,
                 .message = sessions.v2StorageFaultMessage("Session title could not be saved", err) orelse "Session title could not be saved",
@@ -2854,7 +2854,7 @@ test "a kept-title note keeps fx's words out of the title's and the detail's esc
 fn sendRenameNote(ctx: *AcpContext, severity: NoticeSeverity, note: []const u8) void {
     const sent = if (ctx.state.client_notices) ctx.sendNotice(severity, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
     // The title, saved or kept, is unchanged by a note the client never got.
-    sent catch |err| debug_trace.logf("acp", "dropped the rename note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+    sent catch |err| debug_trace.logf("acp", "dropped the rename note: bytes={d}: {t}", .{ note.len, err });
 }
 
 const RecentTitle = union(enum) {
@@ -3432,7 +3432,7 @@ fn endPrompt(
             ctx.stop_reason = .cancelled;
             // If the commit fails, the turn still ends below.
             commitCancelledJournalTurn(alloc, state.alloc, session, prompt_input) catch |commit_err| {
-                debug_trace.logf("session", "event=libfx_journal_interrupted_commit_failed err={s}", .{@errorName(commit_err)});
+                debug_trace.logf("session", "event=libfx_journal_interrupted_commit_failed err={t}", .{commit_err});
             };
         } else if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
             // The turn ends as a failed one does, but the client gets a
@@ -3441,13 +3441,13 @@ fn endPrompt(
             ctx.refuseAfterContentFilter();
             dropRefusedV2Turn(state, session, ctx.stop_reason);
             endJournalTurn(alloc, state.alloc, session) catch |end_err| {
-                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={s} turn_err={s}", .{ @errorName(end_err), @errorName(err) });
+                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={t} turn_err={t}", .{ end_err, err });
             };
             return .{ .stop_reason = ctx.stop_reason };
         } else {
             // The turn's own failure is the one to report.
             endJournalTurn(alloc, state.alloc, session) catch |end_err| {
-                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={s} turn_err={s}", .{ @errorName(end_err), @errorName(err) });
+                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={t} turn_err={t}", .{ end_err, err });
             };
             dropFailedV2Turn(state, session, err);
             return promptExecutionFailure(err);
@@ -3501,7 +3501,7 @@ fn maybeStartAcpTitleTask(
     if (session.session_rt.agent.history.items.len != 0) return;
     const task = createAcpTitleTask(state, session, sign_in, prompt_text, observer) orelse return;
     task.spawn() catch |err| {
-        debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={t}", .{err});
         task.destroy();
         return;
     };
@@ -3652,7 +3652,7 @@ fn completeAcpTitleTask(state: *server.ServerState, session: *server.ActiveSessi
             return;
         }
         const installed = session.sink.generatedTitle(session.session_rt.agent.history.items, title) catch |err| {
-            debug_trace.logf("session", "event=title_generation_apply result=failed session={s} err={s}", .{ task.session_id, @errorName(err) });
+            debug_trace.logf("session", "event=title_generation_apply result=failed session={s} err={t}", .{ task.session_id, err });
             return;
         };
         if (installed) debug_trace.logf("session", "event=title_generation_apply result=installed session={s}", .{task.session_id});
@@ -3809,7 +3809,7 @@ fn refreshProjectContext(
         .instruction_filter = instructions.filter(),
         .read_policy = if (read_rules) |*rules| rules.policy() else null,
     }) catch |err| {
-        debug_trace.logf("context", "acp gather failed err={s}", .{@errorName(err)});
+        debug_trace.logf("context", "acp gather failed err={t}", .{err});
         return err;
     };
     state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -4860,7 +4860,7 @@ fn resolveModelCapabilities(
     var sign_in_arena = std.heap.ArenaAllocator.init(ctx.state.alloc);
     defer mem_utils.deinit_arena(sign_in_arena);
     const sign_in = ctx.toolSignIn(sign_in_arena.allocator()) catch |err| {
-        debug_trace.logf("acp", "event=model_capabilities_fallback reason=sign_in_copy_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=model_capabilities_fallback reason=sign_in_copy_failed err={t}", .{err});
         return bundle.fallbackModelCapabilities(model);
     };
     return ctx.capabilityResolver().resolveWithin(
@@ -5374,16 +5374,16 @@ fn askAcpPermission(
             else
                 "The turn ended before an answer. The command's fx mcp call asks again in the next turn."),
         };
-        finished catch |err| debug_trace.logf("acp", "fx mcp call approval card not finished call_id={s} err={s}", .{ tool_call_id, @errorName(err) });
+        finished catch |err| debug_trace.logf("acp", "fx mcp call approval card not finished call_id={s} err={t}", .{ tool_call_id, err });
     };
     if (for_subagent and !had_card) {
         switch (decision) {
             // A failed update costs only the card's status: the answer is
             // already decided, and the child reads it either way.
             .once, .always => ctx.sendToolCallCompletedWithCommandResult(tool_call_id, "The parent's check allowed this call.", null) catch |err|
-                debug_trace.logf("acp", "approval check card not finished call_id={s} err={s}", .{ tool_call_id, @errorName(err) }),
+                debug_trace.logf("acp", "approval check card not finished call_id={s} err={t}", .{ tool_call_id, err }),
             else => ctx.sendToolCallError(tool_call_id, "The parent's check refused this call.") catch |err|
-                debug_trace.logf("acp", "approval check card not failed call_id={s} err={s}", .{ tool_call_id, @errorName(err) }),
+                debug_trace.logf("acp", "approval check card not failed call_id={s} err={t}", .{ tool_call_id, err }),
         }
     }
     return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
@@ -5484,7 +5484,7 @@ fn pendingToolCallId(ctx: *AcpContext, arena: Allocator, call: ToolCall) Allocat
     return ctx.sendToolCallPending(arena, call) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("acp", "tool call card dropped, updates use call_unknown call={s} err={s}", .{ call.id, @errorName(err) });
+            debug_trace.logf("acp", "tool call card dropped, updates use call_unknown call={s} err={t}", .{ call.id, err });
             return "call_unknown";
         },
     };
@@ -5572,7 +5572,7 @@ fn sendAuthorizedToolCallError(
     err_text: []const u8,
 ) void {
     ctx.sendToolCallFinal(acp_id, if (err == error.Cancelled) .cancelled else .failed, err_text, null) catch |send_err| {
-        debug_trace.logf("acp", "tool error update not sent call_id={s} err={s}", .{ acp_id, @errorName(send_err) });
+        debug_trace.logf("acp", "tool error update not sent call_id={s} err={t}", .{ acp_id, send_err });
     };
 }
 
@@ -5602,7 +5602,7 @@ fn keepToolResult(ctx: *AcpContext, call: ToolCall, result: ToolExecutionResult)
         .output = result.model_output,
         .images = if (result.tool_result_memory) |memory| memory.tool_images else &.{},
     }) catch |err| {
-        debug_trace.logf("session", "event=libfx_journal_tool_result_dropped call={s} err={s} answered_by=next_progress", .{ call.id, @errorName(err) });
+        debug_trace.logf("session", "event=libfx_journal_tool_result_dropped call={s} err={t} answered_by=next_progress", .{ call.id, err });
     };
 }
 
@@ -5662,8 +5662,8 @@ fn publishDeferredToolCompletion(
     ) catch |err| {
         debug_trace.logf(
             "acp",
-            "deferred ACP completion publication failed call_id={s} err={s}",
-            .{ completion.transport_id, @errorName(err) },
+            "deferred ACP completion publication failed call_id={s} err={t}",
+            .{ completion.transport_id, err },
         );
         return .failed;
     };
@@ -6110,7 +6110,7 @@ fn runReportTurns(
         report_turn catch |err| {
             if (yieldedTurnStop(err)) |stop| return stop;
             endJournalTurn(alloc, state.alloc, session) catch |end_err| {
-                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={s} turn_err={s}", .{ @errorName(end_err), @errorName(err) });
+                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={t} turn_err={t}", .{ end_err, err });
             };
             if (err == error.NonInteractivePermissionRequired) {
                 ctx.applyRefusalStopReason();
@@ -6138,7 +6138,7 @@ fn dropRefusedV2Turn(state: *server.ServerState, session: *server.ActiveSessionS
     if (stop_reason != .refused or state.cfg.minimalKernel()) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.sink.dropOpenTurn("dropped_failure") catch |err| debug_trace.logf("session", "event=acp_refused_turn_drop_failed err={s}", .{@errorName(err)});
+    session.sink.dropOpenTurn("dropped_failure") catch |err| debug_trace.logf("session", "event=acp_refused_turn_drop_failed err={t}", .{err});
 }
 
 fn dropsFailedV2Turn(minimal_kernel: bool, err: anyerror) bool {
@@ -6153,7 +6153,7 @@ fn dropFailedV2Turn(state: *server.ServerState, session: *server.ActiveSessionSt
     if (!dropsFailedV2Turn(state.cfg.minimalKernel(), err)) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.sink.dropOpenTurn("dropped_failure") catch |drop_err| debug_trace.logf("session", "event=acp_failed_turn_drop_failed err={s}", .{@errorName(drop_err)});
+    session.sink.dropOpenTurn("dropped_failure") catch |drop_err| debug_trace.logf("session", "event=acp_failed_turn_drop_failed err={t}", .{drop_err});
 }
 
 test "a failed ACP prompt drops its open turn only on native fx acp, never over a session write failure" {
@@ -6246,7 +6246,7 @@ fn returnStoppedTurn(session_alloc: Allocator, session: *server.ActiveSessionSta
     defer session.session_write_mutex.unlock(io_mod.getIo());
     session.sink.endFailedContinuation();
     session.session_rt.restoreTakenTurn(session_alloc, taken) catch |err| {
-        debug_trace.logf("session", "event=acp_resume_turn_dropped reason=history_append_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=acp_resume_turn_dropped reason=history_append_failed err={t}", .{err});
         types.freeHistoryTurn(session_alloc, taken.turn);
         return;
     };
@@ -6434,7 +6434,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
     // A reply comes in deltas, which can cut an escape or a link in two, so
     // it loses its escapes across them; fx's own text comes whole.
     const reply_plain: ?[]u8 = if (emission == .assistant_source) ctx.reply_text.strip(ctx.alloc, source) catch |err| {
-        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), source.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {t}", .{ @tagName(emission), source.len, err });
         return;
     } else null;
     defer if (reply_plain) |plain| ctx.alloc.free(plain);
@@ -6452,7 +6452,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         else => false,
     };
     if (notice and ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
-        debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {t}", .{ @tagName(emission), text.len, err });
     };
     const sent = if (notice)
         ctx.sendNoticeAsText(message_id, text)
@@ -6461,7 +6461,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         else => ctx.sendAgentText(message_id, text),
     };
     sent catch |err| {
-        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {t}", .{ @tagName(emission), text.len, err });
     };
 }
 
@@ -6526,10 +6526,10 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     // NoTurnEndingNotice).
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
     if (ctx.state.client_notices) return ctx.sendNotice(.warning, text) catch |err| {
-        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {t}", .{ text.len, err });
     };
     ctx.sendNoticeAsText(message_id, text) catch |err| {
-        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {t}", .{ text.len, err });
     };
 }
 
@@ -6542,7 +6542,7 @@ fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // A failed send (a closed client or no memory) must not end the turn early: the prompt still answers with its error.
     ctx.sendOwnText(ctx.operationalMessageId(), text) catch |err| {
-        debug_trace.logf("acp", "dropped turn failure text for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped turn failure text for ACP: bytes={d}: {t}", .{ text.len, err });
     };
 }
 
@@ -6561,7 +6561,7 @@ fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text:
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (!ctx.state.client_notices) return pushSystemNotice(raw_ctx, text);
     ctx.sendHookNotice(tone, text) catch |err| {
-        debug_trace.logf("hooks", "dropped hook notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("hooks", "dropped hook notice for ACP: bytes={d}: {t}", .{ text.len, err });
     };
 }
 
@@ -6587,7 +6587,7 @@ pub fn sendSettingsHookNotices(
     var ctx: AcpContext = .{ .alloc = alloc, .state = state, .session_id = session_id };
     for (notices) |notice| {
         pushHookNotice(&ctx, notice.tone, notice.text) catch |err| {
-            debug_trace.logf("hooks", "dropped settings hook notice for ACP: bytes={d}: {s}", .{ notice.text.len, @errorName(err) });
+            debug_trace.logf("hooks", "dropped settings hook notice for ACP: bytes={d}: {t}", .{ notice.text.len, err });
         };
     }
 }
@@ -6611,7 +6611,7 @@ pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void
     var ctx: AcpContext = .{ .alloc = state.alloc, .state = state, .session_id = session_id };
     for (notes) |note| {
         ctx.sendNotice(if (note.warning) .warning else .info, note.text) catch |err| {
-            debug_trace.logf("acp", "dropped startup note for ACP: bytes={d}: {s}", .{ note.text.len, @errorName(err) });
+            debug_trace.logf("acp", "dropped startup note for ACP: bytes={d}: {t}", .{ note.text.len, err });
         };
     }
 }
@@ -6638,7 +6638,7 @@ pub fn sendStoreNotice(state: *server.ServerState, session_id: []const u8, text:
         var message_id: acp_types.MessageIdBuffer = undefined;
         break :sent ctx.sendNoticeAsText(acp_types.generateMessageId(&message_id), safe);
     };
-    sent catch |err| debug_trace.logf("acp", "dropped a store notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    sent catch |err| debug_trace.logf("acp", "dropped a store notice for ACP: bytes={d}: {t}", .{ text.len, err });
 }
 
 /// Sends the store notices that the subagent host held while the session
@@ -6678,7 +6678,7 @@ fn pushInfoNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     // ACP v1 Session Notices where the client shows them;
     // otherwise a message, as ACP allows.
     if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
-        debug_trace.logf("acp", "dropped info notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped info notice for ACP: bytes={d}: {t}", .{ text.len, err });
     };
     try pushSystemNotice(raw_ctx, text);
 }
@@ -6691,7 +6691,7 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
     if (payload.preview.len == 0) return;
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
     ctx.sendOwnText(message_id, payload.preview) catch |err| {
-        debug_trace.logf("acp", "dropped diff preview for ACP: bytes={d}: {s}", .{ payload.preview.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped diff preview for ACP: bytes={d}: {t}", .{ payload.preview.len, err });
     };
 }
 
@@ -6721,7 +6721,7 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     // and ACP v1 says an agent must not rely on a notice to report a fatal
     // error (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
     ctx.sendOwnText(ctx.operationalMessageId(), msg) catch |err| {
-        debug_trace.logf("acp", "dropped HTTP error text for ACP: bytes={d}: {s}", .{ msg.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped HTTP error text for ACP: bytes={d}: {t}", .{ msg.len, err });
     };
 }
 
@@ -6740,14 +6740,14 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleI
 fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     ctx.sendCommandStatus(lifecycle_id.call_id, text) catch |err| {
-        debug_trace.logf("acp", "command status not sent err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+        debug_trace.logf("acp", "command status not sent err={t} dropped=status bytes={d}", .{ err, text.len });
     };
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     ctx.sendToolCallProgressText(lifecycle_id.call_id, text) catch |err| {
-        debug_trace.logf("mcp", "failed to publish ACP MCP progress err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "failed to publish ACP MCP progress err={t}", .{err});
     };
 }
 
@@ -6766,8 +6766,8 @@ const AcpInputResponse = struct {
 fn tellAcpMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
     const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
     const ctx = responder.acp;
-    if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
-    pushSystemNotice(@ptrCast(ctx), text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
+    if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={t}", .{err});
+    pushSystemNotice(@ptrCast(ctx), text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={t}", .{err});
 }
 
 fn respondToAcpMcpInput(

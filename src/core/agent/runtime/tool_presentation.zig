@@ -431,7 +431,7 @@ pub const ProvisionalToolStatuses = struct {
             },
         }) catch |err| {
             alloc.free(owned_progress_label);
-            debug_trace.logf("ui_activity", "dropped provisional tool progress publish: {s}", .{@errorName(err)});
+            debug_trace.logf("ui_activity", "dropped provisional tool progress publish: {t}", .{err});
             return;
         };
         if (self.tracked.items[index].last_progress_label) |previous| alloc.free(previous);
@@ -1104,7 +1104,7 @@ pub fn activityKindForCall(
     const shown = toolbox.shownBuiltinRun(scratch_state.allocator(), registry, call) catch |err| blk: {
         // Out of memory keeps the toolbox call's own kind, as a call whose
         // arguments don't parse keeps its tool's static kind.
-        debug_trace.logf("tool", "toolbox run kind not resolved call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("tool", "toolbox run kind not resolved call={s} err={t}", .{ call.id, err });
         break :blk null;
     };
     return tool_dispatch.toolActivityKindForCall(registry, shown orelse call);
@@ -1692,7 +1692,7 @@ fn finishCancelledToolStatus(
     const shell_command = command_activity and std.mem.eql(u8, call.name, "shell");
     const command_artifact_handle = if (command_activity and !shell_command)
         commandArtifactHandle(arena, result.command_result_json) catch |err| blk: {
-            debug_trace.logf("tool", "cancelled command artifact handle omitted err={s}", .{@errorName(err)});
+            debug_trace.logf("tool", "cancelled command artifact handle omitted err={t}", .{err});
             break :blk null;
         }
     else

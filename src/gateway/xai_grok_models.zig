@@ -101,7 +101,7 @@ fn fetchCatalogForProvider(
     ) catch |err| blk: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Cancelled) return .{ .failure = catalogFetchFailure(err) };
-        debug_trace.logf("catalog", "Grok modality enrichment unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("catalog", "Grok modality enrichment unavailable err={t}", .{err});
         break :blk null;
     };
     defer if (modalities_response) |*metadata| metadata.deinit(alloc);
@@ -288,7 +288,7 @@ fn parseCatalog(
     var modalities: ?std.json.Parsed(std.json.Value) = if (modalities_json) |json|
         parseModalities(wiping.allocator(), json) catch |err| blk: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            debug_trace.logf("catalog", "Grok modality enrichment invalid err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "Grok modality enrichment invalid err={t}", .{err});
             break :blk null;
         }
     else

@@ -619,8 +619,8 @@ pub const ServerState = struct {
         closeActiveSession(self) catch |err| {
             debug_trace.logf(
                 "session",
-                "failed to flush ACP session usage during shutdown err={s}",
-                .{@errorName(err)},
+                "failed to flush ACP session usage during shutdown err={t}",
+                .{err},
             );
         };
         // The commands' ends and the session's end above can end the
@@ -1323,7 +1323,7 @@ pub fn postOwedReports(state: *ServerState) void {
 /// cannot start leaves them off and says why, as on v1.
 fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children, owed: OwedReports) void {
     const children = state.alloc.create(subagent_child_state.V2Children) catch |err| {
-        debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
+        debug_trace.logf("acp", "subagent host unavailable session={s} err={t}", .{ active.session_id, err });
         return;
     };
     children.* = children_value;
@@ -1333,7 +1333,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
         .{ .context = state, .resolve_fn = resolveSubagentAuthority, .parent_permission_mode_fn = subagentParentPermissionMode },
         .{ .context = state, .run_fn = prompt_handler.runSubagentChild },
     ) catch |err| {
-        debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
+        debug_trace.logf("acp", "subagent host unavailable session={s} err={t}", .{ active.session_id, err });
         children.deinit();
         state.alloc.destroy(children);
         return;
@@ -2110,7 +2110,7 @@ fn publishRequestCancellation(state: *ServerState, id: u64) void {
     var params: std.Io.Writer.Allocating = .init(state.alloc);
     defer mem_utils.deinit_writer_allocating(&params);
     params.writer.print("{{\"requestId\":{d}}}", .{id}) catch |err| {
-        debug_trace.logf("acp", "request cancellation serialization failed id={d} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("acp", "request cancellation serialization failed id={d} err={t}", .{ id, err });
         return;
     };
     state.writer.writeNotification(
@@ -2118,7 +2118,7 @@ fn publishRequestCancellation(state: *ServerState, id: u64) void {
         "$/cancel_request",
         params.writer.buffered(),
     ) catch |err| {
-        debug_trace.logf("acp", "request cancellation publication failed id={d} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("acp", "request cancellation publication failed id={d} err={t}", .{ id, err });
     };
 }
 
@@ -2596,7 +2596,7 @@ fn handleRequestCancellation(
         };
         if (queued.v2_input_id) |input_id| {
             session.sink.inputWithdrawn(.{ .numbered = input_id }) catch |err| {
-                debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
+                debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={t}", .{ input_id, err });
                 break :withdrawn false;
             };
         }
@@ -2610,11 +2610,11 @@ fn handleRequestCancellation(
     var response: std.Io.Writer.Allocating = .init(alloc);
     defer mem_utils.deinit_writer_allocating(&response);
     acp_types.writeSteeringPromptResponse(&response.writer, .cancelled, .dropped, .of(state.cfg.minimalKernel())) catch |err| {
-        debug_trace.logf("acp", "event=cancel_steering_response_encode_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=cancel_steering_response_encode_failed err={t}", .{err});
         return;
     };
     state.writer.writeResponse(alloc, requested, response.written()) catch |err| {
-        debug_trace.logf("acp", "event=cancel_steering_response_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=cancel_steering_response_failed err={t}", .{err});
     };
 }
 
@@ -2921,7 +2921,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
             // inputs its host names (`libfx/steer`).
             if (session.sink.keeps(.inputs)) {
                 break :accept_blk session.sink.inputAccepted(text, null, .steer) catch |err| err_blk: {
-                    debug_trace.logf("session", "event=input_accepted_write_failed surface=acp kind=steer bytes={d} err={s}", .{ text.len, @errorName(err) });
+                    debug_trace.logf("session", "event=input_accepted_write_failed surface=acp kind=steer bytes={d} err={t}", .{ text.len, err });
                     break :err_blk null;
                 };
             }
@@ -2931,7 +2931,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
             if (err != error.SteeringNotActive) {
                 if (accepted_id) |id| {
                     session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
-                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
+                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={t}", .{ id, w_err });
                     };
                 }
             }
@@ -3556,7 +3556,7 @@ pub fn withdrawUnusedV2Input(session: *ActiveSessionState, maybe_id: ?u64) void 
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={t}", .{ id, err });
     };
 }
 
@@ -3588,7 +3588,7 @@ fn preparePrompt(state: *ServerState, alloc: Allocator, command: ?prompt_handler
             settleStartupCredential(state) catch |err| switch (err) {
                 error.Cancelled, error.OutOfMemory => return err,
                 else => {
-                    debug_trace.logf("acp", "event=rename_without_sign_in err={s}", .{@errorName(err)});
+                    debug_trace.logf("acp", "event=rename_without_sign_in err={t}", .{err});
                     const failure: ?anyerror = err;
                     return failure;
                 },
@@ -3787,12 +3787,12 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                 const ids = session.steering.collectV2InputIdsChunk(&cursor, &chunk_buf);
                 if (ids.len == 0) break;
                 session.sink.inputsWithdrawn(ids) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ ids.len, @errorName(err) });
+                    debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={t}", .{ ids.len, err });
                 };
             }
         }
         break :blk session.steering.finishTurn(active.state.alloc, active.alloc, "turn_finished") catch |err| {
-            debug_trace.logf("acp", "failed to collect steering prompts at turn end err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "failed to collect steering prompts at turn end err={t}", .{err});
             break :blk null;
         };
     } else null;
@@ -4210,7 +4210,7 @@ fn applyTokenPassStartModel(state: *ServerState) void {
     const target = token_pass.startModelFor(state.selected_model, state.configured_model, has_pass) orelse return;
     if (!std.mem.eql(u8, state.selected_model, target)) {
         const owned = state.alloc.dupe(u8, target) catch |err| {
-            debug_trace.logf("token_pass", "start model not applied err={s}", .{@errorName(err)});
+            debug_trace.logf("token_pass", "start model not applied err={t}", .{err});
             return;
         };
         if (state.selected_model.len > 0) state.alloc.free(state.selected_model);
@@ -4827,7 +4827,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             .home = state.cfg.home_override orelse io_mod.homeDir(),
             .workspace_root = state.workspace_root,
         }) catch |err| blk: {
-            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "could not start hooks: {t}", .{err});
             break :blk null;
         };
     }
@@ -5247,7 +5247,7 @@ fn takeStartupRead(state: *ServerState) void {
     if (!read.isFinished()) return;
     pending.read = null;
     var credential = (auth_runtime.prepareCredentialRead(state.alloc, state.provider, pending.preferred, read.finish()) catch |err| {
-        debug_trace.logf("auth", "acp launch credential read failed err={s}; the first use answers with it", .{@errorName(err)});
+        debug_trace.logf("auth", "acp launch credential read failed err={t}; the first use answers with it", .{err});
         pending.failure = err;
         return;
     }) orelse {
@@ -6070,7 +6070,7 @@ pub fn markCancelling(session: *ActiveSessionState) void {
     defer session.session_write_mutex.unlock(io_mod.getIo());
     session.sink.turnCancelling() catch |err| {
         // The turn still stops; its end, when it comes, is on record.
-        debug_trace.logf("session", "event=libfx_journal_cancel_mark_dropped session={s} err={s}", .{ session.session_id, @errorName(err) });
+        debug_trace.logf("session", "event=libfx_journal_cancel_mark_dropped session={s} err={t}", .{ session.session_id, err });
     };
 }
 
@@ -6136,8 +6136,8 @@ fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
     closeActiveSession(state) catch |err| {
         debug_trace.logf(
             "session",
-            "failed to flush ACP session usage during close session_id={s} err={s}",
-            .{ session_id, @errorName(err) },
+            "failed to flush ACP session usage during close session_id={s} err={t}",
+            .{ session_id, err },
         );
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -7195,7 +7195,7 @@ fn saveSessionPermissionMode(state: *ServerState, alloc: Allocator, mode: types.
         defer attempt.deinit(alloc);
         switch (attempt) {
             .outcome => |outcome| debug_trace.logf("acp", "permission_mode_saved mode={s} outcome={s}", .{ label, @tagName(outcome) }),
-            .failure => |failure| debug_trace.logf("acp", "permission_mode_save_failed mode={s} err={s}", .{ label, @errorName(failure.err) }),
+            .failure => |failure| debug_trace.logf("acp", "permission_mode_save_failed mode={s} err={t}", .{ label, failure.err }),
         }
     }
 }
@@ -7215,9 +7215,9 @@ pub fn loadStartingMode(state: *ServerState, alloc: Allocator) StartingMode {
             if (startup_state.loadSavedPermissionMode(alloc, state.cfg.home_override, state.workspace_root)) |saved| {
                 state.permission_mode = saved;
             } else |err| {
-                debug_trace.logf("acp", "permission_mode_reload_failed kept={s} err={s}", .{
+                debug_trace.logf("acp", "permission_mode_reload_failed kept={s} err={t}", .{
                     permissions.permissionModeLabel(state.permission_mode),
-                    @errorName(err),
+                    err,
                 });
             }
         }

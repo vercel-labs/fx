@@ -995,7 +995,7 @@ const App = struct {
         if (comptime host_profile.js_host_workspace) {
             app.workspace_host = js_host_workspace.Runtime.init(alloc) catch |err| blk: {
                 if (err != error.WorkspaceUnavailable) {
-                    debug_trace.logf("workspace", "js host workspace unavailable err={s}", .{@errorName(err)});
+                    debug_trace.logf("workspace", "js host workspace unavailable err={t}", .{err});
                 }
                 break :blk .{};
             };
@@ -1153,7 +1153,7 @@ const App = struct {
                 SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
             } else if (launch.upgrade_relaunch) |relaunch| {
                 SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
-                    debug_trace.logf("session", "event=upgrade_notice_unavailable err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=upgrade_notice_unavailable err={t}", .{err});
             } else {
                 SessionAppRuntime.queueInterruptedTurnHint(&app);
             }
@@ -3469,7 +3469,7 @@ const App = struct {
         const was = self.mcp.host_menu.screen;
         const changed = self.mcp.refreshViews(self.input_runtime.edit_state.input.items, io_mod.milliTimestamp());
         self.mcp.swapHostMenuFilter(was, self.alloc, &self.input_runtime.edit_state) catch |err|
-            debug_trace.logf("mcp", "MCP menu kept the tool filter in the composer err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP menu kept the tool filter in the composer err={t}", .{err});
         if (changed) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
     }
 
@@ -3814,7 +3814,7 @@ const App = struct {
         if (!self.skills.draftRefreshWanted(drafting, self.anyAgentLoopActive())) return;
         const generation = self.requestSkillsRefresh() catch |err| {
             // Safe to skip: the prompt starts a refresh of its own when it is sent.
-            debug_trace.logf("skills", "draft refresh not started err={s}", .{@errorName(err)});
+            debug_trace.logf("skills", "draft refresh not started err={t}", .{err});
             return;
         };
         self.skills.noteDraftRefresh(generation);
@@ -4077,12 +4077,12 @@ const App = struct {
         defer self.alloc.free(query);
         debug_trace.logf("catalog", "held model query dropped reason=screen_changed bytes={d}", .{query.len});
         const message = self.alloc.print("Model not changed: you left this chat before the model list loaded. Run /model {f} again.", .{text_utils.terminalSafe(query)}) catch |err| {
-            debug_trace.logf("catalog", "held model query notice dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "held model query notice dropped err={t}", .{err});
             return;
         };
         defer self.alloc.free(message);
         self.writeDomainNotice(.{ .topic = "model", .tone = .warning, .body = message }, true) catch |err| {
-            debug_trace.logf("catalog", "held model query notice dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "held model query notice dropped err={t}", .{err});
         };
     }
 
@@ -4811,7 +4811,7 @@ const App = struct {
             if (err != error.WouldBlock) {
                 self.terminal_input_runtime.native_clear_probe.disable(had_pending);
             }
-            debug_trace.logf("native_clear", "native_clear_probe_write_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("native_clear", "native_clear_probe_write_failed err={t}", .{err});
             return;
         };
         self.terminal_input_runtime.terminal_cursor_probe.beginOrQueueWithTimeout(
@@ -5104,10 +5104,10 @@ const App = struct {
             // read it left here, so the read's guess waits for the report.
             debug_trace.logf("theme", "theme_held_writes_sent", .{});
             self.terminal.enableThemeNotifications() catch |err| {
-                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_notification_enable_failed err={t}", .{err});
             };
             self.terminal.requestThemeColorScheme() catch |err| {
-                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={t}", .{err});
             };
         }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
@@ -5123,19 +5123,19 @@ const App = struct {
             } else |err| {
                 self.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 self.terminal_input_runtime.terminal_theme_monitor.failQuery(now_ms);
-                debug_trace.logf("theme", "theme_query_failed kind={s} err={s}", .{
+                debug_trace.logf("theme", "theme_query_failed kind={s} err={t}", .{
                     @tagName(request),
-                    @errorName(err),
+                    err,
                 });
             }
         }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeRearmRequest(now_ms)) {
             debug_trace.logf("theme", "theme_notifications_rearmed", .{});
             self.terminal.enableThemeNotifications() catch |err| {
-                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_notification_enable_failed err={t}", .{err});
             };
             self.terminal.requestThemeColorScheme() catch |err| {
-                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={t}", .{err});
             };
         }
     }
@@ -5143,7 +5143,7 @@ const App = struct {
     fn collectBracketedPasteFacts(self: *App) void {
         if (!self.terminal_input_runtime.bracketed_paste_rearm.take(io_mod.milliTimestamp())) return;
         self.terminal.enableBracketedPaste(self.terminal_input_runtime.pasteEventsActiveOnTerminal()) catch |err| {
-            debug_trace.logf("input", "bracketed_paste_rearm_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("input", "bracketed_paste_rearm_failed err={t}", .{err});
         };
     }
 
@@ -5368,7 +5368,7 @@ const App = struct {
             }
             // A parent's `close` leaves its subagent's agent for the loop to drop.
             const dropped = AgentsAppRuntime.dropClosedSubagents(self) catch |err| blk: {
-                debug_trace.logf("host", "closed subagents not dropped err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "closed subagents not dropped err={t}", .{err});
                 break :blk false;
             };
             if (dropped) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
@@ -5377,13 +5377,13 @@ const App = struct {
             // A Ctrl+O page needs an older compaction cycle from the log,
             // which a background thread reads.
             SessionAppRuntime.loadTranscriptArchive(self, self.screenAgent(), back) catch |err| {
-                debug_trace.logf("full_transcript_cache", "archive_load_failed back={d} err={s}", .{ back, @errorName(err) });
+                debug_trace.logf("full_transcript_cache", "archive_load_failed back={d} err={t}", .{ back, err });
                 if (err == error.TranscriptArchiveDamaged) self.shell.damageTranscriptArchive() else self.shell.failTranscriptArchive();
                 RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
             };
         }
         const archive_installed = SessionAppRuntime.pollTranscriptArchive(self, self.screenAgent()) catch |err| blk: {
-            debug_trace.logf("full_transcript_cache", "archive_load_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("full_transcript_cache", "archive_load_failed err={t}", .{err});
             if (err == error.TranscriptArchiveDamaged) self.shell.damageTranscriptArchive() else self.shell.failTranscriptArchive();
             break :blk true;
         };

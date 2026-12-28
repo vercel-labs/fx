@@ -1858,7 +1858,7 @@ fn saveCliTokenPassAnswer(
     ) orelse return;
     const id = named.saved_as orelse return;
     token_pass_memory.save(alloc, home, &id, answer) catch |err| {
-        debug_trace.logf("token_pass", "saved answer not written err={s}", .{@errorName(err)});
+        debug_trace.logf("token_pass", "saved answer not written err={t}", .{err});
     };
 }
 
@@ -1957,7 +1957,7 @@ fn signInFailure(hangup_watch: *StdoutHangupWatch, err: anyerror) anyerror {
 }
 
 fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_provider.ProviderId, caller: ProviderActivationCaller, err: anyerror) !void {
-    debug_trace.logf("auth", "provider sign-in failed provider={t} err={s}", .{ provider, @errorName(err) });
+    debug_trace.logf("auth", "provider sign-in failed provider={t} err={t}", .{ provider, err });
     const failure = auth_runtime.classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     if (failure.reason == .invalid_storage or failure.reason == .persistence_uncertain) {
         const detail = try auth_runtime.preparationFailureText(alloc, provider, err);
@@ -2033,7 +2033,7 @@ const StdoutHangupWatch = struct {
         if (comptime builtin.single_threaded) return;
         if (self.sawHangUp() != .watchable) return;
         self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
-            debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "stdout hang-up watch not started err={t}", .{err});
             return;
         };
     }
@@ -2136,7 +2136,7 @@ fn activateProviderSelectionFallible(
         const message = try config_runtime.configuredProviderMessage(alloc, err);
         defer if (message) |text| mem_utils.free(alloc, text);
         try writeProviderActivationError(alloc, deps, caller, message orelse "could not load settings");
-        debug_trace.logf("config", "provider selection settings load failed err={s}", .{@errorName(err)});
+        debug_trace.logf("config", "provider selection settings load failed err={t}", .{err});
         return false;
     };
     defer settings.deinit(alloc);
@@ -2364,7 +2364,7 @@ fn activateProviderSelectionFallible(
     defer attempt.deinit(alloc);
     switch (attempt) {
         .failure => |failure| {
-            debug_trace.logf("config", "provider selection persistence failed err={s}", .{@errorName(failure.err)});
+            debug_trace.logf("config", "provider selection persistence failed err={t}", .{failure.err});
             try writeProviderActivationError(alloc, deps, caller, "failed to save provider selection");
             return false;
         },
@@ -2983,7 +2983,7 @@ fn runNonInteractiveWithDeps(
             // can't read costs only that warning.
             const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, startup.workspace_root) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                debug_trace.logf("permission", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
+                debug_trace.logf("permission", "MCP servers unread for rule warnings err={t}", .{err});
                 break :blk &.{};
             } else &.{};
             defer {
@@ -6605,7 +6605,7 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     defer mem_utils.deinit_arena(resolved_arena);
     const shown: []const settings_entries.Entry = if (opts.scope == .all and opts.key != null)
         resolvedConfigEntries(alloc, resolved_arena.allocator(), cfg, deps, opts.format, workspace_root, loaded.entries.items) catch |err| blk: {
-            debug_trace.logf("config", "resolving settings failed err={s}; showing file values", .{@errorName(err)});
+            debug_trace.logf("config", "resolving settings failed err={t}; showing file values", .{err});
             break :blk loaded.entries.items;
         }
     else
@@ -6954,7 +6954,7 @@ const DoctorProbes = struct {
         if (load_mcp_host) |load| {
             // A config doctor cannot load is already a check of its own.
             const doctor_host = load(probe_alloc, workspace_root, cfg.tool_set.registry, .{}) catch |err| blk: {
-                debug_trace.logf("doctor", "MCP server checks skipped: host failed to load err={s}", .{@errorName(err)});
+                debug_trace.logf("doctor", "MCP server checks skipped: host failed to load err={t}", .{err});
                 break :blk null;
             };
             if (doctor_host) |loaded_host| {
@@ -6984,7 +6984,7 @@ const DoctorProbes = struct {
             deps.load_startup_state(probe_alloc, sign_in_transport.provider(), cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit)) catch |err| {
             if (self.hangup_watch.hungUp()) return error.TerminalHungUp;
             // Startup itself refuses this setup, and the config check says why.
-            debug_trace.logf("doctor", "provider check skipped: startup state failed err={s}", .{@errorName(err)});
+            debug_trace.logf("doctor", "provider check skipped: startup state failed err={t}", .{err});
             return;
         };
         // The terminal hung up while a sign-in refresh waited: doctor starts
@@ -7089,7 +7089,7 @@ const LogoutWaitLine = struct {
     fn write(context: *const anyopaque) void {
         const self: *const LogoutWaitLine = @ptrCast(@alignCast(context));
         writeStderr(self.deps, self.text) catch |err| {
-            debug_trace.logf("auth", "logout wait line not written err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "logout wait line not written err={t}", .{err});
         };
     }
 };
@@ -7158,12 +7158,12 @@ fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, hangup_watch: *Stdo
     if (dropped == 0) return;
     const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = provider };
     const line = alloc.print("fx: {f}\n", .{notice}) catch |err| {
-        debug_trace.logf("auth", "dropped kept sign-outs not reported, kept for the next retry provider={s} count={d} err={s}", .{ provider, dropped, @errorName(err) });
+        debug_trace.logf("auth", "dropped kept sign-outs not reported, kept for the next retry provider={s} count={d} err={t}", .{ provider, dropped, err });
         return error.NotTold;
     };
     defer mem_utils.free(alloc, line);
     writeStderr(deps, line) catch |err| {
-        debug_trace.logf("auth", "dropped kept sign-outs not reported, kept for the next retry provider={s} count={d} err={s}", .{ provider, dropped, @errorName(err) });
+        debug_trace.logf("auth", "dropped kept sign-outs not reported, kept for the next retry provider={s} count={d} err={t}", .{ provider, dropped, err });
         if (err == error.TerminalHungUp) return error.TerminalHungUp;
         return error.NotTold;
     };
@@ -7305,7 +7305,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     // A rule warning's advice names the configured servers; an MCP config fx can't read costs only that.
     const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, workspace_root) catch |err| blk: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("doctor", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
+        debug_trace.logf("doctor", "MCP servers unread for rule warnings err={t}", .{err});
         break :blk &.{};
     } else &.{};
     defer {
@@ -7339,7 +7339,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     var probes: DoctorProbes = .{ .deadline = io_mod.milliTimestamp() + deadline_ms, .limit_ms = deadline_ms, .hangup_watch = &hangup_watch };
     const started = probes.start(cfg, deps, &snapshot, workspace_root, opts.areas);
     probes.writeWaitNotice(alloc, &progress, snapshot.provider, deadline_ms) catch |err| {
-        debug_trace.logf("doctor", "wait notice not written err={s}", .{@errorName(err)});
+        debug_trace.logf("doctor", "wait notice not written err={t}", .{err});
     };
 
     var state_checks: std.ArrayList(doctor_runtime.Check) = .empty;
@@ -7555,7 +7555,7 @@ const DoctorProgress = struct {
     fn write(self: *const DoctorProgress, text: []const u8) void {
         if (text.len == 0) return;
         writeStderr(self.deps, text) catch |err| {
-            debug_trace.logf("doctor", "progress line not written err={s}", .{@errorName(err)});
+            debug_trace.logf("doctor", "progress line not written err={t}", .{err});
         };
     }
 };

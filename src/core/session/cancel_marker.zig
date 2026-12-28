@@ -136,7 +136,7 @@ pub fn start(scan: Scan) bool {
     // The task scans for each wake after this count, even one that comes
     // before it begins.
     tasks.concurrent(io, markerMain, .{ scan, wakes.seen(), mine }) catch |err| {
-        debug_trace.logf("session", "event=cancel_marker_unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=cancel_marker_unavailable err={t}", .{err});
         return false;
     };
     marker_runs = true;

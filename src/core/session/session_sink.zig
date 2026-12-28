@@ -240,7 +240,7 @@ pub fn openLogStore(alloc: Allocator, home: ?[]const u8) ?session_adapter.Store 
         session_adapter.Store.open(alloc, path)
     else
         session_adapter.Store.openFromEnv(alloc)) catch |err| {
-        debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={t}", .{err});
         return null;
     };
 }

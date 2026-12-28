@@ -476,10 +476,10 @@ fn sendReview(
         if (err == error.WriteFailed and out.end == answer_buffer.len) return answerTooLarge();
         if (err == error.HttpBodyCutOff) return answerCutOff();
         const outcome = fetchErrorOutcome(err, delivery.load(), cancel_flag.load(.seq_cst));
-        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
+        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={t}", .{
             @tagName(outcome),
             if (outcome == .failed) @tagName(outcome.failed.kind) else "none",
-            @errorName(err),
+            err,
         });
         return outcome;
     };
