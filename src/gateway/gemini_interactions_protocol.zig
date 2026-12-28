@@ -442,8 +442,9 @@ fn non_empty(text: ?[]const u8) ?[]const u8 {
 }
 
 pub const Limits = struct {
-    /// One event's data, and all wire between two dispatched events.
-    event_bytes: usize = 1024 * 1024,
+    /// One event's data, and all wire between two dispatched events. An image
+    /// a model makes arrives whole in one event.
+    event_bytes: usize = 24 * 1024 * 1024,
     total_wire_bytes: usize = 32 * 1024 * 1024,
     events: usize = 100_000,
     /// Steps of every type, known or not.
@@ -561,6 +562,8 @@ const Reducer = struct {
     counts: Counts = .{},
     stop: ?Stop = null,
     failure: ?Failure = null,
+    /// The reply holds an image, sound, or video, which fx drops.
+    dropped_media: bool = false,
     phase: enum { initial, streaming, completed, done, failed, closed } = .initial,
     event_count: usize = 0,
     json_bytes: usize = 0,
@@ -707,7 +710,10 @@ const Reducer = struct {
         for (value.array.items) |item| {
             const fields = try object(item);
             const item_type = try string(fields.get("type") orelse return error.InvalidEvent);
-            if (!std.mem.eql(u8, item_type, "text")) continue;
+            if (!std.mem.eql(u8, item_type, "text")) {
+                if (is_media(item_type)) self.dropped_media = true;
+                continue;
+            }
             const text = try string(fields.get("text") orelse return error.InvalidEvent);
             _ = if (reasoning) try self.append_reasoning(destination, text) else try self.append_text(text);
         }
@@ -768,7 +774,10 @@ const Reducer = struct {
             .{ "thought_signature", .thought_signature },
             .{ "arguments_delta", .arguments_delta },
         });
-        const delta_kind = delta_kinds.get(kind) orelse return .{};
+        const delta_kind = delta_kinds.get(kind) orelse {
+            if (is_media(kind)) self.dropped_media = true;
+            return .{};
+        };
         if (step.kind == .ignored) return .{};
         switch (delta_kind) {
             .text => {
@@ -992,6 +1001,7 @@ const Reducer = struct {
                 .generation_id = generation_id,
                 .finish_reason = reason,
                 .finish_reason_raw = stop.raw,
+                .only_media = self.dropped_media and content == null and owned_calls.len == 0,
                 .usage = self.final_usage(),
                 .provider_state_json = state,
             },
@@ -1009,6 +1019,13 @@ fn first_error(interaction: std.json.ObjectMap) ?std.json.Value {
     const errors = non_null(interaction, "errors") orelse return null;
     if (errors != .array or errors.array.items.len == 0) return null;
     return errors.array.items[0];
+}
+
+/// Whether a reply part holds an image, sound, or video, which fx has no use
+/// for (aistudio.google.com/docs/streaming).
+fn is_media(kind: []const u8) bool {
+    for ([_][]const u8{ "image", "audio", "video" }) |media| if (std.mem.eql(u8, media, kind)) return true;
+    return false;
 }
 
 /// The text under `key` in an error object of the stream.
@@ -2218,6 +2235,7 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
         .completed => |completed| {
             const completion = completed.completion;
             if (completion.content) |text| try std.testing.expect(text.len <= limits.content_bytes);
+            if (completion.only_media) try std.testing.expect(completion.content == null and completion.tool_calls.len == 0);
             if (completion.usage.reasoning_tokens) |reasoning| try std.testing.expect(completion.usage.output_tokens.? >= reasoning);
             if (completion.provider_state_json) |state| {
                 var parsed = try parse_replay(alloc, state);
@@ -2312,4 +2330,29 @@ test "gemini interactions reports complete function_call steps and argument prog
     var empty_source = std.Io.Reader.fixed(empty_wire);
     try std.testing.expectError(error.InvalidToolName, consume_stream(alloc, &empty_source, test_tool_request(), .{}, .{ .context = &empty_sink, .emit_fn = Sink.emit }, &cancelled, null));
     try std.testing.expectEqualStrings("", empty_sink.started.items);
+}
+
+test "a gemini reply of only media says so, and one with text or a call keeps it" {
+    const alloc = std.testing.allocator;
+    const image = "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":\"aGk=\"}}";
+    const image_start = "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"audio\",\"data\":\"aGk=\"}]}}";
+    const unknown = "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"something_new\"}}";
+    const Case = struct { events: []const []const u8, only_media: bool };
+    for ([_]Case{
+        .{ .events = &.{ test_created, test_text_start, image, test_stop_0, test_completed, test_done }, .only_media = true },
+        .{ .events = &.{ test_created, image_start, test_stop_0, test_completed, test_done }, .only_media = true },
+        .{ .events = &.{ test_created, test_text_start, image, test_text_delta, test_stop_0, test_completed, test_done }, .only_media = false },
+        .{ .events = &.{ test_created, test_text_start, unknown, test_stop_0, test_completed, test_done }, .only_media = false },
+        .{ .events = &.{ test_created, test_text_start, test_stop_0, test_completed, test_done }, .only_media = false },
+    }) |case| {
+        const wire = try test_wire(alloc, case.events);
+        defer alloc.free(wire);
+        var source = std.Io.Reader.fixed(wire);
+        const cancelled: std.atomic.Value(bool) = .init(false);
+        var result = try consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, null);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(case.only_media, result.completed.completion.only_media);
+        // The reply is billed, so its token counts stay.
+        try std.testing.expectEqual(@as(?u64, 11), result.completed.completion.usage.input_tokens);
+    }
 }
