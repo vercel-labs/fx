@@ -11,7 +11,7 @@ const NativeHost = @import("native.zig").NativeHost;
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const close_latch = @import("../shared/close_latch.zig");
-const trust = @import("trust.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const process = @import("process.zig");
 const live_groups = @import("live_groups.zig");
@@ -924,7 +924,7 @@ fn appendRunLog(alloc: std.mem.Allocator, home: []const u8, line: []const u8) !v
     // One lock covers the size check, the move to the old file, and the append, so
     // two fx processes never rotate or write the log at the same time. `log_mutex`
     // already keeps the threads of this process apart.
-    const lock = try trust.lockWriters(alloc, log_path, run_log_lock_wait_ms);
+    const lock = try folder_trust.lockWriters(alloc, log_path, run_log_lock_wait_ms);
     defer lock.release();
 
     if (runLogTooLarge(io, log_path)) {
@@ -1370,20 +1370,18 @@ test "a held-hooks notice is due once for each new key, and again after nothing 
 }
 
 /// Trusts the workspace and approves every hook source with the hash of its hooks now, as `fx hook trust` does.
-const folder_trust = @import("folder_trust.zig");
-
 fn trustFolderNow(alloc: std.mem.Allocator, fixture: *const Fixture) !void {
     var snapshot = try loader.load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);
-    const trust_file = try trust.path(alloc, fixture.home);
+    const trust_file = try folder_trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
-    var store = try trust.load(alloc, trust_file);
+    var store = try folder_trust.load(alloc, trust_file);
     defer store.deinit(alloc);
     _ = try store.trustFolder(alloc, fixture.workspace);
     for (snapshot.hook_files) |hook_file| {
         _ = try store.approve(alloc, hook_file.source(fixture.workspace), hook_file.hooks_sha256);
     }
-    try trust.save(alloc, trust_file, &store);
+    try folder_trust.save(alloc, trust_file, &store);
 }
 
 test "trust decides which hooks run" {
@@ -1482,7 +1480,7 @@ test "a hook whose folder lost its trust after the load waits: it does not start
     runtime.native.base_env = &env;
     runtime.refresh();
 
-    _ = try folder_trust.untrust(alloc, fixture.home, fixture.workspace);
+    _ = try folder_trust.untrust(alloc, fixture.home, fixture.workspace, &loader.repo_hook_files);
     const fields = [_]hooks.Field{
         .{ .key = "tool_name", .value = .{ .string = "shell" } },
     };
@@ -1654,7 +1652,7 @@ test "a run log line is not written while another writer holds the log lock" {
     const log = try logPath(alloc, home);
     defer alloc.free(log);
 
-    const held = try trust.lockWriters(alloc, log, 0);
+    const held = try folder_trust.lockWriters(alloc, log, 0);
     defer held.release();
     try std.testing.expectError(error.TrustFileBusy, appendRunLog(alloc, home, "line\n"));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, log, .{}));
@@ -1681,7 +1679,7 @@ test "a FIFO run log fails the append at once, and the lock is still released" {
     const appended = appendRunLog(alloc, home, "line\n");
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     try std.testing.expectError(error.DurablePathUnsafe, appended);
-    const again = try trust.lockWriters(alloc, log, 0);
+    const again = try folder_trust.lockWriters(alloc, log, 0);
     again.release();
 }
 
@@ -1702,7 +1700,7 @@ test "a regular run log takes each appended line in order, and its lock is relea
     const bytes = try io_mod.readFileToEnd(alloc, &file, 64);
     defer alloc.free(bytes);
     try std.testing.expectEqualStrings("first\nsecond\n", bytes);
-    const again = try trust.lockWriters(alloc, log, 0);
+    const again = try folder_trust.lockWriters(alloc, log, 0);
     again.release();
 }
 

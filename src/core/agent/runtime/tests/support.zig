@@ -28,6 +28,7 @@ const file_mutation_contract = @import("../../../tooling/file_mutation_contract.
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
+const folder_trust = @import("../../../folder_trust/folder_trust.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const close_latch = @import("../../../shared/close_latch.zig");
 const pathing = @import("../../../workspace/pathing.zig");
@@ -3192,7 +3193,7 @@ pub const UserStopFixture = struct {
     pub fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator) !void {
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.workspace });
         defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
+        _ = try folder_trust.apply(alloc, self.home, &listed);
     }
 };
 

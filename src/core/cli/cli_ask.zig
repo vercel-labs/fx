@@ -44,6 +44,7 @@ const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 const closer = @import("../agent/runtime/closer.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
@@ -1947,7 +1948,7 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
     defer interrupt_scope.restoreAndRedeliver();
 
     var problem: AskUsageProblem = .none;
-    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
+    const agent_is_fx = folder_trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     var options = parseAskOptions(alloc, args, deps.stdin_source, agent_is_fx, &problem) catch |err| {
         return handleParseAskError(alloc, args, cfg, deps, problem, err);
     };
@@ -10785,7 +10786,7 @@ test "fx ask permission attention fires once after a prompt is published" {
     try io_mod.writeFileAtomic(alloc, hooks_path, hooks_json);
     var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = workspace });
     defer listed.deinit();
-    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
+    _ = try folder_trust.apply(alloc, home, &listed);
 
     var ctx = AskContext.init(alloc, testConfig(), deps, workspace);
     defer ctx.deinit();

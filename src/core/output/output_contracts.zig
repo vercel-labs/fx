@@ -38,7 +38,7 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
 const settings_entries = @import("../config/settings_entries.zig");
 const settings_keys = @import("../config/settings_keys.zig");
-const folder_trust = @import("../hooks_host/hooks_host.zig").folder_trust;
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -954,7 +954,7 @@ pub const HookTrustSnapshot = struct {
         for (self.files, 0..) |file, index| {
             if (index > 0) try j.w.writeByte(',');
             try j.beginObj();
-            try j.fields(.{ .path = file.hook_file.path });
+            try j.fields(.{ .path = file.path });
             try j.beginArrayField("hooks");
             for (file.hooks, 0..) |hook, hook_index| {
                 if (hook_index > 0) try j.w.writeByte(',');
@@ -7702,7 +7702,7 @@ test "hook trust, untrust, and state render text and JSON" {
     const file = "/home/visitor/.fx/hooks-trust.json";
     const listed_hooks = [_]folder_trust.ListedHook{.{ .id = "lint", .event = "PreToolUse", .matcher = "shell", .command = "./check.sh" }};
     const listed = [_]folder_trust.ListedFile{.{
-        .hook_file = .{ .path = "/work/app/.fx/hooks.json", .file_index = 0, .file_layer = .project, .layer = .project, .hooks_sha256 = @splat(0), .state = .waits_for_trust },
+        .path = "/work/app/.fx/hooks.json",
         .shown = ".fx/hooks.json",
         .hooks = &listed_hooks,
     }};

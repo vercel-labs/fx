@@ -26,6 +26,7 @@ const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const hooks_host = @import("../../hooks_host/hooks_host.zig");
+const folder_trust = @import("../../folder_trust/folder_trust.zig");
 
 const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
 const file_hooks_included = experiment_build.included and !host_target.is_wasm;
@@ -2185,7 +2186,7 @@ test "a change in the held hooks is told again mid-session, and a hook file chan
     // The person trusts the folder: nothing is held, so nothing is told. Then the file changes outside fx.
     var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = workspace });
     defer listed.deinit();
-    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
+    _ = try folder_trust.apply(alloc, home, &listed);
     runtime.refresh();
     turn.sessionStart(arena, false);
     try std.testing.expectEqual(@as(usize, 2), capture.hook_count);
@@ -4108,7 +4109,7 @@ fn settingEvent(fixture: *const HookFixtures, source: []const u8, fields: []cons
 fn trustFixtureHooks(alloc: std.mem.Allocator, fixture: *const HookFixtures) !void {
     var listed = try hooks_host.folder_trust.review(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer listed.deinit();
-    _ = try hooks_host.folder_trust.apply(alloc, fixture.home, &listed);
+    _ = try folder_trust.apply(alloc, fixture.home, &listed);
 }
 
 fn gateLifecycle(alloc: std.mem.Allocator, fixture: *const HookFixtures, runtime: *runtime_lifecycle.UserHooksRuntime) runtime_lifecycle.LifecycleContext {

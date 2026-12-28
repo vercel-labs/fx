@@ -7,7 +7,7 @@ const command_environment = @import("../execution/command_environment.zig");
 
 const io_mod = @import("../shared/io.zig");
 const name_fold = @import("../shared/name_fold.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 const control_file_targets = @import("control_file_targets.zig");
 const pathing = @import("../workspace/pathing.zig");
 const context_contract = @import("../workspace/context_contract.zig");
@@ -415,7 +415,7 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const trust_path = try hooks_host.trust.path(arena, home);
+    const trust_path = try folder_trust.path(arena, home);
     const folder = std.Io.Dir.path.dirname(trust_path) orelse return name_fold.eql(target, trust_path);
     // The folder resolves through its nearest existing parent, as a new
     // file's target does, so a symlinked home names the file before the

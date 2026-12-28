@@ -14,6 +14,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 
 /// The most bytes the footer's working line holds.
 const status_max = 96;
@@ -157,7 +158,7 @@ pub const State = struct {
         if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
         if (self.job != null) return error.HookJobBusy;
         // Read here, on the UI thread, so the job carries the answer the process gives: AI_AGENT=fx means fx's own agent.
-        const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
+        const agent_is_fx = folder_trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
         const job = try Job.create(alloc, home, workspace_root, hooks_enabled, agent_is_fx, words);
         errdefer job.destroy();
         job.future = try io_mod.getIo().concurrent(Job.run, .{job});
