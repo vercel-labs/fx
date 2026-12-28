@@ -19897,4 +19897,78 @@ describe("logout saved credential selection and parked prompt dismissal", () => 
     },
     60_000,
   );
+
+  tmuxTest(
+    "restoring a parked collapsed slash-prefixed paste keeps it collapsed and sends it as a prompt on Enter",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-logout-collapsed-paste-"));
+      stderrPath = join(home, "stderr.log");
+      writePrivateFile(stderrPath, "");
+      const { caseHome, wsReal, tracePath } = createCaseDirs(home, "run");
+      const marker = "RESTORED_COLLAPSED_MODEL_PASTE";
+      const pastedPrompt = `/model ${marker} ${"x".repeat(1024)}`;
+      const ctx = `trace=${tracePath}`;
+
+      gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("RESTORED_COLLAPSED_PASTE_REPLY"));
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+        rejectRefreshGrant: true,
+        teams: PARKED_PROMPT_TEAMS,
+      });
+      seedExpiredTwoTeamLogin(caseHome, oauth.issuerUrl);
+      writePrivateStoredApiKey(caseHome);
+      writePrivateSettings(caseHome, {
+        credential_source: "stored_key",
+        workspaces: {
+          [wsReal]: { credential_source: "fx_login" },
+        },
+      });
+
+      session = await startFx(caseHome, stderrPath, gateway, oauth.issuerUrl, tracePath, parkedPromptEnv(), wsReal);
+      await session.waitForComposer(TIMEOUT);
+      await session.pasteText(pastedPrompt);
+      const pastedPane = await session.waitForPane(
+        (pane) => composerText(pane).includes("[Pasted text #"),
+        TIMEOUT,
+      );
+      expect(composerText(pastedPane), ctx).not.toContain("/model ");
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await session.sendKeys("Enter");
+      const parkedPane = await session.waitForPane(
+        (pane) => pane.includes("Your prompt is saved.") && turnSettled(pane),
+        TIMEOUT,
+      );
+      expect(composerText(parkedPane), ctx).toBe("");
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await session.sendText("/logout");
+      await session.waitForPane(
+        (pane) => pane.includes("No fx login session found.") || pane.includes("Signed out of fx."),
+        TIMEOUT,
+      );
+      const scrollbackAfterLogout = collapsedText(await session.captureFullScrollback());
+      expect(scrollbackAfterLogout, ctx).toContain(DROPPED_UNSTARTED_PROMPT_NOTICE);
+      const restoredPane = await session.waitForPane(
+        (pane) => composerText(pane).includes("[Pasted text #"),
+        TIMEOUT,
+      );
+      const restoredComposer = composerText(restoredPane);
+      expect(restoredComposer, ctx).toMatch(/^\[Pasted text #\d+, 1 line\]$/);
+      expect(restoredComposer, ctx).not.toContain("/model ");
+      expect(restoredComposer, ctx).not.toContain(marker);
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("RESTORED_COLLAPSED_PASTE_REPLY", TIMEOUT);
+      expect(gateway.requests, ctx).toHaveLength(1);
+      expect(gateway.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${STORED_TOKEN}`);
+      const textPart = gatewayUserMessageParts(gateway.requests[0]!.body).find((part) => part.type === "text")?.text ?? "";
+      expect(textPart, ctx).toBe(pastedPrompt);
+      expect(collapsedText(await session.captureFullScrollback()), ctx).not.toContain(
+        "Slash commands can't include a collapsed paste.",
+      );
+      expect(readFileSync(stderrPath, "utf8"), ctx).toBe("");
+    },
+    60_000,
+  );
 });

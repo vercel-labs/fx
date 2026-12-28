@@ -1588,7 +1588,6 @@ noinline fn clearMatchingCredentialSource(root: *std.json.ObjectMap, ws_root: ?[
 /// `.read_only` mode first so absent, unmatched, corrupt, or oversized settings
 /// leave disk untouched; returns `true` only when a write commits (RULES D1, RULES D2).
 pub noinline fn clearCredentialSourceInHome(alloc: Allocator, home: []const u8, expected: types.CredentialSource, workspace_root: ?[]const u8) !bool {
-    const ws_root: ?[]const u8 = if (workspace_root) |ws| if (ws.len > 0) ws else null else null;
     {
         var read_store = try Store.initFromHome(alloc, home, .read_only);
         defer read_store.deinit(alloc);
@@ -1600,11 +1599,11 @@ pub noinline fn clearCredentialSourceInHome(alloc: Allocator, home: []const u8, 
         };
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else false;
         defer parsed.deinit();
-        if (parsed.value != .object or !clearMatchingCredentialSource(&parsed.value.object, ws_root, expected)) return false;
+        if (parsed.value != .object or !clearMatchingCredentialSource(&parsed.value.object, workspace_root, expected)) return false;
     }
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
-    var outcome = try store.applyMutation(alloc, .{ .clear_credential_source = .{ .expected = expected, .workspace_root = ws_root } });
+    var outcome = try store.applyMutation(alloc, .{ .clear_credential_source = .{ .expected = expected, .workspace_root = workspace_root } });
     defer outcome.deinit(alloc);
     return outcome == .committed;
 }
