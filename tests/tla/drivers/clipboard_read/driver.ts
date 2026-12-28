@@ -193,17 +193,17 @@ class Run {
     this.beforePaste = await this.screen();
     this.notesBeforePaste = this.notes();
     const before = this.notesBeforePaste;
-    const busyBefore = count(before, "already reading clipboard");
-    const readingBefore = count(before, "reading clipboard") - busyBefore;
+    const busyBefore = count(before, "Already reading clipboard");
+    const readingBefore = count(before, "Reading clipboard");
     const startsBefore = this.starts().length;
     if (key === "ctrlv") await this.session.sendKeys("C-v");
     else await this.session.sendText("/paste");
     this.steps.push({ name: "Press", key });
     const seen = await until(async () => {
       const now = this.notes();
-      const busy = count(now, "already reading clipboard");
+      const busy = count(now, "Already reading clipboard");
       if (busy > busyBefore) return "busy";
-      if (key === "paste" && count(now, "reading clipboard") - busy > readingBefore) return "reading";
+      if (key === "paste" && count(now, "Reading clipboard") > readingBefore) return "reading";
       // Ctrl+V shows nothing when its read starts.
       if (key === "ctrlv" && this.starts().length > startsBefore) return "none";
       return null;
@@ -257,7 +257,7 @@ class Run {
     if (this.broken) return;
     // Compared with the screen before the paste that started this read: the
     // notice or the text can land before this call takes a look.
-    const needle = { text: CLIPBOARD_TEXT, no_image: "no image found on clipboard", timed_out: "clipboard read timed out" } as const;
+    const needle = { text: CLIPBOARD_TEXT, no_image: "No image found on clipboard", timed_out: "Clipboard read timed out" } as const;
     const seen = await until(async () => {
       if (expect === "inserted") return (await this.session.capturePane()).includes(`[Image ${imageNumber}]`);
       const key = needle[expect];

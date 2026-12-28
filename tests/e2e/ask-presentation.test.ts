@@ -6006,3 +6006,35 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(existsSync(ask.files.approved)).toBe(false);
   }, TIMEOUT * 3);
 });
+
+test.skipIf(!tmuxAvailable())(
+  "terminal fx ask respects collapse_tool_calls",
+  async () => {
+    const { home, workspace } = createRoot();
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ collapse_tool_calls: true }));
+    writeFileSync(join(workspace, "main.zig"), "pub fn main() void {}\n");
+    const tracePath = join(home, "trace.log");
+    const gateway = startFakeGateway([
+      fakeShellRun("c1", "echo one"),
+      fakeShellRun("c2", "echo two"),
+      fakeGatewayToolCall("c3", "read_file", { path: "main.zig" }),
+      fakeGatewayFinalText("ASK_COLLAPSE_DONE"),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} ask --no-save 'check'`,
+      cwd: workspace,
+      env: { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: "yolo", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "ask,tool" },
+      width: 100,
+      height: 24,
+      remainOnExit: true,
+    });
+    sessions.push(session);
+    const pane = await session.waitForText("ASK_COLLAPSE_DONE", TIMEOUT);
+    expect(pane, `trace: ${tracePath}`).toContain("● Ran 2 commands, read 1 file ✓");
+    const treeLines = pane.split("\n").map((l) => l.trimEnd()).filter((l) => /^[├└] /.test(l));
+    expect(treeLines, `trace: ${tracePath}`).toEqual([]);
+  },
+  TIMEOUT * 2,
+);

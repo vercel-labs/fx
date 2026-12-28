@@ -15567,7 +15567,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.sendText("/model");
         const pickerPane = await run.tmuxSession.waitForAllText(["esc close", BETA, GAMMA], TIMEOUT);
         expect(run.catalogResponsesWithoutAlpha()).toBeGreaterThanOrEqual(1);
-        const pickerSection = pickerPane.slice(pickerPane.lastIndexOf("models"));
+        const pickerSection = pickerPane.slice(pickerPane.lastIndexOf("Models"));
         expect(pickerSection).toContain(BETA);
         expect(pickerSection).toContain(GAMMA);
         expect(pickerSection).not.toContain(ALPHA);
@@ -16117,7 +16117,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
         await run.tmuxSession.sendLiteral("model-gamma");
         await run.tmuxSession.waitForPane((pane) => {
-          const menuAt = pane.lastIndexOf("models");
+          const menuAt = pane.lastIndexOf("Models");
           if (menuAt === -1) return false;
           const menu = pane.slice(menuAt);
           return (lastComposerLine(pane)?.includes("model-gamma") ?? false) && menu.includes(GAMMA) && !menu.includes(BETA);

@@ -563,6 +563,7 @@ class MacosCoverageSelfCheckTests(unittest.TestCase):
     # fail and new files cannot slip past macOS coverage silently.
     ALLOWLIST: dict[str, str] = {
         "src/acp/server.zig": "Test-only std.posix.poll on a local wakeup pipe.",
+        "src/core/agent/runtime/tests/authority_lifetime.zig": "Test-only anonymous mmap behind a poisoning allocator (same on macOS and Linux).",
         "src/core/app/app_callbacks.zig": "Linux-only glibc mallinfo2 test (skipped on macOS).",
         "src/core/app/app_render_runtime.zig": "Test-only std.posix.poll on a local wakeup pipe.",
         "src/core/app/app_upgrade_runtime.zig": "Test-only std.posix.poll on a local wakeup pipe.",
