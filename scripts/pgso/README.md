@@ -13,7 +13,7 @@ The driver requires:
 - Zig `0.17.1`
 - LLVM `22.1.8` tools, profile runtime, and C library (`lib/libLLVM.dylib`) from one configured LLVM root
 - the selected Xcode macOS SDK and native Apple linker with arm64 support
-- Bun `1.3.14`
+- Bun `1.4.2`
 - Hyperfine `1.20.0`
 - the selected source commit, update channel, bitcode hash, corpus hash, and profile-generation flags
 

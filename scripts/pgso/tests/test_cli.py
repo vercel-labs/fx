@@ -470,7 +470,7 @@ class PgsoCliTests(unittest.TestCase):
             "scripts.pgso.__main__.run_checked",
             return_value=result,
         ):
-            with self.assertRaisesRegex(PgsoError, "requires Bun 1.3.14"):
+            with self.assertRaisesRegex(PgsoError, "requires Bun 1.4.2"):
                 _runtime_versions(arguments, paths)
 
     def test_runtime_validation_rejects_the_wrong_hyperfine_version(self) -> None:
@@ -489,7 +489,7 @@ class PgsoCliTests(unittest.TestCase):
         def fake_run(argv, **_kwargs):
             command = tuple(str(argument) for argument in argv)
             if command[0] == str(executables["bun"]):
-                stdout = "1.3.14\n"
+                stdout = "1.4.2\n"
             elif command[0] == str(executables["hyperfine"]):
                 stdout = "hyperfine 1.19.0\n"
             else:
