@@ -946,7 +946,7 @@ describe("[dev-experiment:hooks] the hook steps of sequences S01 to S18", () => 
     const turn = await world.ask("Hello.", [fakeGatewayFinalText("never")]);
     const steps = readSteps(world.trace);
     expect(
-      sequenceDiff(withoutHookLoads(mainAgentSteps(steps, turn.json?.session_id, "S12"), "S12"), [
+      sequenceDiff(withoutHookLoads(mainAgentSteps(steps, sessionFromHookStdin(world, "no-prompt", "S12"), "S12"), "S12"), [
         "fire UserPromptSubmit",
         "match no-prompt",
         "trust no-prompt trusted",

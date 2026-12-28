@@ -583,7 +583,12 @@ describe("[dev-experiment:hooks] what a hook answers", () => {
   test("[A30] a hook allow does not write a protected control file", async () => {
     world = fresh({ experimental: { hooks: true }, permission_mode: "full-access", sandbox: "none" });
     const settingsPath = join(world.home, ".fx", "settings.json");
-    const before = readFileSync(settingsPath, "utf8");
+    // `fx ask --yolo` notes there that the person confirmed full access. That is the only change that may come.
+    const settings = () => {
+      const { yolo_acknowledged: _, ...rest } = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      return rest;
+    };
+    const before = settings();
     world.writeOwn({ hooks: { PreToolUse: [{ id: "ok", tool: "write_file", command: world.answers("ok", { decision: "allow" }) }] } });
     await world.trust();
     const turn = await world.ask("Write settings.", [
@@ -591,7 +596,7 @@ describe("[dev-experiment:hooks] what a hook answers", () => {
       fakeGatewayFinalText("done"),
     ]);
     expectHookRan(world, "ok");
-    expect(readFileSync(settingsPath, "utf8")).toBe(before);
+    expect(settings()).toEqual(before);
     expect(turn.code, turn.stderr).toBe(0);
   }, HOOK_TIMEOUT);
 
