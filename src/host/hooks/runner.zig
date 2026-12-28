@@ -1,4 +1,4 @@
-//! The hooks v2 runner: loads hook-file snapshots, chooses the hooks that fit
+//! The hooks runner: loads hook-file snapshots, chooses the hooks that fit
 //! an event, checks each hook's trust directly before starting it, runs at
 //! most eight hooks at once in the whole process, merges the answers in file
 //! order, writes the trace and the hook log, and owns the Notification task.

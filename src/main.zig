@@ -6,7 +6,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
 const hooks_host = @import("core/hooks_host/hooks_host.zig");
-const folder_trust = @import("core/folder_trust/folder_trust.zig");
 const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
@@ -90,6 +89,7 @@ const app_permission_runtime = @import("core/app/app_permission_runtime.zig");
 const app_process_runtime = @import("core/app/app_process_runtime.zig");
 const prompt_history_runtime = @import("core/app/prompt_history_runtime.zig");
 const app_agent_runtime = @import("core/app/app_agent_runtime.zig");
+const app_hooks_runtime = @import("core/app/app_hooks_runtime.zig");
 const skill_loading = @import("core/skills/skill_loading.zig");
 const app_render_runtime = @import("core/app/app_render_runtime.zig");
 const app_session_runtime = @import("core/app/app_session_runtime.zig");
@@ -154,7 +154,6 @@ const app_composer_clipboard = @import("core/app/composer_clipboard.zig");
 const app_skills_install_job_runtime = @import("core/app/app_skills_install_job_runtime.zig");
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
-const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
 const skill_runtime = @import("core/skills/skill_runtime.zig");
 const cli_surface = @import("core/cli/cli_surface.zig");
@@ -439,7 +438,6 @@ test "skill submit snapshot keeps display spans exact while agent bindings dedup
 var resize_interlock = shell_runtime.ResizeApprovalInterlock{};
 const default_context_registry = context_contract.Registry{ .default_provider = builtin_context.provider };
 const WorkspaceHostRuntime = if (host_target.is_wasm) js_host_workspace.Runtime else struct {};
-const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
 const selected_host_profile = host_runtime_profile.host;
 const app_api_key_validator = if (host_target.is_wasm)
     api_key_validator.unavailable_provider
@@ -777,8 +775,8 @@ const App = struct {
     }),
     web_search_models_path: []const u8 = builtin_gateway.models_path,
     lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
-    /// The user's hooks runtime for this process, or null when hooks are off or on Wasm.
-    user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
+    /// The one hooks runtime of this process, shared by every chat.
+    hooks: app_hooks_runtime.Runtime(Self).State = .{},
     notifications: builtin_hooks.notifications.State = .{},
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
@@ -912,8 +910,6 @@ const App = struct {
     skills_install_job: app_skills_install_job_runtime.State = .{},
     /// The short note the footer's status line shows for a few seconds (`showStatusNote`).
     status_note: status_note.Note = .{},
-    /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
-    hook_gate: app_hook_gate_runtime.State = .{},
     theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
     /// (app_render_runtime.zig `redrawInThemeFromWithOrigin`).
@@ -1491,6 +1487,16 @@ const App = struct {
         kind: notification_contract.AttentionKind,
     ) void {
         NotificationAppRuntime.dispatchAttentionRequired(self, SessionAppRuntime.activeSessionId(agent), turn_id, kind);
+        const detail: ?[]const u8 = switch (kind) {
+            .permission => if (agent.approval_prompt.request) |request| if (request.label.len > 0) request.label else null else null,
+            .question => if (agent.question_prompt.projection()) |projection|
+                if (projection.current_entry) |entry| if (entry.question.len > 0) entry.question else null else null
+            else
+                null,
+            .route_recovery => return,
+        };
+        const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(self, agent);
+        agent_runtime.notifyAttention(lifecycle.hooks, agent_runtime.hookScope(lifecycle), kind, detail);
     }
 
     /// Must be called after init() returns so the AutoUpgrade thread
@@ -1624,9 +1630,6 @@ const App = struct {
             .restart = restart,
         });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
-        if (comptime experiment_build.included and !host_target.is_wasm) {
-            if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
-        }
         // Hand the terminal back first; nothing below renders. Keep close
         // handlers installed until the exit's own save and stop
         // (`TuiClose.tla` CloseSavesRequest). An update restart leaves the
@@ -1721,13 +1724,8 @@ const App = struct {
         self.auth.waitForExit(self.alloc, handover_ms);
         self.token_pass_check.waitForExit(handover_ms);
         shutdown_trace.begin("hook_job_join");
-        self.hook_gate.deinit();
         if (comptime experiment_build.included and !host_target.is_wasm) {
-            // The check above holds the hook runtime, so the runtime ends after it. Its deinit ends the SessionEnd
-            // hooks of the sessions still open, within the exit's deadline, and stops the hook processes still
-            // running, such as a SessionEnd hook from /new (RULES D7).
-            if (self.user_hooks) |*rt| rt.deinit();
-            self.user_hooks = null;
+            app_hooks_runtime.Runtime(App).deinit(self);
         }
         self.hook_job.deinit();
         // The `/trace` job that its cancel above did not end gets until the
@@ -1886,6 +1884,7 @@ const App = struct {
         self.instances.deinit(self.alloc);
         self.pacer.deinit(self.alloc);
         main_agent.session_title.deinit(self.alloc);
+        main_agent.session_hooks.deinit();
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistence(self, main_agent);
         SessionAppRuntime.finishCaptureMaintenance(self, main_agent);
@@ -1939,9 +1938,7 @@ const App = struct {
         self.file_index.deinit(std.heap.c_allocator);
         shutdown_trace.begin("hook_runtimes_stop");
         if (comptime experiment_build.included and !host_target.is_wasm) {
-            // The check holds the hook runtime, so it ends first (cancel, then join).
-            self.hook_gate.deinit();
-            if (self.user_hooks) |*rt| rt.deinit();
+            app_hooks_runtime.Runtime(App).deinit(self);
         }
 
         shutdown_trace.begin("credentials_save");
@@ -5303,7 +5300,6 @@ const App = struct {
             SessionAppRuntime.collectDraft(self);
         }
         // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (RULES H3).
-        try app_commands.Handlers(App).collectHookGateFacts(self);
         InputSubmitRuntime.collectPendingSubmissionFacts(self, self.screenAgent());
         // After the agent on screen, so a hidden prompt reads the credential that agent's check chose.
         try AgentsAppRuntime.visitHiddenWaitingPrompts(self, {}, collectHiddenPendingSubmissionInContext);
@@ -5856,6 +5852,7 @@ const App = struct {
     /// Ticks the agent on screen, then every hidden agent in its own context,
     /// sharing one drain budget of `budget_ns` among them.
     fn tickAgentsInOnePass(self: *App, budget_ns: i128) anyerror!void {
+        app_hooks_runtime.Runtime(App).drainNotices(self);
         self.drain_pass = .begin(
             io_mod.nanoTimestamp(),
             budget_ns,
@@ -14499,7 +14496,6 @@ test {
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_trace_job_runtime.zig");
     _ = @import("core/app/app_skills_install_job_runtime.zig");
-    _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
     _ = @import("core/app/usage_host.zig");
@@ -18118,6 +18114,47 @@ test "down after a hidden agent's failed prompt comes back keeps the prompt when
 
     try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, 1);
     try std.testing.expectEqualStrings("main failed prompt", app.input_runtime.edit_state.input.items);
+}
+
+test "a hidden agent's given-back prompt restores its snapshot into its own hidden draft" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.main_screen.draft.deinit(alloc);
+    defer app_hooks_runtime.Runtime(App).deinitPrompts(&app);
+    defer {
+        for (app.main_agent.pending_images.items) |image| types.freeImageAttachment(alloc, image);
+        app.main_agent.pending_images.deinit(alloc);
+    }
+    const viewer = try addTestChildAgent(&app, "viewer-id");
+    app.agent_on_screen = viewer;
+    defer app.agent_on_screen = null;
+
+    const images = try alloc.alloc(types.ImageAttachment, 1);
+    images[0] = .{ .id = 1, .path = try alloc.dupe(u8, "hidden-image.png"), .media_type = try alloc.dupe(u8, "image/png") };
+    app_hooks_runtime.Runtime(App).keepPrompt(&app, 42, .{
+        .sent_text = try alloc.dupe(u8, "hidden [Image #1]"),
+        .raw_input = try alloc.dupe(u8, "hidden [Image #1]"),
+        .pasted_blocks = &.{},
+        .image_tokens = try alloc.dupe(@import("core/shared/entity_spans.zig").ImageTokenSpan, &.{.{ .span = .{ .raw_start = 7, .raw_end = 17 }, .id = 1 }}),
+        .images = images,
+        .next_paste_id = 1,
+    });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+        .text = @constCast("hidden [Image #1]"),
+        .turn_id = 42,
+    } });
+    try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
+
+    try std.testing.expectEqualStrings("hidden [Image #1]", app.main_screen.draft.edit.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.pending_images.items.len);
+    try std.testing.expectEqualStrings("hidden-image.png", app.main_agent.pending_images.items[0].path);
+    try std.testing.expectEqual(@as(usize, 1), app.main_screen.draft.entities.image_tokens.items.len);
 }
 
 test "a hidden agent's given-back prompt follows a draft its history browsing set aside" {
@@ -33134,270 +33171,6 @@ test "closing a later instance whose worker model picker is open lets go of it a
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
 }
 
-test "wait card: a subagent's pick that a ConfigChange hook allows reaches the subagent after the picker closes" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    const test_home = try TestHome.install(alloc, home);
-    defer test_home.deinit();
-    try test_home.map.put("PATH", "/usr/bin:/bin");
-
-    const hooks_text = "{\"hooks\":{\"ConfigChange\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"gate\",\"command\":\"sleep 0.2\"}]}]}}";
-    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
-    const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
-    defer alloc.free(hooks_path);
-    try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-    {
-        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
-        defer listed.deinit();
-        _ = try folder_trust.apply(alloc, home, &listed);
-    }
-
-    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
-    defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
-    defer app.shell.deinit(alloc);
-    defer app.pacer.deinit(alloc);
-    defer app.input_runtime.deinit(alloc);
-    defer app.model_cache.deinit();
-    defer app.provider_selection.deinit();
-    defer App.AgentsAppRuntime.deinitChildren(&app);
-    defer {
-        app.hook_gate.deinit();
-        if (app.user_hooks) |*rt| rt.deinit();
-    }
-    app.workspace_root = try alloc.dupe(u8, home);
-    defer {
-        alloc.free(app.workspace_root);
-        app.workspace_root = "";
-    }
-    var hook_runtime = try hooks_host.Runtime.init(alloc, .{
-        .enabled = true,
-        .home = home,
-        .workspace_root = home,
-    });
-    hook_runtime.native.base_env = &test_home.map;
-    hook_runtime.refresh();
-    app.user_hooks = hook_runtime;
-
-    {
-        const cache_alloc = std.heap.c_allocator;
-        const id = try cache_alloc.dupe(u8, "openai/gpt-5-mini");
-        errdefer cache_alloc.free(id);
-        const model_type = try cache_alloc.dupe(u8, "language");
-        errdefer cache_alloc.free(model_type);
-        var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
-        errdefer efforts.deinit(cache_alloc);
-        try efforts.append(cache_alloc, types.ReasoningEffort.literal("low"));
-        try efforts.append(cache_alloc, types.ReasoningEffort.literal("high"));
-        try app.model_cache.catalog.append(cache_alloc, .{
-            .id = id,
-            .model_type = model_type,
-            .has_reasoning = true,
-            .reasoning_efforts = efforts,
-        });
-        app.model_cache.state = .ready;
-    }
-
-    const payer = try addTestChildAgent(&app, "payer-id");
-    payer.name = try alloc.dupe(u8, "payer");
-    try giveTestPreferences(alloc, payer, "openai/gpt-5");
-    defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
-        agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
-        if (agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
-    };
-
-    const main_model_before = try alloc.dupe(u8, provider_runtime.modelOf(&app, &app.main_agent));
-    defer alloc.free(main_model_before);
-    const main_effort_before = app.main_agent.effort;
-
-    app.model_choice_target = &payer.agent;
-    const picked_effort = types.ReasoningEffort.literal("high");
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
-        &app,
-        &app.main_agent,
-        "openai/gpt-5-mini",
-        picked_effort,
-        false,
-        false,
-    );
-
-    try std.testing.expect(app.hook_gate.pending != null);
-
-    // Simulates the next tick after the picker closes while the hook gate still waits.
-    App.AgentsAppRuntime.settleModelChoiceTarget(&app);
-
-    const job = app.hook_gate.gate.current orelse return error.HookGateNotStarted;
-    try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
-    try app_commands.Handlers(App).collectHookGateFacts(&app);
-    try std.testing.expect(app.hook_gate.pending == null);
-
-    try std.testing.expectEqualStrings("openai/gpt-5-mini", payer.agent.session_persistence.session_preferences.?.model);
-    try std.testing.expectEqualStrings("high", payer.agent.effort.label());
-    try std.testing.expectEqualStrings(main_model_before, provider_runtime.modelOf(&app, &app.main_agent));
-    try std.testing.expectEqualStrings(main_effort_before.label(), app.main_agent.effort.label());
-    const settings = try readUserSettings(alloc, home);
-    defer if (settings) |text| alloc.free(text);
-    try std.testing.expect(settings == null);
-}
-
-const HookHeldOutcome = enum { allow, deny, abort };
-
-/// A ConfigChange hook that answers `outcome`: it allows or refuses after a
-/// short wait, or runs until Esc stops it.
-fn hookHeldConfigChange(outcome: HookHeldOutcome) []const u8 {
-    return switch (outcome) {
-        .allow => "{\"hooks\":{\"ConfigChange\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"gate\",\"command\":\"sleep 0.2\"}]}]}}",
-        .deny => "{\"hooks\":{\"ConfigChange\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"gate\",\"command\":\"sleep 0.2; echo no model change >&2; exit 2\"}]}]}}",
-        .abort => "{\"hooks\":{\"ConfigChange\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"gate\",\"command\":\"sleep 30\"}]}]}}",
-    };
-}
-
-/// A profile whose hooks are `hooks_text`, every one trusted, and an App on it
-/// with a catalog that has `openai/gpt-5-mini` and two subagents: `payer`,
-/// which keeps its own preferences on `openai/gpt-5`, and `other`. `init` fills
-/// the fixture in place, because the App points into itself.
-const HookHeldFixture = struct {
-    alloc: Allocator,
-    tmp: std.testing.TmpDir,
-    home: []u8,
-    test_home: *TestHome,
-    sink: std.Io.File,
-    app: App,
-    payer: *app_agents_runtime.ChildAgent,
-    other: *app_agents_runtime.ChildAgent,
-    /// Main's model before the test, to show a pick never reaches main.
-    main_model_before: []u8,
-
-    fn init(self: *HookHeldFixture, alloc: Allocator, hooks_text: []const u8) !void {
-        self.alloc = alloc;
-        self.tmp = std.testing.tmpDir(.{});
-        errdefer self.tmp.cleanup();
-        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
-        errdefer alloc.free(self.home);
-        self.test_home = try TestHome.install(alloc, self.home);
-        errdefer self.test_home.deinit();
-        try self.test_home.map.put("PATH", "/usr/bin:/bin");
-        try self.writeTrustedHooks(hooks_text);
-
-        self.sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
-        errdefer self.sink.close(io_mod.getIo());
-        self.app = App{ .alloc = alloc, .shell = .{ .stdout_file = self.sink } };
-        errdefer self.deinitApp();
-        const app = &self.app;
-        app.rebindAfterInit(&app.main_agent);
-        app.workspace_root = try alloc.dupe(u8, self.home);
-        var hook_runtime = try hooks_host.Runtime.init(alloc, .{
-            .enabled = true,
-            .home = self.home,
-            .workspace_root = self.home,
-        });
-        hook_runtime.native.base_env = &self.test_home.map;
-        hook_runtime.refresh();
-        app.user_hooks = hook_runtime;
-        try addTestCatalogModel(app, "openai/gpt-5-mini");
-
-        self.payer = try addTestChildAgent(app, "payer-id");
-        self.payer.name = try alloc.dupe(u8, "payer");
-        try giveTestPreferences(alloc, self.payer, "openai/gpt-5");
-        self.other = try addTestChildAgent(app, "other-id");
-        self.other.name = try alloc.dupe(u8, "other");
-        self.main_model_before = try alloc.dupe(u8, provider_runtime.modelOf(app, &app.main_agent));
-    }
-
-    fn deinit(self: *HookHeldFixture) void {
-        self.alloc.free(self.main_model_before);
-        self.deinitApp();
-        self.sink.close(io_mod.getIo());
-        self.test_home.deinit();
-        self.alloc.free(self.home);
-        self.tmp.cleanup();
-    }
-
-    fn deinitApp(self: *HookHeldFixture) void {
-        const alloc = self.alloc;
-        const app = &self.app;
-        for (app.child_agents.items) |child| deinitTestAgentParts(alloc, &child.agent);
-        deinitTestAgentParts(alloc, &app.main_agent);
-        if (app.workspace_root.len != 0) {
-            alloc.free(app.workspace_root);
-            app.workspace_root = &.{};
-        }
-        app.hook_gate.deinit();
-        if (app.user_hooks) |*rt| rt.deinit();
-        app.instances.agents_menu.deinit(alloc);
-        App.AgentsAppRuntime.deinitChildren(app);
-        app.auth.deinit(alloc);
-        app.provider_selection.deinit();
-        app.model_cache.deinit();
-        app.input_runtime.deinit(alloc);
-        app.pacer.deinit(alloc);
-        app.shell.deinit(alloc);
-    }
-
-    fn writeTrustedHooks(self: *HookHeldFixture, hooks_text: []const u8) !void {
-        const alloc = self.alloc;
-        try self.tmp.dir.createDirPath(io_mod.getIo(), ".fx");
-        const hooks_path = try profile_paths.rootPath(alloc, self.home, &.{"hooks.json"});
-        defer alloc.free(hooks_path);
-        try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
-        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.home });
-        defer listed.deinit();
-        _ = try folder_trust.apply(alloc, self.home, &listed);
-    }
-
-    /// Submits a pick of `openai/gpt-5-mini` at high effort in the model
-    /// picker opened for `agent`, over the draft "keep my draft", as the
-    /// picker's caller does: over a cleared composer.
-    fn submitPickFor(self: *HookHeldFixture, agent: *agents.Agent) !void {
-        const app = &self.app;
-        try app.input_runtime.textReplacementState().replace(self.alloc, "keep my draft");
-        try app.openModelPickerFor(agent);
-        app.input_runtime.inputResetState().clearCurrent(self.alloc);
-        try self.submitPick();
-    }
-
-    /// Submits a pick of `openai/gpt-5-mini` at high effort with no picker
-    /// target: main's own pick, as Ctrl+P or main's worker picker submits it.
-    fn submitPick(self: *HookHeldFixture) !void {
-        try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
-            &self.app,
-            &self.app.main_agent,
-            "openai/gpt-5-mini",
-            types.ReasoningEffort.literal("high"),
-            false,
-            false,
-        );
-    }
-
-    /// Lets the waiting hook check answer, Esc stopping it for `.abort`, and
-    /// runs the tick that takes the answer.
-    fn answer(self: *HookHeldFixture, outcome: HookHeldOutcome) !void {
-        // Esc twice; a close may already have stopped the check.
-        if (outcome == .abort) _ = self.app.hook_gate.cancel();
-        const job = self.app.hook_gate.gate.current orelse return error.HookGateNotStarted;
-        try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
-        try app_commands.Handlers(App).collectHookGateFacts(&self.app);
-    }
-
-    /// Closes `payer` as the agent list or its parent does (`dropHosted`),
-    /// which frees it and its own state: the test must not read `payer` after
-    /// this.
-    fn closePayer(self: *HookHeldFixture) void {
-        _ = App.AgentsAppRuntime.dropHosted(&self.app, self.payer);
-        self.payer = undefined;
-    }
-
-    fn payerModel(self: *const HookHeldFixture) []const u8 {
-        return self.payer.agent.session_persistence.session_preferences.?.model;
-    }
-};
-
 /// An agent's own prompts and preferences, which the App's deinit leaves to
 /// its owner in a test.
 fn deinitTestAgentParts(alloc: Allocator, agent: *agents.Agent) void {
@@ -33407,324 +33180,6 @@ fn deinitTestAgentParts(alloc: Allocator, agent: *agents.Agent) void {
     agent.session_persistence.session_preferences = null;
 }
 
-/// Adds `id` to the model catalog with low and high effort, and marks the
-/// catalog ready.
-fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
-    return addTestCatalogModelWithLevels(app, id_text, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") });
-}
-
-/// Adds `id` to the model catalog with `levels`, and marks the catalog ready.
-fn addTestCatalogModelWithLevels(app: *App, id_text: []const u8, levels: []const types.ReasoningEffort) !void {
-    const cache_alloc = std.heap.c_allocator;
-    const id = try cache_alloc.dupe(u8, id_text);
-    errdefer cache_alloc.free(id);
-    const model_type = try cache_alloc.dupe(u8, "language");
-    errdefer cache_alloc.free(model_type);
-    var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
-    errdefer efforts.deinit(cache_alloc);
-    try efforts.appendSlice(cache_alloc, levels);
-    try app.model_cache.catalog.append(cache_alloc, .{
-        .id = id,
-        .model_type = model_type,
-        .has_reasoning = true,
-        .reasoning_efforts = efforts,
-    });
-    app.model_cache.state = .ready;
-}
-
-const standing_pick_model = "acme/unlisted-model";
-
-/// Main's pick of `standing_pick_model`, which no catalog entry lists, at high
-/// effort with the effort standing: a typed `/model <id> high` when the model
-/// list was not read (`setting_change.PickedModel.effort_stands`).
-fn submitStandingPick(app: *App) !void {
-    try @import("core/session/session_commands.zig").Commands(App).selectPickFrom(app, &app.main_agent, .{
-        .model = standing_pick_model,
-        .fast_mode = false,
-        .ultrafast_mode = false,
-        .effort_stands = true,
-    }, model_capabilities.resolveForApp(App, app, standing_pick_model), types.ReasoningEffort.literal("high"));
-}
-
-test "a pick whose effort stands asks the ConfigChange hook, and a refusal keeps the model and the effort" {
-    var fixture: HookHeldFixture = undefined;
-    try fixture.init(std.testing.allocator, hookHeldConfigChange(.deny));
-    defer fixture.deinit();
-    const app = &fixture.app;
-    const effort_before = app.main_agent.effort;
-
-    try submitStandingPick(app);
-    try std.testing.expect(app.hook_gate.pending != null);
-    try fixture.answer(.deny);
-
-    try std.testing.expect(app.hook_gate.pending == null);
-    try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
-    try std.testing.expectEqualStrings(effort_before.label(), app.main_agent.effort.label());
-}
-
-test "a pick whose effort stands keeps its level, and requests fit it once the catalog lists the model" {
-    var fixture: HookHeldFixture = undefined;
-    try fixture.init(std.testing.allocator, hookHeldConfigChange(.allow));
-    defer fixture.deinit();
-    const app = &fixture.app;
-
-    try submitStandingPick(app);
-    try std.testing.expect(app.hook_gate.pending != null);
-    try fixture.answer(.allow);
-    try std.testing.expectEqualStrings(standing_pick_model, provider_runtime.modelOf(app, &app.main_agent));
-    try std.testing.expectEqualStrings("high", app.main_agent.effort.label());
-
-    // The catalog lists the model later, without high: the saved level stays,
-    // and a request sends the level it fits to, as for a saved effort.
-    try addTestCatalogModelWithLevels(app, standing_pick_model, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("medium") });
-    const capabilities = app.resolvedModelCapabilitiesOf(&app.main_agent, standing_pick_model);
-    try std.testing.expectEqualStrings("high", app.main_agent.effort.label());
-    try std.testing.expectEqualStrings("medium", model_capabilities.effectiveEffort(capabilities, app.main_agent.effort).label());
-}
-
-const HookHeldMeanwhile = enum { sign_in_opens, newer_card_picker, newer_ctrl_p, subagent_closes };
-
-/// A card's model pick for `payer`, submitted and held by a trusted
-/// ConfigChange hook, while `meanwhile` happens; the hook then answers with
-/// `outcome`. The submitted pick is not a menu: whatever closes or opens
-/// while its hook runs, only the hook's answer ends it, and its end touches
-/// no picker that opened after it. A subagent that closes takes its pick with
-/// it, and main stays as it was.
-fn runHookHeldCardPick(alloc: Allocator, outcome: HookHeldOutcome, meanwhile: HookHeldMeanwhile) !void {
-    var fixture: HookHeldFixture = undefined;
-    try fixture.init(alloc, hookHeldConfigChange(outcome));
-    defer fixture.deinit();
-    const app = &fixture.app;
-
-    try fixture.submitPickFor(&fixture.payer.agent);
-    try std.testing.expect(app.hook_gate.pending != null);
-    // Submitting ended the picker: the draft is back and no picker holds it.
-    try std.testing.expect(app.model_choice_target == null);
-    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == null);
-    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
-
-    switch (meanwhile) {
-        .sign_in_opens => app.auth.openOnboardingPicker(alloc),
-        .newer_card_picker => {
-            try app.openModelPickerFor(&fixture.other.agent);
-            try app.input_runtime.textReplacementState().replace(alloc, "/model gp");
-        },
-        .newer_ctrl_p => {
-            app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
-            app.model_cache.menu.active = true;
-            try app.input_runtime.textReplacementState().replace(alloc, "gp");
-        },
-        // The close a person or a parent makes: `payer` leaves the list and is
-        // freed, and its hook check goes with it.
-        .subagent_closes => fixture.closePayer(),
-    }
-    App.AgentsAppRuntime.settleModelChoiceTarget(app);
-    try fixture.answer(outcome);
-    try std.testing.expect(app.hook_gate.pending == null);
-
-    // Only the hook's answer decides the pick, and a gone subagent drops it.
-    if (meanwhile != .subagent_closes) {
-        try std.testing.expectEqualStrings(if (outcome == .allow) "openai/gpt-5-mini" else "openai/gpt-5", fixture.payerModel());
-    }
-    try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
-    // Its end touches no picker that opened after it.
-    switch (meanwhile) {
-        .sign_in_opens => {
-            try std.testing.expect(app.auth.pickerView().active);
-            try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
-        },
-        .newer_card_picker => {
-            try std.testing.expect(app.model_choice_target == &fixture.other.agent);
-            try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
-            try std.testing.expectEqualStrings("/model gp", app.input_runtime.edit_state.input.items);
-            try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
-        },
-        .newer_ctrl_p => {
-            try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .ctrl_p);
-            try std.testing.expectEqualStrings("gp", app.input_runtime.edit_state.input.items);
-            try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
-        },
-        .subagent_closes => try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items),
-    }
-}
-
-test "a submitted card pick that a hook holds ends only by its hook's answer, and its end leaves a newer picker alone" {
-    for (std.enums.values(HookHeldOutcome)) |outcome| {
-        for (std.enums.values(HookHeldMeanwhile)) |meanwhile| {
-            runHookHeldCardPick(std.testing.allocator, outcome, meanwhile) catch |err| {
-                std.debug.print("outcome={t} meanwhile={t}\n", .{ outcome, meanwhile });
-                return err;
-            };
-        }
-    }
-}
-
-/// What the person does while a hook holds main's own pick.
-const MainPickMeanwhile = enum { shows_subagent, shows_subagent_and_back, opens_card_picker };
-
-/// Main's own pick, held by a trusted ConfigChange hook while `meanwhile`
-/// happens; the hook then answers with `outcome`. Main's choice lives in the
-/// screen's selection, so its pick applies only with main on screen and never
-/// lands on a subagent shown instead; and its end leaves a newer picker opened
-/// for a subagent alone.
-fn runHookHeldMainPick(alloc: Allocator, outcome: HookHeldOutcome, meanwhile: MainPickMeanwhile) !void {
-    var fixture: HookHeldFixture = undefined;
-    try fixture.init(alloc, hookHeldConfigChange(outcome));
-    defer fixture.deinit();
-    const app = &fixture.app;
-    try std.testing.expect(!std.mem.eql(u8, fixture.main_model_before, "openai/gpt-5-mini"));
-
-    try fixture.submitPick();
-    try std.testing.expect(app.hook_gate.pending != null);
-
-    switch (meanwhile) {
-        .shows_subagent => try App.AgentsAppRuntime.show(app, fixture.payer),
-        .shows_subagent_and_back => {
-            try App.AgentsAppRuntime.show(app, fixture.payer);
-            try App.AgentsAppRuntime.show(app, null);
-        },
-        .opens_card_picker => {
-            try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
-            try app.openModelPickerFor(&fixture.other.agent);
-            try app.input_runtime.textReplacementState().replace(alloc, "/model gp");
-        },
-    }
-    try fixture.answer(outcome);
-    try std.testing.expect(app.hook_gate.pending == null);
-    const main_model_after = try alloc.dupe(u8, provider_runtime.modelOf(app, &app.main_agent));
-    defer alloc.free(main_model_after);
-    if (meanwhile == .shows_subagent) try App.AgentsAppRuntime.show(app, null);
-
-    const applies = outcome == .allow and meanwhile != .shows_subagent;
-    try std.testing.expectEqualStrings(if (applies) "openai/gpt-5-mini" else fixture.main_model_before, main_model_after);
-    try std.testing.expectEqualStrings("openai/gpt-5", fixture.payerModel());
-    if (meanwhile == .opens_card_picker) {
-        try std.testing.expect(app.model_choice_target == &fixture.other.agent);
-        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
-        try std.testing.expectEqualStrings("/model gp", app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
-    }
-}
-
-test "a hook-held pick for main applies only while main is on screen, and its end leaves a newer picker alone" {
-    for (std.enums.values(HookHeldOutcome)) |outcome| {
-        for (std.enums.values(MainPickMeanwhile)) |meanwhile| {
-            runHookHeldMainPick(std.testing.allocator, outcome, meanwhile) catch |err| {
-                std.debug.print("outcome={t} meanwhile={t}\n", .{ outcome, meanwhile });
-                return err;
-            };
-        }
-    }
-}
-
-/// Two subagent waits, `payer`'s older than `other`'s. The person answers
-/// `payer`'s card with a model pick, held by a trusted ConfigChange hook that
-/// answers with `outcome`. While the hook decides, `payer`'s request is being
-/// answered, not waiting for the person, and the held pick stands where its
-/// picker stood: the view lends nothing beside it, so Esc twice reaches the
-/// check, and the footer names `other` instead. A refused or stopped pick
-/// leaves `payer` waiting, and its card, the oldest, comes back.
-fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
-    var fixture: HookHeldFixture = undefined;
-    try fixture.init(alloc, hookHeldConfigChange(outcome));
-    defer fixture.deinit();
-    const app = &fixture.app;
-    const payer = fixture.payer;
-    const other = fixture.other;
-    testLiveWait(app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
-    testLiveWait(app, other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
-    App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == payer);
-
-    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
-    try std.testing.expect(try app.answerWaitCard(.change_model));
-    try std.testing.expect(app.model_choice_target == &payer.agent);
-    app.input_runtime.inputResetState().clearCurrent(alloc);
-    try fixture.submitPick();
-    try std.testing.expect(app.hook_gate.pending != null);
-
-    App.AgentsAppRuntime.lendPrompt(app);
-    var buf: [128]u8 = undefined;
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expect(!app.requestWaitsForUser(&payer.agent));
-    try std.testing.expectEqualStrings("other needs you", app.hiddenAgentWaitingNote(&buf));
-    // The keys stay with the composer and its draft.
-    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
-
-    try fixture.answer(outcome);
-    try std.testing.expect(app.hook_gate.pending == null);
-    try std.testing.expectEqualStrings(if (outcome == .allow) "openai/gpt-5-mini" else "openai/gpt-5", fixture.payerModel());
-    if (outcome != .allow) {
-        try std.testing.expect(app.requestWaitsForUser(&payer.agent));
-        App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == payer);
-    }
-}
-
-test "while a hook holds a subagent's card pick, its view lends no card until the hook decides" {
-    for (std.enums.values(HookHeldOutcome)) |outcome| {
-        runHookHeldWait(std.testing.allocator, outcome) catch |err| {
-            std.debug.print("outcome={t}\n", .{outcome});
-            return err;
-        };
-    }
-}
-
-test "a card lent when main's own pick starts its hook check goes back until the hook decides" {
-    for (std.enums.values(HookHeldOutcome)) |outcome| {
-        var fixture: HookHeldFixture = undefined;
-        try fixture.init(std.testing.allocator, hookHeldConfigChange(outcome));
-        defer fixture.deinit();
-        const app = &fixture.app;
-        errdefer std.debug.print("outcome={t}\n", .{outcome});
-        testLiveWait(app, fixture.other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
-        App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == fixture.other);
-
-        try fixture.submitPick();
-        try std.testing.expect(app.hook_gate.pending != null);
-        // The pass after the key: the held pick is the view's, so the card goes back.
-        App.AgentsAppRuntime.settleLentWaitCard(app);
-        App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == null);
-
-        try fixture.answer(outcome);
-        App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == fixture.other);
-    }
-}
-
-test "closing a subagent while a hook checks its card pick ends the check, and the next wait is lent" {
-    const alloc = std.testing.allocator;
-    var fixture: HookHeldFixture = undefined;
-    // The hook would run for 30 seconds: only the close can end it sooner.
-    try fixture.init(alloc, hookHeldConfigChange(.abort));
-    defer fixture.deinit();
-    const app = &fixture.app;
-    testLiveWait(app, fixture.payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
-    testLiveWait(app, fixture.other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
-    App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == fixture.payer);
-    try std.testing.expect(try app.answerWaitCard(.change_model));
-    app.input_runtime.inputResetState().clearCurrent(alloc);
-    try fixture.submitPick();
-    const job = app.hook_gate.gate.current orelse return error.HookGateNotStarted;
-    App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == null);
-
-    // The check belongs to `payer`, so its close ends the check: no view
-    // waits on it, and the next wait is lent where Esc reaches it.
-    fixture.closePayer();
-    try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 5_000));
-    App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == fixture.other);
-    try app_commands.Handlers(App).collectHookGateFacts(app);
-    try std.testing.expect(app.hook_gate.pending == null);
-    try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
-    try std.testing.expect(app.wait_card_lender == fixture.other);
-}
-
 /// Whether a notice on the screen on view says `text`.
 fn testNoticeShown(app: *App, text: []const u8) bool {
     for (app.shell.notebook.entries.items) |entry| {
@@ -33732,139 +33187,6 @@ fn testNoticeShown(app: *App, text: []const u8) bool {
         if (std.mem.find(u8, entry.semantic_notice.body, text) != null) return true;
     }
     return false;
-}
-
-/// The kinds of change a hook check holds, each dropped by its own finish.
-const DroppedKind = enum { model_pick, setting_pick, permission_mode };
-
-/// A change of `kind` held by a 30-second hook, whose agent closes while the
-/// hook runs: a card pick whose subagent closes, or a permission mode change
-/// whose first instance closes. The drop names the close, not a session change.
-fn runDropAfterClose(alloc: Allocator, kind: DroppedKind) !void {
-    var fixture: HookHeldFixture = undefined;
-    try fixture.init(alloc, switch (kind) {
-        .model_pick => "{\"hooks\":{\"PreModelSwitch\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"gate\",\"command\":\"sleep 30\"}]}]}}",
-        .setting_pick, .permission_mode => hookHeldConfigChange(.abort),
-    });
-    defer fixture.deinit();
-    const app = &fixture.app;
-    const expected = switch (kind) {
-        .model_pick => "The model change was dropped: its agent closed while its hooks ran.",
-        .setting_pick => "The setting change was dropped: its agent closed while its hooks ran.",
-        .permission_mode => "The permission mode change was dropped: its agent closed while its hooks ran.",
-    };
-    switch (kind) {
-        .model_pick, .setting_pick => {
-            try fixture.submitPickFor(&fixture.payer.agent);
-            try std.testing.expect(app.hook_gate.pending != null);
-            fixture.closePayer();
-        },
-        .permission_mode => {
-            _ = try addTestInstanceAgent(app, "second");
-            const Permissions = app_permission_runtime.Runtime(App);
-            const target: types.PermissionMode = if (Permissions.modeOf(app, &app.main_agent) == .auto) .ask else .auto;
-            try std.testing.expectEqual(app_permission_runtime.ModeChange.pending, try Permissions.trySelectMode(app, &app.main_agent, target, .typed));
-            try App.AgentsAppRuntime.closeFirstInstance(app);
-        },
-    }
-    try fixture.answer(.allow);
-    try std.testing.expect(app.hook_gate.pending == null);
-    try std.testing.expect(testNoticeShown(app, expected));
-    try std.testing.expect(!testNoticeShown(app, "the session changed while its hooks ran"));
-}
-
-test "a hook-held change dropped because its agent or instance closed names the close" {
-    for (std.enums.values(DroppedKind)) |kind| {
-        runDropAfterClose(std.testing.allocator, kind) catch |err| {
-            std.debug.print("kind={t}\n", .{kind});
-            return err;
-        };
-    }
-}
-
-test "a hook-held pick for main dropped because a subagent is on screen keeps the session text" {
-    var fixture: HookHeldFixture = undefined;
-    try fixture.init(std.testing.allocator, hookHeldConfigChange(.allow));
-    defer fixture.deinit();
-    const app = &fixture.app;
-    try fixture.submitPick();
-    try App.AgentsAppRuntime.show(app, fixture.payer);
-    try fixture.answer(.allow);
-    try std.testing.expect(app.hook_gate.pending == null);
-    try std.testing.expect(testNoticeShown(app, "The setting change was dropped: the session changed while its hooks ran."));
-    try App.AgentsAppRuntime.show(app, null);
-}
-
-test "a PostModelSwitch result of a first instance that closed is dropped, not shown on the instance left" {
-    const alloc = std.testing.allocator;
-    var fixture: HookHeldFixture = undefined;
-    try fixture.init(alloc, "{\"hooks\":{\"PostModelSwitch\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"post\",\"command\":\"sleep 0.3; printf '%s' '{\\\"systemMessage\\\":\\\"first closed switch\\\"}'\"}]}]}}");
-    defer fixture.deinit();
-    const app = &fixture.app;
-    const second = try addTestInstanceAgent(app, "second");
-    // Main has no saved session, as when the session store cannot open, so a
-    // session check alone cannot tell the instances apart.
-    try std.testing.expect(app_session_runtime.Runtime(App).activeSessionId(&app.main_agent) == null);
-
-    try fixture.submitPick();
-    const pending = app.hook_gate.pending orelse return error.PostModelSwitchNotStarted;
-    try std.testing.expect(pending.change == .model_switched);
-    try App.AgentsAppRuntime.closeFirstInstance(app);
-    try std.testing.expect(app.screenAgent() == &second.agent);
-    try fixture.answer(.allow);
-    try std.testing.expect(app.hook_gate.pending == null);
-
-    for (app.shell.notebook.entries.items) |entry| {
-        if (entry != .semantic_notice) continue;
-        try std.testing.expect(std.mem.find(u8, entry.semantic_notice.body, "first closed switch") == null);
-    }
-}
-
-/// Who switched model, and where the person is when its PostModelSwitch
-/// hook answers.
-const SwitchedAgent = enum { subagent_from_main, main_then_shows_subagent };
-
-/// A model switch whose PostModelSwitch hook prints a notice. The switch has
-/// already applied, so its notice belongs to the agent that switched and shows
-/// wherever the screen is when the hook answers.
-fn runObservedSwitch(alloc: Allocator, who: SwitchedAgent) !void {
-    var fixture: HookHeldFixture = undefined;
-    try fixture.init(alloc, "{\"hooks\":{\"PostModelSwitch\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"post\",\"command\":\"sleep 0.2; printf '%s' '{\\\"systemMessage\\\":\\\"switch noted\\\"}'\"}]}]}}");
-    defer fixture.deinit();
-    const app = &fixture.app;
-
-    switch (who) {
-        .subagent_from_main => {
-            try fixture.submitPickFor(&fixture.payer.agent);
-            try std.testing.expectEqualStrings("openai/gpt-5-mini", fixture.payerModel());
-        },
-        .main_then_shows_subagent => {
-            try fixture.submitPick();
-            try std.testing.expectEqualStrings("openai/gpt-5-mini", provider_runtime.modelOf(app, &app.main_agent));
-        },
-    }
-    // No PreModelSwitch hook runs, so the switch applied; its PostModelSwitch check runs now.
-    const pending = app.hook_gate.pending orelse return error.PostModelSwitchNotStarted;
-    try std.testing.expect(pending.change == .model_switched);
-    if (who == .main_then_shows_subagent) try App.AgentsAppRuntime.show(app, fixture.payer);
-    try fixture.answer(.allow);
-    try std.testing.expect(app.hook_gate.pending == null);
-
-    var shown = false;
-    for (app.shell.notebook.entries.items) |entry| {
-        if (entry != .semantic_notice) continue;
-        if (std.mem.find(u8, entry.semantic_notice.body, "switch noted") != null) shown = true;
-    }
-    try std.testing.expect(shown);
-}
-
-test "a PostModelSwitch hook's notice shows wherever the screen is, for the agent that switched" {
-    for (std.enums.values(SwitchedAgent)) |who| {
-        runObservedSwitch(std.testing.allocator, who) catch |err| {
-            std.debug.print("who={t}\n", .{who});
-            return err;
-        };
-    }
 }
 
 test "wait card: a subagent's own model choice on its screen is kept in its session too" {
@@ -34328,7 +33650,6 @@ test "monitor readmission native App restarts in every mode without a rule and h
         app.main_agent.session_grants.deinit(alloc);
     }
     defer App.AgentsAppRuntime.deinitChildren(&app);
-    defer if (app.user_hooks) |*rt| rt.deinit();
 
     app.workspace_root = home;
     app.monitor_enabled = true;
@@ -34349,10 +33670,11 @@ test "monitor readmission native App restarts in every mode without a rule and h
     try std.testing.expect(disabled_out.execution_authority == null);
     app.monitor_enabled = true;
 
-    const missing_hooks = try app.monitorStartReadmissionOutcome(&app.main_agent, arena, benign_stream, null);
+    const missing_hooks = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, benign_stream, null);
     try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, missing_hooks.decision);
     try std.testing.expect(missing_hooks.execution_authority == null);
-    app.user_hooks = try hooks_host.Runtime.init(alloc, .{ .enabled = false, .home = home, .workspace_root = home });
+    try app_hooks_runtime.Runtime(App).install(&app, false, home);
+    defer app_hooks_runtime.Runtime(App).deinit(&app);
 
     // 2. With no rule, ask and auto mode restart the saved monitor: the
     // approval its start got covers it (RULES S1). No prompt, no review.
@@ -34413,57 +33735,15 @@ test "monitor readmission native App restarts in every mode without a rule and h
     try std.testing.expect(denied_out.execution_authority == null);
     app.permission_engine.replaceRules(alloc, .{});
 
-    // A cached hook list cannot authorize a new unattended start, even if it
-    // was empty when a worker last refreshed it.
-    app.user_hooks.?.deinit();
-    app.user_hooks = null;
-    app.user_hooks = try hooks_host.Runtime.init(alloc, .{
-        .enabled = true,
-        .home = home,
-        .workspace_root = home,
-    });
-    app.user_hooks.?.refresh();
-    try std.testing.expect(app.user_hooks.?.current != null);
-    try std.testing.expect(!app.user_hooks.?.wants(.pre_tool_use, "monitor", true));
-    const cached = try app.monitorStartReadmissionOutcome(&app.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, cached.decision);
-    try std.testing.expect(cached.execution_authority == null);
-    app.user_hooks.?.deinit();
-    app.user_hooks = null;
+    // With hooks on, a monitor start asks again; with hooks off it restarts.
+    app_hooks_runtime.Runtime(App).deinit(&app);
+    try app_hooks_runtime.Runtime(App).install(&app, true, home);
+    const hooks_on_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, null);
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, hooks_on_out.decision);
+    try std.testing.expect(hooks_on_out.execution_authority == null);
 
-    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
-    const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
-    defer alloc.free(hooks_path);
-    try io_mod.writeFileAtomic(alloc, hooks_path, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"monitor\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"true\"}]}]}}");
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-    {
-        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
-        defer listed.deinit();
-        _ = try folder_trust.apply(alloc, home, &listed);
-    }
-
-    app.user_hooks = try hooks_host.Runtime.init(alloc, .{
-        .enabled = true,
-        .home = home,
-        .workspace_root = home,
-    });
-    const unrefreshed_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, unrefreshed_out.decision);
-    try std.testing.expect(unrefreshed_out.execution_authority == null);
-    try std.testing.expect(app.user_hooks.?.current == null);
-
-    app.user_hooks.?.refresh();
-    const matched_hook_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, matched_hook_out.decision);
-    try std.testing.expect(matched_hook_out.execution_authority == null);
-
-    app.user_hooks.?.deinit();
-    app.user_hooks = null;
-    app.user_hooks = try hooks_host.Runtime.init(alloc, .{
-        .enabled = false,
-        .home = home,
-        .workspace_root = home,
-    });
+    app_hooks_runtime.Runtime(App).deinit(&app);
+    try app_hooks_runtime.Runtime(App).install(&app, false, home);
     const disabled_hooks_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, null);
     try std.testing.expectEqual(types.ToolPermissionDecision.once, disabled_hooks_out.decision);
 }

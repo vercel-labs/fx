@@ -41,7 +41,7 @@ pub const StepBatchState = struct {
     /// Turn-scoped identical-failure tracker owned by the orchestrator step
     /// loop. Null disables escalation (tests and non-turn callers).
     identical_failure_escalation: ?*runtime_tool_admission.IdenticalFailureEscalationState = null,
-    /// Old runtime hook state kept only for the old module's tests until slice 11 removes it.
+    /// Old runtime hook state kept for the old module's tests.
     stop_reason: ?[]const u8 = null,
     user_hooks: ?*runtime_user_hooks.TurnHooks = null,
     /// The turn's host hook events, which see each executed tool's result; null in tests and outside a turn.

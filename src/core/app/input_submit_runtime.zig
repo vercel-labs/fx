@@ -14,6 +14,7 @@ const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const turn_clock = @import("../output/turn_clock.zig");
+const app_hooks_runtime = @import("app_hooks_runtime.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
@@ -534,21 +535,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 };
                 pending = &agent.submission.pending.?;
             }
-            // A prompt that parked for a setting change's hook check continues once the check has finished. The gate
-            // clears its pending change only in `take`, and the finish applies the result before this runs (RULES H3).
-            if (pending.phase == .awaiting_hook_check) {
-                if (holdsForHookCheck(app)) return;
-                pending.phase = .adopted;
-                pending.wait = null;
-                debug_trace.eventf(
-                    "input",
-                    "pending_prompt_hook_check_released",
-                    .{ .turn_id = pending.draft.turn_id },
-                    "",
-                    .{},
-                );
-                app.shell.render_requests.request(.footer);
-            }
             if (pending.phase != .adopted) return;
 
             if (!pending.credential_admitted) {
@@ -625,20 +611,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
             }
 
-            // A setting change waits for its hooks (RULES H3). The prompt waits with it, and nothing starts. The turn-start hold
-            // stays with the prompt, so no turn begins before the check is applied.
-            if (holdsForHookCheck(app)) {
-                pending.phase = .awaiting_hook_check;
-                debug_trace.eventf(
-                    "input",
-                    "pending_prompt_awaiting_hook_check",
-                    .{ .turn_id = pending.draft.turn_id },
-                    "",
-                    .{},
-                );
-                app.shell.render_requests.request(.footer);
-                return;
-            }
             // Last, right before the turn starts: a changed MCP config loads off this thread, and the prompt waits for
             // it, so its turn has the servers the config names. Past the limit it goes with the servers fx has.
             if (comptime @hasDecl(App, "collectPendingMcpReload")) {
@@ -1400,6 +1372,18 @@ pub fn SubmitRuntime(comptime App: type) type {
             else
                 agents.screenAgentOf(app).pending_images.items.len > 0;
 
+            var prompt_snapshot: ?app_hooks_runtime.PromptSnapshot = if (app_hooks_runtime.Runtime(App).enabled(app))
+                app_hooks_runtime.Runtime(App).capturePrompt(app, agents.screenAgentOf(app), visual_text.text) catch |err| blk: {
+                    debug_trace.logf("hooks", "dropped prompt snapshot reason=capture_failed bytes={d} images={d} err={s}", .{ visual_text.text.len, agents.screenAgentOf(app).pending_images.items.len, @errorName(err) });
+                    break :blk null;
+                }
+            else
+                null;
+            defer if (prompt_snapshot) |snapshot_value| {
+                var snapshot = snapshot_value;
+                snapshot.deinit(app.alloc);
+            };
+
             const admission = if (staged_images) |*images|
                 try enqueuePromptWithStagedImages(
                     app,
@@ -1416,7 +1400,16 @@ pub fn SubmitRuntime(comptime App: type) type {
                     display_skill_tokens,
                 );
             if (try composerKeepsPrompt(app, admission)) return;
-            if (own_turn) app.openSubagentTurnWork(admittedTurnId(agents.screenAgentOf(app), admission));
+            const prompt_turn_id = admittedTurnId(agents.screenAgentOf(app), admission);
+            if (prompt_snapshot) |snapshot| {
+                if (prompt_turn_id) |turn_id| {
+                    app_hooks_runtime.Runtime(App).keepPrompt(app, turn_id, snapshot);
+                } else {
+                    app_hooks_runtime.Runtime(App).discardPrompt(app, snapshot);
+                }
+                prompt_snapshot = null;
+            }
+            if (own_turn) app.openSubagentTurnWork(prompt_turn_id);
             commitStableExtractedImageIds(app, agents.screenAgentOf(app), extracted.images);
             commitRemappedImageIds(app, agents.screenAgentOf(app), visual_text.next_image_id);
             if (visual_text.text.len > 0) {
@@ -1485,13 +1478,6 @@ pub fn SubmitRuntime(comptime App: type) type {
         fn acceptedPromptNeedsImmediateFooter(_: *const App, agent: *const AppAgent) bool {
             if (comptime agents.hasAgentField(App, "stream")) return agent.stream.active;
             return true;
-        }
-
-        /// Whether a setting change waits for its ConfigChange check, so a submitted prompt waits too (RULES H3). An App
-        /// without a hook gate never waits.
-        fn holdsForHookCheck(app: *App) bool {
-            if (comptime !@hasField(App, "hook_gate")) return false;
-            return app.hook_gate.isPending();
         }
 
         fn preflightPrompt(app: *App, agent: *AppAgent) !bool {
@@ -2740,25 +2726,6 @@ test "pending submission phase methods keep hold ownership explicit" {
     try std.testing.expectEqual(@as(usize, 1), pending.draft.skill_display_spans.len);
 }
 
-test "a prompt parked for a hook check keeps its turn-start hold and cannot queue until adopted again" {
-    const alloc = std.testing.allocator;
-    var pending = PendingSubmission.init(try buildPendingPromptDraft(alloc, 42, "wait for the check", &.{}, &.{}));
-    defer pending.deinit(alloc);
-
-    try std.testing.expect(pending.markFrameCommitted());
-    try pending.markAdopted();
-    // The runtime parks an adopted prompt in this phase while a setting change waits for its hooks.
-    pending.phase = .awaiting_hook_check;
-    try std.testing.expect(pending.ownsTurnStartHold());
-    try std.testing.expect(!pending.markQueued());
-    try std.testing.expectError(error.InvalidPendingPhase, pending.markAdopted());
-
-    // Released after the check is applied, it queues like any adopted prompt.
-    pending.phase = .adopted;
-    try std.testing.expect(pending.markQueued());
-    try std.testing.expect(!pending.ownsTurnStartHold());
-}
-
 fn checkPendingDraftConstructionAllocationFailure(alloc: std.mem.Allocator) !void {
     const draft = try buildPendingPromptDraft(
         alloc,
@@ -3104,13 +3071,6 @@ const PendingLifecycleFake = struct {
     /// The agent runs on a configured connection, whose passed check holds only on screen and only while the
     /// credential is its own connection's, as `app_auth_runtime.credentialCheckHolds` says.
     configured: bool = false,
-    hook_gate: struct {
-        pending: bool = false,
-
-        fn isPending(self: *const @This()) bool {
-            return self.pending;
-        }
-    } = .{},
     skill_refresh: enum { pending, current, failed } = .current,
     credential: CredentialReadiness = .current,
     token_pass: enum { pending, current } = .current,
@@ -3920,7 +3880,7 @@ test "a prompt sent with no skill refresh from its writing asks for one of its o
     try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_requests);
 }
 
-test "a waiting prompt's row counts from its Enter through fx's own setup and a hook check, and holds still only while the person signs in" {
+test "a waiting prompt's row counts from its Enter through fx's own setup, and holds still only while the person signs in" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator, .wall_now_ms = 10_000 };
     defer app.deinit();
@@ -3948,15 +3908,7 @@ test "a waiting prompt's row counts from its Enter through fx's own setup and a 
         try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 10_000 } }, app.agent().submission.row());
     }
 
-    // A hook check shows its own line, and its time counts: it is fx's work, not the person's.
     app.skill_refresh = .current;
-    app.hook_gate.pending = true;
-    app.wall_now_ms = 15_000;
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.awaiting_hook_check, app.agent().submission.pending.?.phase);
-    try std.testing.expectEqual(submission_state.PromptRow.own_state, app.agent().submission.row());
-    app.hook_gate.pending = false;
-    app.wall_now_ms = 18_000;
     // The credential no longer holds, so the check runs again and renews the sign-in.
     app.credential_holds = false;
     app.credential = .{ .pending = .refreshing_sign_in };
@@ -4452,31 +4404,6 @@ test "off screen, a waiting prompt checks no credential and is adopted only on i
     defer awaiting_frame.deinit();
     Runtime.collectHiddenPendingSubmissionFacts(&awaiting_frame, (&awaiting_frame).agent());
     try std.testing.expectEqual(PendingPhase.awaiting_frame, awaiting_frame.agent().submission.pending.?.phase);
-}
-
-test "a prompt hidden while it waits for a hook check checks its credential again when shown" {
-    // Another agent's check chose a credential for another provider, or for another configured connection,
-    // while this prompt waited hidden; it must not go out with that credential (RULES S3).
-    const Runtime = SubmitRuntime(PendingLifecycleFake);
-    for ([_]bool{ false, true }) |configured| {
-        var app = try pendingLifecycleFake(std.testing.allocator, 790);
-        defer app.deinit();
-        app.configured = configured;
-        app.hook_gate.pending = true;
-        Runtime.noteCommittedFrame(&app, (&app).agent());
-        Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-        try std.testing.expectEqual(PendingPhase.awaiting_hook_check, app.agent().submission.pending.?.phase);
-        try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
-
-        app.credential_holds = false;
-        Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
-        try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
-
-        app.hook_gate.pending = false;
-        Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-        try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
-        try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
-    }
 }
 
 test "a hidden prompt held for a sign-in clears its stale check, and a cancelled sign-in drops it with the prompts behind it" {

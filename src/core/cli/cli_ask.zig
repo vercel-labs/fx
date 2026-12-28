@@ -15530,7 +15530,7 @@ test "a hang-up inside a permission approval prompt marks hang-up, stops present
             _: permission_request.PermissionRequest,
             _: ?*const diff_mod.FileReview,
             _: ?*anyopaque,
-            _: ?*const fn (?*anyopaque) void,
+            _: ?NotifyAttentionFn,
             _: ?PromptCancel,
         ) anyerror!PermissionApprovalPromptResult {
             return error.TerminalHungUp;
@@ -17251,7 +17251,7 @@ test "ask-safe-labels: promptRealPermissionApproval escapes control and bidi byt
 
     const Responder = struct {
         master: std.posix.fd_t,
-        fn notify(raw: ?*anyopaque) void {
+        fn notify(raw: ?*anyopaque, _: ?[]const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = std.c.write(self.master, "n\n", 2);
         }
@@ -17338,7 +17338,7 @@ test "ask-safe-labels: promptRealPermissionApproval and writeNoticeLine seeded f
 
     const Responder = struct {
         master: std.posix.fd_t,
-        fn notify(raw: ?*anyopaque) void {
+        fn notify(raw: ?*anyopaque, _: ?[]const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = std.c.write(self.master, "n\n", 2);
         }

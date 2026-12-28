@@ -1,5 +1,5 @@
 {
-  "src/core/session/session_commands.zig": 9,
+  "src/core/session/session_commands.zig": 7,
   "src/ui/approval_screen.zig": 2,
   "src/ui/ask_presentation.zig": 4,
   "src/ui/footer/approval_readiness.zig": 1,

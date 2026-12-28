@@ -17,7 +17,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
-const hooks_folder_trust = @import("../hooks_host/folder_trust.zig");
+const host_hooks = @import("../../host/hooks/hooks.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
 
 /// The one step a job runs: list what `/trust yes` turns on, or record it.
@@ -26,8 +26,8 @@ const Step = enum { review, apply };
 /// What a finished job found. The review belongs to the job until the tick takes it.
 const Result = union(enum) {
     none,
-    review: std.mem.Allocator.Error!folder_trust.Review,
-    apply: folder_trust.ApplyError!bool,
+    review: std.mem.Allocator.Error!host_hooks.commands.TrustReview,
+    apply: host_hooks.commands.TrustError!bool,
 };
 
 /// One `/trust` step off the UI thread. It owns copies of what it reads, and, for `apply`, the review it records.
@@ -38,7 +38,7 @@ const Job = struct {
     home: []u8,
     workspace_root: []u8,
     /// For `apply`, the review the person answered yes to.
-    listed: ?folder_trust.Review = null,
+    listed: ?host_hooks.commands.TrustReview = null,
     result: Result = .none,
     /// Set by the job's task when it returns. The UI thread reads `result` only after this is set.
     done: std.atomic.Value(bool) = .init(false),
@@ -59,8 +59,14 @@ const Job = struct {
     fn run(self: *Job) void {
         defer self.done.store(true, .release);
         self.result = switch (self.step) {
-            .review => .{ .review = hooks_folder_trust.review(self.alloc, .{ .home = self.home, .workspace_root = self.workspace_root }) },
-            .apply => .{ .apply = folder_trust.apply(self.alloc, self.home, &self.listed.?) },
+            .review => .{ .review = host_hooks.commands.reviewTrust(self.alloc, self.home, self.workspace_root) },
+            .apply => .{ .apply = blk: {
+                const listed = self.listed.?;
+                break :blk if (host_hooks.commands.approveListed(self.alloc, self.home, self.workspace_root, listed.reviewed)) |changed|
+                    changed or listed.trust_folder
+                else |err|
+                    err;
+            } },
         };
     }
 
@@ -84,7 +90,7 @@ const Job = struct {
 /// What the last `/trust` listed, kept for `/trust yes`, and the step that runs now. The App owns it; free it with
 /// deinit.
 pub const State = struct {
-    pending: ?folder_trust.Review = null,
+    pending: ?host_hooks.commands.TrustReview = null,
     /// The running or finished step, or null. Only the UI thread sets it.
     job: ?*Job = null,
 
@@ -116,7 +122,7 @@ pub const State = struct {
     }
 
     /// Takes the pending review out of the state. The caller frees it.
-    fn take(self: *State) ?folder_trust.Review {
+    fn take(self: *State) ?host_hooks.commands.TrustReview {
         const listed = self.pending orelse return null;
         self.pending = null;
         return listed;
@@ -124,7 +130,7 @@ pub const State = struct {
 
     /// Starts `step` as an `std.Io` task that allocates with `alloc`, which must be thread-safe. For `apply`, the job
     /// takes `listed`; on a failure the caller still owns it.
-    fn start(self: *State, alloc: std.mem.Allocator, home: []const u8, workspace_root: []const u8, step: Step, listed: ?folder_trust.Review) !void {
+    fn start(self: *State, alloc: std.mem.Allocator, home: []const u8, workspace_root: []const u8, step: Step, listed: ?host_hooks.commands.TrustReview) !void {
         if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
         const job = try Job.create(alloc, home, workspace_root, step);
         // Set before the task starts, since the task reads it.
@@ -223,15 +229,14 @@ pub fn collect(app: anytype, state: *State) !bool {
 }
 
 /// The end of a review: a refusal, the list for `/trust yes`, or, with nothing waiting, the .mcp.json servers.
-fn showReview(app: anytype, state: *State, listed_value: folder_trust.Review) !void {
+fn showReview(app: anytype, state: *State, listed_value: host_hooks.commands.TrustReview) !void {
     var listed = listed_value;
     var kept = false;
     defer if (!kept) listed.deinit();
-    if (listed.refusal != null) return app_mcp_runtime.writeTrustRefusal(app, .special_folder);
-    if (listed.trust_refused) {
-        return notice(app, .warning, "fx can't read its trust file, so /trust changes nothing. Run fx hook list to see why.");
-    }
-    if (!listed.isEmpty()) {
+    if (listed.folder_refused) return app_mcp_runtime.writeTrustRefusal(app, .special_folder);
+    if (listed.fatal) |fatal| return notice(app, .warning, fatal.message);
+    for (listed.problems) |problem| try notice(app, .warning, problem.message);
+    if (!listed.isEmpty() or listed.trust_failed != null) {
         try writeListing(app, &listed, app_mcp_runtime.hasProjectServers(app));
         state.pending = listed;
         kept = true;
@@ -242,11 +247,11 @@ fn showReview(app: anytype, state: *State, listed_value: folder_trust.Review) !v
 }
 
 /// Shows what `/trust yes` turns on, one line to a notice, as `/hook` shows its results.
-fn writeListing(app: anytype, listed: *const folder_trust.Review, has_servers: bool) !void {
+fn writeListing(app: anytype, listed: *const host_hooks.commands.TrustReview, has_servers: bool) !void {
     var text: std.Io.Writer.Allocating = .init(app.alloc);
     defer text.deinit();
     try text.writer.print("/trust turns on these hooks in {f}:\n", .{text_utils.terminalSafe(app.workspace_root)});
-    try folder_trust.writeListing(&text.writer, listed.files);
+    try writeListingRows(&text.writer, listed.rows);
     if (has_servers) try text.writer.writeAll("It also trusts the servers in .mcp.json.\n");
     try text.writer.writeAll(listed_last_line ++ "\n");
     var lines = std.mem.splitScalar(u8, text.written(), '\n');
@@ -257,13 +262,15 @@ fn writeListing(app: anytype, listed: *const folder_trust.Review, has_servers: b
 }
 
 /// The end of `/trust yes`: why nothing was recorded, or the .mcp.json servers and the confirmation.
-fn showApply(app: anytype, applied: folder_trust.ApplyError!bool) !void {
+fn showApply(app: anytype, applied: host_hooks.commands.TrustError!bool) !void {
     _ = applied catch |err| {
         const body = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TrustRefused => "fx can't read its trust file, so /trust changes nothing. Run fx hook list to see why.",
             error.TrustFileBusy => "Another fx is saving the trust file. Run /trust again.",
             error.HooksChanged => changed_line,
+            error.FolderRefused, error.ProjectHookNeedsFolderTrust => "fx doesn't trust this folder as a whole.",
+            error.TrustListFull => "fx's trust file lists too many hooks. Run fx hook list to see why.",
             error.TrustFileNotSaved => {
                 const message = try fmt_rt.allocPrint(
                     app.alloc,
@@ -278,6 +285,26 @@ fn showApply(app: anytype, applied: folder_trust.ApplyError!bool) !void {
     };
     if (app_mcp_runtime.hasProjectServers(app)) try app_mcp_runtime.trustProjectServers(app);
     try notice(app, .neutral, trusted_line);
+}
+
+fn writeListingRows(writer: *std.Io.Writer, rows: []const host_hooks.commands.Row) !void {
+    var previous: ?[]const u8 = null;
+    for (rows) |row| {
+        if (previous == null or !std.mem.eql(u8, previous.?, row.file)) {
+            try writer.print("  {f}\n", .{text_utils.terminalSafe(row.file)});
+            previous = row.file;
+        }
+        try writer.print("    {f}  {s}", .{ text_utils.terminalSafe(row.hook.id), row.hook.event.fileName() });
+        if (row.hook.tool) |tools| {
+            for (tools, 0..) |tool, index| {
+                try writer.writeAll(if (index == 0) " " else ",");
+                try writer.print("{f}", .{text_utils.terminalSafe(tool)});
+            }
+        }
+        try writer.print(": {f}", .{text_utils.terminalSafe(row.hook.command)});
+        for (row.hook.args) |arg| try writer.print(" {f}", .{text_utils.terminalSafe(arg)});
+        try writer.writeByte('\n');
+    }
 }
 
 fn notice(app: anytype, tone: types.NoticeTone, body: []const u8) !void {
@@ -376,8 +403,12 @@ const TestFolder = struct {
     fn writeHooks(self: *TestFolder, command: []const u8) !void {
         var text: std.Io.Writer.Allocating = .init(testing.allocator);
         defer text.deinit();
-        try fmt_rt.print(&text.writer, "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"shell\",\"hooks\":[{{\"type\":\"command\",\"id\":\"guard\",\"command\":\"{s}\"}}]}}]}}}}", .{command});
+        try fmt_rt.print(&text.writer, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{command});
         try self.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.fx/hooks.json", .data = text.written() });
+    }
+
+    fn writeHooksText(self: *TestFolder, text: []const u8) !void {
+        try self.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.fx/hooks.json", .data = text });
     }
 
     fn trustFileExists(self: *const TestFolder) bool {
@@ -598,4 +629,58 @@ test "exit awaits a running /trust step and frees it" {
     // deinit joins the task, then frees the job and the review it found.
     state.deinit();
     try testing.expect(!state.running());
+}
+
+test "/trust lists a single-hook problem with the list and trusts the valid hook beside it" {
+    const alloc = testing.allocator;
+    var folder = try TestFolder.init(alloc);
+    defer folder.deinit(alloc);
+    io_mod.setEnvironMap(&folder.env);
+    defer io_mod.resetEnvironForTest();
+    try folder.writeHooksText(
+        "{\"hooks\":{\"Stop\":[{\"id\":\"ok\",\"command\":\"/bin/true\"}],\"PreToolUse\":[{\"id\":\"bad\",\"tool\":\"shell\",\"command\":\"/bin/true\",\"foo\":1}]}}",
+    );
+    var app: TestApp = .{ .alloc = alloc, .workspace_root = folder.workspace };
+    defer app.deinit();
+    var state: State = .{};
+    defer state.deinit();
+
+    try trustStep(&app, &state, "", true);
+    const all = try std.mem.join(alloc, "\n", app.notices.items);
+    defer alloc.free(all);
+    try testing.expect(std.mem.find(u8, all, "ok  Stop: /bin/true") != null);
+    try testing.expect(std.mem.find(u8, all, "unknown key \"foo\"") != null);
+    try testing.expect(std.mem.find(u8, all, listed_last_line) != null);
+
+    app.clear();
+    try trustStep(&app, &state, "yes", true);
+    try testing.expectEqualStrings(trusted_line, app.last());
+    const trust_file = try folder_trust.path(alloc, folder.home);
+    defer alloc.free(trust_file);
+    const bytes = try folder.tmp.dir.readFileAlloc(io_mod.getIo(), trust_file, alloc, .limited(1 << 20));
+    defer alloc.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, "\"ok\"") != null);
+    try testing.expect(std.mem.find(u8, bytes, "\"bad\"") == null);
+}
+
+test "/trust escapes every hook text in the listing" {
+    const alloc = testing.allocator;
+    var folder = try TestFolder.init(alloc);
+    defer folder.deinit(alloc);
+    io_mod.setEnvironMap(&folder.env);
+    defer io_mod.resetEnvironForTest();
+    try folder.writeHooksText(
+        "{\"hooks\":{\"Stop\":[{\"id\":\"esc\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"echo \\u001b[31mred\"]}]}}",
+    );
+    var app: TestApp = .{ .alloc = alloc, .workspace_root = folder.workspace };
+    defer app.deinit();
+    var state: State = .{};
+    defer state.deinit();
+
+    try trustStep(&app, &state, "", true);
+    const all = try std.mem.join(alloc, "\n", app.notices.items);
+    defer alloc.free(all);
+    try testing.expect(std.mem.find(u8, all, "esc  Stop: /bin/sh -c echo") != null);
+    try testing.expect(std.mem.find(u8, all, "\x1b") == null);
+    try testing.expect(std.mem.find(u8, all, "x1b[31mred") != null);
 }

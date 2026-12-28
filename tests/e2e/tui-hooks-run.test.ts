@@ -978,4 +978,61 @@ describe("[dev-experiment:hooks] the terminal", () => {
     },
     TEST_TIMEOUT,
   );
+  test.skipIf(!tmuxAvailable())(
+    "[G04] a broken Notification hook in the second chat shows its notice in that chat while the first is on screen",
+    async () => {
+      const world = makeWorld();
+      writeHook(world, "own", "Notification", [{ id: "notify", command: world.script("notify", "sleep 3; echo BROKEN_NOTIFY >&2; exit 1") }]);
+      await world.trust();
+      const { session } = await startTui(world, [
+        fakeGatewayToolCall("question_1", "ask_user_question", QUESTION_INPUT),
+        fakeGatewayFinalText("SECOND_CHAT_DONE"),
+      ]);
+      await session.sendText("/launch");
+      await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Ask a question in chat two.");
+      await session.waitForText(QUESTION_PROMPT, TIMEOUT);
+      await waitForHookStarted(world, "notify");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes(QUESTION_PROMPT), TIMEOUT);
+      await session.sendKeys("C-x");
+      await session.waitForText("enter switch", TIMEOUT);
+      await session.sendKeys("Up");
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => !pane.includes("enter switch") && pane.includes("fx 1/2"), TIMEOUT);
+      await waitHookEnd(world, "notify");
+      expect(await session.captureFullScrollback()).not.toContain("could not run");
+      await session.sendKeys("C-x");
+      await session.waitForText("enter switch", TIMEOUT);
+      await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => !pane.includes("enter switch") && pane.includes("fx 2/2"), TIMEOUT);
+      await session.waitForText("could not run", TIMEOUT);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "[G04] a broken Notification hook in an unsaved chat shows its notice in that chat",
+    async () => {
+      const world = makeWorld();
+      writeFileSync(join(world.home, ".fx", "sessions"), "not a folder");
+      writeHook(world, "own", "Notification", [{ id: "notify", command: world.script("notify", "echo BROKEN_UNSAVED >&2; exit 1") }]);
+      await world.trust();
+      const { session } = await startTui(world, [
+        fakeGatewayToolCall("question_1", "ask_user_question", QUESTION_INPUT),
+        fakeGatewayFinalText("UNSAVED_DONE"),
+      ]);
+      await session.sendText("Ask a question in an unsaved chat.");
+      await session.waitForText(QUESTION_PROMPT, TIMEOUT);
+      await session.waitForText("could not run", TIMEOUT);
+      const run = expectHookRan(world, "notify", 1)[0]!;
+      expect(JSON.parse(run.stdin).session_id).toBe("unsaved");
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("UNSAVED_DONE", TIMEOUT);
+    },
+    TEST_TIMEOUT,
+  );
+
 });
