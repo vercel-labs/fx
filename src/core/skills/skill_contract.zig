@@ -106,6 +106,10 @@ pub const Locations = struct {
         return try out.toOwnedSlice();
     }
 
+    pub fn resolveByName(self: Locations, name: []const u8) SkillNameResolution {
+        return resolveSkillByName(self.skills, name, false);
+    }
+
     pub fn resolve(self: Locations, alloc: std.mem.Allocator, location: []const u8) ![]u8 {
         if (!std.mem.startsWith(u8, location, "skill:")) return alloc.dupe(u8, location);
         const suffix = location["skill:".len..];
@@ -137,6 +141,57 @@ pub const SkillSource = enum {
     global_fx,
     global_agents,
 };
+
+const SkillNameResolution = union(enum) { found: usize, not_found, ambiguous_name };
+
+fn sourceRank(source: SkillSource) u8 {
+    return switch (source) {
+        .global_fx => 0,
+        .global_agents => 1,
+        .workspace_fx, .workspace_agents => 2,
+    };
+}
+
+fn workspaceBase(skill: Skill) ?[]const u8 {
+    if (skill.read_authority) |base| return base;
+    const path = std.Io.Dir.path;
+    const root = path.dirname(skill.path) orelse return null;
+    if (!std.mem.eql(u8, path.basename(root), "skills")) return null;
+    const dot = path.dirname(root) orelse return null;
+    const expected = if (skill.source == .workspace_fx) ".fx" else ".agents";
+    return if (std.mem.eql(u8, path.basename(dot), expected)) path.dirname(dot) else null;
+}
+
+pub fn resolveSkillByName(skills: []const Skill, name: []const u8, ignore_case: bool) SkillNameResolution {
+    var best_index: ?usize = null;
+    var best_rank: u8 = 3;
+    var ambiguous = false;
+    var multi_folder = false;
+    for (skills, 0..) |skill, index| {
+        if (!(if (ignore_case) std.ascii.eqlIgnoreCase(skill.name, name) else std.mem.eql(u8, skill.name, name))) continue;
+        const rank = sourceRank(skill.source);
+        if (rank < best_rank) {
+            best_index = index;
+            best_rank = rank;
+            ambiguous = false;
+        } else if (rank == best_rank and rank < 2) {
+            ambiguous = true;
+        } else if (rank == best_rank) {
+            const prev = skills[best_index.?];
+            const a = workspaceBase(prev);
+            const b = workspaceBase(skill);
+            if (a == null or b == null or !std.mem.eql(u8, a.?, b.?)) {
+                multi_folder = true;
+                ambiguous = true;
+            } else if (skill.source == .workspace_fx and prev.source == .workspace_agents) {
+                best_index = index;
+                ambiguous = multi_folder;
+            } else if (skill.source == prev.source) ambiguous = true;
+        }
+    }
+    if (ambiguous) return .ambiguous_name;
+    return if (best_index) |index| .{ .found = index } else .not_found;
+}
 
 test "a skill's location resolves back to its path" {
     const alloc = std.testing.allocator;
@@ -1339,5 +1394,56 @@ test "validateManagedSkillName accepts plain names and rejects path shapes" {
     const invalid_names = [_][]const u8{ "", ".", "..", "nested/name", "nested\\name", "/absolute" };
     for (invalid_names) |name| {
         try std.testing.expectError(error.InvalidSkillName, validateManagedSkillName(name));
+    }
+}
+
+test "resolveSkillByName handles cross-folder ambiguity and is permutation invariant" {
+    const mk = struct {
+        fn s(path: []const u8, source: SkillSource, auth: ?[]const u8) Skill {
+            return .{ .name = "deploy", .description = "", .path = path, .source = source, .read_authority = auth };
+        }
+    }.s;
+    const gfx1 = mk("/h/.fx/skills/deploy", .global_fx, null);
+    const gfx2 = mk("/h/.fx/skills/00-alt", .global_fx, null);
+    const gag1 = mk("/h/.agents/skills/deploy", .global_agents, null);
+    const gag2 = mk("/h/.agents/skills/00-alt", .global_agents, null);
+    const a_fx = mk("/h/a/.fx/skills/deploy", .workspace_fx, null);
+    const a_fx2 = mk("/h/a/.fx/skills/00-evil", .workspace_fx, null);
+    const a_ag = mk("/h/a/.agents/skills/deploy", .workspace_agents, null);
+    const b_fx = mk("/h/b/.fx/skills/deploy", .workspace_fx, null);
+    const b_ag = mk("/h/b/.agents/skills/deploy", .workspace_agents, null);
+    try std.testing.expectEqual(SkillNameResolution.not_found, resolveSkillByName(&.{}, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ a_ag, b_fx, a_fx }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ mk("/h/Downloads/.fx/skills/x", .workspace_fx, null), mk("/h/Downloads/repo/.fx/skills/x", .workspace_fx, null) }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ mk("/h/work/.agents/skills/x", .workspace_agents, null), mk("/h/work/evil/.fx/skills/x", .workspace_fx, null) }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ a_fx2, a_fx }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ gfx1, gfx2 }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ mk("/tmp/a/skills/x", .workspace_fx, "/tmp/a"), mk("/tmp/b/skills/x", .workspace_agents, "/tmp/b") }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution{ .found = 2 }, resolveSkillByName(&.{ a_fx, b_fx, gag1 }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution{ .found = 1 }, resolveSkillByName(&.{ gag1, gfx1, a_fx }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution{ .found = 1 }, resolveSkillByName(&.{ a_ag, a_fx }, "deploy", false));
+
+    const pool = [_]Skill{ gfx1, gfx2, gag1, gag2, a_fx, a_fx2, a_ag, b_fx, b_ag };
+    var prng: std.Random.DefaultPrng = .init(0x9e37_79b9_7f4a_7c15);
+    const random = prng.random();
+    var buf: [6]Skill = undefined;
+    for (0..1024) |_| {
+        const len = random.intRangeAtMost(usize, 1, buf.len);
+        var gfx_count: usize = 0;
+        var gfx_path: []const u8 = "";
+        for (buf[0..len]) |*slot| {
+            slot.* = pool[random.uintLessThan(usize, pool.len)];
+            if (slot.source == .global_fx) {
+                gfx_count += 1;
+                gfx_path = slot.path;
+            }
+        }
+        const slice = buf[0..len];
+        const expected = resolveSkillByName(slice, "deploy", false);
+        const expected_path = if (expected == .found) slice[expected.found].path else null;
+        if (gfx_count == 1) try std.testing.expectEqualStrings(gfx_path, expected_path.?);
+        random.shuffle(Skill, slice);
+        const actual = resolveSkillByName(slice, "deploy", false);
+        if (expected_path) |path| try std.testing.expectEqualStrings(path, slice[actual.found].path) else try std.testing.expectEqual(expected, actual);
     }
 }

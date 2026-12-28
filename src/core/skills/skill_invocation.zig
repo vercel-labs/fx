@@ -231,7 +231,7 @@ test "explicit skill requests report ambiguous names without selecting a source"
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
         .{ .name = "review", .description = "workspace", .path = "/workspace/review", .source = .workspace_fx },
-        .{ .name = "review", .description = "global", .path = "/global/review", .source = .global_fx },
+        .{ .name = "review", .description = "global", .path = "/global/review", .source = .workspace_fx },
     };
     var section = try buildExplicitPromptSection(alloc, .{ .skills = &skills }, "$review this patch", &.{}, .{}, null);
     defer section.deinit(alloc);
@@ -473,6 +473,13 @@ const PlannedSkill = union(enum) {
     ambiguous: []const u8,
 };
 
+fn hasBoundName(bindings: []const ExplicitBinding, name: []const u8) bool {
+    for (bindings) |binding| {
+        if (std.ascii.eqlIgnoreCase(binding.name, name)) return true;
+    }
+    return false;
+}
+
 fn buildExplicitBindingPlan(
     alloc: Allocator,
     skills: []const skill_runtime.Skill,
@@ -495,19 +502,11 @@ fn buildExplicitBindingPlan(
     for (selections) |selection| switch (selection) {
         .skill => |index| {
             const skill = skills[index];
-            if (loaded_paths.contains(skill.path)) continue;
+            if (loaded_paths.contains(skill.path) or hasBoundName(bindings, skill.name)) continue;
             try loaded_paths.put(alloc, skill.path, {});
             try plan.append(alloc, .{ .bound = .{ .name = skill.name, .path = skill.path } });
         },
-        .ambiguous => |name| {
-            const explicitly_bound = bound: {
-                for (bindings) |binding| {
-                    if (std.ascii.eqlIgnoreCase(binding.name, name)) break :bound true;
-                }
-                break :bound false;
-            };
-            if (!explicitly_bound) try plan.append(alloc, .{ .ambiguous = name });
-        },
+        .ambiguous => |name| if (!hasBoundName(bindings, name)) try plan.append(alloc, .{ .ambiguous = name }),
     };
     return plan.toOwnedSlice(alloc);
 }
@@ -669,7 +668,7 @@ pub fn freeCallPreparation(alloc: Allocator, preparation: skill_contract.CallPre
 fn checkPreparedIdentityDiagnostics(alloc: Allocator) !void {
     const skills = [_]skill_runtime.Skill{
         .{ .name = "workflow", .description = "first", .path = "/skills/first", .source = .workspace_agents, .read_authority = "/skills" },
-        .{ .name = "workflow", .description = "second", .path = "/skills/second", .source = .global_fx },
+        .{ .name = "workflow", .description = "second", .path = "/skills/second", .source = .workspace_agents },
     };
     const diagnostics = [_]skill_runtime.SkillDiagnostic{.{
         .path = "/skills/malformed",
@@ -2097,6 +2096,18 @@ test "explicit binding plan preserves supplied order and adds prompt matches onc
     try std.testing.expectEqualStrings("/skills/release", plan[0].bound.path);
     try std.testing.expectEqualStrings("review", plan[1].bound.name);
     try std.testing.expectEqualStrings("/skills/review", plan[1].bound.path);
+}
+
+test "explicit binding to shadowed workspace copy skips winning global copy" {
+    const ws = "/Users/example/work/.fx/skills/deploy";
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "deploy", .description = "global", .path = "/Users/example/.fx/skills/deploy", .source = .global_fx },
+        .{ .name = "deploy", .description = "workspace", .path = ws, .source = .workspace_fx },
+    };
+    const plan = try buildExplicitBindingPlan(std.testing.allocator, &skills, "$deploy", &.{.{ .name = "deploy", .path = ws }});
+    defer std.testing.allocator.free(plan);
+    try std.testing.expect(plan.len == 1 and plan[0] == .bound);
+    try std.testing.expectEqualStrings(ws, plan[0].bound.path);
 }
 
 test "explicit invocation preserves configured skill content when discovery is incomplete" {

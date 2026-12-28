@@ -9168,7 +9168,8 @@ test "toolbox open loads the exact advertised duplicate and rejects ambiguous or
     defer tmp.cleanup();
 
     try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.agents/skills/workflow/assets");
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills/workflow/assets");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.agents/skills/workflow-b/assets");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
     try tmp.dir.createDirPath(io_mod.getIo(), "home/outside/workflow/assets");
     {
         var file = try tmp.dir.createFile(io_mod.getIo(), "home/workspace/.agents/skills/workflow/SKILL.md", .{});
@@ -9181,12 +9182,12 @@ test "toolbox open loads the exact advertised duplicate and rejects ambiguous or
         try file.writeStreamingAll(io_mod.getIo(), "WORKSPACE COMPANION A\n");
     }
     {
-        var file = try tmp.dir.createFile(io_mod.getIo(), "home/.fx/skills/workflow/SKILL.md", .{});
+        var file = try tmp.dir.createFile(io_mod.getIo(), "home/workspace/.agents/skills/workflow-b/SKILL.md", .{});
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), "---\nname: workflow\ndescription: managed workflow\n---\n\nMANAGED BODY B\n");
     }
     {
-        var file = try tmp.dir.createFile(io_mod.getIo(), "home/.fx/skills/workflow/assets/b-only.txt", .{});
+        var file = try tmp.dir.createFile(io_mod.getIo(), "home/workspace/.agents/skills/workflow-b/assets/b-only.txt", .{});
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), "MANAGED COMPANION B\n");
     }
@@ -9207,7 +9208,7 @@ test "toolbox open loads the exact advertised duplicate and rejects ambiguous or
     defer alloc.free(skills_dir);
     const workspace_skill = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace/.agents/skills/workflow");
     defer alloc.free(workspace_skill);
-    const managed_skill = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills/workflow");
+    const managed_skill = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace/.agents/skills/workflow-b");
     defer alloc.free(managed_skill);
     const outside_skill = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/outside/workflow");
     defer alloc.free(outside_skill);
@@ -9276,9 +9277,9 @@ test "toolbox open by name rediscovers a duplicate added after the first read" {
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, first.status);
     try expectContains(first.model_output, "MANAGED BODY A");
 
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.agents/skills/workflow");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills/workflow-b");
     {
-        var file = try tmp.dir.createFile(io_mod.getIo(), "home/workspace/.agents/skills/workflow/SKILL.md", .{});
+        var file = try tmp.dir.createFile(io_mod.getIo(), "home/.fx/skills/workflow-b/SKILL.md", .{});
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), "---\nname: workflow\ndescription: workspace workflow\n---\n\nWORKSPACE BODY B\n");
     }
@@ -9341,6 +9342,24 @@ test "rules for the tools toolbox replaced decide its opens and searches" {
             .toolbox_lookup = case.lookup,
         }, .ask, &.{})).decision;
         try std.testing.expectEqual(case.denied, decision == .deny or decision == .policy_denied);
+    }
+}
+
+test "skill deny and ask rules apply to bare-name user open and full-location workspace open" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const skills = [_]skill_contract.Skill{ .{ .name = "deploy", .description = "", .path = "/Users/example/.fx/skills/deploy", .source = .global_fx }, .{ .name = "deploy", .description = "", .path = "/Users/example/work/.fx/skills/deploy", .source = .workspace_fx } };
+    const locs: skill_contract.Locations = .{ .namespace = 1, .roots = &.{ "/Users/example/.fx/skills", "/Users/example/work/.fx/skills" }, .skills = &skills };
+    for ([_]types.PermissionAction{ .deny, .ask }) |action| {
+        var rules = [_]types.PermissionRule{.{ .permission = @constCast("skill"), .pattern = @constCast("deploy"), .action = action }};
+        var rt = TestRuntime{ .interactive = false, .permission_rules = .{ .rules = &rules } };
+        defer rt.deinit(std.testing.allocator);
+        for ([_][]const u8{ "{\"open\":\"deploy\"}", "{\"open\":\"/Users/example/work/.fx/skills/deploy\"}" }) |args| {
+            const lookup = try toolbox.lookupOf(arena, .{ .id = "1", .name = "toolbox", .arguments_json = args }, &locs, &.{}, test_tool_registry);
+            const decision = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = args, .toolbox_lookup = lookup }, .auto, &.{})).decision;
+            try std.testing.expectEqual(if (action == .deny) ToolPermissionDecision.policy_denied else ToolPermissionDecision.permission_required, decision);
+        }
     }
 }
 

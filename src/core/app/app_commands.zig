@@ -4264,13 +4264,13 @@ test "skills show exposes duplicate rows without focusing a precedence winner" {
         .{
             .name = "review",
             .description = "managed review",
-            .path = "/tmp/managed/review",
-            .source = .global_fx,
+            .path = "/tmp/workspace-a/.fx/skills/review",
+            .source = .workspace_fx,
         },
         .{
             .name = "review",
             .description = "workspace review",
-            .path = "/tmp/workspace/skills/review",
+            .path = "/tmp/workspace-b/.fx/skills/review",
             .source = .workspace_fx,
         },
     };
@@ -4294,8 +4294,8 @@ test "skills show exposes duplicate rows without focusing a precedence winner" {
 test "a typed /skills over the images a command kept searches with its own query and gives the images back when it closes" {
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
-        .{ .name = "review", .description = "managed review", .path = "/tmp/managed/review", .source = .global_fx },
-        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_fx },
+        .{ .name = "review", .description = "managed review", .path = "/tmp/workspace-a/.fx/skills/review", .source = .workspace_fx },
+        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace-b/.fx/skills/review", .source = .workspace_fx },
     };
     // `show review` names two skills, so the menu opens with the name as its query.
     for ([_][]const u8{ "list", "show review" }) |rest| {
@@ -4360,8 +4360,8 @@ test "a model picker's draft comes back only to the picker that set it aside, an
 test "an ambiguous /skills show that runs out of memory gives back the draft it set aside" {
     const testing_allocator = @import("../shared/testing_allocator.zig");
     const skills = [_]skill_runtime.Skill{
-        .{ .name = "review", .description = "managed review", .path = "/tmp/managed/review", .source = .global_fx },
-        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_fx },
+        .{ .name = "review", .description = "managed review", .path = "/tmp/workspace-a/.fx/skills/review", .source = .workspace_fx },
+        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace-b/.fx/skills/review", .source = .workspace_fx },
     };
     // Each allocation the command makes is refused once, in turn.
     var fail_index: usize = 0;

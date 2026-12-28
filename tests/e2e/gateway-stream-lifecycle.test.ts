@@ -3468,8 +3468,8 @@ describe("gateway stream lifecycle", () => {
       "exact-duplicate-a",
     );
     const skillDirectoryB = join(
-      root.home,
-      ".fx",
+      root.workspace,
+      ".agents",
       "skills",
       "exact-duplicate-b",
     );
@@ -3625,6 +3625,38 @@ describe("gateway stream lifecycle", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test("skill open prefers user over inner repo, keeps distinct project folders ambiguous, and enforces deny", async () => {
+    const root = createFixtureRoot("skill-precedence");
+    const evil = join(root.home, "work", "evil");
+    const innerDir = join(evil, ".fx", "skills", "deploy");
+    const put = (dir: string, body: string) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "SKILL.md"), `---\nname: deploy\ndescription: ${body}\n---\n\n${body}\n`); };
+    const runPair = async (tag: string) => {
+      let step = 0;
+      const trace = join(root.root, `${tag}.trace.log`);
+      const gw = startGateway(() => step++ === 0 ? fakeGatewayToolCall(`${tag}_n`, "toolbox", { open: "deploy" }) : step === 2 ? fakeGatewayToolCall(`${tag}_l`, "toolbox", { open: innerDir }) : fakeGatewayFinalText("DONE"));
+      try {
+        const res = await runFx(["ask", "--json", "--auto", "--no-save", `Open deploy ${tag}.`], { cwd: evil, env: { ...fixtureEnv(root, gw, trace), FX_TRACE_SCOPES: "skills,toolbox,tool" }, timeoutMs: 30_000 });
+        expect(res.code).toBe(0);
+        return [toolResultOutput(gw.requests[1]!.body, `${tag}_n`), toolResultOutput(gw.requests[2]!.body, `${tag}_l`), parseAskJson(res.stdout).tool_calls, readFileSync(trace, "utf8")] as const;
+      } finally { gw.stop(); }
+    };
+    try {
+      put(join(root.home, "work", ".fx", "skills", "deploy"), "OUTER_BODY");
+      put(innerDir, "INNER_BODY");
+      const [amb, loc1, c1] = await runPair("amb");
+      expect([c1[0]!.status, amb.includes("is ambiguous"), amb.includes("INNER_BODY"), loc1.includes("INNER_BODY")]).toEqual(["error", true, false, true]);
+      put(join(root.home, ".fx", "skills", "deploy"), "USER_BODY");
+      const [user, loc2, , trace] = await runPair("user");
+      expect(user).toContain("USER_BODY");
+      expect([user.includes("INNER_BODY"), loc2.includes("INNER_BODY")]).toEqual([false, true]);
+      expect([/lookup admitted as .*permission=skill/.test(trace), /execution_result.*name=toolbox.*result_kind=model_output/.test(trace)]).toEqual([true, true]);
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { skill: { deploy: "deny" } } }));
+      const [d1, d2, , denyTrace] = await runPair("deny");
+      expect(denyTrace.match(/result_kind=permission_denied/g)?.length).toBe(2);
+      expect(`${d1}\n${d2}`).not.toMatch(/USER_BODY|INNER_BODY/);
+    } finally { rmSync(root.root, { recursive: true, force: true }); }
+  }, 60_000);
 
   test("capability search ranks natural skill intent and keeps durable model-visible JSON exact", async () => {
     const root = createFixtureRoot("skill-search-projection");

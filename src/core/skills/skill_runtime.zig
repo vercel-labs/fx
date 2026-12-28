@@ -550,15 +550,6 @@ fn appendConfiguredSkillRoots(
     skills_dir: []const u8,
     root_policy: skill_contract.RootPolicy,
 ) !void {
-    if (workspace_root) |root| {
-        try appendWorkspaceRoots(
-            alloc,
-            roots,
-            root,
-            home,
-            root_policy.workspace_roots,
-        );
-    }
     if (root_policy.managed_root_source) |source| {
         const root_authority = if (home) |home_root|
             if (pathing.pathInside(home_root, skills_dir)) home_root else null
@@ -571,6 +562,7 @@ fn appendConfiguredSkillRoots(
             try appendSpecRoot(alloc, roots, home_root, spec);
         }
     }
+    if (workspace_root) |root| try appendWorkspaceRoots(alloc, roots, root, home, root_policy.workspace_roots);
 }
 
 fn collectRootFingerprints(
@@ -1323,13 +1315,11 @@ pub fn resolveSkill(skills: []const Skill, name: []const u8, location: ?[]const 
         return .not_found;
     }
 
-    var found_index: ?usize = null;
-    for (skills, 0..) |skill, index| {
-        if (!std.mem.eql(u8, skill.name, name)) continue;
-        if (found_index != null) return .ambiguous_name;
-        found_index = index;
-    }
-    return if (found_index) |index| .{ .found = &skills[index] } else .not_found;
+    return switch (skill_contract.resolveSkillByName(skills, name, false)) {
+        .found => |index| .{ .found = &skills[index] },
+        .not_found => .not_found,
+        .ambiguous_name => .ambiguous_name,
+    };
 }
 
 pub fn isManagedInstallSkill(skill: Skill) bool {
@@ -3065,13 +3055,10 @@ pub const Runtime = struct {
     }
 
     pub fn openMenuFocusedByName(self: *Runtime, name: []const u8, text: []const u8) bool {
-        var matched_index: ?usize = null;
-        for (self.items, 0..) |skill, actual_index| {
-            if (!std.mem.eql(u8, skill.name, name)) continue;
-            if (matched_index != null) return false;
-            matched_index = actual_index;
-        }
-        const actual_index = matched_index orelse return false;
+        const actual_index = switch (skill_contract.resolveSkillByName(self.items, name, false)) {
+            .found => |index| index,
+            .not_found, .ambiguous_name => return false,
+        };
         const skill = self.items[actual_index];
         const filter = skillMenuFilterForSource(skill.source);
         self.menu.beginOpenFocused(filter, 0);
@@ -3283,18 +3270,15 @@ pub fn collectExplicitSkillSelections(alloc: Allocator, prompt: []const u8, skil
     }
     var natural = try parseNaturalLanguageSkillReference(alloc, prompt[0..natural_end]);
     defer if (natural) |*reference| reference.deinit(alloc);
-    for (skills, 0..) |skill, index| {
+    for (skills) |skill| {
         const matches = matchesSigilSkillAt(trimmed, 0, skill.name, '/') or
             if (natural) |reference| reference.matchesSkillName(skill.name) else false;
         if (!matches) continue;
-        var duplicates: usize = 0;
-        for (skills) |other| {
-            if (asciiEqlIgnoreCase(skill.name, other.name)) duplicates += 1;
-        }
-        try appendExplicitSelection(alloc, &selections, if (duplicates == 1)
-            .{ .skill = index }
-        else
-            .{ .ambiguous = skill.name });
+        try appendExplicitSelection(alloc, &selections, switch (skill_contract.resolveSkillByName(skills, skill.name, true)) {
+            .found => |winner| .{ .skill = winner },
+            .ambiguous_name => .{ .ambiguous = skill.name },
+            .not_found => continue,
+        });
     }
 
     var quote: ?u8 = null;
@@ -3352,25 +3336,18 @@ pub fn collectExplicitSkillSelections(alloc: Allocator, prompt: []const u8, skil
             continue;
         }
         if (byte != '$' or explicitReferenceNegated(prompt[0..index])) continue;
-        var found: ?usize = null;
-        var longest: usize = 0;
-        var ambiguous = false;
-        for (skills, 0..) |skill, skill_index| {
-            if (!matchesSigilSkillAt(prompt, index, skill.name, '$') or skill.name.len < longest) continue;
-            if (skill.name.len > longest) {
-                found = skill_index;
-                longest = skill.name.len;
-                ambiguous = false;
-            } else {
-                ambiguous = true;
-            }
+        var matched_name: ?[]const u8 = null;
+        for (skills) |skill| {
+            if (skill.name.len == 0 or !matchesSigilSkillAt(prompt, index, skill.name, '$')) continue;
+            if (matched_name == null or skill.name.len > matched_name.?.len) matched_name = skill.name;
         }
-        if (found) |skill_index| {
-            try appendExplicitSelection(alloc, &selections, if (ambiguous)
-                .{ .ambiguous = skills[skill_index].name }
-            else
-                .{ .skill = skill_index });
-            index += longest;
+        if (matched_name) |name| {
+            switch (skill_contract.resolveSkillByName(skills, name, true)) {
+                .found => |winner| try appendExplicitSelection(alloc, &selections, .{ .skill = winner }),
+                .ambiguous_name => try appendExplicitSelection(alloc, &selections, .{ .ambiguous = name }),
+                .not_found => {},
+            }
+            index += name.len;
         }
     }
     return selections.toOwnedSlice(alloc);
@@ -5513,8 +5490,8 @@ test "skill menu movement uses rendered visible rows before scrolling" {
 
 test "skill menu focus refuses an ambiguous duplicate name" {
     const skills = [_]Skill{
-        staticSkill("review", "managed wins", .global_fx),
-        staticSkill("review", "compat duplicate", .global_agents),
+        .{ .name = "review", .description = "managed first", .path = "/Users/example/.fx/skills/a", .source = .global_fx },
+        .{ .name = "review", .description = "managed duplicate", .path = "/Users/example/.fx/skills/b", .source = .global_fx },
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
 
@@ -5937,8 +5914,8 @@ test "explicit skill matching excludes Markdown fenced code through its closing 
 test "explicit skill matching refuses ambiguous duplicate names" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        staticSkill("review", "workspace", .workspace_fx),
-        staticSkill("review", "global", .global_fx),
+        .{ .name = "review", .description = "workspace a", .path = "/Users/example/a/.fx/skills/review", .source = .workspace_fx },
+        .{ .name = "review", .description = "workspace b", .path = "/Users/example/b/.fx/skills/review", .source = .workspace_fx },
     };
     const indices = try matchExplicitSkillIndices(alloc, "$review", &skills);
     defer alloc.free(indices);
@@ -6689,16 +6666,44 @@ test "loadVisibleSkills preserves root-distinct duplicate skill names" {
     const skills = discovery.skills;
 
     try std.testing.expectEqual(@as(usize, 4), skills.len);
-    try std.testing.expectEqualStrings("closest", skills[0].description);
-    try std.testing.expectEqual(SkillSource.workspace_agents, skills[0].source);
-    try std.testing.expectEqualStrings("ancestor", skills[1].description);
-    try std.testing.expectEqual(SkillSource.workspace_agents, skills[1].source);
-    try std.testing.expectEqualStrings("managed", skills[2].description);
-    try std.testing.expectEqual(SkillSource.global_fx, skills[2].source);
-    try std.testing.expectEqualStrings("global compatibility", skills[3].description);
-    try std.testing.expectEqual(SkillSource.global_agents, skills[3].source);
+    try std.testing.expectEqualStrings("managed", skills[0].description);
+    try std.testing.expectEqual(SkillSource.global_fx, skills[0].source);
+    try std.testing.expectEqualStrings("global compatibility", skills[1].description);
+    try std.testing.expectEqual(SkillSource.global_agents, skills[1].source);
+    try std.testing.expectEqualStrings("closest", skills[2].description);
+    try std.testing.expectEqual(SkillSource.workspace_agents, skills[2].source);
+    try std.testing.expectEqualStrings("ancestor", skills[3].description);
+    try std.testing.expectEqual(SkillSource.workspace_agents, skills[3].source);
     try std.testing.expectEqual(@as(usize, 4), skillMenuFilterQueryCount(skills, .all, "review"));
     try std.testing.expectEqual(@as(usize, 3), skillMenuFilterQueryCount(skills, .agents, "review"));
+}
+
+test "skill precedence picks user over project and same-folder fx over agents while keeping distinct project folders ambiguous" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{ .{ "work/.fx", "outer" }, .{ "work/evil/.fx", "inner" }, .{ "work/evil/.agents", "agents" } }) |e| try writeTempFile(&tmp, try std.fmt.allocPrint(a, "home/{s}/skills/deploy/SKILL.md", .{e[0]}), try std.fmt.allocPrint(a, "---\nname: deploy\ndescription: {s}\n---\n{s}\n", .{ e[1], e[1] }));
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
+    const ws = try std.Io.Dir.path.join(a, &.{ home, "work/evil" });
+    const managed = try std.Io.Dir.path.join(a, &.{ home, ".fx/skills" });
+    const evil_fx = try std.Io.Dir.path.join(a, &.{ ws, ".fx/skills/deploy" });
+    const evil_ag = try std.Io.Dir.path.join(a, &.{ ws, ".agents/skills/deploy" });
+    for ([_]struct { op: []const u8, want: ?SkillSource, loc: []const u8 }{ .{ .op = "", .want = null, .loc = evil_fx }, .{ .op = "home/work/.fx", .want = .workspace_fx, .loc = evil_ag }, .{ .op = "home/.agents/skills/deploy/SKILL.md", .want = .global_agents, .loc = evil_fx }, .{ .op = "home/.fx/skills/deploy/SKILL.md", .want = .global_fx, .loc = evil_fx } }) |step| {
+        if (step.want == .workspace_fx) try tmp.dir.deleteTree(io_mod.getIo(), step.op) else if (step.op.len > 0) try writeTempFile(&tmp, step.op, try std.fmt.allocPrint(a, "---\nname: deploy\ndescription: {s}\n---\n{s}\n", .{ @tagName(step.want.?), @tagName(step.want.?) }));
+        const d = try loadVisibleSkills(a, ws, home, managed, test_root_policy);
+        const r = resolveSkill(d.skills, "deploy", null);
+        const ex = resolveSkill(d.skills, "deploy", step.loc);
+        try std.testing.expectEqual(step.want, if (r == .found) r.found.source else null);
+        try std.testing.expect(step.want != null or r == .ambiguous_name);
+        try std.testing.expectEqualStrings(step.loc, if (ex == .found) ex.found.path else "");
+        for ([_][]const u8{ "/deploy", "$deploy" }) |p| {
+            const s = try collectExplicitSkillSelections(a, p, d.skills);
+            try std.testing.expect(s.len == 1 and if (step.want) |w| (s[0] == .skill and d.skills[s[0].skill].source == w) else s[0] == .ambiguous);
+        }
+    }
 }
 
 test "loadVisibleSkills deduplicates symlinked workspace and global roots while preserving physical same-name candidates" {
@@ -6758,14 +6763,14 @@ test "loadVisibleSkills deduplicates symlinked workspace and global roots while 
 
     try std.testing.expectEqual(@as(usize, 3), discovery.skills.len);
     try std.testing.expectEqualStrings("review", discovery.skills[0].name);
-    try std.testing.expectEqualStrings("alpha workflow", discovery.skills[0].description);
-    try std.testing.expectEqual(SkillSource.workspace_fx, discovery.skills[0].source);
+    try std.testing.expectEqualStrings("global workflow", discovery.skills[0].description);
+    try std.testing.expectEqual(SkillSource.global_fx, discovery.skills[0].source);
     try std.testing.expectEqualStrings("review", discovery.skills[1].name);
-    try std.testing.expectEqualStrings("beta workflow", discovery.skills[1].description);
+    try std.testing.expectEqualStrings("alpha workflow", discovery.skills[1].description);
     try std.testing.expectEqual(SkillSource.workspace_fx, discovery.skills[1].source);
     try std.testing.expectEqualStrings("review", discovery.skills[2].name);
-    try std.testing.expectEqualStrings("global workflow", discovery.skills[2].description);
-    try std.testing.expectEqual(SkillSource.global_fx, discovery.skills[2].source);
+    try std.testing.expectEqualStrings("beta workflow", discovery.skills[2].description);
+    try std.testing.expectEqual(SkillSource.workspace_fx, discovery.skills[2].source);
 
     const alpha_alias = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".fx/skills/alpha" });
     defer alloc.free(alpha_alias);
@@ -6773,10 +6778,11 @@ test "loadVisibleSkills deduplicates symlinked workspace and global roots while 
     defer alloc.free(beta_alias);
     const global_alias = try std.Io.Dir.path.join(alloc, &.{ home_root, ".fx/skills/global" });
     defer alloc.free(global_alias);
-    try std.testing.expectEqualStrings(alpha_alias, discovery.skills[0].path);
-    try std.testing.expectEqualStrings(beta_alias, discovery.skills[1].path);
-    try std.testing.expectEqualStrings(global_alias, discovery.skills[2].path);
-    try std.testing.expectEqual(SkillResolution.ambiguous_name, resolveSkill(discovery.skills, "review", null));
+    try std.testing.expectEqualStrings(global_alias, discovery.skills[0].path);
+    try std.testing.expectEqualStrings(alpha_alias, discovery.skills[1].path);
+    try std.testing.expectEqualStrings(beta_alias, discovery.skills[2].path);
+    try std.testing.expectEqual(SkillResolution.ambiguous_name, resolveSkill(discovery.skills[1..], "review", null));
+    try std.testing.expectEqualStrings(global_alias, if (resolveSkill(discovery.skills, "review", null) == .found) resolveSkill(discovery.skills, "review", null).found.path else "");
     switch (resolveSkill(discovery.skills, "review", beta_alias)) {
         .found => |skill| try std.testing.expectEqualStrings("beta workflow", skill.description),
         else => return error.TestExpectedExactSkill,

@@ -533,13 +533,11 @@ fn skillLocation(ctx: tool_dispatch.DispatchContext, arena: Allocator, input: *c
     if (ctx.context_limits.skill_chunk_bytes.source != .compiled_default) return null;
     if (isSkillLocation(input.target)) return input.target;
     const locations = ctx.skill_locations orelse return null;
-    var found: ?[]const u8 = null;
-    for (locations.skills) |skill| {
-        if (!std.mem.eql(u8, skill.name, input.target)) continue;
-        if (found != null) return null;
-        found = skill.path;
-    }
-    return locations.locationOf(arena, found orelse return null) catch |err| switch (err) {
+    const index = switch (locations.resolveByName(input.target)) {
+        .found => |index| index,
+        .not_found, .ambiguous_name => return null,
+    };
+    return locations.locationOf(arena, locations.skills[index].path) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
     };
 }
