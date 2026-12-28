@@ -15,6 +15,7 @@ const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
+const protocol_common = @import("protocol_common.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
 const served_model = @import("../core/config/served_model.zig");
@@ -117,42 +118,9 @@ fn validate_request(request: stream_provider.RequestData, effort_declared: bool)
     }
 }
 
-fn check_json_depth(text: []const u8) Error!void {
-    if (json_depth.exceeds(text)) return error.JsonTooDeep;
-}
-
-fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
-    try check_json_depth(text);
-    if (try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, text) != .valid) return error.InvalidToolArguments;
-}
-
-fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
-    var pending: collections.StringArrayMap([]const u8) = .empty;
-    defer pending.deinit(alloc);
-    for (messages) |message| {
-        if (message.role == .tool) {
-            const id = message.tool_call_id orelse return error.InvalidToolCallId;
-            const name = pending.get(id) orelse return error.InvalidToolHistory;
-            if (message.tool_name) |tool_name| if (!std.mem.eql(u8, tool_name, name)) return error.InvalidToolHistory;
-            _ = pending.remove(id);
-            continue;
-        }
-        if (pending.count() != 0) return error.InvalidToolHistory;
-        if (message.tool_calls.len > max_selected_tools) return error.TooManyTools;
-        for (message.tool_calls) |call| {
-            if (call.provenance != .fx_local or call.provider_result != null) return error.UnsupportedToolProvenance;
-            if (call.id.len == 0 or call.final_identity != .valid) return error.InvalidToolCallId;
-            try function_tools.validate_name(call.name);
-            if (call.arguments_json.len > max_history_arguments_bytes) return error.ArgumentsTooLarge;
-            // `tool_use.input` is a JSON object, not text.
-            try validate_arguments(alloc, call.arguments_json);
-            const entry = try pending.getOrPut(alloc, call.id);
-            if (entry.found_existing) return error.InvalidToolHistory;
-            entry.value_ptr.* = call.name;
-        }
-    }
-    if (pending.count() != 0) return error.InvalidToolHistory;
-}
+const check_json_depth = protocol_common.check_json_depth;
+const validate_arguments = protocol_common.validate_arguments;
+const validate_history = protocol_common.validate_history;
 
 /// Parses one assistant message's replay: the JSON array of thinking blocks
 /// `Reducer.provider_state` wrote, in the reply's order. Anything else is
@@ -476,23 +444,7 @@ pub const Limits = struct {
     reasoning_bytes: usize = types.ProviderReplay.max_bytes,
 };
 
-/// What one event adds for presentation. Slices borrow reducer storage until
-/// the next accept, finish, or deinit.
-const Deltas = struct {
-    content: ?[]const u8 = null,
-    reasoning_started: bool = false,
-    reasoning: ?[]const u8 = null,
-    tool_started: ?struct {
-        id: []const u8,
-        name: []const u8,
-        arguments_json: ?[]const u8 = null,
-    } = null,
-    tool_input: ?[]const u8 = null,
-    tool_input_progress: ?struct {
-        id: []const u8,
-        arguments: []const u8,
-    } = null,
-};
+const Deltas = protocol_common.Deltas;
 
 const Block = struct {
     kind: enum { text, tool_use, thinking, redacted_thinking, ignored },
@@ -501,37 +453,7 @@ const Block = struct {
     open: bool = true,
 };
 
-const Tool = struct {
-    /// The id the call keeps in fx (`tool_call_ids.ReplyIds`).
-    id: ?[]u8 = null,
-    /// The id the server sent, when it sent one fx could read.
-    source_id: ?[]u8 = null,
-    name: ?[]u8 = null,
-    arguments: std.ArrayList(u8) = .empty,
-    /// The block's starting `input` as JSON, when it was not empty.
-    start_input: ?[]u8 = null,
-    /// The forced tool that carries a structured reply.
-    structured: bool = false,
-
-    fn deinit(self: *Tool, alloc: Allocator) void {
-        if (self.id) |id| alloc.free(id);
-        if (self.source_id) |id| alloc.free(id);
-        if (self.name) |name| alloc.free(name);
-        self.arguments.deinit(alloc);
-        if (self.start_input) |input| alloc.free(input);
-    }
-
-    /// Caller owns the result: the streamed input, else the input the block
-    /// started with, else `{}`.
-    fn take_arguments(self: *Tool, alloc: Allocator) Allocator.Error![]u8 {
-        if (self.arguments.items.len != 0) return self.arguments.toOwnedSlice(alloc);
-        if (self.start_input) |input| {
-            self.start_input = null;
-            return input;
-        }
-        return alloc.dupe(u8, "{}");
-    }
-};
+const Tool = protocol_common.Tool;
 
 const Thinking = struct {
     redacted: bool,
@@ -753,26 +675,12 @@ const Reducer = struct {
         return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.?, .arguments_json = stored.start_input } };
     }
 
-    /// The id the server gave a call, or null when it gave none fx can keep:
-    /// then the call gets an fx id (`tool_call_ids.ReplyIds`).
     fn tool_source_id(self: *const Reducer, value: ?std.json.Value) Error!?[]const u8 {
-        const text = try string(value orelse return null);
-        if (text.len == 0 or text.len > self.limits.identity_bytes) return null;
-        return text;
+        return protocol_common.tool_source_id(value, self.limits.identity_bytes);
     }
 
-    /// Gives a call that repeats a call from an earlier reply, the same id,
-    /// tool, and arguments, that id back (`tool_call_ids.ReplyIds.sameCallAgain`).
-    /// Returns the id fx gave it at its start, which its live start named,
-    /// as its provisional id; the caller owns it.
     fn restore_sent_again(self: *Reducer, tool: *Tool, arguments: []const u8) Error!?[]u8 {
-        const source = tool.source_id orelse return null;
-        const started = tool.id.?;
-        if (std.mem.eql(u8, source, started)) return null;
-        if (!try self.call_ids.sameCallAgain(source, tool.name.?, arguments)) return null;
-        tool.id = source;
-        tool.source_id = null;
-        return started;
+        return protocol_common.restore_sent_again(&self.call_ids, tool, arguments);
     }
 
     fn accept_block_delta(self: *Reducer, root: std.json.ObjectMap) Error!Deltas {
@@ -1027,72 +935,20 @@ test "an Anthropic error type reads as the same failure as other providers' code
     try std.testing.expectEqual(stream_provider.FailureKind.provider_error, failure_kind("something_new"));
 }
 
-fn object(value: std.json.Value) Error!std.json.ObjectMap {
-    return if (value == .object) value.object else error.InvalidEvent;
-}
-
-fn string(value: std.json.Value) Error![]const u8 {
-    return if (value == .string) value.string else error.InvalidEvent;
-}
-
-fn non_null(fields: std.json.ObjectMap, key: []const u8) ?std.json.Value {
-    const value = fields.get(key) orelse return null;
-    return if (value == .null) null else value;
-}
-
-fn integer(value: std.json.Value) Error!i64 {
-    return switch (value) {
-        .integer => value.integer,
-        .number_string => std.fmt.parseInt(i64, value.number_string, 10) catch error.InvalidEvent,
-        else => error.InvalidEvent,
-    };
-}
-
-fn index_value(value: std.json.Value) Error!usize {
-    return std.math.cast(usize, try integer(value)) orelse error.InvalidEvent;
-}
-
-fn token_count(fields: std.json.ObjectMap, key: []const u8) Error!?u64 {
-    const value = non_null(fields, key) orelse return null;
-    return std.math.cast(u64, try integer(value)) orelse error.InvalidEvent;
-}
-
-fn detail_count(fields: std.json.ObjectMap, key: []const u8) ?u64 {
-    const value = non_null(fields, key) orelse return null;
-    return std.math.cast(u64, integer(value) catch return null);
-}
+const object = protocol_common.object;
+const string = protocol_common.string;
+const non_null = protocol_common.non_null;
+const integer = protocol_common.integer;
+const index_value = protocol_common.index_value;
+const token_count = protocol_common.token_count;
+const detail_count = protocol_common.detail_count_flat;
 
 fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []const u8, limit: usize, failure: Error) Error!void {
     if (text.len > limit - destination.items.len) return failure;
     try destination.appendSlice(alloc, text);
 }
 
-fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
-    if (deltas.tool_started) |tool| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });
-    }
-    if (deltas.reasoning_started) {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.reasoning_started);
-    }
-    if (deltas.reasoning) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .reasoning_delta = text });
-    }
-    if (deltas.content) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .content_delta = text });
-    }
-    if (deltas.tool_input) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_input_delta = text });
-    }
-    if (deltas.tool_input_progress) |progress| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_input_progress = .{ .id = progress.id, .arguments = progress.arguments } });
-    }
-}
+const emit = protocol_common.emit_deltas;
 
 /// Thin stream consumer, not a network transport. The source owns blocking-I/O
 /// cancellation. EventSink receives synchronous presentation-only text. Stops
@@ -1109,13 +965,7 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
     var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress };
     defer framing.deinit(alloc);
     while (true) {
-        const remaining = limits.total_wire_bytes - framing.total_bytes;
-        const event_limited = limits.event_bytes < remaining;
-        framing.max_total_bytes = framing.total_bytes + @min(limits.event_bytes, remaining);
-        const data = framing.next(alloc, source, cancel_flag) catch |err| switch (err) {
-            error.StreamTooLarge => return if (event_limited) error.EventTooLarge else error.StreamTooLarge,
-            else => return err,
-        };
+        const data = try protocol_common.next_framed_event(alloc, &framing, source, cancel_flag, limits.event_bytes, limits.total_wire_bytes);
         const chunk = data orelse return error.IncompleteStream;
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
         if (events) |sink| try emit(sink, deltas, cancel_flag);
