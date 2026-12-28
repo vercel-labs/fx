@@ -11,8 +11,6 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
-const app_agent_runtime = @import("app_agent_runtime.zig");
-const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = if (experiment_build.included) @import("app_hook_job_runtime.zig") else struct {};
 const app_monitor_runtime = if (experiment_build.included) @import("app_monitor_runtime.zig") else struct {};
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
@@ -44,7 +42,6 @@ const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
-const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const pasted_blocks = @import("../input/pasted_blocks.zig");
 const feedback_runtime = @import("../feedback/runtime.zig");
@@ -53,6 +50,7 @@ const workspace_commands = @import("../workspace/workspace_commands.zig");
 const image_commands = @import("../images/image_commands.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
 const app_folder_trust_runtime = @import("app_folder_trust_runtime.zig");
+const app_hooks_runtime = @import("app_hooks_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
@@ -62,11 +60,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
-// The on/off helpers the settings menu, the statusline, and the typed commands share
-// (setting_change.zig, and app_agent_runtime.zig for holding a setting).
-const onOffText = setting_change.onOffText;
-const previousOnOff = setting_change.previousOnOff;
-const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
 const info_panel = @import("../input/info_panel.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("usage_host.zig");
@@ -499,21 +492,6 @@ pub fn Handlers(comptime App: type) type {
                 .show_version = commandShowVersion,
                 .unknown = commandUnknown,
             };
-        }
-
-        /// Applies or shows a finished hook check (RULES H3). Each kind finishes where its change is applied. The tick calls it,
-        /// after the `/hook` job.
-        pub fn collectHookGateFacts(app: *App) !void {
-            if (comptime !experiment_build.included or !@hasField(App, "hook_gate")) return;
-            var taken = app.hook_gate.take() orelse return;
-            defer taken.deinit();
-            switch (taken.change) {
-                .permission_mode => try app_permission_runtime.Runtime(App).finishGatedChange(app, &taken),
-                .setting => try finishGatedSetting(app, &taken),
-                .model => try session_commands.Commands(App).finishGatedModelChange(app, &taken),
-                .model_switched => session_commands.Commands(App).finishObservedSwitch(app, &taken),
-            }
-            app.shell.render_requests.request(.footer);
         }
 
         /// Shows what a finished `/hook` job printed, as the verbs always printed it in the transcript. The tick calls it.
@@ -1331,7 +1309,6 @@ pub fn Handlers(comptime App: type) type {
         }
 
         fn commandHandleHook(ctx: *anyopaque, rest: []const u8) !void {
-            if (comptime !@hasField(App, "user_hooks")) return;
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .hooks)) {
                 try app.writeDomainNotice(.{
@@ -1388,8 +1365,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// Whether this app runs hooks: the `experimental.hooks` setting that `fx hook list` reads.
         fn hooksEnabled(app: *App) bool {
-            if (app.user_hooks) |*hooks_runtime| return hooks_runtime.enabled;
-            return false;
+            return app_hooks_runtime.Runtime(App).enabled(app);
         }
 
         /// Shows each non-empty line of a `/hook` result as one notice in the transcript.
@@ -2582,15 +2558,6 @@ fn statuslineItemForSetting(setting: settings_catalog.SettingId) ?config_runtime
     };
 }
 
-/// The setting a statusline item is.
-fn statuslineSetting(item: config_runtime.StatuslineItem) settings_catalog.SettingId {
-    return switch (item) {
-        .context => .statusline_context,
-        .session => .statusline_session,
-        .workspace => .statusline_workspace,
-    };
-}
-
 fn statuslineItemEnabled(app: anytype, item: config_runtime.StatuslineItem) bool {
     const App = @TypeOf(app.*);
     return switch (item) {
@@ -2622,18 +2589,6 @@ fn applyStatuslineItem(
     enabled: bool,
     feedback: StatuslineFeedback,
 ) !void {
-    // Every statusline write passes here, so one check covers the settings menu and the command.
-    if (enabled != statuslineItemEnabled(app, item)) {
-        const text = onOffText(enabled);
-        if (try app_agent_runtime.holdScreenConfigChange(app, .{
-            .setting = statuslineSetting(item),
-            .source = "settings",
-            .old_value = previousOnOff(enabled),
-            .new_value = text,
-            .value = text,
-            .feedback = if (feedback == .silent) .silent else .announce,
-        })) return;
-    }
     try applyStatuslineItemNow(app, item, enabled, feedback);
 }
 
@@ -2717,20 +2672,6 @@ fn handleNotificationsCommand(app: anytype, rest: []const u8) !void {
         },
     };
 
-    const sound_on = level != .off;
-    const max = level == .max;
-    const runtime_changed = sound_on != current.turn_end or
-        sound_on != current.attention_required or
-        max != current.max;
-    // Only a change to the sound levels asks the hooks. The old level is the one the preferences show.
-    const previous: SoundLevel = if (!current.turn_end) .off else if (current.max) .max else .on;
-    if (runtime_changed and try app_agent_runtime.holdScreenConfigChange(app, .{
-        .setting = .sound_level,
-        .source = "settings",
-        .old_value = @tagName(previous),
-        .new_value = @tagName(level),
-        .value = @tagName(level),
-    })) return;
     try applySoundLevelNow(app, level);
 }
 
@@ -3047,22 +2988,18 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
         },
         .collapse_tool_calls => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != app.shell.collapse_tool_calls and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applyCollapseToolCallsNow(app, enabled);
         },
         .message_background => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != ui_render.messageBackgroundEnabled() and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applyMessageBackgroundNow(app, enabled);
         },
         .slash_menu_categories => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != app.input_runtime.slash_menu_categories and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applySlashMenuCategoriesNow(app, enabled);
         },
         .session_titles => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != sessionTitlesEnabled(app) and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applySessionTitlesNow(app, enabled);
         },
         .effort => {
@@ -3090,7 +3027,6 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
         .prompt_history => try session_commands.Commands(@TypeOf(app.*)).handleHistory(app, change.value),
         .rex_session_rename => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != rexSessionRenameEnabled(app) and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applyRexSessionRenameNow(app, enabled);
         },
     }
@@ -3109,11 +3045,7 @@ fn applyRexSessionRenameNow(app: anytype, enabled: bool) !void {
     try persistUserPreferences(app, "Rex session names", .{ .rex_session_rename = enabled }, runtime_changed);
 }
 
-fn onOffValue(value: []const u8) !bool {
-    return parseOnOff(value) orelse error.InvalidSettingsCatalogValue;
-}
-
-// The apply step of each on/off setting, once no hook holds it. The synchronous path and the gate's finish both call these.
+// The apply step of each on/off setting.
 
 fn applyCollapseToolCallsNow(app: anytype, enabled: bool) !void {
     const runtime_changed = enabled != app.shell.collapse_tool_calls;
@@ -3156,78 +3088,6 @@ fn applySessionTitlesNow(app: anytype, enabled: bool) !void {
         if (runtime_changed) app.session_title_generation = enabled;
     }
     try persistUserPreferences(app, "session titles", .{ .session_titles = enabled }, runtime_changed);
-}
-
-fn applyFastSettingNow(app: anytype, enabled: bool) !void {
-    if (enabled != session_commands.Commands(@TypeOf(app.*)).fastModeOf(app, agents.screenAgentOf(app))) try session_commands.Commands(@TypeOf(app.*)).applyFastChange(app, agents.screenAgentOf(app), enabled);
-}
-
-fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
-    if (enabled != agents.screenAgentOf(app).worker.ultrafastMode()) {
-        try session_commands.Commands(@TypeOf(app.*)).applyUltrafastChange(app, agents.screenAgentOf(app), enabled);
-    }
-}
-
-/// Applies or shows a finished ConfigChange check for a setting (RULES H3). The setting applies only when the change still
-/// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
-/// effort, once allowed, changes its model too.
-fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
-    const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
-    const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
-        .agent => |agent| agent,
-        .dropped => |reach| {
-            debug_trace.logf("hooks", "dropped the setting change: reason={t}", .{reach});
-            Notices.writeChangeNotice(app, reach.droppedNotice("setting change"));
-            return;
-        },
-    };
-    switch (taken.result.outcome) {
-        .allowed => {},
-        .refused => Notices.writeChangeNotice(app, taken.result.refusal orelse "A hook refused this setting change."),
-        .cancelled => Notices.writeChangeNotice(app, "The setting change was cancelled. Its hooks were stopped."),
-    }
-    app_agent_runtime.showHookNotices(app, taken.result.notices, "ConfigChange");
-    // A refused or stopped pick changes nothing: its picker ended when it was submitted.
-    if (taken.result.outcome != .allowed) return;
-    const change = taken.change.setting;
-    if (change.picked) |pick| {
-        // An effort check continues the pick to its speed check and then the model. A speed check goes straight to the model.
-        const effort = change.effort orelse return error.MissingPickedEffort;
-        // The pick carries its own target, the agent its check started for.
-        if (change.setting == .effort) {
-            return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
-        }
-        return session_commands.Commands(@TypeOf(app.*)).startPickedModel(app, target, pick, effort, null);
-    }
-    try applySettingFromGate(app, change);
-}
-
-/// The apply step of a setting after its hooks allowed it: the same steps the synchronous path takes.
-fn applySettingFromGate(app: anytype, change: setting_change.SettingChange) !void {
-    switch (change.setting) {
-        .statusline_context, .statusline_session, .statusline_workspace => try applyStatuslineItemNow(
-            app,
-            statuslineItemForSetting(change.setting).?,
-            try onOffValue(change.value),
-            if (change.feedback == .silent) .silent else .announce,
-        ),
-        .sound_level => try applySoundLevelNow(app, parseSoundLevel(change.value) orelse return error.InvalidSettingsCatalogValue),
-        .collapse_tool_calls => try applyCollapseToolCallsNow(app, try onOffValue(change.value)),
-        .message_background => try applyMessageBackgroundNow(app, try onOffValue(change.value)),
-        .slash_menu_categories => try applySlashMenuCategoriesNow(app, try onOffValue(change.value)),
-        .session_titles => try applySessionTitlesNow(app, try onOffValue(change.value)),
-        .rex_session_rename => try applyRexSessionRenameNow(app, try onOffValue(change.value)),
-        .fast_mode => try applyFastSettingNow(app, try onOffValue(change.value)),
-        .ultrafast_mode => try applyUltrafastSettingNow(app, try onOffValue(change.value)),
-        .prompt_history => try session_commands.Commands(@TypeOf(app.*)).applyHistoryNow(app, try onOffValue(change.value)),
-        .effort => try session_commands.Commands(@TypeOf(app.*)).applyEffortChange(
-            app,
-            agents.screenAgentOf(app),
-            change.effort orelse return error.MissingEffort,
-            change.feedback,
-        ),
-        .permission_mode, .model => unreachable,
-    }
 }
 
 fn parseOnOff(value: []const u8) ?bool {

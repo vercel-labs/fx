@@ -1362,6 +1362,7 @@ pub fn Runtime(comptime App: type) type {
         /// `carried`, when given, is what the new session starts with in
         /// place of the workspace's preferences. The caller keeps it.
         fn beginFresh(app: *App, agent: *AppAgent, start: FreshStart, carried: ?session_codec.DurableSessionPreferences) !void {
+            if (comptime agents.hasAgentField(App, "session_hooks")) agent.session_hooks.resetForNew();
             closeWritableSession(app, agent);
             agent.session_persistence.conversation +%= 1;
             // A fresh session starts with no usage, whether or not it persists.
@@ -3494,6 +3495,7 @@ pub fn Runtime(comptime App: type) type {
         /// Makes `v2` the open session, taking ownership, and restores the app
         /// from it through v1's state.
         fn installResumedV2Session(app: *App, agent: *AppAgent, v2: *session_adapter.Session, notice: ResumeNotice) !void {
+            if (comptime agents.hasAgentField(App, "session_hooks")) agent.session_hooks.resetForResume();
             var v2_owned = true;
             errdefer if (v2_owned) v2.close();
             var resumed = try v2.durableState(app.alloc, app.workspace_root);
@@ -6482,7 +6484,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn finalizePersistenceWithResumeHandoff(app: *App, agent: *AppAgent) ?ResumeHandoff {
-            endHookedSession(app, agent);
             return closeWritableSessionWithResumeHandoff(app, agent);
         }
 
@@ -8933,24 +8934,7 @@ pub fn Runtime(comptime App: type) type {
             try sink.appendAssistantText("\n");
         }
 
-        /// Ends the writable session in the user's hooks runtime before it closes. Every close goes through
-        /// this or `finalizePersistenceWithResumeHandoff`, so each session ends once.
-        fn endHookedSession(app: *App, agent: *AppAgent) void {
-            if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "user_hooks")) {
-                app_lifecycle.CloseTrace.begin("session_end_hooks");
-                if (agent.session_persistence.v2) |v2| {
-                    // A close while fx exits reports exit; any other close reports other.
-                    const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
-                    if (app.user_hooks) |*rt| {
-                        const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
-                        rt.endSession(v2.id(), if (exiting) "exit" else "other", mode.label());
-                    }
-                }
-            }
-        }
-
         fn closeWritableSession(app: *App, agent: *AppAgent) void {
-            endHookedSession(app, agent);
             agent.session_persistence.resume_handoff_intent = .none;
             _ = closeWritableSessionWithResumeHandoff(app, agent);
         }

@@ -979,6 +979,8 @@ pub const WorkerEvent = union(enum) {
 /// A prompt a turn gave back to the composer (`AgentRuntimeDeps.give_back_prompt`).
 pub const GivenBackPrompt = struct {
     text: []u8,
+    /// The turn that gave the prompt back, so its saved draft snapshot is found by ID.
+    turn_id: ?u64 = null,
     /// The unsent input the session log keeps the prompt as, until the draft
     /// file holds it; null when the session keeps no log.
     input_id: ?u64 = null,
@@ -8800,6 +8802,7 @@ fn dupeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) !GivenB
     errdefer alloc.free(text);
     return .{
         .text = text,
+        .turn_id = given.turn_id,
         .input_id = given.input_id,
         .session_id = if (given.session_id) |id| try alloc.dupe(u8, id) else null,
         .copy = given.copy,

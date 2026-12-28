@@ -120,7 +120,6 @@ test {
     _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_folder_trust_runtime.zig");
-    _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_host_calls.zig");
     _ = @import("core/app/app_host_config_runtime.zig");

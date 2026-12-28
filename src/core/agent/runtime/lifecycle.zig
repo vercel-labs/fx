@@ -67,6 +67,18 @@ pub const SessionHooksState = struct {
             self.pending_context = null;
         }
     }
+
+    pub fn resetForNew(self: *SessionHooksState) void {
+        self.clearPending();
+        self.resumed = false;
+        self.session_started = false;
+    }
+
+    pub fn resetForResume(self: *SessionHooksState) void {
+        self.clearPending();
+        self.resumed = true;
+        self.session_started = false;
+    }
 };
 
 pub const PostTurnEndInput = struct {
@@ -121,7 +133,7 @@ pub const LifecycleContext = struct {
     outcome_allocator: Allocator,
     /// The user's hooks runtime, or null when this surface runs none.
     user_hooks: ?*UserHooksRuntime = null,
-    /// The host hooks front door for this turn (hooks v2).
+    /// The host hooks front door for this turn.
     hooks: ?*host_hooks.Hooks = null,
     /// The open session's hook state, when the surface keeps one across turns.
     session_hooks: ?*SessionHooksState = null,

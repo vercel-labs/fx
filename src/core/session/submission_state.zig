@@ -15,9 +15,6 @@ pub const PendingPhase = enum {
     awaiting_adoption,
     adopted,
     awaiting_auth,
-    /// The prompt is adopted and waits for a setting change's ConfigChange check to finish (RULES H3). Nothing starts
-    /// until the check is applied, and the turn-start hold stays with the prompt.
-    awaiting_hook_check,
     queued,
 };
 
@@ -72,10 +69,9 @@ pub const PendingSubmission = struct {
         self.* = undefined;
     }
 
-    /// Whether the prompt waits in a state that shows itself: a sign-in, or
-    /// the hook check's working line.
+    /// Whether the prompt waits in a state that shows itself: a sign-in.
     pub fn showsOwnState(self: PendingSubmission) bool {
-        return self.phase == .awaiting_auth or self.phase == .awaiting_hook_check;
+        return self.phase == .awaiting_auth;
     }
 
     /// Whether the person signs in for the prompt, the one wait on the person
@@ -393,11 +389,6 @@ test "a waiting prompt's clock runs from Enter through fx's own setup and holds 
     state.pending.?.startClock(1_000);
     try std.testing.expectEqual(PromptRow{ .clock = .{ .started_ms = 1_000 } }, state.row());
 
-    // A hook check shows its own line, and its time still counts.
-    state.pending.?.phase = .awaiting_hook_check;
-    state.pending.?.syncClock(2_000);
-    try std.testing.expectEqual(PromptRow.own_state, state.row());
-    state.pending.?.phase = .adopted;
     state.pending.?.syncClock(4_000);
     try std.testing.expectEqual(PromptRow{ .clock = .{ .started_ms = 1_000 } }, state.row());
 
@@ -426,13 +417,13 @@ test "a switch's own clock shows only while no prompt waits, so its time never j
     try std.testing.expectEqual(@as(?turn_clock.Marks, null), own_state.clockOr(2_000));
 }
 
-test "a prompt that waits for a sign-in or a hook check publishes no wait, since those show their own state" {
+test "a prompt that waits for a sign-in publishes no wait, since it shows its own state" {
     var state: State = .{ .pending = PendingSubmission.init(.{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} }) };
     const switching: Wait = .{ .name = .switching_provider, .started_ms = 1_000 };
     state.pending.?.phase = .adopted;
     state.pending.?.wait = switching;
     try std.testing.expectEqual(@as(?Wait, switching), state.wait());
-    for ([_]PendingPhase{ .awaiting_auth, .awaiting_hook_check }) |phase| {
+    for ([_]PendingPhase{.awaiting_auth}) |phase| {
         state.pending.?.phase = phase;
         try std.testing.expectEqual(@as(?Wait, null), state.wait());
     }

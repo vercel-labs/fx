@@ -11297,6 +11297,28 @@ const PromptReturn = struct {
     }
 };
 
+/// Gives back the root user prompt when a hook file stopped the turn before
+/// any model call, including prompts with images: the app restores the full
+/// composer snapshot for `job.input_id`.
+fn giveBackBlockedPrompt(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    origin: runtime_config.TurnOrigin,
+) void {
+    if (comptime build_options.libfx_kernel) return;
+    if (origin != .root or job.author != .user or job.delivery != .ordinary) return;
+    if (job.resumed.checkpoint != null or job.resumed.request != null or job.resumed.stop != null) return;
+    if (std.mem.trim(u8, job.prompt, " \t\r\n").len == 0 and job.images.len == 0) return;
+    const give_back = deps.give_back_prompt orelse return;
+    give_back(deps.ctx, job.prompt, job.input_id) catch |err| {
+        debug_trace.logf("agent", "blocked prompt kept out of composer turn_id={d} prompt_bytes={d} err={s}", .{ finalization.turn_id, job.prompt.len, @errorName(err) });
+        return;
+    };
+    finalization.given_back = true;
+    debug_trace.logf("agent", "blocked prompt given back turn_id={d} prompt_bytes={d} images={d}", .{ finalization.turn_id, job.prompt.len, job.images.len });
+}
+
 /// Whether `job`'s prompt can go back to the composer whole. Only the
 /// person's own prompt to the main conversation goes back: the composer
 /// sends what it holds as their words, so a subagent's report or a parent's
@@ -13353,6 +13375,7 @@ fn processQueuedPromptInner(
     };
     if (!files_ok) {
         debug_trace.logf("hooks", "a hook file stopped the turn; no model call and no saved turn", .{});
+        giveBackBlockedPrompt(deps, finalization, job, config.origin);
         try finalization.finish(.failed, null, null);
         finish_trace.finish("prompt_blocked");
         return;

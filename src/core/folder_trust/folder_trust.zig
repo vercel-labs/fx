@@ -54,7 +54,7 @@ pub const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHe
 /// One hook the person disabled for one workspace. Both strings are owned.
 pub const Disabled = struct { workspace: []u8, id: []u8 };
 
-/// One approved hook of the hooks v2 trust list: its hook file, its id, and the SHA-256 of its values. Owns its
+/// One approved hook of the hooks trust list: its hook file, its id, and the SHA-256 of its values. Owns its
 /// strings.
 const HookApproval = struct { path: []u8, id: []u8, sha256: HashHex };
 

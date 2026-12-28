@@ -608,45 +608,6 @@ pub const TurnHooks = struct {
         };
     }
 
-    /// Runs the user's UserPromptSubmit hooks on one prompt a person sent. A block or stop
-    /// gives the notice the person sees; a rewrite gives the prompt the model sees instead;
-    /// added context becomes the turn's fx message after the prompt (`turnStartContext`).    /// Runs the user's PreCompact hooks before one compaction. A deny skips it. The hook's
-    /// context is not framed: it goes to the summary model as instructions only.
-    pub fn preCompact(self: *TurnHooks, arena: std.mem.Allocator, trigger: []const u8) PreCompactApplied {
-        if (comptime !file_hooks_included) return .{};
-        if (!self.active()) return .{};
-        if (!self.wants(.pre_compact, trigger)) return .{};
-
-        const fields = [_]hooks_engine.Field{
-            .{ .key = "trigger", .value = .{ .string = trigger } },
-            .{ .key = "custom_instructions", .value = .null_value },
-        };
-        const outcome = (self.dispatch(arena, .pre_compact, trigger, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PreCompact hooks: {s}; the compaction goes on unchanged", .{@errorName(err)});
-            return .{};
-        }) orelse return .{};
-
-        if (outcome.decision == .deny) return preCompactDenied(arena, &outcome);
-        return .{ .instructions = outcome.additional_context };
-    }
-
-    /// Runs the user's PostCompact hooks after a compaction committed. The event only observes.
-    pub fn postCompact(self: *TurnHooks, arena: std.mem.Allocator, trigger: []const u8, removed_turns: usize, summary_bytes: usize) void {
-        if (comptime !file_hooks_included) return;
-        if (!self.active()) return;
-        if (!self.wants(.post_compact, trigger)) return;
-
-        const fields = [_]hooks_engine.Field{
-            .{ .key = "trigger", .value = .{ .string = trigger } },
-            .{ .key = "removed_turns", .value = tokenValue(@as(u64, removed_turns)) },
-            .{ .key = "summary_bytes", .value = tokenValue(@as(u64, summary_bytes)) },
-        };
-        _ = self.dispatch(arena, .post_compact, trigger, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PostCompact hooks: {s}", .{@errorName(err)});
-            return;
-        };
-    }
-
     /// The notes queued for this turn's session, each already framed, joined; or null. Taking them
     /// empties the queue, so each note reaches exactly one turn.
     pub fn takeSessionNotes(self: *TurnHooks, arena: std.mem.Allocator) ?[]const u8 {
@@ -696,17 +657,7 @@ pub const TurnHooks = struct {
     }
 
     /// Runs the user's PreModelRequest hooks before one of the turn's model requests.    /// Runs the user's PostModelRequest hooks after one of the turn's model requests returned. The outcome
-    /// is `completed`, `failed`, or the name of the error that ended the request.    /// A token count as a hook field. Null when the provider did not report it, or when it does not fit.
-    fn tokenValue(count: ?u64) hooks_engine.Value {
-        const value = count orelse return .null_value;
-        const fits = std.math.cast(i64, value) orelse {
-            debug_trace.logf("hooks", "token count {d} does not fit a hook field; sent as null", .{value});
-            return .null_value;
-        };
-        return .{ .integer = fits };
-    }
-
-    /// Runs PreToolUse for one ready call and applies the answer to `prepared` and `subject`.
+    /// is `completed`, `failed`, or the name of the error that ended the request.    /// Runs PreToolUse for one ready call and applies the answer to `prepared` and `subject`.
     /// An MCP call's `mcp_permission` holds its names, which the hooks match
     /// beside its alias. A deny or a stop blocks `prepared` and keeps
     /// `subject`, so the rest of the step names the call as its hooks did:
@@ -1092,7 +1043,7 @@ fn noModeScope(lifecycle: runtime_lifecycle.LifecycleContext) hooks_engine.Scope
 /// Holds the lifecycle that the instruction filter asks the user's InstructionsLoaded hooks with.
 /// `filter` gives the context gather a pointer to this value, so it must outlive that gather.
 /// Without a lifecycle, or one without user hooks, there is no filter and every file loads.
-pub const InstructionFilterState = struct {
+const InstructionFilterState = struct {
     lifecycle: ?runtime_lifecycle.LifecycleContext = null,
 
     /// The filter to pass into a context input, or null when no user hooks can run here. With no
@@ -1287,36 +1238,6 @@ fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine
     };
 }
 
-/// Starts the ConfigChange check for a setting change on `gate`, when a trusted hook would run for it.
-/// Returns false when none would: the caller applies the change now. The gate copies the event, so the
-/// caller's strings may go away once this returns. Errors when the gate cannot start.
-pub fn beginConfigChange(
-    gate: *HookGate,
-    lifecycle: runtime_lifecycle.LifecycleContext,
-    source: []const u8,
-    key: []const u8,
-    old_value: []const u8,
-    new_value: []const u8,
-) !bool {
-    if (comptime !file_hooks_included) return false;
-    if (!wouldRunFor(lifecycle, .config_change, source)) return false;
-    const runtime = lifecycle.user_hooks orelse return false;
-    const fields = [_]hooks_engine.Field{
-        .{ .key = "source", .value = .{ .string = source } },
-        .{ .key = "key", .value = .{ .string = key } },
-        .{ .key = "old_value", .value = .{ .string = old_value } },
-        .{ .key = "new_value", .value = .{ .string = new_value } },
-    };
-    const event: hooks_engine.Event = .{
-        .name = .config_change,
-        .scope = noModeScope(lifecycle),
-        .match_value = source,
-        .fields = &fields,
-    };
-    try gate.start(runtime, .setting, event, lifecycle.trust_required);
-    return true;
-}
-
 /// Copies every string an event borrows into `arena`, so the copy does not depend on the caller's memory.
 fn copyEvent(arena: std.mem.Allocator, event: hooks_engine.Event) std.mem.Allocator.Error!hooks_engine.Event {
     const fields = try arena.alloc(hooks_engine.Field, event.fields.len);
@@ -1357,7 +1278,7 @@ fn dupeOptional(arena: std.mem.Allocator, text: ?[]const u8) std.mem.Allocator.E
 /// `requestCancel` sets the flag the hooks poll (RULES D6). `take` returns the result once the task has finished, and
 /// never waits for it. A gate cancelled while its task still runs stays open until the task ends, and the next
 /// `take` frees it. `deinit` cancels and awaits a gate that is still open, for exit (RULES D7).
-pub const HookGate = struct {
+const HookGate = struct {
     alloc: std.mem.Allocator,
     current: ?*Job = null,
 
@@ -1482,7 +1403,7 @@ pub const HookGate = struct {
 
 /// Runs the user's PostModelSwitch hooks after the active model changed, on the calling thread. Their context is
 /// queued for the session's next turn, because the event cannot change the turn it follows. Returns the notices of
-/// the hooks that ran. The UI path starts the same check on the hook gate instead (`beginPostModelSwitch`).
+/// the hooks that ran.
 fn postModelSwitch(lifecycle: runtime_lifecycle.LifecycleContext, arena: std.mem.Allocator, old_model: []const u8, new_model: []const u8) []const deps_mod.HookNotice {
     if (comptime !file_hooks_included) return &.{};
     const runtime = lifecycle.user_hooks orelse return &.{};
@@ -1524,7 +1445,7 @@ fn observeEvent(
 
 /// Queues the framed context of an observe-only event for the session's next turn. A context with no session id, or
 /// one the runtime cannot keep, is traced. Its notices show either way.
-pub fn queueObservedContext(runtime: *runtime_lifecycle.UserHooksRuntime, session_id: ?[]const u8, framed: []const u8) void {
+fn queueObservedContext(runtime: *runtime_lifecycle.UserHooksRuntime, session_id: ?[]const u8, framed: []const u8) void {
     if (comptime !file_hooks_included) return;
     const id = session_id orelse {
         debug_trace.logf("hooks", "dropped PostModelSwitch context: the scope has no session id", .{});
@@ -1533,30 +1454,6 @@ pub fn queueObservedContext(runtime: *runtime_lifecycle.UserHooksRuntime, sessio
     runtime.queueSessionNote(id, framed) catch |err| {
         debug_trace.logf("hooks", "dropped PostModelSwitch context: {s}", .{@errorName(err)});
     };
-}
-
-/// Starts the PreModelSwitch check for a model change on `gate`, when a trusted hook would run for it. Returns false
-/// when none would: the caller applies the change now. The gate copies the event, so the caller's strings may go away
-/// once this returns. Errors when the gate cannot start.
-pub fn beginPreModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.LifecycleContext, old_model: []const u8, new_model: []const u8) !bool {
-    if (comptime !file_hooks_included) return false;
-    if (!wouldRunFor(lifecycle, .pre_model_switch, null)) return false;
-    const runtime = lifecycle.user_hooks orelse return false;
-    const fields = modelSwitchFields(old_model, new_model);
-    try gate.start(runtime, .model, modelSwitchEvent(lifecycle, .pre_model_switch, &fields), lifecycle.trust_required);
-    return true;
-}
-
-/// Starts the PostModelSwitch check for a model change that already applied, on `gate`, when a trusted hook would run
-/// for it. The check is observe-only: its notices and context come back with the result. Returns false when no hook
-/// would run. The gate copies the event, as `beginPreModelSwitch` describes.
-pub fn beginPostModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.LifecycleContext, old_model: []const u8, new_model: []const u8) !bool {
-    if (comptime !file_hooks_included) return false;
-    if (!wouldRunFor(lifecycle, .post_model_switch, null)) return false;
-    const runtime = lifecycle.user_hooks orelse return false;
-    const fields = modelSwitchFields(old_model, new_model);
-    try gate.start(runtime, .observed, modelSwitchEvent(lifecycle, .post_model_switch, &fields), lifecycle.trust_required);
-    return true;
 }
 
 /// The note the model reads when a PermissionDenied hook allowed one retry of

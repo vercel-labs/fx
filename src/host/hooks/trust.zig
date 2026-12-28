@@ -1,4 +1,4 @@
-//! Per-hook trust for hooks v2: the `"hooks"` list in `~/.fx/hooks-trust.json`, one hook's
+//! Per-hook trust for hooks: the `"hooks"` list in `~/.fx/hooks-trust.json`, one hook's
 //! state, the person's approve, forget, disable, and enable steps, the approved hooks that
 //! disappeared, and the check directly before a hook starts.
 

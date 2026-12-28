@@ -36,6 +36,7 @@ fn fail(arena: Allocator, code: []const u8, comptime fmt: []const u8, args: anyt
 }
 
 pub const State = trust.State;
+pub const TrustError = trust.Error;
 
 pub const Row = struct {
     hook: hooks_lib.Hook,
@@ -122,6 +123,123 @@ fn listResolved(arena: Allocator, home: []const u8, workspace_root: []const u8) 
         .problems = try problems.toOwnedSlice(arena),
         .trust_failed = snapshot.trust_failed,
     };
+}
+
+/// What `/trust` lists: the hooks that wait for trust, with the exact hashes
+/// that `/trust yes` approves. The arena owns all slices; free it with `deinit`.
+pub const TrustReview = struct {
+    arena: std.heap.ArenaAllocator,
+    workspace: []const u8 = "",
+    rows: []const Row = &.{},
+    reviewed: []const trust.ReviewedHook = &.{},
+    problems: []const Problem = &.{},
+    fatal: ?Failure = null,
+    folder_refused: bool = false,
+    trust_failed: ?trust.Failure = null,
+    trust_folder: bool = false,
+
+    pub fn isEmpty(self: *const TrustReview) bool {
+        return self.rows.len == 0 and !self.trust_folder;
+    }
+
+    pub fn deinit(self: *TrustReview) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub fn reviewTrust(alloc: Allocator, home: []const u8, workspace_root: []const u8) Allocator.Error!TrustReview {
+    var result: TrustReview = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
+    errdefer result.arena.deinit();
+    const arena = result.arena.allocator();
+    const ws = try realWorkspace(arena, workspace_root);
+    result.workspace = ws;
+    if (try folder_trust.resolvedFolderRefusal(arena, ws) != null) {
+        result.folder_refused = true;
+        return result;
+    }
+    const loaded = try trust.load(arena, home);
+    const view: trust.View = switch (loaded) {
+        .store => |*store| .{ .ok = store },
+        .failed => |failure| .{ .failed = failure },
+    };
+    const folder_trusted = switch (view) {
+        .ok => |store| store.isFolderTrusted(ws),
+        .failed => false,
+    };
+    const snapshot = loader.load(arena, null, home, ws, view, "fx-hook", .none) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Cancelled => unreachable,
+    };
+    if (snapshot.trust_failed) |failure| result.trust_failed = failure;
+    const own_bad = snapshot.own.state == .invalid or snapshot.own.state == .untrusted;
+    const project_bad = snapshot.project.state == .invalid or snapshot.project.state == .untrusted;
+    if (own_bad or project_bad) {
+        const file = if (own_bad) snapshot.own else snapshot.project;
+        const display = if (own_bad) loader.ownDisplay() else project_display;
+        if (file.old_format) |old| {
+            const first = try loader.oldFormatText(arena, display, old);
+            result.fatal = try fail(arena, "OldHookFormat", "{s}", .{first});
+            return result;
+        }
+        if (file.refusal) |refusal| {
+            const first = try loader.refusalText(arena, display, refusal);
+            result.fatal = try fail(arena, "HookFileInvalid", "{s}", .{first});
+            return result;
+        }
+        result.fatal = try fail(arena, "HookFileInvalid", "fx cannot read the hook file for this workspace.", .{});
+        return result;
+    }
+    var problems: std.ArrayList(Problem) = .empty;
+    try appendFileProblems(arena, &problems, snapshot.own, loader.ownDisplay());
+    try appendFileProblems(arena, &problems, snapshot.project, project_display);
+    for (snapshot.duplicates) |duplicate| {
+        try problems.append(arena, .{ .file = duplicate.file_display, .message = try loader.duplicateText(arena, duplicate.file_display, duplicate.id) });
+    }
+    if (snapshot.trust_failed) |failure| {
+        const text = try loader.written(arena, hooks_lib.messages.writeTrustRefused, .{ loader.trustDisplay(), loader.trustFailureReason(failure) });
+        try problems.append(arena, .{ .file = loader.trustDisplay(), .message = text });
+    }
+    result.problems = try problems.toOwnedSlice(arena);
+    result.trust_folder = snapshot.project.exists and !folder_trusted;
+    var rows: std.ArrayList(Row) = .empty;
+    var reviewed: std.ArrayList(trust.ReviewedHook) = .empty;
+    for (snapshot.entries) |entry| {
+        if (entry.trust_state == .trusted or entry.trust_state == .disabled) continue;
+        try rows.append(arena, .{
+            .hook = entry.hook,
+            .file_path = entry.file_path,
+            .file = entry.file_display,
+            .source = entry.source,
+            .state = entry.trust_state,
+        });
+        try reviewed.append(arena, .{
+            .path = entry.file_path,
+            .id = entry.hook.id,
+            .source = entry.source,
+            .sha256 = trust.hookHash(entry.hook),
+        });
+    }
+    result.rows = try rows.toOwnedSlice(arena);
+    result.reviewed = try reviewed.toOwnedSlice(arena);
+    return result;
+}
+
+/// Records exactly the hooks that `/trust` listed. A file that changed since
+/// the listing refuses the whole step with `error.HooksChanged`. `.mcp.json`
+/// settings are left to the app runtime, which reloads the MCP host.
+pub fn approveListed(
+    alloc: Allocator,
+    home: []const u8,
+    workspace_root: []const u8,
+    listed: []const trust.ReviewedHook,
+) trust.Error!bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ws = try realWorkspace(arena, workspace_root);
+    const change = try trust.approve(arena, home, ws, listed, .trust);
+    return change.changed;
 }
 
 fn findRow(rows: []const Row, id: []const u8) ?Row {
@@ -603,78 +721,39 @@ fn mcpFailureMessage(arena: Allocator, home: []const u8, failure: config_runtime
 }
 
 pub fn trustAll(arena: Allocator, home: []const u8, workspace_root: []const u8) Allocator.Error!Outcome(Trusted) {
-    const ws = try realWorkspace(arena, workspace_root);
-    if (try folder_trust.resolvedFolderRefusal(arena, ws)) |refusal| {
+    var review = try reviewTrust(arena, home, workspace_root);
+    defer review.deinit();
+    if (review.folder_refused) {
+        const refusal = (try folder_trust.resolvedFolderRefusal(arena, review.workspace)) orelse .filesystem_root;
         return .{ .failed = try fail(arena, "FolderRefused", "{s}", .{folder_trust.refusalText(refusal)}) };
     }
-    var attempt: usize = 0;
-    while (attempt < 5) : (attempt += 1) {
-        const snapshot = try loadSnapshot(arena, home, ws);
-        const own_bad = snapshot.own.state == .invalid or snapshot.own.state == .untrusted;
-        const project_bad = snapshot.project.state == .invalid or snapshot.project.state == .untrusted;
-        if (own_bad or project_bad) {
-            const file = if (own_bad) snapshot.own else snapshot.project;
-            const display = if (own_bad) loader.ownDisplay() else project_display;
-            if (file.old_format) |old| {
-                const first = try loader.oldFormatText(arena, display, old);
-                return .{ .failed = try fail(arena, "OldHookFormat", "{s}", .{first}) };
-            }
-            if (file.refusal) |refusal| {
-                const first = try loader.refusalText(arena, display, refusal);
-                return .{ .failed = try fail(arena, "HookFileInvalid", "{s}", .{first}) };
-            }
-            return .{ .failed = try fail(arena, "HookFileInvalid", "fx cannot read the hook file for this workspace.", .{}) };
+    if (review.fatal) |failure| return .{ .failed = failure };
+    const need_change = review.reviewed.len > 0 or review.trust_folder or review.trust_failed != null;
+    var mcp = false;
+    if (need_change) {
+        var change = trust.approve(arena, home, review.workspace, review.reviewed, .trust) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.HooksChanged => return .{ .failed = try fail(arena, "HooksChanged", "a hook file changed while fx read it; run the command again", .{}) },
+            error.FolderRefused => return .{ .failed = try fail(arena, "FolderRefused", "fx does not trust this folder as a whole.", .{}) },
+            else => return .{ .failed = try errorFailure(arena, err) },
+        };
+        switch (change.mcp) {
+            .none => {},
+            .changed => |value| mcp = value,
+            .failed => |failure| {
+                const message = try mcpFailureMessage(arena, home, failure, "trusted the hooks, but could not trust");
+                change.deinit(arena);
+                return .{ .failed = try fail(arena, "McpTrustNotSaved", "{s}", .{message}) };
+            },
         }
-        var listed_rows: std.ArrayList(Row) = .empty;
-        var reviewed: std.ArrayList(trust.ReviewedHook) = .empty;
-        for (snapshot.entries) |entry| {
-            if (entry.trust_state == .trusted or entry.trust_state == .disabled) continue;
-            try listed_rows.append(arena, .{
-                .hook = entry.hook,
-                .file_path = entry.file_path,
-                .file = entry.file_display,
-                .source = entry.source,
-                .state = entry.trust_state,
-            });
-            try reviewed.append(arena, .{
-                .path = entry.file_path,
-                .id = entry.hook.id,
-                .source = entry.source,
-                .sha256 = trust.hookHash(entry.hook),
-            });
-        }
-        const has_project = snapshot.project.exists or snapshot.project.state == .ok;
-        const need_change = reviewed.items.len > 0 or has_project or snapshot.trust_failed != null;
-        var mcp = false;
-        if (need_change) {
-            var change = trust.approve(arena, home, ws, reviewed.items, .trust) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.HooksChanged => {
-                    if (attempt < 4) continue;
-                    return .{ .failed = try fail(arena, "HooksChanged", "a hook file changed while fx read it; run the command again", .{}) };
-                },
-                error.FolderRefused => return .{ .failed = try fail(arena, "FolderRefused", "fx does not trust this folder as a whole.", .{}) },
-                else => return .{ .failed = try errorFailure(arena, err) },
-            };
-            switch (change.mcp) {
-                .none => {},
-                .changed => |value| mcp = value,
-                .failed => |failure| {
-                    const message = try mcpFailureMessage(arena, home, failure, "trusted the hooks, but could not trust");
-                    change.deinit(arena);
-                    return .{ .failed = try fail(arena, "McpTrustNotSaved", "{s}", .{message}) };
-                },
-            }
-            change.deinit(arena);
-        }
-        return .{ .ok = .{
-            .rows = try listed_rows.toOwnedSlice(arena),
-            .mcp = mcp,
-            .folder = ws,
-            .file = try folder_trust.path(arena, home),
-        } };
+        change.deinit(arena);
     }
-    return .{ .failed = try fail(arena, "HooksChanged", "a hook file changed while fx read it; run the command again", .{}) };
+    return .{ .ok = .{
+        .rows = try arena.dupe(Row, review.rows),
+        .mcp = mcp,
+        .folder = try arena.dupe(u8, review.workspace),
+        .file = try folder_trust.path(arena, home),
+    } };
 }
 
 pub const Untrusted = struct {

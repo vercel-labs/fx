@@ -5,13 +5,9 @@ const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
 const app_session_runtime = @import("../app/app_session_runtime.zig");
 const app_commands = @import("../app/app_commands.zig");
-const app_agent_runtime = @import("../app/app_agent_runtime.zig");
-const app_hook_gate_runtime = @import("../app/app_hook_gate_runtime.zig");
-const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const settings_catalog = @import("../config/settings_catalog.zig");
 const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
@@ -304,6 +300,21 @@ fn appendLegacyCleanup(writer: *std.Io.Writer, cleanup: config_runtime.LegacyCle
     }
 }
 
+const PickerChoice = struct {
+    effort: types.ReasoningEffort,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+    effort_stands: bool = false,
+};
+
+const ModelChange = struct {
+    from: []const u8,
+    to: []const u8,
+    announce: bool,
+    picker: ?PickerChoice,
+    expected_missing_model_wait_gen: u64 = 0,
+};
+
 pub fn Commands(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -527,18 +538,14 @@ pub fn Commands(comptime App: type) type {
         /// the usage.
         pub fn handlePermissions(app: *App, agent: *AppAgent, rest: []const u8) !void {
             if (config_runtime.parsePermissionMode(rest)) |mode| {
-                // A refused mode is not set or saved, so no "mode set" notice follows. A pending one prints its notice
-                // when a hook's answer applies it (app_permission_runtime.finishGatedChange).
-                if (try app_permission_runtime.Runtime(App).trySelectMode(app, agent, mode, .typed) == .applied) {
-                    try app_permission_runtime.Runtime(App).writeModeNotice(app, mode);
-                }
+                try app_permission_runtime.Runtime(App).selectMode(app, agent, mode);
+                try app_permission_runtime.Runtime(App).writeModeNotice(app, mode);
                 return;
             }
 
             if (std.ascii.eqlIgnoreCase(rest, "reset")) {
-                if (try app_permission_runtime.Runtime(App).tryReset(app, agent, .typed) == .applied) {
-                    try app_permission_runtime.Runtime(App).writeResetNotice(app);
-                }
+                try app_permission_runtime.Runtime(App).reset(app, agent);
+                try app_permission_runtime.Runtime(App).writeResetNotice(app);
                 return;
             }
 
@@ -595,7 +602,6 @@ pub fn Commands(comptime App: type) type {
             // on or off changes the setting; any other argument does not, so it asks no hook.
             const requested: ?bool = if (std.ascii.eqlIgnoreCase(trimmed, "off")) false else if (std.ascii.eqlIgnoreCase(trimmed, "on")) true else null;
             if (requested) |enabled| {
-                if (enabled != app.prompt_history.enabled and try app_agent_runtime.holdOnOffSetting(app, .prompt_history, enabled)) return;
                 try applyHistoryNow(app, enabled);
                 return;
             }
@@ -964,7 +970,6 @@ pub fn Commands(comptime App: type) type {
             if (enabled == fastModeOf(app, agent)) return applyFastMode(app, agent, enabled, true, true);
             const availability = fastAvailabilityOf(app, agent);
             if (!try fastChangeAllowed(app, availability, enabled)) return;
-            if (try app_agent_runtime.holdConfigChange(app, agent, setting_change.onOffSettingChange(.fast_mode, enabled))) return;
             try applyFastModeFrom(app, agent, enabled, availability, true, true);
         }
 
@@ -1006,17 +1011,7 @@ pub fn Commands(comptime App: type) type {
         /// decides both, so a catalog that lands between them cannot turn Ultrafast on unchecked.
         pub fn setUltrafastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
             const availability = ultrafastAvailabilityOf(app, agent);
-            const applies = !enabled or availability == .available;
-            if (enabled != agent.worker.ultrafastMode() and applies) {
-                if (try app_agent_runtime.holdConfigChange(app, agent, setting_change.onOffSettingChange(.ultrafast_mode, enabled))) return;
-            }
             try applyUltrafastModeFrom(app, agent, enabled, availability, true, true);
-        }
-
-        /// The ultrafast mode apply step, once no hook holds it. `setUltrafastMode` calls it after its check, and so does
-        /// the settings gate's finish.
-        pub fn applyUltrafastChange(app: *App, agent: *AppAgent, enabled: bool) !void {
-            try applyUltrafastMode(app, agent, enabled, true, true);
         }
 
         /// `agent`'s fast mode: the app's for the agent in context, else the
@@ -1195,29 +1190,6 @@ pub fn Commands(comptime App: type) type {
             none,
         };
 
-        /// Holds an effort change for its ConfigChange hooks (RULES H3). True when it must not apply now: a hook refused it or
-        /// its check waits, or the check could not start. Compares labels, since a ReasoningEffort holds a name. `pick` is a
-        /// model pick whose model changes once the effort is allowed.
-        fn holdEffortChange(
-            app: *App,
-            agent: *AppAgent,
-            effort: types.ReasoningEffort,
-            feedback: setting_change.SettingFeedback,
-            pick: ?setting_change.PickedModel,
-        ) !bool {
-            if (std.mem.eql(u8, effort.label(), agent.effort.label())) return false;
-            return app_agent_runtime.holdConfigChange(app, agent, .{
-                .setting = .effort,
-                .source = settings_catalog.effort_change_source,
-                .old_value = agent.effort.label(),
-                .new_value = effort.label(),
-                .value = effort.label(),
-                .effort = effort,
-                .feedback = feedback,
-                .picked = pick,
-            });
-        }
-
         /// The person chose `choice` for `agent` in the session, which replaces
         /// what the launch chose for it (`Persistence.personChose`).
         fn personChose(app: *App, agent: *AppAgent, choice: session_persistence.Persistence.PersonChoice) void {
@@ -1280,13 +1252,11 @@ pub fn Commands(comptime App: type) type {
         }
 
         pub fn selectEffortFromSettings(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) !void {
-            if (try holdEffortChange(app, agent, effort, .saved, null)) return;
             try applyEffort(app, agent, effort, .saved, true);
         }
 
         /// Applies `effort` to `agent`'s model, saves it, and names it.
         pub fn selectEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) !void {
-            if (try holdEffortChange(app, agent, effort, .named, null)) return;
             try applyEffort(app, agent, effort, .named, true);
         }
 
@@ -1317,7 +1287,6 @@ pub fn Commands(comptime App: type) type {
                 try writeNoEffortLevelsNotice(app, model, "ctrl+t", capabilities.catalog_loading and !capabilities.catalog_listed);
                 return;
             };
-            if (try holdEffortChange(app, agent, next, .none, null)) return;
             try applyEffort(app, agent, next, .none, true);
         }
 
@@ -1428,8 +1397,6 @@ pub fn Commands(comptime App: type) type {
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (RULES H3).
-            const sets_effort = picked.reasoning_efforts.len > 0 or stamped_pick.effort_stands;
-            if (sets_effort and try holdEffortChange(app, target, effort, .none, stamped_pick)) return;
             try continuePickedModel(app, target, stamped_pick, effort, picked);
         }
 
@@ -1441,43 +1408,17 @@ pub fn Commands(comptime App: type) type {
             return .{ .fast = capabilities.supports_fast_mode and fast_mode and !ultrafast, .ultrafast = ultrafast };
         }
 
-        /// The speed a pick changes, for its ConfigChange check, or null when the pick keeps both speeds. A change that
-        /// turns a speed on is named first, so a pick is checked as the speed it chooses.
-        const PickedSpeedChange = struct { setting: settings_catalog.SettingId, enabled: bool };
-
-        fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, capabilities: model_capabilities.Capabilities) ?PickedSpeedChange {
-            const speed = pickedSpeed(app, agent, pick.model, capabilities, pick.fast_mode, pick.ultrafast_mode);
-            const ultrafast_now = agent.worker.ultrafastMode();
-            const fast_now = fastModeOf(app, agent);
-            if (speed.ultrafast and !ultrafast_now) return .{ .setting = .ultrafast_mode, .enabled = true };
-            if (speed.fast and !fast_now) return .{ .setting = .fast_mode, .enabled = true };
-            if (ultrafast_now and !speed.ultrafast) return .{ .setting = .ultrafast_mode, .enabled = false };
-            if (fast_now and !speed.fast) return .{ .setting = .fast_mode, .enabled = false };
-            return null;
-        }
-
-        /// Holds a picker pick's speed change for its ConfigChange check (RULES H3). True when the pick must wait.
-        /// `capabilities` is the picked model's, read once by `continuePickedModel`.
-        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, capabilities: model_capabilities.Capabilities) !bool {
-            const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
-            var setting = setting_change.onOffSettingChange(change.setting, change.enabled);
-            setting.effort = effort;
-            setting.picked = pick;
-            return app_agent_runtime.holdConfigChange(app, agent, setting);
-        }
-
         /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
         /// then the model (RULES H3). A half-applied pick never shows: the speed and the effort apply with the model.
         pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
             const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
-            if (try holdPickedSpeed(app, agent, pick, effort, capabilities)) return;
             try startPickedModel(app, agent, pick, effort, capabilities);
         }
 
         /// Changes the model to a picker pick's model, with the pick's effort and speed. Runs once every check that asks
         /// has allowed the pick.
         pub fn startPickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
-            try startModelChange(app, agent, .{
+            try applyModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = pick.model,
                 .announce = false,
@@ -1670,7 +1611,7 @@ pub fn Commands(comptime App: type) type {
 
         fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool, expected_missing_model_wait_gen: u64) !void {
             dropHeldModelQueryFor(app, agent);
-            try startModelChange(app, agent, .{
+            try applyModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = resolved,
                 .announce = announce,
@@ -1768,28 +1709,6 @@ pub fn Commands(comptime App: type) type {
             app.dropHeldModelQuery("model_chosen");
         }
 
-        /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
-        /// the tick finishes (RULES H3). A busy gate, or a gate that cannot start, refuses the change with a notice (RULES S1).
-        /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
-        /// now; a change that a hook holds reads them again when it finishes.
-        fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
-            if (comptime !@hasField(App, "hook_gate")) return applyModelChange(app, agent, change, picked);
-            if (std.mem.eql(u8, change.from, change.to)) return applyModelChange(app, agent, change, picked);
-            const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(app, agent);
-            const session_id = app_session_runtime.Runtime(App).activeSessionId(agent);
-            const started = app.hook_gate.begin(lifecycle, .{ .model = change }, @intFromPtr(agent), session_id) catch |err| {
-                switch (err) {
-                    error.HookGateBusy => app_permission_runtime.Runtime(App).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
-                    else => {
-                        debug_trace.logf("hooks", "refused the model change: its hook check could not start: {s}", .{@errorName(err)});
-                        app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was refused: its hook check could not start.");
-                    },
-                }
-                return;
-            };
-            if (!started) try applyModelChange(app, agent, change, picked);
-        }
-
         fn activeMissingModelWaitGeneration(agent: *AppAgent) u64 {
             if (comptime !@hasDecl(@TypeOf(agent.worker), "activeMissingModelWaitGeneration")) return 0;
             if (comptime agents.hasAgentField(App, "role")) {
@@ -1801,15 +1720,12 @@ pub fn Commands(comptime App: type) type {
         /// The model change itself and what follows it, once no hook refuses it: replaces the model, starts the
         /// PostModelSwitch check, then finishes what the change asked for. A picker change sets its effort and speed; a
         /// typed change prints its announcement. Both save the choice. Runs on the UI thread.
-        fn applyModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
+        fn applyModelChange(app: *App, agent: *AppAgent, change: ModelChange, picked: ?model_capabilities.Capabilities) !void {
             var arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer arena_state.deinit();
-            // Copied before the change: replacing the model frees the text it was holding.
-            const previous = try arena_state.allocator().dupe(u8, change.from);
             const model_changed = !std.mem.eql(u8, provider_runtime.modelOf(app, agent), change.to);
             try applyResolvedModel(app, agent, change.to);
             personChose(app, agent, .pair);
-            if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
             settleStartModel(app, agent);
             if (change.picker) |choice| {
                 try finishPickerChoiceFrom(
@@ -1861,7 +1777,7 @@ pub fn Commands(comptime App: type) type {
 
         /// A typed change's steps once its model applies: the speed a new model drops, the announcement, and the saved
         /// choice.
-        fn finishTypedChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, model_changed: bool) !void {
+        fn finishTypedChange(app: *App, agent: *AppAgent, change: ModelChange, model_changed: bool) !void {
             if (model_changed and fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, false, false, false);
             }
@@ -1885,13 +1801,13 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
-        fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice) !void {
+        fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: PickerChoice) !void {
             return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model), 0);
         }
 
         /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved
         /// choice. `capabilities` is `model`'s, read once by the caller and decides all three.
-        fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities, expected_wait_gen: u64) !void {
+        fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: PickerChoice, capabilities: model_capabilities.Capabilities, expected_wait_gen: u64) !void {
             var patch = app_session_runtime.SessionPreferencePatch{
                 .provider = provider_runtime.providerOf(app, agent),
                 .model = model,
@@ -1925,53 +1841,6 @@ pub fn Commands(comptime App: type) type {
             if (!app.requestWaitsForUser(agent)) return;
             agent.worker.setContinueSelection(provider_runtime.providerOf(app, agent), model);
             agent.worker.requestRecoveryModelPick();
-        }
-
-        /// Applies or shows a finished PreModelSwitch check (RULES H3). The model changes only when the change still reaches
-        /// the agent it was made for (`gatedTarget`), and no hook refused it; a drop names its cause.
-        pub fn finishGatedModelChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
-            const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
-                .agent => |agent| agent,
-                .dropped => |reach| {
-                    debug_trace.logf("hooks", "dropped the model change: reason={t}", .{reach});
-                    app_permission_runtime.Runtime(App).writeChangeNotice(app, reach.droppedNotice("model change"));
-                    return;
-                },
-            };
-            switch (taken.result.outcome) {
-                .allowed => {},
-                .refused => app_permission_runtime.Runtime(App).writeChangeNotice(app, taken.result.refusal orelse "A hook refused the model change."),
-                .cancelled => app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was cancelled. Its hooks were stopped."),
-            }
-            app_agent_runtime.showHookNotices(app, taken.result.notices, "PreModelSwitch");
-            // A refused or stopped pick changes nothing: its picker ended when
-            // it was submitted.
-            if (taken.result.outcome != .allowed) return;
-            switch (taken.change) {
-                .model => |change| try applyModelChange(app, target, change, null),
-                .permission_mode, .setting, .model_switched => unreachable,
-            }
-        }
-
-        /// Shows a finished PostModelSwitch check (RULES H3): its notices, and its context for the next turn of the session
-        /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
-        /// trace that names the cause. A cancelled check keeps no context.
-        pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
-            const switched = switch (app_agent_runtime.gatedTarget(app, taken)) {
-                .agent => |agent| agent,
-                .dropped => |reach| {
-                    debug_trace.logf("hooks", "dropped the PostModelSwitch result: reason={t}", .{reach});
-                    return;
-                },
-            };
-            if (taken.result.outcome == .cancelled) {
-                app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model switch hooks were stopped.");
-                return;
-            }
-            app_agent_runtime.showHookNotices(app, taken.result.notices, "PostModelSwitch");
-            const framed = taken.result.context orelse return;
-            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, switched).user_hooks orelse return;
-            runtime_user_hooks.queueObservedContext(hooks_runtime, taken.session_id, framed);
         }
 
         /// The model change itself, with no hook asked or announced: replaces the model, syncs the
@@ -5988,4 +5857,31 @@ test "fixed-seed permission evaluation matches stricter of workspace and global 
             permissions.rulesHideTool(c_res.ok.effective, "edit_file"),
         );
     }
+}
+
+test "session_commands a pick whose effort stands keeps its level, and requests fit it once the catalog lists the model" {
+    const alloc = std.testing.allocator;
+    const model = "acme/unlisted-model";
+    var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+    defer app.deinit();
+    app.agent().effort = types.ReasoningEffort.literal("high");
+    const before = app.resolvedModelCapabilities(model);
+    try Commands(FakeApp).selectPickFrom(&app, app.agent(), .{
+        .model = model,
+        .fast_mode = false,
+        .ultrafast_mode = false,
+        .effort_stands = true,
+    }, before, types.ReasoningEffort.literal("high"));
+    try std.testing.expectEqualStrings(model, app.selected_model.items);
+    try std.testing.expectEqualStrings("high", app.agent().effort.label());
+
+    // The catalog lists the model later, without high: the saved level stays, and a request sends the level it fits to.
+    const levels = [_]types.ReasoningEffort{
+        types.ReasoningEffort.literal("low"),
+        types.ReasoningEffort.literal("medium"),
+    };
+    app.setGatewayControls(model, &levels, false);
+    const capabilities = app.resolvedModelCapabilities(model);
+    try std.testing.expectEqualStrings("high", app.agent().effort.label());
+    try std.testing.expectEqualStrings("medium", model_capabilities.effectiveEffort(capabilities, app.agent().effort).label());
 }
