@@ -38,6 +38,21 @@ pub fn spawn_inheriting_fd(
     return process_spawn_inheriting_fd(io.userdata, options, inherited_fd);
 }
 
+/// Rejects NUL bytes in C-string spawn fields.
+pub noinline fn rejectNulBytes(o: std.process.SpawnOptions) error{BadPathName}!void {
+    for (o.argv) |a| try noNul(a);
+    if (o.cwd == .path) try noNul(o.cwd.path);
+    if (o.exe == .explicit) try noNul(o.exe.explicit.path);
+    if (o.environ_map) |m| for (m.keys(), m.values()) |k, v| {
+        try noNul(k);
+        try noNul(v);
+    };
+}
+
+fn noNul(s: []const u8) error{BadPathName}!void {
+    if (std.mem.findScalar(u8, s, 0) != null) return error.BadPathName;
+}
+
 fn process_spawn_inheriting_fd(
     userdata: ?*anyopaque,
     options: std.process.SpawnOptions,
@@ -49,6 +64,7 @@ fn process_spawn_inheriting_fd(
     if (options.inherit_dirs.len != 0 or options.inherit_files.len != 0) return error.OperationUnsupported;
     if (options.argv.len == 0) return error.InvalidName;
     if (options.expand_arg0 == .expand) return error.OperationUnsupported;
+    try rejectNulBytes(options);
 
     const stdin_pipe = if (options.stdin == .pipe) try create_pipe(false) else null;
     errdefer if (stdin_pipe) |pipe| close_pipe(pipe);
@@ -846,4 +862,193 @@ test "Darwin spawn partial setup failure leaves no child behind" {
     const after = try wait_for_children_to_settle(io, before);
     defer reap_new_children(io, before, after);
     try std.testing.expect(!has_new_child(before, after));
+}
+
+fn expect_spawn_bad_path_name(
+    label: []const u8,
+    io: std.Io,
+    result: std.process.SpawnError!std.process.Child,
+) !void {
+    if (result) |spawned| {
+        var child = spawned;
+        child.kill(io);
+        std.debug.print("darwin_process_spawn NUL case unexpectedly spawned: {s}\n", .{label});
+        return error.TestExpectedError;
+    } else |err| {
+        errdefer std.debug.print("darwin_process_spawn NUL case {s} returned {s}\n", .{ label, @errorName(err) });
+        try std.testing.expectEqual(error.BadPathName, err);
+    }
+}
+
+test "embedded NUL: darwin_process_spawn rejects NUL in argv, cwd, and environ_map" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = try darwin_io();
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    const bad_cwd = try alloc.print("{s}\x00extra", .{tmp_path});
+    defer alloc.free(bad_cwd);
+    const bad_cmd = try alloc.print("touch {s}/before.txt\x00 && true", .{tmp_path});
+    defer alloc.free(bad_cmd);
+    const cwd_cmd = try alloc.print("touch {s}/cwd_out.txt", .{tmp_path});
+    defer alloc.free(cwd_cmd);
+
+    var bad_key_env = std.process.Environ.Map.init(alloc);
+    defer bad_key_env.deinit();
+    // Environ.Map.put asserts no NUL in keys; populate the backing map directly to test spawn validation.
+    {
+        const bad_key = try alloc.dupe(u8, "FOO\x00BAR");
+        errdefer alloc.free(bad_key);
+        const bad_key_val = try alloc.dupe(u8, "1");
+        errdefer alloc.free(bad_key_val);
+        try bad_key_env.array_hash_map.put(alloc, bad_key, bad_key_val);
+    }
+
+    var bad_val_env = std.process.Environ.Map.init(alloc);
+    defer bad_val_env.deinit();
+    try bad_val_env.put("FOO", "ok\x00tail");
+
+    const Case = struct {
+        label: []const u8,
+        options: std.process.SpawnOptions,
+    };
+    const cases = [_]Case{
+        .{
+            .label = "argv0",
+            .options = .{
+                .argv = &.{ "/bin/sh\x00extra", "-c", cwd_cmd },
+                .stdin = .pipe,
+                .stdout = .pipe,
+                .stderr = .pipe,
+            },
+        },
+        .{
+            .label = "argv_arg",
+            .options = .{
+                .argv = &.{ "/bin/sh", "-c", bad_cmd },
+                .stdin = .pipe,
+                .stdout = .pipe,
+                .stderr = .pipe,
+            },
+        },
+        .{
+            .label = "cwd_path",
+            .options = .{
+                .argv = &.{ "/bin/sh", "-c", cwd_cmd },
+                .cwd = .{ .path = bad_cwd },
+                .stdin = .pipe,
+                .stdout = .pipe,
+                .stderr = .pipe,
+            },
+        },
+        .{
+            .label = "env_key",
+            .options = .{
+                .argv = &.{ "/bin/sh", "-c", cwd_cmd },
+                .environ_map = &bad_key_env,
+                .stdin = .pipe,
+                .stdout = .pipe,
+                .stderr = .pipe,
+            },
+        },
+        .{
+            .label = "env_value",
+            .options = .{
+                .argv = &.{ "/bin/sh", "-c", cwd_cmd },
+                .environ_map = &bad_val_env,
+                .stdin = .pipe,
+                .stdout = .pipe,
+                .stderr = .pipe,
+            },
+        },
+    };
+
+    const extra_pipe = try create_pipe(false);
+    defer close_pipe(extra_pipe);
+
+    for (cases) |case| {
+        const fds_before = open_fd_snapshot();
+        try expect_spawn_bad_path_name(case.label, io, std.process.spawn(io, case.options));
+        const fds_after = open_fd_snapshot();
+        defer close_new_fds(fds_before, fds_after);
+        try std.testing.expectEqualSlices(bool, &fds_before, &fds_after);
+
+        const inh_before = open_fd_snapshot();
+        try expect_spawn_bad_path_name(case.label, io, spawn_inheriting_fd(io, case.options, extra_pipe[1]));
+        const inh_after = open_fd_snapshot();
+        defer close_new_fds(inh_before, inh_after);
+        try std.testing.expectEqualSlices(bool, &inh_before, &inh_after);
+    }
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "before.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "cwd_out.txt", .{}));
+}
+
+test "embedded NUL: fixed-seed randomized rejectNulBytes invariant" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(0x4e55_4c02);
+    const rng = prng.random();
+    const Gen = struct {
+        fn slice(r: std.Random, a: std.mem.Allocator, min_len: usize) ![]u8 {
+            const buf = try a.alloc(u8, min_len + r.uintLessThan(usize, 12));
+            for (buf) |*b| b.* = 1 + r.uintLessThan(u8, 255);
+            return buf;
+        }
+        fn push(slots: *[16][]u8, mins: *[16]usize, n: *usize, s: []u8, min: usize) void {
+            slots[n.*] = s;
+            mins[n.*] = min;
+            n.* += 1;
+        }
+    };
+    for (0..2048) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const argc = rng.uintLessThan(usize, 5);
+        var argv_buf: [4][]u8 = undefined;
+        var slots: [16][]u8 = undefined;
+        var mins: [16]usize = undefined;
+        var n: usize = 0;
+        for (0..argc) |i| {
+            argv_buf[i] = try Gen.slice(rng, a, 0);
+            Gen.push(&slots, &mins, &n, argv_buf[i], 0);
+        }
+        var opts: std.process.SpawnOptions = .{ .argv = argv_buf[0..argc] };
+        if (rng.boolean()) {
+            const p = try Gen.slice(rng, a, 0);
+            opts.cwd = .{ .path = p };
+            Gen.push(&slots, &mins, &n, p, 0);
+        }
+        if (rng.boolean()) {
+            const p = try Gen.slice(rng, a, 0);
+            opts.exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = p } };
+            Gen.push(&slots, &mins, &n, p, 0);
+        }
+        var env = std.process.Environ.Map.init(a);
+        if (rng.boolean()) {
+            for (0..rng.uintLessThan(usize, 5)) |i| {
+                const k = try Gen.slice(rng, a, 2);
+                k[0] = 'a' + @as(u8, @intCast(i));
+                const v = try Gen.slice(rng, a, 0);
+                try env.array_hash_map.put(a, k, v);
+                Gen.push(&slots, &mins, &n, k, if (i == 0) 0 else 1);
+                Gen.push(&slots, &mins, &n, v, 0);
+            }
+            opts.environ_map = &env;
+        }
+        var has_nul = false;
+        if (rng.boolean() and n > 0) {
+            for (0..1 + rng.uintLessThan(usize, 2)) |_| {
+                const idx = rng.uintLessThan(usize, n);
+                if (slots[idx].len > mins[idx]) {
+                    slots[idx][mins[idx] + rng.uintLessThan(usize, slots[idx].len - mins[idx])] = 0;
+                    has_nul = true;
+                }
+            }
+        }
+        if (has_nul) try std.testing.expectError(error.BadPathName, rejectNulBytes(opts)) else try rejectNulBytes(opts);
+    }
 }

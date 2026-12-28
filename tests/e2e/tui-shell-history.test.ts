@@ -262,7 +262,7 @@ test.skipIf(!tmuxAvailable())(
       (_, index) => `OUT_LINE_${String(index + 1).padStart(2, "0")}`,
     );
     expectLinesOnceInOrder(full, outLines, "Ctrl+O long output", /^OUT_LINE_\d\d$/);
-    expectContains(full, "exit code 1", "Ctrl+O failed output");
+    expectContains(full, "Exit code 1", "Ctrl+O failed output");
     expectContains(full, "HOLD_DONE", "Ctrl+O finished output");
 
     await session.sendText("RESIZE_TURN");

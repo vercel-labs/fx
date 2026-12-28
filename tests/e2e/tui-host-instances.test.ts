@@ -724,6 +724,10 @@ const exitOf = (workspace: string, n: number) => {
   const path = join(workspace, `mcp-exit-${n}.txt`);
   return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
 };
+const errOf = (workspace: string, n: number) => {
+  const path = join(workspace, `mcp-err-${n}.txt`);
+  return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+};
 
 // Which prompt of main's an open approval is: the MCP tool's, or the one of
 // the command whose file `mcp-exit-<n>.txt` it names.
@@ -1754,12 +1758,12 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         session.sendKeysImmediate(["/theme ZZCLOSED", "Enter", "/close", "Enter"]);
         await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
-        expect(await session.captureFullScrollback()).not.toContain("no theme named ZZCLOSED");
+        expect(await session.captureFullScrollback()).not.toContain("No theme named ZZCLOSED");
         await session.sendText("/quit");
         expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
         expect(session.paneStatus().status).toBe(0);
         const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
-        expect(printed.split("no theme named ZZCLOSED").length - 1).toBe(1);
+        expect(printed.split("No theme named ZZCLOSED").length - 1).toBe(1);
       });
     },
     TIMEOUT,
@@ -3068,17 +3072,17 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent's command's fx mcp call asks the person on main's screen in a run main started and after it ends, and Allow for this session lets its next call run with no prompt",
+    "a subagent's command's fx mcp call asks the person on main's screen while its run is in flight, reuses Allow for this session, and is refused after the run ends",
     async () => {
       const hold = held();
       const seen = { childDone: false, reported: false };
-      const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3)].join("; ");
+      const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3), mcpCallStep(4, "go4")].join("; ");
       const trace = join(tmpdir(), `fx-subagent-mcp-call-${process.pid}-${Date.now()}.log`);
       const reportedBlocked = () => existsSync(trace) && /subagent report agent=\S+ activity=blocked/.test(readFileSync(trace, "utf8"));
       // In auto the reviewer clears the command, and the rule makes each call
       // of the tool need a person.
       try {
-        await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } }, env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "program_status" } }, async ({ home, workspace, session }) => {
+        await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } }, env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "program_status,host,mcp-call" } }, async ({ home, workspace, session }) => {
           useMcpCallFixture(home);
           await session.waitForComposer(15_000);
           await session.sendText("SUBCALL_1 start alpha");
@@ -3095,20 +3099,317 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.sendKeys("1");
           await waitUntil("the first call", () => exitOf(workspace, 1) !== "", 30_000, session);
           expect(exitOf(workspace, 1)).toBe("exit=0");
-          // The run ends, and main hears alpha's report.
-          hold.release();
-          await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
-          // The command's next call comes after the run ended: it asks the
-          // person on main's screen again, through alpha's own worker.
+          // A second in-run call asks again; Allow for this session lets the
+          // third in-run call proceed without another prompt.
           writeFileSync(join(workspace, "go2"), "");
-          await waitShows(session, "alpha's call prompt after its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+          await waitShows(session, "alpha's second call prompt in its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
           await session.sendKeys("2");
           await waitUntil("the second and third calls", () => exitOf(workspace, 3) !== "", 30_000, session);
           expect(exitOf(workspace, 2)).toBe("exit=0");
-          // Allow for this session holds for the command's next call.
           expect(exitOf(workspace, 3)).toBe("exit=0");
           expect(approvalOpen(await session.capturePane())).toBe(false);
+          // Once the run ends, main hears alpha's report and a later call from
+          // the same command is refused without opening a prompt.
+          hold.release();
+          await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
+          await waitUntil("alpha's run ended trace", () => traceHas(trace, "child_run_ended"), 20_000, session);
+          writeFileSync(join(workspace, "go4"), "");
+          await waitUntil("the post-run call", () => exitOf(workspace, 4) !== "", 30_000, session);
+          expect(exitOf(workspace, 4), `trace=${trace} err=${errOf(workspace, 4)}`).toBe("exit=5");
+          expect(errOf(workspace, 4), `trace=${trace}`).toContain("has ended");
+          expect(approvalOpen(await session.capturePane())).toBe(false);
         });
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call follows a parent mode downgrade to a mode with a deny rule",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      const command = [mcpCallStep(1), mcpCallStep(2, "go2")].join("; ");
+      const trace = join(tmpdir(), `fx-subagent-mcp-downgrade-${process.pid}-${Date.now()}.log`);
+      try {
+        await withHost(
+          subagentCalls(command, hold, seen),
+          {
+            settings: { permission: { mcp_fixture_echo: "deny" } },
+            env: { FX_PERMISSION_MODE: "full-access", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" },
+          },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            // Omit permission_mode so alpha inherits main's live mode.
+            writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"] });
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await waitUntil("the call before downgrade", () => exitOf(workspace, 1) !== "", 45_000, session);
+            expect(exitOf(workspace, 1), `trace=${trace}`).toBe("exit=0");
+            await session.waitForComposer(15_000);
+            await session.sendText("/permissions auto");
+            await session.waitForText("mode set to auto", 15_000);
+            expect(seen.childDone).toBe(false);
+            writeFileSync(join(workspace, "go2"), "");
+            await waitUntil("the call after downgrade", () => exitOf(workspace, 2) !== "", 30_000, session);
+            expect(exitOf(workspace, 2), `trace=${trace} err=${errOf(workspace, 2)}`).toBe("exit=5");
+            expect(errOf(workspace, 2), `trace=${trace}`).toContain("did not run");
+            expect(errOf(workspace, 2), `trace=${trace}`).not.toContain("has ended");
+            hold.release();
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call follows a reloaded deny rule while its run is in flight",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      const command = [mcpCallStep(1), mcpCallStep(2, "go2")].join("; ");
+      const trace = join(tmpdir(), `fx-subagent-mcp-reload-${process.pid}-${Date.now()}.log`);
+      try {
+        await withHost(
+          subagentCalls(command, hold, seen),
+          {
+            settings: { permission: { mcp_fixture_echo: "allow", bash: { "*": "allow" } } },
+            env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" },
+          },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await waitUntil("the call before reload", () => exitOf(workspace, 1) !== "", 45_000, session);
+            expect(exitOf(workspace, 1), `trace=${trace}`).toBe("exit=0");
+            await session.waitForComposer(15_000);
+            writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: { mcp_fixture_echo: "deny", bash: { "*": "allow" } } }));
+            await session.sendText('/allowlist global add command "echo reload-trigger"');
+            await waitShows(session, "the allowlist update notice", (pane) => pane.includes("reload-trigger"), 20_000);
+            expect(seen.childDone).toBe(false);
+            writeFileSync(join(workspace, "go2"), "");
+            await waitUntil("the call after reload", () => exitOf(workspace, 2) !== "", 30_000, session);
+            expect(exitOf(workspace, 2), `trace=${trace} err=${errOf(workspace, 2)}`).toBe("exit=5");
+            expect(errOf(workspace, 2), `trace=${trace}`).toContain("did not run");
+            expect(errOf(workspace, 2), `trace=${trace}`).not.toContain("has ended");
+            hold.release();
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call asks again after /permissions reset clears a grant captured at admission",
+    async () => {
+      const hold = held();
+      const command = `: > sh-ready; ${mcpCallStep(1, "go1")}`;
+      const trace = join(tmpdir(), `fx-subagent-mcp-reset-${process.pid}-${Date.now()}.log`);
+      const respond = async (body: string): Promise<Response> => {
+        const texts = userTexts(body);
+        if ((texts[0] ?? "").includes("SUBCALL_TASK_1")) {
+          if (resultsSince(body, /SUBCALL_TASK_1/) === 0) {
+            return call("child_call_1", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command } });
+          }
+          await hold.promise;
+          return text("child_done_1", "SUBCALL_CHILD_DONE_1");
+        }
+        const latest = texts.at(-1) ?? "";
+        if (latest.includes("GRANT_SEED_1")) {
+          const results = resultsSince(body, /GRANT_SEED_1/);
+          if (results === 0) return call("seed_open", "toolbox", { open: "mcp_fixture_echo" });
+          if (results === 1) return call("seed_run", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "seed" } });
+          return text("seed_done", "GRANT_SEED_DONE");
+        }
+        if (latest.includes("SUBCALL_1 ")) {
+          if (resultsSince(body, /SUBCALL_1 /) === 0) {
+            return call("start_sub_1", "subagent", { request: { action: "message", agent: "alpha", profile: "caller", message: "SUBCALL_TASK_1 run" } });
+          }
+          return text("sent_1", "SUBCALL_SENT_1");
+        }
+        return text("rep_1", "SUBCALL_REP_1");
+      };
+      try {
+        await withHost(
+          respond,
+          {
+            settings: { permission: { mcp_fixture_echo: "ask" } },
+            env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" },
+          },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            await session.waitForComposer(15_000);
+            await session.sendText("GRANT_SEED_1");
+            await waitShows(session, "main's MCP prompt", (pane) => pane.includes(MCP_PROMPT), 45_000);
+            await session.sendKeys("2");
+            await session.waitForText("GRANT_SEED_DONE", 45_000);
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await session.waitForText("SUBCALL_SENT_1", 45_000);
+            await waitUntil("alpha's shell ready", () => existsSync(join(workspace, "sh-ready")), 45_000, session);
+            const grants = await resetSessionGrants(session);
+            expect(grants.before).toMatch(/Session grants +1$/);
+            expect(grants.after).toMatch(/Session grants +none$/);
+            writeFileSync(join(workspace, "go1"), "");
+            const outcome = await session.waitForPane(
+              (pane) => (pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT)) || exitOf(workspace, 1) !== "",
+              30_000,
+            );
+            const prompted = outcome.includes("Subagent alpha needs permission") && outcome.includes(MCP_PROMPT);
+            if (prompted) await session.sendKeys("3");
+            hold.release();
+            expect(prompted, `expected prompt after /permissions reset; trace=${trace} exit=${exitOf(workspace, 1)} err=${errOf(workspace, 1)}`).toBe(true);
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's second run can make fx mcp call again after its first run finished and a post-run call was refused",
+    async () => {
+      const hold1 = held();
+      const hold2 = held();
+      const seen = { reported1: false };
+      const cmd1 = [mcpCallStep(1), mcpCallStep(2, "go2")].join("; ");
+      const cmd2 = mcpCallStep(3);
+      const trace = join(tmpdir(), `fx-subagent-mcp-reuse-${process.pid}-${Date.now()}.log`);
+      const respond = async (body: string): Promise<Response> => {
+        const texts = userTexts(body);
+        if ((texts[0] ?? "").includes("SUBCALL_TASK_1")) {
+          if (texts.some((value) => value.includes("SUBCALL_TASK_2"))) {
+            if (resultsSince(body, /SUBCALL_TASK_2/) === 0) {
+              return call("child_call_2", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command: cmd2 } });
+            }
+            await hold2.promise;
+            return text("child_done_2", "SUBCALL_CHILD_DONE_2");
+          }
+          if (resultsSince(body, /SUBCALL_TASK_1/) === 0) {
+            return call("child_call_1", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command: cmd1 } });
+          }
+          await hold1.promise;
+          return text("child_done_1", "SUBCALL_CHILD_DONE_1");
+        }
+        const latest = texts.at(-1) ?? "";
+        if (latest.includes("SUBCALL_CHILD_DONE_2")) return text("rep_2", "SUBCALL_REP_2");
+        if (latest.includes("SUBCALL_CHILD_DONE_1")) {
+          seen.reported1 = true;
+          return text("rep_1", "SUBCALL_REP_1");
+        }
+        if (latest.includes("SUBCALL_2 ")) {
+          if (resultsSince(body, /SUBCALL_2 /) === 0) {
+            return call("start_sub_2", "subagent", { request: { action: "message", agent: "alpha", message: "SUBCALL_TASK_2 run again" } });
+          }
+          return text("sent_2", "SUBCALL_SENT_2");
+        }
+        if (resultsSince(body, /SUBCALL_1 /) === 0) {
+          return call("start_sub_1", "subagent", { request: { action: "message", agent: "alpha", profile: "caller", message: "SUBCALL_TASK_1 run" } });
+        }
+        return text("sent_1", "SUBCALL_SENT_1");
+      };
+      try {
+        await withHost(
+          respond,
+          { env: { FX_PERMISSION_MODE: "full-access", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" } },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"] });
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await waitUntil("first run call", () => exitOf(workspace, 1) !== "", 45_000, session);
+            expect(exitOf(workspace, 1), `trace=${trace}`).toBe("exit=0");
+            hold1.release();
+            await waitUntil("first run report", () => seen.reported1, 45_000, session);
+            await waitUntil("first run ended trace", () => traceHas(trace, "child_run_ended"), 20_000, session);
+            writeFileSync(join(workspace, "go2"), "");
+            await waitUntil("post-run call", () => exitOf(workspace, 2) !== "", 30_000, session);
+            expect(exitOf(workspace, 2), `trace=${trace} err=${errOf(workspace, 2)}`).toBe("exit=5");
+            expect(errOf(workspace, 2), `trace=${trace}`).toContain("has ended");
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_2 resume alpha");
+            await waitUntil("second run call", () => exitOf(workspace, 3) !== "", 45_000, session);
+            expect(exitOf(workspace, 3), `trace=${trace} err=${errOf(workspace, 3)}`).toBe("exit=0");
+            hold2.release();
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call matches live permission mode across a seeded sequence of transitions",
+    async () => {
+      let state = 0x13579bdf >>> 0;
+      const nextBit = () => {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        return (state >>> 0) & 1;
+      };
+      const modes: Array<"full-access" | "auto"> = Array.from({ length: 8 }, () => (nextBit() === 0 ? "auto" : "full-access"));
+      expect(modes.includes("auto") && modes.includes("full-access")).toBe(true);
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      const command = [
+        ": > sh-ready",
+        ...modes.map((_, index) => mcpCallStep(index + 1, `go${index + 1}`)),
+        mcpCallStep(modes.length + 1, `go${modes.length + 1}`),
+      ].join("; ");
+      const trace = join(tmpdir(), `fx-subagent-mcp-seq-${process.pid}-${Date.now()}.log`);
+      try {
+        await withHost(
+          subagentCalls(command, hold, seen),
+          {
+            settings: { permission: { mcp_fixture_echo: "deny" } },
+            env: { FX_PERMISSION_MODE: "full-access", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" },
+          },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"] });
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await session.waitForText("SUBCALL_SENT_1", 45_000);
+            await waitUntil("alpha's shell ready", () => existsSync(join(workspace, "sh-ready")), 45_000, session);
+            let current: "full-access" | "auto" = "full-access";
+            for (let index = 0; index < modes.length; index += 1) {
+              const target = modes[index]!;
+              const step = index + 1;
+              if (target !== current) {
+                await session.waitForComposer(15_000);
+                await session.sendText(`/permissions ${target}`);
+                const footerPrefix = target === "full-access" ? "full access · " : "auto · ";
+                await waitShows(session, `footer mode ${target} at step ${step}`, (pane) => pane.split("\n").some((line) => line.startsWith(footerPrefix)), 15_000);
+                current = target;
+              }
+              writeFileSync(join(workspace, `go${step}`), "");
+              await waitUntil(`probe ${step} (${target})`, () => exitOf(workspace, step) !== "", 30_000, session);
+              const expected = target === "full-access" ? "exit=0" : "exit=5";
+              expect(exitOf(workspace, step), `step=${step} mode=${target} trace=${trace} err=${errOf(workspace, step)}`).toBe(expected);
+            }
+            hold.release();
+            await waitUntil("alpha's report", () => seen.reported, 45_000, session);
+            await waitUntil("child_run_ended trace", () => traceHas(trace, "child_run_ended"), 20_000, session);
+            const finalStep = modes.length + 1;
+            writeFileSync(join(workspace, `go${finalStep}`), "");
+            await waitUntil("post-run probe", () => exitOf(workspace, finalStep) !== "", 30_000, session);
+            expect(exitOf(workspace, finalStep), `post-run trace=${trace} err=${errOf(workspace, finalStep)}`).toBe("exit=5");
+            expect(errOf(workspace, finalStep), `trace=${trace}`).toContain("has ended");
+          },
+        );
       } finally {
         rmSync(trace, { force: true });
       }
@@ -4939,8 +5240,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         expect(list).not.toContain("Step limit");
         expect(list).toContain("Agents 3");
         expect(list).toMatch(instanceRow(1));
-        expect(list).toMatch(/^ {2}fx 2 {2,}new session {2,}idle {2,}\S+\s*$/m);
-        expect(list).toMatch(/^ {2}fx 3 {2,}new session {2,}idle {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}fx 2 {2,}New session {2,}idle {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}fx 3 {2,}New session {2,}idle {2,}\S+\s*$/m);
         expect(list).toContain(LIST_HINT);
         // The list opens on the agent on screen.
         expect(agentRows(await session.capturePaneEscapes())).toEqual([

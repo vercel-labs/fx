@@ -272,7 +272,6 @@ const default_max_agent_steps: usize = agent_steps.default_max_agent_steps;
 const native_gateway_provider = builtin_gateway.provider;
 const max_history_turns = agents.max_history_turns;
 const max_list_entries: usize = 100;
-const max_read_file_bytes: usize = 50 * 1024;
 const max_read_file_lines: usize = tool_dispatch.default_max_read_file_lines;
 const max_read_file_line_len: usize = 2000;
 const max_command_output_bytes: usize = 64 * 1024;
@@ -3587,7 +3586,7 @@ const App = struct {
 
     /// The refresh of `agent`'s selected tool, under the agent's own mode and MCP view.
     pub fn snapshotMcpDefinition(self: *App, agent: *agents.Agent, alloc: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
-        return AgentAppRuntime.snapshotMcpDefinition(self, agent, alloc, name, known, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.snapshotMcpDefinition(self, agent, alloc, name, known, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn snapshotMcpToolNames(self: *App, alloc: Allocator) ![][]u8 {
@@ -3690,7 +3689,7 @@ const App = struct {
         agent: *agents.Agent,
         admission: subagent_domain.AdmissionSnapshot,
     ) tool_runtime.Context {
-        return AgentAppRuntime.toolContextForSubagent(self, agent, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl(), admission);
+        return AgentAppRuntime.toolContextForSubagent(self, agent, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl(), admission);
     }
 
     pub fn bindSubagentWorker(
@@ -3913,15 +3912,15 @@ const App = struct {
     }
 
     pub fn describeToolAction(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return AgentAppRuntime.describeToolAction(self, agent, arena, call, display_target, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.describeToolAction(self, agent, arena, call, display_target, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn resolveToolActionDisplayTarget(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall) !?[]const u8 {
-        return AgentAppRuntime.resolveToolActionDisplayTarget(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.resolveToolActionDisplayTarget(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn resolveCommandPlacement(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall) !?types.CommandPlacement {
-        return AgentAppRuntime.resolveCommandPlacement(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.resolveCommandPlacement(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn describeToolActionWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -3929,7 +3928,7 @@ const App = struct {
     }
 
     pub fn describeToolActionCompleted(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return AgentAppRuntime.describeToolActionCompleted(self, agent, arena, call, display_target, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.describeToolActionCompleted(self, agent, arena, call, display_target, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn describeToolActionCompletedWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -3937,7 +3936,7 @@ const App = struct {
     }
 
     pub fn describeToolActionDenied(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return AgentAppRuntime.describeToolActionDenied(self, agent, arena, call, display_target, label, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.describeToolActionDenied(self, agent, arena, call, display_target, label, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn describeToolActionDeniedWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -3945,11 +3944,11 @@ const App = struct {
     }
 
     pub fn requestToolPermissionSync(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) !command_admission.PermissionOutcome {
-        return AgentAppRuntime.requestToolPermissionSync(self, agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.requestToolPermissionSync(self, agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn instructionReadAllowed(self: *App, agent: *agents.Agent, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
-        return AgentAppRuntime.instructionReadAllowed(self, agent, arena, path, permission_mode, local_grants, live_authority, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.instructionReadAllowed(self, agent, arena, path, permission_mode, local_grants, live_authority, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn requestToolPermissionSyncWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) !command_admission.PermissionOutcome {
@@ -3957,23 +3956,23 @@ const App = struct {
     }
 
     pub fn requestPreparedFileMutationPermissionSyncWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
-        return AgentAppRuntime.requestPreparedFileMutationPermissionSync(self, agent, arena, call, prepared, review_turn, permission_mode, local_grants, live_authority, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.requestPreparedFileMutationPermissionSync(self, agent, arena, call, prepared, review_turn, permission_mode, local_grants, live_authority, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn validateToolCallTexts(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
-        return AgentAppRuntime.validateToolCallTexts(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.validateToolCallTexts(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn resolveUnselectedMcpTool(self: *App, agent: *agents.Agent, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
-        return AgentAppRuntime.resolveUnselectedMcpTool(self, agent, arena, name, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.resolveUnselectedMcpTool(self, agent, arena, name, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn checkToolAvailability(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall) !?[]const u8 {
-        return AgentAppRuntime.checkToolAvailability(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.checkToolAvailability(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn permissionTargetForCall(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return AgentAppRuntime.permissionTargetForCall(self, agent, arena, call, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.permissionTargetForCall(self, agent, arena, call, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn permissionTargetForCallWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -3981,7 +3980,7 @@ const App = struct {
     }
 
     pub fn mcpPermissionForCallWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
-        return AgentAppRuntime.mcpPermissionForCall(self, agent, arena, call, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.mcpPermissionForCall(self, agent, arena, call, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn preparePermissionStateAction(
@@ -3996,7 +3995,6 @@ const App = struct {
             arena,
             &ignored_list_entries,
             max_list_entries,
-            max_read_file_bytes,
             max_read_file_lines,
             max_read_file_line_len,
             max_command_output_bytes,
@@ -4329,7 +4327,7 @@ const App = struct {
                 return agent_runtime.unavailableHostToolResult(request.result_allocator);
             }
         }
-        return AgentAppRuntime.executeToolCall(self, agent, request, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        return AgentAppRuntime.executeToolCall(self, agent, request, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn executeToolCallWithAdvertised(self: *App, agent: *agents.Agent, request: agent_runtime.ToolExecutionRequest) !ToolExecutionResult {
@@ -4343,7 +4341,6 @@ const App = struct {
             session_id,
             &ignored_list_entries,
             max_list_entries,
-            max_read_file_bytes,
             max_read_file_lines,
             max_read_file_line_len,
             max_command_output_bytes,
@@ -4359,7 +4356,6 @@ const App = struct {
             turn_id,
             &ignored_list_entries,
             max_list_entries,
-            max_read_file_bytes,
             max_read_file_lines,
             max_read_file_line_len,
             max_command_output_bytes,
@@ -4374,11 +4370,11 @@ const App = struct {
     }
 
     pub fn appendRuntimeContextMessage(self: *App, agent: *agents.Agent, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
-        try AgentAppRuntime.appendTransientRuntimeContextMessage(self, agent, arena, model, messages, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        try AgentAppRuntime.appendTransientRuntimeContextMessage(self, agent, arena, model, messages, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn appendStaticContextMessage(self: *App, agent: *agents.Agent, arena: Allocator, messages: *std.ArrayList(ChatMessage)) !void {
-        try AgentAppRuntime.appendStaticContextMessage(self, agent, arena, messages, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        try AgentAppRuntime.appendStaticContextMessage(self, agent, arena, messages, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
         if (comptime host_target.is_wasm) {
             try messages.append(arena, .{
                 .role = .system,
@@ -5882,7 +5878,7 @@ const App = struct {
         SessionAppRuntime.ensureTranscriptWindow(self, agent);
         const was_paused_by_prompt = app_callbacks.Bindings(App).pacerPausedByPrompt(self, agent);
         const handlers = app_callbacks.Bindings(App).workerEventHandlers(agent);
-        AgentAppRuntime.serviceMcpCallBuilds(self, agent, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        AgentAppRuntime.serviceMcpCallBuilds(self, agent, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
         try tickAgentWorkerOnce(self, agent, handlers);
         const now_paused_by_prompt = app_callbacks.Bindings(App).pacerPausedByPrompt(self, agent);
         if (!was_paused_by_prompt and now_paused_by_prompt and agent.worker.hasPendingEvents()) {
@@ -8457,7 +8453,6 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .skill_root_policy = builtin_skills.root_policy,
         .ignored_list_entries = &ignored_list_entries,
         .max_list_entries = max_list_entries,
-        .max_read_file_bytes = max_read_file_bytes,
         .max_read_file_lines = max_read_file_lines,
         .max_read_file_line_len = max_read_file_line_len,
         .max_command_output_bytes = max_command_output_bytes,
@@ -8496,7 +8491,6 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .skill_root_policy = builtin_skills.root_policy,
         .ignored_list_entries = &.{},
         .max_list_entries = 0,
-        .max_read_file_bytes = 0,
         .max_read_file_lines = 0,
         .max_read_file_line_len = 0,
         .max_command_output_bytes = 0,
@@ -8535,7 +8529,6 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .skill_root_policy = builtin_skills.root_policy,
         .ignored_list_entries = &.{},
         .max_list_entries = 0,
-        .max_read_file_bytes = 0,
         .max_read_file_lines = 0,
         .max_read_file_line_len = 0,
         .max_command_output_bytes = 0,
@@ -17225,9 +17218,9 @@ test "a hidden agent's clipboard read waits while a scrollback handoff is pendin
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .idle);
     // Its note shows in the status line, and no transcript holds it.
-    try std.testing.expectEqualStrings("no image found on clipboard", app.status_note.text(io_mod.milliTimestamp()));
-    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, "no image found on clipboard") == null);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "no image found on clipboard") == null);
+    try std.testing.expectEqualStrings("No image found on clipboard", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, "No image found on clipboard") == null);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "No image found on clipboard") == null);
 }
 
 test "closing the first instance makes its clipboard read finish without it and drop the image with a notice" {
@@ -17272,8 +17265,8 @@ test "closing the first instance makes its clipboard read finish without it and 
     try waitClipboardReadDoneForTest(&app.clipboard_read);
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .idle);
-    try std.testing.expectEqualStrings("clipboard image not attached: the agent that asked has closed", app.status_note.text(io_mod.milliTimestamp()));
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "clipboard image not attached: the agent that asked has closed") == null);
+    try std.testing.expectEqualStrings("Clipboard image not attached: the agent that asked has closed", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Clipboard image not attached: the agent that asked has closed") == null);
     try std.testing.expectEqual(@as(usize, 0), app.main_screen.draft.edit.input.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
 }
@@ -17612,7 +17605,7 @@ test "the per-step refresh of an MCP tool takes the rules of the mode of the age
 
 /// The rules the context copies live in `arena`.
 fn tuiToolContext(app: *App, agent: *agents.Agent, arena: Allocator) !tool_runtime.Context {
-    return App.AgentAppRuntime.toolContext(app, agent, arena, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    return App.AgentAppRuntime.toolContext(app, agent, arena, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
 }
 
 /// The context ACP and `fx ask` give a run: `tui`'s, with the MCP operations
@@ -22439,7 +22432,7 @@ test "the agent list holds a subagent among the working ones until its finished 
     try std.testing.expectEqualStrings("idle", applied.rows[1].state);
 }
 
-/// What main's "waiting on N subagents" row counts, with `children` owned by
+/// What main's "Waiting on N subagents" row counts, with `children` owned by
 /// main. The host is only compared, never read, so it is set for this call
 /// alone: the list reads a host it is given.
 fn waitCountOwnedByMain(app: *App, children: []const *app_agents_runtime.ChildAgent) usize {
@@ -22521,8 +22514,8 @@ fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
     for (1..grid.rows + 1) |row| {
         row_text.clearRetainingCapacity();
         try grid.rowTextTrimmed(@intCast(row), &row_text);
-        if (std.mem.startsWith(u8, row_text.items, "  waiting on ")) row_text.items[0] = '*';
-        if (std.mem.startsWith(u8, row_text.items, "• waiting on ")) try row_text.replaceRange(alloc, 0, "•".len, "*");
+        if (std.mem.startsWith(u8, row_text.items, "  Waiting on ")) row_text.items[0] = '*';
+        if (std.mem.startsWith(u8, row_text.items, "• Waiting on ")) try row_text.replaceRange(alloc, 0, "•".len, "*");
         for ([_][]const u8{ "Working", "Thinking" }) |word| {
             if (std.mem.startsWith(u8, row_text.items, "  ") and std.mem.startsWith(u8, row_text.items[2..], word)) row_text.items[0] = '*';
             if (std.mem.startsWith(u8, row_text.items, "• ") and std.mem.startsWith(u8, row_text.items["• ".len..], word)) try row_text.replaceRange(alloc, 0, "•".len, "*");
@@ -22596,7 +22589,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
         "\n" ++
         "  6m 25s (↑14 ↓30k)\n" ++
         "\n" ++
-        "* waiting on 1 subagent · ↓ to view\n";
+        "* Waiting on 1 subagent · ↓ to view\n";
     try std.testing.expectEqualStrings(
         text_utils.repeat("previous answer\n", 4) ++ summary_to_wait ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
         idle,
@@ -25961,7 +25954,7 @@ test "a subagent's tools work under its admission, with no subagent host" {
         fn run(admission: *subagent_domain.AdmissionSnapshot, a: *App, agent: *agents.Agent) anyerror!void {
             var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena_state.deinit();
-            const ctx = try App.AgentAppRuntime.toolContext(a, agent, arena_state.allocator(), &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+            const ctx = try App.AgentAppRuntime.toolContext(a, agent, arena_state.allocator(), &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
             try std.testing.expect(ctx.subagent_host == null);
             try std.testing.expect(ctx.subagent_caller_id == null);
             try std.testing.expectEqual(types.PermissionMode.ask, ctx.permission_mode);
@@ -25982,7 +25975,7 @@ test "a subagent's tools work under its admission, with no subagent host" {
     // The first instance's own tool context follows its own mode.
     var main_arena = std.heap.ArenaAllocator.init(alloc);
     defer main_arena.deinit();
-    const main_ctx = try App.AgentAppRuntime.toolContext(&app, (&app).screenAgent(), main_arena.allocator(), &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    const main_ctx = try App.AgentAppRuntime.toolContext(&app, (&app).screenAgent(), main_arena.allocator(), &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     try std.testing.expectEqual(types.PermissionMode.yolo, main_ctx.permission_mode);
     try std.testing.expect(main_ctx.worker == &app.main_agent.worker);
     try std.testing.expect(main_ctx.lifecycle_scope.kind == .interactive);
@@ -26218,7 +26211,7 @@ test "subagents' workers and main's worker add approvals while main's worker and
             defer arena.deinit();
             while (self.writing()) {
                 _ = arena.reset(.retain_capacity);
-                _ = App.AgentAppRuntime.toolContext(self.app, &self.app.main_agent, arena.allocator(), &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl()) catch continue;
+                _ = App.AgentAppRuntime.toolContext(self.app, &self.app.main_agent, arena.allocator(), &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl()) catch continue;
                 const own = [_]types.PermissionGrant{.{ .tool_name = @constCast("skill"), .target_path = @constCast("m-own"), .shell_epoch = 0 }};
                 self.check(App.AgentAppRuntime.mergeLiveGrants(self.app, &self.app.main_agent, arena.allocator(), &own));
             }
@@ -31220,7 +31213,7 @@ test "a clipboard image read that ends while a key field takes keys is dropped w
         try App.InputAppRuntime.collectClipboardImageFacts(&app);
 
         try std.testing.expect(app.clipboard_read.phase == .idle);
-        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while a sign-in field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "Image not attached while a sign-in field is open; paste again");
     }
 }
 
@@ -31250,7 +31243,7 @@ test "a terminal clipboard image that arrives while a key field takes keys is dr
         try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
         try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
-        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while a sign-in field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "Image not attached while a sign-in field is open; paste again");
     }
 }
 
@@ -31286,7 +31279,7 @@ test "a terminal paste event's text that arrives while a key field takes keys is
         try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
         try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
-        try expectKeyFieldKeptOverClipboard(&app, field, "paste not added while a sign-in field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "Paste not added while a sign-in field is open; paste again");
     }
 }
 
@@ -31314,7 +31307,7 @@ test "a bracketed paste into the composer that ends after a worker's Gemini key 
     try std.testing.expect(app.input_runtime.paste.owner == .none);
 
     try sendTerminalBytes(&app, "sk-test");
-    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while a sign-in field is open; paste again");
+    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "Paste not added while a sign-in field is open; paste again");
 }
 
 test "a terminal paste event's text for the composer that lands while a bracketed paste into a key field is still arriving leaves that paste alone, and the key arrives whole" {
@@ -31356,8 +31349,8 @@ test "a terminal paste event's text for the composer that lands while a brackete
 
             try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
             try std.testing.expectEqual(@TypeOf(app.input_runtime.paste.owner).auth_picker, app.input_runtime.paste.owner);
-            try std.testing.expectEqualStrings("paste not added while a sign-in field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
-            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while a sign-in field is open; paste again") == null);
+            try std.testing.expectEqualStrings("Paste not added while a sign-in field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Paste not added while a sign-in field is open; paste again") == null);
 
             try sendTerminalBytes(&app, tail);
             try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
@@ -31465,8 +31458,8 @@ test "a clipboard image or text that arrives while the sign-in picker's staged k
             try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
             try std.testing.expect(app.clipboard_read.phase == .idle);
             try expectStagedKeyFieldKeptOverClipboard(&app, switch (arrival) {
-                .terminal_image, .clipboard_read_image => "image not attached while a sign-in field is open; paste again",
-                .paste_event_text => "paste not added while a sign-in field is open; paste again",
+                .terminal_image, .clipboard_read_image => "Image not attached while a sign-in field is open; paste again",
+                .paste_event_text => "Paste not added while a sign-in field is open; paste again",
             });
         }
     }
@@ -31542,8 +31535,8 @@ test "a paste event or Ctrl+V the person makes while a turn hides the sign-in pi
                     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
                     const notice = switch (arrival) {
-                        .terminal_image => "image not attached because a sign-in field opened during it; paste again",
-                        .paste_event_text => "paste not added because a sign-in field opened during it; paste again",
+                        .terminal_image => "Image not attached because a sign-in field opened during it; paste again",
+                        .paste_event_text => "Paste not added because a sign-in field opened during it; paste again",
                     };
                     try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
                     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
@@ -31602,8 +31595,8 @@ test "a clipboard image or text that arrives while a /provider key saves is drop
             try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
             try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
             const notice = switch (arrival) {
-                .terminal_image => "image not attached while a sign-in field is open; paste again",
-                .paste_event_text => "paste not added while a sign-in field is open; paste again",
+                .terminal_image => "Image not attached while a sign-in field is open; paste again",
+                .paste_event_text => "Paste not added while a sign-in field is open; paste again",
             };
             try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
             try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
@@ -34152,7 +34145,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try flushFrameForTest(&app);
     const rem_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(rem_screen);
-    try std.testing.expect(std.mem.find(u8, rem_screen, "waiting on") == null);
+    try std.testing.expect(std.mem.find(u8, rem_screen, "Waiting on") == null);
     try std.testing.expect(std.mem.find(u8, rem_screen, "1 reminder") != null);
     try std.testing.expect(std.mem.find(u8, rem_screen, "1 monitor") == null);
 
@@ -34170,13 +34163,13 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
 
     const single_wait = app.subagentWaitStatus();
     try std.testing.expectEqual(1, single_wait.monitors.count);
-    try std.testing.expect(std.mem.startsWith(u8, single_wait.label, "• waiting on 1 monitor (18m4"));
+    try std.testing.expect(std.mem.startsWith(u8, single_wait.label, "• Waiting on 1 monitor (18m4"));
     try std.testing.expect(std.mem.endsWith(u8, single_wait.label, ") · ↓ to view"));
 
     try flushFrameForTest(&app);
     const mon_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(mon_screen);
-    try std.testing.expect(std.mem.find(u8, mon_screen, "* waiting on 1 monitor (18m4") != null);
+    try std.testing.expect(std.mem.find(u8, mon_screen, "* Waiting on 1 monitor (18m4") != null);
     try std.testing.expect(std.mem.find(u8, mon_screen, ") · ↓ to view") != null);
     // Hint row must not duplicate "1 monitor".
     const mon_hint_start = std.mem.find(u8, mon_screen, "run /login · ask").?;
@@ -34205,13 +34198,13 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
 
     const mixed_wait = app.subagentWaitStatus();
     try std.testing.expectEqual(1, mixed_wait.monitors.count);
-    try std.testing.expect(std.mem.startsWith(u8, mixed_wait.label, "• waiting on 1 subagent and 1 monitor (18m4"));
+    try std.testing.expect(std.mem.startsWith(u8, mixed_wait.label, "• Waiting on 1 subagent and 1 monitor (18m4"));
     try std.testing.expect(std.mem.endsWith(u8, mixed_wait.label, ") · ↓ to view"));
 
     try flushFrameForTest(&app);
     const mixed_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(mixed_screen);
-    try std.testing.expect(std.mem.find(u8, mixed_screen, "* waiting on 1 subagent and 1 monitor (18m4") != null);
+    try std.testing.expect(std.mem.find(u8, mixed_screen, "* Waiting on 1 subagent and 1 monitor (18m4") != null);
     const mixed_hint_start = std.mem.find(u8, mixed_screen, "run /login · ask").?;
     const mixed_hint_end = std.mem.findPos(u8, mixed_screen, mixed_hint_start, "\n") orelse mixed_screen.len;
     try std.testing.expect(std.mem.find(u8, mixed_screen[mixed_hint_start..mixed_hint_end], "1 subagent working") != null);
@@ -34225,8 +34218,25 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try flushFrameForTest(&app);
     const narrow_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(narrow_screen);
-    try std.testing.expect(std.mem.find(u8, narrow_screen, "* waiting on 1 subagent and 1 monitor\n") != null);
+    try std.testing.expect(std.mem.find(u8, narrow_screen, "* Waiting on 1 subagent and 1 monitor\n") != null);
     try std.testing.expect(std.mem.find(u8, narrow_screen, "to view") == null);
+
+    // At 30 cols, mixed wait row drops the "• Waiting on " prefix too.
+    app.shell.disableShadowVt();
+    app.shell.layout.cols = 30;
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    const ultra_screen = try screenRowsForTest(alloc, &app);
+    defer alloc.free(ultra_screen);
+    var saw_compact = false;
+    var ultra_lines = std.mem.splitScalar(u8, ultra_screen, '\n');
+    while (ultra_lines.next()) |line| {
+        if (std.mem.eql(u8, std.mem.trim(u8, line, " "), "1 subagent and 1 monitor")) saw_compact = true;
+    }
+    try std.testing.expect(saw_compact);
+    try std.testing.expect(std.mem.find(u8, ultra_screen, "Waiting on") == null);
+    try std.testing.expect(std.mem.find(u8, ultra_screen, "waiting on") == null);
 
     // 6. Clearing the stream monitor leaves only the reminder: wait row clears.
     try std.testing.expect(app.main_agent.monitors.remove(mon_id));

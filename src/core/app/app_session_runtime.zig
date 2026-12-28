@@ -3323,7 +3323,7 @@ pub fn Runtime(comptime App: type) type {
                 return status_note.showOn(app, .{
                     .topic = "session",
                     .tone = .neutral,
-                    .body = "nothing to fork yet",
+                    .body = "Nothing to fork yet",
                 });
             }
             const menu = &agent.session_persistence.fork_menu;
@@ -4623,7 +4623,7 @@ pub fn Runtime(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "session",
                     .tone = .neutral,
-                    .body = "resume is unavailable until the response finishes",
+                    .body = "Resume is unavailable until the response finishes",
                 });
                 return;
             }
@@ -11773,7 +11773,7 @@ test "/fork waits for the turn and a prompt, then opens on the row below the new
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
     try Runtime(TestApp).openForkMenu(&app, (&app).agent());
-    try std.testing.expectEqualStrings("» session: nothing to fork yet", app.notices.last().?);
+    try std.testing.expectEqualStrings("» session: Nothing to fork yet", app.notices.last().?);
 
     for ([_][]const u8{ "first", "second", "third" }) |prompt| {
         try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{

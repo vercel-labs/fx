@@ -450,6 +450,7 @@ pub const TranscriptPreparationSource = struct {
     welcome_cut_line: ?usize,
     welcome_boundary: ?transcript_blocks.LeadingWelcomeBoundary,
     cols: u16,
+    collapse_tool_calls: bool = false,
     recorded_entries_authoritative: bool = false,
     cache_origin_untrimmed: bool = false,
     hard_line_starts: []usize = &.{},
@@ -589,6 +590,7 @@ pub const TranscriptPreparationSource = struct {
             .welcome_cut_line = self.welcome_cut_line,
             .welcome_boundary = self.welcome_boundary,
             .cols = self.cols,
+            .collapse_tool_calls = self.collapse_tool_calls,
             .recorded_entries_authoritative = self.recorded_entries_authoritative,
             .cache_origin_untrimmed = self.cache_origin_untrimmed,
             .hard_line_starts = hard_line_starts,
@@ -1444,6 +1446,7 @@ fn prepareFullTranscriptViewportSourceInterruptible(
         .welcome_cut_line = null,
         .welcome_boundary = null,
         .cols = self.layout.cols,
+        .collapse_tool_calls = collapseToolCalls(self),
     };
 }
 
@@ -1846,6 +1849,7 @@ fn prepareTranscriptSourceInternal(
         .welcome_cut_line = welcome_cut_line,
         .welcome_boundary = welcome_boundary,
         .cols = self.layout.cols,
+        .collapse_tool_calls = collapseToolCalls(self),
         .recorded_entries_authoritative = rendered_from_entries,
         .cache_origin_untrimmed = cache_origin_untrimmed,
         .finality = finality,
@@ -2538,8 +2542,13 @@ fn queuedCalls(self: anytype) ?derived.Queued {
 }
 
 fn projectionStyle(self: anytype) tool_group_projection.SummaryStyle {
+    const Shell = @TypeOf(self.*);
     return .{
         .live_rows = liveToolRows(self),
+        .running_stage = if (comptime @hasField(Shell, "collapsed_running_stage"))
+            if (collapseToolCalls(self)) self.collapsed_running_stage else .none
+        else
+            .none,
         .marker_style = user_message_card.promptMarkerStyle(),
         .text_style = ui_render.statusline_style,
         .reset_style = "\x1b[0m",

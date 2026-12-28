@@ -160,6 +160,15 @@ pub fn shownTurnPhase(shown: types.TurnPhase, next: types.TurnPhase) types.TurnP
     return next;
 }
 
+/// Phase shown on the blinking activity row. When `collapse_tool_calls` is on
+/// and every tool in the burst has settled (`active_tools == 0`), a held
+/// `.running` phase renders as `.thinking` so it does not contradict the
+/// completed `● Ran …` header while waiting on the next model response.
+pub fn displayTurnPhase(phase: types.TurnPhase, collapse_tool_calls: bool, active_tools: usize) types.TurnPhase {
+    if (collapse_tool_calls and phase == .running and active_tools == 0) return .thinking;
+    return phase;
+}
+
 pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
     return switch (phase) {
         .working => "• Working",
@@ -232,6 +241,9 @@ pub fn nextBeatMs(clock: turn_clock.Marks, now_ms: i64) ?i64 {
     const edges_passed = @divFloor(now_ms - clock.started_ms, activity_blink_half_period_ms);
     return clock.started_ms + (edges_passed + 1) * activity_blink_half_period_ms;
 }
+
+/// Prefix of the idle activity row for running subagents and active monitors.
+pub const wait_status_prefix = "• Waiting on ";
 
 pub const activity_blink_half_period_ms: i64 = 500;
 /// One displayed second of an activity clock spans exactly one on/off blink

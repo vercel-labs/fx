@@ -1033,13 +1033,13 @@ test.skipIf(!tmuxAvailable())("Ctrl+P over the open /effort menu closes it with 
   await session.sendLiteral("h");
   await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
   await session.sendKeys("C-p");
-  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 2 && !pane.includes("Effort 2") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") === 2 && !pane.includes("Effort 2") && /^┃ *$/m.test(pane), 5_000);
   await session.sendLiteral("plain");
-  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1, 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") === 1, 5_000);
   await session.sendKeys("Enter");
   await session.waitForText(`» Switched to ${PLAIN_MODEL}`, 5_000);
   // The effort query is not given back as a draft when the /model menu closes.
-  await session.waitForPane((pane) => /^┃ *$/m.test(pane) && catalogMenuItemCount(pane.split("\n"), "models") === null, 5_000);
+  await session.waitForPane((pane) => /^┃ *$/m.test(pane) && catalogMenuItemCount(pane.split("\n"), "Models") === null, 5_000);
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
@@ -1918,7 +1918,7 @@ test.skipIf(!tmuxAvailable())("in the /help menu, a pasted $skill opens no skill
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   // No skill list waits under the menu to show once it closes.
-  await session.waitForPane((pane) => !pane.includes("Commands ") && catalogMenuItemCount(pane.split("\n"), "skills") === null && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => !pane.includes("Commands ") && catalogMenuItemCount(pane.split("\n"), "Skills") === null && /^┃ *$/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
@@ -1940,11 +1940,11 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("first question");
   await session.waitForText("Working", 10_000);
   await session.sendKeys("C-p");
-  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null, 5_000);
   await session.sendLiteral("pla");
-  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1 && /^┃ pla$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") === 1 && /^┃ pla$/m.test(pane), 5_000);
   release();
-  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && catalogMenuItemCount(pane.split("\n"), "models") === null, 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && catalogMenuItemCount(pane.split("\n"), "Models") === null, 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -2048,7 +2048,7 @@ test.skipIf(!tmuxAvailable())("in the agent list, a typed $skill opens no skill 
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
-  expect(catalogMenuItemCount((await session.capturePane()).split("\n"), "skills")).toBeNull();
+  expect(catalogMenuItemCount((await session.capturePane()).split("\n"), "Skills")).toBeNull();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
@@ -2230,8 +2230,8 @@ test.skipIf(!tmuxAvailable())("a card's model picker closed over a $ draft gives
 const COMPOSER_MENUS: { menu: string; open: string; shown: (pane: string) => boolean }[] = [
   { menu: "help", open: "/help", shown: (pane) => pane.includes("Commands ") },
   { menu: "settings", open: "/settings", shown: (pane) => pane.includes("←→ change") },
-  { menu: "model", open: "/model", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null },
-  { menu: "skills", open: "/skills", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "skills") !== null },
+  { menu: "model", open: "/model", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null },
+  { menu: "skills", open: "/skills", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "Skills") !== null },
   { menu: "sessions", open: "/resume", shown: (pane) => pane.includes("Sessions") },
   { menu: "mcp", open: "/mcp", shown: (pane) => catalogMenuShown(pane, "MCP servers") },
 ];

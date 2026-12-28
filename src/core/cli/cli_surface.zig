@@ -379,7 +379,6 @@ pub const Config = struct {
     skill_root_policy: skill_contract.RootPolicy,
     ignored_list_entries: []const []const u8,
     max_list_entries: usize,
-    max_read_file_bytes: usize,
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
@@ -2639,7 +2638,6 @@ fn runNonInteractiveWithDeps(
                 .prompt_policy = cfg.prompt_policy,
                 .ignored_list_entries = cfg.ignored_list_entries,
                 .max_list_entries = cfg.max_list_entries,
-                .max_read_file_bytes = cfg.max_read_file_bytes,
                 .max_read_file_lines = cfg.max_read_file_lines,
                 .max_read_file_line_len = cfg.max_read_file_line_len,
                 .max_command_output_bytes = cfg.max_command_output_bytes,
@@ -4007,7 +4005,7 @@ fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunRe
     switch (err) {
         error.Interrupted => return .{ .handled_exit = 130 },
         error.GoogleAccessDenied => {
-            try writeStderr(deps, "Sign-in was canceled.\n");
+            try writeStderr(deps, "sign-in was canceled.\n");
             return .handled_failure;
         },
         error.GoogleClientNotConfigured => {
@@ -6435,7 +6433,6 @@ fn workflowConfig(cfg: Config) @import("cli_ask.zig").Config {
         .skill_root_policy = cfg.skill_root_policy,
         .ignored_list_entries = cfg.ignored_list_entries,
         .max_list_entries = cfg.max_list_entries,
-        .max_read_file_bytes = cfg.max_read_file_bytes,
         .max_read_file_lines = cfg.max_read_file_lines,
         .max_read_file_line_len = cfg.max_read_file_line_len,
         .max_command_output_bytes = cfg.max_command_output_bytes,
@@ -7708,8 +7705,8 @@ fn channelSavedLine(
     outcome: config_runtime.CommitOutcome,
 ) ![]u8 {
     return switch (outcome) {
-        .unchanged => alloc.print("Release channel is already {s}.\n", .{channel.label()}),
-        .committed => alloc.print("Release channel set to {s} in {s}/settings.json.\n", .{ channel.label(), profile_paths.displayRoot() }),
+        .unchanged => alloc.print("release channel is already {s}.\n", .{channel.label()}),
+        .committed => alloc.print("release channel set to {s} in {s}/settings.json.\n", .{ channel.label(), profile_paths.displayRoot() }),
     };
 }
 
@@ -8652,7 +8649,6 @@ test "ACP command routes parsed options and launch config through the injected r
                 std.mem.eql(u8, cfg.prompt_policy.system_prompt, expected.prompt_policy.system_prompt) and
                 cfg.ignored_list_entries.len == expected.ignored_list_entries.len and
                 cfg.max_list_entries == expected.max_list_entries and
-                cfg.max_read_file_bytes == expected.max_read_file_bytes and
                 cfg.max_read_file_lines == expected.max_read_file_lines and
                 cfg.max_read_file_line_len == expected.max_read_file_line_len and
                 cfg.max_command_output_bytes == expected.max_command_output_bytes and
@@ -8768,11 +8764,11 @@ test "upgrade channel saved line says whether the file changed" {
     const alloc = std.testing.allocator;
     const set = try channelSavedLine(alloc, .dev, .{ .committed = .{ .scope = .user } });
     defer alloc.free(set);
-    try std.testing.expectEqualStrings("Release channel set to dev in ~/.fx/settings.json.\n", set);
+    try std.testing.expectEqualStrings("release channel set to dev in ~/.fx/settings.json.\n", set);
 
     const same = try channelSavedLine(alloc, .stable, .unchanged);
     defer alloc.free(same);
-    try std.testing.expectEqualStrings("Release channel is already stable.\n", same);
+    try std.testing.expectEqualStrings("release channel is already stable.\n", same);
 }
 
 test "runIfRequested names an upgrade channel that does not exist" {
@@ -11524,7 +11520,6 @@ fn testConfig() Config {
         .skill_root_policy = .{ .managed_root_source = .global_fx },
         .ignored_list_entries = &.{},
         .max_list_entries = 10,
-        .max_read_file_bytes = 1024,
         .max_read_file_lines = 100,
         .max_read_file_line_len = 200,
         .max_command_output_bytes = 4096,
@@ -11992,7 +11987,7 @@ test "handleGoogleLoginError propagates terminal gone errors and preserves non-g
 
     try std.testing.expectEqual(RunResult{ .handled_exit = 130 }, try handleGoogleLoginError(alloc, d, error.Interrupted));
     try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.GoogleAccessDenied));
-    try std.testing.expect(std.mem.find(u8, cap.stderr.written(), "Sign-in was canceled.") != null);
+    try std.testing.expect(std.mem.find(u8, cap.stderr.written(), "sign-in was canceled.") != null);
     try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.Unexpected));
 }
 

@@ -5287,7 +5287,7 @@ for (const [provider, previousProvider] of [
           }
           await session.sendText("/model");
           const catalog = await session.waitForPane(
-            (pane) => /^models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
+            (pane) => /^Models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
             10_000,
           );
           if (provider !== "gateway") expect(catalog).not.toContain(FAKE_GATEWAY_MODEL);
@@ -5480,7 +5480,7 @@ tmuxTest(
     await session.sendText("/model");
     const codexCatalog = await session.waitForPane(
       (pane) =>
-        /^models\s/m.test(pane) &&
+        /^Models\s/m.test(pane) &&
         pane.includes("gpt-5.6-sol") &&
         pane.includes("gpt-5.4-mini") &&
         !pane
@@ -5738,7 +5738,7 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     await session.sendKeys("C-p");
-    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^models\s/m.test(pane), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^Models\s/m.test(pane), TIMEOUT);
     await session.sendLiteral("gpt");
     await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ gpt"), TIMEOUT);
     releaseRefresh();
@@ -8737,7 +8737,7 @@ tmuxTest(
     await session.sendKeys("BSpace");
     await session.sendKeys("BSpace");
     const erased = await session.waitForPane((pane) => composerLine(pane) === "┃ /provider vercel oaut" && !pane.includes("vercel-labs"), TIMEOUT);
-    expect(erased).not.toContain("no matching providers");
+    expect(erased).not.toContain("No matching providers");
     expect(erased).toContain("oauth");
     expect(erased).not.toContain("api-key");
     // Enter there takes the row it shows, back into the team column.
@@ -9775,7 +9775,7 @@ for (const typed of ["/provider vercel", "/login vercel"] as const) {
         // key column, so the composer below is what that end left.
         const saved = await session!.waitForText("Saved the API key to profile file", TIMEOUT);
         expect(lastComposerRow(saved)).toBe(`┃ ${typed}`);
-        expect(saved).not.toContain("saving the key");
+        expect(saved).not.toContain("Saving the key");
         expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toBe(STALE_SAVE_KEY);
         const output = await session!.captureFullScrollback();
         expect(output).not.toContain(STALE_SAVE_KEY);
@@ -12138,7 +12138,7 @@ tmuxTest(
       await waitForNewScrollbackText(session, "Switched to Grok subscription with grok-4.20.", grokSwitches);
       await session.sendText("/model");
       const grokCatalog = await session.waitForPane(
-        (pane) => /^models\s/m.test(pane) && pane.includes("grok-4.20"),
+        (pane) => /^Models\s/m.test(pane) && pane.includes("grok-4.20"),
         TIMEOUT,
       );
       expect(grokCatalog).toContain("< All >");
@@ -15115,7 +15115,7 @@ tmuxTest(
 
     await session.sendKeys("Escape");
     await session.waitForPane(
-      (pane) => !/^models\s/m.test(pane) && !pane.includes("esc close"),
+      (pane) => !/^Models\s/m.test(pane) && !pane.includes("esc close"),
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -15502,7 +15502,7 @@ for (const reply of ["a team list", "a failed team list"] as const) {
         const pane = await session.capturePane();
         expect(pane).toContain("/provider google");
         expect(pane).not.toContain("google oauth");
-        expect(pane).not.toContain("no matching sign-in methods");
+        expect(pane).not.toContain("No matching sign-in methods");
         expect(providerSetting()).toBe(providerBefore);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
@@ -15900,10 +15900,10 @@ for (const scenario of [
 
       await session.sendText("/model");
       const pane = await session.waitForPane(
-        (text) => text.includes("no models.") && text.includes(scenario.status),
+        (text) => text.includes("No models.") && text.includes(scenario.status),
         TIMEOUT,
       );
-      expect(pane).toContain("no models.");
+      expect(pane).toContain("No models.");
       expect(pane).toContain(scenario.status);
 
       expect(gateway.modelRequests).toHaveLength(scenario.authenticated ? 2 : 1);

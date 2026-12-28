@@ -86,6 +86,9 @@ test {
     _ = @import("core/agent/runtime/task_snapshot_sources.zig");
     _ = @import("core/agent/runtime/telemetry.zig");
     _ = @import("core/agent/runtime/tests/assistant_tail_flow.zig");
+    _ = @import("core/agent/runtime/tests/authority_check_fuzz.zig");
+    _ = @import("core/agent/runtime/tests/authority_lifetime.zig");
+    _ = @import("core/agent/runtime/tests/decision_matrix.zig");
     _ = @import("core/agent/runtime/tests/finalization_flow.zig");
     _ = @import("core/agent/runtime/tests/gateway_flow.zig");
     _ = @import("core/agent/runtime/tests/interruption_flow.zig");
@@ -757,7 +760,6 @@ test {
     _ = @import("core/workspace/output_limit_metrics.zig");
     _ = @import("core/workspace/path_completion.zig");
     _ = @import("core/workspace/pathing.zig");
-    _ = @import("core/workspace/read_tracker.zig");
     _ = @import("core/workspace/record_tape.zig");
     _ = @import("core/workspace/render_metrics.zig");
     _ = @import("core/workspace/repo_root.zig");
