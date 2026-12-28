@@ -4627,6 +4627,12 @@ pub const WorkerRuntime = struct {
         return self.worker_processing;
     }
 
+    pub fn awaitingHistoryPublication(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.history_publication_response == .waiting;
+    }
+
     /// Sets the count each turn's begin adds one to (`turn_begins`), or
     /// clears it with null. After it returns with null, no begin touches the
     /// old count, so its owner may free it.
