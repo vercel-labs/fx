@@ -10,6 +10,7 @@ it has no key to save.
 from __future__ import annotations
 
 import pathlib
+import random
 import re
 import unittest
 
@@ -739,6 +740,43 @@ class ZigCacheTests(unittest.TestCase):
             bumped = '        bun-version: "1.4.2"' if lines[ver_no - 1] != '        bun-version: "1.4.2"' else '        bun-version: "1.4.3"'
             updated = lines[: ver_no - 1] + [bumped] + lines[ver_no:]
             self.assertEqual([], release_cache_problems({**files, name: "\n".join(updated) + "\n"}))
+
+    def test_release_cache_problems_fuzz(self) -> None:
+        rng, cm, nc = random.Random(0x20261228), NO_WORKFLOW_CACHE, BUN_NO_CACHE
+        toks = (cm, "cache-mode: write", "cache-mode:#x", "cache-mode: 'x", BUN_USES, "uses: oven-sh/setup-bun@v2", "with:", 'bun-version: "1.2.3"', nc, "no-cache: false", "cache", "# cache", "\t", "  ", " # c", "\n", "\r\n")
+        adds = {"act-cm": (cm, "cache-mode: write", "cache-mode:#x"), "override": ("  cache-mode: write", "    cache-mode: write", f"\t{cm}"), "stray": ("cache-key: x", "  CACHE: 1", "uses: actions/cache@v4", f"  {nc}", "no-cache: false")}
+        for trial in range(1000):
+            name = rng.choice(RELEASE_BUILDS)
+            wf = name in RELEASE_WORKFLOWS
+            blob = "".join(rng.choice(toks) if rng.random() < 0.7 else chr(rng.randrange(256)) for _ in range(rng.randint(0, 60)))
+            try:
+                raw_res = release_cache_problems({name: blob})
+            except AssertionError as exc:
+                self.assertTrue(wf and "cache-mode:" in str(exc), (trial, name, blob, exc))
+            else:
+                self.assertTrue(isinstance(raw_res, list) and all(x.startswith(f"{name}:") for x in raw_res), raw_res)
+            lines = [cm] * wf + [rng.choice(("name: x", "  run: ok", "", "  ", "  # cache-mode: write", "# setup-bun", "jobs:")) for _ in range(rng.randint(0, 4))]
+            rng.shuffle(lines)
+            p = " " * rng.randint(0, 12)
+            b = [f"{p}{BUN_USES}", f"{p}with:", f'{p}  bun-version: "{rng.randint(0, 9)}.{rng.randint(0, 20)}.{rng.randint(0, 20)}"', f"{p}  {nc}"]
+            lines += [*b[: (k := rng.randint(1, 3))], rng.choice(("", "  ", f"{p}# cache")), *b[k:]] if rng.random() < 0.5 else []
+            fault = rng.choice(("ok", "ok", "bun", "stray") + (("bad-cm", "raise-cm", "override") if wf else ("act-cm",)))
+            if fault == "raise-cm":
+                lines.insert(rng.randint(0, len(lines)), rng.choice((cm, "cache-mode: write", "cache-mode:#x", "cache-mode:x", 'cache-mode: "none', 'cache-mode: "none" x', "cache-mode:\x00")))
+                self.assertRaisesRegex(AssertionError, "cache-mode:", release_cache_problems, {name: "\n".join(lines)})
+                continue
+            if fault == "bad-cm":
+                lines[lines.index(cm)] = rng.choice(("cache-mode: read", "cache-mode: write", "cache-mode: write-only", "cache-mode:", 'cache-mode: "none"', f"{cm} ", f"{cm}\t", f"{cm} # x", f"{cm}\x00", f"  {cm}", f"# {cm}", ""))
+            elif fault == "bun":
+                i = rng.randrange(4)
+                pad_bad = f"\t{b[i]}" if i == 0 else (f" {b[i]}" if rng.random() < 0.5 or not p else b[i][1:])
+                lines += rng.choice((b[:3] + ([f"{p}run: ok"] if i == 0 else []), [*b[:3], f"{p}  " + rng.choice(("no-cache: false", "no-cache: 'true'"))], [b[0], f"{p}env:", *b[2:]],
+                    [p + rng.choice(("uses: oven-sh/setup-bun@v2", "uses: other/setup-bun@v2", f"- {BUN_USES}")), *b[1:]], [*b[:2], f"{p}  " + rng.choice(('bun-version: "latest"', "bun-version: 1.2.3")), b[3]],
+                    [*b[:i], pad_bad, *b[i + 1 :]], [*b[:i], b[i] + rng.choice((" ", "\t", " # x")), *b[i + 1 :]]))
+            elif fault != "ok":
+                lines.insert(0 if fault == "act-cm" else len(lines), rng.choice(adds[fault]))
+            res = release_cache_problems({name: rng.choice(("\n", "\r\n")).join(lines)})
+            self.assertEqual(fault == "ok", not res, (trial, name, fault, res, lines))
 
     def test_a_save_step_without_setup_zig_id_zig_fails(self) -> None:
         no_id = SETUP.format(key="ci-build").replace("        id: zig\n", "")
