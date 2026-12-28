@@ -457,7 +457,7 @@ fn sendNewestEnd(state: *server.ServerState, alloc: Allocator, session_id: []con
 
 /// `_fx/session/history`: the page above `params.cursor` in the active
 /// session `params.sessionId`.
-pub fn handleHistory(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+pub noinline fn handleHistory(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     return handleHistoryWithLimit(state, alloc, msg, page_updates);
 }
 
