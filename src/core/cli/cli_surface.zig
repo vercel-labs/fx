@@ -2593,6 +2593,99 @@ fn runNonInteractiveWithDeps(
             try writeTopLevelHelp(alloc, cfg.command_catalog, deps, cfg.version, .stdout);
             return .handled_success;
         },
+        .status => |rest| {
+            const opts = parseLocalSurfaceArgs(rest) catch |err| {
+                try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .status, "status", err, rest);
+                return usage_failure;
+            };
+            var startup = if (cfg.auth_mode == .host_managed)
+                try startup_state.loadStartupStatusWithAuthMode(
+                    alloc,
+                    cfg.secret_store,
+                    cfg.default_model,
+                    cfg.default_agent_step_limit,
+                    cfg.auth_mode,
+                )
+            else
+                try deps.load_startup_status(
+                    alloc,
+                    cfg.secret_store,
+                    cfg.default_model,
+                    cfg.default_agent_step_limit,
+                );
+            defer startup.deinit(alloc);
+            try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+            var mcp_inspection = try cfg.inspect_mcp_local_config(
+                alloc,
+                startup.workspace_root,
+            );
+            defer mcp_inspection.deinit(alloc);
+
+            var snapshot = statusSnapshotFromStartupWithBuild(startup, .{
+                .channel = cfg.build_channel,
+                .version = cfg.version,
+                .revision = cfg.revision,
+            }, mcp_inspection.profile_diagnostic);
+            snapshot.mcp = localMcpView(&mcp_inspection);
+            snapshot.provider_endpoint = startup.provider_endpoint;
+            snapshot.modes = statusModes(cfg.mode_registry, snapshot.permission_mode);
+            snapshot.commands = &output_contracts.StatusSnapshot.native_acp_commands;
+            const fx_home = try profile_paths.activeRoot(alloc, io_mod.homeDir());
+            defer if (fx_home) |path| alloc.free(path);
+            snapshot.fx_home = fx_home;
+            // The hooks line reads the same files `fx hook list` reads. Its strings live until this command returns.
+            var hooks_arena = std.heap.ArenaAllocator.init(alloc);
+            defer hooks_arena.deinit();
+            if (comptime experiment_build.included) {
+                snapshot.hooks = deps.status_hooks(hooks_arena.allocator(), startup.experimental_hooks, io_mod.homeDir(), startup.workspace_root);
+            }
+            if (opts.format == .json) {
+                try writeStatusJsonLine(alloc, deps, snapshot);
+                return .handled_success;
+            }
+
+            const text = try snapshot.render(alloc, opts.format);
+            defer alloc.free(text);
+            try writeFormattedOutput(deps, text, opts.format);
+            return .handled_success;
+        },
+        .sessions => |rest| {
+            if (rest.len > 0 and std.mem.eql(u8, rest[0], "convert")) {
+                const format = parseSessionConvertArgs(rest[1..]) catch |err| {
+                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .sessions, "sessions", err, rest);
+                    return usage_failure;
+                };
+                return runSessionConvert(alloc, deps, format);
+            }
+            const opts = parseSessionListArgs(sessionListArgs(rest)) catch |err| {
+                try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .sessions, "sessions", err, rest);
+                return usage_failure;
+            };
+            if (opts.live) {
+                if (opts.paging_flag) |flag| {
+                    try writeLivePagingError(alloc, cfg.command_catalog, deps, flag, opts.format);
+                    return usage_failure;
+                }
+                return runLiveSessionList(alloc, deps, opts);
+            }
+            return runSessionList(alloc, deps, opts);
+        },
+        else => return runColdNonInteractiveWithDeps(alloc, parsed_launch, cfg, deps),
+    }
+}
+
+/// Kept out of `runNonInteractiveWithDeps` and named without the
+/// `runNonInteractive` prefix so its cold subcommand strings stay eligible for
+/// `compress-cold-rodata` (see `scripts/split_opt_rodata_exclude_prefixes.txt`).
+noinline fn runColdNonInteractiveWithDeps(
+    alloc: Allocator,
+    parsed_launch: *const NonInteractiveLaunch,
+    cfg: Config,
+    deps: RunDeps,
+) !RunResult {
+    const global_args = &parsed_launch.global_args;
+    switch (parsed_launch.command) {
+        .interactive, .resume_session, .help, .status, .sessions => unreachable,
         .ask => |rest| {
             try writeMcpProfileWarningIfPresent(alloc, cfg, deps);
             const exit_code = try cli_ask.run(alloc, rest, workflowConfigWithLaunchModifiers(cfg, global_args.modifiers), cfg.context_registry, cfg.tool_set);
@@ -2682,67 +2775,12 @@ fn runNonInteractiveWithDeps(
             var revocation_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
             // Preserve the original `fx logout` behavior for scripts and users.
             const login_provider = logout_args.provider orelse .gateway;
-            if (login_provider == .codex) {
-                const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex };
-                const outcome = chatgpt_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch {
-                    try writeStderr(deps, "fx logout: failed to durably remove saved Codex login\n");
-                    return .handled_failure;
-                };
-                if (hangup_watch.hungUp()) return error.TerminalHungUp;
-                if (outcome.revocation_failed) {
-                    try writeStderr(deps, if (outcome.retry_kept)
-                        "fx logout: local Codex session removed, but remote revocation could not be confirmed; " ++ pending_revocation.retry_later ++ "\n"
-                    else
-                        "fx logout: local Codex session removed, but remote revocation could not be confirmed\n");
-                } else {
-                    try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, .codex);
-                }
-                return switch (outcome.deletion) {
-                    .deleted => result: {
-                        try writeStdout(deps, "Signed out of Codex.\n");
-                        break :result .handled_success;
-                    },
-                    .missing => result: {
-                        try writeStdout(deps, "No Codex login session found.\n");
-                        break :result .handled_success;
-                    },
-                    .deleted_not_durable => result: {
-                        try writeStderr(deps, "fx logout: failed to durably remove saved Codex login\n");
-                        break :result .handled_failure;
-                    },
-                };
+            switch (login_provider) {
+                .codex => return runSubscriptionLogout(alloc, cfg, deps, &hangup_watch, &revocation_transport, .codex),
+                .grok => return runSubscriptionLogout(alloc, cfg, deps, &hangup_watch, &revocation_transport, .grok),
+                .google => return runGoogleLogout(alloc, cfg, deps, &hangup_watch, &revocation_transport, logout_args.disconnect),
+                else => {},
             }
-            if (login_provider == .grok) {
-                const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.grok };
-                const outcome = grok_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch {
-                    try writeStderr(deps, "fx logout: failed to durably remove saved Grok login\n");
-                    return .handled_failure;
-                };
-                if (hangup_watch.hungUp()) return error.TerminalHungUp;
-                if (outcome.revocation_failed) {
-                    try writeStderr(deps, if (outcome.retry_kept)
-                        "fx logout: local Grok session removed, but remote revocation could not be confirmed; " ++ pending_revocation.retry_later ++ "\n"
-                    else
-                        "fx logout: local Grok session removed, but remote revocation could not be confirmed\n");
-                } else {
-                    try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, .grok);
-                }
-                return switch (outcome.deletion) {
-                    .deleted => result: {
-                        try writeStdout(deps, "Signed out of Grok.\n");
-                        break :result .handled_success;
-                    },
-                    .missing => result: {
-                        try writeStdout(deps, "No Grok login session found.\n");
-                        break :result .handled_success;
-                    },
-                    .deleted_not_durable => result: {
-                        try writeStderr(deps, "fx logout: failed to durably remove saved Grok login\n");
-                        break :result .handled_failure;
-                    },
-                };
-            }
-            if (login_provider == .google) return runGoogleLogout(alloc, cfg, deps, &hangup_watch, &revocation_transport, logout_args.disconnect);
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login };
             const result = login_flow.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch |err| switch (err) {
                 error.SessionDeleteFailed => {
@@ -2912,62 +2950,6 @@ fn runNonInteractiveWithDeps(
                 else => return err,
             };
             return if (activated) .handled_success else .handled_failure;
-        },
-        .status => |rest| {
-            const opts = parseLocalSurfaceArgs(rest) catch |err| {
-                try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .status, "status", err, rest);
-                return usage_failure;
-            };
-            var startup = if (cfg.auth_mode == .host_managed)
-                try startup_state.loadStartupStatusWithAuthMode(
-                    alloc,
-                    cfg.secret_store,
-                    cfg.default_model,
-                    cfg.default_agent_step_limit,
-                    cfg.auth_mode,
-                )
-            else
-                try deps.load_startup_status(
-                    alloc,
-                    cfg.secret_store,
-                    cfg.default_model,
-                    cfg.default_agent_step_limit,
-                );
-            defer startup.deinit(alloc);
-            try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
-            var mcp_inspection = try cfg.inspect_mcp_local_config(
-                alloc,
-                startup.workspace_root,
-            );
-            defer mcp_inspection.deinit(alloc);
-
-            var snapshot = statusSnapshotFromStartupWithBuild(startup, .{
-                .channel = cfg.build_channel,
-                .version = cfg.version,
-                .revision = cfg.revision,
-            }, mcp_inspection.profile_diagnostic);
-            snapshot.mcp = localMcpView(&mcp_inspection);
-            snapshot.provider_endpoint = startup.provider_endpoint;
-            snapshot.modes = statusModes(cfg.mode_registry, snapshot.permission_mode);
-            snapshot.commands = &output_contracts.StatusSnapshot.native_acp_commands;
-            const fx_home = try profile_paths.activeRoot(alloc, io_mod.homeDir());
-            defer if (fx_home) |path| alloc.free(path);
-            snapshot.fx_home = fx_home;
-            // The hooks line reads the same files `fx hook list` reads. Its strings live until this command returns.
-            var hooks_arena = std.heap.ArenaAllocator.init(alloc);
-            defer hooks_arena.deinit();
-            if (comptime experiment_build.included) {
-                snapshot.hooks = deps.status_hooks(hooks_arena.allocator(), startup.experimental_hooks, io_mod.homeDir(), startup.workspace_root);
-            }
-            if (opts.format == .json) {
-                try writeStatusJsonLine(alloc, deps, snapshot);
-                return .handled_success;
-            }
-
-            const text = try snapshot.render(alloc, opts.format);
-            defer alloc.free(text);
-            try writeFormattedOutput(deps, text, opts.format);
-            return .handled_success;
         },
         .permissions => |rest| {
             const opts = parseLocalSurfaceArgs(rest) catch |err| {
@@ -3252,27 +3234,6 @@ fn runNonInteractiveWithDeps(
                 return usage_failure;
             };
             return runSessionDetail(alloc, deps, target, opts.format, opts.tail);
-        },
-        .sessions => |rest| {
-            if (rest.len > 0 and std.mem.eql(u8, rest[0], "convert")) {
-                const format = parseSessionConvertArgs(rest[1..]) catch |err| {
-                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .sessions, "sessions", err, rest);
-                    return usage_failure;
-                };
-                return runSessionConvert(alloc, deps, format);
-            }
-            const opts = parseSessionListArgs(sessionListArgs(rest)) catch |err| {
-                try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .sessions, "sessions", err, rest);
-                return usage_failure;
-            };
-            if (opts.live) {
-                if (opts.paging_flag) |flag| {
-                    try writeLivePagingError(alloc, cfg.command_catalog, deps, flag, opts.format);
-                    return usage_failure;
-                }
-                return runLiveSessionList(alloc, deps, opts);
-            }
-            return runSessionList(alloc, deps, opts);
         },
         .workspace => |rest| {
             const opts = parseWorkspaceArgs(rest) catch |err| {
@@ -3598,6 +3559,71 @@ fn runNonInteractiveWithDeps(
             return error.UnknownCliCommand;
         },
     }
+}
+
+const SubscriptionLogoutProvider = enum { codex, grok };
+
+fn runSubscriptionLogout(
+    alloc: Allocator,
+    cfg: Config,
+    deps: RunDeps,
+    hangup_watch: *StdoutHangupWatch,
+    revocation_transport: *oauth_transport.Cancellable,
+    provider: SubscriptionLogoutProvider,
+) !RunResult {
+    const Spec = struct {
+        provider_id: model_provider.ProviderId,
+        wait_text: []const u8,
+        delete_failed: []const u8,
+        revocation_retry: []const u8,
+        revocation_plain: []const u8,
+        signed_out: []const u8,
+        missing: []const u8,
+
+        fn init(comptime provider_id: model_provider.ProviderId, comptime label: []const u8, comptime wait_text: []const u8) @This() {
+            return .{
+                .provider_id = provider_id,
+                .wait_text = wait_text,
+                .delete_failed = "fx logout: failed to durably remove saved " ++ label ++ " login\n",
+                .revocation_retry = "fx logout: local " ++ label ++ " session removed, but remote revocation could not be confirmed; " ++ pending_revocation.retry_later ++ "\n",
+                .revocation_plain = "fx logout: local " ++ label ++ " session removed, but remote revocation could not be confirmed\n",
+                .signed_out = "Signed out of " ++ label ++ ".\n",
+                .missing = "No " ++ label ++ " login session found.\n",
+            };
+        }
+    };
+    const spec: Spec = switch (provider) {
+        .codex => comptime Spec.init(.codex, "Codex", LogoutWaitLine.codex),
+        .grok => comptime Spec.init(.grok, "Grok", LogoutWaitLine.grok),
+    };
+    const wait_line: LogoutWaitLine = .{ .deps = deps, .text = spec.wait_text };
+    const outcome = (switch (provider) {
+        .codex => chatgpt_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch null,
+        .grok => grok_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch null,
+    }) orelse {
+        try writeStderr(deps, spec.delete_failed);
+        return .handled_failure;
+    };
+    if (hangup_watch.hungUp()) return error.TerminalHungUp;
+    if (outcome.revocation_failed) {
+        try writeStderr(deps, if (outcome.retry_kept) spec.revocation_retry else spec.revocation_plain);
+    } else {
+        try retryKeptSignOuts(alloc, cfg, deps, hangup_watch, spec.provider_id);
+    }
+    return switch (outcome.deletion) {
+        .deleted => result: {
+            try writeStdout(deps, spec.signed_out);
+            break :result .handled_success;
+        },
+        .missing => result: {
+            try writeStdout(deps, spec.missing);
+            break :result .handled_success;
+        },
+        .deleted_not_durable => result: {
+            try writeStderr(deps, spec.delete_failed);
+            break :result .handled_failure;
+        },
+    };
 }
 
 const TopLevelHelpDestination = enum { stdout, stderr };

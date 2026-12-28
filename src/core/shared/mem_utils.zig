@@ -28,6 +28,12 @@ pub noinline fn deinit_arena(arena: std.heap.ArenaAllocator) void {
     arena.deinit();
 }
 
+/// Drop-in replacement for `arena.deinit()` that takes a pointer to avoid
+/// copying `ArenaAllocator` by value at every cleanup exit.
+pub noinline fn deinit_arena_ref(arena: *const std.heap.ArenaAllocator) void {
+    arena.*.deinit();
+}
+
 /// Drop-in replacement for `parsed.deinit()` on `std.json.Parsed(T)`.
 pub inline fn deinitParsed(parsed: anytype) void {
     deinit_arena_ptr(parsed.arena);
@@ -87,6 +93,12 @@ test "deinit_arena releases arena allocations" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     _ = try arena.allocator().alloc(u8, 16);
     deinit_arena(arena);
+}
+
+test "deinit_arena_ref releases arena allocations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    _ = try arena.allocator().alloc(u8, 16);
+    deinit_arena_ref(&arena);
 }
 
 test "deinitParsed releases parsed JSON allocations" {

@@ -16347,7 +16347,7 @@ fn processQueuedPromptLoop(
 
         var pending_root_model_wait_gen: u64 = 0;
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
-        defer mem_utils.deinit_arena(attempt_arena_state);
+        defer mem_utils.deinit_arena_ref(&attempt_arena_state);
         attempt: while (true) {
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
@@ -20379,7 +20379,7 @@ fn processQueuedPromptLoop(
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
             var tool_call_arena_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-            defer mem_utils.deinit_arena(tool_call_arena_state);
+            defer mem_utils.deinit_arena_ref(&tool_call_arena_state);
             const tool_call_arena = tool_call_arena_state.allocator();
             // What the model called, which an interrupted turn saves; the
             // call that runs is what a toolbox run carries, when it is one.
@@ -22890,7 +22890,7 @@ const PendingReplyNotices = struct {
     /// used up for now.
     token_pass_used_up: bool = false,
 
-    fn traceDropped(self: PendingReplyNotices) void {
+    noinline fn traceDropped(self: *const PendingReplyNotices) void {
         if (self.ultrafast_unconfirmed) debug_trace.logf("agent", "dropped the unconfirmed Ultrafast notice: its reply never showed", .{});
         if (self.token_pass_used_up) debug_trace.logf("agent", "dropped the Token Pass used up notice: its reply never showed", .{});
     }

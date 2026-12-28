@@ -197,13 +197,29 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         ask_presentation.stopWaitingForTerminal();
     }
 
-    /// The close's last step: the terminal gets back what the presentation
-    /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
-    /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
-    fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
+    /// The close's last step when `closer.start` succeeds: the terminal gets
+    /// back what the presentation set, then fx ends by the signal. Kept off
+    /// `sigaction` so its traced paste drop does not enter the signal-handler
+    /// call graph; `closer.onCloserThread()` still guards tracing because
+    /// `closer.handler` invokes `Finish` directly if a signal arrives after
+    /// `closer.claimExit()` (`tests/tla/theme/TerminalColors.tla` GivesBack).
+    fn closeFinishOnThread(sig: std.posix.SIG) callconv(.c) void {
         // A close waits for no paste's end (RULES P2); its queued rest is dropped.
         // On the closer thread this is plain code, and the drop is traced.
         ask_presentation.dropOpenPasteAtClose(closer.onCloserThread());
+        ask_presentation.giveBackTerminal();
+        hooks_host.exitBySignal(sig);
+    }
+
+    /// Fallback `sigaction` handler when the closer thread cannot start: drops
+    /// any queued open-paste input directly without tracing, matching
+    /// `ask_presentation.dropOpenPasteAtClose(false)` without creating an IR
+    /// call edge to `dropQueuedInputTraced` (`tests/tla/theme/TerminalColors.tla`
+    /// GivesBack).
+    fn closeFinishInSignal(sig: std.posix.SIG) callconv(.c) void {
+        if (ask_presentation.paste_marks.holdsTerminalAtExit()) {
+            _ = io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
+        }
         ask_presentation.giveBackTerminal();
         hooks_host.exitBySignal(sig);
     }
@@ -229,11 +245,12 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             };
             // Without the closer thread, fx still stops the hook groups and
             // ends by the signal, but saves nothing marked clean.
-            const finish: closer.Finish = closeFinish;
+            const thread_finish: closer.Finish = closeFinishOnThread;
+            const signal_finish: closer.Finish = closeFinishInSignal;
             // Every close asks the MCP servers to end before it kills them.
             closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
             const close_action: std.posix.Sigaction = .{
-                .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
+                .handler = .{ .handler = if (closer.start(thread_finish)) closer.handler else signal_finish },
                 .mask = std.posix.sigemptyset(),
                 .flags = 0,
             };
