@@ -14583,7 +14583,6 @@ test {
     _ = @import("ui/footer/settings_menu_presentation.zig");
     _ = @import("builtins/context.zig");
     _ = @import("builtins/gateway.zig");
-    _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("builtins/hooks.zig");
     _ = @import("core/shared/child_wait.zig");
     _ = @import("core/shared/cert_chain_check.zig");

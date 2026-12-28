@@ -498,40 +498,6 @@ test "all TLS ReadError variants unwrap as retryable agent errors without alteri
     }
 }
 
-test "fetchWholeBodyOnOpenJobWithDelivery marks delivery possibly_sent only after open" {
-    var unsent = DeliveryCertainty.init();
-    const refused = fetchWholeBodyOnOpenJobWithDelivery(.{
-        .location = .{ .url = "http://127.0.0.1:1/v1/review" },
-        .method = .POST,
-        .payload = "{}",
-        .redirect_behavior = .unhandled,
-    }, &unsent);
-    try std.testing.expect(std.meta.isError(refused));
-    try std.testing.expectEqual(DeliveryCertainty.State.definitely_unsent, unsent.load());
-
-    const alloc = std.testing.allocator;
-    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-    var server_finished = false;
-    errdefer if (!server_finished) server.abandon();
-    const url = try server.url(alloc, "/v1/review");
-    defer alloc.free(url);
-
-    var delivery = DeliveryCertainty.init();
-    var out_buf: [16]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    const result = try fetchWholeBodyOnOpenJobWithDelivery(.{
-        .location = .{ .url = url },
-        .method = .POST,
-        .payload = "{}",
-        .response_writer = &out,
-        .redirect_behavior = .unhandled,
-    }, &delivery);
-    try server.finish();
-    server_finished = true;
-    try std.testing.expectEqual(std.http.Status.ok, result.status);
-    try std.testing.expectEqual(DeliveryCertainty.State.possibly_sent, delivery.load());
-}
-
 test "isRetryableGatewayError matches active retryable transport errors" {
     try std.testing.expect(isRetryableGatewayError(error.HttpConnectionClosing));
     try std.testing.expect(isRetryableGatewayError(error.ConnectionResetByPeer));
@@ -4379,27 +4345,9 @@ const OAuthFetchResult = struct {
 /// followed: `options.redirect_behavior` must be `.unhandled`, and the
 /// caller gets the 3xx status. A plain body shorter than its Content-Length is `error.HttpBodyCutOff`.
 pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
-    return fetchWholeBodyOnOpenJobCore(options, null);
-}
-
-/// Like `fetchWholeBodyOnOpenJob`, claiming `delivery.beginDelivery()` once
-/// the connection opens and before the first request byte is written (returning
-/// `error.Cancelled` if its gate refuses).
-pub fn fetchWholeBodyOnOpenJobWithDelivery(
-    options: std.http.Client.FetchOptions,
-    delivery: *DeliveryCertainty,
-) !std.http.Client.FetchResult {
-    return fetchWholeBodyOnOpenJobCore(options, delivery);
-}
-
-fn fetchWholeBodyOnOpenJobCore(
-    options: std.http.Client.FetchOptions,
-    delivery: ?*DeliveryCertainty,
-) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
     defer opened.deinit();
-    if (delivery) |state| if (!state.beginDelivery()) return error.Cancelled;
     return fetchOnRequest(&opened.request, options, true);
 }
 

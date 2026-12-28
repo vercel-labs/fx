@@ -5154,7 +5154,6 @@ describe("auto mode shell admission", () => {
       FX_SOUND: "0",
       FX_DISABLE_KEYCHAIN: "1",
       FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
-      TYPESAFE_API_KEY: undefined,
       npm_config_offline: "true",
       npm_config_registry: "http://127.0.0.1:9",
       npm_config_audit: "false",

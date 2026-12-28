@@ -46,7 +46,6 @@ Bun.serve({
     if (signedIn) return signedIn;
     if (path.endsWith("/models")) return Response.json({ data: models });
     if (path.endsWith("/credits")) return Response.json({ balance: "100.00", total_used: "0.00" });
-    if (path.endsWith("/evaluation-model")) { seen("review"); return Response.json({ answers: { decision: { type: "choice", choice: "clear", probabilities: { clear: 0.99, caution: 0.01 } } }, rounding: { probabilityDecimals: 2, scoreDecimals: 2 }, usage: { inputTokens: 100, outputTokens: 10 }, warnings: [], providerMetadata: { typesafe: { confidence: { decision: 0.97 } } } }); }
     if (req.method !== "POST") return new Response("not found", { status: 404 });
     const body = await req.text();
     if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", reviewerQuotes ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" }); }

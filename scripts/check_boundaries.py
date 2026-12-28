@@ -445,7 +445,6 @@ class StartDoor:
 # starts below a file's first test too; some are helpers that only tests call.
 THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/acp/server.zig", "startPromptWithInputId"),
-    ("src/builtins/gateway/typesafe_permission_reviewer.zig", "start"),
     ("src/builtins/skills.zig", "copyFileRace"),
     ("src/core/agent/runtime/closer.zig", "start"),
     ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),

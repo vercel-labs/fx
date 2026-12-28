@@ -289,7 +289,6 @@
         "src/acp/mcp_servers.zig",
         "src/acp/prompt.zig",
         "src/builtins/context.zig",
-        "src/builtins/gateway/typesafe_permission_reviewer.zig",
         "src/core/agent/assistant_presentation.zig",
         "src/core/agent/execution_memory.zig",
         "src/core/agent/presentation/inline_render.zig",
@@ -1770,19 +1769,6 @@
         "zig-test": "intercom_contact"
       },
       "why": "Fuzz target intercom_contact covering src/core/intercom/contact.zig."
-    },
-    "fuzz:jev_decision": {
-      "covers": [
-        "src/builtins/gateway/typesafe_permission_reviewer.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/jev_decision/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "jev_decision"
-      },
-      "why": "Fuzz target jev_decision covering src/builtins/gateway/typesafe_permission_reviewer.zig."
     },
     "fuzz:journal_crash_count": {
       "covers": [
