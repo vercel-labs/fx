@@ -10,7 +10,7 @@ import { expectHookRan, HOOK_TIMEOUT, HookWorld, type HookRun } from "./hook-har
 import { spawnFx } from "./fx-spawn";
 import { childExited } from "./hooks-helpers";
 import { liveProcessGroupPids, pidWrittenTo, processAlive, signalProcess } from "./process-alive";
-import { rootSessionIds } from "./saved-sessions";
+import { rootSessionIds, savedText } from "./saved-sessions";
 import {
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -1033,4 +1033,36 @@ describe("[dev-experiment:hooks] every tool call and prompt passes its hook", ()
       expect(await waitForCondition(() => !processAlive(pid), 2000)).toBe(true);
     } finally { gateway.stop(); }
   }, HOOK_TIMEOUT);
+
+  for (const event of ["SessionStart", "UserPromptSubmit"] as const) {
+    test(`cancel during ${event} keeps the prompt in the saved session`, async () => {
+      world = fresh();
+      world.traceCheck.killed = true;
+      world.writeOwn({ hooks: { [event]: [{ id: "slow", command: world.script("slow", "exec sleep 30") }] } });
+      await world.trust();
+      const gateway = startFakeGateway([fakeGatewayFinalText("never")]);
+      const marker = `ASK_CANCEL_${event}`;
+      let child: ChildProcess | undefined;
+      try {
+        child = spawnFx(["ask", "--json", "--yolo", marker], {
+          cwd: world.workspace,
+          env: world.gatewayEnv(gateway),
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        child.stdout!.resume();
+        await waitForCondition(() => world.runsOf("slow").length > 0, 10_000, 20);
+        child.kill("SIGINT");
+        await childExited(child);
+        const ids = rootSessionIds(world.home);
+        const saved = ids.map((id) => savedText(world.home, id)).join("\n");
+        expect(saved, `${event} cancel lost the prompt`).toContain(marker);
+        const hookPid = world.runsOf("slow")[0]!.pid;
+        expect(await waitForCondition(() => !processAlive(hookPid), 2_000)).toBe(true);
+      } finally {
+        if (child?.pid && processAlive(child.pid)) child.kill("SIGKILL");
+        gateway.stop();
+      }
+    }, HOOK_TIMEOUT);
+  }
+
 });

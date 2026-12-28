@@ -7589,6 +7589,24 @@ fn syncBefore(deps: *const AgentRuntimeDeps, step_ctx: TraceContext, comptime wh
     debug_trace.eventf("session", "synced_before_" ++ @tagName(what), step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
 }
 
+/// Ends a turn whose cancel came while fx read the hook files or ran the hooks that answer before the prompt is
+/// saved. The prompt is saved first, so the person finds it in its own session as an interrupted turn. A resumed
+/// turn is on disk already.
+fn endCancelledBeforePromptSave(
+    deps: *const AgentRuntimeDeps,
+    semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    earlier_run: *EarlierRun,
+    finish_trace: *PromptFinishTrace,
+) !void {
+    if (!job.delivery.isSteering() and !isResumedRequest(job) and job.resumed.checkpoint == null) {
+        persistPromptAtStart(deps, finalization, job, &.{});
+    }
+    var interrupted_persisted = false;
+    return endBeforeFirstStep(deps, semantic_presentation, finalization, job, earlier_run, &.{}, &interrupted_persisted, &.{}, finish_trace, .cancelled);
+}
+
 /// Saves the turn's user message through `append_turn_piece` as the turn
 /// starts, before its compaction, its first request, and its start capture
 /// (D98). A resumed turn is already on disk, so callers skip it. A failed
@@ -13361,6 +13379,8 @@ fn processQueuedPromptInner(
     var stable_prefix: std.ArrayList(ChatMessage) = .empty;
     var history_messages: std.ArrayList(ChatMessage) = .empty;
     var within_turn_suffix: std.ArrayList(ChatMessage) = .empty;
+    var earlier_run = EarlierRun.init(job);
+    earlier_run.workspace_root = config.workspace_root;
 
     var turn_events = runtime_hook_events.TurnEvents.init(lifecycle, deps, config.cancel_flag);
     var session_context_in_turn = false;
@@ -13372,7 +13392,9 @@ fn processQueuedPromptInner(
     const files_ok = while (true) {
         break turn_events.check(arena) catch |err| switch (err) {
             error.Cancelled => {
-                if (!try clearSteeringCancel(deps, finalization, arena, job.turn_id, config.cancel_flag)) return error.Cancelled;
+                if (!try clearSteeringCancel(deps, finalization, arena, job.turn_id, config.cancel_flag)) {
+                    return endCancelledBeforePromptSave(deps, semantic_presentation, finalization, job, &earlier_run, &finish_trace);
+                }
                 continue;
             },
             error.OutOfMemory => return error.OutOfMemory,
@@ -13394,7 +13416,9 @@ fn processQueuedPromptInner(
         while (true) {
             session_start_context = turn_events.sessionStart(arena) catch |err| switch (err) {
                 error.Cancelled => {
-                    if (!try clearSteeringCancel(deps, finalization, arena, job.turn_id, config.cancel_flag)) return error.Cancelled;
+                    if (!try clearSteeringCancel(deps, finalization, arena, job.turn_id, config.cancel_flag)) {
+                        return endCancelledBeforePromptSave(deps, semantic_presentation, finalization, job, &earlier_run, &finish_trace);
+                    }
                     continue;
                 },
                 error.OutOfMemory => return error.OutOfMemory,
@@ -13410,7 +13434,9 @@ fn processQueuedPromptInner(
             while (true) {
                 const applied = turn_events.submitPrompt(arena, job.prompt) catch |err| switch (err) {
                     error.Cancelled => {
-                        if (!try clearSteeringCancel(deps, finalization, arena, job.turn_id, config.cancel_flag)) return error.Cancelled;
+                        if (!try clearSteeringCancel(deps, finalization, arena, job.turn_id, config.cancel_flag)) {
+                            return endCancelledBeforePromptSave(deps, semantic_presentation, finalization, job, &earlier_run, &finish_trace);
+                        }
                         continue;
                     },
                     error.OutOfMemory => return error.OutOfMemory,
@@ -13456,8 +13482,6 @@ fn processQueuedPromptInner(
     var local_grants: std.ArrayList(PermissionGrant) = .empty;
     var completed_tool_names: std.ArrayList([]u8) = .empty;
     var interrupted_persisted = false;
-    var earlier_run = EarlierRun.init(job);
-    earlier_run.workspace_root = config.workspace_root;
     // The crash-loop guard is a resumed turn's first decision: at it the turn
     // takes no step, whatever waits, such as steering or a saved reply
     // (`tests/tla/recovery/Resume.tla` CrashLoopStops).

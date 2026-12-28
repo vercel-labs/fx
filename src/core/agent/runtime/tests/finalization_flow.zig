@@ -4088,3 +4088,30 @@ test "finalization_flow hook SessionStart context after a compaction summary rea
     try std.testing.expect(state.pending_context == null);
     try std.testing.expectEqual(@as(usize, 1), try hookTestStartLog(alloc, &user_fixture));
 }
+
+test "finalization_flow a cancel while hook files are checked saves the prompt as interrupted" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var hooks = try hookTestHooks(&user_fixture, alloc, "{\"hooks\":{}}");
+    defer hooks.deinit();
+    var state = runtime_lifecycle.SessionHooksState.init(alloc);
+    defer state.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "never" }});
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    fixture.cancel_flag.store(true, .seq_cst);
+    var job = fixture.job();
+    job.prompt = @constCast("PROMPT_KEPT_AT_HOOK_FILE_CHECK");
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.enable_session_log = true;
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expect(deps.session_log_pieces > 0);
+    try std.testing.expectEqual(@as(usize, 1), deps.finish_event_count);
+    try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
+    try std.testing.expect(deps.history_turns.items[0] == .interrupted);
+    try std.testing.expectEqualStrings("PROMPT_KEPT_AT_HOOK_FILE_CHECK", deps.history_turns.items[0].interrupted.user.text);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, deps.finalized_outcome.?);
+}

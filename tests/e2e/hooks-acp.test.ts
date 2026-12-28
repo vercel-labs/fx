@@ -9,7 +9,7 @@ import { spawnFx } from "./fx-spawn";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { brokenRules, parseSteps } from "../tla/drivers/hooks/steps";
 import { expectHookRan, HOOK_TIMEOUT, HookWorld } from "./hook-harness";
-import { holdChildAnswerInOrder, logLines, savedSession } from "./saved-sessions";
+import { holdChildAnswerInOrder, logLines, savedSession, savedText } from "./saved-sessions";
 import { liveProcessGroupPids, processAlive } from "./process-alive";
 import {
   fakeGatewayFinalText,
@@ -1563,5 +1563,44 @@ describe("[dev-experiment:hooks] hooks in ACP and subagents", () => {
       gateway.stop();
     }
   }, HOOK_TIMEOUT);
+
+
+  for (const event of ["SessionStart", "UserPromptSubmit"] as const) {
+    test(`[F04] a client cancel during ${event} keeps the prompt in the saved session`, async () => {
+      world = new HookWorld();
+      world.traceCheck.killed = true;
+      world.writeOwn({ hooks: { [event]: [{ id: "slow", command: world.script("slow", "exec sleep 30") }] } });
+      await world.trust();
+      const gateway = startFakeGateway([fakeGatewayFinalText("never")]);
+      const marker = `ACP_CANCEL_${event}`;
+      let client: AcpClient | undefined;
+      let hookPid = 0;
+      try {
+        client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+        const sessionId = await openSession(client, world.workspace, "full-access");
+        const promptId = 90;
+        client.send({
+          jsonrpc: "2.0",
+          id: promptId,
+          method: "session/prompt",
+          params: { sessionId, prompt: [{ type: "text", text: marker }] },
+        });
+        await waitForHookOrPromptDone(world, "slow", client, promptId);
+        hookPid = world.runsOf("slow")[0]!.pid;
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        const ended = await client.waitForResponse(promptId);
+        expect(ended.message.error).toBeUndefined();
+        expect(ended.message.result?.stopReason).toBe("cancelled");
+        await client.close();
+        client = undefined;
+        expect(savedText(world.home, sessionId), `${event} cancel lost the prompt`).toContain(marker);
+        expect(await waitForCondition(() => !processAlive(hookPid), 2_000)).toBe(true);
+      } finally {
+        if (hookPid > 1 && processAlive(hookPid)) process.kill(hookPid, "SIGKILL");
+        await client?.close();
+        gateway.stop();
+      }
+    }, HOOK_TIMEOUT);
+  }
 
 });

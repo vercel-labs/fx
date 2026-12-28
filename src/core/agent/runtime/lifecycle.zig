@@ -73,12 +73,6 @@ pub const SessionHooksState = struct {
         self.resumed = false;
         self.session_started = false;
     }
-
-    pub fn resetForResume(self: *SessionHooksState) void {
-        self.clearPending();
-        self.resumed = true;
-        self.session_started = false;
-    }
 };
 
 pub const PostTurnEndInput = struct {

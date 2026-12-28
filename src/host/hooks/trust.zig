@@ -1332,10 +1332,15 @@ const Writer = struct {
                 self.failed.store(true, .release);
                 return;
             };
-            _ = disable(std.heap.page_allocator, self.home, self.workspace, id) catch {
-                self.failed.store(true, .release);
-                return;
-            };
+            // The lock is not fair, so on a slow machine one writer can use up its wait. It says so and changes nothing.
+            while (true) {
+                _ = disable(std.heap.page_allocator, self.home, self.workspace, id) catch |err| {
+                    if (err == error.TrustFileBusy) continue;
+                    self.failed.store(true, .release);
+                    return;
+                };
+                break;
+            }
         }
     }
 };

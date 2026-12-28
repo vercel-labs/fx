@@ -80,6 +80,131 @@ afterEach(async () => {
   await runTeardown(steps);
 });
 
+test(
+  "SessionStart does not run again when a terminal chat opens a saved session by every route",
+  async () => {
+    const fixture = makeFixture();
+    const starts = join(fixture.workspace, "session-starts.log");
+    const sessionStart = `input=$(cat); printf '%s\\n' "$input" >> ${shellQuote(starts)}; printf '%s' '{"additional_context":"RESUME_CTX_ONCE"}'`;
+    writeProjectHooks(fixture, { hooks: { SessionStart: [{ id: "session-start", command: "/bin/sh", args: ["-c", sessionStart] }] } });
+    await trust(fixture, "session-start");
+    let replies = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      replies += 1;
+      return fakeGatewayFinalText(`RESUME_REPLY_${replies}`);
+    }, { models: () => catalog });
+    const startCount = () => (existsSync(starts) ? readFileSync(starts, "utf8").split("\n").filter(Boolean).length : 0);
+    const closeSession = async (session: TmuxSession) => {
+      if (!session.isAlive()) return;
+      await session.sendText("/quit");
+      await session.waitForSessionEnd(TIMEOUT).catch(() => false);
+      await session.kill().catch(() => {});
+    };
+    const check = async (name: string, session: TmuxSession, before: number) => {
+      await session.waitForPane((pane) => !pane.includes("Sessions"), TIMEOUT).catch(() => {});
+      await session.waitForComposer(TIMEOUT);
+      const prompt = `AFTER_${name}`;
+      const beforeRequests = gateway.requests.length;
+      await session.sendText(prompt);
+      await waitForCondition(
+        () => gateway.requests.slice(beforeRequests).some((request) => request.body.includes(prompt)),
+        10_000,
+        25,
+      );
+      const request = gateway.requests.findLast((entry) => entry.body.includes(prompt))!;
+      const body = request.body;
+      await session.waitForText(`RESUME_REPLY_${replies}`, TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(startCount(), `${name}: SessionStart ran again`).toBe(before);
+      expect(body.split("RESUME_CTX_ONCE").length - 1, `${name}: SessionStart text repeated`).toBe(1);
+      expect(body.split("BASE_PROMPT_RESUME_TEST").length - 1, `${name}: old prompt repeated`).toBe(1);
+      expect(body, `${name}: new prompt missing`).toContain(prompt);
+      await closeSession(session);
+    };
+    try {
+      const base = await launch(fixture, [fakeGatewayFinalText("BASE_REPLY")]);
+      await base.session.sendText("BASE_PROMPT_RESUME_TEST");
+      await base.session.waitForReplyAndTurnEnd("BASE_REPLY", TIMEOUT);
+      const id = savedSessionIds(fixture.home)[0]!;
+      await closeSession(base.session);
+      base.gateway.stop();
+      const before = startCount();
+      expect(before).toBe(1);
+
+      for (const [name, args] of [
+        ["resume_id", `--resume ${id}`],
+        ["resume_last", "--resume last"],
+        ["continue", "-c"],
+      ] as const) {
+        const opened = await launchArgs(fixture, gateway, args);
+        await check(name, opened.session, before);
+      }
+
+      {
+        const opened = await launchArgs(fixture, gateway, "");
+        await opened.session.sendText("/resume");
+        await opened.session.waitForText("Sessions", TIMEOUT);
+        await opened.session.waitForText("enter resume", TIMEOUT);
+        await opened.session.sendLiteralText("BASE_PROMPT_RESUME_TEST");
+        await Bun.sleep(200);
+        await opened.session.sendKeys("Enter");
+        await opened.session.waitForPane((pane) => !pane.includes("Sessions") && pane.includes("AFTER_"), TIMEOUT);
+        await check("picker", opened.session, before);
+      }
+
+      {
+        const opened = await launchArgs(fixture, gateway, "");
+        await opened.session.sendText("/launch");
+        await opened.session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+        await opened.session.waitForComposer(TIMEOUT);
+        await opened.session.sendText("/resume");
+        await opened.session.waitForText("Sessions", TIMEOUT);
+        await opened.session.waitForText("enter resume", TIMEOUT);
+        await opened.session.sendLiteralText("BASE_PROMPT_RESUME_TEST");
+        await Bun.sleep(200);
+        await opened.session.sendKeys("Enter");
+        await opened.session.waitForPane((pane) => !pane.includes("Sessions") && pane.includes("AFTER_"), TIMEOUT);
+        await check("second_chat", opened.session, before);
+      }
+
+      {
+        const opened = await launchArgs(fixture, gateway, "");
+        await opened.session.sendText("/resume");
+        await opened.session.waitForText("Sessions", TIMEOUT);
+        await opened.session.waitForText("enter resume", TIMEOUT);
+        await opened.session.sendLiteralText("BASE_PROMPT_RESUME_TEST");
+        await Bun.sleep(200);
+        await opened.session.sendKeys("Enter");
+        await opened.session.waitForPane((pane) => !pane.includes("Sessions") && pane.includes("AFTER_"), TIMEOUT);
+        await opened.session.sendText("/new");
+        await opened.session.waitForText("Run /help for commands", TIMEOUT);
+        await opened.session.sendText("/resume");
+        await opened.session.waitForText("Sessions", TIMEOUT);
+        await opened.session.waitForText("enter resume", TIMEOUT);
+        await opened.session.sendLiteralText("BASE_PROMPT_RESUME_TEST");
+        await Bun.sleep(200);
+        await opened.session.sendKeys("Enter");
+        await check("switch_back", opened.session, before);
+      }
+
+      {
+        const crashed = await launchArgs(fixture, gateway, `--resume ${id}`);
+        await Bun.sleep(500);
+        const pid = crashed.session.processPid();
+        process.kill(pid, "SIGKILL");
+        await waitForCondition(() => !processAlive(pid), 5000);
+        await crashed.session.kill().catch(() => {});
+        const reopened = await launchArgs(fixture, gateway, `--resume ${id}`);
+        await reopened.session.waitForPane((pane) => pane.includes("AFTER_switch_back"), TIMEOUT);
+        await check("after_other_process", reopened.session, before);
+      }
+    } finally {
+      gateway.stop();
+    }
+  },
+  TEST_TIMEOUT * 2,
+);
+
 // An isolated profile with hooks on, and an empty workspace. The test writes its hook files.
 function makeFixture(): Fixture {
   const home = createIsolatedTestHome();
@@ -157,6 +282,26 @@ async function launchGateway(
 ): Promise<Shell> {
   const session = await TmuxSession.create({
     cmd: resume ? `${shellQuote(FX_BIN)} --resume ${resume}` : undefined,
+    cwd: fixture.workspace,
+    stderrPath: join(fixture.root, "stderr.log"),
+    isolated: true,
+    width: 120,
+    height: 40,
+    env: fxEnv(fixture, gateway, extraEnv),
+  });
+  shell = { session, gateway, fixture };
+  await session.waitForComposer(TIMEOUT);
+  return shell;
+}
+
+async function launchArgs(
+  fixture: Fixture,
+  gateway: ReturnType<typeof startFakeGateway>,
+  args: string,
+  extraEnv: Record<string, string> = {},
+): Promise<Shell> {
+  const session = await TmuxSession.create({
+    cmd: `${shellQuote(FX_BIN)} ${args}`,
     cwd: fixture.workspace,
     stderrPath: join(fixture.root, "stderr.log"),
     isolated: true,
