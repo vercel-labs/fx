@@ -8153,10 +8153,9 @@ describe("acp: model-independent", () => {
     family: (typeof FAMILIES)[keyof typeof FAMILIES],
     notices: boolean,
     prefix: string,
-    options: { turns?: number; hooks?: (root: ReturnType<typeof createIsolatedRoot>) => Record<string, unknown> } = {},
+    options: { turns?: number } = {},
   ) => {
     const root = createIsolatedRoot(prefix);
-    if (options.hooks) await trustCompactHooks(root, options.hooks(root));
     // Turn 1 reads a large file, so fx's own summary needs a request.
     writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_NATIVE_LINE\n".repeat(3_500));
     const started = startProviderGateway({
@@ -8243,39 +8242,6 @@ describe("acp: model-independent", () => {
         expect(permissionAsks(compact.messages)).toHaveLength(0);
         expect(compact.promptResult.error).toEqual(expect.objectContaining({ code: -32600, message: "No context to compact." }));
         expect({ requests: observed.length - before, provider: counts.provider, fx: counts.fx, compacted: compactedLines() }).toEqual({ requests: 0, provider: 0, fx: 0, compacted: 0 });
-        expect(client!.stderr).toBe("");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  test(
-    "[dev-experiment:hooks] ACP /compact on a native model runs PreCompact only after Yes, and both hooks get the manual trigger",
-    async () => {
-      const payload = (root: { root: string }, name: string) => join(root.root, `${name}.json`);
-      const { root, gateway, compactedLines } = await nativeCompactSession(FAMILIES.anthropic, true, "fx-acp-manual-compact-native-hooks-", {
-        hooks: (root) => ({
-          PreCompact: [{ hooks: [{ type: "command", command: `cat > '${payload(root, "pre-compact")}'` }] }],
-          PostCompact: [{ hooks: [{ type: "command", command: `cat > '${payload(root, "post-compact")}'` }] }],
-        }),
-      });
-      try {
-        // No: the question comes first, so no hook runs.
-        client!.setPermissionOption("reject_once");
-        expect((await runPrompt(client!, "/compact", TIMEOUT)).promptResult.result?.stopReason).toBe("end_turn");
-        expect([existsSync(payload(root, "pre-compact")), existsSync(payload(root, "post-compact"))]).toEqual([false, false]);
-
-        client!.setPermissionOption("allow_once");
-        expect((await runPrompt(client!, "/compact", TIMEOUT)).promptResult.result?.stopReason).toBe("end_turn");
-        expect(compactedLines()).toBe(1);
-        for (const [name, event] of [["pre-compact", "PreCompact"], ["post-compact", "PostCompact"]] as const) {
-          const hook = JSON.parse(readFileSync(payload(root, name), "utf8"));
-          expect({ event: hook.hook_event_name, surface: hook.fx_surface, trigger: hook.trigger }).toEqual({ event, surface: "acp", trigger: "manual" });
-        }
         expect(client!.stderr).toBe("");
       } finally {
         await client?.close();
@@ -8469,158 +8435,6 @@ describe("acp: model-independent", () => {
       } finally {
         releaseFirst.resolve();
         releaseCompact.resolve();
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    TIMEOUT,
-  );
-
-  // Turns on hooks in the profile and trusts the workspace's `.fx/hooks.json`,
-  // as a person does, so the ACP session runs these compaction hooks.
-  async function trustCompactHooks(root: ReturnType<typeof createIsolatedRoot>, hooks: Record<string, unknown>) {
-    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
-    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
-    writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({ hooks }));
-    await trustProjectHooks(root);
-  }
-
-  test(
-    "[dev-experiment:hooks] ACP /compact that a PreCompact hook blocks sends the hook notice, answers -32600, and leaves history untouched",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-compact-hook-block-");
-      writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_HOOK_BLOCK_LINE\n".repeat(4_000));
-      const prePayload = join(root.root, "pre-compact.json");
-      await trustCompactHooks(root, {
-        PreCompact: [{ hooks: [{ type: "command", command: `cat > '${prePayload}'; echo 'Blocked by policy' >&2; exit 2` }] }],
-      });
-      const gateway = startFakeGateway([
-        fakeGatewayToolCall("compact_block_read", "read_file", { path: "big.txt" }),
-        finalText("Read big.txt."),
-        finalText("Second reply."),
-        finalText("ACP_AFTER_BLOCKED_COMPACT"),
-      ], {
-        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
-      });
-      try {
-        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
-        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
-        expect((await noticeTurn(client, "Read big.txt.")).stopReason).toBe("end_turn");
-        expect((await noticeTurn(client, "Short follow-up.")).stopReason).toBe("end_turn");
-        expect(gateway.requests).toHaveLength(3);
-
-        const compact = await runPrompt(client, "/compact", TIMEOUT);
-        expect(compact.promptResult.result).toBeUndefined();
-        expect(compact.promptResult.error?.code).toBe(-32600);
-        expect(compact.promptResult.error?.message).toBe("Compaction blocked by hook.");
-        expect(noticeUpdates(compact.messages).notices).toEqual([
-          { severity: "warning", title: "A hook blocked this compaction: Blocked by policy" },
-        ]);
-        // The hook stopped the compaction before its summary request.
-        expect(gateway.requests).toHaveLength(3);
-        const pre = JSON.parse(readFileSync(prePayload, "utf8"));
-        expect({ event: pre.hook_event_name, surface: pre.fx_surface, trigger: pre.trigger }).toEqual({
-          event: "PreCompact",
-          surface: "acp",
-          trigger: "manual",
-        });
-
-        expect((await noticeTurn(client, "Continue after blocked compact.")).stopReason).toBe("end_turn");
-        expect(gateway.requests).toHaveLength(4);
-        const next = gateway.requests[3]!.body;
-        expect(next).toContain("ACP_COMPACT_HOOK_BLOCK_LINE");
-        expect(next).toContain("Read big.txt.");
-        expect(next).not.toContain("compacted_conversation");
-        expect(next).not.toContain("\"/compact\"");
-        expect(client.stderr).toBe("");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "[dev-experiment:hooks] ACP SessionEnd after session/set_mode reports the mode the session ends in",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-session-end-mode-");
-      const endPayload = join(root.root, "session-end.json");
-      await trustCompactHooks(root, {
-        SessionEnd: [{ hooks: [{ type: "command", command: `cat > '${endPayload}.part' && mv '${endPayload}.part' '${endPayload}'` }] }],
-      });
-      const gateway = startFakeGateway([finalText("ACP_MODE_TURN_DONE")]);
-      try {
-        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
-        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
-        // SessionEnd covers a session that had a turn in this process.
-        expect((await noticeTurn(client, "One turn first.")).stopReason).toBe("end_turn");
-        const switched = await client.request("session/set_mode", { modeId: "full-access" }, 90) as { error?: unknown };
-        expect(switched.error).toBeUndefined();
-        // End of input ends the server, which runs SessionEnd under its exit budget before it exits.
-        (client as any).proc.stdin!.end();
-        expect(await client.waitForExit(15_000)).toBe(0);
-
-        const end = JSON.parse(readFileSync(endPayload, "utf8"));
-        expect(`${end.hook_event_name} ${end.permission_mode}`).toBe("SessionEnd full-access");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "[dev-experiment:hooks] ACP /compact runs PostCompact with the manual trigger after the compaction commits",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-compact-post-hook-");
-      writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_POST_HOOK_LINE\n".repeat(4_000));
-      const postPayload = join(root.root, "post-compact.json");
-      await trustCompactHooks(root, {
-        PostCompact: [{ hooks: [{ type: "command", command: `cat > '${postPayload}'` }] }],
-      });
-      const gateway = startFakeGateway([
-        fakeGatewayToolCall("compact_post_read", "read_file", { path: "big.txt" }),
-        finalText("Read big.txt."),
-        finalText("Second reply."),
-        finalText("Condensed notes from reading big.txt."),
-        finalText("ACP_AFTER_POST_COMPACT"),
-      ], {
-        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
-      });
-      try {
-        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
-        await startAutoSession(client);
-        expect((await runPrompt(client, "Read big.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
-        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
-        expect(gateway.requests).toHaveLength(3);
-        // No compaction committed yet, so PostCompact has not run.
-        expect(existsSync(postPayload)).toBe(false);
-
-        const compact = await runPrompt(client, "/compact", TIMEOUT);
-        expect(compact.promptResult.error).toBeUndefined();
-        expect(compact.promptResult.result.stopReason).toBe("end_turn");
-        expect(gateway.requests).toHaveLength(4);
-        expect(gateway.requests[3]!.body).toContain("You write compaction notes");
-
-        // The hook ran before /compact answered, so its payload is already saved.
-        const post = JSON.parse(readFileSync(postPayload, "utf8"));
-        expect({ event: post.hook_event_name, surface: post.fx_surface, trigger: post.trigger }).toEqual({
-          event: "PostCompact",
-          surface: "acp",
-          trigger: "manual",
-        });
-        expect(post.removed_turns).toBeGreaterThanOrEqual(1);
-        expect(post.summary_bytes).toBeGreaterThan(0);
-
-        expect((await runPrompt(client, "Continue after compact.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
-        expect(gateway.requests[4]!.body).toContain("compacted_conversation");
-        expect(client.stderr).toBe("");
-      } finally {
         await client?.close();
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
@@ -12126,290 +11940,6 @@ describe("acp: model-independent", () => {
         expect(gateway.requests).toHaveLength(2);
         for (const request of gateway.requests) expect(request.body).toContain("ACP-START-5");
         expect(readFileSync(countFile, "utf8").split("\n").filter((line) => line.length > 0)).toHaveLength(1);
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  test(
-    "[dev-experiment:hooks] a ConfigChange hook refuses a mode change over ACP",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-hook-config-");
-      const settingsPath = join(root.home, ".fx", "settings.json");
-      writeFileSync(settingsPath, JSON.stringify({ experimental: { hooks: true }, permission_mode: "ask" }));
-      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
-      writeFileSync(
-        join(root.workspace, ".fx", "hooks.json"),
-        JSON.stringify({
-          hooks: { ConfigChange: [{ hooks: [{ type: "command", command: "echo 'mode stays' >&2; exit 2" }] }] },
-        }),
-      );
-      await trustProjectHooks(root);
-      const gateway = startFakeGateway([finalText("unused")]);
-      try {
-        client = await AcpClient.create({
-          cwd: root.workspace,
-          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
-          args: ["acp"],
-        });
-        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
-        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
-        expect(created.error).toBeUndefined();
-        await client.readLine();
-        expect(created.result.modes.currentModeId).toBe("ask");
-        // The hook refuses the change; the answer is an invalid-params error with the hook's reason.
-        const refused = (await client.request("session/set_mode", { modeId: "auto" }, 3)) as any;
-        expect(refused.result).toBeUndefined();
-        expect(refused.error).toMatchObject({ code: -32602, message: "A hook refused this setting change: mode stays" });
-        // The mode stays: a new session reads the old mode, and the profile still holds it.
-        const after = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4)) as any;
-        await client.readLine();
-        expect(after.result.modes.currentModeId).toBe("ask");
-        expect(JSON.parse(readFileSync(settingsPath, "utf8")).permission_mode).toBe("ask");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  // A fake model that offers Fast (a toggle), Ultrafast (an OpenAI service tier), and two effort levels, so a change reaches its hooks.
-  function changeModels() {
-    return {
-      models: [
-        {
-          id: FAKE_GATEWAY_MODEL,
-          type: "language",
-          owned_by: "openai",
-          tags: ["tool-use"],
-          fast_options: [{ type: "toggle" }],
-          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
-          pricing: {
-            input: "0.000001",
-            output: "0.000002",
-            service_tiers: { ultrafast: { input: "0.1", output: "0.2" } },
-          },
-        },
-      ],
-    };
-  }
-
-  // A trusted ConfigChange hook that copies the fields it receives to `inputFile`, then runs `answer`.
-  function writeConfigChangeHooks(root: { home: string; workspace: string }, inputFile: string, answer: string) {
-    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
-    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
-    writeFileSync(
-      join(root.workspace, ".fx", "hooks.json"),
-      JSON.stringify({
-        hooks: { ConfigChange: [{ hooks: [{ type: "command", command: `cat > '${inputFile}'; ${answer}` }] }] },
-      }),
-    );
-  }
-
-  // The effort option's current label, from a `configOptions` list.
-  function effortValue(options: any[]): string {
-    return options.find((o) => o.id === "effort").currentValue;
-  }
-
-  test(
-    "[dev-experiment:hooks] a ConfigChange hook refuses fast mode over ACP, and the session keeps it off",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-hook-fast-");
-      const hookInput = join(root.workspace, "fast-config-change.json");
-      writeConfigChangeHooks(root, hookInput, "echo 'fast stays off' >&2; exit 2");
-      await trustProjectHooks(root);
-      const gateway = startFakeGateway([finalText("unused")], changeModels());
-      try {
-        client = await AcpClient.create({
-          cwd: root.workspace,
-          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
-          args: ["acp"],
-        });
-        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
-        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
-        expect(created.error).toBeUndefined();
-        // The hook refuses: an invalid-params error with its reason, and the change does not apply.
-        const refused = (await client.request("session/set_config_option", { configId: "fast", value: "true" }, 3)) as any;
-        expect(refused.result).toBeUndefined();
-        expect(refused.error).toMatchObject({ code: -32602, message: "A hook refused this setting change: fast stays off" });
-        // The hook received the fields the TUI sends for /fast.
-        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
-          source: "settings",
-          key: "fast_mode",
-          old_value: "off",
-          new_value: "on",
-        });
-        // Read the session's options back: fast mode is still off.
-        const read = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 4)) as any;
-        expect(read.error).toBeUndefined();
-        expect(read.result.configOptions.find((o: any) => o.id === "fast").currentValue).toBe("false");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  test(
-    "[dev-experiment:hooks] an allowing ConfigChange hook lets ACP turn fast mode on, with the TUI's fields",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-hook-fast-allow-");
-      const hookInput = join(root.workspace, "fast-config-change.json");
-      writeConfigChangeHooks(root, hookInput, "exit 0");
-      await trustProjectHooks(root);
-      const gateway = startFakeGateway([finalText("unused")], changeModels());
-      try {
-        client = await AcpClient.create({
-          cwd: root.workspace,
-          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
-          args: ["acp"],
-        });
-        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
-        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
-        expect(created.error).toBeUndefined();
-        const changed = (await client.request("session/set_config_option", { configId: "fast", value: "true" }, 3)) as any;
-        expect(changed.error).toBeUndefined();
-        expect(changed.result.configOptions.find((o: any) => o.id === "fast").currentValue).toBe("true");
-        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
-          source: "settings",
-          key: "fast_mode",
-          old_value: "off",
-          new_value: "on",
-        });
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  test(
-    "[dev-experiment:hooks] a ConfigChange hook refuses ultrafast mode over ACP, and the session keeps it off",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-hook-ultrafast-");
-      const hookInput = join(root.workspace, "ultrafast-config-change.json");
-      writeConfigChangeHooks(root, hookInput, "echo 'ultrafast stays off' >&2; exit 2");
-      await trustProjectHooks(root);
-      const gateway = startFakeGateway([finalText("unused")], changeModels());
-      try {
-        client = await AcpClient.create({
-          cwd: root.workspace,
-          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
-          args: ["acp"],
-        });
-        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
-        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
-        expect(created.error).toBeUndefined();
-        const refused = (await client.request("session/set_config_option", { configId: "ultrafast", value: "true" }, 3)) as any;
-        expect(refused.result).toBeUndefined();
-        expect(refused.error).toMatchObject({
-          code: -32602,
-          message: "A hook refused this setting change: ultrafast stays off",
-        });
-        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
-          source: "settings",
-          key: "ultrafast_mode",
-          old_value: "off",
-          new_value: "on",
-        });
-        const read = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 4)) as any;
-        expect(read.error).toBeUndefined();
-        expect(read.result.configOptions.find((o: any) => o.id === "ultrafast").currentValue).toBe("false");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  test(
-    "[dev-experiment:hooks] a ConfigChange hook refuses an effort change over ACP, and the session keeps its effort",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-hook-effort-");
-      const hookInput = join(root.workspace, "effort-config-change.json");
-      writeConfigChangeHooks(root, hookInput, "echo 'effort stays' >&2; exit 2");
-      await trustProjectHooks(root);
-      const gateway = startFakeGateway([finalText("unused")], changeModels());
-      try {
-        client = await AcpClient.create({
-          cwd: root.workspace,
-          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
-          args: ["acp"],
-        });
-        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
-        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
-        expect(created.error).toBeUndefined();
-        await client.readLine();
-        // A model request returns the options, so it shows the effort the session has now.
-        const initial = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 3)) as any;
-        expect(initial.error).toBeUndefined();
-        const before = effortValue(initial.result.configOptions);
-        expect(before).not.toBe("high");
-        // The hook refuses: an invalid-params error with its reason, and the effort does not change.
-        const refused = (await client.request("session/set_config_option", { configId: "effort", value: "high" }, 4)) as any;
-        expect(refused.result).toBeUndefined();
-        expect(refused.error).toMatchObject({ code: -32602, message: "A hook refused this setting change: effort stays" });
-        // The hook received the fields the TUI sends for /effort.
-        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
-          source: "effort",
-          key: "effort",
-          old_value: before,
-          new_value: "high",
-        });
-        const read = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 5)) as any;
-        expect(read.error).toBeUndefined();
-        expect(effortValue(read.result.configOptions)).toBe(before);
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  test(
-    "[dev-experiment:hooks] an allowing ConfigChange hook lets ACP change the effort, with the TUI's fields",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-hook-effort-allow-");
-      const hookInput = join(root.workspace, "effort-config-change.json");
-      writeConfigChangeHooks(root, hookInput, "exit 0");
-      await trustProjectHooks(root);
-      const gateway = startFakeGateway([finalText("unused")], changeModels());
-      try {
-        client = await AcpClient.create({
-          cwd: root.workspace,
-          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
-          args: ["acp"],
-        });
-        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
-        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
-        expect(created.error).toBeUndefined();
-        await client.readLine();
-        const initial = (await client.request("session/set_config_option", { configId: "model", value: FAKE_GATEWAY_MODEL }, 3)) as any;
-        expect(initial.error).toBeUndefined();
-        const before = effortValue(initial.result.configOptions);
-        const changed = (await client.request("session/set_config_option", { configId: "effort", value: "high" }, 4)) as any;
-        expect(changed.error).toBeUndefined();
-        expect(effortValue(changed.result.configOptions)).toBe("high");
-        expect(JSON.parse(readFileSync(hookInput, "utf8"))).toMatchObject({
-          source: "effort",
-          key: "effort",
-          old_value: before,
-          new_value: "high",
-        });
       } finally {
         await client?.close();
         gateway.stop();
@@ -29709,23 +29239,17 @@ describe("acp: model-independent", () => {
 
   // The client changes the mode while the model is still answering. The tool
   // call in that answer is the turn's next tool step, so it runs under the new
-  // mode, and the PreToolUse hook reports the mode the step runs under.
+  // mode.
   for (const row of [
-    { saved: "ask", method: "session/set_mode", to: "full-access", reported: "full-access", asked: false, ran: true },
-    { saved: "yolo", method: "session/set_config_option", to: "ask", reported: "ask", asked: true, ran: false },
+    { saved: "ask", method: "session/set_mode", to: "full-access", asked: false, ran: true },
+    { saved: "yolo", method: "session/set_config_option", to: "ask", asked: true, ran: false },
   ] as const) {
     test(
-      `[dev-experiment:hooks] a ${row.method} change to ${row.to} during a turn applies at its next tool step`,
+      `a ${row.method} change to ${row.to} during a turn applies at its next tool step`,
       async () => {
         const root = createIsolatedRoot("fx-acp-mid-turn-mode-");
         const marker = join(root.workspace, "mid-turn-ran.txt");
-        const hookPayload = join(root.root, "pre-tool-use.json");
-        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true }, permission_mode: row.saved }));
-        mkdirSync(join(root.workspace, ".fx"), { recursive: true });
-        writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({
-          hooks: { PreToolUse: [{ hooks: [{ type: "command", command: `cat > '${hookPayload}.part' && mv '${hookPayload}.part' '${hookPayload}'` }] }] },
-        }));
-        await trustProjectHooks(root);
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: row.saved }));
         let modelAsked!: () => void;
         const asked = new Promise<void>((resolve) => (modelAsked = resolve));
         let releaseReply!: () => void;
@@ -29766,8 +29290,7 @@ describe("acp: model-independent", () => {
           expect({
             asked: messages.some((message) => message.method === "session/request_permission"),
             ran: existsSync(marker),
-            reported: JSON.parse(readFileSync(hookPayload, "utf8")).permission_mode,
-          }).toEqual({ asked: row.asked, ran: row.ran, reported: row.reported });
+          }).toEqual({ asked: row.asked, ran: row.ran });
           expect(gateway.classifierRequests).toHaveLength(0);
           expect(gateway.evaluationRequests).toHaveLength(0);
           expect(client.stderr).toBe("");

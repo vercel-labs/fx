@@ -947,6 +947,47 @@ test "a UserPromptSubmit deny runs again after steering and sends no model reque
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "done\n"));
 }
 
+/// Sends a steering message at the first file read of the turn, which is the check of the hook files.
+const SteerAtFirstRead = struct {
+    var worker: ?*worker_runtime.WorkerRuntime = null;
+    var cut_short = false;
+
+    fn send(_: *std.Io.File.Reader) void {
+        const target = worker orelse return;
+        worker = null;
+        const alloc = std.testing.allocator;
+        const prompt = ownedWorkerPrompt(alloc, "STEER_DURING_CHECK") catch return;
+        target.admitInteractivePrompt(alloc, prompt) catch return worker_runtime.freeQueuedPrompt(alloc, prompt);
+        cut_short = target.isCancelRequested();
+    }
+};
+
+test "a steering message while fx reads the hook files joins the turn, and the prompt is still checked" {
+    const alloc = std.testing.allocator;
+    var turn: TurnRun = undefined;
+    try turn.initWithEventScript(alloc, "UserPromptSubmit",
+        \\echo ran >> prompt-check.log
+        \\
+    , null);
+    defer turn.deinit(alloc);
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "First answer" }});
+    defer gateway.deinit();
+    SteerAtFirstRead.worker = &turn.worker;
+    SteerAtFirstRead.cut_short = false;
+    io_mod.test_after_reader_init = SteerAtFirstRead.send;
+    defer io_mod.test_after_reader_init = null;
+
+    try turn.run(alloc, &gateway);
+
+    try std.testing.expect(SteerAtFirstRead.cut_short);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try test_support.expectBodyContainsInOrder(&gateway, 0, &.{ "user prompt", "user_steering", "STEER_DURING_CHECK" });
+    try turn.expectOneCompletedTurn("First answer", 0);
+    const log = try turn.hook.output(alloc, "workspace/prompt-check.log");
+    defer alloc.free(log);
+    try std.testing.expectEqualStrings("ran\n", log);
+}
+
 test "a SessionStart hook runs again after steering and adds its context" {
     const alloc = std.testing.allocator;
     var turn: TurnRun = undefined;

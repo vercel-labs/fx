@@ -8,9 +8,8 @@ const acp_runner = @import("../core/cli/acp_runner.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
-const hooks_host = @import("../core/hooks_host/hooks_host.zig");
+const host_hooks = @import("../host/hooks/hooks.zig");
 const closer = @import("../core/agent/runtime/closer.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
 const jsonrpc = @import("jsonrpc.zig");
@@ -24,7 +23,6 @@ const prompt_test_controls = @import("prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
 const skill_loading = @import("../core/skills/skill_loading.zig");
 const settings_catalog = @import("../core/config/settings_catalog.zig");
-const setting_change = @import("../core/config/setting_change.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const credentials = @import("../core/auth/credentials.zig");
@@ -311,6 +309,7 @@ pub const ActiveSessionState = struct {
     /// profile or project configuration.
     session_grants: []types.PermissionGrant = &.{},
     session_rt: session_runtime.SessionRuntime,
+    session_hooks: runtime_lifecycle.SessionHooksState = .{},
     title_task: ?*session_title_generation.Task = null,
     /// The session's MCP servers; null when it has none.
     mcp_host: ?*mcp_host.Host = null,
@@ -392,7 +391,7 @@ const ActivePrompt = struct {
     reapable: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
-const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
+const UserHooksSlot = if (host_target.is_wasm) void else ?host_hooks.Hooks;
 
 /// A startup note from config, such as a refused `FX_GATEWAY_BASE_URL`, owned by `ServerState` until a session shows it.
 pub const StartupNote = struct {
@@ -537,8 +536,11 @@ pub const ServerState = struct {
     terminate_connection: bool = false,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{}),
-    /// The user's hooks runtime for this connection, or null when hooks are off or on Wasm.
-    user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
+    /// The hooks front door for this process, or null when hooks are off or on Wasm.
+    hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
+    /// Guards the session ID a Notification hook's broken message is sent to.
+    hook_notice_mutex: std.Io.Mutex = .init,
+    hook_notice_target: ?*const ActiveSessionState = null,
     /// Set when the connection ends, so the sessions it closes report the reason exit.
     ending: bool = false,
     host_tools: host_tool_runtime.Runtime = .{},
@@ -555,12 +557,28 @@ pub const ServerState = struct {
     mcp_call_lease: mcp_call_lease.TurnLease = .{},
 
     /// The hooks runtime this connection owns, or null (also on Wasm, which runs none).
-    pub fn hooksRuntime(self: *ServerState) ?*runtime_lifecycle.UserHooksRuntime {
+    pub fn hooksRuntime(self: *ServerState) ?*host_hooks.Hooks {
         if (comptime !experiment_build.included or host_target.is_wasm) {
             return null;
         } else {
-            return if (self.user_hooks) |*rt| rt else null;
+            return if (self.hooks) |*value| value else null;
         }
+    }
+
+    /// The session a Notification hook's notice is sent to. A hook task can
+    /// outlive the session that started it; this clears its target.
+    pub fn setHookNoticeSession(self: *ServerState) void {
+        const io = io_mod.getIo();
+        self.hook_notice_mutex.lockUncancelable(io);
+        defer self.hook_notice_mutex.unlock(io);
+        self.hook_notice_target = if (self.active_session) |*session| session else null;
+    }
+
+    pub fn clearHookNoticeSession(self: *ServerState) void {
+        const io = io_mod.getIo();
+        self.hook_notice_mutex.lockUncancelable(io);
+        defer self.hook_notice_mutex.unlock(io);
+        self.hook_notice_target = null;
     }
 
     /// The active session's MCP catalog, kept alive until `releaseCatalog`,
@@ -666,7 +684,7 @@ pub const ServerState = struct {
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
         if (comptime experiment_build.included and !host_target.is_wasm) {
-            if (self.user_hooks) |*rt| rt.deinit();
+            if (self.hooks) |*value| value.deinit();
         }
         self.host_tools.deinit();
         if (self.host_instructions.len > 0) self.alloc.free(self.host_instructions);
@@ -1266,11 +1284,8 @@ fn destroyActiveSession(state: *ServerState) void {
     // Before anything of the session goes: a command's call may still use it.
     endMcpCallAgent(state);
     const active = if (state.active_session) |*session| session else return;
-    // Every ACP session end comes here, including a session that a new one replaces. The user's
-    // SessionEnd hooks see it while its id is still alive.
-    if (comptime experiment_build.included and !host_target.is_wasm) {
-        if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other", active.permission_mode.label());
-    }
+    state.clearHookNoticeSession();
+    active.session_hooks.deinit();
     if (active.title_task) |task| {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});
         task.destroy();
@@ -4879,15 +4894,13 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.workspace_access = startup.takeWorkspaceAccess();
 
     if (comptime experiment_build.included and !host_target.is_wasm) {
-        if (state.user_hooks) |*old| old.deinit();
-        state.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+        const fresh = try host_hooks.Hooks.init(std.heap.c_allocator, .{
             .enabled = startup.experimental_hooks and !state.cfg.minimalKernel(),
             .home = state.cfg.home_override orelse io_mod.homeDir(),
-            .workspace_root = state.workspace_root,
-        }) catch |err| blk: {
-            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
-            break :blk null;
-        };
+            .notice_sink = .{ .ctx = state, .deliver = prompt_handler.deliverHookNotification },
+        });
+        if (state.hooks) |*old| old.deinit();
+        state.hooks = fresh;
     }
 
     if (state.selected_model.len > 0) state.alloc.free(state.selected_model);
@@ -6283,17 +6296,6 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 if (!selected) return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, session.provider));
             }
         }
-        // A model change that a PreModelSwitch hook refuses leaves the session on its current model.
-        var model_arena = std.heap.ArenaAllocator.init(alloc);
-        defer model_arena.deinit();
-        const old_model = try model_arena.allocator().dupe(u8, session.model);
-        if (!std.mem.eql(u8, old_model, value)) {
-            const decision = modelSwitchDecision(state, model_arena.allocator(), alloc, session, old_model, value);
-            prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
-            if (decision.refusal) |notice| {
-                return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
-            }
-        }
         // A subagent's turn reads the session's model route under this lock, from its own copy.
         const speeds_kept: anyerror!bool = blk: {
             state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -6317,8 +6319,6 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             pointWebSearchAtSession(state);
             break :blk dropUnsupportedSpeeds(state, alloc, msg, session);
         };
-        // The write succeeded: the model has changed, so the PostModelSwitch hooks hear of it.
-        if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
         if (!try speeds_kept) return;
     } else if (std.mem.eql(u8, config_id, "provider")) {
         const parsed_provider = model_provider.parse(value) orelse
@@ -6524,7 +6524,6 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .message = "Reasoning effort is not available for the active model",
             });
         }
-        if (!try effortChangeAllowed(state, alloc, msg, session, effort)) return;
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         commitActiveSessionEffort(alloc, session, effort) catch {
@@ -6906,7 +6905,6 @@ fn dropUnsupportedSpeeds(
     msg: *jsonrpc.Message,
     session: *ActiveSessionState,
 ) !bool {
-    // The model switch's PreModelSwitch check already decided this change, so it asks no ConfigChange of its own.
     const kept = speedSupportedBy(
         .{ .fast = session.turn_settings.fast_mode, .ultrafast = session.turn_settings.ultrafast_mode },
         session.provider,
@@ -6941,28 +6939,6 @@ test "ACP ultrafast disable applies to volatile SDK sessions without a durable s
     try std.testing.expect(!active.turn_settings.ultrafast_mode);
     try std.testing.expect(state.configured_ultrafast_mode);
     try std.testing.expectEqual(@as(?bool, true), state.process_ultrafast_override);
-}
-
-test "ACP Fast and Ultrafast changes send the TUI's ConfigChange fields" {
-    const fast_on = speedHookFields(.fast_mode, true);
-    try std.testing.expectEqualStrings("settings", fast_on.source);
-    try std.testing.expectEqualStrings("fast_mode", fast_on.key);
-    try std.testing.expectEqualStrings("off", fast_on.old_value);
-    try std.testing.expectEqualStrings("on", fast_on.new_value);
-
-    const ultrafast_off = speedHookFields(.ultrafast_mode, false);
-    try std.testing.expectEqualStrings("settings", ultrafast_off.source);
-    try std.testing.expectEqualStrings("ultrafast_mode", ultrafast_off.key);
-    try std.testing.expectEqualStrings("on", ultrafast_off.old_value);
-    try std.testing.expectEqualStrings("off", ultrafast_off.new_value);
-}
-
-test "ACP effort changes send the TUI's ConfigChange fields" {
-    const fields = effortHookFields("auto", "high");
-    try std.testing.expectEqualStrings("effort", fields.source);
-    try std.testing.expectEqualStrings("effort", fields.key);
-    try std.testing.expectEqualStrings("auto", fields.old_value);
-    try std.testing.expectEqualStrings("high", fields.new_value);
 }
 
 pub fn commitActiveSessionUltrafast(
@@ -7019,105 +6995,6 @@ pub fn applySessionMode(registry: mode_registry.Registry, session: *ActiveSessio
     return mode;
 }
 
-/// The lifecycle for a setting or model change on `session`, built the way a turn builds its own.
-pub fn connectionLifecycle(state: *ServerState, session: *ActiveSessionState, alloc: Allocator) runtime_lifecycle.LifecycleContext {
-    return .{
-        .scope = .{
-            .kind = .acp,
-            .workspace_root = session.workspace_root,
-            .session_id = session.session_id,
-        },
-        .outcome_allocator = alloc,
-        .user_hooks = state.hooksRuntime(),
-        .trust_required = true,
-        .libfx = state.cfg.minimalKernel(),
-    };
-}
-
-/// What the PreModelSwitch hooks decided for a model change on this connection, with their notices.
-/// Both live in `arena`. Wasm runs no hooks.
-fn modelSwitchDecision(
-    state: *ServerState,
-    arena: Allocator,
-    alloc: Allocator,
-    session: *ActiveSessionState,
-    old_model: []const u8,
-    new_model: []const u8,
-) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
-    return runtime_user_hooks.preModelSwitch(connectionLifecycle(state, session, alloc), arena, old_model, new_model);
-}
-
-/// Tells the PostModelSwitch hooks that a model change on this connection was made.
-fn announceModelSwitch(state: *ServerState, alloc: Allocator, session: *ActiveSessionState, old_model: []const u8, new_model: []const u8) void {
-    if (comptime host_target.is_wasm) return;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const notices = runtime_user_hooks.postModelSwitch(connectionLifecycle(state, session, alloc), arena_state.allocator(), old_model, new_model);
-    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, notices);
-}
-
-/// What the ConfigChange hooks decided for a permission-mode change on this connection, with their
-/// notices. Both live in `arena`. Wasm runs no hooks.
-fn permissionModeDecision(
-    state: *ServerState,
-    arena: Allocator,
-    alloc: Allocator,
-    session: *ActiveSessionState,
-    old: types.PermissionMode,
-    new: types.PermissionMode,
-) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
-    return runtime_user_hooks.configChange(
-        connectionLifecycle(state, session, alloc),
-        arena,
-        "permissions",
-        "permission_mode",
-        permissions.permissionModeLabel(old),
-        permissions.permissionModeLabel(new),
-    );
-}
-
-/// The ConfigChange fields of one setting change, as the hook receives them.
-const SettingHookFields = struct {
-    source: []const u8,
-    key: []const u8,
-    old_value: []const u8,
-    new_value: []const u8,
-};
-
-/// The ConfigChange fields of a Fast or Ultrafast change, the same ones the TUI sends: the
-/// `setting_change.onOffSettingChange`, with the setting's enum name as the key.
-fn speedHookFields(setting: settings_catalog.SettingId, enabled: bool) SettingHookFields {
-    const change = setting_change.onOffSettingChange(setting, enabled);
-    return .{
-        .source = change.source,
-        .key = @tagName(change.setting),
-        .old_value = change.old_value,
-        .new_value = change.new_value,
-    };
-}
-
-/// What the ConfigChange hooks decided for a setting change on this connection, with their notices.
-/// Both live in `arena`. Wasm runs no hooks.
-fn settingChangeDecision(
-    state: *ServerState,
-    arena: Allocator,
-    alloc: Allocator,
-    session: *ActiveSessionState,
-    fields: SettingHookFields,
-) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
-    return runtime_user_hooks.configChange(
-        connectionLifecycle(state, session, alloc),
-        arena,
-        fields.source,
-        fields.key,
-        fields.old_value,
-        fields.new_value,
-    );
-}
-
 fn speedValue(session: *const ActiveSessionState, setting: settings_catalog.SettingId) bool {
     return switch (setting) {
         .fast_mode => session.turn_settings.fast_mode,
@@ -7126,10 +7003,8 @@ fn speedValue(session: *const ActiveSessionState, setting: settings_catalog.Sett
     };
 }
 
-/// Asks the ConfigChange hooks before a Fast or Ultrafast change, as the TUI does. A value the
-/// session already has asks nothing. Turning a lane on first needs the model's support, as in the
-/// TUI. Writes the refusal and returns false when a hook refused the change, which then stays as it
-/// was. The hook runs outside the authority mutex, so a slow hook never holds it.
+/// Whether a Fast or Ultrafast change may run. A value the session already
+/// has asks nothing; turning a lane on needs the model's support.
 fn speedChangeAllowed(
     state: *ServerState,
     alloc: Allocator,
@@ -7145,14 +7020,6 @@ fn speedChangeAllowed(
     };
     if (enabled == current) return true;
     if (enabled and !try speedSupported(state, alloc, msg, session, setting)) return false;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const decision = settingChangeDecision(state, arena_state.allocator(), alloc, session, speedHookFields(setting, enabled));
-    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
-    if (decision.refusal) |notice| {
-        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
-        return false;
-    }
     return true;
 }
 
@@ -7171,51 +7038,6 @@ fn speedSupported(
     };
 }
 
-/// The ConfigChange fields of an effort change, the same ones the TUI sends: source "effort", the
-/// setting's enum name as the key, and the labels of the old and new effort.
-fn effortHookFields(old_label: []const u8, new_label: []const u8) SettingHookFields {
-    return .{
-        .source = settings_catalog.effort_change_source,
-        .key = @tagName(settings_catalog.SettingId.effort),
-        .old_value = old_label,
-        .new_value = new_label,
-    };
-}
-
-/// Asks the ConfigChange hooks before an effort change, as the TUI does. An effort with the same label
-/// as the session's asks nothing. The model's support check runs first, as in the TUI. Writes the
-/// refusal and returns false when a hook refused the change, which then stays as it was. Like
-/// speedChangeAllowed, the value is read under the authority mutex, and the hook runs outside it.
-fn effortChangeAllowed(
-    state: *ServerState,
-    alloc: Allocator,
-    msg: *jsonrpc.Message,
-    session: *ActiveSessionState,
-    effort: types.ReasoningEffort,
-) !bool {
-    const current = blk: {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        break :blk session.turn_settings.effort;
-    };
-    if (std.mem.eql(u8, effort.label(), current.label())) return true;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const decision = settingChangeDecision(
-        state,
-        arena_state.allocator(),
-        alloc,
-        session,
-        effortHookFields(current.label(), effort.label()),
-    );
-    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
-    if (decision.refusal) |notice| {
-        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
-        return false;
-    }
-    return true;
-}
-
 /// Applies a client's mode choice to the active session and saves it as the
 /// profile's permission mode, like the CLI's /permissions. Writes an error
 /// and returns false for a mode the registry does not list.
@@ -7227,26 +7049,10 @@ fn selectSessionMode(
     id: []const u8,
 ) !bool {
     // Naming the mode changes nothing, so an unknown or refused mode leaves the session as it was.
-    const spec = state.cfg.mode_registry.lookup(id) orelse {
+    _ = state.cfg.mode_registry.lookup(id) orelse {
         try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown mode" });
         return false;
     };
-    // The hook runs outside the authority mutex, so a slow hook never holds it.
-    const current = blk: {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        break :blk session.permission_mode;
-    };
-    if (spec.permission_mode != current) {
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        const decision = permissionModeDecision(state, arena_state.allocator(), alloc, session, current, spec.permission_mode);
-        prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
-        if (decision.refusal) |notice| {
-            try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
-            return false;
-        }
-    }
     const applied = blk: {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());

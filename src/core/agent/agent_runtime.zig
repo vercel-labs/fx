@@ -8,6 +8,7 @@ const runtime_finalization = @import("runtime/finalization.zig");
 const runtime_lifecycle = @import("runtime/lifecycle.zig");
 const runtime_orchestrator = @import("runtime/orchestrator.zig");
 const runtime_tool_contracts = @import("runtime/tool_contracts.zig");
+const runtime_hook_events = @import("runtime/hook_events.zig");
 
 pub const ToolExecutionStatus = runtime_tool_contracts.ToolExecutionStatus;
 pub const Agent = runtime_agent.Agent;
@@ -41,6 +42,9 @@ pub const LifecycleContext = runtime_lifecycle.LifecycleContext;
 pub const PreparedToolCall = runtime_lifecycle.PreparedToolCall;
 pub const prepareToolCallForLifecycle = runtime_lifecycle.prepareToolCallForLifecycle;
 pub const dispatchAttentionRequiredCheckpoint = runtime_lifecycle.dispatchAttentionRequiredCheckpoint;
+pub const notifyAttention = runtime_hook_events.notifyAttention;
+pub const hookScope = runtime_hook_events.scopeForLifecycle;
+pub const SessionHooksState = runtime_lifecycle.SessionHooksState;
 pub const TurnFinalizationGuard = runtime_finalization.TurnFinalizationGuard;
 pub const Config = runtime_config.Config;
 pub const processAgentPrompt = runtime_orchestrator.processAgentPrompt;

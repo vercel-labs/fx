@@ -11,6 +11,62 @@ const runtime_lifecycle = @import("lifecycle.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Starts the person's Notification hooks and records that fx is about to
+/// show a question. The caller shows the question after this returns.
+pub fn notifyAttention(
+    hooks: ?*host_hooks.Hooks,
+    scope: host_hooks.Scope,
+    kind: runtime_lifecycle.AttentionKind,
+    detail: ?[]const u8,
+) void {
+    const active = hooks orelse return;
+    const notification_kind: hooks_lib.NotificationKind = switch (kind) {
+        .permission => .permission_prompt,
+        .question => .question,
+        .route_recovery => return,
+    };
+    const prefix = switch (kind) {
+        .permission => "fx needs your permission to continue",
+        .question => "fx has a question for you",
+        .route_recovery => unreachable,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const text = if (nonEmpty(detail)) |value|
+        std.fmt.allocPrint(arena_state.allocator(), "{s}: {s}", .{ prefix, value }) catch {
+            debug_trace.logf("hooks", "dropped notification hook run: out of memory", .{});
+            return;
+        }
+    else
+        prefix;
+    if (!active.notify(.{ .kind = notification_kind, .message = text }, scope)) return;
+    active.step(scope, .{ .question = notification_kind });
+}
+
+/// The hook scope for a lifecycle context: the main session's ID, the folder,
+/// and the agent that does the step.
+pub fn scopeForLifecycle(lifecycle: runtime_lifecycle.LifecycleContext) host_hooks.Scope {
+    const session_id = nonEmpty(lifecycle.scope.session_id) orelse "unsaved";
+    const main_agent = lifecycle.scope.kind != .subagent;
+    const main_session: []const u8 = if (main_agent)
+        session_id
+    else blk: {
+        if (lifecycle.program_identity) |identity| if (nonEmpty(identity.session_id)) |id| break :blk id;
+        break :blk nonEmpty(lifecycle.parent_session_id) orelse session_id;
+    };
+    const agent: []const u8 = if (main_agent)
+        session_id
+    else if (lifecycle.program_identity) |identity|
+        nonEmpty(identity.agent) orelse session_id
+    else
+        session_id;
+    return .{
+        .session_id = main_session,
+        .cwd = lifecycle.scope.workspace_root,
+        .agent = agent,
+    };
+}
+
 fn nonEmpty(value: ?[]const u8) ?[]const u8 {
     const text = value orelse return null;
     return if (text.len > 0) text else null;
@@ -29,6 +85,7 @@ fn messageFirstLine(arena: Allocator, comptime write: anytype, args: anytype) Al
 pub const TurnEvents = struct {
     deps: *const runtime_deps.AgentRuntimeDeps,
     hooks: ?*host_hooks.Hooks = null,
+    session_hooks: ?*runtime_lifecycle.SessionHooksState = null,
     scope: host_hooks.Scope = .{ .session_id = "", .cwd = "", .agent = "" },
     cancel: host_hooks.Cancel = .none,
     main_agent: bool = true,
@@ -36,30 +93,13 @@ pub const TurnEvents = struct {
 
     pub fn init(lifecycle: runtime_lifecycle.LifecycleContext, deps: *const runtime_deps.AgentRuntimeDeps, cancel_flag: ?*const std.atomic.Value(bool)) TurnEvents {
         const hooks = lifecycle.hooks orelse return .{ .deps = deps };
-        const session_id = nonEmpty(lifecycle.scope.session_id) orelse "unsaved";
-        const main_agent = lifecycle.scope.kind != .subagent;
-        const main_session: []const u8 = if (main_agent)
-            session_id
-        else blk: {
-            if (lifecycle.program_identity) |identity| if (nonEmpty(identity.session_id)) |id| break :blk id;
-            break :blk nonEmpty(lifecycle.parent_session_id) orelse session_id;
-        };
-        const agent: []const u8 = if (main_agent)
-            session_id
-        else if (lifecycle.program_identity) |identity|
-            nonEmpty(identity.agent) orelse session_id
-        else
-            session_id;
         return .{
             .deps = deps,
             .hooks = hooks,
-            .scope = .{
-                .session_id = main_session,
-                .cwd = lifecycle.scope.workspace_root,
-                .agent = agent,
-            },
+            .session_hooks = lifecycle.session_hooks,
+            .scope = scopeForLifecycle(lifecycle),
             .cancel = .{ .flag = cancel_flag },
-            .main_agent = main_agent,
+            .main_agent = lifecycle.scope.kind != .subagent,
         };
     }
 
@@ -78,10 +118,10 @@ pub const TurnEvents = struct {
         return std.fmt.allocPrint(arena, "<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
     }
 
-    pub fn check(self: *TurnEvents, arena: Allocator) !bool {
+    pub fn check(self: *TurnEvents, arena: Allocator) error{ OutOfMemory, Cancelled }!bool {
         if (!self.active()) return true;
         const hooks = self.hooks.?;
-        const report = try hooks.check(arena, self.scope);
+        const report = try hooks.check(arena, self.scope, self.cancel);
         for (report.messages) |message| self.deps.pushHookNotice(.neutral, message) catch |err| {
             debug_trace.logf("hooks", "dropped a hook notice: {s}", .{@errorName(err)});
         };
@@ -94,13 +134,26 @@ pub const TurnEvents = struct {
         return true;
     }
 
-    /// Runs SessionStart once per turn when this is the first main-agent turn.
+    /// Runs SessionStart once for a new open session. A resumed session runs
+    /// no SessionStart; a context that has not yet reached a model request is
+    /// kept for the first prompt that does send one.
     pub fn sessionStart(self: *TurnEvents, arena: Allocator) error{ OutOfMemory, Cancelled }!?[]const u8 {
         if (!self.active() or !self.main_agent) return null;
+        if (self.session_hooks) |state| {
+            if (state.resumed) return null;
+            if (state.session_started) {
+                if (state.pending_context) |text| return try frameContext(arena, "SessionStart", null, text);
+                return null;
+            }
+        }
         const hooks = self.hooks.?;
         const outcome = try hooks.run(arena, .session_start, {}, self.scope, self.cancel);
         if (self.cancel.requested()) return error.Cancelled;
         self.pushMessages(outcome.messages);
+        if (self.session_hooks) |state| {
+            if (outcome.context) |text| try state.setPending(text);
+            state.session_started = true;
+        }
         if (outcome.context) |text| if (text.len > 0) return try frameContext(arena, "SessionStart", null, text);
         return null;
     }
@@ -208,6 +261,7 @@ pub const TurnEvents = struct {
 
     pub fn modelRequest(self: *TurnEvents) void {
         self.request_count += 1;
+        if (self.session_hooks) |state| state.clearPending();
         if (!self.active()) return;
         self.hooks.?.step(self.scope, .{ .model_request = self.request_count });
     }

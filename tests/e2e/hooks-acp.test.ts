@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { spawnFx } from "./fx-spawn";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { brokenRules, parseSteps } from "../tla/drivers/hooks/steps";
 import { expectHookRan, HOOK_TIMEOUT, HookWorld } from "./hook-harness";
 import { holdChildAnswerInOrder, logLines, savedSession } from "./saved-sessions";
 import { liveProcessGroupPids, processAlive } from "./process-alive";
@@ -42,6 +43,8 @@ class AcpClient {
   private stderrChunks: Buffer[] = [];
   private permissionOptionId: "allow_once" | "reject_once" = "reject_once";
   readonly messages: Array<{ at: number; message: any }> = [];
+  pauseAfterToolCard = false;
+  pausedOnToolCard = false;
 
   private constructor(proc: ChildProcess) {
     this.proc = proc;
@@ -53,6 +56,15 @@ class AcpClient {
         if (!line.trim()) continue;
         const message = JSON.parse(line);
         this.messages.push({ at: Date.now(), message });
+        if (
+          this.pauseAfterToolCard &&
+          !this.pausedOnToolCard &&
+          message.method === "session/update" &&
+          message.params?.update?.sessionUpdate === "tool_call"
+        ) {
+          this.pausedOnToolCard = true;
+          this.proc.stdout!.destroy();
+        }
         if (message.method === "session/request_permission" && message.id !== undefined) {
           this.send({
             jsonrpc: "2.0",
@@ -1066,4 +1078,459 @@ describe("[dev-experiment:hooks] hooks in ACP and subagents", () => {
       fixture.close();
     }
   }, HOOK_TIMEOUT);
+
+  function startSession(client: AcpClient, cwd: string, id: number, mode?: string): Promise<string> {
+    return client
+      .request("session/new", { cwd, mcpServers: [] }, id)
+      .then(async (created) => {
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result?.sessionId as string;
+        expect(typeof sessionId).toBe("string");
+        if (mode) {
+          const switched = await client.request("session/set_mode", { sessionId, modeId: mode }, id + 1);
+          expect(switched.error).toBeUndefined();
+        }
+        return sessionId;
+      });
+  }
+
+  test("[F10] two ACP sessions in two folders keep their own hooks and trust", async () => {
+    world = new HookWorld();
+    const hookA = world.script("hook-a");
+    world.writeProject({ hooks: { PreToolUse: [{ id: "hook-a", tool: "shell", command: hookA }] } });
+    await world.trust();
+    const folderB = join(world.top, "workspace-b");
+    mkdirSync(join(folderB, ".fx"), { recursive: true });
+    const hookB = world.script("hook-b", "", join(folderB, ".fx"));
+    writeFileSync(
+      join(folderB, ".fx", "hooks.json"),
+      JSON.stringify({ hooks: { PreToolUse: [{ id: "hook-b", tool: "shell", command: hookB }] } }, null, 2),
+    );
+    const toolA = join(world.workspace, "folder-a-tool");
+    const toolB1 = join(folderB, "folder-b-tool-1");
+    const toolB2 = join(folderB, "folder-b-tool-2");
+    const gateway = startFakeGateway([
+      fakeShellRun("call_a", `touch '${toolA}'`),
+      fakeGatewayFinalText("a done"),
+      fakeShellRun("call_b1", `touch '${toolB1}'`),
+      fakeGatewayFinalText("b1 done"),
+      fakeShellRun("call_b2", `touch '${toolB2}'`),
+      fakeGatewayFinalText("b2 done"),
+    ]);
+    let client: AcpClient | undefined;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const init = await client.request(
+        "initialize",
+        { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } },
+        1,
+      );
+      expect(init.error).toBeUndefined();
+      const sessionA = await startSession(client, world.workspace, 10, "full-access");
+      const turnA = await runAcpPrompt(client, sessionA, 20, "Run A.");
+      expect(turnA.message.error).toBeUndefined();
+      expect(turnA.message.result?.stopReason).toBe("end_turn");
+      expectHookRan(world, "hook-a", 1);
+      expectHookRan(world, "hook-b", 0);
+      expect(existsSync(toolA)).toBe(true);
+
+      const sessionB = await startSession(client, folderB, 30, "full-access");
+      const turnB1 = await runAcpPrompt(client, sessionB, 40, "Run B untrusted.");
+      expect(turnB1.message.error).toBeUndefined();
+      expectHookRan(world, "hook-a", 1);
+      expectHookRan(world, "hook-b", 0);
+      expect(existsSync(toolB1)).toBe(true);
+
+      const trustedB = await runFx(["hook", "trust"], {
+        cwd: folderB,
+        env: { HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0" },
+        timeoutMs: HOOK_TIMEOUT,
+      });
+      expect(trustedB.code, trustedB.stderr).toBe(0);
+      const turnB2 = await runAcpPrompt(client, sessionB, 50, "Run B trusted.");
+      expect(turnB2.message.error).toBeUndefined();
+      expectHookRan(world, "hook-a", 1);
+      expectHookRan(world, "hook-b", 1);
+      expect(existsSync(toolB2)).toBe(true);
+      expect(hookInput(world.runsOf("hook-a")[0]!).session_id).toBe(sessionA);
+      expect(hookInput(world.runsOf("hook-b")[0]!).session_id).toBe(sessionB);
+      const loads = parseSteps(readFileSync(world.trace, "utf8")).filter((step) => step.step === "load");
+      const loadAgents = new Set(loads.map((step) => String(step.agent)));
+      expect(loadAgents.has(sessionA), `load steps for A: ${JSON.stringify(loads)}`).toBe(true);
+      expect(loadAgents.has(sessionB), `load steps for B: ${JSON.stringify(loads)}`).toBe(true);
+    } finally {
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[F06] a trusted project hook file that is not valid stops the ACP prompt with its cause", async () => {
+    world = new HookWorld();
+    const hook = world.script("project-keep");
+    world.writeProject({ hooks: { PreToolUse: [{ id: "project-keep", tool: "shell", command: hook }] } });
+    await world.trust();
+    world.writeProject("{not json");
+    const gateway = startFakeGateway([fakeGatewayFinalText("never")]);
+    let client: AcpClient | undefined;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const sessionId = await openSession(client, world.workspace, "full-access");
+      const broken = await runAcpPrompt(client, sessionId, 20, "Before the fix.");
+      expect(broken.message.error).toBeDefined();
+      expect(String(broken.message.error?.message ?? "")).toContain("fx cannot read .fx/hooks.json:");
+      expect(gateway.requests).toHaveLength(0);
+    } finally {
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[F10] a project hook file that breaks while a tool runs blocks the next tool in the ACP turn", async () => {
+    world = new HookWorld();
+    const guard = world.script("guard");
+    world.writeProject({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: guard }] } });
+    await world.trust();
+    const tool1 = join(world.workspace, "break-tool-1");
+    const tool2 = join(world.workspace, "break-tool-2");
+    let step = 0;
+    const gateway = startDynamicFakeGateway(async () => {
+      step += 1;
+      if (step === 1) {
+        return fakeShellRun("call_1", `touch '${tool1}' && printf '%s' '{not json' > '${world.projectFile}'`);
+      }
+      if (step === 2) return fakeShellRun("call_2", `touch '${tool2}'`);
+      return fakeGatewayFinalText("done");
+    });
+    let client: AcpClient | undefined;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const sessionId = await openSession(client, world.workspace, "full-access");
+      const turn = await runAcpPrompt(client, sessionId, 20, "Run both tools.");
+      expect(turn.message.error).toBeUndefined();
+      expectHookRan(world, "guard", 1);
+      expect(existsSync(tool1), "the first tool must run").toBe(true);
+      expect(existsSync(tool2), "the second tool must not run unguarded").toBe(false);
+    } finally {
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[F10] a second ACP prompt sent while a hook runs is rejected and works after the first ends", async () => {
+    world = new HookWorld();
+    const gate = join(world.workspace, "second-prompt-gate");
+    const command = world.script(
+      "hold",
+      `perl -e 'until (-e $ARGV[0]) { select(undef, undef, undef, 0.05); }' '${gate}'`,
+    );
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "hold", tool: "shell", command }] } });
+    await world.trust();
+    const toolRan = join(world.workspace, "second-prompt-tool");
+    const gateway = startFakeGateway([
+      fakeShellRun("call_1", `touch '${toolRan}'`),
+      fakeGatewayFinalText("first done"),
+      fakeGatewayFinalText("second done"),
+    ]);
+    let client: AcpClient | undefined;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const sessionId = await openSession(client, world.workspace, "full-access");
+      const firstId = 30;
+      client.send({
+        jsonrpc: "2.0",
+        id: firstId,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "First." }] },
+      });
+      await waitForHookOrPromptDone(world, "hold", client, firstId);
+      expect(world.runsOf("hold").length).toBe(1);
+      const second = await client.request(
+        "session/prompt",
+        { sessionId, prompt: [{ type: "text", text: "Second while hooked." }] },
+        31,
+      );
+      expect(second.error?.message).toBe("Prompt already in progress");
+      expect(world.runsOf("hold").length).toBe(1);
+      expect(client.responseEntry(firstId)).toBeUndefined();
+      writeFileSync(gate, "go");
+      const first = await client.waitForResponse(firstId);
+      expect(first.message.error).toBeUndefined();
+      expect(first.message.result?.stopReason).toBe("end_turn");
+      expect(existsSync(toolRan)).toBe(true);
+      const third = await runAcpPrompt(client, sessionId, 32, "Third.");
+      expect(third.message.error).toBeUndefined();
+      expect(third.message.result?.stopReason).toBe("end_turn");
+      expect(gateway.requests).toHaveLength(3);
+    } finally {
+      if (!existsSync(gate)) writeFileSync(gate, "release");
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[F10] closing the ACP session while its hook runs stops the hook and the new session works", async () => {
+    world = new HookWorld();
+    const gate = join(world.workspace, "close-gate");
+    const ranOnce = join(world.workspace, "close-ran-once");
+    const command = world.script(
+      "hold-close",
+      [
+        `if [ ! -f '${ranOnce}' ]; then`,
+        `  touch '${ranOnce}'`,
+        `  perl -e 'until (-e $ARGV[0]) { select(undef, undef, undef, 0.05); }' '${gate}'`,
+        "fi",
+      ].join("\n"),
+    );
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "hold-close", tool: "shell", command }] } });
+    await world.trust();
+    const oldTool = join(world.workspace, "close-old-tool");
+    const newTool = join(world.workspace, "close-new-tool");
+    const gateway = startFakeGateway([
+      fakeShellRun("call_old", `touch '${oldTool}'`),
+      fakeShellRun("call_new", `touch '${newTool}'`),
+      fakeGatewayFinalText("new done"),
+    ]);
+    let client: AcpClient | undefined;
+    let hookPid = 0;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const oldSession = await openSession(client, world.workspace, "full-access");
+      const oldPrompt = 40;
+      client.send({
+        jsonrpc: "2.0",
+        id: oldPrompt,
+        method: "session/prompt",
+        params: { sessionId: oldSession, prompt: [{ type: "text", text: "Old." }] },
+      });
+      await waitForHookOrPromptDone(world, "hold-close", client, oldPrompt);
+      hookPid = world.runsOf("hold-close")[0]!.pid;
+      expect(processAlive(hookPid)).toBe(true);
+      const closed = await client.request("session/close", { sessionId: oldSession }, 41);
+      expect(closed.error).toBeUndefined();
+      const gone = await waitForCondition(() => !processAlive(hookPid), 2_000, 20);
+      expect(gone, "the hook process must be gone after session/close").toBe(true);
+      expect(existsSync(oldTool)).toBe(false);
+      const newSession = await startSession(client, world.workspace, 42, "full-access");
+      const turn = await runAcpPrompt(client, newSession, 44, "New.");
+      expect(turn.message.error).toBeUndefined();
+      expect(turn.message.result?.stopReason).toBe("end_turn");
+      expect(existsSync(newTool)).toBe(true);
+    } finally {
+      if (!existsSync(gate)) writeFileSync(gate, "release");
+      if (hookPid > 1 && processAlive(hookPid)) process.kill(hookPid, "SIGKILL");
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[F10] loading another ACP session while a hook runs stops the old hook and the loaded session works", async () => {
+    world = new HookWorld();
+    const gate = join(world.workspace, "load-gate");
+    const ranOnce = join(world.workspace, "load-ran-once");
+    const command = world.script(
+      "hold-load",
+      [
+        `if [ ! -f '${ranOnce}' ]; then`,
+        `  touch '${ranOnce}'`,
+        `  perl -e 'until (-e $ARGV[0]) { select(undef, undef, undef, 0.05); }' '${gate}'`,
+        "fi",
+      ].join("\n"),
+    );
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "hold-load", tool: "shell", command }] } });
+    await world.trust();
+    const oldTool = join(world.workspace, "load-old-tool");
+    const newTool = join(world.workspace, "load-new-tool");
+    let step = 0;
+    const gateway = startDynamicFakeGateway(async () => {
+      step += 1;
+      if (step === 1) return fakeGatewayFinalText("saved reply");
+      if (step === 2) return fakeShellRun("call_old", `touch '${oldTool}'`);
+      if (step === 3) return fakeShellRun("call_new", `touch '${newTool}'`);
+      return fakeGatewayFinalText("loaded done");
+    });
+    let client: AcpClient | undefined;
+    let hookPid = 0;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const savedSession = await openSession(client, world.workspace, "full-access");
+      const saved = await runAcpPrompt(client, savedSession, 50, "Save this session.");
+      expect(saved.message.error).toBeUndefined();
+      const workingSession = await startSession(client, world.workspace, 60, "full-access");
+      const oldPrompt = 62;
+      client.send({
+        jsonrpc: "2.0",
+        id: oldPrompt,
+        method: "session/prompt",
+        params: { sessionId: workingSession, prompt: [{ type: "text", text: "Old." }] },
+      });
+      await waitForHookOrPromptDone(world, "hold-load", client, oldPrompt);
+      hookPid = world.runsOf("hold-load")[0]!.pid;
+      const loaded = await client.request(
+        "session/load",
+        { sessionId: savedSession, cwd: world.workspace, mcpServers: [] },
+        63,
+      );
+      expect(loaded.error).toBeUndefined();
+      const gone = await waitForCondition(() => !processAlive(hookPid), 2_000, 20);
+      expect(gone, "the old hook process must be gone after session/load").toBe(true);
+      expect(existsSync(oldTool)).toBe(false);
+      const turn = await runAcpPrompt(client, savedSession, 64, "Loaded prompt.");
+      expect(turn.message.error).toBeUndefined();
+      expect(turn.message.result?.stopReason).toBe("end_turn");
+      expect(existsSync(newTool)).toBe(true);
+    } finally {
+      if (!existsSync(gate)) writeFileSync(gate, "release");
+      if (hookPid > 1 && processAlive(hookPid)) process.kill(hookPid, "SIGKILL");
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[F10] SessionStart context reaches the first sent request, a denied first prompt does not run it again, and session/load runs no SessionStart", async () => {
+    world = new HookWorld();
+    const startJson = JSON.stringify({ additional_context: START_CONTEXT });
+    const startScript = world.script("start-once", `printf '%s' '${startJson}'`);
+    const denyJson = JSON.stringify({ decision: "deny", reason: PROMPT_REASON });
+    const promptScript = world.script(
+      "deny-some",
+      `if grep -q 'DENY-ME' "$INPUT"; then printf '%s' '${denyJson}'; fi`,
+    );
+    world.writeOwn({
+      hooks: {
+        SessionStart: [{ id: "start-once", command: startScript }],
+        UserPromptSubmit: [{ id: "deny-some", command: promptScript }],
+      },
+    });
+    await world.trust();
+    const gateway = startFakeGateway([fakeGatewayFinalText("first reply"), fakeGatewayFinalText("resumed reply")]);
+    let client: AcpClient | undefined;
+    let resumedClient: AcpClient | undefined;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const sessionId = await openSession(client, world.workspace, "full-access");
+      const denied = await runAcpPrompt(client, sessionId, 70, "DENY-ME first.");
+      expect(gateway.requests).toHaveLength(0);
+      expect(JSON.stringify([denied.message, denied.updates])).toContain(PROMPT_REASON);
+      expectHookRan(world, "start-once", 1);
+      expectHookRan(world, "deny-some", 1);
+
+      const allowed = await runAcpPrompt(client, sessionId, 71, "ALLOW second.");
+      expect(allowed.message.error).toBeUndefined();
+      expect(allowed.message.result?.stopReason).toBe("end_turn");
+      expect(gateway.requests).toHaveLength(1);
+      expect(gateway.requests[0]!.body).toContain(START_CONTEXT);
+      expect(gateway.requests[0]!.body).toContain("ALLOW second.");
+      expectHookRan(world, "start-once", 1);
+      expectHookRan(world, "deny-some", 2);
+
+      await client.close();
+      client = undefined;
+      resumedClient = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const init = await resumedClient.request(
+        "initialize",
+        { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } },
+        1,
+      );
+      expect(init.error).toBeUndefined();
+      const loaded = await resumedClient.request(
+        "session/load",
+        { sessionId, cwd: world.workspace, mcpServers: [] },
+        2,
+      );
+      expect(loaded.error).toBeUndefined();
+      const resumed = await runAcpPrompt(resumedClient, sessionId, 3, "RESUMED third.");
+      expect(resumed.message.error).toBeUndefined();
+      expect(resumed.message.result?.stopReason).toBe("end_turn");
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[1]!.body).toContain("RESUMED third.");
+      expectHookRan(world, "start-once", 1);
+    } finally {
+      await client?.close();
+      await resumedClient?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[F03] Notification fires before a blocking permission request is written", async () => {
+    world = new HookWorld({ experimental: { hooks: true } });
+    const command = world.script("ding-before", "sleep 5");
+    world.writeOwn({ hooks: { Notification: [{ id: "ding-before", command }] } });
+    await world.trust();
+    const hugeWrite = fakeGatewayToolCall("call_huge", "write_file", {
+      path: "huge.txt",
+      content: "x".repeat(2_000_000),
+    });
+    const gateway = startFakeGateway([hugeWrite, fakeGatewayFinalText("done")]);
+    let client: AcpClient | undefined;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      client.pauseAfterToolCard = true;
+      client.setPermissionOption("allow_once");
+      const sessionId = await openSession(client, world.workspace, "ask");
+      client.send({
+        jsonrpc: "2.0",
+        id: 80,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "Run the huge command." }] },
+      });
+      const paused = await waitForCondition(() => client!.pausedOnToolCard, 5_000, 10);
+      expect(paused, "the client must close the stream on the tool card").toBe(true);
+      expect(
+        client.messages.filter(({ message }) => message.method === "session/request_permission").length,
+        "the permission request must not be read",
+      ).toBe(0);
+      const started = await waitForCondition(() => world.runsOf("ding-before").length > 0, 2_000, 20);
+      expect(started, "Notification must start before the blocked permission request can finish").toBe(true);
+    } finally {
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[F03] a permission question with no Notification hook writes no question step", async () => {
+    world = new HookWorld();
+    const guard = world.script("pre-guard");
+    world.writeProject({ hooks: { PreToolUse: [{ id: "pre-guard", tool: "shell", command: guard }] } });
+    await world.trust();
+    const gateway = startFakeGateway([fakeShellRun("call_1", `touch '${world.toolRan}'`), fakeGatewayFinalText("done")]);
+    let client: AcpClient | undefined;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      client.setPermissionOption("allow_once");
+      const sessionId = await openSession(client, world.workspace, "ask");
+      const turn = await runAcpPrompt(client, sessionId, 90, "Run the guarded shell.");
+      expect(turn.message.error).toBeUndefined();
+      expect(turn.message.result?.stopReason).toBe("end_turn");
+      expect(existsSync(world.toolRan)).toBe(true);
+      const steps = parseSteps(readFileSync(world.trace, "utf8"));
+      expect(steps.some((step) => step.step === "question"), JSON.stringify(steps)).toBe(false);
+      expect(brokenRules(steps)).toEqual([]);
+    } finally {
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+  test("[F03] the permission Notification message includes the request label", async () => {
+    world = new HookWorld();
+    world.writeOwn({ hooks: { Notification: [{ id: "note", command: world.script("note") }] } });
+    await world.trust();
+    const gateway = startFakeGateway([fakeShellRun("call_1", `touch '${world.toolRan}'`), fakeGatewayFinalText("done")]);
+    let client: AcpClient | undefined;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      client.setPermissionOption("allow_once");
+      const sessionId = await openSession(client, world.workspace, "ask");
+      const turn = await runAcpPrompt(client, sessionId, 91, "Run shell.");
+      expect(turn.message.error).toBeUndefined();
+      expect(turn.message.result?.stopReason).toBe("end_turn");
+      const runs = expectHookRan(world, "note", 1);
+      const input = hookInput(runs[0]!);
+      expect(input.message.startsWith("fx needs your permission to continue: ")).toBe(true);
+      expect(input.message).toContain("shell.run");
+    } finally {
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
 });

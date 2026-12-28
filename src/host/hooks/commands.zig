@@ -62,7 +62,10 @@ fn loadSnapshot(arena: Allocator, home: []const u8, workspace_root: []const u8) 
         .store => |*store| .{ .ok = store },
         .failed => |failure| .{ .failed = failure },
     };
-    return loader.load(arena, null, home, workspace_root, view, "fx-hook");
+    return loader.load(arena, null, home, workspace_root, view, "fx-hook", .none) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Cancelled => unreachable,
+    };
 }
 
 fn appendFileProblems(arena: Allocator, problems: *std.ArrayList(Problem), file: loader.File, file_display: []const u8) Allocator.Error!void {

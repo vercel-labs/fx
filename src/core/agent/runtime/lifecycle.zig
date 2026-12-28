@@ -6,7 +6,6 @@ const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const host_target = @import("../../hosts/target.zig");
 const hooks_host = @import("../../hooks_host/hooks_host.zig");
 const host_hooks = @import("../../../host/hooks/hooks.zig");
-const runtime_user_hooks = @import("user_hooks.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const child_env = @import("../../child_env/child_env.zig");
 
@@ -35,6 +34,40 @@ pub const Invocation = struct {
 };
 
 pub const AttentionKind = notification_contract.AttentionKind;
+
+/// One open session's hook state across its turns. The surface owns it and
+/// keeps it until the session closes. A resumed session skips SessionStart;
+/// otherwise SessionStart runs once, and its context waits until a model
+/// request really sends it.
+pub const SessionHooksState = struct {
+    alloc: Allocator = std.heap.c_allocator,
+    resumed: bool = false,
+    session_started: bool = false,
+    pending_context: ?[]u8 = null,
+
+    pub fn init(alloc: Allocator) SessionHooksState {
+        return .{ .alloc = alloc };
+    }
+
+    pub fn deinit(self: *SessionHooksState) void {
+        if (self.pending_context) |text| self.alloc.free(text);
+        self.* = undefined;
+    }
+
+    pub fn setPending(self: *SessionHooksState, text: []const u8) Allocator.Error!void {
+        if (self.pending_context) |old| self.alloc.free(old);
+        self.pending_context = null;
+        if (text.len == 0) return;
+        self.pending_context = try self.alloc.dupe(u8, text);
+    }
+
+    pub fn clearPending(self: *SessionHooksState) void {
+        if (self.pending_context) |text| {
+            self.alloc.free(text);
+            self.pending_context = null;
+        }
+    }
+};
 
 pub const PostTurnEndInput = struct {
     invocation: Invocation,
@@ -90,6 +123,8 @@ pub const LifecycleContext = struct {
     user_hooks: ?*UserHooksRuntime = null,
     /// The host hooks front door for this turn (hooks v2).
     hooks: ?*host_hooks.Hooks = null,
+    /// The open session's hook state, when the surface keeps one across turns.
+    session_hooks: ?*SessionHooksState = null,
     /// Whether only hooks a person trusted may run. Every surface keeps it on: a waiting hook never
     /// runs, and the default is the safe value.
     trust_required: bool = true,
@@ -348,12 +383,6 @@ pub fn dispatchAttentionRequiredCheckpoint(
         },
         .kind = checkpoint.kind,
     });
-    // The person's Notification hooks run in the background; the view above is unchanged.
-    switch (checkpoint.kind) {
-        .permission => runtime_user_hooks.notification(lifecycle, "permission_prompt", "fx needs your permission to continue"),
-        .question => runtime_user_hooks.notification(lifecycle, "question", "fx has a question for you"),
-        .route_recovery => runtime_user_hooks.notification(lifecycle, "route_recovery", "fx needs you to choose how to continue the request"),
-    }
 }
 
 /// Returns an owned copy for an already-blocked call, never for execution.
@@ -367,6 +396,19 @@ pub fn dupeBlockedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
         if (replay.argument_integrity != .valid) replay.arguments_json = "{}";
     }
     return types.dupeToolCall(alloc, replay);
+}
+
+test "session hook state replaces pending context and clears it once" {
+    var state = SessionHooksState.init(std.testing.allocator);
+    defer state.deinit();
+    try state.setPending("first");
+    try std.testing.expectEqualStrings("first", state.pending_context.?);
+    try state.setPending("second");
+    try std.testing.expectEqualStrings("second", state.pending_context.?);
+    state.clearPending();
+    try std.testing.expect(state.pending_context == null);
+    try state.setPending("");
+    try std.testing.expect(state.pending_context == null);
 }
 
 /// Blocks one call with the model-facing output `kind` names.

@@ -13342,14 +13342,27 @@ fn processQueuedPromptInner(
     var turn_events = runtime_hook_events.TurnEvents.init(lifecycle, deps, config.cancel_flag);
     var suppress_turn_end = false;
     defer if (!suppress_turn_end) turn_events.turnEnd();
-    if (!(try turn_events.check(arena))) {
+    const files_ok = while (true) {
+        break turn_events.check(arena) catch |err| switch (err) {
+            error.Cancelled => {
+                if (!try clearSteeringCancel(deps, finalization, arena, job.turn_id, config.cancel_flag)) return error.Cancelled;
+                continue;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    };
+    if (!files_ok) {
         debug_trace.logf("hooks", "a hook file stopped the turn; no model call and no saved turn", .{});
         try finalization.finish(.failed, null, null);
         finish_trace.finish("prompt_blocked");
         return;
     }
     var session_context: ?[]const u8 = null;
-    if (config.origin == .root and job.history.len == 0) {
+    const start_session = config.origin == .root and if (lifecycle.session_hooks) |state|
+        !state.resumed
+    else
+        job.history.len == 0;
+    if (start_session) {
         while (true) {
             session_context = turn_events.sessionStart(arena) catch |err| switch (err) {
                 error.Cancelled => {

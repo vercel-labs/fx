@@ -39,7 +39,7 @@ const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
+const host_hooks = @import("../host/hooks/hooks.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const file_mutation = @import("../core/tooling/file_mutation.zig");
@@ -57,6 +57,7 @@ const permission_prompter = @import("../core/permissions/permission_prompter.zig
 const mcp_call_capability = @import("../core/tool_bridge/tool_bridge.zig").capability;
 const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 const session_codec = @import("../core/session/session_codec.zig");
+const notification_contract = @import("../core/notifications/notification_contract.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const session_sink = @import("../core/session/session_sink.zig");
@@ -2551,6 +2552,7 @@ fn askLocalCompaction(ctx: *AcpContext, alloc: Allocator, cancel_flag: *const st
     try params.writer.writeByte(',');
     try writePermissionOption(&params.writer, "reject_once", agent_runtime.local_compaction_no, "reject_once");
     try params.writer.writeAll("]}");
+    notifyAttention(ctx, .question, question);
     try ctx.state.writer.writeRequest(alloc, .{ .integer = @intCast(request_id) }, "session/request_permission", params.writer.buffered());
 
     const decision = server.awaitPermissionDecision(ctx.state, request_id);
@@ -2582,7 +2584,6 @@ fn handleManualCompact(
     msg: *jsonrpc.Message,
     session: *server.ActiveSessionState,
     captured_mode: []const u8,
-    captured_permission_mode: PermissionMode,
     prompt_input: *const ParsedPromptInput,
     usage_total: *types.Usage,
 ) !TerminalOutcome {
@@ -2693,31 +2694,7 @@ fn handleManualCompact(
         }
     }
 
-    if (comptime experiment_build.included and !host_target.is_wasm) {
-        if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
-    }
-    var user_hooks = runtime_user_hooks.TurnHooks.init(.{
-        .scope = .{
-            .kind = .acp,
-            .workspace_root = session.workspace_root,
-            .session_id = session.session_id,
-        },
-        .outcome_allocator = alloc,
-        .user_hooks = state.hooksRuntime(),
-        .trust_required = true,
-        .libfx = state.cfg.minimalKernel(),
-    }, &deps, ctx.user_turn_id, &session.cancel_flag, captured_permission_mode);
-    const pre_compact = user_hooks.preCompact(arena, "manual");
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
-    if (pre_compact.blocked_notice) |notice| {
-        deps.pushHookNotice(.warning, notice) catch |err| {
-            debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
-        };
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = "Compaction blocked by hook.",
-        } };
-    }
 
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
     summary_model.last_taken_bytes = session.session_rt.agent.lastTakenRequestBytes(session.provider.label(), session.model);
@@ -2726,7 +2703,6 @@ fn handleManualCompact(
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
         .activity_origin = .manual,
         .before_summary = if (asked) null else .{ .context = &start, .run_fn = ManualCompactStart.run },
-        .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
             .append_messages = agent_runtime.appendCompactionHistoryMessages,
@@ -2752,7 +2728,6 @@ fn handleManualCompact(
     };
     if (result) |*outcome| {
         defer outcome.deinit();
-        user_hooks.postCompact(arena, "manual", outcome.cut.turns, outcome.model_text.len);
         session.context_used.store(0, .release);
         observer_outcome = .completed;
         return .{ .stop_reason = .end_turn };
@@ -3006,6 +2981,127 @@ const PromptExitScope = struct {
     }
 };
 
+fn promptHookScope(session: *const server.ActiveSessionState) host_hooks.Scope {
+    return .{
+        .session_id = session.session_id,
+        .cwd = session.workspace_root,
+        .agent = session.session_id,
+    };
+}
+
+fn pushPromptHookMessage(state: *server.ServerState, arena: Allocator, session_id: []const u8, tone: agent_runtime.HookNoticeTone, message: []const u8) void {
+    var ctx: AcpContext = .{
+        .alloc = arena,
+        .state = state,
+        .session_id = session_id,
+    };
+    pushHookNotice(@ptrCast(&ctx), tone, message) catch |err| {
+        debug_trace.logf("hooks", "dropped a prompt hook notice: {s}", .{@errorName(err)});
+    };
+}
+
+const PromptCheckResult = error{ OutOfMemory, Cancelled }!host_hooks.Check;
+
+const PromptCheckJob = struct {
+    hooks: *host_hooks.Hooks,
+    arena: Allocator,
+    scope: host_hooks.Scope,
+    flag: *const std.atomic.Value(bool),
+};
+
+fn runPromptCheck(job: PromptCheckJob) PromptCheckResult {
+    return job.hooks.check(job.arena, job.scope, .{ .flag = job.flag });
+}
+
+const PromptCheckCondition = struct {
+    flag: *const std.atomic.Value(bool),
+
+    pub fn cancelled(condition: PromptCheckCondition) bool {
+        return condition.flag.load(.acquire);
+    }
+
+    pub fn expired(_: PromptCheckCondition, _: std.Io) bool {
+        return false;
+    }
+};
+
+const PromptCheckWatch = select_watch.Watch(PromptCheckCondition);
+
+const PromptCheckEvent = union(enum) {
+    check: PromptCheckResult,
+    watch: std.Io.Cancelable!select_watch.Outcome,
+};
+
+fn checkPromptHooks(state: *server.ServerState, alloc: Allocator, session: *server.ActiveSessionState) !?TerminalOutcome {
+    const hooks = state.hooksRuntime() orelse return null;
+    const scope = promptHookScope(session);
+    const flag = &session.cancel_flag;
+    if (flag.load(.acquire)) {
+        hooks.step(scope, .turn_end);
+        return .{ .stop_reason = .cancelled };
+    }
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var watch: PromptCheckWatch = .{};
+    var select_buffer: [2]PromptCheckEvent = undefined;
+    var select: std.Io.Select(PromptCheckEvent) = .init(io_mod.getIo(), &select_buffer);
+    try select.concurrent(.check, runPromptCheck, .{PromptCheckJob{
+        .hooks = hooks,
+        .arena = arena,
+        .scope = scope,
+        .flag = flag,
+    }});
+    select.concurrent(.watch, PromptCheckWatch.run, .{ &watch, select.io, PromptCheckCondition{ .flag = flag } }) catch |err| {
+        select.cancelDiscard();
+        return err;
+    };
+    const event = select.await() catch |err| {
+        select.cancelDiscard();
+        return err;
+    };
+    const report = switch (event) {
+        .watch => {
+            select.cancelDiscard();
+            hooks.step(scope, .turn_end);
+            return .{ .stop_reason = .cancelled };
+        },
+        .check => |result| result: {
+            watch.finish(&select);
+            break :result result catch |err| switch (err) {
+                error.Cancelled => {
+                    hooks.step(scope, .turn_end);
+                    return .{ .stop_reason = .cancelled };
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        },
+    };
+    if (flag.load(.acquire)) {
+        hooks.step(scope, .turn_end);
+        return .{ .stop_reason = .cancelled };
+    }
+    for (report.messages) |message| pushPromptHookMessage(state, arena, session.session_id, .neutral, message);
+    const stop = report.stop orelse return null;
+    hooks.step(scope, .turn_end);
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_request,
+        .message = try alloc.dupe(u8, stop),
+    } };
+}
+
+/// The session's hooks for a Notification about to show a question. The
+/// caller writes the question after this returns.
+fn notifyAttention(ctx: *AcpContext, kind: notification_contract.AttentionKind, message: ?[]const u8) void {
+    const session = if (ctx.state.active_session) |*active| active else return;
+    agent_runtime.notifyAttention(
+        ctx.state.hooksRuntime(),
+        .{ .session_id = ctx.session_id, .cwd = session.workspace_root, .agent = ctx.session_id },
+        kind,
+        message,
+    );
+}
+
 pub fn handlePromptWithInputId(
     state: *server.ServerState,
     alloc: Allocator,
@@ -3029,6 +3125,7 @@ pub fn handlePromptWithInputId(
         .unused_v2_input_id = v2_input_id,
     };
     defer scope.release();
+    if (try checkPromptHooks(state, alloc, session)) |stopped| return stopped;
     const classified: Preclassified = preclassified orelse
         if (try promptCommand(state, session, alloc, msg.params_raw)) |command| .{ .command = command } else .turn;
     // `/rename` sends no turn, so the turn's sign-in and Ultrafast checks do
@@ -3129,7 +3226,7 @@ pub fn handlePromptWithInputId(
             server.withdrawUnusedV2Input(session, scope.unused_v2_input_id);
             scope.unused_v2_input_id = null;
             return switch (command) {
-                .compact => handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total),
+                .compact => handleManualCompact(state, alloc, msg, session, captured_mode, &prompt_input, usage_total),
                 .rename, .rename_from_messages => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text, launch_sign_in_failure),
             };
         },
@@ -3423,7 +3520,8 @@ pub fn handlePromptWithInputId(
             .session_id = session.session_id,
         },
         .outcome_allocator = alloc,
-        .user_hooks = state.hooksRuntime(),
+        .hooks = state.hooksRuntime(),
+        .session_hooks = &session.session_hooks,
         .trust_required = true,
         .libfx = state.cfg.minimalKernel(),
     }, agent_config, job);
@@ -3798,7 +3896,7 @@ pub fn runSubagentChild(
         .context_enabled = state.context_enabled,
         .project_context = project_context.modelVisibleBytes(),
         .workspace_capture = childCaptureTarget(state),
-        .user_hooks = state.hooksRuntime(),
+        .hooks = state.hooksRuntime(),
         .hooks_trust_required = true,
         // The rule keeps only what this run sends: its own copy of the route.
         .route_credential = .{ .context = state, .prepare_fn = childRouteCredential },
@@ -3833,10 +3931,6 @@ fn refreshProjectContext(
     }
     if (!state.context_enabled) return;
 
-    // The session's InstructionsLoaded hooks decide each instruction file, once per session and stamp.
-    var instructions: runtime_user_hooks.InstructionFilterState = .{
-        .lifecycle = if (session) |active| server.connectionLifecycle(state, active, alloc) else null,
-    };
     const read_rules: ?permissions.InstructionReadRules = if (session) |active| .{
         .mode = active.permission_mode,
         .rules = active.permission_rules,
@@ -3846,7 +3940,7 @@ fn refreshProjectContext(
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .context_limits = state.context_limits,
-        .instruction_filter = instructions.filter(),
+        .instruction_filter = null,
         .read_policy = if (read_rules) |*rules| rules.policy() else null,
     }) catch |err| {
         debug_trace.logf("context", "acp gather failed err={s}", .{@errorName(err)});
@@ -5416,6 +5510,7 @@ fn askAcpPermission(
     try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
     try params.writer.writeAll("]}");
 
+    notifyAttention(ctx, .permission, request.label);
     try ctx.state.writer.writeRequest(
         alloc,
         .{ .integer = @intCast(request_id) },
@@ -6153,7 +6248,8 @@ fn runReportTurns(
                 .session_id = session.session_id,
             },
             .outcome_allocator = alloc,
-            .user_hooks = state.hooksRuntime(),
+            .hooks = state.hooksRuntime(),
+            .session_hooks = &session.session_hooks,
             .trust_required = true,
             .libfx = state.cfg.minimalKernel(),
         }, agent_config, job);
@@ -6617,6 +6713,37 @@ fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text:
     };
 }
 
+/// A broken Notification hook's message, delivered by the hook task after the
+/// question may already have been shown. A closed session drops it.
+pub fn deliverHookNotification(raw: *anyopaque, session_id: []const u8, text: []const u8) void {
+    if (comptime host_target.is_wasm) return;
+    const state: *server.ServerState = @ptrCast(@alignCast(raw));
+    const io = io_mod.getIo();
+    state.hook_notice_mutex.lockUncancelable(io);
+    defer state.hook_notice_mutex.unlock(io);
+    const active = state.hook_notice_target orelse {
+        debug_trace.logf("hooks", "dropped notification hook notice reason=no_session session={s} bytes={d}", .{ session_id, text.len });
+        return;
+    };
+    if (!std.mem.eql(u8, active.session_id, session_id)) {
+        debug_trace.logf("hooks", "dropped notification hook notice reason=not_active session={s} active={s} bytes={d}", .{ session_id, active.session_id, text.len });
+        return;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const plain = stripAnsiAlloc(arena, text) catch return;
+    var notice: std.Io.Writer.Allocating = .init(arena);
+    defer notice.deinit();
+    acp_types.writeNotice(&notice.writer, "warning", plain) catch return;
+    var update: std.Io.Writer.Allocating = .init(arena);
+    defer update.deinit();
+    acp_types.writeSessionUpdate(&update.writer, session_id, notice.writer.buffered()) catch return;
+    state.writer.writeNotification(arena, "session/update", update.writer.buffered()) catch |err| {
+        debug_trace.logf("hooks", "dropped notification hook notice: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
+}
+
 /// Shows a settings or model change's hook notices on `session_id`. Such a change has no prompt
 /// turn. A client that did not set `session.notices` gets nothing: agent text outside a turn would
 /// show as a stray assistant message.
@@ -6958,6 +7085,7 @@ fn requestAcpElicitation(
     var wait_outcome: observation.WaitOutcome = .failed;
     var wait_error: ?[]const u8 = null;
     defer if (!wait_finished) if (wait) |value| value.end(if (responder.operation_cancel_flag != null and responder.operation_cancel_flag.?.load(.seq_cst)) .cancelled else wait_outcome, &.{}, wait_error);
+    notifyAttention(responder.acp, .question, display_message);
     try state.writer.writeRequest(
         alloc,
         .{ .integer = @intCast(outbound_id) },
@@ -13717,7 +13845,7 @@ test "ACP manual /compact records attributed usage once in usage_total and sessi
     };
     const prompt_input: ParsedPromptInput = .{ .text = @constCast("/compact") };
     var usage_total: types.Usage = .{};
-    const outcome = try handleManualCompact(&state, alloc, &msg, session, "normal", .auto, &prompt_input, &usage_total);
+    const outcome = try handleManualCompact(&state, alloc, &msg, session, "normal", &prompt_input, &usage_total);
     try std.testing.expect(outcome == .stop_reason);
     try std.testing.expectEqual(acp_types.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_count);
@@ -13843,7 +13971,7 @@ test "ACP manual /compact records a stopped confirmed price only with provider_u
         };
         const prompt_input: ParsedPromptInput = .{ .text = @constCast("/compact") };
         var usage_total: types.Usage = .{};
-        const outcome = try handleManualCompact(&state, alloc, &msg, session, "normal", .auto, &prompt_input, &usage_total);
+        const outcome = try handleManualCompact(&state, alloc, &msg, session, "normal", &prompt_input, &usage_total);
         try std.testing.expect(outcome == .stop_reason);
         try std.testing.expectEqual(acp_types.StopReason.cancelled, outcome.stop_reason);
         try std.testing.expectEqual(@as(usize, 1), gateway.request_count);

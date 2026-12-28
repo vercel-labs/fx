@@ -1156,7 +1156,7 @@ fn allowInstruction(context: *anyopaque, path: []const u8, reason: context_contr
 /// synchronously, because a refusal must come back before the change. Returns the refusal to show
 /// when a hook refused the change, with the notices of the hooks that ran. A null refusal lets the
 /// change go ahead.
-pub fn configChange(
+fn configChange(
     lifecycle: runtime_lifecycle.LifecycleContext,
     arena: std.mem.Allocator,
     source: []const u8,
@@ -1188,7 +1188,7 @@ pub fn configChange(
 /// Runs the user's PreModelSwitch hooks before the active model changes. A deny refuses the
 /// change, and the returned refusal says why; a null refusal lets the change go ahead. The
 /// notices of the hooks that ran come back with it.
-pub fn preModelSwitch(lifecycle: runtime_lifecycle.LifecycleContext, arena: std.mem.Allocator, old_model: []const u8, new_model: []const u8) ChangeDecision {
+fn preModelSwitch(lifecycle: runtime_lifecycle.LifecycleContext, arena: std.mem.Allocator, old_model: []const u8, new_model: []const u8) ChangeDecision {
     if (comptime !file_hooks_included) return .{};
     const runtime = lifecycle.user_hooks orelse return .{};
     // A model can change with no turn, so pick up an edited hook file first.
@@ -1483,7 +1483,7 @@ pub const HookGate = struct {
 /// Runs the user's PostModelSwitch hooks after the active model changed, on the calling thread. Their context is
 /// queued for the session's next turn, because the event cannot change the turn it follows. Returns the notices of
 /// the hooks that ran. The UI path starts the same check on the hook gate instead (`beginPostModelSwitch`).
-pub fn postModelSwitch(lifecycle: runtime_lifecycle.LifecycleContext, arena: std.mem.Allocator, old_model: []const u8, new_model: []const u8) []const deps_mod.HookNotice {
+fn postModelSwitch(lifecycle: runtime_lifecycle.LifecycleContext, arena: std.mem.Allocator, old_model: []const u8, new_model: []const u8) []const deps_mod.HookNotice {
     if (comptime !file_hooks_included) return &.{};
     const runtime = lifecycle.user_hooks orelse return &.{};
     // A model can change with no turn, so pick up an edited hook file first.
@@ -1606,7 +1606,7 @@ fn surfaceOf(lifecycle: runtime_lifecycle.LifecycleContext) hooks_engine.Surface
 
 /// What a ConfigChange or PreModelSwitch hook decided, and the notices its hooks gave. The refusal
 /// and the notices are allocated with the call's arena.
-pub const ChangeDecision = struct {
+const ChangeDecision = struct {
     /// The refusal text when a hook denied the change; null lets the change go ahead.
     refusal: ?[]const u8 = null,
     /// The notices of the hooks that ran, in order. Empty when none spoke.

@@ -42,6 +42,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const io_mod = @import("../shared/io.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const host_hooks = @import("../../host/hooks/hooks.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
@@ -185,7 +186,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
         // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
         if (closer.closeTaken()) return;
-        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (RULES D7). A
+        // Stops the hook groups too, so a hook that runs after the cancel ends with the turn (RULES D7). A
         // cancel stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
         // which ends each by its own stop (`tests/tla/recovery/HeadlessClose.tla` CancelScope).
         hooks_host.killLiveGroups();
@@ -403,7 +404,6 @@ fn runAskChild(
         .context_enabled = ctx.context_enabled,
         .project_context = ctx.modelVisibleProjectContext(),
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
-        .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
         .hooks = if (ctx.hooks) |*h| h else null,
         .hooks_trust_required = true,
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
@@ -710,7 +710,7 @@ const PermissionApprovalPromptResult = enum {
     deny,
     unavailable,
 };
-const NotifyAttentionFn = *const fn (?*anyopaque) void;
+const NotifyAttentionFn = *const fn (?*anyopaque, ?[]const u8) void;
 /// The terminal's approval prompt. Its last argument, when given, ends the
 /// prompt with `error.Cancelled`, its answer unread.
 const PermissionApprovalPromptFn = *const fn (
@@ -1068,9 +1068,11 @@ const AskContext = struct {
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime,
     capability_resolver: gateway_provider.CapabilityResolver = .{},
-    /// The user's hooks runtime for this run, or null when hooks are off.
-    user_hooks: ?hooks_host.Runtime = null,
     hooks: ?host_hooks.Hooks = null,
+    session_hooks: runtime_lifecycle.SessionHooksState = .{},
+    hook_notice_mutex: std.Io.Mutex = .init,
+    /// An ID for this run only when it saves no session. Empty before it is made.
+    ephemeral_session_id: ?[]u8 = null,
     active_turn_id: u64 = 0,
     /// The turn of this `fx ask` process, set once at its start. Mail turns that
     /// follow run under it too (the known U4 gap).
@@ -1104,14 +1106,21 @@ const AskContext = struct {
             ),
             .managed_executions = managed_execution.Runtime.init(alloc),
             .ephemeral_command_replay = command_replay_store.EphemeralStore.init(alloc),
+            .session_hooks = runtime_lifecycle.SessionHooksState.init(alloc),
         };
     }
 
-    fn dispatchAttentionRequired(self: *AskContext, kind: notification_contract.AttentionKind) void {
+    fn dispatchAttentionRequired(self: *AskContext, kind: notification_contract.AttentionKind, detail: ?[]const u8) void {
         agent_runtime.dispatchAttentionRequiredCheckpoint(self.lifecycleContext(), .{
             .turn_id = self.active_turn_id,
             .kind = kind,
         });
+        agent_runtime.notifyAttention(
+            if (self.hooks) |*h| h else null,
+            agent_runtime.hookScope(self.lifecycleContext()),
+            kind,
+            detail,
+        );
     }
 
     fn deinit(self: *AskContext) void {
@@ -1146,9 +1155,11 @@ const AskContext = struct {
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
         self.capability_resolver.discardForExit(self.alloc);
         if (comptime experiment_build.included) {
-            if (self.user_hooks) |*rt| rt.deinit();
             if (self.hooks) |*h| h.deinit();
         }
+        self.session_hooks.deinit();
+        if (self.ephemeral_session_id) |id| self.alloc.free(id);
+        self.ephemeral_session_id = null;
         self.tool_identities.deinit(self.alloc);
         if (self.v2) |v2| v2.close();
         self.v2 = null;
@@ -1197,11 +1208,11 @@ const AskContext = struct {
             .scope = .{
                 .kind = .ask,
                 .workspace_root = self.workspace_root,
-                .session_id = self.activeSessionId(),
+                .session_id = self.hookSessionId(),
             },
             .outcome_allocator = self.alloc,
-            .user_hooks = if (self.user_hooks) |*rt| rt else null,
             .hooks = if (self.hooks) |*h| h else null,
+            .session_hooks = &self.session_hooks,
             .trust_required = true,
         };
     }
@@ -1288,6 +1299,12 @@ const AskContext = struct {
     /// The saved session's id.
     fn activeSessionId(self: *const AskContext) ?[]const u8 {
         return if (self.v2) |v2| v2.id() else null;
+    }
+
+    /// The id hooks and traces use: the session's id, or this run's own id
+    /// when it saves no session or could not open one.
+    fn hookSessionId(self: *const AskContext) ?[]const u8 {
+        return self.activeSessionId() orelse self.ephemeral_session_id;
     }
 
     /// The saved session's side-file capability, if any.
@@ -2468,6 +2485,48 @@ fn initAskHooks(alloc: Allocator, enabled: bool, home: ?[]const u8) !host_hooks.
     });
 }
 
+fn askHookScope(ctx: *AskContext) host_hooks.Scope {
+    const session_id = ctx.hookSessionId() orelse "unsaved";
+    return .{ .session_id = session_id, .cwd = ctx.workspace_root, .agent = session_id };
+}
+
+/// Checks the hook files before the run takes the prompt. Returns the run's
+/// result when a hook file stops it before any model request.
+fn checkAskHooks(ctx: *AskContext, alloc: Allocator) !?PromptRunResult {
+    const hooks = if (ctx.hooks) |*value| value else return null;
+    try ctx.checkCancellation();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const scope = askHookScope(ctx);
+    const report = try hooks.check(arena_state.allocator(), scope, .{ .flag = ctx.cancelFlag() });
+    try ctx.checkCancellation();
+    for (report.messages) |message| {
+        pushHookNotice(@ptrCast(ctx), .neutral, message) catch |err| {
+            debug_trace.logf("hooks", "dropped a hook notice: {s}", .{@errorName(err)});
+        };
+    }
+    const stop = report.stop orelse return null;
+    hooks.step(scope, .turn_end);
+    recordNotice(ctx, "hooks", "warning", stop);
+    try ctx.writeStderr(stop);
+    try ctx.writeStderr("\n");
+    ctx.failed = true;
+    ctx.typed_error_code = "HookFileInvalid";
+    var result = try takePromptRunResult(ctx, alloc);
+    if (ctx.hookSessionId()) |id| {
+        const copy = try alloc.dupe(u8, id);
+        if (result.session_id.len > 0) alloc.free(result.session_id);
+        result.session_id = copy;
+    }
+    return result;
+}
+
+fn deliverAskHookNotice(raw: *anyopaque, _: []const u8, text: []const u8) void {
+    pushHookNotice(raw, .warning, text) catch |err| {
+        debug_trace.logf("hooks", "dropped notification hook notice: {s}", .{@errorName(err)});
+    };
+}
+
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
     var cfg = initial_cfg;
     var scope: AskExitScope = .{ .alloc = alloc };
@@ -2625,19 +2684,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.context_enabled = startup.context_enabled;
     if (comptime experiment_build.included) {
         ctx.workspace_capture = startup.workspace_capture;
-        ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-            .enabled = startup.experimental_hooks,
-            .home = io_mod.homeDir(),
-            .workspace_root = ctx.workspace_root,
-        }) catch |err| blk: {
-            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
-            break :blk null;
-        };
         ctx.hooks = try initAskHooks(std.heap.c_allocator, startup.experimental_hooks, io_mod.homeDir());
+        if (ctx.hooks) |*hooks| hooks.notice_sink = .{ .ctx = &ctx, .deliver = deliverAskHookNotice };
         if (comptime !host_target.is_wasm) {
             if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
         }
     }
+    ctx.session_hooks.resumed = options.resume_target != null;
+    if (!options.save_session) ctx.ephemeral_session_id = try session_store.generateSessionId(alloc);
     ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     if (options.save_session) {
         try ctx.checkCancellation();
@@ -2664,6 +2718,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (startup.ultrafast_process_override) |ultrafast| ctx.turn_settings.ultrafast_mode = ultrafast;
         ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     }
+    if (ctx.hookSessionId() == null) ctx.ephemeral_session_id = try session_store.generateSessionId(alloc);
+    if (try checkAskHooks(&ctx, alloc)) |stopped| return stopped;
 
     // Ask flags win over startup and over a resumed session's preferences.
     // Each value goes to `session_codec.runChoices` with its source, and what
@@ -4225,9 +4281,9 @@ fn writeAskStderr(raw_ctx: ?*anyopaque, text: []const u8) anyerror!void {
     try ctx.writeStderr(text);
 }
 
-fn notifyAskPermissionAttention(raw: ?*anyopaque) void {
+fn notifyAskPermissionAttention(raw: ?*anyopaque, detail: ?[]const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw.?));
-    ctx.dispatchAttentionRequired(.permission);
+    ctx.dispatchAttentionRequired(.permission, detail);
 }
 
 fn cliPermissionPromptAllowed(
@@ -5677,6 +5733,8 @@ fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
 
 fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.hook_notice_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.hook_notice_mutex.unlock(io_mod.getIo());
     recordNotice(ctx, "hooks", switch (tone) {
         .neutral => "neutral",
         .warning => "warning",
@@ -6174,6 +6232,7 @@ fn readAskMcpAnswers(
             return false;
         }
         try ctx.writeStderr("\n");
+        ctx.dispatchAttentionRequired(.question, entry.question);
         try writeServerText(ctx, alloc, entry.question, .lines);
         try ctx.writeStderr("\n");
         for (entry.options, 0..) |option, index| {
@@ -6194,7 +6253,6 @@ fn readAskMcpAnswers(
         } else {
             try ctx.writeStderr("Enter a value: ");
         }
-        ctx.dispatchAttentionRequired(.question);
         const line = (try readAskTerminalLine(
             ctx,
             alloc,
@@ -7072,13 +7130,13 @@ fn promptRealPermissionApproval(
     // Only keys typed after the prompt showed approve: what waits now came
     // before it.
     const before = dropWaitingDecisionInput("before the approval prompt");
+    notify_attention(attention_ctx, request.label);
     try writeCliPermissionPrompt(alloc, stderr_ctx, write_stderr, &request, review, stop);
     if (before.tainted) {
         debug_trace.logf("cli_ask", "approval counts as no: input from a paste was still arriving", .{});
         try write_stderr(stderr_ctx, "\n" ++ tainted_decision_notice);
         return .deny;
     }
-    notify_attention(attention_ctx);
 
     var read_buf: [256]u8 = undefined;
     const read = if (stop) |ends| readApprovalLineUntil(&read_buf, ends) else readApprovalLine(&read_buf);
@@ -7456,7 +7514,7 @@ const TestPermissionPrompt = struct {
         self.label = request.label;
         if (self.result != .unavailable) {
             try writeCliPermissionPrompt(alloc, stderr_ctx, write_stderr, &request, review, cancel);
-            notify_attention(attention_ctx);
+            notify_attention(attention_ctx, request.label);
         }
         return self.result;
     }
@@ -10755,14 +10813,13 @@ test "fx ask terminal permission prompt approves and denies run_command" {
 }
 
 test "fx ask permission attention fires once after a prompt is published" {
-    const profile_paths = @import("../shared/profile_paths.zig");
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var stdout_capture: TestCapture = .{};
+    var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
-    var stderr_capture: TestCapture = .{};
+    var stderr_capture = TestCapture{};
     defer stderr_capture.deinit(alloc);
     var prompt = TestPermissionPrompt{ .result = .approve };
     var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
@@ -10777,70 +10834,57 @@ test "fx ask permission attention fires once after a prompt is published" {
     defer alloc.free(home);
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("PATH", "/usr/bin:/bin");
 
     const log_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "attention.log" });
     defer alloc.free(log_path);
     const command = try std.mem.concat(alloc, u8, &.{ "cat >> '", log_path, "'" });
     defer alloc.free(command);
-    var escaped: std.ArrayList(u8) = .empty;
-    defer escaped.deinit(alloc);
-    for (command) |byte| {
-        if (byte == '"' or byte == '\\') try escaped.append(alloc, '\\');
-        try escaped.append(alloc, byte);
-    }
-    const hooks_json = try std.mem.concat(alloc, u8, &.{ "{\"hooks\":{\"Notification\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"", escaped.items, "\"}]}]}}" });
-    defer alloc.free(hooks_json);
+    const command_json = try std.json.Stringify.valueAlloc(alloc, command, .{});
+    defer alloc.free(command_json);
     const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
     defer alloc.free(hooks_path);
+    const hooks_json = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"Notification\":[{{\"id\":\"attention\",\"command\":\"/bin/sh\",\"args\":[\"-c\",{s}]}}]}}}}",
+        .{command_json},
+    );
+    defer alloc.free(hooks_json);
     try io_mod.writeFileAtomic(alloc, hooks_path, hooks_json);
-    var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = workspace });
-    defer listed.deinit();
-    _ = try folder_trust.apply(alloc, home, &listed);
+    switch (try host_hooks.commands.trustAll(arena, home, workspace)) {
+        .ok => {},
+        .failed => return error.TestUnexpectedResult,
+    }
 
     var ctx = AskContext.init(alloc, testConfig(), deps, workspace);
     defer ctx.deinit();
     ctx.active_turn_id = 42;
-    ctx.user_hooks = try hooks_host.Runtime.init(alloc, .{
-        .enabled = true,
-        .home = home,
-        .workspace_root = workspace,
-    });
-    ctx.user_hooks.?.native.base_env = &env;
-    ctx.user_hooks.?.refresh();
+    ctx.ephemeral_session_id = try alloc.dupe(u8, "attention-session");
+    ctx.hooks = try initAskHooks(alloc, true, home);
+    ctx.hooks.?.notice_sink = .{ .ctx = &ctx, .deliver = deliverAskHookNotice };
 
     _ = try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "attention",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch attention.txt\"}",
     }, .ask, &.{}, &.{});
-    ctx.user_hooks.?.waitDetached();
-
-    const first = blk: {
-        var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/attention.log", .{});
-        defer file.close(io_mod.getIo());
-        break :blk try io_mod.readFileToEnd(alloc, &file, 65536);
-    };
-    defer alloc.free(first);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "\"notification_type\":\"permission_prompt\""));
-    try std.testing.expect(std.mem.find(u8, first, "\"message\":\"fx needs your permission to continue\"") != null);
-
     prompt.result = .unavailable;
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
         .id = "unavailable",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch unavailable.txt\"}",
     }, .ask, &.{}, &.{}));
-    ctx.user_hooks.?.waitDetached();
-    const again = blk: {
-        var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/attention.log", .{});
-        defer file.close(io_mod.getIo());
-        break :blk try io_mod.readFileToEnd(alloc, &file, 65536);
-    };
-    defer alloc.free(again);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, again, "\"notification_type\":\"permission_prompt\""));
+    ctx.hooks.?.notify_group.await(io_mod.getIo()) catch {};
+
+    var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/attention.log", .{});
+    defer file.close(io_mod.getIo());
+    const text = try io_mod.readFileToEnd(alloc, &file, 65536);
+    defer alloc.free(text);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"notification_type\":\"permission_prompt\""));
+    try std.testing.expect(std.mem.find(u8, text, "\"message\":\"fx needs your permission to continue: shell.run touch attention.txt\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"session_id\":\"attention-session\"") != null);
+    const quoted_workspace = try std.json.Stringify.valueAlloc(alloc, workspace, .{});
+    defer alloc.free(quoted_workspace);
+    try std.testing.expect(std.mem.find(u8, text, quoted_workspace) != null);
 }
 
 test "fx ask skips sound notification handlers and terminal bells even when sound settings are enabled" {
@@ -16854,7 +16898,6 @@ const CancelBeforeGatedCodexSend = struct {
 
 test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a cancel" {
     const stored_login_testing = @import("../auth/stored_login_testing.zig");
-    const profile_paths = @import("../shared/profile_paths.zig");
     const alloc = std.testing.allocator;
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);

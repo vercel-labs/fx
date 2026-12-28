@@ -14,6 +14,18 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+
+/// A caller's cancel request. `.none` means the caller has no cancel flag.
+pub const Cancel = struct {
+    flag: ?*const std.atomic.Value(bool) = null,
+
+    pub const none: Cancel = .{};
+
+    pub fn requested(self: Cancel) bool {
+        const flag = self.flag orelse return false;
+        return flag.load(.seq_cst);
+    }
+};
 const max_file_bytes = hooks_lib.limits.max_file_bytes;
 
 pub const project_display = ".fx/hooks.json";
@@ -127,7 +139,9 @@ pub fn load(
     lookup_key: []const u8,
     view: trust.View,
     agent: []const u8,
-) Allocator.Error!*Snapshot {
+    cancel: Cancel,
+) (Allocator.Error || error{Cancelled})!*Snapshot {
+    if (cancel.requested()) return error.Cancelled;
     var temp_state = std.heap.ArenaAllocator.init(alloc);
     defer temp_state.deinit();
     const temp = temp_state.allocator();
@@ -199,7 +213,8 @@ pub fn load(
         old_own = old.?.own;
         old_project = old.?.project;
     }
-    snapshot.own = try loadFile(arena, old_own, own_path, .own, own_stamp, folder_trusted, agent);
+    snapshot.own = try loadFile(arena, old_own, own_path, .own, own_stamp, folder_trusted, agent, cancel);
+    if (cancel.requested()) return error.Cancelled;
     snapshot.own.path = try arena.dupe(u8, own_path);
     snapshot.own.display = ownDisplay();
     if (snapshot.own.state == .invalid) {
@@ -211,7 +226,8 @@ pub fn load(
             .read = false,
         };
     } else {
-        snapshot.project = try loadFile(arena, old_project, project_path, .project, project_stamp, folder_trusted, agent);
+        snapshot.project = try loadFile(arena, old_project, project_path, .project, project_stamp, folder_trusted, agent, cancel);
+        if (cancel.requested()) return error.Cancelled;
     }
     snapshot.project.path = try arena.dupe(u8, project_path);
     snapshot.project.display = project_display;
@@ -302,7 +318,9 @@ fn loadFile(
     stamp: Stamp,
     project_trusted: bool,
     agent: []const u8,
-) Allocator.Error!File {
+    cancel: Cancel,
+) (Allocator.Error || error{Cancelled})!File {
+    if (cancel.requested()) return error.Cancelled;
     if (old_file) |previous| {
         if (previous.read and stampEqual(previous.stamp, stamp)) {
             var reused = previous;
@@ -355,14 +373,18 @@ fn loadFile(
         },
     };
     defer file.close(io_mod.getIo());
-    const bytes = io_mod.readFileToEnd(arena, &file, max_file_bytes + 1) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            const state = badState(source, project_trusted);
-            steps.load(agent, source, state);
-            return .{ .source = source, .stamp = stamp, .state = state, .exists = true, .refusal = .no_permission };
-        },
+    const read_result = if (cancel.flag != null)
+        io_mod.readFileToEndPassingCancel(arena, &file, max_file_bytes + 1)
+    else
+        io_mod.readFileToEnd(arena, &file, max_file_bytes + 1);
+    const bytes = read_result catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.Canceled) return error.Cancelled;
+        const state = badState(source, project_trusted);
+        steps.load(agent, source, state);
+        return .{ .source = source, .stamp = stamp, .state = state, .exists = true, .refusal = .no_permission };
     };
+    if (cancel.requested()) return error.Cancelled;
     if (bytes.len > max_file_bytes) {
         const state = badState(source, project_trusted);
         steps.load(agent, source, state);
@@ -564,11 +586,11 @@ test "a missing own and project file load as missing and a later load reuses the
     var store: folder_trust.Store = .{};
     defer store.deinit(alloc);
     const view: trust.View = .{ .ok = &store };
-    var snapshot = try load(alloc, null, home, workspace, view, "session-1");
+    var snapshot = try load(alloc, null, home, workspace, view, "session-1", .none);
     defer snapshot.deinit();
     try std.testing.expectEqual(steps.LoadState.missing, snapshot.own.state);
     try std.testing.expectEqual(steps.LoadState.missing, snapshot.project.state);
-    const again = try load(alloc, snapshot, home, workspace, view, "session-1");
+    const again = try load(alloc, snapshot, home, workspace, view, "session-1", .none);
     try std.testing.expect(again == snapshot);
 }
 
@@ -591,7 +613,7 @@ test "an untrusted bad project file is a message, while a trusted bad own file s
 
     var store: folder_trust.Store = .{};
     defer store.deinit(alloc);
-    var snapshot = try load(alloc, null, home, workspace, .{ .ok = &store }, "session-1");
+    var snapshot = try load(alloc, null, home, workspace, .{ .ok = &store }, "session-1", .none);
     defer snapshot.deinit();
     try std.testing.expectEqual(steps.LoadState.untrusted, snapshot.project.state);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -605,7 +627,7 @@ test "an untrusted bad project file is a message, while a trusted bad own file s
     defer alloc.free(own_file);
     try io_mod.writeFileAtomic(alloc, own_file, "{not json");
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), own_file, std.Io.File.Permissions.fromMode(0o600), .{});
-    var snapshot2 = try load(alloc, snapshot, home, workspace, .{ .ok = &store }, "session-1");
+    var snapshot2 = try load(alloc, snapshot, home, workspace, .{ .ok = &store }, "session-1", .none);
     defer if (snapshot2 != snapshot) snapshot2.deinit();
     var arena2 = std.heap.ArenaAllocator.init(alloc);
     defer arena2.deinit();

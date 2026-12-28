@@ -35,17 +35,7 @@ pub const Scope = struct {
     agent: []const u8 = "",
 };
 
-/// A turn's cancel request. `.none` means the caller has no cancel flag.
-pub const Cancel = struct {
-    flag: ?*const std.atomic.Value(bool) = null,
-
-    pub const none: Cancel = .{};
-
-    pub fn requested(self: Cancel) bool {
-        const flag = self.flag orelse return false;
-        return flag.load(.seq_cst);
-    }
-};
+pub const Cancel = loader.Cancel;
 
 pub const Check = struct {
     stop: ?[]const u8 = null,
@@ -65,10 +55,11 @@ pub const Step = union(enum) {
     turn_end,
 };
 
-/// Where a Notification hook's broken message goes.
+/// Where a Notification hook's broken message goes, for the session whose run
+/// it belongs to.
 pub const NoticeSink = struct {
     ctx: *anyopaque,
-    deliver: *const fn (ctx: *anyopaque, text: []const u8) void,
+    deliver: *const fn (ctx: *anyopaque, session_id: []const u8, text: []const u8) void,
 };
 
 pub const Options = struct {
@@ -93,7 +84,7 @@ const NoticeTask = struct {
         const io = io_mod.getIo();
         defer self.done.set(io);
         const arena = self.arena.allocator();
-        const snapshot = self.snapshot orelse self.hooks.loadSnapshot(self.scope) catch |err| {
+        const snapshot = self.snapshot orelse self.hooks.loadSnapshot(self.scope, Cancel.none) catch |err| {
             debug_trace.logf("hooks", "notification hook run ended with {s}", .{@errorName(err)});
             return;
         };
@@ -102,7 +93,7 @@ const NoticeTask = struct {
             return;
         };
         if (stop) |text| {
-            if (self.hooks.notice_sink) |sink| sink.deliver(sink.ctx, text);
+            if (self.hooks.notice_sink) |sink| sink.deliver(sink.ctx, self.scope.session_id, text);
             return;
         }
         const outcome = if (self.prepared)
@@ -114,7 +105,7 @@ const NoticeTask = struct {
             return;
         };
         if (self.hooks.notice_sink) |sink| {
-            for (result.messages) |message| sink.deliver(sink.ctx, message);
+            for (result.messages) |message| sink.deliver(sink.ctx, self.scope.session_id, message);
         }
     }
 };
@@ -187,20 +178,22 @@ pub const Hooks = struct {
         self.* = .{};
     }
 
-    pub fn check(self: *Hooks, arena: Allocator, at: Scope) Allocator.Error!Check {
+    pub fn check(self: *Hooks, arena: Allocator, at: Scope, cancel: Cancel) error{ OutOfMemory, Cancelled }!Check {
         if (comptime !included) return .{};
         if (!self.enabled) return .{};
-        const snapshot = try self.loadSnapshot(at);
+        if (cancel.requested() or self.stop.load(.acquire)) return error.Cancelled;
+        const snapshot = try self.loadSnapshot(at, cancel);
         const report = try loader.report(arena, snapshot, self.place);
         if (report.stop) |stop| return .{ .stop = stop };
         const fresh = try self.dedupeMessages(arena, at.session_id, report.messages);
         return .{ .messages = fresh };
     }
 
-    fn loadSnapshot(self: *Hooks, at: Scope) Allocator.Error!*loader.Snapshot {
+    fn loadSnapshot(self: *Hooks, at: Scope, cancel: Cancel) error{ OutOfMemory, Cancelled }!*loader.Snapshot {
         const io = io_mod.getIo();
         self.load_mutex.lockUncancelable(io);
         defer self.load_mutex.unlock(io);
+        if (cancel.requested()) return error.Cancelled;
         var empty_store: folder_trust.Store = .{};
         defer empty_store.deinit(self.alloc);
         const view: trust.View = if (self.gate) |*gate|
@@ -208,7 +201,11 @@ pub const Hooks = struct {
         else
             .{ .ok = &empty_store };
         const old = self.currentSnapshot(at.cwd);
-        const snapshot = try loader.load(self.alloc, old, self.home, at.cwd, view, traceAgent(at));
+        const snapshot = try loader.load(self.alloc, old, self.home, at.cwd, view, traceAgent(at), cancel);
+        if (cancel.requested()) {
+            if (snapshot != old) snapshot.deinit();
+            return error.Cancelled;
+        }
         if (snapshot == old) return snapshot;
         self.publish(old, snapshot) catch |err| {
             snapshot.deinit();
@@ -303,26 +300,27 @@ pub const Hooks = struct {
         if (comptime !included) return .{};
         if (!self.enabled) return .{};
         if (cancel.requested() or self.stop.load(.acquire)) return error.Cancelled;
-        const snapshot = self.currentSnapshot(at.cwd) orelse try self.loadSnapshot(at);
+        const snapshot = self.currentSnapshot(at.cwd) orelse try self.loadSnapshot(at, cancel);
         if (try self.stopTextFor(arena, snapshot)) |stop| return stopOutcome(arena, tag, stop);
         return runWithSnapshot(self, arena, snapshot, tag, event, at, cancel);
     }
 
-    pub fn notify(self: *Hooks, event: hooks_lib.Payload(.notification), at: Scope) void {
-        if (comptime !included) return;
-        if (!self.enabled) return;
+    pub fn notify(self: *Hooks, event: hooks_lib.Payload(.notification), at: Scope) bool {
+        if (comptime !included) return false;
+        if (!self.enabled) return false;
         const snapshot = self.currentSnapshot(at.cwd);
         if (snapshot) |found| {
-            if (!stopCondition(found) and !hasNotificationListener(found)) return;
+            if (!stopCondition(found) and !hasNotificationListener(found)) return false;
         }
-        self.startNotice(event, at, snapshot) catch |err| {
+        return self.startNotice(event, at, snapshot) catch |err| {
             debug_trace.logf("hooks", "dropped notification hook run: {s}", .{@errorName(err)});
+            return false;
         };
     }
 
     const StartNoticeError = Allocator.Error || std.Io.ConcurrentError;
 
-    fn startNotice(self: *Hooks, event: hooks_lib.Payload(.notification), at: Scope, snapshot: ?*const loader.Snapshot) StartNoticeError!void {
+    fn startNotice(self: *Hooks, event: hooks_lib.Payload(.notification), at: Scope, snapshot: ?*const loader.Snapshot) StartNoticeError!bool {
         const task = try buildNoticeTask(self, event, at, snapshot);
         var owned = true;
         errdefer if (owned) self.destroyNoticeTask(task);
@@ -333,7 +331,7 @@ pub const Hooks = struct {
                 if (matched.len == 0) {
                     self.destroyNoticeTask(task);
                     owned = false;
-                    return;
+                    return false;
                 }
                 task.matched = matched;
                 task.run_id = try fireAndMatch(self, arena, traceAgent(task.scope), .notification, task.event, matched);
@@ -354,6 +352,7 @@ pub const Hooks = struct {
         };
         owned = false;
         self.tasks_mutex.unlock(io);
+        return true;
     }
 
     fn destroyNoticeTask(self: *Hooks, task: *NoticeTask) void {
@@ -1180,7 +1179,7 @@ fn approveAll(hooks: *Hooks, world: *TestWorld, alloc: Allocator) !void {
     try folder_trust.save(alloc, trust_file, &store);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    _ = try hooks.check(arena_state.allocator(), .{ .session_id = "approve", .cwd = world.workspace });
+    _ = try hooks.check(arena_state.allocator(), .{ .session_id = "approve", .cwd = world.workspace }, Cancel.none);
 }
 
 fn capturedAgentLines(arena: Allocator, capture: *steps.Capture, agent: []const u8) ![]const []const u8 {
@@ -1226,7 +1225,7 @@ test "S01 a hook denies a tool" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s1");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
 
     const payload = prePayload("shell", "{\"command\":\"rm -rf build\"}");
@@ -1272,7 +1271,7 @@ test "S07 a new hook trusts new and does not start, answer, or result" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s7");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
 
     const outcome = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
     try std.testing.expect(outcome.deny == null and !outcome.allow);
@@ -1305,7 +1304,7 @@ test "S02 a hook has no opinion, runs, and fires PostToolUse" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s2");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
 
     const pre_payload = prePayload("shell", "{}");
@@ -1367,7 +1366,7 @@ test "S03 and S04 a hook allows, then the permission is by the hook or denied by
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s3");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
 
     const payload = prePayload("shell", "{}");
@@ -1425,7 +1424,7 @@ test "S05 a broken hook blocks by default and continues when if_broken says cont
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s5");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
 
     const payload = prePayload("shell", "{}");
@@ -1437,7 +1436,7 @@ test "S05 a broken hook blocks by default and continues when if_broken says cont
 
     const continue_text = try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\",\"if_broken\":\"continue\"}}]}}}}", .{broken});
     try world.writeOwn(continue_text);
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const continued = try hooks.run(arena, .pre_tool_use, payload, scope, .none);
     try std.testing.expect(continued.deny == null);
@@ -1489,7 +1488,7 @@ test "S06 a changed hook answers changed without a start" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s6");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{second}));
 
@@ -1526,7 +1525,7 @@ test "S09 two hooks, one denies: both start before the result, which follows bot
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s9");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
 
     const outcome = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
@@ -1575,7 +1574,7 @@ test "S10 PostToolUse context adds after tool_end and before the next model requ
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s10");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     hooks.step(scope, .{ .tool_end = "call_1" });
     const payload: hooks_lib.Payload(.post_tool_use) = .{
@@ -1623,7 +1622,7 @@ test "S11 a new session with a prompt: loads, SessionStart add, UserPromptSubmit
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s11");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
 
     const start = try hooks.run(arena, .session_start, {}, scope, .none);
@@ -1674,7 +1673,7 @@ test "S12 a prompt is denied: result deny and act block, with no model request" 
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s12");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const payload: hooks_lib.Payload(.user_prompt_submit) = .{ .prompt = "Hello." };
     const outcome = try hooks.run(arena, .user_prompt_submit, payload, scope, .none);
@@ -1710,7 +1709,7 @@ test "S13 Stop continues, and the fourth Stop starts no hook" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s13");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const first_payload: hooks_lib.Payload(.stop) = .{ .continuation_active = false, .continuations = 0 };
     const first = try hooks.run(arena, .stop, first_payload, scope, .none);
@@ -1755,10 +1754,10 @@ test "S14 Notification fire and match come before notify returns and question ca
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s14");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const payload: hooks_lib.Payload(.notification) = .{ .kind = .question, .message = "Pick one" };
-    hooks.notify(payload, scope);
+    _ = hooks.notify(payload, scope);
     const before_question = try capturedAgentLines(arena, &capture, "s14");
     var saw_fire = false;
     var saw_match = false;
@@ -1815,7 +1814,7 @@ test "S15 a cancel while two hooks run stops both and reports cancelled" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s15");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     var cancel_flag: std.atomic.Value(bool) = .init(false);
     const Canceller = struct {
@@ -1879,7 +1878,7 @@ test "S18 three tool calls get three runs in call order, each acting before its 
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s18");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     var expected: std.ArrayList([]const u8) = .empty;
     try expected.append(arena, "event=load agent=s18 file=own state=ok loop=no");
@@ -1923,12 +1922,12 @@ test "S16 with hooks off nothing is read, traced, or run" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "off");
-    const checked = try hooks.check(arena, scope);
+    const checked = try hooks.check(arena, scope, Cancel.none);
     try std.testing.expect(checked.stop == null and checked.messages.len == 0);
     try std.testing.expect(!hooks.listens(.pre_tool_use));
     const outcome = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
     try std.testing.expect(outcome.deny == null and !outcome.allow);
-    hooks.notify(.{ .kind = .question, .message = "off" }, scope);
+    _ = hooks.notify(.{ .kind = .question, .message = "off" }, scope);
     hooks.step(scope, .{ .turn_end = {} });
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io_mod.getIo(), marker, .{}));
     const lines = try capture.finish(arena);
@@ -1948,7 +1947,7 @@ test "S17 an invalid own file stops with fix line and only load own invalid" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s17");
-    const checked = try hooks.check(arena, scope);
+    const checked = try hooks.check(arena, scope, Cancel.none);
     try std.testing.expect(checked.stop != null);
     try std.testing.expect(std.mem.startsWith(u8, checked.stop.?, "fx cannot read ~/.fx/hooks.json: line 1 is not valid JSON."));
     try std.testing.expect(std.mem.endsWith(u8, checked.stop.?, hooks_lib.messages.fix_hint));
@@ -1973,7 +1972,7 @@ test "the old format stops with its new text and skipped hooks" {
         "\"PreCompact\":[{{\"matcher\":\"auto\",\"hooks\":[{{\"type\":\"command\",\"id\":\"gone\",\"command\":\"/bin/true\"}}]}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
-    const checked = try hooks.check(arena, makeScope(&world, "old"));
+    const checked = try hooks.check(arena, makeScope(&world, "old"), Cancel.none);
     try std.testing.expect(checked.stop != null);
     const stop = checked.stop.?;
     try std.testing.expect(std.mem.startsWith(u8, stop, "fx cannot read ~/.fx/hooks.json: it has the old hook format, which fx does not support any more."));
@@ -1994,7 +1993,7 @@ test "a damaged trust file stops while a hook file exists, and is ignored when n
     try world.writeOwn("{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
-    const checked = try hooks.check(arena, makeScope(&world, "d09"));
+    const checked = try hooks.check(arena, makeScope(&world, "d09"), Cancel.none);
     try std.testing.expect(checked.stop != null);
     try std.testing.expect(std.mem.find(u8, checked.stop.?, "hooks-trust.json") != null);
     try std.testing.expect(std.mem.endsWith(u8, checked.stop.?, hooks_lib.messages.fix_hint));
@@ -2005,7 +2004,7 @@ test "a damaged trust file stops while a hook file exists, and is ignored when n
     try writeFile(empty_trust, "{not valid json", 0o600);
     var hooks2 = try Hooks.init(alloc, .{ .enabled = true, .home = empty.home });
     defer hooks2.deinit();
-    const quiet = try hooks2.check(arena, makeScope(&empty, "d09-empty"));
+    const quiet = try hooks2.check(arena, makeScope(&empty, "d09-empty"), Cancel.none);
     try std.testing.expect(quiet.stop == null and quiet.messages.len == 0);
 }
 
@@ -2024,7 +2023,7 @@ test "C06 to C18 messages appear once for each session" {
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "c1");
-    const first = try hooks.check(arena, scope);
+    const first = try hooks.check(arena, scope, Cancel.none);
     try std.testing.expect(first.stop == null);
     var has_event = false;
     var has_tool = false;
@@ -2035,9 +2034,9 @@ test "C06 to C18 messages appear once for each session" {
         if (std.mem.eql(u8, message, ".fx/hooks.json: the id \"ok\" is already in ~/.fx/hooks.json. This hook does not run.")) has_duplicate = true;
     }
     try std.testing.expect(has_event and has_tool and has_duplicate);
-    const second = try hooks.check(arena, scope);
+    const second = try hooks.check(arena, scope, Cancel.none);
     try std.testing.expectEqual(@as(usize, 0), second.messages.len);
-    const other = try hooks.check(arena, makeScope(&world, "c2"));
+    const other = try hooks.check(arena, makeScope(&world, "c2"), Cancel.none);
     try std.testing.expect(other.messages.len == first.messages.len);
 }
 
@@ -2053,18 +2052,18 @@ test "D01, D07, and D15 messages appear once for each session" {
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "d");
-    const d15 = try hooks.check(arena, scope);
+    const d15 = try hooks.check(arena, scope, Cancel.none);
     try std.testing.expectEqual(@as(usize, 1), d15.messages.len);
     try std.testing.expectEqualStrings(
         "~/.fx/hooks.json has 1 new hook (no-rm). It doesn't run until you trust it. Run fx hook trust.",
         d15.messages[0],
     );
-    try std.testing.expectEqual(@as(usize, 0), (try hooks.check(arena, scope)).messages.len);
+    try std.testing.expectEqual(@as(usize, 0), (try hooks.check(arena, scope, Cancel.none)).messages.len);
 
     try approveAll(&hooks, &world, alloc);
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try world.writeProject(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"newhook\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
-    const d01 = try hooks.check(arena, makeScope(&world, "d01"));
+    const d01 = try hooks.check(arena, makeScope(&world, "d01"), Cancel.none);
     var found_d01 = false;
     for (d01.messages) |message| {
         if (std.mem.startsWith(u8, message, "This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder")) {
@@ -2072,17 +2071,17 @@ test "D01, D07, and D15 messages appear once for each session" {
         }
     }
     try std.testing.expect(found_d01);
-    const d01_again = try hooks.check(arena, makeScope(&world, "d01"));
+    const d01_again = try hooks.check(arena, makeScope(&world, "d01"), Cancel.none);
     try std.testing.expectEqual(@as(usize, 0), d01_again.messages.len);
 
     try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"stay\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
-    const d07 = try hooks.check(arena, makeScope(&world, "d07"));
+    const d07 = try hooks.check(arena, makeScope(&world, "d07"), Cancel.none);
     var found_gone = false;
     for (d07.messages) |message| {
         if (std.mem.eql(u8, message, "Hook no-rm is no longer in ~/.fx/hooks.json.")) found_gone = true;
     }
     try std.testing.expect(found_gone);
-    try std.testing.expectEqual(@as(usize, 0), (try hooks.check(arena, makeScope(&world, "d07"))).messages.len);
+    try std.testing.expectEqual(@as(usize, 0), (try hooks.check(arena, makeScope(&world, "d07"), Cancel.none)).messages.len);
 }
 
 test "C11, C12, C13: ./ commands start from their hook file folder and cwd is the project" {
@@ -2103,7 +2102,7 @@ test "C11, C12, C13: ./ commands start from their hook file folder and cwd is th
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "c11");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     _ = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
     const own_text = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), own_out, arena, .limited(4096));
@@ -2125,7 +2124,7 @@ test "an MCP permission name matches and the tool input keeps its JSON shape wit
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "mcp");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const input = try std.fmt.allocPrint(arena, "{{\"command\":\"echo {s}\",\"nested\":[\"keep\",\"{s}\"]}}", .{ secret, secret });
@@ -2164,7 +2163,7 @@ test "messages from hooks are terminal safe" {
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "esc");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const outcome = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
     try std.testing.expectEqual(@as(usize, 1), outcome.messages.len);
@@ -2185,7 +2184,7 @@ test "a broken Notification reaches the notice sink with no result or act" {
     const Capture = struct {
         event: std.Io.Event = .unset,
         text: ?[]const u8 = null,
-        fn deliver(ctx: *anyopaque, text: []const u8) void {
+        fn deliver(ctx: *anyopaque, _: []const u8, text: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.text = text;
             self.event.set(io_mod.getIo());
@@ -2201,9 +2200,9 @@ test "a broken Notification reaches the notice sink with no result or act" {
     var trace_capture = try steps.Capture.start(alloc);
     defer trace_capture.stop(alloc);
     const scope = makeScope(&world, "nd");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
-    hooks.notify(.{ .kind = .permission_prompt, .message = "Pick one" }, scope);
+    _ = hooks.notify(.{ .kind = .permission_prompt, .message = "Pick one" }, scope);
     capture.event.waitUncancelable(io_mod.getIo());
     try std.testing.expect(capture.text != null);
     try std.testing.expect(std.mem.find(u8, capture.text.?, "Hook ding could not run and fx continued without it: it exited with code 1") != null);
@@ -2242,7 +2241,7 @@ test "a cancel while 20 hooks wait starts only 8 and stops them at once" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "c20");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     var cancel_flag: std.atomic.Value(bool) = .init(false);
     var cancel_at_ms = std.atomic.Value(i64).init(0);
@@ -2320,7 +2319,7 @@ test "8 at once across 30 hooks from 4 threads" {
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
-    _ = try hooks.check(arena, makeScope(&world, "main"));
+    _ = try hooks.check(arena, makeScope(&world, "main"), Cancel.none);
     try approveAll(&hooks, &world, alloc);
 
     const Worker = struct {
@@ -2423,7 +2422,7 @@ test "eight chats that check at once each show their messages exactly once" {
             for (0..rounds) |round| {
                 const id = try std.fmt.allocPrint(local.allocator(), "chat-{d}-{d}", .{ self.number, round });
                 for (0..2) |_| {
-                    const found = try self.hooks.check(local.allocator(), .{ .session_id = id, .cwd = self.workspace });
+                    const found = try self.hooks.check(local.allocator(), .{ .session_id = id, .cwd = self.workspace }, Cancel.none);
                     self.shown += found.messages.len;
                 }
             }
@@ -2443,6 +2442,57 @@ test "eight chats that check at once each show their messages exactly once" {
     try std.testing.expectEqual(@as(usize, 1), hooks.snapshots.items.len);
 }
 
+const SlowCheckRead = struct {
+    var started: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    var io: std.Io = undefined;
+
+    fn hook(_: *std.Io.File.Reader) void {
+        started.set(io);
+        release.wait(io) catch {};
+    }
+};
+
+test "a cancelable hook check stops a slow read and leaves no snapshot" {
+    const alloc = std.testing.allocator;
+    var world = try TestWorld.init(alloc);
+    defer world.deinit(alloc);
+    try world.writeOwn("{\"hooks\":{}}");
+    var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+    defer hooks.deinit();
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var pre = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, hooks.check(arena_state.allocator(), makeScope(&world, "pre"), .{ .flag = &pre }));
+    try std.testing.expect(hooks.currentSnapshot(world.workspace) == null);
+    SlowCheckRead.started = .unset;
+    SlowCheckRead.release = .unset;
+    SlowCheckRead.io = io;
+    io_mod.test_after_reader_init = SlowCheckRead.hook;
+    defer io_mod.test_after_reader_init = null;
+    var flag = std.atomic.Value(bool).init(false);
+
+    const Job = struct {
+        fn run(h: *Hooks, arena: Allocator, scope: Scope, cancel_flag: *std.atomic.Value(bool)) (Allocator.Error || error{Cancelled})!Check {
+            return h.check(arena, scope, .{ .flag = cancel_flag });
+        }
+    };
+    var future = try std.Io.concurrent(io, Job.run, .{ &hooks, arena_state.allocator(), makeScope(&world, "cancel"), &flag });
+    SlowCheckRead.started.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(5_000) } }) catch
+        return error.TestUnexpectedResult;
+    flag.store(true, .seq_cst);
+    try std.testing.expectError(error.Cancelled, future.cancel(io));
+    try std.testing.expect(hooks.currentSnapshot(world.workspace) == null);
+    io_mod.test_after_reader_init = null;
+    const checked = try hooks.check(arena_state.allocator(), makeScope(&world, "cancel"), Cancel.none);
+    try std.testing.expect(checked.stop == null);
+    try world.writeOwn("{not json");
+    flag.store(false, .seq_cst);
+    const broken = try hooks.check(arena_state.allocator(), makeScope(&world, "stop"), .{ .flag = &flag });
+    try std.testing.expect(broken.stop != null);
+}
+
 test "a slow read of the hook files does not hold up notify or listens" {
     const alloc = std.testing.allocator;
     var world = try TestWorld.init(alloc);
@@ -2452,7 +2502,7 @@ test "a slow read of the hook files does not hold up notify or listens" {
     try world.writeOwn("{\"hooks\":{\"Notification\":[{\"id\":\"ding\",\"command\":\"true\"}]}}");
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
-    _ = try hooks.check(arena_state.allocator(), makeScope(&world, "main"));
+    _ = try hooks.check(arena_state.allocator(), makeScope(&world, "main"), Cancel.none);
 
     const Caller = struct {
         hooks: *Hooks,
@@ -2460,7 +2510,7 @@ test "a slow read of the hook files does not hold up notify or listens" {
         returned: std.Io.Event = .unset,
         fn run(self: *@This()) void {
             _ = self.hooks.listens(.notification);
-            self.hooks.notify(.{ .kind = .question, .message = "ready" }, self.at);
+            _ = self.hooks.notify(.{ .kind = .question, .message = "ready" }, self.at);
             self.returned.set(io_mod.getIo());
         }
     };
@@ -2492,9 +2542,9 @@ test "deinit stops and joins running Notification hooks" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "dn");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
-    hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+    _ = hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
     try waitForFile(pid_file, 5000);
     const pid_text = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), pid_file, arena, .limited(64));
     const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n"), 10);
@@ -2525,7 +2575,7 @@ test "200 runs leave no open file descriptor" {
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "fd");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const before = try openFdCount();
     for (0..200) |_| {
@@ -2868,7 +2918,7 @@ test "random runs with 1 to 12 hooks obey the hook trace rules" {
         defer capture.stop(alloc);
         const session = try std.fmt.allocPrint(arena, "r{d}", .{iteration});
         const scope = makeScope(&world, session);
-        _ = try hooks.check(arena, scope);
+        _ = try hooks.check(arena, scope, Cancel.none);
         try approveStates(&hooks, &world, alloc, specs[0..count]);
 
         var any_changed = false;
@@ -2955,7 +3005,7 @@ fn approveStates(hooks: *Hooks, world: *TestWorld, alloc: Allocator, specs: anyt
     try folder_trust.save(alloc, trust_file, &store);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    _ = try hooks.check(arena_state.allocator(), .{ .session_id = "approve", .cwd = world.workspace });
+    _ = try hooks.check(arena_state.allocator(), .{ .session_id = "approve", .cwd = world.workspace }, Cancel.none);
 }
 
 test "an unreadable trust file turns a snapshot trusted hook into changed before start" {
@@ -2972,7 +3022,7 @@ test "an unreadable trust file turns a snapshot trusted hook into changed before
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "unreadable");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const trust_file = try folder_trust.path(arena, world.home);
     try writeFile(trust_file, "{not valid json", 0o600);
@@ -2999,7 +3049,7 @@ test "enabled with no hooks listens nowhere and run writes nothing" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "none");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     const before = (try capture.finish(arena)).len;
     for ([_]Tag{ .pre_tool_use, .post_tool_use, .user_prompt_submit, .stop, .session_start, .notification }) |tag| {
         try std.testing.expect(!hooks.listens(tag));
@@ -3009,7 +3059,7 @@ test "enabled with no hooks listens nowhere and run writes nothing" {
     _ = try hooks.run(arena, .session_start, {}, scope, .none);
     _ = try hooks.run(arena, .stop, .{ .continuation_active = false }, scope, .none);
     _ = try hooks.run(arena, .notification, .{ .kind = .question, .message = "q" }, scope, .none);
-    hooks.notify(.{ .kind = .question, .message = "q" }, scope);
+    _ = hooks.notify(.{ .kind = .question, .message = "q" }, scope);
     const after = (try capture.finish(arena)).len;
     try std.testing.expectEqual(before, after);
 }
@@ -3031,7 +3081,7 @@ test "fixing the own file loads the project file that was skipped" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "f1");
-    const first = try hooks.check(arena, scope);
+    const first = try hooks.check(arena, scope, Cancel.none);
     try std.testing.expect(first.stop != null);
 
     const project_bytes = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), world.project_file, arena, .limited(1 << 20));
@@ -3049,7 +3099,7 @@ test "fixing the own file loads the project file that was skipped" {
     try folder_trust.save(alloc, trust_file, &store);
 
     try world.writeOwn("{\"hooks\":{}}");
-    const fixed = try hooks.check(arena, scope);
+    const fixed = try hooks.check(arena, scope, Cancel.none);
     try std.testing.expect(fixed.stop == null);
     try std.testing.expectEqual(@as(usize, 0), fixed.messages.len);
     _ = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
@@ -3076,14 +3126,14 @@ test "a bad project file follows folder trust both directions" {
     try folder_trust.save(alloc, trust_file, &store);
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
-    const untrusted = try hooks.check(arena, makeScope(&world, "u1"));
+    const untrusted = try hooks.check(arena, makeScope(&world, "u1"), Cancel.none);
     try std.testing.expect(untrusted.stop == null);
     try std.testing.expectEqual(@as(usize, 1), untrusted.messages.len);
     try std.testing.expect(std.mem.startsWith(u8, untrusted.messages[0], "fx cannot read .fx/hooks.json: line 1 is not valid JSON."));
 
     _ = try store.trustFolder(alloc, world.workspace);
     try folder_trust.save(alloc, trust_file, &store);
-    const trusted = try hooks.check(arena, makeScope(&world, "u2"));
+    const trusted = try hooks.check(arena, makeScope(&world, "u2"), Cancel.none);
     try std.testing.expect(trusted.stop != null);
     try std.testing.expect(std.mem.startsWith(u8, trusted.stop.?, "fx cannot read .fx/hooks.json: line 1 is not valid JSON."));
     try std.testing.expect(std.mem.endsWith(u8, trusted.stop.?, hooks_lib.messages.fix_hint));
@@ -3092,7 +3142,7 @@ test "a bad project file follows folder trust both directions" {
     var empty: folder_trust.Store = .{};
     defer empty.deinit(alloc);
     try folder_trust.save(alloc, trust_file, &empty);
-    const back = try hooks.check(arena, makeScope(&world, "u3"));
+    const back = try hooks.check(arena, makeScope(&world, "u3"), Cancel.none);
     try std.testing.expect(back.stop == null);
     try std.testing.expectEqual(@as(usize, 1), back.messages.len);
     try std.testing.expect(std.mem.startsWith(u8, back.messages[0], "fx cannot read .fx/hooks.json: line 1 is not valid JSON."));
@@ -3111,7 +3161,7 @@ test "invalid and duplicate-key tool input is a masked JSON string" {
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "mask");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const cases = [_][]const u8{
@@ -3149,7 +3199,7 @@ test "run without check loads files and runs hooks" {
     const script = try world.script(arena, "ok.sh", try ownDir(arena, &world), "exit 0");
     try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var setup = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
-    _ = try setup.check(arena, makeScope(&world, "setup"));
+    _ = try setup.check(arena, makeScope(&world, "setup"), Cancel.none);
     try approveAll(&setup, &world, alloc);
     setup.deinit();
 
@@ -3181,7 +3231,7 @@ test "run without check returns the stop text as deny or as a message" {
     const arena = arena_state.allocator();
     try world.writeOwn("{not json");
     var expected_hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
-    const expected_check = try expected_hooks.check(arena, .{ .session_id = "expected", .cwd = world.workspace });
+    const expected_check = try expected_hooks.check(arena, .{ .session_id = "expected", .cwd = world.workspace }, Cancel.none);
     const expected_stop = expected_check.stop orelse return error.TestUnexpectedResult;
     expected_hooks.deinit();
 
@@ -3225,14 +3275,14 @@ test "notify without a snapshot loads off the caller and delivers the stop text"
     const arena = arena_state.allocator();
     try world.writeOwn("{not json");
     var expected_hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
-    const expected_check = try expected_hooks.check(arena, .{ .session_id = "expected", .cwd = world.workspace });
+    const expected_check = try expected_hooks.check(arena, .{ .session_id = "expected", .cwd = world.workspace }, Cancel.none);
     const expected_stop = expected_check.stop orelse return error.TestUnexpectedResult;
     expected_hooks.deinit();
 
     const Capture = struct {
         event: std.Io.Event = .unset,
         text: ?[]const u8 = null,
-        fn deliver(ctx: *anyopaque, text: []const u8) void {
+        fn deliver(ctx: *anyopaque, _: []const u8, text: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.text = text;
             self.event.set(io_mod.getIo());
@@ -3246,7 +3296,7 @@ test "notify without a snapshot loads off the caller and delivers the stop text"
     });
     defer hooks.deinit();
     const scope = makeScope(&world, "n7s");
-    hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+    _ = hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
     sink.event.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2000) } }) catch return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(expected_stop, sink.text.?);
 }
@@ -3261,14 +3311,14 @@ test "notify without a snapshot runs a Notification hook off the caller" {
     const ding = try world.script(arena, "ding.sh", try ownDir(arena, &world), "exit 1");
     try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"Notification\":[{{\"id\":\"ding\",\"command\":\"{s}\"}}]}}}}", .{ding}));
     var setup = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
-    _ = try setup.check(arena, makeScope(&world, "setup"));
+    _ = try setup.check(arena, makeScope(&world, "setup"), Cancel.none);
     try approveAll(&setup, &world, alloc);
     setup.deinit();
 
     const Capture = struct {
         event: std.Io.Event = .unset,
         text: ?[]const u8 = null,
-        fn deliver(ctx: *anyopaque, text: []const u8) void {
+        fn deliver(ctx: *anyopaque, _: []const u8, text: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.text = text;
             self.event.set(io_mod.getIo());
@@ -3282,7 +3332,7 @@ test "notify without a snapshot runs a Notification hook off the caller" {
     });
     defer hooks.deinit();
     const scope = makeScope(&world, "n7r");
-    hooks.notify(.{ .kind = .permission_prompt, .message = "Pick one" }, scope);
+    _ = hooks.notify(.{ .kind = .permission_prompt, .message = "Pick one" }, scope);
     sink.event.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2000) } }) catch return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.find(u8, sink.text.?, "Hook ding could not run and fx continued without it: it exited with code 1") != null);
 }
@@ -3299,7 +3349,7 @@ test "the hook log time_ms is the wall clock" {
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "logt");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const before = io_mod.milliTimestamp();
     _ = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
@@ -3358,7 +3408,7 @@ test "notify returns while eight hooks hold every slot on a FIFO" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "f3");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
 
     const Worker = struct {
@@ -3396,7 +3446,7 @@ test "notify returns while eight hooks hold every slot on a FIFO" {
     var release: std.Io.Event = .unset;
     const release_thread = try std.Thread.spawn(.{}, Release.run, .{Release{ .file = fifo_file, .release = &release }});
     const before = io_mod.awakeMilliTimestamp();
-    hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+    _ = hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
     const elapsed = io_mod.awakeMilliTimestamp() - before;
     try std.testing.expect(elapsed < 200);
     try std.testing.expect(!pre_finished.load(.acquire));
@@ -3435,10 +3485,10 @@ test "finished Notification tasks are freed at the next notify" {
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "f4");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     for (0..200) |_| {
-        hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+        _ = hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
         const task = hooks.tasks.items[hooks.tasks.items.len - 1];
         task.done.waitUncancelable(io_mod.getIo());
         try std.testing.expect(hooks.tasks.items.len <= 2);
@@ -3464,7 +3514,7 @@ test "out of memory in notify frees every allocation" {
             continue;
         };
         var hooks = initial;
-        const checked = hooks.check(arena, scope) catch |err| {
+        const checked = hooks.check(arena, scope, Cancel.none) catch |err| {
             try std.testing.expect(err == error.OutOfMemory);
             fail.fail_index = std.math.maxInt(usize);
             hooks.deinit();
@@ -3472,7 +3522,7 @@ test "out of memory in notify frees every allocation" {
             continue;
         };
         _ = checked;
-        hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+        _ = hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
         for (hooks.tasks.items) |task| task.done.waitUncancelable(io_mod.getIo());
         fail.fail_index = std.math.maxInt(usize);
         hooks.deinit();
@@ -3499,7 +3549,7 @@ test "a cancel after every started hook answered does not change the run" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "c8");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     var cancel_flag: std.atomic.Value(bool) = .init(false);
     var found_answer: std.atomic.Value(bool) = .init(false);
@@ -3581,7 +3631,7 @@ test "a run with a hook that never got a slot ends cancelled with act none" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "c9");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const Worker = struct {
         hooks: *Hooks,
@@ -3686,10 +3736,10 @@ test "random own, project, and trust changes keep check equal to a fresh Hooks" 
             },
         }
         const session = try std.fmt.allocPrint(arena, "s{d}", .{step});
-        const kept_check = try kept.check(arena, .{ .session_id = session, .cwd = world.workspace });
+        const kept_check = try kept.check(arena, .{ .session_id = session, .cwd = world.workspace }, Cancel.none);
         var fresh = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
         defer fresh.deinit();
-        const fresh_check = try fresh.check(arena, .{ .session_id = session, .cwd = world.workspace });
+        const fresh_check = try fresh.check(arena, .{ .session_id = session, .cwd = world.workspace }, Cancel.none);
         if (kept_check.stop == null) {
             try std.testing.expect(fresh_check.stop == null);
         } else {
@@ -3725,11 +3775,11 @@ test "failing allocator at every index over init, check, run, notify, and deinit
         defer h.deinit();
         var check_arena = std.heap.ArenaAllocator.init(alloc);
         defer check_arena.deinit();
-        _ = try h.check(check_arena.allocator(), scope);
+        _ = try h.check(check_arena.allocator(), scope, Cancel.none);
         var run_arena = std.heap.ArenaAllocator.init(alloc);
         defer run_arena.deinit();
         _ = try h.run(run_arena.allocator(), .pre_tool_use, prePayload("shell", "{}"), scope, .none);
-        h.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+        _ = h.notify(.{ .kind = .question, .message = "Pick one" }, scope);
         for (h.tasks.items) |task| task.done.waitUncancelable(io_mod.getIo());
         break :blk own_probe.alloc_index + 8;
     };
@@ -3741,7 +3791,7 @@ test "failing allocator at every index over init, check, run, notify, and deinit
             var check_arena = std.heap.ArenaAllocator.init(alloc);
             defer check_arena.deinit();
             var checked = true;
-            if (h.check(check_arena.allocator(), scope)) |result| {
+            if (h.check(check_arena.allocator(), scope, Cancel.none)) |result| {
                 try std.testing.expect(result.stop == null);
                 try std.testing.expect(result.messages.len > 0);
             } else |err| {
@@ -3752,7 +3802,7 @@ test "failing allocator at every index over init, check, run, notify, and deinit
                 fail.fail_index = std.math.maxInt(usize);
                 var again_arena = std.heap.ArenaAllocator.init(alloc);
                 defer again_arena.deinit();
-                const again = try h.check(again_arena.allocator(), scope);
+                const again = try h.check(again_arena.allocator(), scope, Cancel.none);
                 try std.testing.expect(again.stop == null);
                 try std.testing.expect(again.messages.len > 0);
             } else {
@@ -3761,7 +3811,7 @@ test "failing allocator at every index over init, check, run, notify, and deinit
                 _ = h.run(run_arena.allocator(), .pre_tool_use, prePayload("shell", "{}"), scope, .none) catch |err| {
                     try std.testing.expect(err == error.OutOfMemory);
                 };
-                h.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+                _ = h.notify(.{ .kind = .question, .message = "Pick one" }, scope);
             }
             for (h.tasks.items) |task| task.done.waitUncancelable(io_mod.getIo());
             fail.fail_index = std.math.maxInt(usize);
@@ -3780,7 +3830,7 @@ test "failing allocator at every index over init, check, run, notify, and deinit
         {
             var check_arena = std.heap.ArenaAllocator.init(caller_probe.allocator());
             defer check_arena.deinit();
-            _ = try h.check(check_arena.allocator(), scope);
+            _ = try h.check(check_arena.allocator(), scope, Cancel.none);
         }
         {
             var run_arena = std.heap.ArenaAllocator.init(caller_probe.allocator());
@@ -3799,7 +3849,7 @@ test "failing allocator at every index over init, check, run, notify, and deinit
         {
             var check_arena = std.heap.ArenaAllocator.init(fail.allocator());
             defer check_arena.deinit();
-            if (h.check(check_arena.allocator(), scope)) |result| {
+            if (h.check(check_arena.allocator(), scope, Cancel.none)) |result| {
                 try std.testing.expect(result.stop == null);
                 try std.testing.expect(result.messages.len > 0);
             } else |err| {
@@ -3810,7 +3860,7 @@ test "failing allocator at every index over init, check, run, notify, and deinit
         if (!checked) {
             var again_arena = std.heap.ArenaAllocator.init(alloc);
             defer again_arena.deinit();
-            const again = try h.check(again_arena.allocator(), scope);
+            const again = try h.check(again_arena.allocator(), scope, Cancel.none);
             try std.testing.expect(again.stop == null);
             try std.testing.expect(again.messages.len > 0);
         } else {
@@ -3827,7 +3877,7 @@ test "failing allocator at every index over init, check, run, notify, and deinit
 }
 
 fn callNotifier(hooks: *Hooks, scope: Scope) void {
-    hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
+    _ = hooks.notify(.{ .kind = .question, .message = "Pick one" }, scope);
 }
 
 test "every hook text field in an outcome is terminal safe once" {
@@ -3849,7 +3899,7 @@ test "every hook text field in an outcome is terminal safe once" {
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "safe");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
 
     const deny = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
@@ -3899,7 +3949,7 @@ test "link and trailing slash use the same project trust and link retarget reloa
     const script = try world.script(arena, "guard.sh", try std.Io.Dir.path.join(arena, &.{ world.workspace, ".fx" }), try std.fmt.allocPrint(arena, "cat > '{s}'; printf ran > '{s}'; printf '%s' '{{\"decision\":\"allow\"}}'", .{ stdin_file, marker }));
     try world.writeProject(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var setup = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
-    _ = try setup.check(arena, makeScope(&world, "setup"));
+    _ = try setup.check(arena, makeScope(&world, "setup"), Cancel.none);
     try approveAll(&setup, &world, alloc);
     setup.deinit();
 
@@ -3935,13 +3985,13 @@ test "link and trailing slash use the same project trust and link retarget reloa
     plan_retarget: {
         try std.Io.Dir.cwd().deleteFile(io_mod.getIo(), link);
         try std.Io.Dir.cwd().symLink(io_mod.getIo(), other, link, .{ .is_directory = true });
-        const checked = try hooks.check(arena, .{ .session_id = "s2", .cwd = link, .agent = "s2" });
+        const checked = try hooks.check(arena, .{ .session_id = "s2", .cwd = link, .agent = "s2" }, Cancel.none);
         try std.testing.expect(checked.stop != null);
         break :plan_retarget;
     }
 
     const missing = try std.Io.Dir.path.join(arena, &.{ world.root, "does-not-exist", "folder/" });
-    const missing_check = try hooks.check(arena, .{ .session_id = "s3", .cwd = missing, .agent = "s3" });
+    const missing_check = try hooks.check(arena, .{ .session_id = "s3", .cwd = missing, .agent = "s3" }, Cancel.none);
     try std.testing.expect(missing_check.stop == null);
     const missing_snap = hooks.activeSnapshot(missing) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(missing, missing_snap.workspace_root);
@@ -3960,7 +4010,7 @@ test "tool input masks secrets in keys and falls back on a masked key collision"
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "mask");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD";
     const key_input = try std.fmt.allocPrint(arena, "{{\"{s}\":\"value\",\"nested\":{{\"API_KEY\":\"{s}\"}},\"command\":\"{s}\"}}", .{ secret, secret, secret });
@@ -4030,7 +4080,7 @@ test "B01 broken hook message keeps both lines" {
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "b01");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const outcome = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
     try std.testing.expect(outcome.deny != null);
@@ -4055,7 +4105,7 @@ test "S08 no hook fits: match -, act ask, no result" {
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
     const scope = makeScope(&world, "s8");
-    _ = try hooks.check(arena, scope);
+    _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     _ = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
     const lines = try capturedAgentLines(arena, &capture, "s8");
