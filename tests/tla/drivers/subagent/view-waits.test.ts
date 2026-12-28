@@ -9,8 +9,8 @@
 // rule the model states for it: ShownWhenFree (the card is the tree's oldest
 // live item while the view is free), OneAtATime (the sign-in a card's Sign in
 // or a subagent's expired login opens is the view's own prompt, so no card is
-// lent while it shows), CardYieldsToPicker (no card for the child
-// whose picker is open), ActionReachesOwner and ModelChosen (the choice
+// lent while it shows), CardYieldsToPicker (no card from the answer that asks
+// for a picker until that picker closes, for its child or another), ActionReachesOwner and ModelChosen (the choice
 // reaches the child and its request continues on the model it took),
 // NoStaleShown (a stop never lends the card again), HeldUnderAltScreen, and
 // InstanceScope. A step the model does not allow fails with the rule's name.
@@ -394,8 +394,9 @@ test("ViewWaits: the picker a subagent's answer opens holds its card, and the ch
     await view.text("VW_MAIN_DONE");
     const question = await view.matches(/Switch to another model/, "ShownWhenFree: the out-of-credits picker is shown");
     rule("FooterQuietForShown: no needs you for the shown picker", () => expect(question).not.toContain("payer needs you"));
-    // CardYieldsToPicker: from the answer that queues the picker, the card is
-    // not lent for the child whose picker is open.
+    // CardYieldsToPicker: from the answer on, before the child's worker has
+    // even queued the picker (PickerAnswered), the card is not lent for the
+    // child whose picker comes.
     view.newMark();
     await view.keys(cardDigit(question, "Switch to another model"));
     // The out-of-credits picker is the child's own question prompt, lent, so
@@ -427,6 +428,77 @@ test("ViewWaits: the picker a subagent's answer opens holds its card, and the ch
     await view.dump("CardYieldsToPicker: the picker holds the card");
     throw err;
   } finally {
+    await view.stop();
+  }
+}, TIMEOUT);
+
+/** A view with two waits: `payer` asks what to do about its credits, and then
+ * `later`'s refused request waits behind that question. */
+function twoWaits(helpers: Helpers) {
+  let refuseLater!: () => void;
+  const laterRefused = new Promise<void>((resolve) => (refuseLater = resolve));
+  const view = new View(helpers, async (body) => {
+    if (roleOf(body) === "payer") return outOfCredits();
+    if (roleOf(body) === "later") {
+      await laterRefused;
+      return refused();
+    }
+    if (!body.includes('"vw_two_payer"')) return spawnTool(helpers, "vw_two_payer", "payer", "VW_TWO_PAYER_TASK");
+    if (!body.includes('"vw_two_later"')) return spawnTool(helpers, "vw_two_later", "later", "VW_TWO_LATER_TASK");
+    return text(helpers, "main_done", "VW_MAIN_DONE");
+  });
+  const ask = async (): Promise<string> => {
+    await view.start();
+    await view.session!.sendText("VW_MAIN start both");
+    await view.text("VW_MAIN_DONE");
+    await view.matches(/Switch to another model/, "ShownWhenFree: payer's question is shown");
+    refuseLater();
+    return await view.matches(/Message from later[\s\S]*Switch to another model/, "OldestFirst: later waits behind payer's question");
+  };
+  return { view, ask, refuseLater };
+}
+
+test("ViewWaits: from the answer until its picker closes the view lends no subagent's card, and then the oldest comes back", async () => {
+  const helpers = await targetHelpers();
+  const { view, ask, refuseLater } = twoWaits(helpers);
+  try {
+    const question = await ask();
+    view.newMark();
+    await view.keys(cardDigit(question, "Switch to another model"));
+    const picker = await view.matches(/openai\/gpt-5-mini/, "CardYieldsToPicker: the picker's own list is drawn");
+    rule("CardYieldsToPicker: no card beside the picker", () => expect(picker).not.toMatch(/Open (payer|later)'s screen/));
+    rule("CardYieldsToPicker, OneAtATime: no card lent from the answer until the picker is open", () =>
+      expect(view.sinceMark().filter((line) => line.includes(CARD_LENT))).toEqual([]));
+    // PickerCloses, then OldestFirst: payer still waits, and its wait is older.
+    await view.keys("Escape");
+    await view.matches(/payer: Out of credits/, "OldestFirst: payer's card comes back once its picker closes");
+    const lent = await view.watch([CARD_LENT], "OldestFirst: the lend after the picker");
+    rule("OldestFirst: one card is lent", () => expect(lent.length).toBe(1));
+  } catch (err) {
+    await view.dump("CardYieldsToPicker: two waits and a picker");
+    throw err;
+  } finally {
+    refuseLater();
+    await view.stop();
+  }
+}, TIMEOUT);
+
+test("ViewWaits: an answer that ends the subagent's turn lends its old wait no more, and the next wait shows", async () => {
+  const helpers = await targetHelpers();
+  const { view, ask, refuseLater } = twoWaits(helpers);
+  try {
+    const question = await ask();
+    view.newMark();
+    await view.keys(cardDigit(question, "Cancel this turn"));
+    // ChildEnds: payer's turn ends on its failure, and later's card is next.
+    await view.matches(/later: The provider rejected this request/, "ShownWhenFree: later's card shows once payer's turn ended");
+    const lent = await view.watch([CARD_LENT], "ShownWhenFree: later's lend");
+    rule("NoStaleShown: the ended wait's card was never lent", () => expect(lent.length).toBe(1));
+  } catch (err) {
+    await view.dump("NoStaleShown: an answer that ends the turn");
+    throw err;
+  } finally {
+    refuseLater();
     await view.stop();
   }
 }, TIMEOUT);

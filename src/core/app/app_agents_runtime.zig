@@ -1752,6 +1752,8 @@ pub fn Runtime(comptime App: type) type {
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
+                // The picker its answer opens takes this view next.
+                if (child.agent.worker.recoveryAnswerUnsettled()) return;
                 const approval = &child.agent.approval_prompt;
                 if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
@@ -1841,9 +1843,6 @@ pub fn Runtime(comptime App: type) type {
             if (child.agent.question_prompt.isActive()) return false;
             if (!child.agent.worker.isProcessing()) return false;
             if (modelPickerOpenFor(app, child)) return false;
-            // The picker the wait's own answer opened waits for the main loop:
-            // the card is not lent in the pass before it, so it never flashes.
-            if (child.agent.worker.hasPendingModelPicker()) return false;
             return requestWaitsForUser(app, child);
         }
 
@@ -4623,7 +4622,7 @@ pub fn Runtime(comptime App: type) type {
             // drains; once the person answered it, no stale card is lent back.
             if (comptime agents.hasAgentField(App, "worker")) {
                 if (comptime @hasDecl(@TypeOf(agent.worker), "recoveryAnswerUnread")) {
-                    if (agent.worker.recoveryAnswerUnread()) return false;
+                    if (agent.worker.recoveryAnswerUnsettled() or agent.worker.recoveryAnswerUnread()) return false;
                 }
             }
             if (target == app.agent_on_screen) {

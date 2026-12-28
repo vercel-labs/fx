@@ -2384,6 +2384,8 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        // Opened or not, the wait is the person's again.
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         try handlers.open_model_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
@@ -2402,6 +2404,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         try handlers.open_provider_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
