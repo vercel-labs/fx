@@ -2635,6 +2635,7 @@ print('{{}}')""",
                 sha256_file(self.paths.bitcode),
                 opt_size_functions=self.paths.startup_exempt,
                 no_outline_functions=self.paths.startup_order,
+                enable_cold_pre_minsize=True,
             )
 
         lines = actions.read_text().splitlines()
@@ -3004,19 +3005,19 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(24, len(lines))
+        self.assertEqual(23, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertTrue(lines[1].startswith("opt "))
-        self.assertEqual("nm", lines[2])
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
         )
         self.assertTrue(
-            lines[3].endswith(
+            lines[2].endswith(
                 f"--functions {functions} no-outline {self.paths.profile_use_base_bitcode} {marked}"
             )
         )
-        self.assertIn(f"expand-constant-exprs {self.paths.profile_use_base_bitcode} ", lines[5])
+        self.assertEqual("nm", lines[3])
+        self.assertIn(f"expand-constant-exprs {self.paths.profile_use_base_bitcode} ", lines[4])
         self.assertFalse(marked.exists())
         self.assertTrue(self.paths.profile_use_base_bitcode.read_bytes().startswith(b"BC\xc0\xde"))
 
@@ -3035,23 +3036,22 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(23, len(lines))
+        self.assertEqual(22, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertIn("-passes=default<O2>,mergefunc", lines[1])
         self.assertNotIn("iroutliner", lines[1])
         self.assertEqual("nm", lines[2])
-        self.assertEqual("nm", lines[3])
         source = self.paths.profile_use_base_bitcode
         outlined = self.paths.outlined_bitcode
         expanded = source.with_name(source.name + ".expanded.bc")
         swapped = source.with_name(source.name + ".swapped.bc")
         widened = source.with_name(source.name + ".widened.bc")
-        self.assertIn(f"expand-constant-exprs {source} {expanded}", lines[4])
-        self.assertIn(f"swap-compares {expanded} {swapped}", lines[5])
-        self.assertIn(f"widen-constants {swapped} {widened}", lines[6])
-        self.assertIn(f"-passes=iroutliner {widened} -o {outlined}", lines[7])
-        self.assertTrue(lines[8].endswith(f"dropped-outputs {outlined}"))
-        self.assertTrue(lines[9].endswith(f"check-outlined {outlined}"))
+        self.assertIn(f"expand-constant-exprs {source} {expanded}", lines[3])
+        self.assertIn(f"swap-compares {expanded} {swapped}", lines[4])
+        self.assertIn(f"widen-constants {swapped} {widened}", lines[5])
+        self.assertIn(f"-passes=iroutliner {widened} -o {outlined}", lines[6])
+        self.assertTrue(lines[7].endswith(f"dropped-outputs {outlined}"))
+        self.assertTrue(lines[8].endswith(f"check-outlined {outlined}"))
         self.assertTrue((self.paths.logs / "swap-compares-profile-use.json").is_file())
         self.assertTrue((self.paths.logs / "widen-constants-profile-use.json").is_file())
         self.assertTrue((self.paths.logs / "check-outlined-profile-use.json").is_file())
@@ -3059,24 +3059,24 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertEqual({"excluded": [], "rounds": [{"dropped_outputs": [], "excluded": [], "outlined_functions": 0, "round": 1}]}, rounds)
         self.assertIn(
             "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc",
-            lines[10],
+            lines[9],
         )
-        self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[10])
-        self.assertTrue(lines[11].startswith("ir_size --libllvm "))
-        self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[11])
-        self.assertIn("overlay-constants ", lines[12])
-        self.assertIn("zero-fill-globals ", lines[13])
-        self.assertIn("compact-error-names ", lines[14])
-        self.assertIn("tail-merge-strings ", lines[15])
-        self.assertIn("cold-memops ", lines[16])
-        self.assertTrue(lines[17].startswith("merge-similar-cold --libllvm "))
-        self.assertIn("compress-cold-rodata ", lines[18])
-        self.assertIn("overlay-pointer-constants ", lines[19])
-        self.assertIn("cold-frame-pointer ", lines[20])
-        self.assertIn("--mode non-leaf", lines[20])
-        self.assertIn("-passes=globaldce ", lines[21])
-        self.assertTrue(lines[21].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[22])
+        self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[9])
+        self.assertTrue(lines[10].startswith("ir_size --libllvm "))
+        self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[10])
+        self.assertIn("overlay-constants ", lines[11])
+        self.assertIn("zero-fill-globals ", lines[12])
+        self.assertIn("compact-error-names ", lines[13])
+        self.assertIn("tail-merge-strings ", lines[14])
+        self.assertIn("cold-memops ", lines[15])
+        self.assertTrue(lines[16].startswith("merge-similar-cold --libllvm "))
+        self.assertIn("compress-cold-rodata ", lines[17])
+        self.assertIn("overlay-pointer-constants ", lines[18])
+        self.assertIn("cold-frame-pointer ", lines[19])
+        self.assertIn("--mode non-leaf", lines[19])
+        self.assertIn("-passes=globaldce ", lines[20])
+        self.assertTrue(lines[20].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[21])
         for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid", ".cold-fp"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
@@ -5272,10 +5272,57 @@ out.write_text(
         toolchain = self.profile_use_toolchain(actions)
         self.paths.bitcode.write_bytes(b"BC\xc0\xdesame")
         self.paths.merged_profile.write_bytes(b"profile")
-        extra_opt = {"stderr_check": allow_stale}
+        extra_opt = {"stderr_check": allow_stale, "enable_cold_pre_minsize": True}
         with mock.patch.object(pipeline, "_refine_cold_pre_minsize", return_value=()) as refine:
             apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode), **extra_opt)
         self.assertIs(allow_stale, refine.call_args.kwargs["check_stderr"])
+
+    def test_fx_build_disables_cold_pre_minsize_in_fast_full_and_stale_modes(self) -> None:
+        from scripts.pgso import pipeline
+
+        # Fast (__main__.py) and full (distributed.py) both gate fx through
+        # run_with_cold_pre_minsize_fallback -> apply_profile; stale.py calls
+        # apply_profile directly with selector="fx". None of them may run
+        # _refine_cold_pre_minsize for selector="fx", while benchmark selectors
+        # keep it enabled.
+        seen_fx: list[bool] = []
+        fx_out = pipeline.run_with_cold_pre_minsize_fallback(
+            self.paths,
+            lambda enabled: (seen_fx.append(enabled), "ok")[1],
+        )
+        self.assertEqual("ok", fx_out)
+        self.assertEqual([False], seen_fx)
+
+        self.assertFalse(pipeline.cold_pre_minsize_enabled("fx"))
+        for bench in ("file_index", "ui_activity", "approval_review"):
+            self.assertTrue(pipeline.cold_pre_minsize_enabled(bench))
+
+        bench_paths = PipelinePaths.create(self.root / "bench-ui", selector="ui_activity")
+        seen_bench: list[bool] = []
+        bench_out = pipeline.run_with_cold_pre_minsize_fallback(
+            bench_paths,
+            lambda enabled: (seen_bench.append(enabled), "ok")[1],
+        )
+        self.assertEqual("ok", bench_out)
+        self.assertEqual([True], seen_bench)
+
+        # Direct apply_profile on selector="fx" (stale / fast / full default)
+        # skips _refine_cold_pre_minsize and records applied=False in cold-pre-minsize.json.
+        actions = self.root / "fx-disabled-actions"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame")
+        self.paths.merged_profile.write_bytes(b"profile")
+        with (
+            mock.patch.object(pipeline, "_refine_cold_pre_minsize", side_effect=AssertionError("must not run for fx")),
+            mock.patch.object(pipeline, "_inspect_hot_functions", return_value=("hot_fn",)) as inspect_hot,
+        ):
+            apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode))
+        inspect_hot.assert_called_once()
+        summary = json.loads((self.paths.logs / "cold-pre-minsize.json").read_text(encoding="utf-8"))
+        self.assertFalse(summary["applied"])
+        self.assertFalse(summary["fallback"])
+        self.assertEqual("disabled for fx", summary["skipped"])
+        self.assertEqual(0, summary["attempts"])
 
 
 if __name__ == "__main__":

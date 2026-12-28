@@ -57,6 +57,7 @@ from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     PipelinePaths,
     apply_profile,
+    cold_pre_minsize_enabled,
     collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
     exempt_cold_startup_functions,
@@ -2001,7 +2002,9 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
 
     def build_and_verify_fx(enable_cold_pre_minsize: bool) -> tuple[object, str]:
         extra_kwargs: dict[str, object] = (
-            {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+            {}
+            if enable_cold_pre_minsize == cold_pre_minsize_enabled(paths.selector)
+            else {"enable_cold_pre_minsize": enable_cold_pre_minsize}
         )
         apply_profile(
             toolchain,

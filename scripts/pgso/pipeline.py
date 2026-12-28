@@ -3837,15 +3837,27 @@ def _cold_pre_minsize_applied(logs_dir: pathlib.Path) -> tuple[bool, int]:
     return applied, attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else 0
 
 
+def cold_pre_minsize_enabled(selector: str) -> bool:
+    """Return whether `ir_cold_pre_minsize` runs by default for `selector`.
+
+    Disabled for `fx` because `PROFILE_SUMMARY_CUTOFF_COLD = 600_000` drops
+    most profiled functions' PGO records and demotes interactive `.text.hot`
+    functions; heavy benchmark selectors keep it enabled.
+    """
+    return selector != "fx"
+
+
 def run_with_cold_pre_minsize_fallback(
     paths: PipelinePaths,
     build_and_verify: Callable[[bool], T],
 ) -> T:
-    """Run `build_and_verify(True)` with cold pre-minsize enabled; if any
-    downstream build-time check fails with `PgsoError` while cold pre-minsize
-    was applied, rebuild once with `build_and_verify(False)` and record the
-    fallback reason. Cancellation or a failure that also occurs without cold
-    pre-minsize propagates unchanged."""
+    """Run `build_and_verify(True)` with cold pre-minsize enabled when enabled
+    for `paths.selector`; if any downstream build-time check fails with
+    `PgsoError` while cold pre-minsize was applied, rebuild once with
+    `build_and_verify(False)` and record the fallback reason. Cancellation or a
+    failure that also occurs without cold pre-minsize propagates unchanged."""
+    if not cold_pre_minsize_enabled(paths.selector):
+        return build_and_verify(False)
     try:
         return build_and_verify(True)
     except PipelineCancelled:
@@ -3872,7 +3884,7 @@ def apply_profile(
     cold_rodata_exclude_functions: pathlib.Path | None = None,
     production_flags: bool = False,
     stderr_check: Callable[[str], None] | None = None,
-    enable_cold_pre_minsize: bool = True,
+    enable_cold_pre_minsize: bool | None = None,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
 
@@ -3945,8 +3957,13 @@ def apply_profile(
     if no_outline_functions is not None:
         _require_nonempty_file(no_outline_functions, "no-outline function list")
     hot_no_outline: tuple[str, ...] = ()
+    use_cold_pre_minsize = (
+        cold_pre_minsize_enabled(paths.selector)
+        if enable_cold_pre_minsize is None
+        else enable_cold_pre_minsize
+    )
     if production:
-        if enable_cold_pre_minsize:
+        if use_cold_pre_minsize:
             refine_kwargs: dict[str, Any] = {} if stderr_check is None else {"check_stderr": stderr_check}
             hot_no_outline = _refine_cold_pre_minsize(
                 toolchain,
@@ -3963,6 +3980,31 @@ def apply_profile(
                 **refine_kwargs,
             )
         else:
+            skip_reason = (
+                f"disabled for {paths.selector}"
+                if not cold_pre_minsize_enabled(paths.selector)
+                else "disabled"
+            )
+            write_text(
+                paths.logs / "cold-pre-minsize.json",
+                json.dumps(
+                    {
+                        "selector": paths.selector,
+                        "applied": False,
+                        "fallback": False,
+                        "fallback_reason": None,
+                        "skipped": skip_reason,
+                        "attempts": 0,
+                        "marked_cold": 0,
+                        "cold_only_survivors": 0,
+                        "hash_warnings": 0,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                "cold pre-minsize summary",
+            )
             hot_no_outline = _inspect_hot_functions(toolchain, paths)
     if listed.strip():
         assert opt_size_functions is not None
