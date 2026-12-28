@@ -8431,6 +8431,18 @@ noinline fn subagentFailureReason(scratch: std.mem.Allocator, record: *const Too
     return if (safe.len == 0) null else safe;
 }
 
+/// Whether the result is fx's own error about such a file. It compares how the
+/// result starts, since a failed edit also quotes text of the person's file.
+fn saysOnlyInCloud(result: []const u8) bool {
+    const read_failure = "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"read_file\",\"message\":\"read_file failed: " ++
+        dataless_policy.unavailable_text;
+    if (std.mem.startsWith(u8, result, read_failure)) return true;
+    if (!std.mem.endsWith(u8, result, dataless_policy.lookup_hint)) return false;
+    return std.mem.startsWith(u8, result, "Cannot resolve path \"") or
+        std.mem.startsWith(u8, result, "Unable to scan grep file root: ") or
+        std.mem.startsWith(u8, result, "file mutation target resolution failed: filesystem_unavailable. \"");
+}
+
 /// The reason of a file tool that failed on a file that is, or may be, only in
 /// cloud storage. The result's own words are for the model. A live call drops
 /// its result and keeps this reason (`extractProjectionFlagsFromResult`).
@@ -8443,7 +8455,7 @@ fn cloudFileReason(detail: ?*const ToolDetailRecord) ?[]const u8 {
     } else false;
     if (!is_file_tool) return null;
     const kept = if (record.failure_reason) |reason| std.mem.eql(u8, reason, dataless_policy.row_reason) else false;
-    const said = if (record.result) |result| std.mem.find(u8, result, dataless_policy.storage_words) != null else false;
+    const said = if (record.result) |result| saysOnlyInCloud(result) else false;
     return if (kept or said) dataless_policy.row_reason else null;
 }
 
@@ -13177,7 +13189,7 @@ test "a failed write reads the same live and resumed, without its tool's label" 
 test "a failed file tool says when its file may be only in cloud storage, the same live and resumed" {
     const alloc = std.testing.allocator;
     const args = "{\"path\":\"/w/Talk.key/new.txt\"}";
-    const hint = " may be in " ++ dataless_policy.storage_words ++ " and not downloaded; if so, ask the person to download it.";
+    const hint = dataless_policy.lookup_hint;
     const lookup = "Cannot resolve path \"Talk.key/new.txt\": Unexpected. It" ++ hint;
     const target = "file mutation target resolution failed: filesystem_unavailable. \"Talk.key/new.txt\"" ++ hint;
     const read = "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"read_file\",\"message\":\"read_file failed: " ++ dataless_policy.unavailable_text ++ "\"}}";
@@ -13189,6 +13201,9 @@ test "a failed file tool says when its file may be only in cloud storage, the sa
         .{ .tool = "write_file", .kind = .write, .result = target, .row = "● Couldn't write new.txt · " ++ dataless_policy.row_reason },
         .{ .tool = "edit_file", .kind = .edit, .status = "● Failed Talk.key/new.txt: file mutation target resolution failed: filesystem_unavailable\n", .result = target, .row = "● Couldn't edit new.txt · " ++ dataless_policy.row_reason },
         .{ .tool = "read_file", .kind = .read, .result = missing, .row = "● Couldn't read new.txt" },
+        // A failed edit quotes the file's text, which can hold the same words.
+        .{ .tool = "edit_file", .kind = .edit, .result = "edit_file failed: old_string not found in file\nThe closest text is:\nIt" ++ hint, .row = "● Couldn't edit new.txt · text not found" },
+        .{ .tool = "edit_file", .kind = .edit, .result = "edit_file failed: old_string not found in file\n" ++ read, .row = "● Couldn't edit new.txt · text not found" },
     };
     for (cases) |case| {
         const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = case.status, .class = .tool_status } }};

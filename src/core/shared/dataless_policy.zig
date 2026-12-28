@@ -8,9 +8,10 @@ const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 
 pub const supported = builtin.target.os.tag == .macos;
-/// The words that every model text about such a file has.
-pub const storage_words = "cloud storage (such as iCloud)";
-pub const unavailable_text = "not downloaded from " ++ storage_words ++ "; ask the person to download it";
+pub const unavailable_text = "not downloaded from cloud storage (such as iCloud); ask the person to download it";
+/// Ends the text of a path lookup that failed with an error macOS also gives
+/// for a file that is only in cloud storage.
+pub const lookup_hint = " may be in cloud storage (such as iCloud) and not downloaded; if so, ask the person to download it.";
 /// The reason that the person reads in the failed call's row.
 pub const row_reason = "may be only in cloud storage, such as iCloud";
 

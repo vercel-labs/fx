@@ -97,7 +97,7 @@ const tools = [
   ["write_file", { path: "cloud/new.txt", content: "new\n" }],
 ] as const;
 function gateway(
-  mode: "seq" | "parallel" | "subagent" | "none" | "grep" | "glob" | "folder" | "row" | "shell" | "read",
+  mode: "seq" | "parallel" | "subagent" | "none" | "grep" | "glob" | "folder" | "row" | "grep-row" | "shell" | "read",
   marker = "",
 ): Gw {
   let p = 0,
@@ -117,6 +117,10 @@ function gateway(
       return p++ === 0
         ? fakeGatewayToolCall("g1", "grep_files", { pattern: "NEEDLE_CLOUD" })
         : fakeGatewayFinalText("DONE_GREP");
+    if (mode === "grep-row")
+      return p++ === 0
+        ? fakeGatewayToolCall("r2", "grep_files", { pattern: "NEEDLE", path: "cloud-file.txt" })
+        : fakeGatewayFinalText("DONE_ROW");
     if (mode === "row")
       return p++ === 0
         ? fakeGatewayToolCall("r1", "read_file", { path: "cloud/a.txt" })
@@ -264,11 +268,11 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
     T,
   );
   test(
-    "the row of a failed read says that the file may be only in cloud storage",
+    "the row of a failed read or search says that the file may be only in cloud storage",
     async () => {
-      const t = makeRoot("row");
-      const row = "● Couldn't read a.txt · may be only in cloud storage, such as iCloud";
-      await runApp(t, gateway("row"), "row", "DONE_ROW", row);
+      const reason = "may be only in cloud storage, such as iCloud";
+      await runApp(makeRoot("row"), gateway("row"), "row", "DONE_ROW", `● Couldn't read a.txt · ${reason}`);
+      await runApp(makeRoot("grep-row"), gateway("grep-row"), "grep-row", "DONE_ROW", ` · ${reason}`);
     },
     T,
   );
