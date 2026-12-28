@@ -510,6 +510,33 @@ describe("[dev-experiment:hooks] what a hook answers", () => {
     expect(turn.bodies[0]).toContain("First prompt.");
   }, HOOK_TIMEOUT);
 
+  test("[A39] what a hook adds stays in the conversation, also after a resume", async () => {
+    const texts = ["KEEP-SESSION-39", "KEEP-PROMPT-39", "KEEP-TOOL-39"];
+    world = fresh();
+    world.writeOwn({
+      hooks: {
+        SessionStart: [{ id: "keep-session", command: world.answers("keep-session", { additional_context: texts[0] }) }],
+        UserPromptSubmit: [{
+          id: "keep-prompt",
+          command: world.script("keep-prompt", `if grep -q 'First prompt' "$INPUT"; then printf '%s' '{"additional_context":"${texts[1]}"}'; fi`),
+        }],
+        PostToolUse: [{ id: "keep-tool", command: world.answers("keep-tool", { additional_context: texts[2] }) }],
+      },
+    });
+    await world.trust();
+    const counts = (body: string) => texts.map((text) => body.split(text).length - 1);
+    const first = await world.ask("First prompt.", [fakeShellRun("keep_call", "true"), fakeGatewayFinalText("first reply")]);
+    expect(first.code, first.stderr).toBe(0);
+    expect(first.bodies.map(counts)).toEqual([[1, 1, 0], [1, 1, 1]]);
+    const id = first.json!.session_id!;
+    for (const prompt of ["Second prompt.", "Third prompt."]) {
+      const next = await world.ask(prompt, [fakeGatewayFinalText("reply")], { flags: ["--yolo", "--resume", id] });
+      expect(next.code, next.stderr).toBe(0);
+      expect(next.bodies.map(counts), prompt).toEqual([[1, 1, 1]]);
+    }
+    expectHookRan(world, "keep-session");
+  }, HOOK_TIMEOUT);
+
   test("[A26] a resumed session does not run the SessionStart hook", async () => {
     world = fresh();
     world.writeOwn({ hooks: { SessionStart: [{ id: "start-once", command: world.script("start-once") }] } });

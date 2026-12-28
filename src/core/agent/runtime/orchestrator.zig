@@ -641,11 +641,12 @@ fn appendContinuationPrompt(
     try within_turn_suffix.append(arena, .{ .role = .user, .content = prompt, .recovery_prompt = true });
 }
 
-/// The text of the turn's one fx-own message after the prompt: the hook context, then the PostModelSwitch
-/// notes, joined by a blank line. Null when neither has text.
-fn turnStartContext(arena: Allocator, context: ?[]const u8, notes: ?[]const u8) !?[]const u8 {
-    const first = context orelse return notes;
-    const second = notes orelse return first;
+/// The text of the turn's one fx-own message after the prompt: the SessionStart
+/// context, then the UserPromptSubmit context, joined by a blank line. Null
+/// when neither has text.
+fn turnStartContext(arena: Allocator, session_context: ?[]const u8, prompt_context: ?[]const u8) !?[]const u8 {
+    const first = session_context orelse return prompt_context;
+    const second = prompt_context orelse return first;
     return try arena.print("{s}\n\n{s}", .{ first, second });
 }
 
@@ -13340,8 +13341,12 @@ fn processQueuedPromptInner(
     var within_turn_suffix: std.ArrayList(ChatMessage) = .empty;
 
     var turn_events = runtime_hook_events.TurnEvents.init(lifecycle, deps, config.cancel_flag);
+    var session_context_in_turn = false;
     var suppress_turn_end = false;
-    defer if (!suppress_turn_end) turn_events.turnEnd();
+    defer if (!suppress_turn_end) {
+        turn_events.turnEnd();
+        if (session_context_in_turn and finalization.turn_kept) turn_events.sessionContextKept();
+    };
     const files_ok = while (true) {
         break turn_events.check(arena) catch |err| switch (err) {
             error.Cancelled => {
@@ -13357,14 +13362,14 @@ fn processQueuedPromptInner(
         finish_trace.finish("prompt_blocked");
         return;
     }
-    var session_context: ?[]const u8 = null;
+    var session_start_context: ?[]const u8 = null;
     const start_session = config.origin == .root and if (lifecycle.session_hooks) |state|
         !state.resumed
     else
         job.history.len == 0;
     if (start_session) {
         while (true) {
-            session_context = turn_events.sessionStart(arena) catch |err| switch (err) {
+            session_start_context = turn_events.sessionStart(arena) catch |err| switch (err) {
                 error.Cancelled => {
                     if (!try clearSteeringCancel(deps, finalization, arena, job.turn_id, config.cancel_flag)) return error.Cancelled;
                     continue;
@@ -13592,7 +13597,6 @@ fn processQueuedPromptInner(
     }
     const stable_inputs: StableInputs = .{
         .catalog = toolbox_menu orelse if (skill_section) |section| section.text else null,
-        .session_context = session_context,
         .active_root = if (job.context_snapshot.active_root) |root| root.view() else null,
     };
     try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &stable_prefix);
@@ -13664,10 +13668,12 @@ fn processQueuedPromptInner(
             finalization.effort_update = decision.update;
         }
     }
-    // Hook context and PostModelSwitch notes reach the model as one fx-own message after the prompt, saved as
-    // steering at this boundary so the next request starts with it.
-    if (try turnStartContext(arena, prompt_context, null)) |text| {
+    // SessionStart and UserPromptSubmit context reach the model as one
+    // fx-own message after the prompt, saved with the turn so every later
+    // request and resume has it once.
+    if (try turnStartContext(arena, session_start_context, prompt_context)) |text| {
         try within_turn_suffix.append(arena, .{ .role = .user, .content = text, .recovery_prompt = true });
+        session_context_in_turn = session_start_context != null;
     }
     // The prompt reaches the session before anything slow runs for it: a
     // compaction, the first request, or the workspace capture. A cancel, a
@@ -14299,11 +14305,10 @@ fn commitContextCompaction(
     return deps.propagate_history_turn(deps.ctx, .{ .compacted_summary = summary });
 }
 
-// Keep the original menu and hook result when a summary starts a new prefix.
+// Keep the original menu when a summary starts a new prefix.
 const StableInputs = struct {
     active_root: ?context_contract.ActiveRootRule,
     catalog: ?[]const u8,
-    session_context: ?[]const u8,
 };
 
 fn appendStablePromptContext(
@@ -14340,11 +14345,6 @@ fn appendStablePromptContext(
     markCacheBreakpoint(messages.items[start..]);
     if (config.subagent_context.len > 0) {
         try messages.append(alloc, .{ .role = .system, .content = config.subagent_context });
-    }
-    if (inputs.session_context) |text| {
-        // Keep at most two manual breakpoints (src/gateway/vercel_protocol.zig);
-        // Gateway auto and OpenAI implicit caching still cover later blocks (Amazon Nova does not).
-        if (text.len > 0) try messages.append(alloc, .{ .role = .system, .content = text });
     }
 }
 

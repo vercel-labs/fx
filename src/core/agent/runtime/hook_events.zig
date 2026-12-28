@@ -135,8 +135,8 @@ pub const TurnEvents = struct {
     }
 
     /// Runs SessionStart once for a new open session. A resumed session runs
-    /// no SessionStart; a context that has not yet reached a model request is
-    /// kept for the first prompt that does send one.
+    /// no SessionStart. Its context stays pending until a turn that includes
+    /// it is kept in history.
     pub fn sessionStart(self: *TurnEvents, arena: Allocator) error{ OutOfMemory, Cancelled }!?[]const u8 {
         if (!self.active() or !self.main_agent) return null;
         if (self.session_hooks) |state| {
@@ -261,9 +261,14 @@ pub const TurnEvents = struct {
 
     pub fn modelRequest(self: *TurnEvents) void {
         self.request_count += 1;
-        if (self.session_hooks) |state| state.clearPending();
         if (!self.active()) return;
         self.hooks.?.step(self.scope, .{ .model_request = self.request_count });
+    }
+
+    /// The turn that carried the pending SessionStart context ended with that
+    /// context in its saved or kept history.
+    pub fn sessionContextKept(self: *TurnEvents) void {
+        if (self.session_hooks) |state| state.clearPending();
     }
 
     pub fn turnEnd(self: *TurnEvents) void {

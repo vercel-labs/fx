@@ -130,6 +130,8 @@ pub const TurnFinalizationGuard = struct {
     /// The prompt's write at the turn's start failed, and no write of the
     /// turn has landed since, so the next send writes it first.
     prompt_unsaved: bool = false,
+    /// The turn ended with a finished prompt kept in history.
+    turn_kept: bool = false,
     /// The step an error ended had its request closed for a closed window,
     /// whose clean record keeps the turn open for the next launch
     /// (`tests/tla/recovery/Resume.tla` Close).
@@ -549,6 +551,7 @@ pub const TurnFinalizationGuard = struct {
                 return err;
             };
             try self.deps.push_event(self.deps.ctx, .{ .finish_prompt = boxed });
+            self.turn_kept = true;
         }
     }
 };

@@ -1533,4 +1533,35 @@ describe("[dev-experiment:hooks] hooks in ACP and subagents", () => {
     }
   }, HOOK_TIMEOUT);
 
+  test("[A40] a failed first ACP request keeps SessionStart context once for the next request", async () => {
+    world = new HookWorld();
+    const startJson = JSON.stringify({ additional_context: START_CONTEXT });
+    const startScript = world.script("start-fail", `printf '%s' '${startJson}'`);
+    world.writeOwn({ hooks: { SessionStart: [{ id: "start-fail", command: startScript }] } });
+    await world.trust();
+    const gateway = startFakeGateway([
+      Response.json({ error: { type: "invalid_request_error", message: "bad request" } }, { status: 400 }),
+      fakeGatewayFinalText("second reply"),
+    ]);
+    let client: AcpClient | undefined;
+    try {
+      client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+      const sessionId = await openSession(client, world.workspace, "full-access");
+      await runAcpPrompt(client, sessionId, 95, "First prompt fails.");
+      expect(gateway.requests).toHaveLength(1);
+      expectHookRan(world, "start-fail", 1);
+      const second = await runAcpPrompt(client, sessionId, 96, "Second prompt.");
+      expect(second.message.error).toBeUndefined();
+      expect(second.message.result?.stopReason).toBe("end_turn");
+      expect(gateway.requests).toHaveLength(2);
+      const count = (body: string) => body.split(START_CONTEXT).length - 1;
+      expect(count(gateway.requests[0]!.body)).toBe(1);
+      expect(count(gateway.requests[1]!.body)).toBe(1);
+      expectHookRan(world, "start-fail", 1);
+    } finally {
+      await client?.close();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
 });

@@ -37,8 +37,8 @@ pub const AttentionKind = notification_contract.AttentionKind;
 
 /// One open session's hook state across its turns. The surface owns it and
 /// keeps it until the session closes. A resumed session skips SessionStart;
-/// otherwise SessionStart runs once, and its context waits until a model
-/// request really sends it.
+/// otherwise SessionStart runs once, and its context stays pending until a
+/// turn that carries it is kept in history.
 pub const SessionHooksState = struct {
     alloc: Allocator = std.heap.c_allocator,
     resumed: bool = false,

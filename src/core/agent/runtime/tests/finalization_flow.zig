@@ -3779,3 +3779,312 @@ test "child-only joined steering preserves completed replies and marks synthetic
         try std.testing.expectEqual(types.SyntheticEmpty.all, deps.finish_synthetic_empty.?);
     }
 }
+
+fn hookTestScript(fixture: *UserStopFixture, alloc: std.mem.Allocator, name: []const u8, body: []const u8) ![]u8 {
+    const path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, name });
+    defer alloc.free(path);
+    try io_mod.writeFileAtomic(alloc, path, body);
+    return alloc.dupe(u8, path);
+}
+
+fn hookTestHooks(fixture: *UserStopFixture, alloc: std.mem.Allocator, hooks_json: []const u8) !host_hooks.Hooks {
+    const path = try std.Io.Dir.path.join(alloc, &.{ fixture.home, ".fx", "hooks.json" });
+    defer alloc.free(path);
+    try io_mod.writeFileAtomic(alloc, path, hooks_json);
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), path, std.Io.File.Permissions.fromMode(0o600), .{});
+    return try test_support.startTrustedHooks(alloc, fixture.home, fixture.workspace);
+}
+
+fn hookTestLifecycle(
+    alloc: std.mem.Allocator,
+    fixture: *UserStopFixture,
+    hooks: *host_hooks.Hooks,
+    state: *runtime_lifecycle.SessionHooksState,
+) runtime_lifecycle.LifecycleContext {
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, fixture.workspace);
+    lifecycle.hooks = hooks;
+    lifecycle.session_hooks = state;
+    lifecycle.scope.session_id = "hook-session";
+    return lifecycle;
+}
+
+fn hookTestStartScript(fixture: *UserStopFixture, alloc: std.mem.Allocator, marker: []const u8) ![]u8 {
+    const log_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "start.log" });
+    defer alloc.free(log_path);
+    const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\necho start >> '{s}'\nprintf '%s' '{{\"additional_context\":\"{s}\"}}'\n", .{ log_path, marker });
+    defer alloc.free(script);
+    return hookTestScript(fixture, alloc, "start.sh", script);
+}
+
+fn hookTestStartLog(alloc: std.mem.Allocator, fixture: *UserStopFixture) !usize {
+    const log = try readHookOutput(alloc, fixture, "workspace/start.log");
+    defer alloc.free(log);
+    return std.mem.count(u8, log, "start\n");
+}
+
+test "finalization_flow hook SessionStart context is sent once after a denied first prompt" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
+    defer alloc.free(start_path);
+    const deny_path = try hookTestScript(&user_fixture, alloc, "deny.sh",
+        \\#!/bin/sh
+        \\input=$(cat)
+        \\case "$input" in *DENY*) printf '%s' '{"decision":"deny","reason":"blocked"}' ;; esac
+    );
+    defer alloc.free(deny_path);
+    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}],\"UserPromptSubmit\":[{{\"id\":\"deny\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{ start_path, deny_path });
+    defer alloc.free(hooks_json);
+    var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
+    defer hooks.deinit();
+    var state = runtime_lifecycle.SessionHooksState.init(alloc);
+    defer state.deinit();
+    var gateway = FakeGateway.init(alloc, &.{ .{ .content = "allowed reply" }, .{ .content = "second reply" } });
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+
+    var first_job = fixture.job();
+    first_job.prompt = @constCast("DENY first prompt");
+    var first_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer first_deps.deinit();
+    try runFakePromptWithLifecycle(&gateway, &first_deps, fixture.config(), first_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expect(state.pending_context != null);
+    try std.testing.expectEqual(@as(usize, 1), try hookTestStartLog(alloc, &user_fixture));
+
+    var second_job = fixture.job();
+    second_job.prompt = @constCast("allowed second prompt");
+    second_job.history = first_deps.history_turns.items;
+    var second_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer second_deps.deinit();
+    try runFakePromptWithLifecycle(&gateway, &second_deps, fixture.config(), second_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[0], "SESSION_CTX"));
+    try std.testing.expect(state.pending_context == null);
+    try std.testing.expectEqual(@as(usize, 1), try hookTestStartLog(alloc, &user_fixture));
+
+    var third_job = fixture.job();
+    third_job.prompt = @constCast("third prompt");
+    third_job.history = second_deps.history_turns.items;
+    var third_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer third_deps.deinit();
+    try runFakePromptWithLifecycle(&gateway, &third_deps, fixture.config(), third_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[1], "SESSION_CTX"));
+    try std.testing.expectEqual(@as(usize, 1), try hookTestStartLog(alloc, &user_fixture));
+    try test_support.expectPromptExtends(gateway.request_bodies.items[0], gateway.request_bodies.items[1]);
+}
+
+test "finalization_flow hook SessionStart context survives a cancel before the first request" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
+    defer alloc.free(start_path);
+    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
+    defer alloc.free(hooks_json);
+    var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
+    defer hooks.deinit();
+    var state = runtime_lifecycle.SessionHooksState.init(alloc);
+    defer state.deinit();
+
+    var first_gateway = FakeGateway.init(alloc, &.{.{ .content = "after cancel" }});
+    defer first_gateway.deinit();
+    first_gateway.cancel_build_after_requests = 0;
+    var first_fixture = PromptFixture{};
+    var first_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer first_deps.deinit();
+    try runFakePromptWithLifecycle(&first_gateway, &first_deps, first_fixture.config(), first_fixture.job(), hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 0), first_gateway.delivered_requests);
+
+    var second_fixture = PromptFixture{};
+    var second_job = second_fixture.job();
+    second_job.prompt = @constCast("prompt after cancel");
+    second_job.history = first_deps.history_turns.items;
+    var second_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer second_deps.deinit();
+    try runFakePromptWithLifecycle(&first_gateway, &second_deps, second_fixture.config(), second_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 1), first_gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(first_gateway.request_bodies.items[0], "SESSION_CTX"));
+    try std.testing.expect(state.pending_context == null);
+    try std.testing.expectEqual(@as(usize, 1), try hookTestStartLog(alloc, &user_fixture));
+}
+
+test "finalization_flow hook SessionStart context survives an HTTP 400 first request once" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
+    defer alloc.free(start_path);
+    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
+    defer alloc.free(hooks_json);
+    var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
+    defer hooks.deinit();
+    var state = runtime_lifecycle.SessionHooksState.init(alloc);
+    defer state.deinit();
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"bad request\",\"type\":\"invalid_request_error\"}}" },
+        .{ .content = "second reply" },
+    });
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var first_job = fixture.job();
+    first_job.prompt = @constCast("first prompt fails");
+    var first_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer first_deps.deinit();
+    try runFakePromptWithLifecycle(&gateway, &first_deps, fixture.config(), first_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[0], "SESSION_CTX"));
+    try std.testing.expectEqual(@as(usize, 1), first_deps.history_turns.items.len);
+
+    var second_job = fixture.job();
+    second_job.prompt = @constCast("second prompt");
+    second_job.history = first_deps.history_turns.items;
+    var second_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer second_deps.deinit();
+    try runFakePromptWithLifecycle(&gateway, &second_deps, fixture.config(), second_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[1], "SESSION_CTX"));
+    try std.testing.expect(state.pending_context == null);
+    try std.testing.expectEqual(@as(usize, 1), try hookTestStartLog(alloc, &user_fixture));
+}
+
+test "finalization_flow hook SessionStart context survives a prompt given back to the editor" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
+    defer alloc.free(start_path);
+    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
+    defer alloc.free(hooks_json);
+    var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
+    defer hooks.deinit();
+    var state = runtime_lifecycle.SessionHooksState.init(alloc);
+    defer state.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .status = .not_found, .err_body = "{\"error\":{\"message\":\"Model 'alpha-provider/model-alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    deps.continue_on_need_user = config.cancel_flag;
+    var job = fixture.job();
+    job.model = @constCast("alpha-provider/model-alpha");
+    job.prompt = @constCast("my prompt");
+    try runFakePromptWithLifecycle(&gateway, &deps, config, job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expect(test_support.logIndex(&deps, "give_back_prompt:my prompt") != null);
+    try std.testing.expectEqual(@as(usize, 0), deps.history_turns.items.len);
+    try std.testing.expect(state.pending_context != null);
+
+    var next_gateway = FakeGateway.init(alloc, &.{.{ .content = "after give back" }});
+    defer next_gateway.deinit();
+    var next_fixture = PromptFixture{};
+    var next_job = next_fixture.job();
+    next_job.prompt = @constCast("after give back");
+    var next_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer next_deps.deinit();
+    try runFakePromptWithLifecycle(&next_gateway, &next_deps, next_fixture.config(), next_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 1), next_gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(next_gateway.request_bodies.items[0], "SESSION_CTX"));
+    try std.testing.expect(state.pending_context == null);
+    try std.testing.expectEqual(@as(usize, 1), try hookTestStartLog(alloc, &user_fixture));
+}
+
+test "finalization_flow hook SessionStart context survives a turn stopped by a bad hook file" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
+    defer alloc.free(start_path);
+    const deny_path = try hookTestScript(&user_fixture, alloc, "deny.sh",
+        \\#!/bin/sh
+        \\input=$(cat)
+        \\case "$input" in *DENY*) printf '%s' '{"decision":"deny","reason":"blocked"}' ;; esac
+    );
+    defer alloc.free(deny_path);
+    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}],\"UserPromptSubmit\":[{{\"id\":\"deny\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{ start_path, deny_path });
+    defer alloc.free(hooks_json);
+    var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
+    defer hooks.deinit();
+    var state = runtime_lifecycle.SessionHooksState.init(alloc);
+    defer state.deinit();
+    var fixture = PromptFixture{};
+    var denied_job = fixture.job();
+    denied_job.prompt = @constCast("DENY first prompt");
+    var denied_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer denied_deps.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "after bad hook file" }});
+    defer gateway.deinit();
+    try runFakePromptWithLifecycle(&gateway, &denied_deps, fixture.config(), denied_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expect(state.pending_context != null);
+
+    const hooks_path = try std.Io.Dir.path.join(alloc, &.{ user_fixture.home, ".fx", "hooks.json" });
+    defer alloc.free(hooks_path);
+    try io_mod.writeFileAtomic(alloc, hooks_path, "{not json");
+    var blocked_job = fixture.job();
+    blocked_job.prompt = @constCast("blocked prompt");
+    blocked_job.history = denied_deps.history_turns.items;
+    var blocked_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer blocked_deps.deinit();
+    try runFakePromptWithLifecycle(&gateway, &blocked_deps, fixture.config(), blocked_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expect(state.pending_context != null);
+
+    try io_mod.writeFileAtomic(alloc, hooks_path, hooks_json);
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
+    var fixed_job = fixture.job();
+    fixed_job.prompt = @constCast("fixed prompt");
+    fixed_job.history = blocked_deps.history_turns.items;
+    var fixed_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer fixed_deps.deinit();
+    try runFakePromptWithLifecycle(&gateway, &fixed_deps, fixture.config(), fixed_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[0], "SESSION_CTX"));
+    try std.testing.expect(state.pending_context == null);
+    try std.testing.expectEqual(@as(usize, 1), try hookTestStartLog(alloc, &user_fixture));
+}
+
+test "finalization_flow hook SessionStart context after a compaction summary reaches the next request once" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
+    defer alloc.free(start_path);
+    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
+    defer alloc.free(hooks_json);
+    var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
+    defer hooks.deinit();
+    var state = runtime_lifecycle.SessionHooksState.init(alloc);
+    defer state.deinit();
+    var gateway = FakeGateway.init(alloc, &.{ .{ .content = "first reply" }, .{ .content = "after summary" } });
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    const first_job = fixture.job();
+    var first_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer first_deps.deinit();
+    try runFakePromptWithLifecycle(&gateway, &first_deps, fixture.config(), first_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[0], "SESSION_CTX"));
+    try std.testing.expect(state.pending_context == null);
+
+    var history = [_]types.HistoryTurn{.{ .compacted_summary = .{
+        .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"SESSION_CTX\"}"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+        .kept_turns = 0,
+    } }};
+    var next_job = fixture.job();
+    next_job.prompt = @constCast("after compaction");
+    next_job.history = history[0..];
+    var next_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer next_deps.deinit();
+    try runFakePromptWithLifecycle(&gateway, &next_deps, fixture.config(), next_job, hookTestLifecycle(alloc, &user_fixture, &hooks, &state));
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[1], "SESSION_CTX"));
+    try std.testing.expect(state.pending_context == null);
+    try std.testing.expectEqual(@as(usize, 1), try hookTestStartLog(alloc, &user_fixture));
+}

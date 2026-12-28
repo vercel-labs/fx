@@ -1025,7 +1025,7 @@ test "a SessionStart hook runs again after steering and adds its context" {
     try std.testing.expectEqual(@as(?anyerror, null), steer.failure);
     try std.testing.expect(steer.admitted);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
-    try test_support.expectBodyContainsInOrder(&gateway, 0, &.{ "SESSION_AFTER_STEER", "user prompt", "user_steering", "STEER_DURING_SESSION_START" });
+    try test_support.expectBodyContainsInOrder(&gateway, 0, &.{ "user prompt", "SESSION_AFTER_STEER", "user_steering", "STEER_DURING_SESSION_START" });
     try turn.expectOneCompletedTurn("First answer", 0);
     const log = try turn.hook.output(alloc, "workspace/session-start-steer.log");
     defer alloc.free(log);
