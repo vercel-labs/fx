@@ -163,6 +163,8 @@ export function startModernMcpHttpFixture(
   let resourceReadCalls = 0;
   let failedResourceLists = 0;
   let currentToolName = "echo";
+  let customTools: Record<string, unknown>[] | null = null;
+  const queuedInvalidations: Record<string, unknown>[][] = [];
   let resourceAvailable = true;
   let promptAvailable = true;
   let subscriptionController: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -574,6 +576,15 @@ export function startModernMcpHttpFixture(
           { headers: { "content-type": "application/json" } },
         );
       }
+      if (message.method === "tools/call" && queuedInvalidations.length > 0) {
+        customTools = queuedInvalidations.shift()!;
+        const note = { jsonrpc: "2.0", method: "notifications/tools/list_changed", params: {} };
+        const payload = new TextEncoder().encode(`data: ${JSON.stringify(note)}\n\ndata: ${JSON.stringify(response)}\n\n`);
+        return new Response(
+          new ReadableStream({ start(c) { c.enqueue(payload); c.close(); } }),
+          { headers: { "content-type": "text/event-stream; charset=utf-8" } },
+        );
+      }
       if (message.method !== "tools/call" || mode === "json" || mode === "mrtr_form") {
         return Response.json(response);
       }
@@ -715,7 +726,7 @@ export function startModernMcpHttpFixture(
         id: message.id,
         result: {
           resultType: "complete",
-          tools: [{
+          tools: customTools ?? [{
             name: secondPage ? "second" : currentToolName,
             description: "Echo text through the modern HTTP fixture",
             inputSchema: {
@@ -974,6 +985,12 @@ export function startModernMcpHttpFixture(
     },
     get currentToolName() {
       return currentToolName;
+    },
+    setTools(tools: Record<string, unknown>[]) {
+      customTools = tools;
+    },
+    queueInvalidation(nextTools: Record<string, unknown>[]) {
+      queuedInvalidations.push(nextTools);
     },
     async waitForSubscription() {
       const deadline = Date.now() + 3_000;

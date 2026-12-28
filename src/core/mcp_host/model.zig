@@ -7,6 +7,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 const runtime_mod = @import("runtime.zig");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -58,15 +59,18 @@ pub const Catalog = struct {
     /// The last number `serial` gave out; guarded by `mutex`.
     serials: u64 = 0,
 
+    const ToolMeta = struct { digest: [32]u8, generation: u64 };
     const List = struct {
         /// Which list this is, from `serial`: a list loaded for one a reload
         /// replaced meanwhile is dropped.
         token: u64,
         arena: ?std.heap.ArenaAllocator = null,
         tools: []McpTool = &.{},
-        digest: ?[32]u8 = null,
-        /// A new `serial` when the list changes, so no two lists, even of a
-        /// server removed and added back, share one; bindings carry it.
+        /// Parallel to `tools` whenever `state == .loaded`; owned by `arena`.
+        tool_meta: []const ToolMeta = &.{},
+        /// Indices `0..tools.len` stably sorted by `tools[i].prefixed_name`; owned by `arena`.
+        sorted: []const usize = &.{},
+        /// A new `serial` on each entry into `.loaded`; carried as `Binding.connection_generation`.
         generation: u64 = 0,
         /// The server's `toolsEpoch` when this list was asked for.
         epoch: u64 = 0,
@@ -75,7 +79,7 @@ pub const Catalog = struct {
         failure: ?[]u8 = null,
     };
 
-    const Found = struct { server: usize, tool: *const McpTool };
+    const Found = struct { server: usize, tool_index: usize, tool: *const McpTool };
 
     /// `runtime` must outlive the catalog. `builtins` are fx's own tools, so an
     /// MCP tool's name never takes one of theirs.
@@ -302,9 +306,7 @@ pub const Catalog = struct {
                 try arena.dupe(u8, found.tool.input_schema_json),
             };
         };
-        debug_trace.logf("mcp", "event=mcp_tool_binding outcome=accepted connection_generation={d} catalog_generation={d} tool={s} server={s}", .{
-            expected_binding.connection_generation, expected_binding.catalog_generation, name, server,
-        });
+        debug_trace.logf("mcp", "event=mcp_tool_binding outcome=accepted connection_generation={d} catalog_generation={d} tool={s} server={s}", .{ expected_binding.connection_generation, expected_binding.catalog_generation, name, server });
         // A value the model wrote as text goes out as the type the tool's
         // schema names, so a server that checks types takes the call.
         const sent_arguments = if (try tools_feature.repairArgumentTypes(arena, input_schema, arguments_json)) |repaired| sent: {
@@ -385,10 +387,10 @@ pub const Catalog = struct {
         for (c.servers, c.lists, 0..) |s, l, i| {
             if (!c.searched(request, access, s) or l.state != .loaded) continue;
             const instructions = if (l.tools.len > 0) try c.runtime.instructions(scratch.allocator(), s.name) else null;
-            for (l.tools) |*tool| {
+            for (l.tools, 0..) |*tool, tool_index| {
                 if (!c.allowsLocked(access, i, tool.prefixed_name)) continue;
                 if (!try tool_search.searchable(scratch.allocator(), permission_rules, s.name, tool)) continue;
-                try candidates.append(scratch.allocator(), .{ .server_name = s.name, .instructions = instructions, .tool = tool, .binding = c.bindingLocked(i, tool.*) });
+                try candidates.append(scratch.allocator(), .{ .server_name = s.name, .instructions = instructions, .tool = tool, .binding = c.bindingLocked(i, tool_index) });
             }
         }
         // An open search that matches nothing says which servers it couldn't
@@ -447,7 +449,7 @@ pub const Catalog = struct {
         const instructions = try c.runtime.instructions(alloc, c.servers[found.server].name);
         defer if (instructions) |text| alloc.free(text);
         var projection = try selected_schema.project(alloc, found.tool.*, instructions, limits);
-        if (projection == .selected) projection.selected.mcp_binding = c.bindingLocked(found.server, found.tool.*);
+        if (projection == .selected) projection.selected.mcp_binding = c.bindingLocked(found.server, found.tool_index);
         return projection;
     }
 
@@ -475,10 +477,10 @@ pub const Catalog = struct {
             if (!s.always_loaded or l.state != .loaded) continue;
             const instructions = try c.runtime.instructions(alloc, s.name);
             defer if (instructions) |text| alloc.free(text);
-            for (l.tools) |*tool| {
+            for (l.tools, 0..) |*tool, tool_index| {
                 if (try tool_search.rulesHide(alloc, permission_rules, s.name, tool)) continue;
                 if (!c.allowsLocked(access, i, tool.prefixed_name)) continue;
-                try loaded.add(alloc, tool.*, instructions, c.bindingLocked(i, tool.*), limits);
+                try loaded.add(alloc, tool.*, instructions, c.bindingLocked(i, tool_index), limits);
             }
         }
         return loaded.finish(alloc);
@@ -500,7 +502,7 @@ pub const Catalog = struct {
         const found = c.findLocked(name) orelse return .unavailable;
         if (!c.allowsLocked(access, found.server, name)) return .unavailable;
         if (try tool_search.rulesHide(alloc, permission_rules, c.servers[found.server].name, found.tool)) return .unavailable;
-        const current = c.bindingLocked(found.server, found.tool.*);
+        const current = c.bindingLocked(found.server, found.tool_index);
         if (std.meta.eql(known_binding, current)) return .current;
         const instructions = try c.runtime.instructions(alloc, c.servers[found.server].name);
         defer if (instructions) |text| alloc.free(text);
@@ -1006,21 +1008,16 @@ pub const Catalog = struct {
     fn findLocked(c: *const Catalog, name: []const u8) ?Found {
         for (c.lists, 0..) |l, i| {
             if (l.state != .loaded) continue;
-            for (l.tools) |*tool| if (std.mem.eql(u8, tool.prefixed_name, name)) return .{ .server = i, .tool = tool };
+            for (l.tools, 0..) |*tool, tool_index| if (std.mem.eql(u8, tool.prefixed_name, name)) return .{ .server = i, .tool_index = tool_index, .tool = tool };
         }
         return null;
     }
 
     const BindingPhase = enum { pre_refresh, post_refresh };
     const BindingMismatch = struct { server: []const u8, actual: Binding };
-
     fn logBindingRejected(phase: BindingPhase, name: []const u8, expected: Binding, mismatch: BindingMismatch) void {
         const digest_match = std.mem.eql(u8, &expected.definition_digest, &mismatch.actual.definition_digest);
-        debug_trace.logf(
-            "mcp",
-            "event=mcp_tool_binding outcome=rejected phase={t} reason=binding_mismatch digest_match={} expected_connection_generation={d} connection_generation={d} expected_catalog_generation={d} catalog_generation={d} tool={s} server={s}",
-            .{ phase, digest_match, expected.connection_generation, mismatch.actual.connection_generation, expected.catalog_generation, mismatch.actual.catalog_generation, name, mismatch.server },
-        );
+        debug_trace.logf("mcp", "event=mcp_tool_binding outcome=rejected phase={t} reason=binding_mismatch digest_match={} expected_connection_generation={d} connection_generation={d} expected_catalog_generation={d} catalog_generation={d} tool={s} server={s}", .{ phase, digest_match, expected.connection_generation, mismatch.actual.connection_generation, expected.catalog_generation, mismatch.actual.catalog_generation, name, mismatch.server });
     }
 
     noinline fn findBoundLocked(
@@ -1032,7 +1029,7 @@ pub const Catalog = struct {
     ) error{ McpAccessDenied, McpAdvertisedToolChanged }!?Found {
         const found = c.findLocked(name) orelse return null;
         if (!c.allowsLocked(access, found.server, name)) return error.McpAccessDenied;
-        const actual = c.bindingLocked(found.server, found.tool.*);
+        const actual = c.bindingLocked(found.server, found.tool_index);
         if (!std.meta.eql(expected_binding, actual)) {
             if (mismatch) |out| out.* = .{ .server = c.servers[found.server].name, .actual = actual };
             return error.McpAdvertisedToolChanged;
@@ -1040,15 +1037,19 @@ pub const Catalog = struct {
         return found;
     }
 
-    fn bindingLocked(c: *const Catalog, server: usize, tool: McpTool) Binding {
-        const generation = c.lists[server].generation;
+    fn bindingLocked(c: *const Catalog, server: usize, tool_index: usize) Binding {
+        const meta = c.lists[server].tool_meta[tool_index];
         return .{
             .runtime_generation = c.currentGeneration(),
-            .connection_generation = generation,
-            .catalog_generation = generation,
+            .connection_generation = c.lists[server].generation,
+            .catalog_generation = meta.generation,
             .auth_generation = 0,
-            .definition_digest = catalog_state.definitionDigest(tool, null),
+            .definition_digest = meta.digest,
         };
+    }
+
+    fn toolIndexLess(tools: []McpTool, a: usize, b: usize) bool {
+        return std.mem.lessThan(u8, tools[a].prefixed_name, tools[b].prefixed_name);
     }
 
     /// Replaces server `server_name`'s catalog copy with `result`, unless a
@@ -1060,30 +1061,53 @@ pub const Catalog = struct {
                 var arena: std.heap.ArenaAllocator = .init(c.gpa);
                 errdefer arena.deinit();
                 const tools = try c.build(arena.allocator(), server_name, listed);
-                const digest = catalog_state.digestTools(tools);
+                const meta = try arena.allocator().alloc(ToolMeta, tools.len);
+                const sorted = try arena.allocator().alloc(usize, tools.len);
+                for (tools, meta) |tool, *m| m.* = .{ .digest = catalog_state.definitionDigest(tool, null), .generation = 0 };
+                for (sorted, 0..) |*idx, k| idx.* = k;
+                sort_utils.sort(usize, sorted, tools, toolIndexLess);
+                var stale_arena: ?std.heap.ArenaAllocator = null;
+                defer if (stale_arena) |*old| old.deinit();
                 const loaded = blk: {
                     c.mutex.lockUncancelable(c.io);
                     defer c.mutex.unlock(c.io);
                     const l = c.listLocked(server_name, token) orelse {
-                        arena.deinit();
+                        stale_arena = arena;
                         return;
                     };
-                    const was_loaded = l.state == .loaded and l.digest != null;
-                    const same_digest = l.digest != null and std.mem.eql(u8, &l.digest.?, &digest);
-                    if (!same_digest) l.generation = c.serial();
-                    const mode: LoadMode = if (!was_loaded) .fresh else if (same_digest) .unchanged else .updated;
-                    const carried: usize = if (mode == .unchanged) tools.len else 0;
-                    if (l.arena) |*old| old.deinit();
+                    const fresh = l.state != .loaded or l.tool_meta.len != l.tools.len or l.sorted.len != l.tools.len;
+                    var carried: usize = 0;
+                    if (fresh) {
+                        l.generation = c.serial();
+                        for (meta) |*m| m.generation = c.serial();
+                    } else {
+                        var oi: usize = 0;
+                        var prev_name: ?[]const u8 = null;
+                        for (sorted) |ni| {
+                            const name = tools[ni].prefixed_name;
+                            if (prev_name == null or !std.mem.eql(u8, prev_name.?, name)) {
+                                prev_name = name;
+                                while (oi < l.sorted.len and std.mem.lessThan(u8, l.tools[l.sorted[oi]].prefixed_name, name)) : (oi += 1) {}
+                                if (oi < l.sorted.len and std.mem.eql(u8, l.tools[l.sorted[oi]].prefixed_name, name) and std.mem.eql(u8, &l.tool_meta[l.sorted[oi]].digest, &meta[ni].digest)) {
+                                    meta[ni].generation = l.tool_meta[l.sorted[oi]].generation;
+                                    carried += 1;
+                                    continue;
+                                }
+                            }
+                            meta[ni].generation = c.serial();
+                        }
+                    }
+                    const mode: LoadMode = if (fresh) .fresh else if (l.tools.len == tools.len and carried == tools.len) .unchanged else .updated;
+                    stale_arena = l.arena;
                     l.arena = arena;
                     l.tools = tools;
-                    l.digest = digest;
+                    l.tool_meta = meta;
+                    l.sorted = sorted;
                     l.epoch = epoch;
                     c.setStateLocked(l, .loaded, null);
                     break :blk .{ .mode = mode, .carried = carried, .conn_gen = l.generation };
                 };
-                debug_trace.logf("mcp", "event=mcp_catalog_loaded mode={t} tools={d} carried={d} connection_generation={d} server={s}", .{
-                    loaded.mode, tools.len, loaded.carried, loaded.conn_gen, server_name,
-                });
+                debug_trace.logf("mcp", "event=mcp_catalog_loaded mode={t} tools={d} carried={d} connection_generation={d} server={s}", .{ loaded.mode, tools.len, loaded.carried, loaded.conn_gen, server_name });
             },
             .needs_login => {
                 c.mutex.lockUncancelable(c.io);
@@ -1156,8 +1180,6 @@ pub const Catalog = struct {
     fn setStateLocked(c: *Catalog, l: *List, state: @FieldType(List, "state"), failure: ?[]const u8) void {
         if (l.failure) |old| c.gpa.free(old);
         l.failure = if (failure) |why| c.gpa.dupe(u8, why) catch null else null;
-        // Clear the digest off `.loaded` so recovery to an identical tool list mints a fresh generation.
-        if (state != .loaded) l.digest = null;
         l.state = state;
     }
 
@@ -3510,7 +3532,7 @@ test "Catalog.callTool requires a matching loaded binding before ensureCurrent a
         .expected_runtime_generation = c.currentGeneration() +% 1,
     }));
 
-    // Transitioning to failed refuses execution without refreshing, and clears the digest so recovery mints a new generation.
+    // Transitioning to failed refuses execution without refreshing, and leaves `.loaded` so recovery mints a new generation.
     {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
@@ -3658,4 +3680,137 @@ test "McpToolBinding rejects every single-bit flip and Catalog.callTool pins fix
         try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = flipped }));
     }
     try testing.expect((try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding })) != null);
+}
+
+const GenHarness = struct {
+    f: Fixture,
+    r: Runtime,
+    c: Catalog,
+    arena: std.heap.ArenaAllocator,
+    fn init(h: *GenHarness) !void {
+        h.arena = .init(testing.allocator);
+        errdefer h.arena.deinit();
+        try h.f.init();
+        errdefer h.f.deinit();
+        debug_trace.resetForTest();
+        errdefer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(testing.allocator, try std.Io.Dir.path.join(h.arena.allocator(), &.{ h.f.home, "trace.log" }), "mcp");
+        try h.r.start(testing.allocator, testing.io, &.{.{ .name = "fake", .command = h.f.server }}, &h.f.inherited, h.f.options());
+        errdefer h.r.deinit();
+        try h.c.init(testing.allocator, testing.io, &h.r, .{});
+    }
+    fn deinit(h: *GenHarness) void {
+        h.c.deinit();
+        h.r.deinit();
+        debug_trace.resetForTest();
+        h.f.deinit();
+        h.arena.deinit();
+    }
+    fn put(h: *GenHarness, tok: u64, specs: []const [2][]const u8, pick: usize) !Binding {
+        var bufs: [6][96]u8, var items: [6]runtime_mod.Tool = .{ undefined, undefined };
+        for (specs, 0..) |s, i| items[i] = .{ .name = s[0], .raw = fmt_rt.bufPrint(&bufs[i], "{{\"name\":\"{s}\",\"description\":\"{s}\",\"inputSchema\":{{\"type\":\"object\"}}}}", .{ s[0], s[1] }) catch unreachable };
+        try h.c.applyToolsResult("fake", tok, 0, .{ .tools = items[0..specs.len] });
+        return if (pick < h.c.lists[0].tools.len) h.c.bindingLocked(0, pick) else std.mem.zeroes(Binding);
+    }
+    fn u64At(s: []const u8, k: []const u8) !u64 {
+        const i = (std.mem.find(u8, s, k) orelse return error.TestExpectedEqual) + k.len;
+        return std.fmt.parseInt(u64, s[i .. i + (std.mem.findScalar(u8, s[i..], ' ') orelse s.len - i)], 10);
+    }
+};
+
+test "per-tool catalog_generation: unit carry, ABA, duplicates, recovery, and trace" {
+    var h: GenHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    const a, const tok = .{ h.arena.allocator(), h.c.lists[0].token };
+    const e1 = try h.put(tok, &.{ .{ "echo", "v1" }, .{ "sib", "v1" } }, 0);
+    const s1 = h.c.bindingLocked(0, 1).catalog_generation;
+    try testing.expect(e1.catalog_generation != 0 and s1 != 0 and e1.catalog_generation != e1.connection_generation and e1.catalog_generation != s1);
+    for ([_][]const [2][]const u8{ &.{ .{ "echo", "v1" }, .{ "sib", "v1" }, .{ "extra", "v1" } }, &.{ .{ "echo", "v1" }, .{ "sib", "v2" } }, &.{.{ "echo", "v1" }}, &.{ .{ "echo", "v1" }, .{ "sib", "v2" } } }) |sp| try testing.expectEqual(e1, try h.put(tok, sp, 0));
+    const s2 = h.c.bindingLocked(0, 1);
+    try testing.expect(std.meta.eql(e1, try h.put(tok, &.{ .{ "sib", "v2" }, .{ "echo", "v1" } }, 1)) and std.mem.eql(u8, h.c.lists[0].tools[0].original_name, "sib") and std.mem.eql(u8, h.c.lists[0].tools[1].original_name, "echo") and (try h.c.snapshotToolDefinition(a, "mcp_fake_echo", e1, .{}, .{}, .unrestricted)) == .current);
+    const e2 = try h.put(tok, &.{ .{ "sib", "v2" }, .{ "echo", "v2" } }, 1);
+    try testing.expect(std.meta.eql(s2, h.c.bindingLocked(0, 0)) and e2.connection_generation == e1.connection_generation and e2.catalog_generation != e1.catalog_generation and (try h.c.snapshotToolDefinition(a, "mcp_fake_echo", e1, .{}, .{}, .unrestricted)) == .updated);
+    try testing.expectError(error.McpAdvertisedToolChanged, h.c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = e1 }));
+    _ = try h.put(tok, &.{.{ "sib", "v2" }}, 1);
+    const ea = (try h.put(tok, &.{ .{ "sib", "v2" }, .{ "echo", "v2" } }, 1)).catalog_generation;
+    try testing.expect(std.meta.eql(s2, h.c.bindingLocked(0, 0)) and ea != e2.catalog_generation);
+    try testing.expectError(error.McpAdvertisedToolChanged, h.c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = e2 }));
+    _ = try h.put(tok, &.{ .{ "sib", "v2" }, .{ "echo", "v3" } }, 2);
+    const er = (try h.put(tok, &.{ .{ "sib", "v2" }, .{ "echo", "v2" } }, 1)).catalog_generation;
+    const ed0, const d0 = .{ (try h.put(tok, &.{.{ "echo", "v2" }}, 0)).catalog_generation, (try h.put(tok, &.{ .{ "echo", "v3" }, .{ "echo", "v2" } }, 0)).catalog_generation };
+    const d1, const d2 = .{ h.c.bindingLocked(0, 1).catalog_generation, (try h.put(tok, &.{.{ "echo", "v2" }}, 0)).catalog_generation };
+    try h.c.applyToolsResult("fake", tok, 0, .needs_login);
+    const enl = try h.put(tok, &.{.{ "echo", "v2" }}, 0);
+    h.c.lists[0].state = .failed;
+    const efl = try h.put(tok, &.{.{ "echo", "v2" }}, 0);
+    const n0 = (try h.f.tmp.dir.readFileAlloc(testing.io, "trace.log", a, .limited(65536))).len;
+    _ = try h.put(tok + 99, &.{.{ "echo", "v9" }}, 1);
+    const estale, const n1 = .{ h.c.bindingLocked(0, 0), (try h.f.tmp.dir.readFileAlloc(testing.io, "trace.log", a, .limited(65536))).len };
+    _ = try h.put(tok, &.{}, 0);
+    const eem = try h.put(tok, &.{.{ "echo", "v2" }}, 0);
+    try testing.expect(er != ea and er != e2.catalog_generation and d0 != ed0 and d1 != ed0 and d0 != d1 and d2 != ed0 and d2 != d0 and d2 != d1 and enl.connection_generation != e1.connection_generation and enl.catalog_generation != d2 and efl.connection_generation != enl.connection_generation and efl.catalog_generation != enl.catalog_generation and std.meta.eql(efl, estale) and n1 == n0 and eem.connection_generation == efl.connection_generation and eem.catalog_generation != efl.catalog_generation);
+    for ([_][]const u8{ "event=mcp_catalog_loaded mode=fresh tools=2 carried=0", try std.fmt.allocPrint(a, "event=mcp_catalog_loaded mode=updated tools=2 carried=1 connection_generation={d}", .{e1.connection_generation}), try std.fmt.allocPrint(a, "event=mcp_catalog_loaded mode=unchanged tools=2 carried=2 connection_generation={d}", .{e1.connection_generation}), "event=mcp_tool_binding outcome=rejected phase=pre_refresh reason=binding_mismatch digest_match=false", "event=mcp_tool_binding outcome=rejected phase=pre_refresh reason=binding_mismatch digest_match=true" }) |needle| try testing.expect(std.mem.find(u8, try h.f.tmp.dir.readFileAlloc(testing.io, "trace.log", a, .limited(65536)), needle) != null);
+}
+
+test "per-tool catalog_generation: fixed-seed state and trace invariants" {
+    var h: GenHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    const a, const tok, const names = .{ h.arena.allocator(), h.c.lists[0].token, [_][]const u8{ "t0", "t1", "t2", "t3", "t4" } };
+    var prng, var cur: [6]struct { id: u8, ver: u8 }, var act: [5]?struct { ver: u8, gen: u64 } = .{ std.Random.DefaultPrng.init(0x5eedb101), undefined, @splat(null) };
+    const r = prng.random();
+    var n: usize, var exp_l: usize, var ld: bool, var cg: u64, var pmax: u64, var nv: u8 = .{ 0, 0, false, 0, 0, 1 };
+    for (0..128) |_| {
+        const op = r.uintLessThan(u8, 8);
+        if (op == 1) {
+            const id = r.uintLessThan(u8, 5);
+            nv += 1;
+            if (for (cur[0..n]) |*e| {
+                if (e.id == id) break e;
+            } else null) |e| e.ver = nv else if (n < 5) {
+                cur[n], n = .{ .{ .id = id, .ver = nv }, n + 1 };
+            }
+        } else if (op == 2 and n > 0) {
+            cur[r.uintLessThan(usize, n)], n = .{ cur[n - 1], n - 1 };
+        } else if (op == 3) r.shuffle(@TypeOf(cur[0]), cur[0..n]) else if (op == 4) n = 0 else if (op == 5 or op == 6) {
+            if (op == 6) try h.c.applyToolsResult("fake", tok, 0, .needs_login) else if (r.boolean()) h.c.lists[0].state = .failed else try h.c.applyToolsResult("fake", tok, 0, .{ .failed = "x" });
+            ld, act = .{ false, @splat(null) };
+            continue;
+        } else if (op == 7 and r.boolean()) {
+            _ = try h.put(tok + 77, &.{.{ "t0", "s" }}, 1);
+            continue;
+        } else if (op == 7 and n > 0 and n < 6) {
+            cur[n], n = .{ .{ .id = cur[r.uintLessThan(usize, n)].id, .ver = if (r.boolean()) cur[0].ver else nv }, n + 1 };
+        }
+        var vb: [6][6]u8, var sp: [6][2][]const u8 = .{ undefined, undefined };
+        for (cur[0..n], 0..) |e, i| sp[i] = .{ names[e.id], fmt_rt.bufPrint(&vb[i], "v{d}", .{e.ver}) catch unreachable };
+        _ = try h.put(tok, sp[0..n], n);
+        exp_l += 1;
+        const nc = h.c.lists[0].generation;
+        try testing.expect(h.c.lists[0].tools.len == n and if (!ld) (nc != 0 and nc != cg and nc > pmax) else nc == cg);
+        var seen: [5]bool, var na: @TypeOf(act), var fg: [6]u64, var fn_n: usize, var smax: u64 = .{ @splat(false), @splat(null), undefined, 0, nc };
+        for (cur[0..n], 0..) |e, i| {
+            const b = h.c.bindingLocked(0, i);
+            try testing.expectEqual(nc, b.connection_generation);
+            if (!seen[e.id] and ld and act[e.id] != null and act[e.id].?.ver == e.ver) try testing.expectEqual(act[e.id].?.gen, b.catalog_generation) else {
+                try testing.expect(b.catalog_generation != 0 and b.catalog_generation != nc and b.catalog_generation > pmax and std.mem.findScalar(u64, fg[0..fn_n], b.catalog_generation) == null);
+                fg[fn_n], fn_n, smax = .{ b.catalog_generation, fn_n + 1, @max(smax, b.catalog_generation) };
+            }
+            if (!seen[e.id]) seen[e.id], na[e.id] = .{ true, .{ .ver = e.ver, .gen = b.catalog_generation } };
+        }
+        act, cg, pmax, ld = .{ na, nc, @max(pmax, smax), true };
+    }
+    const reloaded = !ld or n == 0;
+    if (reloaded) _ = try h.put(tok, &.{.{ "t0", "v250" }}, 1);
+    var fl = h.c.bindingLocked(0, 0);
+    std.mem.asBytes(&fl)[r.uintLessThan(usize, @sizeOf(Binding))] ^= @as(u8, 1) << r.int(u3);
+    try testing.expectError(error.McpAdvertisedToolChanged, h.c.callTool(a, try std.fmt.allocPrint(a, "mcp_fake_{s}", .{names[if (reloaded) 0 else cur[0].id]}), "{}", 4096, .{ .expected_binding = fl }));
+    var loads: usize, var lcg: u64, var it = .{ 0, 0, std.mem.splitScalar(u8, try h.f.tmp.dir.readFileAlloc(testing.io, "trace.log", a, .limited(65536)), '\n') };
+    while (it.next()) |ln| if (std.mem.find(u8, ln, "event=mcp_catalog_loaded ") != null) {
+        const tcg = try GenHarness.u64At(ln, "connection_generation=");
+        try testing.expect((try GenHarness.u64At(ln, "carried=")) <= (try GenHarness.u64At(ln, "tools=")) and (std.mem.find(u8, ln, "mode=fresh ") != null) == (tcg != lcg));
+        loads, lcg = .{ loads + 1, tcg };
+    };
+    try testing.expectEqual(exp_l + @intFromBool(reloaded), loads);
 }

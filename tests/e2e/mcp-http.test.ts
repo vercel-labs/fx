@@ -26,6 +26,7 @@ import {
 } from "./fixtures/mcp-modern-http";
 import {
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   startFakeGateway,
   TmuxSession,
@@ -1574,4 +1575,118 @@ describe("modern MCP Streamable HTTP", () => {
     40_000,
   );
 
+  const SIBLING = "mcp_fixture_sibling";
+  const toolSpec = (name: string, description: string) => ({ name, description, inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
+  const runTool = (id: string, run: string, text: string) => fakeGatewayToolCall(id, "toolbox", { run, arguments: { text } });
+  const toolBatch = (calls: Array<[string, string, string]>) => fakeGatewaySse([...calls.map(([toolCallId, run, text]) => ({ type: "tool-call", toolCallId, toolName: "toolbox", input: { run, arguments: { text } } })), { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]);
+  const changedMsg = (name: string) => `${name}'s definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: "${name}" and those arguments.`;
+  const traceField = (line: string, key: string) => line.match(new RegExp(`(?:^| )${key}=([^\\s]+)`))?.[1];
+  const traceEvents = (root: ReturnType<typeof createRoot>, name: string) => readFileSync(root.traceLogPath, "utf8").split("\n").filter((l) => l.includes(`event=${name} `));
+  async function runGenAsk(label: string, steps: Array<Response | (() => Response)>, check: (root: ReturnType<typeof createRoot>, last: string) => void) {
+    const root = createRoot(label, fixture!);
+    gateway = startFakeGateway(steps, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const res = await runFx(["ask", "--json", "--auto", "--no-save", "Run fixture checks."], { cwd: root.workspace, env: fixtureEnv(root, gateway), timeoutMs: 30_000 });
+    preserveHttpFailure(label, root, res, fixture!, gateway);
+    expect(res.code).toBe(0);
+    try { check(root, gateway.requests.at(-1)!.body); } catch (err) {
+      cleanupRoot = null;
+      throw new Error(`${err instanceof Error ? err.message : err} (trace: ${root.traceLogPath})`);
+    }
+  }
+
+  test("per-tool catalog_generation preserves unchanged tool and rejects edited or re-added tool", async () => {
+    fixture = startModernMcpHttpFixture("json");
+    const [echo1, echo2, sib1, sib2, extra1] = [toolSpec("echo", "e1"), toolSpec("echo", "e2"), toolSpec("sibling", "s1"), toolSpec("sibling", "s2"), toolSpec("extra", "x1")];
+    fixture.setTools([echo1, sib1]);
+    await runGenAsk("per-tool-gen", [
+      fakeGatewayToolCall("open", "toolbox", { open: TOOL_NAME }),
+      () => { fixture!.queueInvalidation([echo1, sib2, extra1]); return runTool("c_base", TOOL_NAME, "base"); },
+      () => { fixture!.queueInvalidation([sib2, echo1]); return runTool("c_sib", TOOL_NAME, "after_edit"); },
+      () => { fixture!.queueInvalidation([echo1, sib2]); return runTool("c_rm", TOOL_NAME, "after_rm"); },
+      () => { fixture!.queueInvalidation([echo2, sib2]); return runTool("c_re", TOOL_NAME, "after_reorder"); },
+      runTool("c_edit", TOOL_NAME, "after_echo_edit"),
+      () => { fixture!.queueInvalidation([sib2]); fixture!.queueInvalidation([sib2, echo2]); return toolBatch([["c_s1", SIBLING, "s1"], ["c_s2", SIBLING, "s2"], ["c_aba", TOOL_NAME, "after_aba"]]); },
+      fakeGatewayFinalText("done."),
+    ], (root, last) => {
+      for (const [id, arg] of [["c_base", "base"], ["c_sib", "after_edit"], ["c_rm", "after_rm"], ["c_re", "after_reorder"], ["c_s1", "s1"], ["c_s2", "s2"]] as const) {
+        expect(toolResultText(last, id)).toContain(`${MODERN_HTTP_TOOL_RESULT}:${arg}`);
+      }
+      expect(toolResultText(last, "c_edit", "error-text")).toBe(changedMsg(TOOL_NAME));
+      expect(toolResultText(last, "c_aba", "error-text")).toBe(changedMsg(TOOL_NAME));
+      expect(fixture!.toolsListCalls).toBe(7);
+      expect(fixture!.requests.filter((r) => r.message.method === "tools/call").map((r) => r.message.params?.name)).toEqual(["echo", "echo", "echo", "echo", "sibling", "sibling"]);
+      const loads = traceEvents(root, "mcp_catalog_loaded");
+      expect(loads.length).toBe(7);
+      expect(loads[0]).toContain("mode=fresh");
+      const cg = traceField(loads[0]!, "connection_generation");
+      expect(cg).toMatch(/^\d+$/);
+      expect(loads.every((l) => traceField(l, "connection_generation") === cg)).toBe(true);
+      expect(loads[1]).toContain("mode=updated tools=3 carried=1");
+      expect(loads[2]).toContain("mode=updated tools=2 carried=2");
+      expect(loads[3]).toContain("mode=unchanged tools=2 carried=2");
+      const eb = traceEvents(root, "mcp_tool_binding").filter((l) => l.includes(`tool=${TOOL_NAME} `));
+      expect(eb.length).toBe(6);
+      const cat1 = traceField(eb[0]!, "catalog_generation");
+      for (const b of eb.slice(0, 4)) expect(b).toContain(`outcome=accepted connection_generation=${cg} catalog_generation=${cat1}`);
+      expect(eb[4]).toContain("outcome=rejected phase=post_refresh reason=binding_mismatch digest_match=false");
+      expect(eb[5]).toContain("outcome=rejected phase=pre_refresh reason=binding_mismatch digest_match=true");
+      expect(traceField(eb[5]!, "catalog_generation")).not.toBe(traceField(eb[5]!, "expected_catalog_generation"));
+    });
+  }, 40_000);
+
+  test("per-tool catalog_generation survives deterministic seeded sibling and tool mutations", async () => {
+    fixture = startModernMcpHttpFixture("json");
+    let seed = 0x5eedb102, echoVer = 0, sibVer = 0;
+    const next = () => (seed = (seed * 1664525 + 1013904223) >>> 0);
+    const sibVers = new Map<string, number>([["sib1", 0], ["sib2", 0]]);
+    const order = ["echo", "sib1", "sib2"];
+    const snap = () => order.map((n) => toolSpec(n, n === "echo" ? `e${echoVer}` : `s${sibVers.get(n)}`));
+    fixture.setTools(snap());
+    const rounds: Array<{ tools: Record<string, unknown>[]; echoEdited: boolean }> = [];
+    for (let i = 0; i < 6; i += 1) {
+      const op = next() % 4, sibs = order.filter((n) => n !== "echo");
+      if (op === 3) echoVer += 1;
+      else if (op === 2) for (let j = order.length - 1; j > 0; j -= 1) { const k = next() % (j + 1); [order[j], order[k]] = [order[k]!, order[j]!]; }
+      else if (op === 1 && sibs.length > 0) { const d = sibs[next() % sibs.length]!; order.splice(order.indexOf(d), 1); sibVers.delete(d); }
+      else {
+        const add = ["sib1", "sib2", "sib3"].find((n) => !sibVers.has(n));
+        if (add && (sibs.length === 0 || (next() & 1) === 0)) { sibVers.set(add, ++sibVer); order.push(add); }
+        else if (sibs.length > 0) sibVers.set(sibs[next() % sibs.length]!, ++sibVer);
+      }
+      rounds.push({ tools: snap(), echoEdited: op === 3 });
+    }
+    const steps: Array<Response | (() => Response)> = [fakeGatewayToolCall("open", "toolbox", { open: TOOL_NAME })];
+    for (let i = 0; i < rounds.length; i += 1) {
+      if (i === 0 || rounds[i - 1]!.echoEdited) steps.push(() => { fixture!.queueInvalidation(rounds[i]!.tools); return runTool(`p${i}`, TOOL_NAME, `p${i}`); });
+      steps.push(() => { if (!rounds[i]!.echoEdited && i + 1 < rounds.length) fixture!.queueInvalidation(rounds[i + 1]!.tools); return runTool(`r${i}`, TOOL_NAME, `r${i}`); });
+    }
+    steps.push(fakeGatewayFinalText("done."));
+    await runGenAsk("per-tool-gen-fuzz", steps, (root, last) => {
+      expect(fixture!.toolsListCalls).toBe(7);
+      for (let i = 0; i < rounds.length; i += 1) {
+        if (rounds[i]!.echoEdited) expect(toolResultText(last, `r${i}`, "error-text")).toBe(changedMsg(TOOL_NAME));
+        else expect(toolResultText(last, `r${i}`)).toContain(`${MODERN_HTTP_TOOL_RESULT}:r${i}`);
+      }
+      const loads = traceEvents(root, "mcp_catalog_loaded");
+      const cg = traceField(loads[0]!, "connection_generation");
+      expect(loads.length === 7 && loads.every((l) => traceField(l, "connection_generation") === cg)).toBe(true);
+      let expCat: string | null = null, pendCat: string | null = null, rejects = 0;
+      for (const b of traceEvents(root, "mcp_tool_binding")) {
+        const cat = traceField(b, "catalog_generation")!;
+        expect(traceField(b, "connection_generation")).toBe(cg);
+        if (b.includes("outcome=accepted")) {
+          if (pendCat !== null) { expect(cat).toBe(pendCat); expCat = pendCat; pendCat = null; }
+          else if (expCat !== null) expect(cat).toBe(expCat);
+          else expCat = cat;
+        } else {
+          rejects += 1;
+          expect(b).toContain("outcome=rejected phase=post_refresh reason=binding_mismatch digest_match=false");
+          expect(traceField(b, "expected_catalog_generation")).toBe(expCat);
+          expect(cat).not.toBe(expCat);
+          pendCat = cat;
+        }
+      }
+      expect(rejects).toBe(rounds.filter((r) => r.echoEdited).length);
+    });
+  }, 40_000);
 });
