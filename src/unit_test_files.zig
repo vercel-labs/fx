@@ -823,6 +823,7 @@ test {
     _ = @import("hooks/protocol.zig");
     _ = @import("host/hooks/contract_test.zig");
     _ = @import("host/hooks/steps.zig");
+    _ = @import("libfx/hooks_fuzz.zig");
     _ = @import("main.zig");
     _ = @import("mcp/auth/client.zig");
     _ = @import("mcp/auth/discovery.zig");
