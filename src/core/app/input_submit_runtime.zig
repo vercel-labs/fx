@@ -2705,7 +2705,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             for (refs) |ref| {
                 if (count == out.len) break;
                 if (ref.relation != .peer) continue;
-                if (!agent_mentions.validId(ref.id) or !agent_mentions.isPeerHandle(ref.label)) continue;
+                if (!agent_mentions.validId(ref.id) or !agent_mentions.isPeerMentionLabel(ref.label)) continue;
                 if (ref.len != 1 + ref.label.len) continue;
                 const end = std.math.add(usize, ref.start, ref.len) catch continue;
                 if (end > raw_input.len or !agent_mentions.readsIn(raw_input, ref.start, ref.label)) continue;

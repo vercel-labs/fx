@@ -2638,30 +2638,13 @@ pub fn Runtime(comptime App: type) type {
             if (!walkieTalkieOn(app)) return null;
             if (child) |value| if (value.agent.role == .subagent) return null;
             const agent = targetAgent(app, child);
-            const id = app_session_runtime.Runtime(App).activeSessionId(agent) orelse return null;
-            if (id.len == 0) return null;
-            var collides = false;
-            if (child != null and firstOpen(app)) {
-                if (app_session_runtime.Runtime(App).activeSessionId(&app.main_agent)) |other_id| {
-                    if (!std.mem.eql(u8, id, other_id) and intercom.sameBaseHandle(id, other_id)) collides = true;
-                }
-            }
-            if (!collides) {
-                for (app.child_agents.items) |other| {
-                    if (other == child or other.agent.role != .instance) continue;
-                    const other_id = app_session_runtime.Runtime(App).activeSessionId(&other.agent) orelse continue;
-                    if (!std.mem.eql(u8, id, other_id) and intercom.sameBaseHandle(id, other_id)) {
-                        collides = true;
-                        break;
-                    }
-                }
-            }
-            return intercom.formatHandle(id, collides, buf);
+            const title = app_session_runtime.Runtime(App).cachedSessionTitle(agent) orelse return null;
+            return intercom.formatTitleExcerpt(title, 32, buf);
         }
 
         /// How the waiting note names agent `child`, null for the first
         /// instance: an instance by its place, "fx 3", while several are
-        /// open, else "main" (or its deterministic session handle when
+        /// open, else "main" (or its session title excerpt when
         /// `experimental.walkie_talkie` is active); a subagent by its own name.
         /// May use `buf`.
         pub fn noteName(app: *App, child: ?*ChildAgent, buf: []u8) []const u8 {
@@ -4223,6 +4206,9 @@ pub fn Runtime(comptime App: type) type {
                     const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
                     return std.mem.print(&app.instances.label_buf, "@{s}{s}{s}", .{ handle, suffix, held_suffix }) catch "";
                 }
+                if (instancePeerMuted(app, app.agent_on_screen)) {
+                    return std.mem.print(&app.instances.label_buf, "muted{s}", .{held_suffix}) catch "";
+                }
                 if (held_suffix.len > held_prefix.len) {
                     return std.mem.print(&app.instances.label_buf, "{s}", .{held_suffix[held_prefix.len..]}) catch "";
                 }
@@ -4253,7 +4239,7 @@ pub fn Runtime(comptime App: type) type {
         fn footerName(app: *App, buf: []u8) []const u8 {
             if (app.agent_on_screen) |child| if (child.agent.role == .subagent) return child.footerLabel();
             const total = openInstanceCount(app);
-            var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
+            var handle_buf: [max_instance_label_bytes]u8 = undefined;
             if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
                 const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
                 if (total <= 1) return std.mem.print(buf, "{s}{s}", .{ handle, suffix }) catch "fx";

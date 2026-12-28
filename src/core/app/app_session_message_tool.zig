@@ -190,12 +190,15 @@ const payload_hash_domain = "fx-session-msg-payload-v1\x00";
 
 const PeerSummary = struct {
     handle: []const u8,
+    title: ?[]const u8 = null,
     state: []const u8,
     blocked: ?[]const u8 = null,
     folder: []const u8,
     mode: []const u8,
 
     fn lessThan(_: void, lhs: PeerSummary, rhs: PeerSummary) bool {
+        const ord = std.mem.order(u8, lhs.title orelse lhs.handle, rhs.title orelse rhs.handle);
+        if (ord != .eq) return ord == .lt;
         return std.mem.lessThan(u8, lhs.handle, rhs.handle);
     }
 };
@@ -313,8 +316,13 @@ fn callList(
         }
         var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
         const label = intercom.formatHandle(entry.id, collides, &handle_buf) orelse continue;
+        const title: ?[]const u8 = if (intercom.isUsableTitle(entry.title))
+            try scratch.dupe(u8, std.mem.trim(u8, entry.title, " \t\r\n"))
+        else
+            null;
         summaries[written] = .{
             .handle = try scratch.dupe(u8, label),
+            .title = title,
             .state = @tagName(entry.state),
             .blocked = if (entry.blocked) |b| @tagName(b) else null,
             .folder = folderBasename(entry.folder),
@@ -537,6 +545,19 @@ fn readReceiptStatus(
     };
 }
 
+fn resolveByNameOrHandle(
+    scanned: *const ScanSnapshot,
+    self_id: []const u8,
+    raw_target: []const u8,
+    matches_buf: *[max_ambiguous_candidates]*const intercom.Contact,
+) intercom.ResolveResult {
+    const by_title = intercom.resolveByTitle(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, raw_target, matches_buf);
+    return switch (by_title) {
+        .not_found => intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .handle = raw_target }, matches_buf),
+        .match, .ambiguous, .incomplete => by_title,
+    };
+}
+
 fn resolveSendTarget(
     scanned: *const ScanSnapshot,
     self_id: []const u8,
@@ -544,22 +565,22 @@ fn resolveSendTarget(
     matches_buf: *[max_ambiguous_candidates]*const intercom.Contact,
 ) intercom.ResolveResult {
     if (std.mem.startsWith(u8, raw_target, "@")) {
-        return intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .handle = raw_target }, matches_buf);
+        return resolveByNameOrHandle(scanned, self_id, raw_target, matches_buf);
     }
     // Never allow bare `self_id` to fall through to another peer whose
-    // handle happens to share the caller's session id.
+    // title or handle happens to share the caller's session id.
     if (std.mem.eql(u8, raw_target, self_id)) return .not_found;
-    // Evaluate both `.handle` and `.id` for bare inputs rather than falling
+    // Evaluate both title/handle and `.id` for bare inputs rather than falling
     // back `.id -> .handle`, failing closed on distinct matches or
-    // incomplete scans so a chosen session id cannot shadow a handle.
-    const by_handle = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .handle = raw_target }, matches_buf);
+    // incomplete scans so a chosen session id cannot shadow a title or handle.
+    const by_name = resolveByNameOrHandle(scanned, self_id, raw_target, matches_buf);
     const by_id = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .id = raw_target }, &.{});
-    var combined = by_handle;
+    var combined = by_name;
     switch (by_id) {
         .not_found => {},
         .incomplete => combined = .incomplete,
         .ambiguous => unreachable,
-        .match => |id_contact| switch (by_handle) {
+        .match => |id_contact| switch (by_name) {
             .not_found => combined = .{ .match = id_contact },
             .incomplete => combined = .incomplete,
             .match => |h_contact| {
@@ -1123,12 +1144,29 @@ const TestHarness = struct {
         blocked: ?intercom.Blocked,
         doorbell: ?[]const u8,
     ) !intercom.Offer {
+        return self.addPeerFull(id, "peer", folder, mode, state, blocked, doorbell);
+    }
+
+    fn addPeerWithTitle(self: *TestHarness, id: []const u8, title: []const u8) !intercom.Offer {
+        return self.addPeerFull(id, title, "/Users/example/repo", "auto", .idle, null, null);
+    }
+
+    fn addPeerFull(
+        self: *TestHarness,
+        id: []const u8,
+        title: []const u8,
+        folder: []const u8,
+        mode: []const u8,
+        state: intercom.State,
+        blocked: ?intercom.Blocked,
+        doorbell: ?[]const u8,
+    ) !intercom.Offer {
         const io = io_mod.getIo();
         var offer = try intercom.Offer.take(io, self.scope, id);
         errdefer offer.withdraw(io, self.scope);
         try offer.write(io, self.scope, .{
             .id = id,
-            .title = "peer",
+            .title = title,
             .folder = folder,
             .mode = mode,
             .state = state,
@@ -2002,4 +2040,76 @@ test "session_message send emits user_intent only for same-workspace auto hop-0 
     try std.testing.expectEqual(body.len, msg.body.len);
     try std.testing.expectEqual(@as(?[]const u8, null), msg.user_intent);
     try std.testing.expectEqual(@as(?i64, null), msg.from_started_ms);
+}
+
+test "session_message lists usable titles and resolves sends by title before handle" {
+    if (comptime !tool_dispatch.session_message_supported or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .session_message = h.handleFor("self-1"),
+    };
+
+    var untitled = try h.addPeerWithTitle("peer-untitled", "Untitled session");
+    defer untitled.withdraw(io, h.scope);
+    var empty_title = try h.addPeerWithTitle("peer-empty", "");
+    defer empty_title.withdraw(io, h.scope);
+
+    // Untitled peers omit `title` in list output and still resolve by `@<handle>`.
+    {
+        const res = try runCall(alloc, ctx, "{\"action\":\"list\"}");
+        defer res.deinit(alloc);
+        try std.testing.expect(res == .success);
+        try std.testing.expect(std.mem.find(u8, resultText(res), "\"title\"") == null);
+
+        var hbuf: [intercom.max_handle_bytes]u8 = undefined;
+        const handle = intercom.formatHandle("peer-untitled", intercom.sameBaseHandle("peer-untitled", "peer-empty"), &hbuf).?;
+        const args = try alloc.print("{{\"action\":\"send\",\"to\":\"@{s}\",\"message\":\"hi\",\"message_id\":\"m-untitled\"}}", .{handle});
+        defer alloc.free(args);
+        const send_res = try runCall(alloc, ctx, args);
+        defer send_res.deinit(alloc);
+        try std.testing.expect(send_res == .success);
+        try std.testing.expect(intercom.hasPendingMail(io, h.scope, "peer-untitled"));
+    }
+
+    var backend = try h.addPeerWithTitle("peer-backend", "backend");
+    defer backend.withdraw(io, h.scope);
+    var release = try h.addPeerWithTitle("peer-release", "Release Notes");
+    defer release.withdraw(io, h.scope);
+
+    // Titled peers include `title` in list output and resolve via `@backend` and `@"Release Notes"`.
+    {
+        const res = try runCall(alloc, ctx, "{\"action\":\"list\"}");
+        defer res.deinit(alloc);
+        try std.testing.expect(res == .success);
+        const body = resultText(res);
+        try std.testing.expect(std.mem.find(u8, body, "\"title\":\"backend\"") != null);
+        try std.testing.expect(std.mem.find(u8, body, "\"title\":\"Release Notes\"") != null);
+
+        const r_backend = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"@backend\",\"message\":\"hi\",\"message_id\":\"m-backend\"}");
+        defer r_backend.deinit(alloc);
+        try std.testing.expect(r_backend == .success);
+        try std.testing.expect(intercom.hasPendingMail(io, h.scope, "peer-backend"));
+
+        const r_release = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"@\\\"Release Notes\\\"\",\"message\":\"hi\",\"message_id\":\"m-release\"}");
+        defer r_release.deinit(alloc);
+        try std.testing.expect(r_release == .success);
+        try std.testing.expect(intercom.hasPendingMail(io, h.scope, "peer-release"));
+    }
+
+    // Two live peers sharing a title fail closed with `ambiguous`.
+    var dup_backend = try h.addPeerWithTitle("peer-backend-2", "backend");
+    defer dup_backend.withdraw(io, h.scope);
+    {
+        const r_amb = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"@backend\",\"message\":\"hi\",\"message_id\":\"m-amb\"}");
+        defer r_amb.deinit(alloc);
+        try std.testing.expect(r_amb == .failure);
+        try std.testing.expect(std.mem.find(u8, resultText(r_amb), "\"status\":\"ambiguous\"") != null);
+    }
 }

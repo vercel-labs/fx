@@ -8888,13 +8888,17 @@ fn runSessionSendWithEnv(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Leading `@` selects handle lookup; bare targets match session ids only
-    // so a chosen session id cannot shadow a handle lookup or fall through from self_id.
+    // Leading `@` selects title lookup with handle fallback; bare targets match
+    // session ids only so a chosen session id cannot shadow a handle lookup or
+    // fall through from self_id.
     var matches_buf: [session_send_max_candidates]*const intercom.Contact = undefined;
-    const resolved = if (std.mem.startsWith(u8, opts.target, "@"))
-        intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", .{ .handle = opts.target }, &matches_buf)
-    else
-        intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", .{ .id = opts.target }, &matches_buf);
+    const resolved = if (std.mem.startsWith(u8, opts.target, "@")) blk: {
+        const by_title = intercom.resolveByTitle(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", opts.target, &matches_buf);
+        break :blk switch (by_title) {
+            .not_found => intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", .{ .handle = opts.target }, &matches_buf),
+            .match, .ambiguous, .incomplete => by_title,
+        };
+    } else intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", .{ .id = opts.target }, &matches_buf);
 
     const target: *const intercom.Contact = switch (resolved) {
         .match => |contact| contact,
@@ -10319,6 +10323,23 @@ test "runSessionSendWithEnv enforces FX_AGENT, offline fail-fast, stdin cap, ide
         defer cap_cli.deinit();
         try std.testing.expectEqual(RunResult.handled_failure, try runSessionSendWithEnv(alloc, cap_cli.deps(), &.{ "cli", "ping-cli", "--json" }, base_env));
         try std.testing.expect(std.mem.find(u8, cap_cli.stdout.written(), "\"code\":\"SessionNotFound\"") != null);
+    }
+
+    // Leading `@` resolves a quoted session title; bare titles stay rejected.
+    {
+        var titled = try intercom.Offer.take(io, scope_dirs.scope, "sess-release-notes");
+        defer titled.lock.close(io);
+        try titled.write(io, scope_dirs.scope, .{ .id = "sess-release-notes", .title = "Release Notes", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 5, .pid = 15, .started_ms = 1, .host = "studio" });
+
+        var cap_title = CaptureOutput.init(alloc);
+        defer cap_title.deinit();
+        try std.testing.expectEqual(RunResult.handled_success, try runSessionSendWithEnv(alloc, cap_title.deps(), &.{ "@\"Release Notes\"", "ping-title", "--json" }, base_env));
+        try std.testing.expect(std.mem.find(u8, cap_title.stdout.written(), "\"target_id\":\"sess-release-notes\"") != null);
+
+        var cap_bare = CaptureOutput.init(alloc);
+        defer cap_bare.deinit();
+        try std.testing.expectEqual(RunResult.handled_failure, try runSessionSendWithEnv(alloc, cap_bare.deps(), &.{ "Release Notes", "ping-bare", "--json" }, base_env));
+        try std.testing.expect(std.mem.find(u8, cap_bare.stdout.written(), "\"code\":\"SessionNotFound\"") != null);
     }
 }
 

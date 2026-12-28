@@ -191,6 +191,126 @@ pub fn resolveTarget(
     }
 }
 
+/// Whether `title` is non-empty and not the default `"Untitled session"`
+/// placeholder (ASCII case-insensitively) after trimming ASCII whitespace.
+pub fn isUsableTitle(title: []const u8) bool {
+    const trimmed = std.mem.trim(u8, title, " \t\r\n");
+    return trimmed.len > 0 and !std.ascii.eqlIgnoreCase(trimmed, "Untitled session");
+}
+
+/// Fail-closed title resolver over a `contacts.Scan` snapshot. Strips an
+/// optional leading `@` and matching surrounding `"` quotes, trims ASCII
+/// whitespace, ignores `self_id` and unusable titles, and matches ASCII
+/// case-insensitively. Returns `.incomplete` when `truncated` or
+/// `unreadable_len > 0` after rejecting empty queries as `.not_found`, and
+/// copies up to `out.len` matching contacts.
+pub fn resolveByTitle(
+    found: []const contact.Contact,
+    truncated: bool,
+    unreadable_len: usize,
+    self_id: ?[]const u8,
+    raw: []const u8,
+    out: []*const contact.Contact,
+) ResolveResult {
+    var trimmed = if (std.mem.startsWith(u8, raw, "@")) raw[1..] else raw;
+    if (trimmed.len >= 2 and trimmed[0] == '"' and trimmed[trimmed.len - 1] == '"') {
+        trimmed = trimmed[1 .. trimmed.len - 1];
+    }
+    trimmed = std.mem.trim(u8, trimmed, " \t\r\n");
+    if (trimmed.len == 0) return .not_found;
+    if (truncated or unreadable_len > 0) return .incomplete;
+    var count: usize = 0;
+    var first: ?*const contact.Contact = null;
+    for (found) |*entry| {
+        if (self_id) |own| if (std.mem.eql(u8, own, entry.id)) continue;
+        if (!isUsableTitle(entry.title)) continue;
+        const entry_title = std.mem.trim(u8, entry.title, " \t\r\n");
+        if (!std.ascii.eqlIgnoreCase(entry_title, trimmed)) continue;
+        if (count < out.len) out[count] = entry;
+        if (first == null) first = entry;
+        count += 1;
+    }
+    return switch (count) {
+        0 => .not_found,
+        1 => .{ .match = first.? },
+        else => .{ .ambiguous = count },
+    };
+}
+
+fn validUtf8Width(bytes: []const u8) ?u3 {
+    const width = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return null;
+    if (width > bytes.len) return null;
+    _ = switch (width) {
+        1 => @as(u21, bytes[0]),
+        2 => std.unicode.utf8Decode2(bytes[0..2].*) catch return null,
+        3 => std.unicode.utf8Decode3(bytes[0..3].*) catch return null,
+        4 => std.unicode.utf8Decode4(bytes[0..4].*) catch return null,
+        else => return null,
+    };
+    return width;
+}
+
+/// Formats a sanitized, single-line excerpt of `title` into `buf` (capped at
+/// `@min(max_bytes, buf.len)`). Collapses ASCII whitespace runs to `' '`, drops
+/// control bytes (`< 0x20` or `0x7f`), `"`, `\`, `<`, `>`, and invalid UTF-8
+/// bytes, and trims surrounding spaces. Truncates on a UTF-8 codepoint boundary
+/// with `"…"` (trimming any trailing space before it) when the cap is at least
+/// 4 bytes, or without `"…"` otherwise. Returns `null` when `title` is unusable
+/// or empty after sanitization.
+pub fn formatTitleExcerpt(title: []const u8, max_bytes: usize, buf: []u8) ?[]const u8 {
+    if (!isUsableTitle(title)) return null;
+    const ellipsis = "…";
+    const cap = @min(max_bytes, buf.len);
+    const has_ellipsis_room = cap >= ellipsis.len + 1;
+    const prefix_cap = if (has_ellipsis_room) cap - ellipsis.len else 0;
+    var len: usize = 0;
+    var prefix_len: usize = 0;
+    var seen_any = false;
+    var pending_space = false;
+    var overflow = false;
+    var i: usize = 0;
+    while (i < title.len) {
+        const byte = title[i];
+        if (std.ascii.isWhitespace(byte)) {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if (byte < 0x20 or byte == 0x7f or byte == '"' or byte == '\\' or byte == '<' or byte == '>') {
+            i += 1;
+            continue;
+        }
+        const width: usize = if (byte < 0x80) 1 else (validUtf8Width(title[i..]) orelse {
+            i += 1;
+            continue;
+        });
+        const seq = title[i..][0..width];
+        i += width;
+        const need_space = seen_any and pending_space;
+        pending_space = false;
+        seen_any = true;
+        const extra: usize = if (need_space) 1 else 0;
+        if (extra + width > cap - len) {
+            overflow = true;
+            break;
+        }
+        if (need_space) {
+            buf[len] = ' ';
+            len += 1;
+            if (len <= prefix_cap) prefix_len = len;
+        }
+        @memcpy(buf[len..][0..width], seq);
+        len += width;
+        if (len <= prefix_cap) prefix_len = len;
+    }
+    if (!seen_any) return null;
+    if (!overflow or !has_ellipsis_room) return buf[0..len];
+    var kept = prefix_len;
+    while (kept > 0 and buf[kept - 1] == ' ') kept -= 1;
+    @memcpy(buf[kept..][0..ellipsis.len], ellipsis);
+    return buf[0 .. kept + ellipsis.len];
+}
+
 /// Last-observed chat fields for one offered session slot. Comparing against
 /// `RecordState` avoids re-serializing and hashing an unchanged contact on
 /// every main-loop tick.
@@ -1542,6 +1662,48 @@ test "formatHandle matches SHA-256 vector and resolves fail-closed" {
     var cbuf: [max_handle_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("round-yak.63fc", formatHandle(cid, true, &cbuf).?);
     try std.testing.expectEqualStrings(cid, resolveTarget(&dup_contacts, false, 0, null, .{ .handle = "round-yak.63fc" }, &candidates).match.id);
+}
+
+test "isUsableTitle, resolveByTitle, and formatTitleExcerpt handle titles fail-closed" {
+    try std.testing.expect(!isUsableTitle(""));
+    try std.testing.expect(!isUsableTitle(" \t\r\n"));
+    try std.testing.expect(!isUsableTitle("Untitled session"));
+    try std.testing.expect(!isUsableTitle("  untitled SESSION\n"));
+    try std.testing.expect(isUsableTitle("backend"));
+    try std.testing.expect(isUsableTitle("Release Notes"));
+
+    const contacts = [_]contact.Contact{
+        .{ .id = "self-1", .title = "me", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 1, .started_ms = 1, .host = "h" },
+        .{ .id = "s-back", .title = "backend", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 2, .started_ms = 1, .host = "h" },
+        .{ .id = "s-rel", .title = "  Release Notes  ", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 3, .started_ms = 1, .host = "h" },
+        .{ .id = "s-unt", .title = "Untitled session", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 4, .started_ms = 1, .host = "h" },
+        .{ .id = "s-dup-1", .title = "Shared", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 5, .started_ms = 1, .host = "h" },
+        .{ .id = "s-dup-2", .title = "shared", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 6, .started_ms = 1, .host = "h" },
+    };
+    var candidates: [4]*const contact.Contact = undefined;
+    try std.testing.expectEqualStrings("s-back", resolveByTitle(&contacts, false, 0, "self-1", "backend", &candidates).match.id);
+    try std.testing.expectEqualStrings("s-back", resolveByTitle(&contacts, false, 0, "self-1", "@backend", &candidates).match.id);
+    try std.testing.expectEqualStrings("s-rel", resolveByTitle(&contacts, false, 0, "self-1", "@\"Release Notes\"", &candidates).match.id);
+    try std.testing.expectEqualStrings("s-rel", resolveByTitle(&contacts, false, 0, "self-1", "release notes", &candidates).match.id);
+    try std.testing.expectEqual(ResolveResult.not_found, resolveByTitle(&contacts, false, 0, "self-1", "Untitled session", &candidates));
+    try std.testing.expectEqual(ResolveResult.not_found, resolveByTitle(&contacts, false, 0, "self-1", "me", &candidates));
+    try std.testing.expectEqual(ResolveResult.not_found, resolveByTitle(&contacts, true, 1, "self-1", "@\"   \"", &candidates));
+    try std.testing.expectEqual(ResolveResult{ .ambiguous = 2 }, resolveByTitle(&contacts, false, 0, "self-1", "SHARED", &candidates));
+    try std.testing.expectEqualStrings("s-dup-1", candidates[0].id);
+    try std.testing.expectEqualStrings("s-dup-2", candidates[1].id);
+    try std.testing.expectEqual(ResolveResult.incomplete, resolveByTitle(&contacts, true, 0, "self-1", "backend", &candidates));
+    try std.testing.expectEqual(ResolveResult.incomplete, resolveByTitle(&contacts, false, 1, "self-1", "backend", &candidates));
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expect(formatTitleExcerpt("Untitled session", 32, &buf) == null);
+    try std.testing.expect(formatTitleExcerpt(" <>\"\\\x1b ", 32, &buf) == null);
+    try std.testing.expectEqualStrings("backend", formatTitleExcerpt("backend", 32, &buf).?);
+    try std.testing.expectEqualStrings("Release Notes", formatTitleExcerpt("  Release\t\n Notes  ", 32, &buf).?);
+    try std.testing.expectEqualStrings("abc", formatTitleExcerpt("a\x00\x1b\"\\<>b\x7f\xffc", 32, &buf).?);
+    try std.testing.expectEqualStrings("hello…", formatTitleExcerpt("hello world", 9, &buf).?);
+    try std.testing.expectEqualStrings("é…", formatTitleExcerpt("ééé", 5, &buf).?);
+    try std.testing.expectEqualStrings("Rel", formatTitleExcerpt("Release", 3, &buf).?);
+    try std.testing.expectEqualStrings("é", formatTitleExcerpt("éé", 3, &buf).?);
 }
 
 const handles_fuzz_buffer_bytes = 1024;

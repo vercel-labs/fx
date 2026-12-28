@@ -836,12 +836,16 @@ const AgentColumns = struct {
     }
 };
 
+fn displayMentionName(mention: []const u8) []const u8 {
+    return if (mention.len >= 2 and mention[0] == '"' and mention[mention.len - 1] == '"') mention[1 .. mention.len - 1] else mention;
+}
+
 /// Computes shared column widths for `groups` after terminal-safe single-line
 /// encoding (RULES S8).
 pub fn agentColumns(groups: []const []const mention_picker.AgentRow) AgentColumns {
     var columns: AgentColumns = .{};
     for (groups) |rows| for (rows) |agent| {
-        columns.name = @max(columns.name, @min(row_text.terminalSafeSingleLineWidth(agent.mention), max_agent_name_cells));
+        columns.name = @max(columns.name, @min(row_text.terminalSafeSingleLineWidth(displayMentionName(agent.mention)), max_agent_name_cells));
         columns.folder = @max(columns.folder, @min(row_text.terminalSafeSingleLineWidth(agent.folder), max_agent_folder_cells));
         columns.state = @max(columns.state, row_text.terminalSafeSingleLineWidth(agent.state));
         if (agent.full_access_mismatch) columns.badge = full_access_badge.len;
@@ -890,7 +894,7 @@ pub fn composeAgentPickerOptionRow(alloc: Allocator, start_col: u16, agent: ment
     if (fitted.name > 0) {
         try row_text.appendSpacesToColumn(alloc, &line, name_start);
         try line.appendSlice(alloc, style);
-        try row_text.appendTerminalSafeSingleLine(alloc, &line, agent.mention, fitted.name);
+        try row_text.appendTerminalSafeSingleLine(alloc, &line, displayMentionName(agent.mention), fitted.name);
         try line.appendSlice(alloc, ui_render.reset_style);
     }
 
@@ -3623,4 +3627,17 @@ test "agentColumns caps folder width and composeAgentPickerOptionRow preserves f
     defer very_narrow.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, very_narrow.items, "needs approval") != null);
     try std.testing.expect(std.mem.find(u8, very_narrow.items, "full access") != null);
+}
+
+test "agentColumns and composeAgentPickerOptionRow strip surrounding quotes from mention names" {
+    const alloc = std.testing.allocator;
+    const rows = [_]mention_picker.AgentRow{
+        .{ .id = "p1", .mention = "\"release notes\"", .kind = .peer, .folder = "api", .state = "idle" },
+    };
+    const cols = agentColumns(&.{&rows});
+    try std.testing.expectEqual(@as(usize, "release notes".len), cols.name);
+    var row = try composeAgentPickerOptionRow(alloc, 1, rows[0], cols, false, 80);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "release notes") != null);
+    try std.testing.expect(std.mem.findScalar(u8, row.items, '"') == null);
 }

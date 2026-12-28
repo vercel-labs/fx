@@ -1,6 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const intercom = @import("../intercom/intercom.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const host_target = @import("../hosts/target.zig");
@@ -1409,20 +1410,22 @@ pub fn CompletionRuntime(comptime App: type) type {
             for (app_intercom_runtime.Runtime(App).cachedPeers(app)) |peer| {
                 if (viewer_id) |own| if (std.mem.eql(u8, own, peer.id)) continue;
                 if (viewer_host.len > 0 and !std.mem.eql(u8, viewer_host, peer.host)) continue;
-                if (!agent_mentions.isPeerHandle(peer.handle)) continue;
+                const mention = if (peer.mention_token.len > 0) peer.mention_token else peer.handle;
+                if (!agent_mentions.isPeerMentionLabel(mention)) continue;
                 const same_folder = workspace_root.len > 0 and std.mem.eql(u8, peer.folder, workspace_root);
                 const folder_base = std.Io.Dir.path.basename(peer.folder);
                 const folder_label = if (same_folder) "" else if (folder_base.len > 0) folder_base else peer.folder;
                 const state_label = if (std.mem.eql(u8, peer.state_label, "idle")) "" else peer.state_label;
+                const title = if (intercom.isUsableTitle(peer.title) and !std.mem.eql(u8, mention, peer.handle)) "" else peer.title;
                 picker.agent_rows.append(app.alloc, .{
                     .id = peer.id,
-                    .mention = peer.handle,
+                    .mention = mention,
                     .kind = .peer,
                     .folder = folder_label,
                     .same_folder = same_folder,
                     .state = state_label,
                     .full_access_mismatch = mention_picker.isFullAccessMismatch(types.PermissionMode.parse(peer.mode), viewer_mode),
-                    .title = peer.title,
+                    .title = title,
                     .activity_ms = peer.activity_ms,
                 }) catch |err| {
                     debug_trace.logf("input", "peer rows truncated err={s}", .{@errorName(err)});
@@ -1486,7 +1489,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn insertMentionRow(app: *App, agent: *AppAgent, row: mention_picker.AgentRow, max_input_len: usize) !edit_contract.InsertResult {
             const query = app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) orelse return .inactive;
             if (!file_picker_path.isRepresentable(row.mention) or row.mention.len > agent_mentions.max_id_bytes) return .inactive;
-            if (row.kind.isPeer() and (!agent_mentions.isPeerHandle(row.mention) or !agent_mentions.validId(row.id))) return .inactive;
+            if (row.kind.isPeer() and (!agent_mentions.isPeerMentionLabel(row.mention) or !agent_mentions.validId(row.id))) return .inactive;
             if (!row.kind.isPeer() and row.kind == .parent and !agent_mentions.isAgentName(row.mention)) return .inactive;
 
             const items = app.input_runtime.edit_state.input.items;
@@ -4181,7 +4184,6 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
     if (comptime !experiment_build.native or !app_intercom_runtime.supported or host_target.is_wasm or builtin.single_threaded) {
         return error.SkipZigTest;
     }
-    const intercom = @import("../intercom/intercom.zig");
     const io_mod = @import("../shared/io.zig");
     const loop_wake = @import("../agent/loop_wake.zig");
     const testing_event = @import("../shared/testing_event.zig");
@@ -4249,11 +4251,11 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
 
     var offer_a = try intercom.Offer.take(io, dirs.scope, "sess-example-1");
     defer offer_a.withdraw(io, dirs.scope);
-    try offer_a.write(io, dirs.scope, .{ .id = "sess-example-1", .title = "api", .folder = "/Users/example/repo", .mode = "full-access", .state = .working, .activity_ms = 300, .pid = 2, .started_ms = 1, .host = host });
+    try offer_a.write(io, dirs.scope, .{ .id = "sess-example-1", .title = "", .folder = "/Users/example/repo", .mode = "full-access", .state = .working, .activity_ms = 300, .pid = 2, .started_ms = 1, .host = host });
 
     var offer_b = try intercom.Offer.take(io, dirs.scope, "cand-251046");
     defer offer_b.withdraw(io, dirs.scope);
-    try offer_b.write(io, dirs.scope, .{ .id = "cand-251046", .title = "web", .folder = "/Users/example/other", .mode = "auto", .state = .idle, .activity_ms = 400, .pid = 3, .started_ms = 1, .host = host });
+    try offer_b.write(io, dirs.scope, .{ .id = "cand-251046", .title = "", .folder = "/Users/example/other", .mode = "auto", .state = .idle, .activity_ms = 400, .pid = 3, .started_ms = 1, .host = host });
 
     var offer_foreign = try intercom.Offer.take(io, dirs.scope, "foreign-1");
     defer offer_foreign.withdraw(io, dirs.scope);
@@ -4360,6 +4362,25 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.peerMentionsSlice().len);
     try std.testing.expectEqual(agent_mentions.Relation.peer, app.input_runtime.entities.peerMentionsSlice()[0].relation);
     try std.testing.expect(agent_mentions.validId(app.input_runtime.entities.peerMentionsSlice()[0].id));
+
+    // Titled peer exposes its session title token without duplicating it in `.title`.
+    try offer_a.write(io, dirs.scope, .{ .id = "sess-example-1", .title = "backend", .folder = "/Users/example/repo", .mode = "full-access", .state = .working, .activity_ms = 500, .pid = 2, .started_ms = 1, .host = host });
+    try app.input_runtime.textReplacementState().replace(alloc, "ping @back");
+    mention_test_wake_event = .unset;
+    loop_wake.arm(onMentionTestWake);
+    rt.reconcileFilePicker(&app, &app.main_agent);
+    try std.testing.expect(testing_event.setInTime(&mention_test_wake_event));
+    loop_wake.disarm();
+    rt.collectFilePickerFacts(&app, &app.main_agent);
+    const titled_footer = rt.mentionFooterRows(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), titled_footer.agentCount());
+    try std.testing.expectEqualStrings("backend", titled_footer.agents_before[0].mention);
+    try std.testing.expectEqualStrings("", titled_footer.agents_before[0].title);
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, try rt.autocompleteFilePickerSelection(&app, &app.main_agent, 4096));
+    try std.testing.expectEqualStrings("ping @backend ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.peerMentionsSlice().len);
+    try std.testing.expectEqualStrings("sess-example-1", app.input_runtime.entities.peerMentionsSlice()[0].id);
+    try std.testing.expectEqualStrings("backend", app.input_runtime.entities.peerMentionsSlice()[0].label);
 }
 
 test "mentionFooterRows preserves stale_agent when empty and filterMentionRowsForRole drops sibling and parent on instances" {

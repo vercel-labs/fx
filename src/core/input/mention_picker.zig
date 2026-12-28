@@ -27,13 +27,18 @@ const MatchClass = enum(u2) {
     }
 };
 
-/// How `name` matches `query`, ignoring ASCII case. An empty query matches
-/// every name as a prefix.
+fn stripQuotes(name: []const u8) []const u8 {
+    return if (name.len >= 2 and name[0] == '"' and name[name.len - 1] == '"') name[1 .. name.len - 1] else name;
+}
+
+/// How `name` matches `query`, ignoring ASCII case and matching surrounding `"`
+/// quotes. An empty query matches every name as a prefix.
 fn matchClass(name: []const u8, query: []const u8) MatchClass {
     if (query.len == 0) return .prefix;
-    if (std.ascii.eqlIgnoreCase(name, query)) return .exact;
-    if (std.ascii.startsWithIgnoreCase(name, query)) return .prefix;
-    if (isSubsequenceIgnoreCase(name, query)) return .other;
+    const unquoted = stripQuotes(name);
+    if (std.ascii.eqlIgnoreCase(unquoted, query)) return .exact;
+    if (std.ascii.startsWithIgnoreCase(unquoted, query)) return .prefix;
+    if (isSubsequenceIgnoreCase(unquoted, query)) return .other;
     return .none;
 }
 
@@ -75,7 +80,7 @@ pub const Kind = enum {
 /// the current main-loop turn.
 pub const AgentRow = struct {
     id: []const u8,
-    /// Text after `@` inserted when picking the row (never quoted).
+    /// Text after `@` inserted when picking the row (quoted with `"` when needed).
     mention: []const u8,
     kind: Kind,
     /// Short folder label for peers; empty for subagents.
@@ -156,7 +161,7 @@ fn lessThanIndex(ctx: SortContext, a_idx: usize, b_idx: usize) bool {
     if (a_peer) {
         if (a.same_folder != b.same_folder) return a.same_folder;
         if (a.activity_ms != b.activity_ms) return a.activity_ms > b.activity_ms;
-        const mention_ord = std.mem.order(u8, a.mention, b.mention);
+        const mention_ord = std.mem.order(u8, stripQuotes(a.mention), stripQuotes(b.mention));
         if (mention_ord != .eq) return mention_ord == .lt;
         const id_ord = std.mem.order(u8, a.id, b.id);
         if (id_ord != .eq) return id_ord == .lt;
@@ -286,6 +291,8 @@ test "matchClass and agentListsBeforeFiles rank exact over prefix over other" {
     try std.testing.expectEqual(MatchClass.other, matchClass("reviewer", "rvw"));
     try std.testing.expectEqual(MatchClass.none, matchClass("reviewer", "zz"));
     try std.testing.expectEqual(MatchClass.prefix, matchClass("reviewer", ""));
+    try std.testing.expectEqual(MatchClass.prefix, matchClass("\"release notes\"", "rel"));
+    try std.testing.expectEqual(MatchClass.exact, matchClass("\"release notes\"", "Release Notes"));
     try std.testing.expect(!agentListsBeforeFiles(matchClass("notes-bot", "notes"), .exact));
     try std.testing.expect(agentListsBeforeFiles(matchClass("notes", "notes"), .exact));
     try std.testing.expect(agentListsBeforeFiles(.prefix, .prefix));

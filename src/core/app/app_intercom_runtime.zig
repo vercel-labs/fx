@@ -63,6 +63,7 @@ const peer_muted_status_body = "Peer messages muted. Send a message to unmute.";
 const PeerEntry = struct {
     id: []const u8,
     handle: []const u8,
+    mention_token: []const u8,
     folder: []const u8,
     host: []const u8,
     mode: []const u8,
@@ -357,6 +358,8 @@ const HeldItem = struct {
     recipient_class: ?intercom.PeerClass = null,
     from_mode_buf: [16]u8 = undefined,
     from_mode_len: u8 = 0,
+    sender_title_buf: [48]u8 = @splat(0),
+    sender_title_len: u8 = 0,
     is_cli: bool = false,
 
     fn msgId(self: *const HeldItem) []const u8 {
@@ -365,6 +368,10 @@ const HeldItem = struct {
 
     fn fromMode(self: *const HeldItem) []const u8 {
         return self.from_mode_buf[0..@min(@as(usize, self.from_mode_len), self.from_mode_buf.len)];
+    }
+
+    fn senderTitle(self: *const HeldItem) []const u8 {
+        return self.sender_title_buf[0..@min(@as(usize, self.sender_title_len), self.sender_title_buf.len)];
     }
 };
 
@@ -1088,7 +1095,7 @@ pub fn Runtime(comptime App: type) type {
             if (refs.len == 0 or out.len == 0) return 0;
             var has_valid_peer = false;
             for (refs) |ref| {
-                if (ref.relation == .peer and agent_mentions.validId(ref.id) and agent_mentions.isPeerHandle(ref.label)) {
+                if (ref.relation == .peer and agent_mentions.validId(ref.id) and agent_mentions.isPeerMentionLabel(ref.label)) {
                     has_valid_peer = true;
                     break;
                 }
@@ -1138,7 +1145,7 @@ pub fn Runtime(comptime App: type) type {
             var count: usize = 0;
             for (refs) |ref| {
                 if (count == out.len) break;
-                if (ref.relation != .peer or !agent_mentions.validId(ref.id) or !agent_mentions.isPeerHandle(ref.label)) continue;
+                if (ref.relation != .peer or !agent_mentions.validId(ref.id) or !agent_mentions.isPeerMentionLabel(ref.label)) continue;
                 var peer_state: ?agent_mentions.PeerState = null;
                 for (scanned.found) |contact| {
                     if (std.mem.eql(u8, contact.id, ref.id) and std.mem.eql(u8, contact.host, host)) {
@@ -1867,7 +1874,7 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
                     return;
                 }
-                switch (deliverPeerMessage(app, arena.allocator(), io, dirs.scope, &drain, slot, g, id, agent, &presented.item.entry, id16, msg, null, awake_now, now)) {
+                switch (deliverPeerMessage(app, arena.allocator(), io, dirs.scope, &drain, slot, g, id, agent, &presented.item.entry, id16, msg, null, presented.item.senderTitle(), awake_now, now)) {
                     .delivered => {
                         const is_cli = presented.item.is_cli or std.mem.eql(u8, msg.from_id, "cli");
                         if (decision == .always and !is_cli) {
@@ -2024,6 +2031,7 @@ pub fn Runtime(comptime App: type) type {
             sender_class: ?intercom.PeerClass,
             recipient_class: ?intercom.PeerClass,
             from_mode: []const u8,
+            sender_title: []const u8,
             is_cli: bool,
         ) bool {
             const was_empty = (slot.holds == null) or slot.holds.?.isEmpty();
@@ -2039,6 +2047,14 @@ pub fn Runtime(comptime App: type) type {
             const mode_len = @min(from_mode.len, item.from_mode_buf.len);
             @memcpy(item.from_mode_buf[0..mode_len], from_mode[0..mode_len]);
             item.from_mode_len = @intCast(mode_len);
+            if (!is_cli and intercom.isUsableTitle(sender_title)) {
+                var title_tmp: [48]u8 = undefined;
+                if (intercom.formatTitleExcerpt(sender_title, item.sender_title_buf.len, &title_tmp)) |excerpt| {
+                    const title_len = @min(excerpt.len, item.sender_title_buf.len);
+                    @memcpy(item.sender_title_buf[0..title_len], excerpt[0..title_len]);
+                    item.sender_title_len = @intCast(title_len);
+                }
+            }
             if (!holds.pushBack(item)) return false;
             if (was_empty) {
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
@@ -2145,11 +2161,11 @@ pub fn Runtime(comptime App: type) type {
                     }
                     continue;
                 }
-                var from_buf: [intercom.max_handle_bytes + 1]u8 = undefined;
-                var to_buf: [intercom.max_handle_bytes + 1]u8 = undefined;
-                const from_label = formatPeerLabel(msg.from_id, item.is_cli, &from_buf);
-                const to_label = formatPeerLabel(chat.id, false, &to_buf);
-                var label_buf: [intercom.max_handle_bytes * 2 + 24]u8 = undefined;
+                var from_buf: [max_peer_label_bytes]u8 = undefined;
+                var to_buf: [max_peer_label_bytes]u8 = undefined;
+                const from_label = formatPeerLabel(msg.from_id, item.senderTitle(), item.is_cli, &from_buf);
+                const to_label = formatPeerLabel(chat.id, chat.title, false, &to_buf);
+                var label_buf: [max_peer_label_bytes * 2 + 24]u8 = undefined;
                 const label = std.mem.print(&label_buf, "peer_message {s} -> {s}", .{ from_label, to_label }) catch "peer_message";
                 const preview_end = text_utils.utf8BackwardBoundary(msg.body, @min(msg.body.len, max_preview_bytes));
                 const allow_session = !item.is_cli and
@@ -2752,7 +2768,7 @@ pub fn Runtime(comptime App: type) type {
                 if (guard_rejection) |rej| {
                     if (rej.reason == .cross_class or rej.reason == .untrusted_folder) {
                         const reason: intercom.HoldReason = if (rej.reason == .cross_class) .cross_class else .untrusted_folder;
-                        if (!enqueueHeldEntry(app, slot, chat, entry.*, reason, sender_info.started_ms, effective_sender_class, recipient_class, msg.from_mode.label(), is_cli)) {
+                        if (!enqueueHeldEntry(app, slot, chat, entry.*, reason, sender_info.started_ms, effective_sender_class, recipient_class, msg.from_mode.label(), sender_info.title(), is_cli)) {
                             slot.drain_retry_needed = true;
                         }
                         non_inflight_remaining = true;
@@ -2798,7 +2814,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     null;
 
-                switch (deliverPeerMessage(app, a, io, scope_dir, &drain, slot, guards, chat.id, chat.agent, entry, id16, msg, forwarded_intent, awake_now, now)) {
+                switch (deliverPeerMessage(app, a, io, scope_dir, &drain, slot, guards, chat.id, chat.agent, entry, id16, msg, forwarded_intent, sender_info.title(), awake_now, now)) {
                     .delivered => {
                         delivered_count += 1;
                         delivered_bytes +|= msg.body.len;
@@ -2838,6 +2854,7 @@ pub fn Runtime(comptime App: type) type {
             id16: [16]u8,
             msg: intercom.SpoolMessage,
             forwarded_intent: ?[]const u8,
+            sender_title: []const u8,
             awake_now: i64,
             now: i64,
         ) DeliverOutcome {
@@ -2875,7 +2892,14 @@ pub fn Runtime(comptime App: type) type {
 
             const is_cli = msg.source == .cli or std.mem.eql(u8, msg.from_id, "cli");
             var from_name_buf: [intercom.max_handle_bytes]u8 = undefined;
-            const from_name = if (is_cli) "cli" else intercom.formatHandle(msg.from_id, false, &from_name_buf) orelse msg.from_id;
+            const from_name = if (is_cli)
+                "cli"
+            else if (intercom.isUsableTitle(sender_title))
+                sender_title
+            else if (intercom.isUsableTitle(msg.from_name))
+                msg.from_name
+            else
+                intercom.formatHandle(msg.from_id, false, &from_name_buf) orelse msg.from_id;
             const framed = agent_frame.peerMessage(a, .{
                 .name = from_name,
                 .peer_id = msg.from_id,
@@ -3137,6 +3161,7 @@ fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact, self_id:
     var list: std.ArrayList(PeerEntry) = .empty;
     try list.ensureTotalCapacity(arena, found.len);
     var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
+    var tok_buf: [agent_mentions.max_name_bytes]u8 = undefined;
     for (found, 0..) |entry, idx| {
         var collides = if (self_id) |own| intercom.sameBaseHandle(entry.id, own) else false;
         if (!collides) {
@@ -3149,10 +3174,15 @@ fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact, self_id:
             }
         }
         const formatted = intercom.formatHandle(entry.id, collides, &handle_buf) orelse continue;
+        const mention = if (intercom.isUsableTitle(entry.title))
+            agent_mentions.formatMentionToken(entry.title, &tok_buf) orelse formatted
+        else
+            formatted;
         // check_alloc_literals: all duplicated slices live in `snap.arena`, freed on `errdefer` or `PeerSnapshot.deinit`.
         list.appendAssumeCapacity(.{
             .id = try arena.dupe(u8, entry.id),
             .handle = try arena.dupe(u8, formatted),
+            .mention_token = try arena.dupe(u8, mention),
             .folder = try arena.dupe(u8, entry.folder),
             .host = try arena.dupe(u8, entry.host),
             .mode = try arena.dupe(u8, entry.mode),
@@ -3230,8 +3260,16 @@ fn clearSlotGrants(alloc: Allocator, slot: *OfferSlot) void {
     slot.grants = null;
 }
 
-fn formatPeerLabel(from_id: []const u8, is_cli: bool, buf: *[intercom.max_handle_bytes + 1]u8) []const u8 {
+const max_peer_label_bytes = @max(48, intercom.max_handle_bytes) + 1;
+
+fn formatPeerLabel(from_id: []const u8, title: []const u8, is_cli: bool, buf: *[max_peer_label_bytes]u8) []const u8 {
     if (is_cli or std.mem.eql(u8, from_id, "cli")) return "cli";
+    if (intercom.isUsableTitle(title)) {
+        var excerpt_buf: [max_peer_label_bytes - 1]u8 = undefined;
+        if (intercom.formatTitleExcerpt(title, excerpt_buf.len, &excerpt_buf)) |excerpt| {
+            return std.mem.print(buf, "@{s}", .{excerpt}) catch "peer";
+        }
+    }
     var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
     const handle = intercom.formatHandle(from_id, false, &handle_buf) orelse from_id;
     return std.mem.print(buf, "@{s}", .{handle}) catch "peer";
@@ -3848,6 +3886,12 @@ const SenderTrust = struct {
     started_ms: ?i64 = null,
     cross_folder: bool = true,
     mode_is_auto: bool = false,
+    title_buf: [64]u8 = @splat(0),
+    title_len: u8 = 0,
+
+    fn title(self: *const SenderTrust) []const u8 {
+        return self.title_buf[0..self.title_len];
+    }
 };
 
 fn resolveSenderTrust(
@@ -3869,12 +3913,21 @@ fn resolveSenderTrust(
     for (scanned.found) |entry| {
         if (!std.mem.eql(u8, entry.id, msg.from_id)) continue;
         if (!std.mem.eql(u8, entry.host, host)) return .{};
-        return .{
+        var out: SenderTrust = .{
             .class = intercom.PeerClass.classifyMode(entry.mode),
             .started_ms = entry.started_ms,
             .cross_folder = !std.mem.eql(u8, entry.folder, workspace_root),
             .mode_is_auto = std.mem.eql(u8, entry.mode, "auto"),
         };
+        if (intercom.isUsableTitle(entry.title)) {
+            var title_tmp: [64]u8 = undefined;
+            if (intercom.formatTitleExcerpt(entry.title, out.title_buf.len, &title_tmp)) |excerpt| {
+                const title_len = @min(excerpt.len, out.title_buf.len);
+                @memcpy(out.title_buf[0..title_len], excerpt[0..title_len]);
+                out.title_len = @intCast(title_len);
+            }
+        }
+        return out;
     }
     return .{};
 }

@@ -73,14 +73,18 @@ fn continuesNameAt(text: []const u8, index: usize) bool {
     return text[index] == '.' and index + 1 < text.len and isNameByte(text[index + 1]);
 }
 
-/// Whether `text` reads `@name` starting at `at` and ending at a byte that
-/// cannot continue a mention name. Trailing `.` ends the mention rather than
-/// extending it; interior `.` followed by `[a-zA-Z0-9_-]` continues it.
+/// Whether `text` reads `@name` starting at `at`. Quoted names (`"..."`) end at
+/// their closing quote; unquoted names must end at a byte that cannot continue
+/// a mention name (trailing `.` ends the mention, while interior `.` followed
+/// by `[a-zA-Z0-9_-]` continues it).
 pub fn readsIn(text: []const u8, at: usize, name: []const u8) bool {
-    if (name.len == 0 or name[0] == '.' or name[name.len - 1] == '.') return false;
+    if (name.len == 0) return false;
+    const quoted = name.len >= 2 and name[0] == '"' and name[name.len - 1] == '"';
+    if (!quoted and (name[0] == '.' or name[name.len - 1] == '.')) return false;
     const end = std.math.add(usize, at, 1 + name.len) catch return false;
     if (end > text.len) return false;
     if (text[at] != '@' or !std.mem.eql(u8, text[at + 1 .. end], name)) return false;
+    if (quoted) return true;
     return !continuesNameAt(text, end);
 }
 
@@ -107,6 +111,110 @@ pub fn isPeerHandle(name: []const u8) bool {
         if (!isAgentNameByte(byte)) return false;
     }
     return true;
+}
+
+fn isSimpleTitleToken(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_name_bytes) return false;
+    for (name, 0..) |byte, i| {
+        if (byte == '.') {
+            if (i == 0 or i + 1 == name.len or !isNameByte(name[i + 1])) return false;
+            continue;
+        }
+        if (!isNameByte(byte)) return false;
+    }
+    return true;
+}
+
+fn isBidiControl(cp: u21) bool {
+    return cp == 0x061C or
+        (cp >= 0x200E and cp <= 0x200F) or
+        (cp >= 0x202A and cp <= 0x202E) or
+        (cp >= 0x2066 and cp <= 0x2069);
+}
+
+fn decodeUtf8(bytes: []const u8) ?struct { cp: u21, width: u3 } {
+    const width = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return null;
+    if (width > bytes.len) return null;
+    const cp: u21 = switch (width) {
+        1 => bytes[0],
+        2 => std.unicode.utf8Decode2(bytes[0..2].*) catch return null,
+        3 => std.unicode.utf8Decode3(bytes[0..3].*) catch return null,
+        4 => std.unicode.utf8Decode4(bytes[0..4].*) catch return null,
+        else => return null,
+    };
+    return .{ .cp = cp, .width = width };
+}
+
+/// Whether `name` is a valid peer mention label (without leading `@`): either a
+/// simple ASCII token (`[A-Za-z0-9._-]`, no leading/trailing `.` or `..`) or a
+/// double-quoted valid UTF-8 title without leading/trailing spaces, control
+/// bytes, `"`, `\`, `<`, `>`, or bidi control codepoints, up to `max_name_bytes`.
+pub fn isPeerMentionLabel(name: []const u8) bool {
+    if (isSimpleTitleToken(name)) return true;
+    if (name.len < 3 or name.len > max_name_bytes) return false;
+    if (name[0] != '"' or name[name.len - 1] != '"') return false;
+    const inner = name[1 .. name.len - 1];
+    if (inner.len == 0 or inner[0] == ' ' or inner[inner.len - 1] == ' ') return false;
+    for (inner) |byte| {
+        if (byte < 0x20 or byte == 0x7f or byte == '"' or byte == '\\' or byte == '<' or byte == '>') return false;
+    }
+    const view = std.unicode.Utf8View.init(inner) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (isBidiControl(cp)) return false;
+    }
+    return true;
+}
+
+/// Formats `display` as a peer mention label (without leading `@`) into `buf`:
+/// unquoted when already a simple title token, otherwise sanitized and wrapped
+/// in matching `"` quotes within `max_name_bytes` on UTF-8 codepoint boundaries.
+/// Returns `null` when nothing usable remains.
+pub fn formatMentionToken(display: []const u8, buf: *[max_name_bytes]u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, display, " \t\r\n");
+    if (isSimpleTitleToken(trimmed)) {
+        @memcpy(buf[0..trimmed.len], trimmed);
+        return buf[0..trimmed.len];
+    }
+    const inner_buf = buf[1 .. max_name_bytes - 1];
+    var inner_len: usize = 0;
+    var pending_space = false;
+    var i: usize = 0;
+    while (i < trimmed.len) {
+        const byte = trimmed[i];
+        if (std.ascii.isWhitespace(byte)) {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if (byte < 0x20 or byte == 0x7f or byte == '"' or byte == '\\' or byte == '<' or byte == '>') {
+            i += 1;
+            continue;
+        }
+        const decoded = decodeUtf8(trimmed[i..]) orelse {
+            i += 1;
+            continue;
+        };
+        const width: usize = decoded.width;
+        const seq = trimmed[i..][0..width];
+        i += width;
+        if (isBidiControl(decoded.cp)) continue;
+        const need_space = inner_len > 0 and pending_space;
+        pending_space = false;
+        const extra: usize = if (need_space) 1 else 0;
+        if (extra + width > inner_buf.len - inner_len) break;
+        if (need_space) {
+            inner_buf[inner_len] = ' ';
+            inner_len += 1;
+        }
+        @memcpy(inner_buf[inner_len..][0..width], seq);
+        inner_len += width;
+    }
+    while (inner_len > 0 and inner_buf[inner_len - 1] == ' ') inner_len -= 1;
+    if (inner_len == 0) return null;
+    buf[0] = '"';
+    buf[1 + inner_len] = '"';
+    return buf[0 .. 2 + inner_len];
 }
 
 /// Whether `id` is a valid session or agent id: 1 to `max_id_bytes` of ASCII
@@ -173,7 +281,7 @@ pub fn deinitRefs(alloc: Allocator, refs: *std.ArrayList(Ref)) void {
 
 fn labelValidFor(relation: Relation, label: []const u8) bool {
     return switch (relation) {
-        .peer => isPeerHandle(label),
+        .peer => isPeerMentionLabel(label),
         .subagent => isAgentName(label),
     };
 }
@@ -287,16 +395,17 @@ const EncodedPeer = struct {
 /// invalid `session_id` or `handle` (including empty values) are dropped,
 /// duplicate `session_id`s keep the first entry, and at most
 /// `max_refs_per_prompt` entries are written. Returns `null` when `resolved` is
-/// empty or no valid entries remain. Because `validId` and `isPeerHandle` allow
-/// only `[A-Za-z0-9._-]`, no emitted value can inject markup, control bytes, or
-/// JSON delimiters. Caller owns the returned slice.
+/// empty or no valid entries remain. Because `validId` and `isPeerMentionLabel`
+/// reject control bytes, bidi controls, `<`, `>`, `\`, and interior `"`, and
+/// `std.json.Stringify` escapes surrounding quotes, no emitted value can inject
+/// markup or break JSON framing. Caller owns the returned slice.
 pub fn formatContextBlock(alloc: Allocator, resolved: []const ResolvedPeer) Allocator.Error!?[]u8 {
     if (resolved.len == 0) return null;
     var items: [max_refs_per_prompt]EncodedPeer = undefined;
     var count: usize = 0;
     outer: for (resolved) |entry| {
         if (count == max_refs_per_prompt) break;
-        if (!validId(entry.session_id) or !isPeerHandle(entry.handle)) continue;
+        if (!validId(entry.session_id) or !isPeerMentionLabel(entry.handle)) continue;
         for (items[0..count]) |earlier| {
             if (std.mem.eql(u8, earlier.session_id, entry.session_id)) continue :outer;
         }
@@ -372,7 +481,8 @@ test "bindOnPick enforces max_refs_per_prompt of 32, replaces overlaps, and reje
     try std.testing.expect(!try bindOnPick(alloc, &refs, .{ .start = 0, .len = 4, .relation = .peer, .id = "", .label = "fox" }));
     try std.testing.expect(!try bindOnPick(alloc, &refs, .{ .start = 0, .len = 4, .relation = .peer, .id = ".hidden", .label = "fox" }));
     try std.testing.expect(!try bindOnPick(alloc, &refs, .{ .start = 0, .len = 4, .relation = .peer, .id = "bad/id", .label = "fox" }));
-    try std.testing.expect(!try bindOnPick(alloc, &refs, .{ .start = 0, .len = 4, .relation = .peer, .id = "s1", .label = "Fox" }));
+    try std.testing.expect(!try bindOnPick(alloc, &refs, .{ .start = 0, .len = 8, .relation = .peer, .id = "s1", .label = "bad fox" }));
+    try std.testing.expect(!try bindOnPick(alloc, &refs, .{ .start = 0, .len = 4, .relation = .subagent, .id = "s1", .label = "Fox" }));
     try std.testing.expect(!try bindOnPick(alloc, &refs, .{ .start = 0, .len = 5, .relation = .peer, .id = "s1", .label = "fox" }));
     try std.testing.expect(!try bindOnPick(alloc, &refs, .{ .start = 0, .len = 6, .relation = .subagent, .id = "s1", .label = "a.b12" }));
     try std.testing.expectEqual(@as(usize, 0), refs.items.len);
@@ -485,7 +595,7 @@ test "formatContextBlock emits validated session_id, handle, and state only and 
         .{ .session_id = "bad</agent_mentions>", .handle = "calm-fox", .state = .idle },
         .{ .session_id = ".leading-dot", .handle = "calm-fox", .state = .working },
         .{ .session_id = "sess-ok", .handle = "", .state = .idle },
-        .{ .session_id = "sess-ok", .handle = "Bad-Handle", .state = .idle },
+        .{ .session_id = "sess-ok", .handle = "bad handle", .state = .idle },
         .{ .session_id = "sess-ok", .handle = "fox</agent_mentions>", .state = .working },
     }) == null);
 
@@ -522,4 +632,82 @@ test "bindOnPick and dupeRefs are atomic across allocation failures" {
             for (refs) |ref| _ = try bindOnPick(alloc, &list, ref);
         }
     }.run, .{&sample});
+}
+
+test "peer mention labels, formatMentionToken, readsIn, and formatContextBlock support quoted titles" {
+    try std.testing.expect(isPeerMentionLabel("round-yak.22f7"));
+    try std.testing.expect(isPeerMentionLabel("Backend"));
+    try std.testing.expect(isPeerMentionLabel("API_v2"));
+    try std.testing.expect(isPeerMentionLabel("\"Release Notes\""));
+    try std.testing.expect(isPeerMentionLabel("\"café\""));
+    try std.testing.expect(!isPeerMentionLabel(""));
+    try std.testing.expect(!isPeerMentionLabel(".Backend"));
+    try std.testing.expect(!isPeerMentionLabel("Backend."));
+    try std.testing.expect(!isPeerMentionLabel("Back..end"));
+    try std.testing.expect(!isPeerMentionLabel("Release Notes"));
+    try std.testing.expect(!isPeerMentionLabel("\"\""));
+    try std.testing.expect(!isPeerMentionLabel("\" \""));
+    try std.testing.expect(!isPeerMentionLabel("\" Release\""));
+    try std.testing.expect(!isPeerMentionLabel("\"Release \""));
+    try std.testing.expect(!isPeerMentionLabel("\"a\"b\""));
+    try std.testing.expect(!isPeerMentionLabel("\"a\\b\""));
+    try std.testing.expect(!isPeerMentionLabel("\"a<b>\""));
+    try std.testing.expect(!isPeerMentionLabel("\"a\x1bb\""));
+    try std.testing.expect(!isPeerMentionLabel("\"a\x7fb\""));
+    try std.testing.expect(!isPeerMentionLabel("\"a\u{202E}b\""));
+    try std.testing.expect(!isPeerMentionLabel("\"a\u{061C}b\""));
+    try std.testing.expect(!isPeerMentionLabel("\"a\xffb\""));
+    var max_quoted: [max_name_bytes]u8 = @splat('a');
+    max_quoted[0] = '"';
+    max_quoted[max_quoted.len - 1] = '"';
+    var over_quoted: [max_name_bytes + 1]u8 = @splat('a');
+    over_quoted[0] = '"';
+    over_quoted[over_quoted.len - 1] = '"';
+    try std.testing.expect(isPeerMentionLabel(&max_quoted));
+    try std.testing.expect(!isPeerMentionLabel(&over_quoted));
+
+    var buf: [max_name_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("backend", formatMentionToken("backend", &buf).?);
+    try std.testing.expectEqualStrings("API_v2", formatMentionToken("  API_v2 ", &buf).?);
+    const quoted = formatMentionToken("Release Notes", &buf).?;
+    try std.testing.expectEqualStrings("\"Release Notes\"", quoted);
+    try std.testing.expect(isPeerMentionLabel(quoted));
+    const cleaned = formatMentionToken("a<b\"c>d\x1be\\f\u{202E}g\t\nh", &buf).?;
+    try std.testing.expectEqualStrings("\"abcdefg h\"", cleaned);
+    try std.testing.expect(isPeerMentionLabel(cleaned));
+    try std.testing.expect(formatMentionToken("  <>\"\x1b ", &buf) == null);
+    var utf8_in: [max_name_bytes - 1]u8 = @splat('a');
+    @memcpy(utf8_in[max_name_bytes - 3 ..], "é");
+    var utf8_expected: [max_name_bytes - 1]u8 = @splat('a');
+    utf8_expected[0] = '"';
+    utf8_expected[utf8_expected.len - 1] = '"';
+    const utf8_edge = formatMentionToken(&utf8_in, &buf).?;
+    try std.testing.expectEqualStrings(&utf8_expected, utf8_edge);
+    try std.testing.expect(isPeerMentionLabel(utf8_edge));
+
+    try std.testing.expect(readsIn("ask @\"Release Notes\" now", 4, "\"Release Notes\""));
+    try std.testing.expect(readsIn("@\"Release Notes\", ok", 0, "\"Release Notes\""));
+    try std.testing.expect(readsIn("@\"Release Notes\"x", 0, "\"Release Notes\""));
+    try std.testing.expect(!readsIn("@\"Release Note\"", 0, "\"Release Notes\""));
+    try std.testing.expect(!readsIn("ask \"Release Notes\"", 4, "\"Release Notes\""));
+
+    const alloc = std.testing.allocator;
+    var refs: std.ArrayList(Ref) = .empty;
+    defer deinitRefs(alloc, &refs);
+    try std.testing.expect(try bindOnPick(alloc, &refs, .{
+        .start = 0,
+        .len = "@\"Release Notes\"".len,
+        .relation = .peer,
+        .id = "sess-rel",
+        .label = "\"Release Notes\"",
+    }));
+    const block = (try formatContextBlock(alloc, &.{
+        .{ .session_id = "sess-rel", .handle = "\"Release Notes\"", .state = .idle },
+        .{ .session_id = "sess-bad", .handle = "\"a\u{202E}b\"", .state = .idle },
+    })).?;
+    defer alloc.free(block);
+    try std.testing.expectEqualStrings(
+        "<agent_mentions>\n[{\"session_id\":\"sess-rel\",\"handle\":\"\\\"Release Notes\\\"\",\"state\":\"idle\"}]\n</agent_mentions>",
+        block,
+    );
 }
