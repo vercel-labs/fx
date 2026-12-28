@@ -174,6 +174,7 @@ pub const no_human_approval: HumanApprovalProvenance = .{ .kind = .none, .shell_
 pub const PermissionOutcome = struct {
     decision: types.ToolPermissionDecision = .policy_denied,
     execution_authority: ?ToolExecutionAuthority = null,
+    expected_read_identity: ?*const file_mutation_contract.FileIdentity = null,
     human_approval: HumanApprovalProvenance = no_human_approval,
     denial_reason: ?types.ToolPermissionDenialReason = null,
     requirement: ?PermissionRequirement = null,
@@ -207,16 +208,8 @@ const DefaultApproval = union(enum) {
 };
 
 /// Out of memory is returned: treating it as a planning failure drops the
-/// plan's refusal reason, such as `unsafe_git`.
-fn defaultForRunCommand(
-    alloc: std.mem.Allocator,
-    command_ctx: CommandContext,
-    permission_mode: types.PermissionMode,
-) std.mem.Allocator.Error!DefaultApproval {
-    return defaultForRunCommandWithUserGit(alloc, command_ctx, permission_mode, false, null);
-}
-
-/// Like `defaultForRunCommand`, also allowing local `.user` `.auto` git-only plans.
+/// plan's refusal reason, such as `unsafe_git`. When `allow_user_git` is true,
+/// local `.user` `.auto` git-only plans are also admitted without shell approval.
 pub fn defaultForRunCommandWithUserGit(alloc: std.mem.Allocator, command_ctx: CommandContext, permission_mode: types.PermissionMode, allow_user_git: bool, checked_cwd: ?*bool) std.mem.Allocator.Error!DefaultApproval {
     const user_git_only = command_ctx.environment == .user and allow_user_git and permission_mode == .auto and command_ctx.placement == .local;
     const requires_shell_authority = command_ctx.execution_mode == .tty or
@@ -249,7 +242,7 @@ test "normalized default emits direct-only only for a direct plan" {
         .resolved_cwd = "/workspace",
         .target_os = .macos,
     };
-    const direct = try defaultForRunCommand(std.testing.allocator, direct_ctx, .ask);
+    const direct = try defaultForRunCommandWithUserGit(std.testing.allocator, direct_ctx, .ask, false, null);
     switch (direct) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(direct_ctx)),
         .approval_required => return error.TestExpectedDirectOnly,
@@ -262,7 +255,7 @@ test "normalized default emits direct-only only for a direct plan" {
     };
     try std.testing.expectEqual(
         command_effect.ApprovalReason.filesystem_write,
-        (try defaultForRunCommand(std.testing.allocator, write_ctx, .ask)).approval_required,
+        (try defaultForRunCommandWithUserGit(std.testing.allocator, write_ctx, .ask, false, null)).approval_required,
     );
 }
 
@@ -276,7 +269,7 @@ test "explicit user environment always requires shell authority" {
     for ([_]types.PermissionMode{ .auto, .ask }) |permission_mode| {
         try std.testing.expectEqual(
             command_effect.ApprovalReason.dynamic_shell,
-            (try defaultForRunCommand(std.testing.allocator, user_ctx, permission_mode)).approval_required,
+            (try defaultForRunCommandWithUserGit(std.testing.allocator, user_ctx, permission_mode, false, null)).approval_required,
         );
     }
 }
@@ -288,20 +281,20 @@ test "explicit clean environment is direct only in automatic mode" {
         .target_os = .macos,
         .environment = .{ .clean = "/bin/zsh" },
     };
-    const automatic = try defaultForRunCommand(std.testing.allocator, clean_ctx, .auto);
+    const automatic = try defaultForRunCommandWithUserGit(std.testing.allocator, clean_ctx, .auto, false, null);
     switch (automatic) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(clean_ctx)),
         .approval_required => return error.TestExpectedDirectOnly,
     }
     try std.testing.expectEqual(
         command_effect.ApprovalReason.dynamic_shell,
-        (try defaultForRunCommand(std.testing.allocator, clean_ctx, .ask)).approval_required,
+        (try defaultForRunCommandWithUserGit(std.testing.allocator, clean_ctx, .ask, false, null)).approval_required,
     );
     var write_ctx = clean_ctx;
     write_ctx.command = "touch created.txt";
     try std.testing.expectEqual(
         command_effect.ApprovalReason.filesystem_write,
-        (try defaultForRunCommand(std.testing.allocator, write_ctx, .auto)).approval_required,
+        (try defaultForRunCommandWithUserGit(std.testing.allocator, write_ctx, .auto, false, null)).approval_required,
     );
 }
 
@@ -312,7 +305,7 @@ fn checkCleanPlanAllocationFailures(alloc: std.mem.Allocator) !void {
         .target_os = .macos,
         .environment = .{ .clean = "/bin/zsh" },
     };
-    switch (try defaultForRunCommand(alloc, clean_ctx, .auto)) {
+    switch (try defaultForRunCommandWithUserGit(alloc, clean_ctx, .auto, false, null)) {
         .direct_only => {},
         .approval_required => return error.TestExpectedDirectOnly,
     }

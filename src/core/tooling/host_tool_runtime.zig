@@ -146,7 +146,6 @@ pub const Runtime = struct {
                 .decode = decode,
                 .call = call,
                 .reads_only_fn = readsOnly,
-                .irreversible_fn = irreversible,
             };
         }
 
@@ -187,7 +186,6 @@ pub fn providerProjection(tool: tool_dispatch.Tool) tool_dispatch.Tool {
     projected.decode = decode;
     projected.call = call;
     projected.reads_only_fn = readsOnly;
-    projected.irreversible_fn = irreversible;
     return projected;
 }
 
@@ -248,10 +246,6 @@ fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
-fn irreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 fn writeTestProviderAdvertisement(
     _: Allocator,
     writer: *std.Io.Writer,
@@ -268,7 +262,6 @@ const test_provider_tool = tool_dispatch.Tool{
     .decode = decode,
     .call = call,
     .reads_only_fn = readsOnly,
-    .irreversible_fn = irreversible,
 };
 
 test "host tool runtime validates and preserves raw schemas" {

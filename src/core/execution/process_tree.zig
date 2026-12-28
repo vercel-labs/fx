@@ -434,16 +434,12 @@ pub const Tracker = struct {
     /// some of them another way, such as by process group, before this
     /// tracker kills the rest. That kill resumes any stopped process that
     /// neither kill reached.
-    pub fn stopAll(self: *Tracker) void {
+    fn stopAll(self: *Tracker) void {
         self.stopProcessesWith(null, SystemSignalEffects);
     }
 
-    /// Whether `stopUntilNoneNew` ended on a listing that found nothing new,
-    /// or after its last round with processes that still started more.
-    pub const StopRounds = enum { settled, kept_growing };
-
     /// How `stopUntilNoneNew` runs, and what its trace lines name.
-    pub const StopRoundsOptions = struct {
+    const StopRoundsOptions = struct {
         /// The scope of its trace lines.
         trace_scope: []const u8,
         /// Names the tree in its trace lines, such as "check 4242".
@@ -467,7 +463,7 @@ pub const Tracker = struct {
     /// a listing that finds nothing new has found everything. Each round
     /// waits at most `land_ms`, and after `max_rounds` the caller kills what
     /// the tracker has.
-    pub fn stopUntilNoneNew(self: *Tracker, root: std.posix.pid_t, options: StopRoundsOptions) StopRounds {
+    pub fn stopUntilNoneNew(self: *Tracker, root: std.posix.pid_t, options: StopRoundsOptions) void {
         for (0..options.max_rounds) |_| {
             self.stopAll();
             if (options.after_stop) |hook| hook(root);
@@ -476,10 +472,9 @@ pub const Tracker = struct {
             const known = self.processes.items.len;
             self.refresh(root) catch |err| debug_trace.logfDynamic(options.trace_scope, "{s}: could not list the processes it started again err={s}", .{ options.subject, @errorName(err) });
             if (options.after_relisting) |hook| hook(root);
-            if (self.processes.items.len == known) return .settled;
+            if (self.processes.items.len == known) return;
         }
         debug_trace.logfDynamic(options.trace_scope, "{s}: what it started still started more after {d} stops; killing what the listings found", .{ options.subject, options.max_rounds });
-        return .kept_growing;
     }
 
     /// Waits, `land_ms` at most, until every tracked process, the root among
@@ -1460,32 +1455,32 @@ fn shouldSignalProcess(
     return actual != preserved;
 }
 
-fn inspectProcessGroup(pid: std.posix.pid_t) ProcessGroupState {
+const PosixIdKind = enum { process_group, session };
+
+fn inspectPosixId(comptime State: type, comptime kind: PosixIdKind, pid: std.posix.pid_t) State {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return .unavailable;
     }
-    const process_group = getpgid(pid);
-    if (process_group >= 0) return .{ .found = process_group };
-    return switch (std.c.errno(process_group)) {
+    const value = switch (kind) {
+        .process_group => getpgid(pid),
+        .session => getsid(pid),
+    };
+    if (value >= 0) return .{ .found = value };
+    return switch (std.c.errno(value)) {
         .SRCH => .vanished,
         else => .unavailable,
     };
+}
+
+fn inspectProcessGroup(pid: std.posix.pid_t) ProcessGroupState {
+    return inspectPosixId(ProcessGroupState, .process_group, pid);
+}
+
+fn inspectSession(pid: std.posix.pid_t) SessionState {
+    return inspectPosixId(SessionState, .session, pid);
 }
 
 extern "c" fn getpgid(pid: std.posix.pid_t) std.posix.pid_t;
-
-fn inspectSession(pid: std.posix.pid_t) SessionState {
-    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
-        return .unavailable;
-    }
-    const session = getsid(pid);
-    if (session >= 0) return .{ .found = session };
-    return switch (std.c.errno(session)) {
-        .SRCH => .vanished,
-        else => .unavailable,
-    };
-}
-
 extern "c" fn getsid(pid: std.posix.pid_t) std.posix.pid_t;
 
 /// Reads a task's whole `children` list into `out`. It is a seq file, and
@@ -4150,7 +4145,7 @@ fn sampleMacOSTrackedActivity(
     } };
 }
 
-fn readLinuxProcFile(file: std.Io.File, buffer: []u8) !usize {
+pub fn readLinuxProcFile(file: std.Io.File, buffer: []u8) !usize {
     if (comptime builtin.target.os.tag != .linux) return error.ProcessTreeUnsupported;
     while (true) {
         const result = std.posix.system.read(file.handle, buffer.ptr, buffer.len);

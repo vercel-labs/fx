@@ -73,24 +73,13 @@ pub fn writeTableCellInline(
 pub const builds_previews = !(host_target.is_wasm and build_options.wasm_surface == .core);
 
 /// open_end shows an unfinished line as if the stream ended now, so no raw mark shows.
-pub const Mode = union(enum) {
+pub const Mode = enum {
     committed,
-    /// Set to true when an open-end rule changes the text.
-    open_end: *bool,
+    open_end,
 
     pub fn isOpenEnd(self: Mode) bool {
         if (comptime !builds_previews) return false;
-        return switch (self) {
-            .committed => false,
-            .open_end => true,
-        };
-    }
-
-    fn noteFired(self: Mode) void {
-        switch (self) {
-            .committed => {},
-            .open_end => |fired| fired.* = true,
-        }
+        return self == .open_end;
     }
 };
 
@@ -149,7 +138,6 @@ fn renderInline(
     var end_closes: std.ArrayList(u32) = .empty;
     defer end_closes.deinit(alloc);
     try matchDelimiters(alloc, tokens.items, &matches, &end_closes, options.mode);
-    if (scan.rule_fired or end_closes.items.len > 0 or finalRunLeftLiteral(tokens.items, scan.end)) options.mode.noteFired();
 
     const matched: Matched = .{ .matches = matches.items, .end_closes = end_closes.items, .end = scan.end };
     var drawing = options;
@@ -2070,8 +2058,7 @@ fn renderMode(alloc: Allocator, text: []const u8, open: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var link_id: u32 = 1;
-    var fired = false;
-    const mode: Mode = if (open) .{ .open_end = &fired } else .committed;
+    const mode: Mode = if (open) .open_end else .committed;
     try writeInline(alloc, text, &out, null, &link_id, mode);
     return out.toOwnedSlice(alloc);
 }
@@ -2592,8 +2579,7 @@ fn renderCellMode(alloc: Allocator, text: []const u8, open: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var link_id: u32 = 1;
-    var fired = false;
-    const mode: Mode = if (open) .{ .open_end = &fired } else .committed;
+    const mode: Mode = if (open) .open_end else .committed;
     try writeTableCellInline(alloc, text, &out, false, null, &link_id, mode);
     return out.toOwnedSlice(alloc);
 }
@@ -2715,9 +2701,8 @@ fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
 
         var open_tokens: std.ArrayList(Token) = .empty;
         defer open_tokens.deinit(alloc);
-        var fired = false;
-        const open_scan = try tokenize(alloc, text, &open_tokens, null, .{ .open_end = &fired }, table_cell, null);
-        if (try matchesLeaveOpener(alloc, open_tokens.items, .{ .open_end = &fired })) return error.OpenerLeftOpen;
+        const open_scan = try tokenize(alloc, text, &open_tokens, null, .open_end, table_cell, null);
+        if (try matchesLeaveOpener(alloc, open_tokens.items, .open_end)) return error.OpenerLeftOpen;
 
         const committed_out = if (table_cell) try renderCellMode(alloc, text, false) else try renderMode(alloc, text, false);
         defer alloc.free(committed_out);

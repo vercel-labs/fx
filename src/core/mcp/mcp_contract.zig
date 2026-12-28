@@ -75,17 +75,14 @@ pub const McpHttpHeaderEnv = struct {
 
 pub const McpAuthConfig = struct {
     resource: ?[]u8 = null,
-    issuer: ?[]u8 = null,
     client_id: ?[]u8 = null,
     client_secret_env: ?[]u8 = null,
     client_metadata_url: ?[]u8 = null,
     scopes: [][]u8 = &.{},
-    scopes_configured: bool = false,
     callback_port: ?u16 = null,
 
     pub fn deinit(self: *McpAuthConfig, alloc: Allocator) void {
         if (self.resource) |value| alloc.free(value);
-        if (self.issuer) |value| alloc.free(value);
         if (self.client_id) |value| alloc.free(value);
         if (self.client_secret_env) |value| alloc.free(value);
         if (self.client_metadata_url) |value| alloc.free(value);
@@ -190,20 +187,6 @@ pub const McpServerConfig = struct {
     operation_timeout_ms: u32 = default_operation_timeout_ms,
     restart_limit: u8 = default_restart_limit,
 
-    pub fn stdioCommand(self: *const McpServerConfig) error{McpInvalidServerConfig}![]const u8 {
-        if (self.transport != .stdio) return error.McpInvalidServerConfig;
-        const command = self.command orelse return error.McpInvalidServerConfig;
-        if (command.len == 0) return error.McpInvalidServerConfig;
-        return command;
-    }
-
-    pub fn remoteUrl(self: *const McpServerConfig) error{McpInvalidServerConfig}![]const u8 {
-        if (self.transport == .stdio) return error.McpInvalidServerConfig;
-        const url = self.url orelse return error.McpInvalidServerConfig;
-        if (url.len == 0) return error.McpInvalidServerConfig;
-        return url;
-    }
-
     pub fn deinit(self: *McpServerConfig, alloc: Allocator) void {
         alloc.free(self.name);
         if (self.command) |command| alloc.free(command);
@@ -219,30 +202,6 @@ pub const McpServerConfig = struct {
         self.* = undefined;
     }
 };
-
-test "MCP server configuration exposes only the active transport target" {
-    const stdio: McpServerConfig = .{ .name = "stdio", .command = "node" };
-    try std.testing.expectEqualStrings("node", try stdio.stdioCommand());
-    try std.testing.expectError(error.McpInvalidServerConfig, stdio.remoteUrl());
-
-    const remote: McpServerConfig = .{
-        .name = "remote",
-        .transport = .http,
-        .url = "https://example.test/mcp",
-    };
-    try std.testing.expectEqualStrings("https://example.test/mcp", try remote.remoteUrl());
-    try std.testing.expectError(error.McpInvalidServerConfig, remote.stdioCommand());
-
-    const missing_stdio: McpServerConfig = .{ .name = "missing" };
-    try std.testing.expectError(error.McpInvalidServerConfig, missing_stdio.stdioCommand());
-
-    const empty_remote: McpServerConfig = .{
-        .name = "empty",
-        .transport = .sse,
-        .url = "",
-    };
-    try std.testing.expectError(error.McpInvalidServerConfig, empty_remote.remoteUrl());
-}
 
 test "profile config warning owns a bounded key inline" {
     const warning = ProfileConfigWarning.init(

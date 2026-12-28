@@ -30,7 +30,6 @@ pub const default_skipped_names = [_][]const u8{ ".git", ".zig-cache", "zig-out"
 /// through trees with millions of non-matching files.
 pub const default_max_visited_files: usize = 2_000_000;
 
-pub const Kind = tree_mod.Kind;
 pub const Entry = tree_mod.Entry;
 
 /// Thread-safe, allocation-free predicate deciding whether a discovered
@@ -109,7 +108,7 @@ pub const Result = struct {
 
 pub const Error = error{ OutOfMemory, Canceled, RootUnavailable };
 
-pub const ImmediateOptions = struct {
+const ImmediateOptions = struct {
     /// Stop reading entries past this count and report `incomplete`, keeping
     /// immediate-directory work bounded and deterministic.
     max_entries: usize = 2048,
@@ -123,10 +122,9 @@ pub const ImmediateOptions = struct {
     /// Folder and file names skipped outside repositories and below an
     /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = &default_skipped_names,
-    include_hidden: bool = false,
 };
 
-pub const ImmediateFiles = struct {
+const ImmediateFiles = struct {
     /// Immediate regular file basenames in the target directory that pass
     /// ignore, skip, and hidden rules, sorted bytewise. Owned by `arena`.
     names: []const []const u8 = &.{},
@@ -983,7 +981,7 @@ pub fn listImmediateFiles(
     if (!std.Io.Dir.path.isAbsolute(workspace_root) or !validRelativeDirectory(parent_rel)) {
         return .{ .incomplete = true };
     }
-    if (!options.include_hidden and hasHiddenDirectoryPart(parent_rel)) {
+    if (hasHiddenDirectoryPart(parent_rel)) {
         return .{ .directory_excluded = true };
     }
 
@@ -1089,7 +1087,7 @@ fn listImmediateFilesBudgeted(
         entries_seen += 1;
         if (entries_seen > options.max_entries) return .{ .incomplete = true };
         if (std.mem.eql(u8, entry.name, ".git")) continue;
-        if (!options.include_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
+        if (entry.name.len > 0 and entry.name[0] == '.') continue;
         if (!rules.repository and rules.skipped(entry.name)) continue;
 
         var kind = entry.kind;
@@ -1497,7 +1495,7 @@ test "scan caps, skips overlong paths, cancels and is the same with one worker o
     try std.testing.expectEqual(@as(usize, 120), testFileCount(capped.tree.entries));
     const kept = capped.tree.entries.len;
     for (capped.tree.entries, serial.tree.entries[0..kept]) |a, b| try std.testing.expectEqualStrings(b.path, a.path);
-    try std.testing.expectEqual(Kind.file, serial.tree.entries[kept].kind);
+    try std.testing.expectEqual(tree_mod.Kind.file, serial.tree.entries[kept].kind);
     // Past it, reading stops early: still capped, sorted and incomplete.
     var tiny = try scan(std.testing.allocator, root, .{ .candidate_cap = 10 }, null);
     defer tiny.deinit();
@@ -1509,7 +1507,7 @@ test "scan caps, skips overlong paths, cancels and is the same with one worker o
     defer short.deinit();
     // Folders whose only files are over the limit stay listed.
     try std.testing.expectEqual(@as(usize, 60 * 4), short.tree.entries.len);
-    for (short.tree.entries) |entry| try std.testing.expectEqual(Kind.directory, entry.kind);
+    for (short.tree.entries) |entry| try std.testing.expectEqual(tree_mod.Kind.directory, entry.kind);
     try std.testing.expectEqual(@as(usize, 60 * 3), short.tree.skipped_overlong);
 
     var stop: std.atomic.Value(bool) = .init(true);

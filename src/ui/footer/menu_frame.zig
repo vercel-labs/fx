@@ -18,7 +18,7 @@ const ui_render = @import("../render.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const max_columns = 4;
+const max_columns = 4;
 const cell_buffer_len = 256;
 const row_indent: usize = 2;
 const widest_column_gap: usize = 6;
@@ -97,7 +97,7 @@ pub fn listLayout(item_count: usize, selected: usize, window_start: usize, list_
 
 /// Layout and column widths for one paint, so a caller drawing every row
 /// measures the cells once.
-pub const Prepared = struct {
+const Prepared = struct {
     layout: Layout,
     fit: ColumnFit,
     width: u16,
@@ -131,11 +131,6 @@ pub fn prepareMeasured(spec: Spec, widths: ColumnWidths, width: u16, row_count: 
         .fit = fitColumns(spec, widths, budget -| rowIndent(budget, row_indent)),
         .width = width,
     };
-}
-
-/// One terminal-safe row of the frame. The caller owns the returned list.
-pub fn composeRow(alloc: Allocator, spec: Spec, index: u16, width: u16, row_count: u16) !std.ArrayList(u8) {
-    return composePreparedRow(alloc, spec, prepare(spec, width, row_count), index);
 }
 
 /// One row from a `prepare` result. The caller owns the returned list.
@@ -359,7 +354,7 @@ const TestMenu = struct {
 };
 
 fn plainRow(alloc: Allocator, spec: Spec, index: u16, width: u16, row_count: u16) ![]u8 {
-    var row = try composeRow(alloc, spec, index, width, row_count);
+    var row = try composePreparedRow(alloc, spec, prepare(spec, width, row_count), index);
     defer row.deinit(alloc);
     var plain: std.ArrayList(u8) = .empty;
     errdefer plain.deinit(alloc);
@@ -416,9 +411,10 @@ test "menu frame marks only the selected row bright, with no marker glyph" {
     var spec = menu.spec(3, 5);
     spec.selected = 1;
 
-    var selected = try composeRow(alloc, spec, 3, 80, 7);
+    const prepared = prepare(spec, 80, 7);
+    var selected = try composePreparedRow(alloc, spec, prepared, 3);
     defer selected.deinit(alloc);
-    var other = try composeRow(alloc, spec, 2, 80, 7);
+    var other = try composePreparedRow(alloc, spec, prepared, 2);
     defer other.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, selected.items, ui_render.selected_completion_style));
     try std.testing.expect(std.mem.startsWith(u8, other.items, ui_render.dim_style));

@@ -6,7 +6,7 @@ const Allocator = std.mem.Allocator;
 
 pub const max_converted_content_bytes = content_contract.max_converted_content_bytes;
 pub const Kind = content_contract.Kind;
-pub const Classification = content_contract.Classification;
+const Classification = content_contract.Classification;
 
 pub fn classify(alloc: Allocator, content_type: ?[]const u8, body: []const u8) !Classification {
     if (content_type) |declared| {
@@ -14,7 +14,6 @@ pub fn classify(alloc: Allocator, content_type: ?[]const u8, body: []const u8) !
         return .{
             .kind = declaredKind(normalized),
             .mime_type = normalized,
-            .declared = true,
         };
     }
 
@@ -22,14 +21,12 @@ pub fn classify(alloc: Allocator, content_type: ?[]const u8, body: []const u8) !
         return .{
             .kind = .text,
             .mime_type = try alloc.dupe(u8, "text/plain"),
-            .declared = false,
         };
     }
 
     return .{
         .kind = .binary,
         .mime_type = try alloc.dupe(u8, "application/octet-stream"),
-        .declared = false,
     };
 }
 
@@ -64,7 +61,6 @@ test "web_fetch classifies declared mime and missing content type deterministica
         body: []const u8 = "hello",
         kind: Kind,
         mime_type: []const u8,
-        declared: bool = true,
     }{
         .{ .content_type = "Text/HTML; Charset=UTF-8", .kind = .html, .mime_type = "text/html" },
         .{ .content_type = "TEXT/PLAIN", .kind = .text, .mime_type = "text/plain" },
@@ -75,8 +71,8 @@ test "web_fetch classifies declared mime and missing content type deterministica
         .{ .content_type = "application/javascript", .kind = .text, .mime_type = "application/javascript" },
         .{ .content_type = "application/x-javascript", .kind = .text, .mime_type = "application/x-javascript" },
         .{ .content_type = "application/pdf", .kind = .binary, .mime_type = "application/pdf" },
-        .{ .content_type = null, .kind = .text, .mime_type = "text/plain", .declared = false },
-        .{ .content_type = null, .body = "bad\x00text", .kind = .binary, .mime_type = "application/octet-stream", .declared = false },
+        .{ .content_type = null, .kind = .text, .mime_type = "text/plain" },
+        .{ .content_type = null, .body = "bad\x00text", .kind = .binary, .mime_type = "application/octet-stream" },
     };
 
     for (cases) |case| {
@@ -85,6 +81,5 @@ test "web_fetch classifies declared mime and missing content type deterministica
 
         try std.testing.expectEqual(case.kind, classification.kind);
         try std.testing.expectEqualStrings(case.mime_type, classification.mime_type);
-        try std.testing.expectEqual(case.declared, classification.declared);
     }
 }

@@ -13,16 +13,8 @@ pub const State = struct {
         return self.ctrl_c_exit_armed_ms != null;
     }
 
-    pub fn ctrlCExitArmedAt(self: State) ?i64 {
-        return self.ctrl_c_exit_armed_ms;
-    }
-
     pub fn escapeClearArmed(self: State) bool {
         return self.escape_clear_armed_ms != null;
-    }
-
-    pub fn escapeClearArmedAt(self: State) ?i64 {
-        return self.escape_clear_armed_ms;
     }
 
     pub fn escapeInterruptArmed(self: State) bool {
@@ -49,7 +41,7 @@ const ClearTransition = struct {
     cleared: bool,
 };
 
-pub const ResetTransition = struct {
+const ResetTransition = struct {
     next: State,
     cleared_ctrl_c_exit: bool,
     cleared_escape_clear: bool,
@@ -165,7 +157,7 @@ pub fn reset(current: State) ResetTransition {
 test "Ctrl-C exit activates only strictly inside its window" {
     const armed = pressCtrlCExit(.{}, 100);
     try std.testing.expectEqual(PressResult.armed, armed.result);
-    try std.testing.expectEqual(@as(?i64, 100), armed.next.ctrlCExitArmedAt());
+    try std.testing.expectEqual(@as(?i64, 100), armed.next.ctrl_c_exit_armed_ms);
 
     const activated = pressCtrlCExit(armed.next, 100 + ctrl_c_exit_window_ms - 1);
     try std.testing.expectEqual(PressResult.activated, activated.result);
@@ -175,14 +167,14 @@ test "Ctrl-C exit activates only strictly inside its window" {
     try std.testing.expectEqual(PressResult.armed, rearmed.result);
     try std.testing.expectEqual(
         @as(?i64, 100 + ctrl_c_exit_window_ms),
-        rearmed.next.ctrlCExitArmedAt(),
+        rearmed.next.ctrl_c_exit_armed_ms,
     );
 }
 
 test "Escape clear activates through its inclusive window" {
     const armed = pressEscapeClear(.{}, 200);
     try std.testing.expectEqual(PressResult.armed, armed.result);
-    try std.testing.expectEqual(@as(?i64, 200), armed.next.escapeClearArmedAt());
+    try std.testing.expectEqual(@as(?i64, 200), armed.next.escape_clear_armed_ms);
 
     const activated = pressEscapeClear(armed.next, 200 + escape_clear_window_ms);
     try std.testing.expectEqual(PressResult.activated, activated.result);
@@ -192,7 +184,7 @@ test "Escape clear activates through its inclusive window" {
     try std.testing.expectEqual(PressResult.armed, rearmed.result);
     try std.testing.expectEqual(
         @as(?i64, 201 + escape_clear_window_ms),
-        rearmed.next.escapeClearArmedAt(),
+        rearmed.next.escape_clear_armed_ms,
     );
 }
 
