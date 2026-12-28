@@ -31,7 +31,6 @@
   { "file": "mcp-subagent-bridge.test.ts", "weight": 15 },
   { "file": "mcp-shared.test.ts", "weight": 28 },
   { "file": "hooks-cli.test.ts", "weight": 1 },
-  { "file": "hooks-ask.test.ts", "weight": 3 },
   { "file": "hooks-answers.test.ts", "weight": 30 },
   { "file": "hooks-broken.test.ts", "weight": 40 },
   { "file": "hooks-files.test.ts", "weight": 10 },

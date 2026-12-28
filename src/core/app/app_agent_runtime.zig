@@ -1556,7 +1556,6 @@ pub fn Runtime(comptime App: type) type {
             agent.context_snapshot = app.contextRegistry().gatherDefaultSnapshot(app.alloc, .{
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
-                .instruction_filter = null,
                 .read_policy = read_rules.policy(),
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
             }) catch |err| {

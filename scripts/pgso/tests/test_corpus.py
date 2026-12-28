@@ -177,7 +177,6 @@ EXCLUDED_E2E_TESTS = (
     "file-wait-helpers.test.ts",
     "hooks-acp.test.ts",
     "hooks-answers.test.ts",
-    "hooks-ask.test.ts",
     "hooks-broken.test.ts",
     "hooks-cli.test.ts",
     "hooks-commands.test.ts",

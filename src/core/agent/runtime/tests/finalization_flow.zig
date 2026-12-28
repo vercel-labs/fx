@@ -1883,7 +1883,7 @@ const WorkerTurn = struct {
     fixture: PromptFixture = .{},
     deps: FakeAgentRuntimeDeps,
     user_fixture: UserStopFixture,
-    user_hooks: ?host_hooks.Hooks = null,
+    hooks: ?host_hooks.Hooks = null,
     /// The turn's step limit, as `FX_MAX_AGENT_STEPS` sets it; null keeps the fixture's.
     step_limit: ?usize = null,
 
@@ -1898,7 +1898,7 @@ const WorkerTurn = struct {
         self.user_fixture = try UserStopFixture.init(alloc);
         errdefer self.user_fixture.deinit(alloc);
         if (stop_hooks.runsUser()) try self.startUserStop(alloc, "cat >> stop-hooks.log; printf '\\n' >> stop-hooks.log");
-        errdefer if (self.user_hooks) |*hooks| hooks.deinit();
+        errdefer if (self.hooks) |*hooks| hooks.deinit();
         try self.worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
         self.work = (try self.worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
         self.deps.steering_worker = &self.worker;
@@ -1906,7 +1906,7 @@ const WorkerTurn = struct {
 
     /// Starts the user's hooks with one Stop hook that runs `command` in the workspace.
     fn startUserStop(self: *WorkerTurn, alloc: std.mem.Allocator, command: []const u8) !void {
-        self.user_hooks = try self.user_fixture.startCommand(alloc, "Stop", command);
+        self.hooks = try self.user_fixture.startCommand(alloc, "Stop", command);
     }
 
     /// What the user's Stop hook was given, one JSON input per run, or "" when it never ran. Caller owns it.
@@ -1927,7 +1927,7 @@ const WorkerTurn = struct {
 
     fn deinit(self: *WorkerTurn, alloc: std.mem.Allocator) void {
         worker_runtime.freeWorkItem(alloc, self.work);
-        if (self.user_hooks) |*hooks| hooks.deinit();
+        if (self.hooks) |*hooks| hooks.deinit();
         self.user_fixture.deinit(alloc);
         self.deps.deinit();
         self.worker.deinit(alloc);
@@ -1940,7 +1940,7 @@ const WorkerTurn = struct {
         var job = self.fixture.job();
         job.turn_id = self.work.prompt.turn_id;
         var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, self.user_fixture.workspace);
-        if (self.user_hooks) |*hooks| lifecycle.hooks = hooks;
+        if (self.hooks) |*hooks| lifecycle.hooks = hooks;
         try runFakePromptWithLifecycle(gateway, &self.deps, config, job, lifecycle);
         self.worker.finishProcessing();
     }

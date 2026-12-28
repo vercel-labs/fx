@@ -3940,7 +3940,6 @@ fn refreshProjectContext(
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .context_limits = state.context_limits,
-        .instruction_filter = null,
         .read_policy = if (read_rules) |*rules| rules.policy() else null,
     }) catch |err| {
         debug_trace.logf("context", "acp gather failed err={s}", .{@errorName(err)});

@@ -1,11 +1,11 @@
-//! A FIFO that a test's hook writes its pid to. The test waits for that write
+//! A FIFO that a test's process writes its pid to. The test waits for that write
 //! instead of polling a file. Test-only: no product code reaches it.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const poll_once = @import("../shared/poll_once.zig");
-const signal_storm = @import("../shared/testing_signal_storm.zig");
-const testing_pid = @import("../shared/testing_pid.zig");
+const io_mod = @import("io.zig");
+const poll_once = @import("poll_once.zig");
+const signal_storm = @import("testing_signal_storm.zig");
+const testing_pid = @import("testing_pid.zig");
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 

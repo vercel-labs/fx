@@ -964,7 +964,7 @@ pub fn Commands(comptime App: type) type {
             };
         }
 
-        /// Sets fast mode as `/fast` does. A change asks ConfigChange first (RULES H3), and turning fast mode on needs a model
+        /// Sets fast mode as `/fast` does. Turning fast mode on needs a model
         /// that supports it. A value that already matches applies at once, as before.
         pub fn setFastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
             if (enabled == fastModeOf(app, agent)) return applyFastMode(app, agent, enabled, true, true);
@@ -1006,7 +1006,7 @@ pub fn Commands(comptime App: type) type {
             return false;
         }
 
-        /// Sets ultrafast mode as `/ultrafast on|off` does. A change asks ConfigChange first (RULES H3). A model without
+        /// Sets ultrafast mode as `/ultrafast on|off` does. A model without
         /// ultrafast mode gets the refusal notice and no check, because nothing changes. One availability read
         /// decides both, so a catalog that lands between them cannot turn Ultrafast on unchecked.
         pub fn setUltrafastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
@@ -1718,7 +1718,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// The model change itself and what follows it, once no hook refuses it: replaces the model, starts the
-        /// PostModelSwitch check, then finishes what the change asked for. A picker change sets its effort and speed; a
+        /// finishes what the change asked for. A picker change sets its effort and speed; a
         /// typed change prints its announcement. Both save the choice. Runs on the UI thread.
         fn applyModelChange(app: *App, agent: *AppAgent, change: ModelChange, picked: ?model_capabilities.Capabilities) !void {
             var arena_state = std.heap.ArenaAllocator.init(app.alloc);
@@ -3796,7 +3796,7 @@ test "session_commands /ultrafast on decides and explains from one read of the c
 
 test "session_commands /ultrafast on asks its hook and applies from the same read" {
     const alloc = std.testing.allocator;
-    // The ConfigChange check is asked only for a change that can apply. When the check and the apply read the catalog
+    // The change is applied only when it can apply. When the apply reads the catalog
     // apart, a catalog that lands between them turns Ultrafast on with no check asked. One read decides both.
     var supported = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
     defer supported.deinit();

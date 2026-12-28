@@ -390,8 +390,6 @@ const FileMutationPreflightRequest = struct {
     can_prompt: bool,
     session_permission_state: ?*const session_permission_state.State = null,
     prepare_permission_identity: bool = false,
-    /// A user's PreToolUse hook asked for a person: the change prompts even when rules, grants, or the mode would approve it.
-    hook_asks: bool = false,
     /// A user's PreToolUse hook approved the call: the change is prepared even when no prompter is present, so the approval can bind to it.
     hook_allows: bool = false,
     /// A person answers this call's prompt, at once or through a subagent's parents. Without one, a change to a
@@ -747,7 +745,7 @@ fn preflightPreparedFileMutation(
     defer if (policy_targets_owned) policy_targets.deinitOwned(arena);
 
     // A hook's ask makes the change need a prompt, even when the policy and grants would approve it.
-    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks or whole_control_file;
+    const edit_prompt_required = policy_targets.prompt_required or whole_control_file;
     const read_requires_prompt =
         request.permission_mode != .yolo and
         try fileMutationEqualityDisclosureRequiresPrompt(
@@ -865,8 +863,8 @@ fn preflightPreparedFileMutation(
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .policy_denied,
             .allow => {
-                // A hook that asks for a person does not accept a saved approval, and a control file does not.
-                if (!request.hook_asks and !control_file) {
+                // A control file does not accept a saved approval.
+                if (!control_file) {
                     input_owned = false;
                     policy_targets_owned = false;
                     return .{ .allowed = authorization };
@@ -879,10 +877,8 @@ fn preflightPreparedFileMutation(
         exactFileMutationMatchesPrior(prev, authorization)
     else
         false;
-    const hook_prompt = request.hook_asks and !matches_prior;
     const control_prompt = control_file and !(matches_prior and request.prior_file_auth.?.control_file != .none);
-    // A hook's ask makes the change need a prompt, including a no-op change that would need only disclosure.
-    const prompt_required = hook_prompt or control_prompt or if (file_mutation_contract.preparedMutationIsNoop(
+    const prompt_required = control_prompt or if (file_mutation_contract.preparedMutationIsNoop(
         authorization.prepared.?,
     ))
         equality_prompt_required
@@ -2130,7 +2126,6 @@ fn fileMutationPreflightRequest(
         .local_grants = local_grants,
         .can_prompt = input.permission_prompter != null or permission_mode == .auto,
         .session_permission_state = input.session_permission_state,
-        .hook_asks = hookPermissionOf(input) == .ask,
         .hook_allows = hookPermissionOf(input) == .allow,
         .person_can_answer = personCanAnswer(input),
     };
@@ -2169,10 +2164,6 @@ fn resolveFileMutationPreflightAdmission(
                     authorization.policy_targets.canonical_target_path,
                 ) } };
             }
-            // A hook that asks for a person takes the prompt, not the automatic bypass or review.
-            if (hookPermissionOf(input) == .ask) break :blk .{ .prompt = .{
-                .authorization = authorization,
-            } };
             // A hook approval replaces the review and the prompt, but not a configured ask rule.
             // Execution refuses an unprepared change that needs a prompt, so that case keeps the normal path.
             if (hookPermissionOf(input) == .allow and
@@ -2609,19 +2600,6 @@ fn hookPermissionOf(input: Input) permission_auto_classifier.HookPermission {
     return if (input.permission_review_turn) |turn| turn.hook_permission else .none;
 }
 
-/// The user's PermissionRequest hooks' answer for this prompt, or null to ask the person.
-fn permissionRequestVerdictOf(
-    input: Input,
-    arena: Allocator,
-    call: ToolCall,
-    label: []const u8,
-) ?permission_auto_classifier.PermissionRequestVerdict {
-    if (comptime host_target.is_wasm) return null;
-    const turn = input.permission_review_turn orelse return null;
-    const hook = turn.permission_request_hook orelse return null;
-    return hook.run(hook.context, arena, call, label);
-}
-
 /// The refusal for an error from reading a call's arguments or targets, with
 /// one trace line, or null when the shared failure text does not cover the
 /// error, such as running out of memory, so the caller returns it.
@@ -2658,14 +2636,6 @@ fn readFileMissingPathRefusal(
     if (input.judge_missing_path or !input.may_suggest_siblings) return null;
     if (call.mcp_permission != null or call.toolbox_lookup != null) return null;
     if (!std.mem.eql(u8, call.name, "read_file")) return null;
-    if (hookPermissionOf(input) == .ask) return null;
-    // The hook answer for the missing path covers neither the directory nor its other files.
-    if (input.permission_review_turn) |turn| {
-        if (turn.permission_request_hook) |hook| {
-            const checks = hook.checks_tool orelse return null;
-            if (checks(hook.context, "glob_files") or checks(hook.context, "read_file")) return null;
-        }
-    }
 
     const tool = registeredTool(input, call.name) orelse return null;
     if (tool.executor_kind != .read_file or tool.permission_target_kind != .path_existing) return null;
@@ -2805,8 +2775,8 @@ fn requestPermissionOutcomeResolved(
         null;
     // A PreToolUse hook's answer for this call; `none` when no hook answered.
     const hook_permission = hookPermissionOf(input);
-    // Full access approves without asking, unless a hook asks for a person.
-    if (permission_mode == .yolo and hook_permission != .ask) {
+    // Full access approves without asking.
+    if (permission_mode == .yolo) {
         return bindVisionPathExecutionAuthority(try permissionOutcomeForDecision(
             input,
             arena,
@@ -2936,10 +2906,9 @@ fn requestPermissionOutcomeResolved(
                 .denial_reason = .policy_denied,
             },
             .allow => {
-                // A hook that asks for a person overrides a saved approval,
-                // and a reload reads startup files the approval did not see,
+                // A reload reads startup files the approval did not see,
                 // as for a grant (`grants_apply`).
-                if (hook_permission != .ask and grants_apply) return bindVisionPathExecutionAuthority(
+                if (grants_apply) return bindVisionPathExecutionAuthority(
                     try permissionOutcomeForDecision(
                         input,
                         arena,
@@ -2953,9 +2922,6 @@ fn requestPermissionOutcomeResolved(
             .unresolved => {},
         };
     }
-
-    // A hook that asks for a person prompts the way a configured ask does.
-    if (hook_permission == .ask and !exact_all_matched) configured_ask = true;
 
     if (configured_ask) {
         if (input.permission_prompter == null) return .{
@@ -3667,48 +3633,6 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
             const read_disclosure_only = authorization.read_disclosure_required and
                 authorization.approval_intent == .equality_disclosure;
-            // A user's PermissionRequest hook answers in place of a person when it can, but not for a control file.
-            const hook_verdict = if (authorization.control_file != .none)
-                null
-            else
-                permissionRequestVerdictOf(input, arena, call, request_view.label);
-            if (hook_verdict) |verdict| {
-                const hooked: command_admission.PermissionOutcome = switch (verdict) {
-                    .allow => allow: {
-                        // Like a person's Allow once, the hook's allow records only the exact targets.
-                        authorization.approved_once_grants = try exactFileMutationGrants(
-                            arena,
-                            call.name,
-                            authorization.policy_targets,
-                            authorization.grant_offer,
-                            read_disclosure_only,
-                            shell_epoch,
-                        );
-                        break :allow .{
-                            .decision = .once,
-                            .execution_authority = .{ .file_mutation = authorization },
-                            .human_approval = humanApprovalProvenance(.once, shell_epoch),
-                        };
-                    },
-                    .deny => |reason| .{
-                        .decision = .deny,
-                        .denial_reason = .user_denied,
-                        .feedback = try arena.print("A hook denied this request: {s}", .{reason}),
-                    },
-                    .stopped => |reason| .{
-                        .decision = .deny,
-                        .denial_reason = .user_denied,
-                        .feedback = try arena.print("Request stopped: {s}", .{reason}),
-                    },
-                    // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
-                    .cancelled => .{
-                        .decision = .deny,
-                        .denial_reason = .user_denied,
-                        .human_approval = humanApprovalProvenance(.deny, shell_epoch),
-                    },
-                };
-                break :blk hooked;
-            }
             var response = prompter.request(
                 std.heap.c_allocator,
                 request_view,
@@ -4059,42 +3983,6 @@ fn promptPermissionOutcome(
         try exactApprovalLocalGrants(input, arena, call, &.{}, .ordinary, .{ .kind = .none, .shell_epoch = shell_epoch })
     else
         null;
-    // A user's PermissionRequest hook answers in place of a person when it can.
-    if (permissionRequestVerdictOf(input, arena, call, request.label)) |verdict| {
-        var hooked = switch (verdict) {
-            .allow => blk: {
-                var outcome = try permissionOutcomeForDecision(input, arena, call, .once, .hook);
-                // A hook approval covers this call once, like a person's once, with the question's epoch.
-                if (outcome.decision == .once) outcome.human_approval = humanApprovalProvenance(.once, shell_epoch);
-                break :blk outcome;
-            },
-            .deny => |reason| blk: {
-                const hook_response = permission_request.OwnedPermissionResponse.init(
-                    arena,
-                    .deny,
-                    try arena.print("A hook denied this request: {s}", .{reason}),
-                );
-                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
-            },
-            .stopped => |reason| blk: {
-                const hook_response = permission_request.OwnedPermissionResponse.init(
-                    arena,
-                    .deny,
-                    try arena.print("Request stopped: {s}", .{reason}),
-                );
-                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
-            },
-            // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
-            .cancelled => blk: {
-                const cancelled_response = permission_request.OwnedPermissionResponse.init(arena, .deny, null);
-                break :blk try permissionOutcomeForResponse(input, arena, call, &cancelled_response, .interactive_once, shell_epoch);
-            },
-        };
-        // A reload call starts its own startup files, so no earlier epoch binds it.
-        if (!try shellCallRequestsReload(arena, call)) hooked = withShellGrantEpoch(hooked, shell_epoch);
-        hooked.auto_review_result = auto_review_result;
-        return hooked;
-    }
     var response = prompter.request(
         std.heap.c_allocator,
         request,
@@ -12142,115 +12030,6 @@ test "hook allow skips the automatic reviewer in auto mode" {
     );
 }
 
-test "hook ask prompts in full access" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    var recording = RecordingPrompter{};
-    input.permission_prompter = recording.prompter();
-    input.permission_review_turn.?.hook_permission = .ask;
-    const call = ToolCall{
-        .id = "hook-ask-yolo",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch hooked.txt\"}",
-    };
-
-    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .yolo, &.{});
-    try std.testing.expectEqual(@as(usize, 1), recording.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.interactive_once,
-        outcome.execution_authority.?.run_command.shell_allowed.source,
-    );
-}
-
-test "hook ask prompts over a saved-session allow" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    var recording = RecordingPrompter{};
-    input.permission_prompter = recording.prompter();
-    const call = ToolCall{
-        .id = "hook-ask-session",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch hooked.txt\"}",
-    };
-    const key = try permissionStateKeyForCall(input, arena, call);
-    var empty: session_permission_state.State = .{};
-    defer empty.deinit(alloc);
-    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
-        .key = key,
-        .display_identity = "touch hooked.txt",
-        .decision = .allow,
-        .expected_generation = null,
-    } });
-    var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
-    defer state.deinit(alloc);
-    input.session_permission_state = &state;
-
-    // Without a hook, the saved allow approves with no prompt.
-    const saved = try requestPermissionOutcome(input, arena, call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.session_state,
-        saved.execution_authority.?.run_command.shell_allowed.source,
-    );
-
-    // A hook that asks still prompts despite the saved allow.
-    input.permission_review_turn.?.hook_permission = .ask;
-    const asked = try requestPermissionOutcome(input, arena, call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 1), recording.calls);
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.interactive_once,
-        asked.execution_authority.?.run_command.shell_allowed.source,
-    );
-}
-
-test "hook ask without a prompter ends like a configured ask" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    const call = ToolCall{
-        .id = "hook-ask-headless",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch hooked.txt\"}",
-    };
-
-    input.permission_review_turn.?.hook_permission = .ask;
-    const hooked = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
-
-    var rules = [_]types.PermissionRule{.{
-        .permission = @constCast("bash"),
-        .pattern = @constCast("touch *"),
-        .action = .ask,
-    }};
-    input.permission_rules = .{ .rules = &rules };
-    input.permission_review_turn.?.hook_permission = .none;
-    const configured = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
-
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, hooked.decision);
-    try std.testing.expectEqual(configured.decision, hooked.decision);
-    try std.testing.expectEqual(configured.denial_reason, hooked.denial_reason);
-    try std.testing.expectEqual(configured.requirement, hooked.requirement);
-}
-
 test "a session approval merged into a turn's list lets its command run with no prompt, and another command, a deny rule, and another root still win" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -12774,288 +12553,6 @@ test "automatic workspace write uses reversible admission without reviewer" {
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, edit_outcome.decision);
     try std.testing.expect(edit_outcome.execution_authority.? == .file_mutation);
-}
-
-test "hook ask prompts for a file change a configured allow rule approves" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    var editable = try tmp.dir.createFile(
-        io_mod.getIo(),
-        "workspace/editable.txt",
-        .{ .truncate = true },
-    );
-    defer editable.close(io_mod.getIo());
-    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
-    input.permission_review_turn.?.hook_permission = .ask;
-    var rules = [_]types.PermissionRule{.{
-        .permission = @constCast("edit"),
-        .pattern = @constCast("**"),
-        .action = .allow,
-    }};
-    input.permission_rules = .{ .rules = &rules };
-    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, "editable.txt" });
-    const arguments_json = try arena.print(
-        "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
-        .{edit_target},
-    );
-
-    const outcome = try requestPermissionOutcome(
-        input,
-        arena,
-        .{ .id = "hook-ask-allowed-edit", .name = "edit_file", .arguments_json = arguments_json },
-        .ask,
-        &.{},
-    );
-    try std.testing.expectEqual(@as(usize, 1), recording.calls);
-    try std.testing.expect(recording.last_grant_offer != null);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
-    const authorization = switch (authority) {
-        .file_mutation => |value| value,
-        else => return error.TestExpectedEqual,
-    };
-    try std.testing.expect(authorization.prepared != null);
-}
-
-test "hook ask prompts for a file change in full access" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    var editable = try tmp.dir.createFile(
-        io_mod.getIo(),
-        "workspace/editable.txt",
-        .{ .truncate = true },
-    );
-    defer editable.close(io_mod.getIo());
-    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
-    input.permission_review_turn.?.hook_permission = .ask;
-    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, "editable.txt" });
-    const arguments_json = try arena.print(
-        "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
-        .{edit_target},
-    );
-
-    const outcome = try requestPermissionOutcome(
-        input,
-        arena,
-        .{ .id = "hook-ask-yolo-edit", .name = "edit_file", .arguments_json = arguments_json },
-        .yolo,
-        &.{},
-    );
-    try std.testing.expectEqual(@as(usize, 1), recording.calls);
-    try std.testing.expect(recording.last_grant_offer != null);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
-    const authorization = switch (authority) {
-        .file_mutation => |value| value,
-        else => return error.TestExpectedEqual,
-    };
-    try std.testing.expect(authorization.prepared != null);
-}
-
-test "hook ask never overrides a configured deny for a file change" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    var editable = try tmp.dir.createFile(
-        io_mod.getIo(),
-        "workspace/editable.txt",
-        .{ .truncate = true },
-    );
-    defer editable.close(io_mod.getIo());
-    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
-    input.permission_review_turn.?.hook_permission = .ask;
-    var rules = [_]types.PermissionRule{.{
-        .permission = @constCast("edit"),
-        .pattern = @constCast("**"),
-        .action = .deny,
-    }};
-    input.permission_rules = .{ .rules = &rules };
-    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, "editable.txt" });
-    const arguments_json = try arena.print(
-        "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
-        .{edit_target},
-    );
-
-    const outcome = try requestPermissionOutcome(
-        input,
-        arena,
-        .{ .id = "hook-ask-denied-edit", .name = "edit_file", .arguments_json = arguments_json },
-        .ask,
-        &.{},
-    );
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
-    try std.testing.expect(outcome.execution_authority == null);
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
-}
-
-test "hook ask skips auto review for a file change" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    var editable = try tmp.dir.createFile(
-        io_mod.getIo(),
-        "workspace/editable.txt",
-        .{ .truncate = true },
-    );
-    defer editable.close(io_mod.getIo());
-    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var fake = FakeAutoClassifier{};
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.withOverride(
-            @ptrCast(&fake),
-            FakeAutoClassifier.classify,
-        ),
-    );
-    input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
-    input.permission_review_turn.?.hook_permission = .ask;
-    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, "editable.txt" });
-    const arguments_json = try arena.print(
-        "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
-        .{edit_target},
-    );
-
-    const outcome = try requestPermissionOutcome(
-        input,
-        arena,
-        .{ .id = "hook-ask-auto-edit", .name = "edit_file", .arguments_json = arguments_json },
-        .auto,
-        &.{},
-    );
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
-    try std.testing.expectEqual(@as(usize, 1), recording.calls);
-    try std.testing.expect(recording.last_grant_offer != null);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
-    const authorization = switch (authority) {
-        .file_mutation => |value| value,
-        else => return error.TestExpectedEqual,
-    };
-    try std.testing.expect(authorization.prepared != null);
-}
-
-test "hook ask prompts over a saved-session allow for a file change" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
-    const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, "note.txt" });
-    const arguments_json = try arena.print(
-        "{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}",
-        .{target_path},
-    );
-    const call = ToolCall{
-        .id = "hook-ask-session-write",
-        .name = "write_file",
-        .arguments_json = arguments_json,
-    };
-
-    const identity = try preparePermissionStateAction(input, arena, call);
-    var empty: session_permission_state.State = .{};
-    defer empty.deinit(alloc);
-    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
-        .key = identity.key,
-        .display_identity = identity.display_identity,
-        .decision = .allow,
-        .expected_generation = null,
-    } });
-    var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
-    defer state.deinit(alloc);
-    input.session_permission_state = &state;
-
-    // Control: with no hook, the saved allow approves the write without a prompt.
-    const saved = try requestPermissionOutcome(input, arena, call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, saved.decision);
-
-    // With a hook that asks, the saved allow no longer decides the write.
-    input.permission_review_turn.?.hook_permission = .ask;
-    const asked = try requestPermissionOutcome(input, arena, call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 1), recording.calls);
-    try std.testing.expect(recording.last_grant_offer != null);
-    try std.testing.expectEqual(ToolPermissionDecision.once, asked.decision);
-    const authority = asked.execution_authority orelse return error.TestExpectedEqual;
-    const authorization = switch (authority) {
-        .file_mutation => |value| value,
-        else => return error.TestExpectedEqual,
-    };
-    try std.testing.expect(authorization.prepared != null);
 }
 
 test "a prepared file change follows the saved session rules a root reads through its provider" {
@@ -14042,358 +13539,6 @@ test "hook allow never overrides a configured deny for a file change" {
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
 }
 
-/// Counts calls to a fake PermissionRequest hook and answers with a fixed verdict.
-const FakePermissionRequestHook = struct {
-    calls: usize = 0,
-    verdict: ?permission_auto_classifier.PermissionRequestVerdict = null,
-
-    fn run(
-        raw: *anyopaque,
-        _: Allocator,
-        _: ToolCall,
-        _: []const u8,
-    ) ?permission_auto_classifier.PermissionRequestVerdict {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        self.calls += 1;
-        return self.verdict;
-    }
-
-    fn asHook(self: *@This()) permission_auto_classifier.PermissionRequestHook {
-        return .{ .context = @ptrCast(self), .run = run };
-    }
-};
-
-test "a permission request hook approves a shell prompt" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.permission_prompter = recording.prompter();
-    var hook = FakePermissionRequestHook{ .verdict = .allow };
-    input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const call = ToolCall{
-        .id = "prompt-hook-allow",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
-    };
-
-    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    try std.testing.expect(outcome.human_approval.kind == .once);
-    try std.testing.expectEqual(shell_snapshot.processOwner().approvalEpoch(), outcome.human_approval.shell_epoch);
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.hook,
-        outcome.execution_authority.?.run_command.shell_allowed.source,
-    );
-    // Like a person's answer, the hook's approval runs only under the epoch it was asked in.
-    try std.testing.expectEqual(
-        @as(?u64, shell_snapshot.processOwner().approvalEpoch()),
-        outcome.execution_authority.?.run_command.shell_allowed.grant_epoch,
-    );
-}
-
-test "a permission request hook denies a shell prompt with its reason" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.permission_prompter = recording.prompter();
-    var hook = FakePermissionRequestHook{ .verdict = .{ .deny = "no" } };
-    input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const call = ToolCall{
-        .id = "prompt-hook-deny",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
-    };
-
-    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, outcome.denial_reason.?);
-    try std.testing.expect(std.mem.find(u8, outcome.feedback.?, "A hook denied this request: no") != null);
-}
-
-test "a permission request hook that changed since trust stops a shell prompt, and says the request was stopped" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.permission_prompter = recording.prompter();
-    var hook = FakePermissionRequestHook{ .verdict = .{ .stopped = "no" } };
-    input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const call = ToolCall{
-        .id = "prompt-hook-stopped",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
-    };
-
-    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, outcome.denial_reason.?);
-    try std.testing.expectEqualStrings("Request stopped: no", outcome.feedback.?);
-}
-
-test "a permission request hook with no answer shows the prompt" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.permission_prompter = recording.prompter();
-    var hook = FakePermissionRequestHook{};
-    input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const call = ToolCall{
-        .id = "prompt-hook-silent",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
-    };
-
-    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
-    try std.testing.expectEqual(@as(usize, 1), recording.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-}
-
-test "a cancelled PermissionRequest hook ends a shell prompt as a person's cancelled prompt does" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const call = ToolCall{
-        .id = "prompt-hook-cancelled",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
-    };
-
-    var hooked_worker: WorkerRuntime = .{};
-    defer hooked_worker.deinit(std.testing.allocator);
-    var hooked_prompt = RecordingPrompter{ .decision = .deny };
-    var hooked_input = testInputWithClassifier(&hooked_worker, permission_auto_classifier.Classifier.disabled());
-    hooked_input.permission_prompter = hooked_prompt.prompter();
-    var hook = FakePermissionRequestHook{ .verdict = .cancelled };
-    hooked_input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const hooked = try requestPermissionOutcome(hooked_input, arena, call, .ask, &.{});
-
-    var person_worker: WorkerRuntime = .{};
-    defer person_worker.deinit(std.testing.allocator);
-    var person_prompt = RecordingPrompter{ .decision = .deny };
-    var person_input = testInputWithClassifier(&person_worker, permission_auto_classifier.Classifier.disabled());
-    person_input.permission_prompter = person_prompt.prompter();
-    const person = try requestPermissionOutcome(person_input, arena, call, .ask, &.{});
-
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), hooked_prompt.calls);
-    try std.testing.expectEqual(@as(usize, 1), person_prompt.calls);
-    try std.testing.expectEqual(person.decision, hooked.decision);
-    try std.testing.expectEqual(person.denial_reason, hooked.denial_reason);
-    try std.testing.expect(hooked.feedback == null);
-    try std.testing.expect(hooked.execution_authority == null);
-    try std.testing.expectEqual(person.human_approval.kind, hooked.human_approval.kind);
-}
-
-test "a cancelled PermissionRequest hook ends a file change prompt as a person's cancelled prompt does" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    var editable = try tmp.dir.createFile(
-        io_mod.getIo(),
-        "workspace/editable.txt",
-        .{ .truncate = true },
-    );
-    defer editable.close(io_mod.getIo());
-    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, "editable.txt" });
-    const arguments_json = try arena.print(
-        "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
-        .{edit_target},
-    );
-    const call = ToolCall{ .id = "prompt-hook-file-cancelled", .name = "edit_file", .arguments_json = arguments_json };
-
-    var hooked_worker: WorkerRuntime = .{};
-    defer hooked_worker.deinit(alloc);
-    var hooked_prompt = RecordingPrompter{ .decision = .deny };
-    var hooked_input = testInputWithClassifier(&hooked_worker, permission_auto_classifier.Classifier.disabled());
-    hooked_input.workspace_root = workspace;
-    hooked_input.permission_prompter = hooked_prompt.prompter();
-    var hook = FakePermissionRequestHook{ .verdict = .cancelled };
-    hooked_input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const hooked = try requestPermissionOutcome(hooked_input, arena, call, .ask, &.{});
-
-    var person_worker: WorkerRuntime = .{};
-    defer person_worker.deinit(alloc);
-    var person_prompt = RecordingPrompter{ .decision = .deny };
-    var person_input = testInputWithClassifier(&person_worker, permission_auto_classifier.Classifier.disabled());
-    person_input.workspace_root = workspace;
-    person_input.permission_prompter = person_prompt.prompter();
-    const person = try requestPermissionOutcome(person_input, arena, call, .ask, &.{});
-
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), hooked_prompt.calls);
-    try std.testing.expectEqual(@as(usize, 1), person_prompt.calls);
-    try std.testing.expectEqual(person.decision, hooked.decision);
-    try std.testing.expectEqual(person.denial_reason, hooked.denial_reason);
-    try std.testing.expect(hooked.feedback == null);
-    try std.testing.expect(hooked.execution_authority == null);
-    try std.testing.expectEqual(person.human_approval.kind, hooked.human_approval.kind);
-    try std.testing.expectEqual(person.human_approval.shell_epoch, hooked.human_approval.shell_epoch);
-}
-
-test "a permission request hook approves a file change prompt" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    var editable = try tmp.dir.createFile(
-        io_mod.getIo(),
-        "workspace/editable.txt",
-        .{ .truncate = true },
-    );
-    defer editable.close(io_mod.getIo());
-    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
-    var hook = FakePermissionRequestHook{ .verdict = .allow };
-    input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, "editable.txt" });
-    const arguments_json = try arena.print(
-        "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
-        .{edit_target},
-    );
-
-    const outcome = try requestPermissionOutcome(
-        input,
-        arena,
-        .{ .id = "prompt-hook-file-allow", .name = "edit_file", .arguments_json = arguments_json },
-        .ask,
-        &.{},
-    );
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    try std.testing.expect(outcome.human_approval.kind == .once);
-    try std.testing.expectEqual(shell_snapshot.processOwner().approvalEpoch(), outcome.human_approval.shell_epoch);
-    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
-    const authorization = switch (authority) {
-        .file_mutation => |value| value,
-        else => return error.TestExpectedEqual,
-    };
-    try std.testing.expect(authorization.prepared != null);
-}
-
-test "a PermissionRequest hook allow on a file mutation records only the exact target once grants" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    var editable = try tmp.dir.createFile(
-        io_mod.getIo(),
-        "workspace/editable.txt",
-        .{ .truncate = true },
-    );
-    defer editable.close(io_mod.getIo());
-    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
-    var hook = FakePermissionRequestHook{ .verdict = .allow };
-    input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, "editable.txt" });
-    const arguments_json = try arena.print(
-        "{{\"path\":\"{s}\",\"content\":\"after\\n\"}}",
-        .{edit_target},
-    );
-
-    const outcome = try requestPermissionOutcome(
-        input,
-        arena,
-        .{ .id = "prompt-hook-file-once-grants", .name = "write_file", .arguments_json = arguments_json },
-        .ask,
-        &.{},
-    );
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
-    const authorization = switch (authority) {
-        .file_mutation => |value| value,
-        else => return error.TestExpectedEqual,
-    };
-    const offer = authorization.grant_offer orelse return error.TestExpectedEqual;
-    try std.testing.expect(offer.grants.len > 0);
-    const sibling_path = try std.Io.Dir.path.join(arena, &.{ workspace, "other.txt" });
-    try std.testing.expect(authorization.approved_once_grants.len > 0);
-    try std.testing.expect(permissions.sessionGrantAllowed(authorization.approved_once_grants, "write_file", edit_target));
-    try std.testing.expect(!permissions.sessionGrantAllowed(authorization.approved_once_grants, "write_file", sibling_path));
-    for (authorization.approved_once_grants) |grant| {
-        // Each grant names the file or its own directory, the exact targets a person's Allow once records.
-        var names_exact_target = false;
-        for (authorization.policy_targets.items) |item| {
-            if (std.mem.eql(u8, grant.target_path, authorization.policy_targets.permissionPath(item))) {
-                names_exact_target = true;
-            }
-        }
-        try std.testing.expect(names_exact_target);
-        for (offer.grants) |offer_grant| {
-            try std.testing.expect(!std.mem.eql(u8, offer_grant.target_path, grant.target_path));
-        }
-    }
-}
-
 /// Asserts that a `.once` file mutation records only exact grants: the file
 /// itself and its existing folder, never a folder glob such as the offer.
 fn expectOnlyExactOnceGrants(
@@ -14941,100 +14086,6 @@ test "an automatic reversible workspace edit records only the exact target once 
         else => return error.TestExpectedEqual,
     };
     try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
-}
-
-test "a PermissionRequest hook allow on a no-op write under read ask records only exact read grants" {
-    const alloc = std.testing.allocator;
-    var fx = try ExternalNoopFixture.init(alloc);
-    defer fx.deinit(alloc);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var seq = SequencePrompter{ .decisions = &.{.deny} };
-    var input = fx.input(&worker, &seq);
-    var hook = FakePermissionRequestHook{ .verdict = .allow };
-    input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const call = try writeNoopCall(arena, "tst2441-hook-noop-read-ask", fx.secret_path);
-
-    const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), seq.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    const authorization = outcome.execution_authority.?.file_mutation;
-    try std.testing.expect(authorization.read_disclosure_required);
-    const once_grants = authorization.approved_once_grants;
-    try std.testing.expectEqual(@as(usize, 1), once_grants.len);
-    try std.testing.expectEqualStrings("read", once_grants[0].tool_name);
-    try std.testing.expectEqualStrings(fx.secret_path, once_grants[0].target_path);
-}
-
-test "a permission request hook is not asked when no prompt is needed" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.permission_prompter = recording.prompter();
-    var hook = FakePermissionRequestHook{ .verdict = .allow };
-    input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    var rules = [_]types.PermissionRule{.{
-        .permission = @constCast("bash"),
-        .pattern = @constCast("touch *"),
-        .action = .allow,
-    }};
-    input.permission_rules = .{ .rules = &rules };
-    const call = ToolCall{
-        .id = "prompt-hook-unneeded",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
-    };
-
-    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 0), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.configured_rule,
-        outcome.execution_authority.?.run_command.shell_allowed.source,
-    );
-}
-
-test "a permission request hook is not asked for a configured deny" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var recording = RecordingPrompter{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-    input.permission_prompter = recording.prompter();
-    var hook = FakePermissionRequestHook{ .verdict = .allow };
-    input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    var rules = [_]types.PermissionRule{.{
-        .permission = @constCast("bash"),
-        .pattern = @constCast("touch *"),
-        .action = .deny,
-    }};
-    input.permission_rules = .{ .rules = &rules };
-    const call = ToolCall{
-        .id = "prompt-hook-configured-deny",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
-    };
-
-    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
-    try std.testing.expectEqual(@as(usize, 0), hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), recording.calls);
 }
 
 test "automatic added-root write bypasses reviewer while untrusted external write does not" {
@@ -17891,26 +16942,6 @@ test "read_file ENOENT admission suggests permitted siblings while keeping share
     host_input.tool_registry = .{ .tools = &.{ host_read, test_builtin_tools.glob_files } };
     const host_outcome = try requestPermissionOutcome(host_input, arena, miss_call, .auto, &.{});
     try std.testing.expect(host_outcome.tool_failure == null);
-
-    // PreToolUse hook asking for confirmation suppresses sibling hints.
-    var hook_input = base_input;
-    hook_input.permission_review_turn = .{
-        .model = "test",
-        .pending_assistant = .{ .role = .assistant },
-        .target_call_id = miss_call.id,
-        .origin = .root,
-        .hook_permission = .ask,
-    };
-    const hook_outcome = try requestPermissionOutcome(hook_input, arena, miss_call, .auto, &.{});
-    try std.testing.expectEqualStrings("Path not found: src/store.rs", hook_outcome.tool_failure.?);
-
-    var hook = FakePermissionRequestHook{ .verdict = .allow };
-    hook_input.permission_review_turn.?.hook_permission = .allow;
-    hook_input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const unknown = try requestPermissionOutcome(hook_input, arena, miss_call, .yolo, &.{});
-    try std.testing.expectEqualStrings("Path not found: src/store.rs", unknown.tool_failure.?);
-    try std.testing.expect(unknown.display_output == null);
-    try std.testing.expectEqual(@as(usize, 0), hook.calls);
 }
 
 test "read_file ENOENT admission honors saved glob-parent, read-parent, and read-sibling denies" {
@@ -18836,144 +17867,6 @@ test "revalidation keeps exact approval for shell reload across mode toggle and 
     try std.testing.expectEqual(@as(usize, 5), recording.calls);
 }
 
-test "revalidation keeps exact approval for PreToolUse hook ask on shell and file mutations and reprompts on change or deny" {
-    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
-    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var recording = RecordingPrompter{ .decision = .once };
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
-    input.permission_review_turn.?.hook_permission = .ask;
-
-    const shell_call: ToolCall = .{
-        .id = "hook-ask-shell",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch hook_ok.txt\"}",
-    };
-    const shell_init = try requestPermissionOutcome(input, arena, shell_call, .yolo, &.{});
-    try std.testing.expectEqual(@as(usize, 1), recording.calls);
-    for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
-        const reval = try revalidateLiveActionPermissionOutcome(
-            input,
-            arena,
-            shell_call,
-            mode,
-            &.{},
-            shell_init.execution_authority.?,
-            shell_init.human_approval,
-        );
-        try std.testing.expectEqual(@as(usize, 1), recording.calls);
-        try std.testing.expectEqual(ToolPermissionDecision.once, reval.decision);
-    }
-
-    const shell_mod: ToolCall = .{
-        .id = "hook-ask-shell-mod",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch hook_bad.txt\"}",
-    };
-    const shell_mod_reval = try revalidateLiveActionPermissionOutcome(
-        input,
-        arena,
-        shell_mod,
-        .yolo,
-        &.{},
-        shell_init.execution_authority.?,
-        shell_init.human_approval,
-    );
-    try std.testing.expectEqual(@as(usize, 2), recording.calls);
-    try std.testing.expect(shell_mod_reval.decision.isDenied());
-
-    var deny_rules = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("*"), .action = .deny }};
-    input.permission_rules = .{ .rules = &deny_rules };
-    const shell_denied = try revalidateLiveActionPermissionOutcome(
-        input,
-        arena,
-        shell_call,
-        .ask,
-        &.{},
-        shell_init.execution_authority.?,
-        shell_init.human_approval,
-    );
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, shell_denied.decision);
-    input.permission_rules = .{};
-
-    // File mutation with PreToolUse hook ask.
-    const note_path = try std.Io.Dir.path.join(arena, &.{ workspace, "note.txt" });
-    const write_v1: ToolCall = .{
-        .id = "hook-ask-file",
-        .name = "write_file",
-        .arguments_json = try arena.print("{{\"path\":\"{s}\",\"content\":\"v1\\n\"}}", .{note_path}),
-    };
-    const write_v2: ToolCall = .{
-        .id = "hook-ask-file",
-        .name = "write_file",
-        .arguments_json = try arena.print("{{\"path\":\"{s}\",\"content\":\"v2\\n\"}}", .{note_path}),
-    };
-    const file_init = try requestPermissionOutcome(input, arena, write_v1, .ask, &.{});
-    try std.testing.expectEqual(@as(usize, 3), recording.calls);
-    for ([_]PermissionMode{ .auto, .yolo, .ask }) |mode| {
-        const reval = try revalidateLiveActionPermissionOutcome(
-            input,
-            arena,
-            write_v1,
-            mode,
-            &.{},
-            file_init.execution_authority.?,
-            file_init.human_approval,
-        );
-        try std.testing.expectEqual(@as(usize, 3), recording.calls);
-        try std.testing.expectEqual(ToolPermissionDecision.once, reval.decision);
-    }
-
-    // Modified after_content re-prompts.
-    _ = try revalidateLiveActionPermissionOutcome(
-        input,
-        arena,
-        write_v2,
-        .ask,
-        &.{},
-        file_init.execution_authority.?,
-        file_init.human_approval,
-    );
-    try std.testing.expectEqual(@as(usize, 4), recording.calls);
-
-    // Saved-session deny still denies.
-    const key = try permissionStateKeyForPreparedFileMutation(arena, file_init.execution_authority.?.file_mutation.prepared.?);
-    var empty: session_permission_state.State = .{};
-    defer empty.deinit(alloc);
-    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
-        .key = key,
-        .display_identity = "note.txt",
-        .decision = .deny,
-        .expected_generation = null,
-    } });
-    var denied_state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
-    defer denied_state.deinit(alloc);
-    input.session_permission_state = &denied_state;
-    const file_denied = try revalidateLiveActionPermissionOutcome(
-        input,
-        arena,
-        write_v1,
-        .yolo,
-        &.{},
-        file_init.execution_authority.?,
-        file_init.human_approval,
-    );
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, file_denied.decision);
-}
-
 test "revalidation keeps exact approval for control file across mode toggle and reprompts on change or deny" {
     const alloc = std.testing.allocator;
     var fx: ControlFileFixture = undefined;
@@ -19854,52 +18747,6 @@ test "denied-read file mutation halts pre-read when edit allow has saved file mu
 
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     try std.testing.expectEqual(@as(usize, 0), prompter.calls);
-}
-
-test "denied-read file mutation stops hook_asks pre-read and keeps hook_allows exempt" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "before\n" });
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var fake = FakeAutoClassifier{};
-    var prompter = RecordingPrompter{ .decision = .once };
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
-    input.workspace_root = workspace;
-    var rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
-    input.permission_rules = .{ .rules = &rules };
-
-    const call: ToolCall = .{ .id = "hk", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"miss\",\"new_string\":\"after\"}" };
-    input.permission_review_turn.?.hook_permission = .ask;
-    try testExpectPreReadHalt(arena, input, .ask, &.{}, call);
-    try testExpectPreReadHalt(arena, input, .auto, &.{}, call);
-    input.permission_prompter = prompter.personPrompter();
-    try testExpectPreReadHalt(arena, input, .auto, &.{}, call);
-    var allow_edit_rules = [_]types.PermissionRule{
-        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
-        rules[0],
-    };
-    input.permission_rules = .{ .rules = &allow_edit_rules };
-    try testExpectPreReadHalt(arena, input, .auto, &.{}, call);
-    input.permission_rules = .{ .rules = &rules };
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
-    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
-
-    input.permission_prompter = null;
-    input.permission_review_turn.?.hook_permission = .allow;
-    const ok_call: ToolCall = .{ .id = "ha", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}" };
-    const allowed = try requestPermissionOutcome(input, arena, ok_call, .auto, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
-    try std.testing.expect(allowed.execution_authority.?.file_mutation.prepared != null);
-    try std.testing.expectEqual(file_mutation_contract.EditFailureDetail.plain, allowed.execution_authority.?.file_mutation.edit_failure_detail);
 }
 
 test "denied-read file mutation blocks auto-review when read_disclosure_required is set" {

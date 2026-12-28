@@ -149,9 +149,6 @@ pub const OmissionReason = enum {
     symlink,
     selection_cap,
     host_unreadable,
-    /// The caller's instruction filter left the file out. Last, so the backing
-    /// integers of the earlier reasons stay as they are.
-    hook_denied,
 
     pub fn label(self: OmissionReason) []const u8 {
         return switch (self) {
@@ -164,7 +161,6 @@ pub const OmissionReason = enum {
             .symlink => "symlinked rule file",
             .selection_cap => "selection cap",
             .host_unreadable => "host cannot read instruction files",
-            .hook_denied => "a hook left it out",
         };
     }
 };
@@ -336,21 +332,6 @@ fn hashUsize(hasher: *std.crypto.hash.sha2.Sha256, value: usize) void {
     hasher.update(&bytes);
 }
 
-/// Why fx is about to load an instruction file, as hooks name it.
-pub const InstructionLoadReason = enum {
-    /// The profile, project, or launch-ancestor file, loaded when the context gathers.
-    session_start,
-    /// A folder file that a tool call's target or an attachment reaches.
-    nested_traversal,
-};
-
-/// Asks whether an instruction file may load. fx leaves the file out, and records a
-/// `hook_denied` omission, when `allow` returns false. `stamp` is the file's `sourceStamp`.
-pub const InstructionFilter = struct {
-    context: *anyopaque,
-    allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
-};
-
 /// Asks whether the permission policy lets fx read an instruction file
 /// outside the workspace, as it would judge a `read_file` of it with no
 /// prompt and no review. Without one, no file outside the workspace loads.
@@ -369,8 +350,6 @@ pub const InitialContextInput = struct {
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
-    /// Asked before each instruction file loads. Null loads every file.
-    instruction_filter: ?InstructionFilter = null,
     /// Asked before each filesystem instruction file loads. Null imposes no extra read rule.
     read_policy: ?InstructionReadPolicy = null,
 };
@@ -391,8 +370,6 @@ pub const LaterContextInput = struct {
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
-    /// Asked before each instruction file loads. Null loads every file.
-    instruction_filter: ?InstructionFilter = null,
     /// Asked before each instruction file outside the workspace loads.
     outside_read_policy: ?InstructionReadPolicy = null,
     /// Active workspace root `<project-rules>` file currently in context when
@@ -432,8 +409,6 @@ pub const RuleUpdateInput = struct {
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
-    /// Asked before each changed file loads. Null loads every file.
-    instruction_filter: ?InstructionFilter = null,
     /// Asked before each changed folder file outside the workspace loads.
     outside_read_policy: ?InstructionReadPolicy = null,
 };

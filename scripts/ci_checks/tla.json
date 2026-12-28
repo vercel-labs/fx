@@ -272,23 +272,6 @@
       ],
       "why": "Connection open hand-off model and Zig lab driver."
     },
-    "tla-hooks": {
-      "covers": [
-        "src/hooks/",
-        "src/core/hooks_host/",
-        "src/core/folder_trust/"
-      ],
-      "own": [
-        "tests/tla/hooks/",
-        "tests/tla/lib/",
-        "scripts/download-tla2tools.sh",
-        "scripts/download-verified.sh"
-      ],
-      "jobs": [
-        "tla-hooks"
-      ],
-      "why": "User hooks and folder trust model."
-    },
     "tla-live-steering": {
       "covers": [
         "src/core/live_steering/"

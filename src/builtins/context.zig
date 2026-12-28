@@ -289,8 +289,6 @@ const SelectionOptions = struct {
     home: ?[]const u8 = null,
     initial: bool,
     instruction_files: context_contract.InstructionFiles = .filesystem,
-    /// Asked before each instruction file loads. Null loads every file.
-    instruction_filter: ?context_contract.InstructionFilter = null,
     /// Asked before each instruction file outside the workspace loads (null loads
     /// none), and before each filesystem rule file or its symlink target loads.
     outside_read_policy: ?context_contract.InstructionReadPolicy = null,
@@ -421,7 +419,6 @@ fn gatherProjectContextWithHome(
         .home = home,
         .initial = true,
         .instruction_files = input.instruction_files,
-        .instruction_filter = input.instruction_filter,
         .outside_read_policy = input.read_policy,
         .context_limits = input.context_limits,
     });
@@ -447,7 +444,6 @@ fn selectApplicableProjectContextWithHome(
         .home = home,
         .initial = false,
         .instruction_files = input.instruction_files,
-        .instruction_filter = input.instruction_filter,
         .outside_read_policy = input.outside_read_policy,
         .active_root = input.active_root,
         .replaced_sources = input.replaced_sources,
@@ -501,7 +497,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
             if (home) |home_root| {
                 global_source_path = try profile_paths.rootPath(arena, home_root, &.{"AGENTS.md"});
                 // The profile rule may link to instructions shared elsewhere in home.
-                global_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, global_source_path.?, options.context_limits.project_instruction_file_bytes, home_root);
+                global_rule = try loadRuleForSelection(arena, &scratch, options, files, global_source_path.?, options.context_limits.project_instruction_file_bytes, home_root);
                 if (pathing.pathInside(home_root, options.workspace_root)) {
                     try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources);
                 } else {
@@ -518,7 +514,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
                 if (global_source_path == null or
                     !std.mem.eql(u8, global_source_path.?, project_source))
                 {
-                    project_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, project_source, options.context_limits.project_instruction_file_bytes, null);
+                    project_rule = try loadRuleForSelection(arena, &scratch, options, files, project_source, options.context_limits.project_instruction_file_bytes, null);
                 }
             } else {
                 try scratch.addOmission(options.workspace_root, .unsafe_target);
@@ -536,15 +532,9 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
                 debug_trace.logf("context", "rule load skipped: read policy refuses path={s}", .{candidate.source});
                 continue;
             }
-            // Launch ancestors are found only at the initial gather, so they load at session start.
-            const load_reason: context_contract.InstructionLoadReason = if (candidate.class == .ancestor) .session_start else .nested_traversal;
             try scratch.stampBeforeRead(options, candidate.source);
             switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null, options.outside_read_policy)) {
                 .body => |body| {
-                    if (!try mayLoadInstruction(arena, &scratch, options, candidate.source, load_reason)) {
-                        candidate.outcome = .omitted_or_denied;
-                        continue;
-                    }
                     try scratch.keepHostBody(options, candidate.source, body.text);
                     candidate.outcome = .usable;
                     candidate.body = body.text;
@@ -909,20 +899,13 @@ fn deliveredStamp(source: []const u8, stamps: []const StampedSource) u64 {
     return 0;
 }
 
-/// Where a rule file comes from, which decides its block, its hook reason,
-/// and the read checks a changed copy takes.
+/// Where a rule file comes from, which decides its block and the read checks
+/// a changed copy takes.
 const RuleKind = enum {
     profile,
     ancestor,
     project,
     folder,
-
-    fn loadReason(self: RuleKind) context_contract.InstructionLoadReason {
-        return switch (self) {
-            .profile, .ancestor, .project => .session_start,
-            .folder => .nested_traversal,
-        };
-    }
 };
 
 /// The block that carries a changed rule file's lines or its deletion. The
@@ -977,7 +960,6 @@ fn selectRuleUpdatesWithHome(
         .home = home,
         .initial = false,
         .instruction_files = input.instruction_files,
-        .instruction_filter = input.instruction_filter,
         .outside_read_policy = input.outside_read_policy,
         .context_limits = input.context_limits,
     };
@@ -1070,7 +1052,6 @@ fn selectRuleUpdatesWithHome(
                 debug_trace.logf("context", "rule update skipped: a folder on the path moved during the read path={s}", .{held.path});
                 continue;
             }
-            if (!try mayLoadInstruction(arena, &scratch, options, held.path, kind.loadReason())) continue;
             var block: std.Io.Writer.Allocating = .init(arena);
             switch (held.root_ref) {
                 .active => |ref_digest| {
@@ -1295,29 +1276,11 @@ fn ownedRuleCopies(alloc: Allocator, entries: []const context_contract.HeldRule)
     return result;
 }
 
-/// Asks the caller's instruction filter whether `path` may load. A "no" records a `hook_denied`
-/// omission for it and returns false. With no filter every file may load, and nothing is read.
-fn mayLoadInstruction(
-    arena: Allocator,
-    scratch: *SelectionScratch,
-    options: SelectionOptions,
-    path: []const u8,
-    reason: context_contract.InstructionLoadReason,
-) !bool {
-    const filter = options.instruction_filter orelse return true;
-    const stamp = options.instruction_files.sourceStamp(arena, path);
-    if (filter.allow(filter.context, path, reason, stamp)) return true;
-    try scratch.addOmission(path, .hook_denied);
-    return false;
-}
-
-/// Reads one rule file. The instruction filter is asked only for a file that exists and will load,
-/// and only when `filter_reason` is set. A "no" leaves the file out and returns null.
+/// Reads one rule file.
 fn loadRuleForSelection(
     arena: Allocator,
     scratch: *SelectionScratch,
     options: SelectionOptions,
-    filter_reason: ?context_contract.InstructionLoadReason,
     files: RuleFiles,
     source: []const u8,
     limit: context_limits.Resolved,
@@ -1330,9 +1293,6 @@ fn loadRuleForSelection(
     try scratch.stampBeforeRead(options, source);
     switch (try loadRuleFrom(arena, files, source, limit, link_authority, options.outside_read_policy)) {
         .body => |body| {
-            if (filter_reason) |reason| {
-                if (!try mayLoadInstruction(arena, scratch, options, source, reason)) return null;
-            }
             try scratch.addDelivered(source);
             try scratch.keepHostBody(options, source, body.text);
             return .{
@@ -1879,7 +1839,6 @@ fn omissionReasonWords(reason: context_contract.OmissionReason) []const u8 {
         .symlink => "a symlink",
         .selection_cap => "too many files apply",
         .host_unreadable => "the host can't read instruction files",
-        .hook_denied => "a hook left it out",
     };
 }
 
@@ -1952,7 +1911,6 @@ fn writeOmissionRepair(writer: *std.Io.Writer, reason: context_contract.Omission
         .symlink => try writer.writeAll("replace the symlink with a regular file"),
         .selection_cap => try writer.writeAll("reduce applicable AGENTS.md files"),
         .host_unreadable => try writer.writeAll("add readFile to the host workspace adapter"),
-        .hook_denied => try writer.writeAll("check the hook that left it out"),
     }
 }
 
@@ -3831,133 +3789,6 @@ test "host instruction files deliver global and project rules from host paths" {
     try std.testing.expectEqual(ruleReadLength((context_limits.Values{}).project_instruction_file_bytes), FakeInstructionHost.last_max_bytes);
 }
 
-/// Records each question an instruction filter is asked, and denies the one path `deny` names, or every path with `deny_all`.
-const RecordingInstructionFilter = struct {
-    const Call = struct {
-        path: [256]u8 = undefined,
-        path_len: usize = 0,
-        reason: context_contract.InstructionLoadReason = .session_start,
-
-        fn pathText(self: *const Call) []const u8 {
-            return self.path[0..self.path_len];
-        }
-    };
-
-    calls: [8]Call = undefined,
-    count: usize = 0,
-    deny: ?[]const u8 = null,
-    deny_all: bool = false,
-
-    fn allow(context: *anyopaque, path: []const u8, reason: context_contract.InstructionLoadReason, stamp: u64) bool {
-        _ = stamp;
-        const self: *RecordingInstructionFilter = @ptrCast(@alignCast(context));
-        var call: Call = .{ .reason = reason };
-        @memcpy(call.path[0..path.len], path);
-        call.path_len = path.len;
-        self.calls[self.count] = call;
-        self.count += 1;
-        if (self.deny_all) return false;
-        return if (self.deny) |denied| !std.mem.eql(u8, denied, path) else true;
-    }
-
-    fn filter(self: *RecordingInstructionFilter) context_contract.InstructionFilter {
-        return .{ .context = self, .allow = allow };
-    }
-};
-
-test "an instruction filter leaves a denied file out" {
-    const alloc = std.testing.allocator;
-    FakeInstructionHost.reset(&.{
-        .{ .path = "/home/visitor/.fx/AGENTS.md", .content = "PROFILE_RULE\n" },
-        .{ .path = "/workspace/AGENTS.md", .content = "PROJECT_RULE\n" },
-    });
-    defer FakeInstructionHost.reset(&.{});
-    var recorder: RecordingInstructionFilter = .{ .deny = "/workspace/AGENTS.md" };
-
-    var context = try gatherProjectContext(alloc, .{
-        .workspace_root = "/workspace",
-        .instruction_files = FakeInstructionHost.instruction_files,
-        .instruction_filter = recorder.filter(),
-    });
-    defer context.deinit(alloc);
-
-    const visible = context.modelVisibleBytes();
-    try std.testing.expect(std.mem.find(u8, visible, "PROFILE_RULE") != null);
-    try std.testing.expect(std.mem.find(u8, visible, "PROJECT_RULE") == null);
-    try std.testing.expect(std.mem.find(u8, visible, "<project-rules-omitted from=\"AGENTS.md\" reason=\"a hook left it out\" />") != null);
-    try std.testing.expectEqual(@as(usize, 1), context.delivered_sources.len);
-    try std.testing.expectEqualStrings("/home/visitor/.fx/AGENTS.md", context.delivered_sources[0]);
-}
-
-test "an instruction filter gets the load reason" {
-    const alloc = std.testing.allocator;
-    FakeInstructionHost.reset(&.{
-        .{ .path = "/home/visitor/.fx/AGENTS.md", .content = "PROFILE_RULE\n" },
-        .{ .path = "/workspace/AGENTS.md", .content = "PROJECT_RULE\n" },
-        .{ .path = "/workspace/sub/AGENTS.md", .content = "FOLDER_RULE\n" },
-    });
-    defer FakeInstructionHost.reset(&.{});
-    var recorder: RecordingInstructionFilter = .{};
-
-    var initial = try gatherProjectContext(alloc, .{
-        .workspace_root = "/workspace",
-        .instruction_files = FakeInstructionHost.instruction_files,
-        .instruction_filter = recorder.filter(),
-    });
-    defer initial.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), recorder.count);
-    try std.testing.expectEqualStrings("/home/visitor/.fx/AGENTS.md", recorder.calls[0].pathText());
-    try std.testing.expectEqual(context_contract.InstructionLoadReason.session_start, recorder.calls[0].reason);
-    try std.testing.expectEqualStrings("/workspace/AGENTS.md", recorder.calls[1].pathText());
-    try std.testing.expectEqual(context_contract.InstructionLoadReason.session_start, recorder.calls[1].reason);
-
-    var folder = try selectApplicableProjectContext(alloc, .{
-        .workspace_root = "/workspace",
-        .instruction_files = FakeInstructionHost.instruction_files,
-        .targets = &.{.{ .path = "/workspace/sub/file.zig", .kind = .file }},
-        .delivered_sources = &.{},
-        .evaluated_endpoints = &.{},
-        .instruction_filter = recorder.filter(),
-    });
-    defer folder.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 3), recorder.count);
-    try std.testing.expectEqualStrings("/workspace/sub/AGENTS.md", recorder.calls[2].pathText());
-    try std.testing.expectEqual(context_contract.InstructionLoadReason.nested_traversal, recorder.calls[2].reason);
-    try std.testing.expect(std.mem.find(u8, folder.modelVisibleBytes(), "FOLDER_RULE") != null);
-}
-
-test "an instruction filter is asked only about instruction files that exist" {
-    const alloc = std.testing.allocator;
-    FakeInstructionHost.reset(&.{
-        .{ .path = "/workspace/AGENTS.md", .content = "PROJECT_RULE\n" },
-    });
-    defer FakeInstructionHost.reset(&.{});
-    var recorder: RecordingInstructionFilter = .{ .deny_all = true };
-
-    var initial = try gatherProjectContext(alloc, .{
-        .workspace_root = "/workspace",
-        .instruction_files = FakeInstructionHost.instruction_files,
-        .instruction_filter = recorder.filter(),
-    });
-    defer initial.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), recorder.count);
-    try std.testing.expectEqualStrings("/workspace/AGENTS.md", recorder.calls[0].pathText());
-
-    var folder = try selectApplicableProjectContext(alloc, .{
-        .workspace_root = "/workspace",
-        .instruction_files = FakeInstructionHost.instruction_files,
-        .targets = &.{.{ .path = "/workspace/sub/deep/note.txt", .kind = .file }},
-        .delivered_sources = &.{},
-        .evaluated_endpoints = &.{},
-        .instruction_filter = recorder.filter(),
-    });
-    defer folder.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), recorder.count);
-    const visible = folder.modelVisibleBytes();
-    try std.testing.expect(std.mem.find(u8, visible, "sub/AGENTS.md") == null);
-    try std.testing.expect(std.mem.find(u8, visible, "sub/deep/AGENTS.md") == null);
-}
-
 test "host instruction files give only the delivery guidance when no rule exists (D93)" {
     const alloc = std.testing.allocator;
     FakeInstructionHost.reset(&.{});
@@ -4090,7 +3921,6 @@ test "host instruction reads ask for no more than the host read bound" {
         scratch.arena,
         &scratch,
         .{ .workspace_root = "/workspace", .targets = &.{}, .initial = true },
-        null,
         .{ .host = .{ .read_fn = FakeInstructionHost.read, .max_read_bytes = 64 } },
         "/workspace/AGENTS.md",
         unbounded_limit,
@@ -6885,7 +6715,7 @@ test "nested reuse preserves narrower distinct scopes and refuses intervening ov
     try std.testing.expect(std.mem.find(u8, over_prior.modelVisibleBytes(), "SCOPE_ROOT_RULE") != null);
 }
 
-test "nested reuse enforces hooks and falls back for external repos, truncated hosts, and changed root" {
+test "nested reuse falls back for external repos, truncated hosts, and changed root" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6908,18 +6738,6 @@ test "nested reuse enforces hooks and falls back for external repos, truncated h
     try writeTestFile(tmp.dir, "home/other/AGENTS.md", body);
     try writeTestFile(tmp.dir, "home/other/file.txt", "y\n");
 
-    const HookRecorder = struct {
-        deny_suffix: ?[]const u8 = null,
-        calls: usize = 0,
-        fn allow(ctx: *anyopaque, path: []const u8, _: context_contract.InstructionLoadReason, _: u64) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.calls += 1;
-            if (self.deny_suffix) |suffix| {
-                if (std.mem.endsWith(u8, path, suffix)) return false;
-            }
-            return true;
-        }
-    };
     const AllowAll = struct {
         fn allows(_: *anyopaque, _: []const u8) bool {
             return true;
@@ -6929,20 +6747,7 @@ test "nested reuse enforces hooks and falls back for external repos, truncated h
     var initial = try gatherProjectContextWithHome(alloc, .{ .workspace_root = workspace }, home);
     defer initial.deinit(alloc);
 
-    var deny_nested = HookRecorder{ .deny_suffix = "/wt/AGENTS.md" };
     const wt_file = try std.Io.Dir.path.join(arena, &.{ workspace, "wt", "file.txt" });
-    var denied = try selectApplicableProjectContextWithHome(alloc, .{
-        .workspace_root = workspace,
-        .targets = &.{.{ .path = wt_file, .kind = .file }},
-        .delivered_sources = initial.delivered_sources,
-        .evaluated_endpoints = initial.evaluated_endpoints,
-        .instruction_filter = .{ .context = &deny_nested, .allow = HookRecorder.allow },
-        .active_root = initial.active_root.?.view(),
-    }, home);
-    defer denied.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), deny_nested.calls);
-    try std.testing.expectEqual(@as(usize, 0), denied.delivered_sources.len);
-    try std.testing.expect(std.mem.find(u8, denied.modelVisibleBytes(), "reason=\"a hook left it out\"") != null);
 
     var allow_ctx: u8 = 0;
     const other_file = try std.Io.Dir.path.join(arena, &.{ other_repo, "file.txt" });
@@ -6957,14 +6762,6 @@ test "nested reuse enforces hooks and falls back for external repos, truncated h
     defer external.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, external.modelVisibleBytes(), "same-as=\"AGENTS.md\"") == null);
     try std.testing.expect(std.mem.find(u8, external.modelVisibleBytes(), "GUARD_SCOPE_RULE") != null);
-
-    var deny_root = HookRecorder{ .deny_suffix = "/work/AGENTS.md" };
-    var denied_root = try gatherProjectContextWithHome(alloc, .{
-        .workspace_root = workspace,
-        .instruction_filter = .{ .context = &deny_root, .allow = HookRecorder.allow },
-    }, home);
-    defer denied_root.deinit(alloc);
-    try std.testing.expect(denied_root.active_root == null);
 
     const TruncatedHost = struct {
         fn read(a: Allocator, path: []const u8, max_bytes: usize) context_contract.InstructionFileError!?context_contract.InstructionFile {

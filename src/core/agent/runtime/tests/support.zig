@@ -27,9 +27,7 @@ const file_mutation = @import("../../../tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
-const hooks_host = @import("../../../hooks_host/hooks_host.zig");
 const host_hooks = @import("../../../../host/hooks/hooks.zig");
-const folder_trust = @import("../../../folder_trust/folder_trust.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const close_latch = @import("../../../shared/close_latch.zig");
 const pathing = @import("../../../workspace/pathing.zig");
@@ -3158,7 +3156,6 @@ pub const UserStopFixture = struct {
     tmp: std.testing.TmpDir,
     home: []u8,
     workspace: []u8,
-    env: std.process.Environ.Map,
 
     pub fn init(alloc: std.mem.Allocator) !UserStopFixture {
         var tmp = std.testing.tmpDir(.{});
@@ -3169,16 +3166,12 @@ pub const UserStopFixture = struct {
         errdefer alloc.free(home);
         const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
         errdefer alloc.free(workspace);
-        var env = std.process.Environ.Map.init(alloc);
-        errdefer env.deinit();
-        try env.put("PATH", "/usr/bin:/bin");
-        return .{ .tmp = tmp, .home = home, .workspace = workspace, .env = env };
+        return .{ .tmp = tmp, .home = home, .workspace = workspace };
     }
 
     pub fn deinit(self: *UserStopFixture, alloc: std.mem.Allocator) void {
         alloc.free(self.home);
         alloc.free(self.workspace);
-        self.env.deinit();
         self.tmp.cleanup();
         self.* = undefined;
     }
@@ -3198,30 +3191,6 @@ pub const UserStopFixture = struct {
         try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
         return try startTrustedHooks(alloc, self.home, self.workspace);
-    }
-
-    /// Writes the profile's hooks file, then starts a user hooks runtime that reads it.
-    pub fn startRuntime(self: *UserStopFixture, alloc: std.mem.Allocator, hooks_json: []const u8) !runtime_lifecycle.UserHooksRuntime {
-        const file_path = try profile_paths.rootPath(alloc, self.home, &.{"hooks.json"});
-        defer alloc.free(file_path);
-        try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
-        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        try self.trustHooks(alloc);
-        var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
-            .enabled = true,
-            .home = self.home,
-            .workspace_root = self.workspace,
-        });
-        runtime.native.base_env = &self.env;
-        runtime.refresh();
-        return runtime;
-    }
-
-    /// Approves the fixture's hook files, as `fx hook trust` does, so the runtime runs their hooks.
-    pub fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator) !void {
-        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.workspace });
-        defer listed.deinit();
-        _ = try folder_trust.apply(alloc, self.home, &listed);
     }
 };
 
@@ -3292,19 +3261,6 @@ pub const UserStopHook = struct {
         };
     }
 };
-
-/// A hooks file whose one hook for `event` runs `command`.
-/// The hook file that runs `command` for `event`. The command is escaped as a JSON string, so a
-/// command with quotes or backslashes still makes a file the loader can read.
-pub fn startEventHooksJson(alloc: std.mem.Allocator, event: []const u8, command: []const u8) ![]u8 {
-    var escaped: std.ArrayList(u8) = .empty;
-    defer escaped.deinit(alloc);
-    for (command) |byte| {
-        if (byte == '"' or byte == '\\') try escaped.append(alloc, '\\');
-        try escaped.append(alloc, byte);
-    }
-    return std.mem.concat(alloc, u8, &.{ "{\"hooks\":{\"", event, "\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"", escaped.items, "\"}]}]}}" });
-}
 
 /// Reads what a test hook wrote, from under the fixture's tmp dir.
 pub fn readHookOutput(alloc: std.mem.Allocator, fixture: *UserStopFixture, name: []const u8) ![]u8 {

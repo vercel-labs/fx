@@ -692,41 +692,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         ),
     ),
     "hooks": (
-        FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
-        OwnImports(
-            "src/hooks",
-            "The hooks engine may import only std, its own files, and the regex front door:",
-            paths=("src/core/regex/regex.zig",),
-        ),
-        OwnImports(
-            ("src/core/regex/regex.zig",),
-            "The regex front door that hooks import may import only std:",
-            own=False,
-        ),
-        Scan(
-            "src/hooks",
-            (
-                # The engine writes through a writer its host hands in.
-                r"std\.Io(?!\.Writer)",
-                r"std\.(?:fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
-                r"std\.crypto\.random(?![A-Za-z0-9_])",
-                r"std\.debug\.print",
-                r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
-            ),
-            "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
-            globals=True,
-        ),
-        Scan(
-            ("src/core/regex/regex.zig",),
-            (
-                r"std\.(?:Io|fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
-                r"std\.crypto\.random(?![A-Za-z0-9_])",
-                r"std\.debug\.print",
-                r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
-            ),
-            "The regex front door that hooks import does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
-            globals=True,
-        ),
         OwnImports(
             "src/libfx/hooks",
             "The libfx hooks module decides and imports only std and its own files:",
@@ -756,6 +721,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 "src/core/shared/net_connect.zig",
                 "src/core/shared/poll_once.zig",
                 "src/core/shared/process_group.zig",
+                "src/core/shared/signal_disposition.zig",
                 "src/core/execution/process_tree.zig",
                 "src/core/shared/testing_fifo.zig",
                 "src/core/shared/testing_pid.zig",

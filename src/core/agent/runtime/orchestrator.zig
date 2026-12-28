@@ -8892,15 +8892,6 @@ pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.P
 /// too often (`compactor.Headway`). ACP sends it as an agent message.
 const no_progress_stop_notice = "Compaction could not make room: compactions in this turn left the context nearly as large as before, so fx stopped the turn. Start a new session or choose a model with a larger context window.";
 
-/// Says why a turn ends before its first request: a PreCompact hook stopped
-/// the summary that the session's kept turns need before `model` can
-/// continue. Without it the request sends kept reasoning the model refuses
-/// after fx's old summary, and no reasoning is dropped to get around that.
-/// `model` comes from the saved session, so it is shown terminal-safe
-/// (RULES S8). The reason is the turn's failure text, which ACP sends as an agent
-/// message (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
-/// The turn's failure text for a refold a PreCompact hook stopped. A changed hook did not run, so it did not
-/// block the summary: fx stopped it. `model` is shown terminal-safe. Allocated with `arena`.
 fn projectEmptyHistoryReplay(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
@@ -13804,21 +13795,6 @@ fn processQueuedPromptInner(
                 stop_state.latest_partial,
                 &stop_state.terminal_materializing,
             ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
-        } else if (err == error.CompactionBlockedByHook and
-            !stop_state.terminal_materializing and
-            finalization.state == .open)
-        {
-            runtime_finalization.finishFailureKeepingPrompt(
-                deps,
-                finalization,
-                arena,
-                job,
-                within_turn_suffix.items,
-                &summary_accumulator,
-                &finish_trace,
-                &stop_state.terminal_materializing,
-                "error",
-            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
@@ -13939,7 +13915,6 @@ noinline fn buildReviewTurnContext(
         .trusted_root_context = trusted_root_context,
         .current_turn_untrusted_messages = current_turn_messages,
         .hook_permission = hook_permission,
-        .permission_request_hook = null,
         .wait_status = review_wait_line.status(),
         .credential_refresher = credential_refresher.asCallback(),
     };
@@ -14437,7 +14412,7 @@ const ContextCompactionRequest = struct {
     /// sent.
     before_summary: ?BeforeSummary = null,
     compactor: compactor.Request,
-    /// Extra instructions for the summary, such as the user's PreCompact hooks gave; null for none.
+    /// Extra instructions for the summary; null for none.
     instructions: ?[]const u8 = null,
 };
 
@@ -16013,10 +15988,8 @@ fn processQueuedPromptLoop(
         step_scope.stream_ctx = &stream_ctx;
         // A step begins only once every tool of the step before it ended, so the turn works on this step from
         // here, and its model has done nothing yet. Publishing that ends the tools phase the step before left
-        // set, so a steer during this step's compaction and its PreCompact hooks, or anything else that reads
-        // the phase, sees no tools to wait for, while a step's own tools still keep it waiting between its calls
-        // (`tests/e2e/tui-hooks.test.ts` "steering during a PreCompact hook after a step that ran tools stops the
-        // hook and joins the turn").
+        // set, so a steer during this step's compaction, or anything else that reads the phase, sees no tools to
+        // wait for, while a step's own tools still keep it waiting between its calls.
         runtime_assistant_stream.publishTurnPhase(&stream_ctx, .working);
 
         if (earlier_run.toRestore()) |checkpoint| {

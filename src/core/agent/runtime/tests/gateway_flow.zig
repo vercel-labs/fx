@@ -4364,7 +4364,7 @@ test "steering while the hooks before a refold run keeps the refold, so the stee
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     // Steering comes as the first request is built, by a build that does not
-    // look at the cancel, so the PreCompact hooks' check is the first to see
+    // look at the cancel, so the first check sees
     // it, as when it comes while they run.
     gateway.build_sees_cancel = false;
     gateway.cancel_build_after_requests = 0;

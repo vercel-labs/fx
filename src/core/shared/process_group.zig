@@ -678,8 +678,7 @@ pub fn hasRoom() bool {
 /// Every stop of fx's children before fx gives back its terminal and its
 /// signals: a close after its save, the end of the client's input (through
 /// the closer), and the window's hang-up while no turn runs. In one pass it
-/// closes the door, so no start spawns from here on, a SessionEnd hook of
-/// the shutdown that follows included; waits for the starts that took their
+/// closes the door, so no start spawns from here on; waits for the starts that took their
 /// place to list their child; stops every listed entry by how it stops: the
 /// children a signal stops get it, every connection is shut down, and the
 /// terminals stop by their own stop; then waits for every child to be

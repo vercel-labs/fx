@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { HookWorld } from "./hook-harness";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
-import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./fixtures/wait-helpers";
 import { processGroupAlive } from "./process-alive";
 
 let worlds: HookWorld[] = [];

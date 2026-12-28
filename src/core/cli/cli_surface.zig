@@ -91,7 +91,7 @@ const mcp_verbs = @import("../mcp_host/verbs.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const display_width = @import("../shared/display_width.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
+const host_hooks = @import("../../host/hooks/hooks.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
 const hook_verbs = @import("hook_verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
@@ -4576,8 +4576,8 @@ fn printHookRun(
     // A signal ends the hook group too (RULES D7). Only this command-line path installs the handlers: the TUI runs the same
     // verbs on its job thread, and a handler there would replace the TUI's own signal closer (RULES P2).
     const code = blk: {
-        hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
-        defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
+        host_hooks.installExitSignals(&host_hooks.surface_exit_signals);
+        defer host_hooks.restoreExitSignals(&host_hooks.surface_exit_signals);
         break :blk hook_verbs.run(.{
             .gpa = alloc,
             .out = &stdout_text.writer,

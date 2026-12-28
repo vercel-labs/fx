@@ -1,7 +1,7 @@
 //! Fuzz target `recovery_retry_budget` (`tests/fuzz/targets.json`).
 //! `src/core/recovery/recovery.zig` imports only `std` (`scripts/check-recovery-boundary.sh`),
 //! so the target lives beside its runtime host and reaches it through the front door,
-//! following the same layout as `src/core/hooks_host/decoder_tests.zig`.
+//! following the same layout as the hooks fuzz targets.
 
 const std = @import("std");
 const recovery = @import("../../recovery/recovery.zig");

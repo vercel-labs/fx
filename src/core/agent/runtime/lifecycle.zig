@@ -3,16 +3,12 @@ const testing_allocator = @import("../../shared/testing_allocator.zig");
 const notification_contract = @import("../../notifications/notification_contract.zig");
 const types = @import("../../shared/types.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
-const host_target = @import("../../hosts/target.zig");
-const hooks_host = @import("../../hooks_host/hooks_host.zig");
 const host_hooks = @import("../../../host/hooks/hooks.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const child_env = @import("../../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
-
-pub const UserHooksRuntime = if (host_target.is_wasm) opaque {} else hooks_host.Runtime;
 
 pub const ScopeKind = enum {
     interactive,
@@ -132,7 +128,6 @@ pub const LifecycleContext = struct {
     /// Must be the same allocator that frees the `Agent` (owns the kept toolbox menu), never a per-turn arena.
     outcome_allocator: Allocator,
     /// The user's hooks runtime, or null when this surface runs none.
-    user_hooks: ?*UserHooksRuntime = null,
     /// The host hooks front door for this turn.
     hooks: ?*host_hooks.Hooks = null,
     /// The open session's hook state, when the surface keeps one across turns.

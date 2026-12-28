@@ -4,7 +4,6 @@
     "ci-shards.test.ts": "The suite validates the E2E shard planner rather than fx runtime behavior.",
     "context-limits-live.test.ts": "The suite requires a real model credential and live provider responses.",
     "file-wait-helpers.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
-    "hooks-ask.test.ts": "The suite exercises the dev-only experimental.hooks feature that stable builds omit.",
     "hooks-answers.test.ts": "The suite exercises the dev-only experimental.hooks feature that stable builds omit.",
     "hooks-broken.test.ts": "The suite exercises the dev-only experimental.hooks feature that stable builds omit.",
     "hooks-files.test.ts": "The suite exercises the dev-only experimental.hooks feature that stable builds omit.",
