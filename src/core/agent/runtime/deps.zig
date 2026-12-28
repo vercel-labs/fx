@@ -503,8 +503,9 @@ pub const AgentRuntimeDeps = struct {
     /// the turn never ends. A failure is traced and never fails the turn.
     record_usage: ?*const fn (ctx: *anyopaque, reply: session_usage.Reply) anyerror!void = null,
     /// Keeps the conversation's Claude prompt cache warm between requests.
-    /// Owned by the conversation's `SessionRuntime`; null where no one waits
-    /// on the conversation, as in `fx ask` and subagents.
+    /// Owned by the conversation's `SessionRuntime`; null where no warmer is
+    /// hosted, as in `libfx` and non-TUI subagents. `fx ask` keeps it active
+    /// only while the run is live and closes it on every exit.
     cache_warmer: ?*cache_warmer.Warmer = null,
     /// `SessionRuntime.warmingEpoch` captured when the turn was queued; a
     /// completion whose epoch no longer matches is ignored by `Warmer.arm`.

@@ -20953,3 +20953,428 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     }
   }, 60_000);
 });
+
+describe("fx ask cache warming", () => {
+  const WARM_MODEL = "anthropic/claude-opus-5.5";
+  const ALT_MODEL = "openai/gpt-6.3-astra";
+  const WARM_TTL_MS = 2_000;
+  const WAIT_PING_MS = 8_000;
+  const PING_CACHE_READ = 4_242;
+  const CATALOG = [
+    {
+      id: WARM_MODEL,
+      type: "language",
+      owned_by: "anthropic",
+      tags: ["explicit-caching", "reasoning", "tool-use"],
+      context_window: 1_000_000,
+      max_tokens: 64_000,
+      reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+    },
+    {
+      id: ALT_MODEL,
+      type: "language",
+      owned_by: "openai",
+      tags: ["explicit-caching", "tool-use"],
+      context_window: 1_000_000,
+      max_tokens: 64_000,
+    },
+  ];
+
+  const isPingBody = (body: string) => JSON.parse(body).maxOutputTokens === 1;
+  const readTrace = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "<missing>");
+  const expectCleanAskStderr = (stderr: string, tracePath: string, label = "ask") => {
+    const unexpected = stderr
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("Full access enabled:") && !line.startsWith("Running ") && !line.startsWith("Ran "));
+    expect({ label, unexpected, tracePath }).toEqual({ label, unexpected: [], tracePath });
+  };
+  const gateCommand = (startedPath: string, gatePath: string) =>
+    `printf ready > ${shellQuote(startedPath)}; while [ ! -f ${shellQuote(gatePath)} ]; do sleep 0.05; done`;
+
+  const pingReply = () =>
+    fakeGatewaySse([
+      {
+        type: "finish",
+        finishReason: { unified: "length", raw: "max_tokens" },
+        usage: {
+          inputTokens: { total: 9_000, noCache: 0, cacheRead: PING_CACHE_READ, cacheWrite: 0 },
+          outputTokens: { total: 1 },
+        },
+      },
+    ]);
+
+  const askEnv = (
+    home: string,
+    gateway: ReturnType<typeof startDynamicFakeGateway>,
+    tracePath: string,
+    extra: Record<string, string | undefined> = {},
+  ): Record<string, string | undefined> => ({
+    HOME: home,
+    FX_HOME: join(home, ".fx"),
+    AI_GATEWAY_API_KEY: "fake-ask-cache-warming-key",
+    FX_MODEL: WARM_MODEL,
+    FX_PERMISSION_MODE: "full-access",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_NO_OPEN_BROWSER: "1",
+    NO_COLOR: "1",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "cache_warming,cli_ask",
+    ...extra,
+  });
+
+  const savedCacheReadTotal = (home: string): number => {
+    const logPath = join(sessionDir(home, onlySessionId(home)), "log.jsonl");
+    let total = 0;
+    for (const line of readFileSync(logPath, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      const entry = JSON.parse(line) as { key?: string; value?: { cache_read_tokens?: number } };
+      if (entry.key === "usage") total = Math.max(total, entry.value?.cache_read_tokens ?? 0);
+    }
+    return total;
+  };
+
+  test("warms a Claude prompt cache during a tool wait, records ping usage, and disarms on exit", async () => {
+    const home = createIsolatedTestHome();
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const startedPath = join(home, "tool-started");
+    const gatePath = join(home, "tool-gate");
+    const tracePath = join(home, "cache-warming.trace.log");
+    let pingCount = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (isPingBody(body)) {
+        pingCount += 1;
+        writeFileSync(gatePath, "go");
+        return pingReply();
+      }
+      if (body.includes("ask_warm_shell")) return fakeGatewayFinalText("ASK_WARM_DONE\n");
+      return fakeShellRun("ask_warm_shell", gateCommand(startedPath, gatePath));
+    }, { models: CATALOG });
+    const proc = bunSpawnFx(["ask", "run the gated command"], {
+      cwd: workspace,
+      stderr: "pipe",
+      env: askEnv(home, gateway, tracePath),
+    });
+    let exited = false;
+    const exitPromise = proc.exited.then((code) => {
+      exited = true;
+      return code;
+    });
+    try {
+      const gotPing = await waitForCondition(() => pingCount >= 1 || exited, WAIT_PING_MS);
+      if (!gotPing || pingCount < 1) {
+        const exitedBeforeKill = exited;
+        writeFileSync(gatePath, "go");
+        proc.kill();
+        await exitPromise;
+        throw new Error(
+          `expected at least 1 cache-warming ping during tool wait (got ${pingCount}, exited=${exitedBeforeKill}); trace=${tracePath}\n${readTrace(tracePath)}\nstderr=${await new Response(proc.stderr).text()}`,
+        );
+      }
+      const code = await exitPromise;
+      const stdout = await new Response(proc.stdout).text();
+      const stderr = await new Response(proc.stderr).text();
+      const trace = readTrace(tracePath);
+      expect({ code, stdout: stdout.trim(), tracePath }).toEqual({
+        code: 0,
+        stdout: "ASK_WARM_DONE",
+        tracePath,
+      });
+      expectCleanAskStderr(stderr, tracePath);
+      const step1 = gateway.requests.find((r) => !isPingBody(r.body))!;
+      const pings = gateway.requests.filter((r) => isPingBody(r.body));
+      expect(pings.length).toBeGreaterThanOrEqual(1);
+      expect(pings[0]!.body).toBe(step1.body.replace(/"maxOutputTokens":\d+/, '"maxOutputTokens":1'));
+      expect(step1.headers.get("x-session-affinity")).toBeTruthy();
+      expect(pings[0]!.headers.get("x-session-affinity")).toBe(step1.headers.get("x-session-affinity"));
+      expect(pings[0]!.headers.get("x-ai-trace-kind")).toBe("main");
+      expect(trace).toContain("event=armed");
+      expect(trace).toContain("event=ping ");
+      expect(trace).toContain("event=ping_answered outcome=read");
+      expect(trace).toContain("event=disarmed why=request");
+      expect(trace).toContain("event=disarmed why=ask_end");
+      expect(savedCacheReadTotal(home)).toBeGreaterThanOrEqual(PING_CACHE_READ);
+    } finally {
+      if (!existsSync(gatePath)) writeFileSync(gatePath, "go");
+      if (!exited) {
+        proc.kill();
+        await exitPromise;
+      }
+      runTeardownSync([
+        ["gateway.stop", () => gateway.stop()],
+        ["cleanup", () => cleanupIsolatedTestHome(home)],
+      ]);
+    }
+  }, 45_000);
+
+  test("--no-save warms during a tool wait without writing a saved session", async () => {
+    const home = createIsolatedTestHome();
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const startedPath = join(home, "tool-started");
+    const gatePath = join(home, "tool-gate");
+    const tracePath = join(home, "cache-warming.trace.log");
+    let pingCount = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (isPingBody(body)) {
+        pingCount += 1;
+        writeFileSync(gatePath, "go");
+        return pingReply();
+      }
+      if (body.includes("ask_warm_nosave_shell")) return fakeGatewayFinalText("ASK_NOSAVE_DONE\n");
+      return fakeShellRun("ask_warm_nosave_shell", gateCommand(startedPath, gatePath));
+    }, { models: CATALOG });
+    const proc = bunSpawnFx(["ask", "--no-save", "run without saving"], {
+      cwd: workspace,
+      stderr: "pipe",
+      env: askEnv(home, gateway, tracePath),
+    });
+    let exited = false;
+    const exitPromise = proc.exited.then((code) => {
+      exited = true;
+      return code;
+    });
+    try {
+      const gotPing = await waitForCondition(() => pingCount >= 1 || exited, WAIT_PING_MS);
+      if (!gotPing || pingCount < 1) {
+        const exitedBeforeKill = exited;
+        writeFileSync(gatePath, "go");
+        proc.kill();
+        await exitPromise;
+        throw new Error(
+          `expected at least 1 cache-warming ping with --no-save (got ${pingCount}, exited=${exitedBeforeKill}); trace=${tracePath}\n${readTrace(tracePath)}`,
+        );
+      }
+      const code = await exitPromise;
+      const stdout = await new Response(proc.stdout).text();
+      const stderr = await new Response(proc.stderr).text();
+      const trace = readTrace(tracePath);
+      expect({ code, stdout: stdout.trim(), tracePath }).toEqual({
+        code: 0,
+        stdout: "ASK_NOSAVE_DONE",
+        tracePath,
+      });
+      expectCleanAskStderr(stderr, tracePath, "no-save");
+      const step1 = gateway.requests.find((r) => !isPingBody(r.body))!;
+      const ping = gateway.requests.find((r) => isPingBody(r.body))!;
+      expect(step1.headers.get("x-session-affinity")).toBeNull();
+      expect(ping.headers.get("x-session-affinity")).toBeNull();
+      expect(trace).toContain("event=usage_not_saved reason=no_session");
+      expect(trace).toContain("event=disarmed why=ask_end");
+      expect(existsSync(join(home, ".fx", "sessions"))).toBe(false);
+    } finally {
+      if (!existsSync(gatePath)) writeFileSync(gatePath, "go");
+      if (!exited) {
+        proc.kill();
+        await exitPromise;
+      }
+      runTeardownSync([
+        ["gateway.stop", () => gateway.stop()],
+        ["cleanup", () => cleanupIsolatedTestHome(home)],
+      ]);
+    }
+  }, 45_000);
+
+  for (const mode of ["complete", "http_error", "sigint"] as const) {
+    test(`cancels a held cache-warming ping and exits promptly on ${mode}`, async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const startedPath = join(home, "tool-started");
+      const gatePath = join(home, "tool-gate");
+      const tracePath = join(home, "cache-warming.trace.log");
+      let pingHeld = false;
+      let finishTriggerAt = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (isPingBody(body)) {
+          pingHeld = true;
+          if (mode !== "sigint") writeFileSync(gatePath, "go");
+          return new Promise<Response>(() => {});
+        }
+        if (body.includes("ask_warm_held_shell")) {
+          finishTriggerAt = Date.now();
+          if (mode === "http_error") {
+            return Response.json({ error: { message: "bad request" } }, { status: 400 });
+          }
+          return fakeGatewayFinalText("ASK_HELD_DONE\n");
+        }
+        return fakeShellRun("ask_warm_held_shell", gateCommand(startedPath, gatePath));
+      }, { models: CATALOG });
+      const proc = bunSpawnFx(["ask", "run with held ping"], {
+        cwd: workspace,
+        stderr: "pipe",
+        env: askEnv(home, gateway, tracePath),
+      });
+      let exited = false;
+      const exitPromise = proc.exited.then((code) => {
+        exited = true;
+        return code;
+      });
+      try {
+        const sawPing = await waitForCondition(() => pingHeld || exited, WAIT_PING_MS);
+        if (!sawPing || !pingHeld) {
+          const exitedBeforeKill = exited;
+          writeFileSync(gatePath, "go");
+          proc.kill();
+          await exitPromise;
+          throw new Error(
+            `expected held ping in mode=${mode} (pingHeld=${pingHeld}, exited=${exitedBeforeKill}); trace=${tracePath}\n${readTrace(tracePath)}`,
+          );
+        }
+        if (mode === "sigint") {
+          finishTriggerAt = Date.now();
+          proc.kill("SIGINT");
+        }
+        const finished = await waitForCondition(() => exited, 5_000);
+        const elapsedMs = finishTriggerAt > 0 ? Date.now() - finishTriggerAt : 0;
+        if (!finished) {
+          proc.kill("SIGKILL");
+          await exitPromise;
+          throw new Error(`fx ask hung on ${mode} with a held ping (${elapsedMs}ms); trace=${tracePath}\n${readTrace(tracePath)}`);
+        }
+        const code = await exitPromise;
+        const stderr = await new Response(proc.stderr).text();
+        const trace = readTrace(tracePath);
+        expect(elapsedMs).toBeLessThan(5_000);
+        if (mode === "complete") {
+          expect({ code, tracePath }).toEqual({ code: 0, tracePath });
+          expectCleanAskStderr(stderr, tracePath, mode);
+          expect(await new Response(proc.stdout).text()).toContain("ASK_HELD_DONE");
+          expect(trace).toContain("event=disarmed why=ask_end");
+        } else if (mode === "http_error") {
+          expect(code).not.toBe(0);
+          expect(trace).toContain("event=disarmed why=request");
+        } else {
+          expect(code === 130 || proc.signalCode === "SIGINT").toBe(true);
+          expect(trace).toContain("event=disarmed why=ask_end");
+        }
+        expect(trace).toMatch(/event=ping_answered outcome=failed .*err=Cancelled/);
+      } finally {
+        if (!existsSync(gatePath)) writeFileSync(gatePath, "go");
+        if (!exited) {
+          proc.kill("SIGKILL");
+          await exitPromise;
+        }
+        runTeardownSync([
+          ["gateway.stop", () => gateway.stop()],
+          ["cleanup", () => cleanupIsolatedTestHome(home)],
+        ]);
+      }
+    }, 45_000);
+  }
+
+  test("skips cache warming for --config cache_warming=false, settings.json, and non-Anthropic models", async () => {
+    const shared = createIsolatedTestHome();
+    const gatePath = join(shared, "shared-gate");
+    const subjects = [
+      { name: "flag", key: "fake-ask-warm-skip-flag", args: ["--config", "cache_warming=false"], settings: {}, model: WARM_MODEL },
+      { name: "settings", key: "fake-ask-warm-skip-settings", args: [], settings: { cache_warming: false }, model: WARM_MODEL },
+      { name: "openai", key: "fake-ask-warm-skip-openai", args: [], settings: {}, model: ALT_MODEL },
+    ] as const;
+    const ctrlKey = "fake-ask-warm-skip-ctrl";
+    const startedByKey = new Map<string, string>();
+    const pingsByKey = new Map<string, number>();
+    const homes: string[] = [shared];
+    const procs: Array<{ proc: ReturnType<typeof bunSpawnFx>; exited: boolean; exitPromise: Promise<number>; tracePath: string; name: string }> = [];
+    const gateway = startDynamicFakeGateway((body) => {
+      const auth = gateway.requests.at(-1)!.headers.get("authorization") ?? "";
+      const key = auth.replace(/^Bearer\s+/, "");
+      if (isPingBody(body)) {
+        pingsByKey.set(key, (pingsByKey.get(key) ?? 0) + 1);
+        return pingReply();
+      }
+      if (body.includes("ask_warm_skip_shell")) return fakeGatewayFinalText("SKIP_CHECK_DONE\n");
+      return fakeShellRun("ask_warm_skip_shell", gateCommand(startedByKey.get(key)!, gatePath));
+    }, { models: CATALOG });
+
+    const launch = (name: string, key: string, extraArgs: readonly string[], settings: object, model: string) => {
+      const home = createIsolatedTestHome();
+      homes.push(home);
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
+      const startedPath = join(home, "started");
+      const tracePath = join(home, "cache-warming.trace.log");
+      startedByKey.set(key, startedPath);
+      const proc = bunSpawnFx(["ask", ...extraArgs, "wait on gate"], {
+        cwd: workspace,
+        stderr: "pipe",
+        env: askEnv(home, gateway, tracePath, { AI_GATEWAY_API_KEY: key, FX_MODEL: model }),
+      });
+      const entry = {
+        name,
+        proc,
+        tracePath,
+        exited: false,
+        exitPromise: Promise.resolve(0),
+      };
+      entry.exitPromise = proc.exited.then((code) => {
+        entry.exited = true;
+        return code;
+      });
+      procs.push(entry);
+      return { startedPath, tracePath, entry };
+    };
+
+    try {
+      const launched = subjects.map((s) => ({ ...s, ...launch(s.name, s.key, s.args, s.settings, s.model) }));
+      for (const item of launched) {
+        await waitForPath(item.startedPath, 15_000);
+      }
+      // Start the control run after every subject is waiting so two control
+      // pings cover at least two full warming intervals on every subject without
+      // a fixed sleep (RULES V6).
+      const ctrl = launch("ctrl", ctrlKey, [], {}, WARM_MODEL);
+      const gotCtrlPings = await waitForCondition(
+        () => (pingsByKey.get(ctrlKey) ?? 0) >= 2 || ctrl.entry.exited,
+        WAIT_PING_MS,
+      );
+      if (!gotCtrlPings || (pingsByKey.get(ctrlKey) ?? 0) < 2) {
+        writeFileSync(gatePath, "go");
+        throw new Error(
+          `control fx ask did not reach 2 pings (got ${pingsByKey.get(ctrlKey) ?? 0}, exited=${ctrl.entry.exited}); trace=${ctrl.tracePath}\n${readTrace(ctrl.tracePath)}`,
+        );
+      }
+      writeFileSync(gatePath, "go");
+      for (const item of [...launched, { name: "ctrl", key: ctrlKey, ...ctrl }]) {
+        const code = await item.entry.exitPromise;
+        const stderr = await new Response(item.entry.proc.stderr).text();
+        expect({ name: item.name, code, tracePath: item.tracePath }).toEqual({
+          name: item.name,
+          code: 0,
+          tracePath: item.tracePath,
+        });
+        expectCleanAskStderr(stderr, item.tracePath, item.name);
+      }
+      for (const item of launched) {
+        const trace = readTrace(item.tracePath);
+        expect({ name: item.name, pings: pingsByKey.get(item.key) ?? 0, tracePath: item.tracePath }).toEqual({
+          name: item.name,
+          pings: 0,
+          tracePath: item.tracePath,
+        });
+        expect(trace).not.toContain("event=armed");
+      }
+    } finally {
+      if (!existsSync(gatePath)) writeFileSync(gatePath, "go");
+      for (const entry of procs) {
+        if (!entry.exited) {
+          entry.proc.kill("SIGKILL");
+          await entry.exitPromise;
+        }
+      }
+      runTeardownSync([
+        ["gateway.stop", () => gateway.stop()],
+        ...homes.map((h, i): [string, () => void] => [`cleanup-${i}`, () => cleanupIsolatedTestHome(h)]),
+      ]);
+    }
+  }, 60_000);
+});

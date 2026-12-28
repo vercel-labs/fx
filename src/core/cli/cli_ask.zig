@@ -977,6 +977,8 @@ const AskContext = struct {
     skills_dir: []u8 = &.{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     context_enabled: bool = true,
+    /// `cache_warming`, from startup.
+    cache_warming: bool = true,
     /// The ask's MCP servers; null when none are configured.
     mcp_host: ?*mcp_host.Host = null,
     tool_identities: tool_call_identities.SessionRecord = .{},
@@ -1213,12 +1215,17 @@ const AskContext = struct {
     /// commands' `fx mcp call` requests and the subagents. The run's exit
     /// calls it before it frees any of that state (RULES D7).
     fn endWorkBesideRun(self: *AskContext) void {
+        // Disarm and cancel any in-flight cache-warming ping before closing
+        // terminals and subagents, then join and free the warmer before the
+        // gateway pool and remaining run state are released (RULES D7, RULES P2).
+        self.session.invalidateCacheWarming("ask_end", true);
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
         self.terminal_client.closeOwnedTerminals();
         self.endMcpCalls();
         if (self.subagent_host) |subagent_host| subagent_host.deinit();
         self.subagent_host = null;
+        self.session.closeCacheWarmer();
     }
 
     /// Ends the run's `fx mcp call` requests and waits for them; later ones
@@ -2618,6 +2625,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;
+    ctx.cache_warming = startup.cache_warming;
     if (comptime experiment_build.included) {
         ctx.workspace_capture = startup.workspace_capture;
         ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
@@ -3139,6 +3147,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (try runAskTurn(&ctx, alloc, options, &deps, semantic_presentation, turn_config, follow, true)) |early| return early;
     }
     worker_events_drained = true;
+    ctx.session.invalidateCacheWarming("ask_end", true);
     // A hang-up discovered while awaiting mail (or by a subagent question)
     // closes the subagent tree and ends quietly before `presenter.finish()`
     // or blank-tail flushes can write.
@@ -3524,6 +3533,19 @@ fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const 
     try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .preview = preview });
 }
 
+fn cacheWarmerForRun(session: *SessionRuntime, enabled: bool) @FieldType(agent_runtime.AgentRuntimeDeps, "cache_warmer") {
+    if (comptime host_target.is_wasm) return null;
+    if (!enabled) return null;
+    return session.cacheWarmer();
+}
+
+/// The run's cache warmer, when the profile keeps it on. Unit tests share the
+/// real provider bundles and never ping; live warming runs in `tests/e2e/cli.test.ts`.
+fn askCacheWarmer(ctx: *AskContext) @FieldType(agent_runtime.AgentRuntimeDeps, "cache_warmer") {
+    if (comptime std_builtin.is_test) return null;
+    return cacheWarmerForRun(&ctx.session, ctx.cache_warming);
+}
+
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = @ptrCast(ctx),
@@ -3564,6 +3586,8 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .session_log_turns = ctx.v2 != null,
         .save_route_recovery_status = if (ctx.v2 != null) SessionCallbacks.routeRecoveryStatus else null,
         .record_usage = if (ctx.v2 != null) SessionCallbacks.replyUsage else null,
+        .cache_warmer = askCacheWarmer(ctx),
+        .cache_warmer_epoch = ctx.session.warmingEpoch(),
         .save_prompt_images = if (ctx.v2 != null) SessionCallbacks.promptImages else null,
         .start_workspace_capture = if (ctx.workspaceCaptureContext() != null) startWorkspaceCapture else null,
         .reach_workspace = if (ctx.workspaceCaptureContext() != null) reachWorkspace else null,
@@ -3638,12 +3662,15 @@ fn adoptRefreshedAskCredential(
     worker_alloc: Allocator,
     refreshed: *credentials.Credential,
 ) ![]u8 {
+    var authority_changed = false;
+    defer if (authority_changed) ctx.session.invalidateCacheWarming("credential_changed", true);
     ctx.credential_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.credential_mutex.unlock(io_mod.getIo());
-    if (ctx.credential_source != refreshed.source) return error.CredentialAuthorityChanged;
-    if (!optionalCredentialFieldEqual(ctx.account_id, refreshed.accountId()) or
+    if (ctx.credential_source != refreshed.source or
+        !optionalCredentialFieldEqual(ctx.account_id, refreshed.accountId()) or
         !optionalCredentialFieldEqual(ctx.gateway_team, refreshed.gatewayTeam()))
     {
+        authority_changed = true;
         return error.CredentialAuthorityChanged;
     }
 
@@ -11945,6 +11972,234 @@ test "fx ask --config refuses authority keys for fx's own agent and allows them 
     var harmless = try parseAskOptions(alloc, &.{ "--config", "fast_mode=on", "hi" }, .tty, true, &problem);
     defer harmless.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), harmless.settings_overrides.items.len);
+}
+
+test "fx ask cache warming parses --config cache_warming=false and gates cacheWarmerForRun" {
+    const alloc = std.testing.allocator;
+    var problem: AskUsageProblem = .none;
+    var parsed = try parseAskOptions(alloc, &.{ "--config", "cache_warming=false", "hi" }, .tty, false, &problem);
+    defer parsed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), parsed.settings_overrides.items.len);
+    try std.testing.expectEqualStrings("cache_warming", parsed.settings_overrides.items[0].key);
+    try std.testing.expectEqual(std.json.Value{ .bool = false }, parsed.settings_overrides.items[0].value);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+
+    // Unit-test builds leave `agentRuntimeDeps.cache_warmer` null so tests sharing
+    // real provider bundles never send pings, while still stamping the epoch.
+    const deps = agentRuntimeDeps(&ctx);
+    try std.testing.expect(deps.cache_warmer == null);
+    try std.testing.expectEqual(ctx.session.warmingEpoch(), deps.cache_warmer_epoch);
+
+    try std.testing.expect(cacheWarmerForRun(&ctx.session, false) == null);
+    try std.testing.expect(ctx.session.cache_warmer == null);
+
+    const warmer = cacheWarmerForRun(&ctx.session, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(warmer, ctx.session.cache_warmer.?);
+
+    const epoch_before = ctx.session.warmingEpoch();
+    ctx.endWorkBesideRun();
+    try std.testing.expect(ctx.session.cache_warmer == null);
+    try std.testing.expectEqual(epoch_before + 1, ctx.session.warmingEpoch());
+}
+
+test "fx ask cache warming copies startup.cache_warming into AskContext" {
+    const alloc = std.testing.allocator;
+    const Fixture = struct {
+        var desired: bool = true;
+        var observed: ?bool = null;
+        var observed_warmer_present: ?bool = null;
+
+        fn loadStartup(
+            gpa: Allocator,
+            transport: oauth_transport.Provider,
+            secret_store: host.SecretStore,
+            default_model: []const u8,
+            default_agent_step_limit: usize,
+            provider_override: ?model_provider.ProviderId,
+            model_override: ?[]const u8,
+            settings_overrides: []const config_runtime.SettingOverride,
+        ) !startup_state.StartupState {
+            var state = try testPresentKeyStartup(
+                gpa,
+                transport,
+                secret_store,
+                default_model,
+                default_agent_step_limit,
+                provider_override,
+                model_override,
+                settings_overrides,
+            );
+            state.cache_warming = desired;
+            return state;
+        }
+
+        fn process(
+            _: *agent_runtime.Agent,
+            runtime_deps: *const agent_runtime.AgentRuntimeDeps,
+            _: ?agent_runtime.SemanticPresentationSink,
+            _: agent_runtime.LifecycleContext,
+            _: agent_runtime.Config,
+            _: worker_runtime.QueuedPrompt,
+        ) !void {
+            const ask_ctx: *AskContext = @ptrCast(@alignCast(runtime_deps.ctx));
+            observed = ask_ctx.cache_warming;
+            observed_warmer_present = runtime_deps.cache_warmer != null;
+        }
+    };
+
+    for ([_]bool{ false, true }) |enabled| {
+        Fixture.desired = enabled;
+        Fixture.observed = null;
+        Fixture.observed_warmer_present = null;
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var run_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, Fixture.loadStartup);
+        run_deps.process_queued_prompt = Fixture.process;
+        const exit_code = try runWithDeps(alloc, &.{ "--no-save", "hello" }, testConfig(), run_deps);
+        try std.testing.expectEqual(@as(u8, 0), exit_code);
+        try std.testing.expectEqual(@as(?bool, enabled), Fixture.observed);
+        try std.testing.expectEqual(@as(?bool, false), Fixture.observed_warmer_present);
+    }
+}
+
+test "fx ask cache warming endWorkBesideRun disarms, cancels an in-flight ping, and joins before returning" {
+    const cache_warmer = @import("../agent/runtime/cache_warmer.zig");
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cache_warming");
+
+    const HeldPing = struct {
+        started: std.Io.Event = .unset,
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn stream(context: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            try request.admission.admit();
+            request.delivery.markPossiblySent();
+            self.started.set(io_mod.getIo());
+            while (!request.cancel_flag.load(.acquire)) std.atomic.spinLoopHint();
+            self.cancelled.store(true, .release);
+            return error.Cancelled;
+        }
+    };
+    var held: HeldPing = .{};
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+
+    const warmer = cacheWarmerForRun(&ctx.session, true) orelse return error.TestUnexpectedResult;
+    const epoch_before = ctx.session.warmingEpoch();
+    warmer.arm(.{
+        .provider = .{ .context = &held, .stream_fn = HeldPing.stream },
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "ask-test",
+        .agent_trace = .{ .kind = .main },
+        .body = try cache_warmer.OwnedBody.dupe(alloc, "{\"maxOutputTokens\":16}"),
+        .api_key = "key",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp() - warmer.timing.interval(),
+        .epoch = epoch_before,
+    });
+    try held.started.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } });
+
+    ctx.endWorkBesideRun();
+    try std.testing.expect(held.cancelled.load(.acquire));
+    try std.testing.expect(ctx.session.cache_warmer == null);
+    try std.testing.expectEqual(epoch_before + 1, ctx.session.warmingEpoch());
+    // A second call (as `AskContext.deinit` after `AskExitScope.release`) is a no-op.
+    ctx.endWorkBesideRun();
+    try std.testing.expect(ctx.session.cache_warmer == null);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=disarmed why=ask_end") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=ping_answered outcome=failed") != null);
+}
+
+test "fx ask cache warming adoptRefreshedAskCredential invalidates on authority change" {
+    const cache_warmer = @import("../agent/runtime/cache_warmer.zig");
+    const alloc = std.testing.allocator;
+    const Dummy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            return error.Cancelled;
+        }
+    };
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.api_key = "stale-token";
+    ctx.credential_source = .fx_login;
+    ctx.gateway_team = "team_123";
+
+    const warmer = cacheWarmerForRun(&ctx.session, true) orelse return error.TestUnexpectedResult;
+    const epoch_before = ctx.session.warmingEpoch();
+    warmer.arm(.{
+        .provider = .{ .context = null, .stream_fn = Dummy.stream },
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "ask-auth",
+        .agent_trace = .{ .kind = .main },
+        .body = try cache_warmer.OwnedBody.dupe(alloc, "{\"maxOutputTokens\":16}"),
+        .api_key = "stale-token",
+        .credential_source = .fx_login,
+        .account_id = null,
+        .gateway_team = "team_123",
+        .started_ms = io_mod.milliTimestamp(),
+        .epoch = epoch_before,
+    });
+    try std.testing.expect(warmer.state.armed);
+
+    var refreshed = credentials.Credential{
+        .token = try alloc.dupe(u8, "fresh-token"),
+        .source = .fx_login,
+        .team_id = try alloc.dupe(u8, "team_456"),
+        .refresh_after_ms = 100,
+    };
+    defer refreshed.deinit(alloc);
+    try std.testing.expectError(error.CredentialAuthorityChanged, adoptRefreshedAskCredential(&ctx, alloc, &refreshed));
+    try std.testing.expect(!warmer.state.armed);
+    try std.testing.expectEqual(epoch_before + 1, ctx.session.warmingEpoch());
 }
 
 test "parse options keeps the last resume target and rejects no-save resume" {
