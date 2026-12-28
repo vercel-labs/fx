@@ -274,16 +274,25 @@ pub const Catalog = struct {
         if (expected_binding.runtime_generation != gen) return error.McpAdvertisedToolChanged;
         if (options.expected_runtime_generation) |g| if (g != gen) return error.McpAuthorityChanged;
         // Refuse before ensureCurrent if the tool is not already loaded under the admitted snapshot (no post-admission re-discovery).
+        var rejected_phase: ?BindingPhase = null;
+        var mismatch: BindingMismatch = undefined;
+        errdefer if (rejected_phase) |phase| logBindingRejected(phase, name, expected_binding, mismatch);
         {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
-            _ = (try c.findBoundLocked(options.access, name, expected_binding)) orelse return error.McpAuthorityChanged;
+            _ = (c.findBoundLocked(options.access, name, expected_binding, &mismatch) catch |err| {
+                if (err == error.McpAdvertisedToolChanged) rejected_phase = .pre_refresh;
+                return err;
+            }) orelse return error.McpAuthorityChanged;
         }
         try c.ensureCurrent(name, options.access, options.cancel_flag);
         const server, const tool, const transport, const how, const input_schema = found: {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
-            const found = (try c.findBoundLocked(options.access, name, expected_binding)) orelse return null;
+            const found = (c.findBoundLocked(options.access, name, expected_binding, &mismatch) catch |err| {
+                if (err == error.McpAdvertisedToolChanged) rejected_phase = .post_refresh;
+                return err;
+            }) orelse return null;
             const s = c.servers[found.server];
             break :found .{
                 s.name,
@@ -293,6 +302,9 @@ pub const Catalog = struct {
                 try arena.dupe(u8, found.tool.input_schema_json),
             };
         };
+        debug_trace.logf("mcp", "event=mcp_tool_binding outcome=accepted connection_generation={d} catalog_generation={d} tool={s} server={s}", .{
+            expected_binding.connection_generation, expected_binding.catalog_generation, name, server,
+        });
         // A value the model wrote as text goes out as the type the tool's
         // schema names, so a server that checks types takes the call.
         const sent_arguments = if (try tools_feature.repairArgumentTypes(arena, input_schema, arguments_json)) |repaired| sent: {
@@ -999,15 +1011,32 @@ pub const Catalog = struct {
         return null;
     }
 
+    const BindingPhase = enum { pre_refresh, post_refresh };
+    const BindingMismatch = struct { server: []const u8, actual: Binding };
+
+    fn logBindingRejected(phase: BindingPhase, name: []const u8, expected: Binding, mismatch: BindingMismatch) void {
+        const digest_match = std.mem.eql(u8, &expected.definition_digest, &mismatch.actual.definition_digest);
+        debug_trace.logf(
+            "mcp",
+            "event=mcp_tool_binding outcome=rejected phase={t} reason=binding_mismatch digest_match={} expected_connection_generation={d} connection_generation={d} expected_catalog_generation={d} catalog_generation={d} tool={s} server={s}",
+            .{ phase, digest_match, expected.connection_generation, mismatch.actual.connection_generation, expected.catalog_generation, mismatch.actual.catalog_generation, name, mismatch.server },
+        );
+    }
+
     noinline fn findBoundLocked(
         c: *const Catalog,
         access: Access,
         name: []const u8,
         expected_binding: Binding,
+        mismatch: ?*BindingMismatch,
     ) error{ McpAccessDenied, McpAdvertisedToolChanged }!?Found {
         const found = c.findLocked(name) orelse return null;
         if (!c.allowsLocked(access, found.server, name)) return error.McpAccessDenied;
-        if (!std.meta.eql(expected_binding, c.bindingLocked(found.server, found.tool.*))) return error.McpAdvertisedToolChanged;
+        const actual = c.bindingLocked(found.server, found.tool.*);
+        if (!std.meta.eql(expected_binding, actual)) {
+            if (mismatch) |out| out.* = .{ .server = c.servers[found.server].name, .actual = actual };
+            return error.McpAdvertisedToolChanged;
+        }
         return found;
     }
 
@@ -1027,23 +1056,34 @@ pub const Catalog = struct {
     fn applyToolsResult(c: *Catalog, server_name: []const u8, token: u64, epoch: u64, result: runtime_mod.ToolsResult) Allocator.Error!void {
         switch (result) {
             .tools => |listed| {
+                const LoadMode = enum { fresh, unchanged, updated };
                 var arena: std.heap.ArenaAllocator = .init(c.gpa);
                 errdefer arena.deinit();
                 const tools = try c.build(arena.allocator(), server_name, listed);
                 const digest = catalog_state.digestTools(tools);
-                c.mutex.lockUncancelable(c.io);
-                defer c.mutex.unlock(c.io);
-                const l = c.listLocked(server_name, token) orelse {
-                    arena.deinit();
-                    return;
+                const loaded = blk: {
+                    c.mutex.lockUncancelable(c.io);
+                    defer c.mutex.unlock(c.io);
+                    const l = c.listLocked(server_name, token) orelse {
+                        arena.deinit();
+                        return;
+                    };
+                    const was_loaded = l.state == .loaded and l.digest != null;
+                    const same_digest = l.digest != null and std.mem.eql(u8, &l.digest.?, &digest);
+                    if (!same_digest) l.generation = c.serial();
+                    const mode: LoadMode = if (!was_loaded) .fresh else if (same_digest) .unchanged else .updated;
+                    const carried: usize = if (mode == .unchanged) tools.len else 0;
+                    if (l.arena) |*old| old.deinit();
+                    l.arena = arena;
+                    l.tools = tools;
+                    l.digest = digest;
+                    l.epoch = epoch;
+                    c.setStateLocked(l, .loaded, null);
+                    break :blk .{ .mode = mode, .carried = carried, .conn_gen = l.generation };
                 };
-                if (l.digest == null or !std.mem.eql(u8, &l.digest.?, &digest)) l.generation = c.serial();
-                if (l.arena) |*old| old.deinit();
-                l.arena = arena;
-                l.tools = tools;
-                l.digest = digest;
-                l.epoch = epoch;
-                c.setStateLocked(l, .loaded, null);
+                debug_trace.logf("mcp", "event=mcp_catalog_loaded mode={t} tools={d} carried={d} connection_generation={d} server={s}", .{
+                    loaded.mode, tools.len, loaded.carried, loaded.conn_gen, server_name,
+                });
             },
             .needs_login => {
                 c.mutex.lockUncancelable(c.io);
