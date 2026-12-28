@@ -66,15 +66,29 @@ fn selectUnwatchable(fds: []posix.pollfd, timeout_ms: i32) Outcome {
     var read_set: DarwinFdSet = .{};
     var write_set: DarwinFdSet = .{};
     var highest_fd: posix.fd_t = -1;
+    var skipped_watchable = false;
     for (fds) |entry| {
         if (!waitsInSelect(entry)) continue;
-        // select cannot hold this descriptor, so poll's answer stands.
-        if (entry.fd >= darwin_fd_setsize) return .ready;
+        if (entry.fd >= darwin_fd_setsize) {
+            // select cannot hold an unwatchable descriptor at or above FD_SETSIZE,
+            // so poll's POLLNVAL stands. Skip a watchable peer fd (such as a wake
+            // pipe or doorbell) so it does not abort the /dev/tty fallback with a
+            // spurious POLLNVAL exit or index DarwinFdSet out of bounds, and cap
+            // the select wait below so callers re-poll it promptly.
+            if (isUnwatchable(entry)) return .ready;
+            skipped_watchable = true;
+            continue;
+        }
         if (entry.events & posix.POLL.IN != 0) read_set.add(entry.fd);
         if (entry.events & posix.POLL.OUT != 0) write_set.add(entry.fd);
         highest_fd = @max(highest_fd, entry.fd);
     }
-    const wait_ms: i32 = if (other_ready) 0 else timeout_ms;
+    const wait_ms: i32 = if (other_ready)
+        0
+    else if (skipped_watchable)
+        @min(timeout_ms, skipped_watchable_slice_ms)
+    else
+        timeout_ms;
     var wait: std.c.timeval = .{ .sec = @divTrunc(wait_ms, 1000), .usec = @rem(wait_ms, 1000) * 1000 };
     const rc = select(highest_fd + 1, &read_set, &write_set, null, &wait);
     if (rc < 0) {
@@ -90,13 +104,14 @@ fn selectUnwatchable(fds: []posix.pollfd, timeout_ms: i32) Outcome {
         return .ready;
     }
     for (fds) |*entry| {
-        if (!waitsInSelect(entry.*)) continue;
+        if (!waitsInSelect(entry.*) or entry.fd >= darwin_fd_setsize) continue;
         var revents: @TypeOf(entry.revents) = 0;
         if (read_set.has(entry.fd)) revents |= posix.POLL.IN;
         if (write_set.has(entry.fd)) revents |= posix.POLL.OUT;
         entry.revents = revents;
     }
-    return if (other_ready or rc > 0) .ready else .timed_out;
+    if (other_ready or rc > 0) return .ready;
+    return if (skipped_watchable and wait_ms < timeout_ms) .interrupted else .timed_out;
 }
 
 fn isUnwatchable(entry: posix.pollfd) bool {
@@ -110,6 +125,9 @@ fn waitsInSelect(entry: posix.pollfd) bool {
 
 /// Darwin's `FD_SETSIZE`: select takes no descriptor at or above it.
 const darwin_fd_setsize = 1024;
+/// Maximum `select` slice when a watchable `fd >= darwin_fd_setsize` is skipped
+/// so callers re-enter `pollRaw` instead of hanging indefinitely.
+const skipped_watchable_slice_ms: i32 = 25;
 
 /// Darwin's `fd_set`: one bit for each descriptor below `darwin_fd_setsize`.
 const DarwinFdSet = extern struct {
@@ -221,4 +239,41 @@ test "pollOnce keeps POLLNVAL for a closed descriptor" {
     var fds = [_]posix.pollfd{.{ .fd = closed_fd, .events = posix.POLL.OUT, .revents = 0 }};
     try std.testing.expectEqual(Outcome.ready, try pollOnce(&fds, 1_000));
     try std.testing.expectEqual(@as(@TypeOf(fds[0].revents), posix.POLL.NVAL), fds[0].revents);
+}
+
+test "selectUnwatchable skips watchable fd at or above FD_SETSIZE without POLLNVAL or OOB" {
+    if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+    var sink = try openDevNull();
+    defer sink.close(io_mod.getIo());
+    var fds = [_]posix.pollfd{
+        .{ .fd = sink.handle, .events = posix.POLL.OUT, .revents = posix.POLL.NVAL },
+        .{ .fd = darwin_fd_setsize + 7, .events = posix.POLL.IN, .revents = 0 },
+    };
+    try std.testing.expectEqual(Outcome.ready, selectUnwatchable(&fds, 1_000));
+    try std.testing.expectEqual(@as(@TypeOf(fds[0].revents), posix.POLL.OUT), fds[0].revents);
+    try std.testing.expectEqual(@as(@TypeOf(fds[1].revents), 0), fds[1].revents);
+
+    var fds_ready = [_]posix.pollfd{
+        .{ .fd = sink.handle, .events = posix.POLL.OUT, .revents = posix.POLL.NVAL },
+        .{ .fd = darwin_fd_setsize, .events = posix.POLL.IN, .revents = posix.POLL.IN },
+    };
+    try std.testing.expectEqual(Outcome.ready, selectUnwatchable(&fds_ready, 1_000));
+    try std.testing.expectEqual(@as(@TypeOf(fds_ready[0].revents), posix.POLL.OUT), fds_ready[0].revents);
+    try std.testing.expectEqual(@as(@TypeOf(fds_ready[1].revents), posix.POLL.IN), fds_ready[1].revents);
+
+    var fds_wait = [_]posix.pollfd{
+        .{ .fd = sink.handle, .events = 0, .revents = posix.POLL.NVAL },
+        .{ .fd = darwin_fd_setsize + 7, .events = posix.POLL.IN, .revents = 0 },
+    };
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expectEqual(Outcome.interrupted, selectUnwatchable(&fds_wait, 10_000));
+    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
+    try std.testing.expectEqual(@as(@TypeOf(fds_wait[0].revents), 0), fds_wait[0].revents);
+    try std.testing.expectEqual(@as(@TypeOf(fds_wait[1].revents), 0), fds_wait[1].revents);
+
+    var fds_zero = [_]posix.pollfd{
+        .{ .fd = sink.handle, .events = 0, .revents = posix.POLL.NVAL },
+        .{ .fd = darwin_fd_setsize + 7, .events = posix.POLL.IN, .revents = 0 },
+    };
+    try std.testing.expectEqual(Outcome.timed_out, selectUnwatchable(&fds_zero, 0));
 }
