@@ -1460,7 +1460,7 @@ pub fn Runtime(comptime App: type) type {
             );
             var permission_state = try agent.session.snapshotPermissionState(app.alloc);
             defer permission_state.deinit(app.alloc);
-            agent.session_persistence.v2 = session_adapter.Session.create(app.alloc, v2_store, app.workspace_root, .app, .{
+            const v2 = session_adapter.Session.create(app.alloc, v2_store, app.workspace_root, .app, .{
                 .preferences = preferences,
                 .language = agent.session.languageSnapshot(),
                 .permission_state = permission_state,
@@ -1468,7 +1468,7 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
-            traceAuthority("session_publish");
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             agent.session_persistence.history_ran_here = true;
         }
 
@@ -3197,8 +3197,7 @@ pub fn Runtime(comptime App: type) type {
             defer resumed.deinit(std.heap.c_allocator);
             const v2 = task.takeSession();
             closeWritableSession(app, agent);
-            agent.session_persistence.v2 = v2;
-            traceAuthority("session_publish");
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             agent.session_persistence.history_ran_here = task.ran_only_here and !task.request.fork;
             errdefer closeWritableSession(app, agent);
             syncTranscriptWindowSaveMode(app, agent);
@@ -3495,8 +3494,7 @@ pub fn Runtime(comptime App: type) type {
             defer if (resume_model) |model| app.alloc.free(model);
 
             closeWritableSession(app, agent);
-            agent.session_persistence.v2 = v2;
-            traceAuthority("session_publish");
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             v2_owned = false;
             errdefer closeWritableSession(app, agent);
             // Before the replay: the resume projection copies the window's
@@ -4423,15 +4421,13 @@ pub fn Runtime(comptime App: type) type {
             errdefer if (v2_owned) v2.close();
             var resumed = try v2.durableState(app.alloc, app.workspace_root);
             defer resumed.deinit(app.alloc);
-            agent.session_persistence.v2 = v2;
-            traceAuthority("session_publish");
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             // A subagent captures its own turns as the first agent does (D98).
             agent.session_persistence.workspace_capture = app.main_agent.session_persistence.workspace_capture;
             v2_owned = false;
             errdefer {
                 clearAcceptedInputHooks(agent);
-                agent.session_persistence.v2 = null;
-                traceAuthority("session_unpublish");
+                publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, null, "session_unpublish");
                 traceAuthority("session_close_begin");
                 v2.close();
             }
@@ -6414,6 +6410,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn subagentHost(app: *App) ?*subagent_tool_host.Runtime {
+            if (!@import("app_agents_runtime.zig").Runtime(App).firstOpen(app)) return null;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
             return app.main_agent.session_persistence.subagent_host;
         }
@@ -6444,15 +6441,31 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "toolbox_behind")) host.authority_resolver.toolbox_behind = &app.toolbox_behind;
         }
 
+        fn publishAuthority(app: *App, write_mutex: anytype, slot: anytype, value: anytype, step: ?[]const u8) void {
+            const has = comptime @hasField(App, "permission_state") and @typeInfo(@FieldType(App, "permission_state")) == .@"struct" and @hasField(@FieldType(App, "permission_state"), "authority_mutex");
+            if (comptime !has and (!builtin.is_test or @hasField(App, "child_agents") or @hasDecl(App, "runSubagentChild"))) @compileError("App requires permission_state.authority_mutex");
+            if (comptime @TypeOf(write_mutex) != @TypeOf(null)) write_mutex.lockUncancelable(io_mod.getIo());
+            if (comptime has) app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+            const changed = slot.* != value;
+            slot.* = value;
+            if (comptime has) app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            if (comptime @TypeOf(write_mutex) != @TypeOf(null)) write_mutex.unlock(io_mod.getIo());
+            if (changed) if (step) |s| traceAuthority(s);
+        }
+
+        fn clearMainOpen(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "instances") or !@hasField(App, "main_agent") or !@hasField(@FieldType(App, "instances"), "first_open")) return;
+            if (agent == &app.main_agent and app.instances.first_open) publishAuthority(app, null, &app.instances.first_open, false, null);
+        }
+
         /// Stops the subagent host, joining its child threads, before the
         /// session they append to can close (`tests/tla/session_manager/Wiring.tla`
         /// ParentOutlivesChildren).
         fn disableSubagentHost(app: *App, agent: *AppAgent) void {
             if (agent.session_persistence.subagent_host) |host| {
+                publishAuthority(app, null, &agent.session_persistence.subagent_host, null, "host_unpublish");
                 traceAuthority("host_close_begin");
                 host.deinit();
-                agent.session_persistence.subagent_host = null;
-                traceAuthority("host_unpublish");
             }
             if (agent.session_persistence.v2_children) |children| {
                 children.deinit();
@@ -6547,6 +6560,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.switch_deferred_save_failure = null;
             }
             closeWritableSession(app, agent);
+            clearMainOpen(app, agent);
             agent.session_persistence.deinit(app.alloc);
             closeTraceChat(agent);
         }
@@ -6571,6 +6585,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.switch_deferred_save_failure = null;
             }
             closeWritableSession(app, agent);
+            clearMainOpen(app, agent);
             agent.session_persistence.deinitForProcessExit(app.alloc);
             finishCaptureMaintenance(app, agent);
         }
@@ -8961,10 +8976,9 @@ pub fn Runtime(comptime App: type) type {
             }
             app_lifecycle.CloseTrace.begin("subagent_host_close");
             disableSubagentHost(app, agent);
+            publishAuthority(app, null, &agent.session_persistence.v2, null, "session_unpublish");
             traceAuthority("session_close_begin");
             v2.close();
-            agent.session_persistence.v2 = null;
-            traceAuthority("session_unpublish");
             agent.session_persistence.history_ran_here = false;
             return handoff;
         }
@@ -8978,7 +8992,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             children.* = subagent_child_state.V2Children.init(app.alloc, v2, app.workspace_root);
-            agent.session_persistence.subagent_host = subagent_tool_host.Runtime.create(
+            const host = subagent_tool_host.Runtime.create(
                 app.alloc,
                 children,
                 subagentAuthorityResolver(app),
@@ -8997,15 +9011,13 @@ pub fn Runtime(comptime App: type) type {
                 app.alloc.destroy(children);
                 return;
             };
-            traceAuthority("host_publish");
             agent.session_persistence.v2_children = children;
-            bindToolboxBehind(app, agent.session_persistence.subagent_host.?);
+            bindToolboxBehind(app, host);
             // The person answers every agent's prompts in the terminal, so a
             // child's change that only a person may allow can reach them.
-            agent.session_persistence.subagent_host.?.managed.person_at_root = true;
+            host.managed.person_at_root = true;
             // Its children report to this agent, through the main loop.
             if (comptime @hasDecl(App, "postSubagentReport")) {
-                const host = agent.session_persistence.subagent_host.?;
                 host.report_sink = .{ .context = app, .post_fn = App.postSubagentReport, .mail_waiting_fn = App.subagentMailWaiting };
                 // A subagent's own host can message the subagent's parent,
                 // and its children are as deep as fx nests.
@@ -9013,8 +9025,8 @@ pub fn Runtime(comptime App: type) type {
                 host.authority_resolver.children_nest = agent.role != .subagent;
             }
             traceAuthority("host_configured");
+            publishAuthority(app, null, &agent.session_persistence.subagent_host, host, "host_publish");
             if (comptime @hasDecl(App, "postSubagentReport")) {
-                const host = agent.session_persistence.subagent_host.?;
                 if (comptime runtime_profile.allows(App, .auto_upgrade)) {
                     // Saves the continuations before the reports below, so
                     // the fold skips the works they replace. Their slots start
@@ -9136,7 +9148,7 @@ pub fn Runtime(comptime App: type) type {
         /// one, or null. Call under the authority lock, which guards the list
         /// of hosted agents.
         fn instanceWithSession(app: *App, root_id: []const u8) ?*AppAgent {
-            if (app.main_agent.session_persistence.v2) |v2| if (std.mem.eql(u8, v2.id(), root_id)) return &app.main_agent;
+            if (@import("app_agents_runtime.zig").Runtime(App).firstOpen(app)) if (app.main_agent.session_persistence.v2) |v2| if (std.mem.eql(u8, v2.id(), root_id)) return &app.main_agent;
             if (comptime @hasField(App, "child_agents")) {
                 for (app.child_agents.items) |child| {
                     if (child.agent.role != .instance) continue;

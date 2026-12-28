@@ -85,7 +85,7 @@ pub const ScreenSlot = struct {
 /// A subagent the app runs as a full agent. Heap-allocated, so its address
 /// stays fixed for its worker thread and for the loop's context pointer.
 pub const ChildAgent = struct {
-    /// The child's session id. Owned.
+    /// The child's session id. Owned; post-publish writes run on the main loop under `authority_mutex`.
     id: []u8,
     agent: agents.Agent = .{},
     screen: ScreenSlot = .{},
@@ -108,7 +108,7 @@ pub const ChildAgent = struct {
     /// lock. Borrowed: that host outlives it.
     parent_host: ?*subagent_tool_host.Runtime = null,
     /// The name its parent gave it, such as `reviewer`, from its first run.
-    /// Empty for a one-off. Owned.
+    /// Empty for a one-off. Owned; post-publish writes run on the main loop under `authority_mutex`.
     name: []u8 = &.{},
     /// The profile it runs in, from its host's list. Empty until the list is
     /// read. Owned.
@@ -2343,14 +2343,16 @@ pub fn Runtime(comptime App: type) type {
                         restored_child.saved_reply_at_ms = latestReplyAt(history);
                         break :restored restored_child;
                     };
-                    if (child.name.len == 0 and entry.name.len > 0) child.name = try app.alloc.dupe(u8, entry.name);
+                    try setChildName(app, child, entry.name);
                     if (child.profile.len == 0) child.profile = try app.alloc.dupe(u8, entry.profile);
                     if (child.purpose.len == 0 and entry.purpose.len > 0) child.purpose = try app.alloc.dupe(u8, entry.purpose);
                     if (child.parent_host == null) setParentHost(app, child, host);
                     try order.append(app.alloc, .{ .id = entry.id });
                 }
             }
+            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             orderByListing(app.child_agents.items, order.items);
+            app.permission_state.authority_mutex.unlock(io_mod.getIo());
         }
 
         /// Gives a subagent restored from before a restart its saved title,
@@ -4194,7 +4196,7 @@ pub fn Runtime(comptime App: type) type {
         /// The agent whose own subagent host is `host`.
         fn ownerOf(app: *App, host: ?*subagent_tool_host.Runtime) ?*AppAgent {
             const wanted = host orelse return null;
-            if (app_session_runtime.Runtime(App).ownSubagentHost(&app.main_agent) == wanted) return &app.main_agent;
+            if (firstOpen(app) and app_session_runtime.Runtime(App).ownSubagentHost(&app.main_agent) == wanted) return &app.main_agent;
             for (app.child_agents.items) |child| {
                 if (app_session_runtime.Runtime(App).ownSubagentHost(&child.agent) == wanted) return &child.agent;
             }
@@ -4725,11 +4727,15 @@ pub fn Runtime(comptime App: type) type {
                 index -= 1;
                 const child = app.child_agents.items[index];
                 const kept = child.bound.held();
-                const closed = if (kept) visit(app, child, {}, closeInContext) else visit(app, child, {}, shutdownInContext);
-                closed catch |err| {
-                    app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
-                };
+                visit(app, child, {}, closeInContext) catch |err| app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
                 if (kept) noteKept(child, "shutdown");
+            }
+            while (app.child_agents.items.len > 0) {
+                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                const child = app.child_agents.pop().?;
+                app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                app_session_runtime.traceAuthority("child_unpublish");
+                if (!child.bound.held()) destroyChild(app, child);
             }
         }
 
@@ -5139,6 +5145,14 @@ pub fn Runtime(comptime App: type) type {
             if (child.agent.root_instance == null) child.agent.root_instance = rootInstance(app, child);
         }
 
+        fn setChildName(app: *App, child: *ChildAgent, name: []const u8) !void {
+            if (child.name.len > 0 or name.len == 0) return;
+            const owned = try app.alloc.dupe(u8, name);
+            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+            child.name = owned;
+            app.permission_state.authority_mutex.unlock(io_mod.getIo());
+        }
+
         /// Starts the continuations each host saved when it opened
         /// (`subagent_tool_host.Runtime.startHeldContinues`). The main loop
         /// runs only once the app is at its final address, after `App.init`
@@ -5196,9 +5210,7 @@ pub fn Runtime(comptime App: type) type {
             const child = findChild(app, post.turn.child_id orelse return error.ChildNotAttached) orelse
                 return error.ChildNotAttached;
             if (child.agent.child_run) |*run| if (run.inFlight()) return error.ChildBusy;
-            if (child.name.len == 0) if (post.turn.child_name) |name| {
-                child.name = try app.alloc.dupe(u8, name);
-            };
+            if (post.turn.child_name) |name| try setChildName(app, child, name);
             if (child.purpose.len == 0) if (post.turn.child_purpose) |purpose| {
                 child.purpose = try app.alloc.dupe(u8, purpose);
             };
@@ -5359,6 +5371,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer app.alloc.free(child.id);
             shareRestartPhase(app, &child.agent);
             installCooperativePulse(app, &child.agent);
+            app_session_runtime.initPersistence(&child.agent.session_persistence);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             const appended = app.child_agents.append(app.alloc, child);
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
@@ -5371,10 +5384,13 @@ pub fn Runtime(comptime App: type) type {
         /// trace, with the host as its parent.
         pub fn nameInstance(app: *App, child: *ChildAgent, session_id: ?[]const u8) !void {
             const id = try app.alloc.dupe(u8, session_id orelse "instance");
-            app_session_runtime.traceAuthority("child_id_free");
-            app.alloc.free(child.id);
+            const old = child.id;
+            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             child.id = id;
+            app.permission_state.authority_mutex.unlock(io_mod.getIo());
             app_session_runtime.traceAuthority("child_id_swap");
+            app_session_runtime.traceAuthority("child_id_free");
+            app.alloc.free(old);
             child.agent.worker.trace_agent = child.id;
             child.agent.worker.trace_registered = true;
             debug_trace.eventf("host", "agent_registered", .{}, "agent={s} parent=host", .{child.id});
@@ -5413,7 +5429,7 @@ pub fn Runtime(comptime App: type) type {
             input_submit_runtime.SubmitRuntime(App).dropLaunchPromptOnFirstClose(app);
             first.worker.requestShutdown();
             dropped.add(dropPrompts(app, first));
-            visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
+            visitScreen(app, first, &app.main_screen, {}, closeInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
             };
             app.main_screen.deinit(app.alloc);
@@ -5422,6 +5438,7 @@ pub fn Runtime(comptime App: type) type {
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
             app_session_runtime.traceAuthority("first_instance_unpublish");
+            visitScreen(app, first, &app.main_screen, {}, freeInContext) catch |err| app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
             if (comptime hasFullAgentsMenu()) {
                 const menu = &app.instances.agents_menu;
                 if (menu.monitor_owner == .first) menu.monitor_owner = .none;
@@ -5686,10 +5703,7 @@ pub fn Runtime(comptime App: type) type {
             // freezing the screen.
             const released = child.bound.waitReleased(releaseTimeoutMs());
             const dropped = dropPrompts(app, &child.agent);
-            const closed = if (released) visit(app, child, {}, shutdownInContext) else visit(app, child, {}, closeInContext);
-            closed catch |err| {
-                app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
-            };
+            visit(app, child, {}, closeInContext) catch |err| app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
             if (!released) noteKept(child, "drop");
             if (comptime @hasDecl(App, "writeProgramStatus")) {
                 var buffer: program_status.SubagentReportBuffer = undefined;
@@ -5717,13 +5731,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             forgetAgent(app, &child.agent, screen_id);
-            if (!released) return dropped;
-            child.screen.deinit(app.alloc);
-            if (child.name.len > 0) app.alloc.free(child.name);
-            if (child.profile.len > 0) app.alloc.free(child.profile);
-            if (child.purpose.len > 0) app.alloc.free(child.purpose);
-            app.alloc.free(child.id);
-            app.alloc.destroy(child);
+            if (released) destroyChild(app, child);
             return dropped;
         }
 
@@ -6126,9 +6134,14 @@ pub fn Runtime(comptime App: type) type {
             Session.finalizePersistence(app, agent);
         }
 
-        fn shutdownInContext(context: void, app: *App, agent: *agents.Agent) anyerror!void {
-            try closeInContext(context, app, agent);
-            try freeInContext(context, app, agent);
+        fn destroyChild(app: *App, child: *ChildAgent) void {
+            visit(app, child, {}, freeInContext) catch |err| app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
+            child.screen.deinit(app.alloc);
+            if (child.name.len > 0) app.alloc.free(child.name);
+            if (child.profile.len > 0) app.alloc.free(child.profile);
+            if (child.purpose.len > 0) app.alloc.free(child.purpose);
+            app.alloc.free(child.id);
+            app.alloc.destroy(child);
         }
 
         /// Stops `agent` and closes its session: its worker stops and is

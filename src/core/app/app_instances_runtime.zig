@@ -302,7 +302,6 @@ pub fn Runtime(comptime App: type) type {
             const child = try AgentsRuntime.addInstance(app);
             errdefer _ = AgentsRuntime.dropHosted(app, child);
             const agent = &child.agent;
-            app_session_runtime.initPersistence(&agent.session_persistence);
             agent.session_persistence.workspace_capture = seed.workspace_capture;
             const name = profile_name orelse seed.profile_name;
             if (name) |value| try app.applyInstanceProfile(agent, value);
