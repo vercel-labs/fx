@@ -7897,7 +7897,8 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     // row instead (`StoryRetries.folded_changes`).
     const failed_change = storyCallFailed(row.detail) and try fileChangeOf(scratch, row.detail) != null;
     const says_why = if (row.detail) |record|
-        isShellCommandCall(scratch, record) or record.activity_kind == .subagent or row.ends_turn or failed_change
+        isShellCommandCall(scratch, record) or record.activity_kind == .subagent or row.ends_turn or failed_change or
+            (storyCallFailed(row.detail) and std.mem.eql(u8, record.tool_name, "session_message"))
     else
         false;
     const reason = if (!says_why)
@@ -7906,8 +7907,8 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
         try storyFailureReason(scratch, row.detail) orelse "request refused"
     else if (failed_change)
         try changeFailureReason(scratch, row.detail, split_failure)
-    else if (split_failure) |split|
-        try storySafeLine(scratch, firstSentence(split.reason), story_reason_max_bytes)
+    else if (split_failure != null and split_failure.?.reason.len > 0)
+        try storySafeLine(scratch, firstSentence(split_failure.?.reason), story_reason_max_bytes)
     else
         try storyFailureReason(scratch, row.detail) orelse "";
     // A pattern searched in several folders names them, so its calls do not
@@ -8369,7 +8370,9 @@ noinline fn storyCallFailed(detail: ?*const ToolDetailRecord) bool {
 }
 
 /// A failed non-command row reads "Failed <target>: <error>". Splits it so the
-/// row keeps "Failed <target>" and the error moves to the reason line.
+/// row keeps "Failed <target>" and the error moves to the reason line. For
+/// `session_message`, the suffix after `": "` is the outgoing message preview,
+/// so it is stripped and `reason` stays empty for `storyFailureReason`.
 const SplitFailure = struct { row: []const u8, reason: []const u8 };
 
 fn splitFailedPhrase(phrase: []const u8, detail: ?*const ToolDetailRecord) ?SplitFailure {
@@ -8379,6 +8382,9 @@ fn splitFailedPhrase(phrase: []const u8, detail: ?*const ToolDetailRecord) ?Spli
     // "Failed: <action>: <error>", as `fx ask` writes it, names no target
     // before its first colon, so the row keeps the whole phrase.
     if (std.mem.eql(u8, std.mem.trim(u8, phrase[0..colon], " "), "Failed")) return null;
+    if (std.mem.eql(u8, record.tool_name, "session_message")) {
+        return .{ .row = phrase[0..colon], .reason = "" };
+    }
     const reason = std.mem.trim(u8, phrase[colon + 2 ..], " ");
     if (reason.len == 0) return null;
     return .{ .row = phrase[0..colon], .reason = reason };
@@ -8432,12 +8438,15 @@ noinline fn storyFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolD
     if (try subagentFailureReason(scratch, record)) |reason| return reason;
 
     const is_command = record.activity_kind == .command;
+    const is_session_message = std.mem.eql(u8, record.tool_name, "session_message");
     const line: ?[]const u8 = if (record.result) |result| blk: {
         // Command details keep the plain output, where the line that names
         // the error says the most; other tools lead with their error.
         const programs = if (is_command) try commandPrograms(scratch, record) else &.{};
         const plain_line = if (is_command) verdictLine(try storyOutputLines(scratch, result), programs) else firstNonEmptyLine(result);
-        const fields = [_][]const u8{ "output_delta", "error", "message" };
+        const session_message_fields = [_][]const u8{ "detail", "output_delta", "error", "message" };
+        const default_fields = [_][]const u8{ "output_delta", "error", "message" };
+        const fields: []const []const u8 = if (is_session_message) &session_message_fields else &default_fields;
         for (fields) |field_name| {
             const field = jsonObjectField(scratch, result, field_name) catch break :blk plain_line;
             if (field) |value| switch (value) {
@@ -23692,4 +23701,22 @@ test "peer message preview pins ctrl+o hint only when truncated or clipped to wi
     const narrow = (try clipPeerPreviewPhrase(scratch, "● ", &peer, long_body, "", 56, "")).?;
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow) <= 56);
     try std.testing.expect(std.mem.endsWith(u8, narrow, "… (ctrl+o)"));
+}
+
+test "a failed session_message row strips the outgoing preview and shows the detail reason" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Failed @missing: secret outgoing text\n")};
+    const details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = @constCast("session_message"),
+        .activity_kind = .subagent,
+        .arguments_json = @constCast("{\"action\":\"send\",\"to\":\"@missing\",\"message\":\"secret outgoing text\"}"),
+        .result = @constCast("{\"ok\":false,\"detail\":\"No matching live session found.\"}"),
+        .outcome = .failed,
+    }};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    errdefer std.debug.print("failed session_message:\n{s}\n", .{text});
+    try std.testing.expect(std.mem.find(u8, text, "No matching live session found") != null);
+    try std.testing.expect(std.mem.find(u8, text, "secret outgoing text") == null);
 }

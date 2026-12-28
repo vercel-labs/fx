@@ -591,7 +591,7 @@ pub fn writeAll(file: Io.File, data: []const u8) error{WriteFailed}!void {
     }
 }
 
-/// Flushes `file` data and metadata to storage (matches repository D3 `fsync`
+/// Flushes `file` data and metadata to storage (matches repository RULES D1 `fsync`
 /// durability contract; does not issue macOS `F_FULLFSYNC`).
 pub fn syncFile(file: Io.File) SyncError!void {
     if (comptime !supported) return error.Unsupported;

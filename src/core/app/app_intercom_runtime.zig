@@ -737,6 +737,9 @@ const OfferSlot = struct {
     /// Infallible per-slot mute latch mirrored with `guards.muted` so
     /// `noteUserStop` cannot fail open on OOM. Guarded by `State.guard_mutex`.
     muted: bool = false,
+    /// Wall-clock cutoff (ms) for rejecting mail queued while muted when the
+    /// unmute drain did not complete cleanly. Guarded by `State.guard_mutex`.
+    mute_cutoff_ms: i64 = 0,
     /// Cached flag indicating known undrained (non-in-flight) mail or a
     /// pending doorbell wakeup so `hasPendingPeerActivity` avoids disk I/O on
     /// every stdin byte. Guarded by `State.guard_mutex`.
@@ -1608,13 +1611,16 @@ pub fn Runtime(comptime App: type) type {
             const guards_opt = slot.guards;
             const dirs_opt = state.dirs;
             state.guard_mutex.unlock(io);
+            const unmute_now = io_mod.milliTimestamp();
+            var drain_outcome: MutedDrainOutcome = if (dirs_opt != null and !isCloseLatched()) .more else .failed;
             if (currently_muted and !isCloseLatched()) {
                 if (dirs_opt) |dirs| {
                     // Reject mail queued while muted before clearing the kill switch.
                     var pass: usize = 0;
                     const max_passes = intercom.max_scan_entries / intercom.max_total_pending;
                     while (pass < max_passes) : (pass += 1) {
-                        if (!drainMutedSlot(state, slot, guards_opt, id, dirs.scope, io_mod.milliTimestamp())) break;
+                        drain_outcome = drainMutedSlot(state, slot, guards_opt, id, dirs.scope, io_mod.milliTimestamp());
+                        if (drain_outcome != .more) break;
                     }
                     setSlotHasPendingMail(state, io, slot, slot.drain_retry_needed);
                 }
@@ -1623,6 +1629,14 @@ pub fn Runtime(comptime App: type) type {
             const was_muted_slot = slot.muted;
             slot.muted = false;
             const was_muted_guards = if (slot.guards) |g| g.resetForLocalUserTurn() else false;
+            if (currently_muted or was_muted_slot or was_muted_guards) {
+                if (currently_muted and drain_outcome == .done) {
+                    slot.mute_cutoff_ms = 0;
+                } else {
+                    slot.mute_cutoff_ms = @max(slot.mute_cutoff_ms, unmute_now);
+                    slot.drain_retry_needed = true;
+                }
+            }
             state.guard_mutex.unlock(io);
             if (was_muted_slot or was_muted_guards) {
                 debug_trace.logf("intercom", "event=peer_unmuted session={s}", .{id});
@@ -2556,6 +2570,11 @@ pub fn Runtime(comptime App: type) type {
             reconcilePendingInFlight(state, io, slot, &drain, pending, guards);
             slot.drain_retry_needed = false;
             if (pending.len == 0) {
+                if (!first_flush_failed) {
+                    state.guard_mutex.lockUncancelable(io);
+                    slot.mute_cutoff_ms = 0;
+                    state.guard_mutex.unlock(io);
+                }
                 setSlotHasPendingMail(state, io, slot, false);
                 return;
             }
@@ -2600,9 +2619,24 @@ pub fn Runtime(comptime App: type) type {
                 processed += 1;
                 saw_non_inflight = true;
 
-                if (guardsDedupContains(state, io, guards, id16) or drain.hasAckForSender(&entry.parsed.sender_hex, &entry.parsed.msg_id)) {
+                const in_ring = guardsDedupContains(state, io, guards, id16);
+                const has_ack = drain.hasAckForSender(&entry.parsed.sender_hex, &entry.parsed.msg_id);
+                if (in_ring or has_ack) {
                     guardsDedupInsert(state, io, guards, id16);
-                    drain.unlinkDuplicate(entry.name());
+                    if (!has_ack) {
+                        _ = drain.ackAndUnlink(io, entry.name(), .{
+                            .msg_id = &entry.parsed.msg_id,
+                            .status = .delivered,
+                            .at_ms = now,
+                        }) catch |err| {
+                            debug_trace.logf("intercom", "event=dedup_ack_failed session={s} err={s}", .{ chat.id, @errorName(err) });
+                            slot.drain_retry_needed = true;
+                            non_inflight_remaining = true;
+                            continue;
+                        };
+                    } else {
+                        drain.unlinkDuplicate(entry.name());
+                    }
                     continue;
                 }
                 if (slotIsMuted(state, io, slot)) {
@@ -2639,6 +2673,18 @@ pub fn Runtime(comptime App: type) type {
                 const valid_envelope = std.mem.eql(u8, msg.to_id, chat.id) and
                     !std.mem.eql(u8, msg.from_id, chat.id) and
                     std.mem.eql(u8, msg.host, host);
+                if (valid_envelope) {
+                    state.guard_mutex.lockUncancelable(io);
+                    const cutoff = slot.mute_cutoff_ms;
+                    state.guard_mutex.unlock(io);
+                    if (cutoff > 0 and msg.sent_ms <= cutoff) {
+                        if (!rejectEntry(state, &drain, io, guards, id16, entry.name(), &entry.parsed.msg_id, .peer_muted, null, chat.id, now)) {
+                            slot.drain_retry_needed = true;
+                            non_inflight_remaining = true;
+                        }
+                        continue;
+                    }
+                }
 
                 const recipient_class = intercom.PeerClass.classifyMode(chat.mode);
                 var sender_info: SenderTrust = .{};
@@ -2712,6 +2758,12 @@ pub fn Runtime(comptime App: type) type {
                         non_inflight_remaining = true;
                         continue;
                     }
+                    if (rej.reason == .rate_limited) {
+                        slot.drain_retry_needed = true;
+                        non_inflight_remaining = true;
+                        debug_trace.logf("intercom", "event=rate_limited_deferred session={s} retry_after_ms={d}", .{ chat.id, rej.retry_after_ms orelse 0 });
+                        continue;
+                    }
                     if (!rejectEntry(state, &drain, io, guards, id16, entry.name(), &entry.parsed.msg_id, rej.reason, rej.retry_after_ms, chat.id, now)) {
                         slot.drain_retry_needed = true;
                         non_inflight_remaining = true;
@@ -2761,6 +2813,11 @@ pub fn Runtime(comptime App: type) type {
 
             // Flush any message whose worker already persisted while this pass held `drain.lock`.
             if (!first_flush_failed) _ = flushPendingInFlight(state, io, slot, &drain, chat.id, now, awake_now);
+            if (!non_inflight_remaining and !slot.drain_retry_needed and !first_flush_failed) {
+                state.guard_mutex.lockUncancelable(io);
+                slot.mute_cutoff_ms = 0;
+                state.guard_mutex.unlock(io);
+            }
             if (saw_non_inflight) slot.inbox_recheck_needed = true;
             setSlotHasPendingMail(state, io, slot, non_inflight_remaining or slot.drain_retry_needed);
         }
@@ -3853,9 +3910,10 @@ fn rejectEntry(
     return true;
 }
 
+const MutedDrainOutcome = enum { done, more, failed };
+
 /// Rejects up to `intercom.max_total_pending` non-in-flight `new/` entries with
-/// `.peer_muted`. Returns `true` only when additional entries remain and this
-/// pass made error-free progress (so callers can loop without spinning).
+/// `.peer_muted`.
 fn drainMutedSlot(
     state: *State,
     slot: *OfferSlot,
@@ -3863,11 +3921,11 @@ fn drainMutedSlot(
     session_id: []const u8,
     scope_dir: std.Io.Dir,
     now: i64,
-) bool {
+) MutedDrainOutcome {
     const io = io_mod.getIo();
     var drain = intercom.DrainSession.open(io, scope_dir, session_id) orelse {
         slot.drain_retry_needed = true;
-        return false;
+        return .failed;
     };
     defer drain.close(io);
     if (guards) |g| {
@@ -3891,10 +3949,24 @@ fn drainMutedSlot(
             break;
         }
         processed += 1;
-        const seen = guardsDedupContains(state, io, guards, id16) or drain.hasAckForSender(&entry.parsed.sender_hex, &entry.parsed.msg_id);
-        if (seen) {
+        const in_ring = guardsDedupContains(state, io, guards, id16);
+        const has_ack = drain.hasAckForSender(&entry.parsed.sender_hex, &entry.parsed.msg_id);
+        if (in_ring or has_ack) {
             guardsDedupInsert(state, io, guards, id16);
-            drain.unlinkDuplicate(entry.name());
+            if (!has_ack) {
+                _ = drain.ackAndUnlink(io, entry.name(), .{
+                    .msg_id = &entry.parsed.msg_id,
+                    .status = .delivered,
+                    .at_ms = now,
+                }) catch |err| {
+                    debug_trace.logf("intercom", "event=dedup_ack_failed session={s} err={s}", .{ session_id, @errorName(err) });
+                    slot.drain_retry_needed = true;
+                    failed = true;
+                    continue;
+                };
+            } else {
+                drain.unlinkDuplicate(entry.name());
+            }
             continue;
         }
         if (!rejectEntry(state, &drain, io, guards, id16, entry.name(), &entry.parsed.msg_id, .peer_muted, null, session_id, now)) {
@@ -3902,7 +3974,9 @@ fn drainMutedSlot(
             failed = true;
         }
     }
-    return has_more and !failed;
+    if (failed) return .failed;
+    if (has_more) return .more;
+    return .done;
 }
 
 fn withdrawInvalidFolder(alloc: Allocator, state: *State, io: std.Io, folder: []const u8) void {
@@ -3923,7 +3997,7 @@ fn withdrawInvalidFolder(alloc: Allocator, state: *State, io: std.Io, folder: []
                     }
                 }
                 snapshot_dirty = true;
-            } else if (slot.retry_id_len > 0 or slot.guards != null or slot.receipts != null or slot.pending_in_flight != null or slot.watches != null or slot.watch_hops != null or slot.outbound_watches != null or slot.holds != null or slot.grants != null or slot.muted) {
+            } else if (slot.retry_id_len > 0 or slot.guards != null or slot.receipts != null or slot.pending_in_flight != null or slot.watches != null or slot.watch_hops != null or slot.outbound_watches != null or slot.holds != null or slot.grants != null or slot.muted or slot.mute_cutoff_ms > 0) {
                 if (slot.retry_id_len > 0) {
                     clearSlotWatches(alloc, slot, io, scope_opt, slot.retry_id_buf[0..slot.retry_id_len]);
                 }
@@ -4024,6 +4098,7 @@ fn slotForGuarded(guard_mutex: ?*std.Io.Mutex, alloc: Allocator, slots: *[max_ch
     const prev_holds = if (keep) slot.holds else null;
     const prev_grants = if (keep) slot.grants else null;
     const prev_muted = if (keep) slot.muted else false;
+    const prev_mute_cutoff_ms = if (keep) slot.mute_cutoff_ms else 0;
     const prev_has_pending_mail = if (keep) slot.has_pending_mail else false;
     const prev_inbox_recheck = if (keep) slot.inbox_recheck_needed else false;
     const prev_watches_loaded = if (keep) slot.watches_loaded else false;
@@ -4043,6 +4118,7 @@ fn slotForGuarded(guard_mutex: ?*std.Io.Mutex, alloc: Allocator, slots: *[max_ch
         .retry_at_ms = 0,
         .backoff_ms = prev_backoff,
         .muted = prev_muted,
+        .mute_cutoff_ms = prev_mute_cutoff_ms,
         .has_pending_mail = prev_has_pending_mail,
         .guards = prev_guards,
         .receipts = prev_receipts,
@@ -5188,7 +5264,7 @@ test "drainSlot enforces hop_limit, rate_limited, pair_cap, queue_full, and defe
     try expectAckContains(alloc, io, scope, "recv-guard", m_hop, "\"status\":\"rejected\"");
     try expectAckContains(alloc, io, scope, "recv-guard", m_hop, "\"reason\":\"hop_limit\"");
 
-    // Rate limit: burst 4 delivered at same awake_now, 5th rejected with rate_limited.
+    // Rate limit: burst 4 delivered at same awake_now, 5th stays deferred in new/ until refill.
     var id_buf: [intercom.msg_id_bytes]u8 = undefined;
     for (0..5) |i| {
         const id = makeTestMsgId(&id_buf, 0x100 + i);
@@ -5211,10 +5287,20 @@ test "drainSlot enforces hop_limit, rate_limited, pair_cap, queue_full, and defe
         FakeDrainRuntime.notePeerMailPersisted(&app, "recv-guard", id);
         try expectAckContains(alloc, io, scope, "recv-guard", id, "\"status\":\"delivered\"");
     }
-    try expectAckContains(alloc, io, scope, "recv-guard", makeTestMsgId(&id_buf, 0x104), "\"reason\":\"rate_limited\"");
+    const m_rate_deferred = makeTestMsgId(&id_buf, 0x104);
+    try std.testing.expect(slot.drain_retry_needed);
+    try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-guard"));
+    try std.testing.expectError(error.FileNotFound, readAckAlloc(alloc, io, scope, "recv-guard", m_rate_deferred));
+    var now_ms: i64 = 4_000 + @as(i64, intercom.rate_refill_ms);
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, now_ms, now_ms);
+    FakeDrainRuntime.notePeerMailPersisted(&app, "recv-guard", m_rate_deferred);
+    try expectAckContains(alloc, io, scope, "recv-guard", m_rate_deferred, "\"status\":\"delivered\"");
+    try std.testing.expect(!slot.drain_retry_needed);
+    try std.testing.expect(!intercom.hasPendingMail(io, scope, "recv-guard"));
 
-    // Pair cap: 12 delivered across refilled timestamps, 13th rejected with pair_cap.
-    var now_ms: i64 = 10_000;
+    // Pair cap: 12 hop-1 messages delivered across refilled timestamps, 13th hop-1 rejected with pair_cap,
+    // while hop-0 bypasses pair_cap.
+    now_ms += intercom.rate_refill_ms;
     for (0..intercom.max_pair_messages) |i| {
         const id = makeTestMsgId(&id_buf, 0x200 + i);
         try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
@@ -5225,7 +5311,7 @@ test "drainSlot enforces hop_limit, rate_limited, pair_cap, queue_full, and defe
             .from_mode = .auto,
             .to_id = "recv-guard",
             .sent_ms = now_ms,
-            .hop = 0,
+            .hop = 1,
             .host = "studio",
             .body = "ping",
         }, now_ms));
@@ -5243,12 +5329,30 @@ test "drainSlot enforces hop_limit, rate_limited, pair_cap, queue_full, and defe
         .from_mode = .auto,
         .to_id = "recv-guard",
         .sent_ms = now_ms,
-        .hop = 0,
+        .hop = 1,
         .host = "studio",
         .body = "over",
     }, now_ms));
     FakeDrainRuntime.drainSlot(&app, slot, chat, scope, now_ms, now_ms);
     try expectAckContains(alloc, io, scope, "recv-guard", m_over_pair, "\"reason\":\"pair_cap\"");
+
+    now_ms += intercom.rate_refill_ms;
+    const m_hop0 = makeTestMsgId(&id_buf, 0x300);
+    try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
+        .msg_id = m_hop0,
+        .source = .intercom,
+        .from_id = "sender-pair",
+        .from_name = "pair",
+        .from_mode = .auto,
+        .to_id = "recv-guard",
+        .sent_ms = now_ms,
+        .hop = 0,
+        .host = "studio",
+        .body = "fresh",
+    }, now_ms));
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, now_ms, now_ms);
+    FakeDrainRuntime.notePeerMailPersisted(&app, "recv-guard", m_hop0);
+    try expectAckContains(alloc, io, scope, "recv-guard", m_hop0, "\"status\":\"delivered\"");
 
     // Worker .queue_full reservation returns rejected queue_full.
     now_ms += intercom.rate_refill_ms;
@@ -7012,4 +7116,169 @@ test "drainSlot forwards user_intent strictly on live same-workspace auto->auto 
             try std.testing.expectEqual(@as(?[]u8, null), app.last_user_intent);
         }
     }
+}
+
+test "drainSlot defers rate_limited burst and allows over 12 alternating hop-0 and hop-1 round trips" {
+    if (comptime !supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    defer resetCloseSnapshotForTest(io);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var v2: FakeV2 = .{ .session_id = "recv-oc1" };
+    var app: FakeDrainApp = undefined;
+    const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
+    defer FakeDrainRuntime.withdrawAll(&app);
+    defer app.deinit();
+    const scope = app.intercom.dirs.?.scope;
+
+    var sender_burst = try publishTestContact(io, scope, "sender-burst", "auto", "/Users/example/repo", "studio");
+    defer sender_burst.withdraw(io, scope);
+    var sender_rt = try publishTestContact(io, scope, "sender-rt", "auto", "/Users/example/repo", "studio");
+    defer sender_rt.withdraw(io, scope);
+
+    const chat: FakeDrainRuntime.Chat = .{
+        .id = "recv-oc1",
+        .title = "recv",
+        .mode = "auto",
+        .state = .idle,
+        .agent = &app.main_agent,
+    };
+
+    var id_buf: [intercom.msg_id_bytes]u8 = undefined;
+    for (0..8) |i| {
+        const id = makeTestMsgId(&id_buf, 0x400 + i);
+        const ts: i64 = 1_000 + @as(i64, @intCast(i));
+        try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
+            .msg_id = id,
+            .source = .intercom,
+            .from_id = "sender-burst",
+            .from_name = "burst",
+            .from_mode = .auto,
+            .to_id = "recv-oc1",
+            .sent_ms = ts,
+            .hop = 0,
+            .host = "studio",
+            .body = "burst",
+        }, ts));
+    }
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
+    try std.testing.expectEqual(@as(usize, 4), app.posted.items.len);
+    try std.testing.expect(slot.drain_retry_needed);
+    for (0..4) |i| {
+        const id = makeTestMsgId(&id_buf, 0x400 + i);
+        FakeDrainRuntime.notePeerMailPersisted(&app, "recv-oc1", id);
+        try expectAckContains(alloc, io, scope, "recv-oc1", id, "\"status\":\"delivered\"");
+    }
+    for (4..8) |i| {
+        const id = makeTestMsgId(&id_buf, 0x400 + i);
+        try std.testing.expectError(error.FileNotFound, readAckAlloc(alloc, io, scope, "recv-oc1", id));
+    }
+    try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-oc1"));
+
+    var now_ms: i64 = 1_000 + @as(i64, intercom.rate_refill_ms) * 4;
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, now_ms, now_ms);
+    try std.testing.expectEqual(@as(usize, 8), app.posted.items.len);
+    for (4..8) |i| {
+        const id = makeTestMsgId(&id_buf, 0x400 + i);
+        FakeDrainRuntime.notePeerMailPersisted(&app, "recv-oc1", id);
+        try expectAckContains(alloc, io, scope, "recv-oc1", id, "\"status\":\"delivered\"");
+    }
+    try std.testing.expect(!slot.drain_retry_needed);
+    try std.testing.expect(!intercom.hasPendingMail(io, scope, "recv-oc1"));
+
+    const rounds = intercom.max_pair_messages + 2;
+    for (0..rounds) |r| {
+        for ([_]u8{ 0, 1 }) |hop| {
+            now_ms += intercom.rate_refill_ms;
+            const id = makeTestMsgId(&id_buf, 0x500 + r * 2 + hop);
+            try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
+                .msg_id = id,
+                .source = .intercom,
+                .from_id = "sender-rt",
+                .from_name = "rt",
+                .from_mode = .auto,
+                .to_id = "recv-oc1",
+                .sent_ms = now_ms,
+                .hop = hop,
+                .host = "studio",
+                .body = "rt",
+            }, now_ms));
+            FakeDrainRuntime.drainSlot(&app, slot, chat, scope, now_ms, now_ms);
+            FakeDrainRuntime.notePeerMailPersisted(&app, "recv-oc1", id);
+            try expectAckContains(alloc, io, scope, "recv-oc1", id, "\"status\":\"delivered\"");
+            try std.testing.expectEqual(hop, slot.guards.?.max_seen_hop);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 8 + rounds * 2), app.posted.items.len);
+    try std.testing.expect(!intercom.hasPendingMail(io, scope, "recv-oc1"));
+}
+
+test "mute_cutoff_ms rejects pre-unmute mail after unmute drain fails and clears once drained" {
+    if (comptime !supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    defer resetCloseSnapshotForTest(io);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var v2: FakeV2 = .{ .session_id = "recv-cutoff" };
+    var app: FakeDrainApp = undefined;
+    const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
+    defer FakeDrainRuntime.withdrawAll(&app);
+    defer app.deinit();
+    const scope = app.intercom.dirs.?.scope;
+
+    var sender = try publishTestContact(io, scope, "sender-a", "auto", "/Users/example/repo", "studio");
+    defer sender.withdraw(io, scope);
+
+    slot.muted = true;
+    const saved_dirs = app.intercom.dirs;
+    app.intercom.dirs = null;
+    FakeDrainRuntime.noteLocalUserTurn(&app, &app.main_agent);
+    app.intercom.dirs = saved_dirs;
+    try std.testing.expect(!slot.muted);
+    try std.testing.expect(slot.mute_cutoff_ms > 0);
+    try std.testing.expect(slot.drain_retry_needed);
+    const cutoff = slot.mute_cutoff_ms;
+
+    const m_before = "00000000000000000000000000000601";
+    const m_at = "00000000000000000000000000000602";
+    const m_after = "00000000000000000000000000000603";
+    const items = [_]struct { id: []const u8, ts: i64 }{
+        .{ .id = m_before, .ts = cutoff - 1 },
+        .{ .id = m_at, .ts = cutoff },
+        .{ .id = m_after, .ts = cutoff + 1 },
+    };
+    for (items) |it| {
+        try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
+            .msg_id = it.id,
+            .source = .intercom,
+            .from_id = "sender-a",
+            .from_name = "a",
+            .from_mode = .auto,
+            .to_id = "recv-cutoff",
+            .sent_ms = it.ts,
+            .hop = 0,
+            .host = "studio",
+            .body = "msg",
+        }, it.ts));
+    }
+
+    const chat: FakeDrainRuntime.Chat = .{
+        .id = "recv-cutoff",
+        .title = "recv",
+        .mode = "auto",
+        .state = .idle,
+        .agent = &app.main_agent,
+    };
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, cutoff + 1, cutoff + 1);
+    try expectAckContains(alloc, io, scope, "recv-cutoff", m_before, "\"reason\":\"peer_muted\"");
+    try expectAckContains(alloc, io, scope, "recv-cutoff", m_at, "\"reason\":\"peer_muted\"");
+    try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
+    FakeDrainRuntime.notePeerMailPersisted(&app, "recv-cutoff", m_after);
+    try expectAckContains(alloc, io, scope, "recv-cutoff", m_after, "\"status\":\"delivered\"");
+    try std.testing.expectEqual(@as(i64, 0), slot.mute_cutoff_ms);
+    try std.testing.expect(!slot.drain_retry_needed);
 }

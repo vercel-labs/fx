@@ -944,7 +944,7 @@ pub const Runtime = struct {
         errdefer alloc.free(instructions);
         var preferences = try managed_owner.readChildPreferences(&self.managed, child_id);
         defer preferences.deinit(self.managed.alloc);
-        var snapshot = try self.authority_resolver.resolveForUser(alloc, child_id, permission_mode);
+        var snapshot = try self.authority_resolver.resolveForUser(alloc, child_id, permission_mode, false);
         defer snapshot.deinit(alloc);
         const admission = try admissionFrom(alloc, .{
             .child_id = child_id,

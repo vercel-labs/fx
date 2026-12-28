@@ -74,6 +74,14 @@ pub fn rootUserRequestContext(context: []const u8) ?[]const u8 {
     return context[0..canonicalFeedbackStart(context)];
 }
 
+/// Returns only the validated canonical `current_request: ...\n` line. The
+/// returned slice borrows `context`.
+pub fn currentUserRequestContext(context: []const u8) ?[]const u8 {
+    if (!isCanonicalRootUserContext(context)) return null;
+    const newline = std.mem.findScalar(u8, context, '\n') orelse return null;
+    return context[0 .. newline + 1];
+}
+
 fn canonicalTextLine(line: []const u8, label: []const u8) bool {
     if (!std.mem.startsWith(u8, line, label)) return false;
     const value = line[label.len..];
@@ -838,6 +846,29 @@ test "root user request context excludes permission feedback" {
     try std.testing.expect(rootUserRequestContext(
         "current_request: missing terminator",
     ) == null);
+}
+
+test "current user request context returns only the current_request line" {
+    const context =
+        "current_request: inspect the requested file\n" ++
+        "first_root_user_request: preserve the repository\n" ++
+        "recent_root_user_request: continue the fix\n" ++
+        "omitted_proven_root_user_turns: 2\n" ++
+        "trusted_user_permission_feedback: allow the prior exact action\n" ++
+        "omitted_trusted_user_permission_feedback: 1\n";
+
+    try std.testing.expectEqualStrings(
+        "current_request: inspect the requested file\n",
+        currentUserRequestContext(context).?,
+    );
+    try std.testing.expectEqualStrings(
+        "current_request: single\n",
+        currentUserRequestContext("current_request: single\n").?,
+    );
+    try std.testing.expect(currentUserRequestContext("") == null);
+    try std.testing.expect(currentUserRequestContext("current_request: missing terminator") == null);
+    try std.testing.expect(currentUserRequestContext("current_request: ok\nbogus: line\n") == null);
+    try std.testing.expect(currentUserRequestContext("first_root_user_request: wrong first line\n") == null);
 }
 
 test "tool execution context remains canonical when trusted feedback is appended" {

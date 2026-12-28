@@ -328,6 +328,7 @@ test.skipIf(!tmuxAvailable())("fx session send stays dark when off, refuses FX_A
       FX_TEST_GATEWAY_CHAT_URL: profile.gateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${profile.gateway.baseUrl}/coding-agent/v1/models`,
       FX_DISABLE_KEYCHAIN: "1",
+      AI_AGENT: "",
       ...extra,
     });
 
@@ -352,6 +353,14 @@ test.skipIf(!tmuxAvailable())("fx session send stays dark when off, refuses FX_A
     });
     expect(subagent.code).toBe(1);
     expect(JSON.parse(subagent.stdout)).toMatchObject({ kind: "session_send", code: "SubagentCallerRefused" });
+
+    // Root agent shell callers (AI_AGENT=fx) are also refused.
+    const rootAgent = await runFx(["session", "send", "does-not-exist", "hi", "--json"], {
+      cwd: profile.workspace,
+      env: cliEnv({ AI_AGENT: "fx" }),
+    });
+    expect(rootAgent.code).toBe(1);
+    expect(JSON.parse(rootAgent.stdout)).toMatchObject({ kind: "session_send", code: "AgentCallerRefused" });
 
     // Unknown target exits 1 with SessionNotFound.
     const missing = await runFx(["session", "send", "does-not-exist", "hi", "--json"], {

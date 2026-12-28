@@ -8548,6 +8548,7 @@ const SessionSendEnv = struct {
     scope_id: ?[]const u8,
     host_name: []const u8,
     agent_env: ?[]const u8,
+    ai_agent_env: ?[]const u8 = null,
     stdin_override: ?[]const u8 = null,
     wait_timeout_ms_override: ?i64 = null,
 };
@@ -8782,6 +8783,7 @@ fn runSessionSend(alloc: Allocator, deps: RunDeps, args: []const [:0]const u8) !
         .scope_id = intercom.scopeId(&scope_buf),
         .host_name = intercom.hostName(&host_buf),
         .agent_env = io_mod.getenv(child_env.agent_name),
+        .ai_agent_env = io_mod.getenv("AI_AGENT"),
     });
 }
 
@@ -8802,6 +8804,10 @@ fn runSessionSendWithEnv(
             try writeSessionSendFailure(alloc, deps, opts.format, "SubagentCallerRefused", "subagent callers cannot run fx session send");
             return .handled_failure;
         }
+    }
+    if (hooks_host.trust.refusedForAgent(env.ai_agent_env)) {
+        try writeSessionSendFailure(alloc, deps, opts.format, "AgentCallerRefused", "agent callers cannot run fx session send; use the session_message tool instead");
+        return .handled_failure;
     }
 
     var owned_body: ?[]u8 = null;
@@ -10317,6 +10323,55 @@ test "runSessionSendWithEnv enforces FX_AGENT, offline fail-fast, stdin cap, ide
         defer cap_cli.deinit();
         try std.testing.expectEqual(RunResult.handled_failure, try runSessionSendWithEnv(alloc, cap_cli.deps(), &.{ "cli", "ping-cli", "--json" }, base_env));
         try std.testing.expect(std.mem.find(u8, cap_cli.stdout.written(), "\"code\":\"SessionNotFound\"") != null);
+    }
+}
+
+test "runSessionSendWithEnv refuses AI_AGENT=fx and allows null" {
+    if (comptime !experiment_build.native or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const parent_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(parent_path);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ parent_path, "fx-agent-send" });
+    defer alloc.free(fx_home);
+    try tmp.dir.createDir(io, "fx-agent-send", .fromMode(0o700));
+    try profile_paths.useFxHome(fx_home, parent_path);
+    defer profile_paths.resetFxHomeForTest();
+
+    const root_dir = try tmp.dir.openDir(io, "fx-agent-send", .{ .iterate = true });
+    defer root_dir.close(io);
+    const scope_dirs = try intercom.openScopeFolder(io, root_dir, "scope1");
+    defer scope_dirs.close(io);
+    var target = try intercom.Offer.take(io, scope_dirs.scope, "target-1");
+    defer target.lock.close(io);
+    try target.write(io, scope_dirs.scope, .{ .id = "target-1", .title = "T", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 11, .started_ms = 1, .host = "studio" });
+
+    const base_env: SessionSendEnv = .{
+        .io = io,
+        .home_parent = parent_path,
+        .root_name = "fx-agent-send",
+        .scope_id = "scope1",
+        .host_name = "studio",
+        .agent_env = null,
+        .ai_agent_env = null,
+    };
+
+    {
+        var cap = CaptureOutput.init(alloc);
+        defer cap.deinit();
+        var env = base_env;
+        env.ai_agent_env = "fx";
+        try std.testing.expectEqual(RunResult.handled_failure, try runSessionSendWithEnv(alloc, cap.deps(), &.{ "target-1", "hi", "--json" }, env));
+        try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "\"code\":\"AgentCallerRefused\"") != null);
+        try std.testing.expect(!intercom.hasPendingMail(io, scope_dirs.scope, "target-1"));
+    }
+    {
+        var cap = CaptureOutput.init(alloc);
+        defer cap.deinit();
+        try std.testing.expectEqual(RunResult.handled_success, try runSessionSendWithEnv(alloc, cap.deps(), &.{ "target-1", "hi", "--json" }, base_env));
+        try std.testing.expect(intercom.hasPendingMail(io, scope_dirs.scope, "target-1"));
     }
 }
 

@@ -1596,9 +1596,6 @@ const App = struct {
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; `mcp_children_terminate` awaits it.
         self.mcp.cancelReload();
-        // Before any session closes, so no Intercom record outlives its chat's writer lock
-        // (`tests/tla/intercom/IntercomDiscovery.tla` Quit).
-        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
         // The exit's last words are a fact of its start, so all they depend
@@ -1634,6 +1631,9 @@ const App = struct {
             .resume_line = if (resume_id) |id| ui_render.formatOwnResumeHandoff(&resume_line_buffer, id) catch null else null,
             .restart = restart,
         });
+        // Before any session or worker closes, so no Intercom record outlives its chat's writer lock
+        // (`tests/tla/intercom/IntercomDiscovery.tla` Quit), and inside the exit deadline.
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
@@ -3981,11 +3981,11 @@ const App = struct {
         defer if (owned) worker_runtime.freeQueuedPrompt(std.heap.c_allocator, prompt);
         prompt.mail = mail;
         prompt.peer_tainted = peer_tainted or prompt.peer_tainted;
-        if (author == .peer and msg_id.len > 0 and msg_id.len <= worker_runtime.peer_msg_id_bytes) {
-            @memcpy(prompt.peer_msg_id[0..msg_id.len], msg_id);
-            prompt.peer_msg_id_len = @intCast(msg_id.len);
-        }
         if (comptime experiment_build.native and !host_target.is_wasm) {
+            if (author == .peer and msg_id.len > 0 and msg_id.len <= worker_runtime.peer_msg_id_bytes) {
+                @memcpy(prompt.peer_msg_id[0..msg_id.len], msg_id);
+                prompt.peer_msg_id_len = @intCast(msg_id.len);
+            }
             if (author == .peer) {
                 if (user_intent) |intent| {
                     if (intent.len > 0) prompt.peer_user_intent = try std.heap.c_allocator.dupe(u8, intent);

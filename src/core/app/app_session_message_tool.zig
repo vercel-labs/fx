@@ -1051,6 +1051,7 @@ const TestHarness = struct {
     scope: std.Io.Dir,
     host: []const u8 = "studio",
     workspace: []const u8 = "/Users/example/repo",
+    started_ms: i64 = 0,
     guards: intercom.PeerGuardState = .{},
     receipts: intercom.SentReceiptCache = .{},
     watch_records: usize = 0,
@@ -1146,7 +1147,7 @@ const TestHarness = struct {
         const scope = "scope";
         const sl = @min(scope.len, out.scope_buf.len);
         const hl = @min(self.host.len, out.host_buf.len);
-        out.* = .{ .scope_len = sl, .host_len = hl };
+        out.* = .{ .scope_len = sl, .host_len = hl, .started_ms = self.started_ms };
         @memcpy(out.scope_buf[0..sl], scope[0..sl]);
         @memcpy(out.host_buf[0..hl], self.host[0..hl]);
         return true;
@@ -1507,10 +1508,12 @@ test "session_message enforces 8/32 queue_full, hop_limit, pair_cap, and peer_mu
     for (0..intercom.max_pair_messages) |_| {
         try std.testing.expect(intercom.recordOutbound(&h.guards, "peer-q"));
     }
+    ctx.session_message_peer_turn = true;
     const r_cap = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-q\",\"message\":\"m\",\"message_id\":\"cap\"}");
     defer r_cap.deinit(alloc);
     try std.testing.expect(r_cap == .failure);
     try std.testing.expect(std.mem.find(u8, resultText(r_cap), "\"reason\":\"pair_cap\"") != null);
+    ctx.session_message_peer_turn = false;
 
     // peer_muted
     h.guards = .{ .muted = true };
@@ -1903,4 +1906,100 @@ test "session_message send enforces TOCTOU pin, rejects cli target, and rolls ba
     try std.testing.expect(std.mem.find(u8, resultText(r_full), "\"reason\":\"queue_full\"") != null);
     try std.testing.expectEqual(@as(usize, 2), h.watch_records);
     try std.testing.expectEqual(@as(usize, 1), h.watch_removes);
+}
+
+test "session_message send emits user_intent only for same-workspace auto hop-0 and retries without it on MessageTooLarge" {
+    if (comptime !tool_dispatch.session_message_supported or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const Case = struct {
+        mode: @FieldType(tool_dispatch.DispatchContext, "permission_mode") = .auto,
+        target_mode: []const u8 = "auto",
+        target_folder: []const u8 = "/Users/example/repo",
+        peer_turn: bool = false,
+        started_ms: i64 = 777,
+        expect_emitted: bool,
+    };
+    const cases = [_]Case{
+        .{ .expect_emitted = true },
+        .{ .mode = .ask, .expect_emitted = false },
+        .{ .mode = .yolo, .target_mode = "full-access", .expect_emitted = false },
+        .{ .mode = .yolo, .expect_emitted = false },
+        .{ .target_mode = "ask", .expect_emitted = false },
+        .{ .target_folder = "/Users/example/other", .expect_emitted = false },
+        .{ .peer_turn = true, .expect_emitted = false },
+        .{ .started_ms = 0, .expect_emitted = false },
+    };
+    const intent = "current_request: deploy landing page\n";
+    for (cases, 0..) |c, i| {
+        var h = try TestHarness.init();
+        defer h.deinit();
+        h.started_ms = c.started_ms;
+        var peer = try h.addPeer("peer-target", c.target_folder, c.target_mode, .idle, null);
+        defer peer.withdraw(io, h.scope);
+
+        const ctx: tool_dispatch.DispatchContext = .{
+            .allocator = alloc,
+            .scratch_allocator = alloc,
+            .permission_mode = c.mode,
+            .session_message = h.handleFor("self-1"),
+            .session_message_peer_turn = c.peer_turn,
+            .session_message_user_intent = intent,
+        };
+        const args = try alloc.print("{{\"action\":\"send\",\"to\":\"peer-target\",\"message\":\"hi\",\"message_id\":\"i{d}\"}}", .{i});
+        defer alloc.free(args);
+        const res = try runCall(alloc, ctx, args);
+        defer res.deinit(alloc);
+        try std.testing.expect(res == .success);
+        try std.testing.expect(std.mem.find(u8, resultText(res), "\"status\":\"queued\"") != null);
+
+        var drain = intercom.DrainSession.open(io, h.scope, "peer-target") orelse return error.TestUnexpectedResult;
+        defer drain.close(io);
+        var pending: [intercom.max_scan_entries]intercom.PendingEntry = undefined;
+        try std.testing.expectEqual(@as(usize, 1), drain.listPending(io, &pending));
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const msg = drain.readMessage(arena.allocator(), io, &pending[0]).ok;
+        if (c.expect_emitted) {
+            try std.testing.expectEqualStrings(intent, msg.user_intent orelse return error.TestUnexpectedResult);
+            try std.testing.expectEqual(@as(?i64, c.started_ms), msg.from_started_ms);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), msg.user_intent);
+            try std.testing.expectEqual(@as(?i64, null), msg.from_started_ms);
+        }
+    }
+
+    var h = try TestHarness.init();
+    defer h.deinit();
+    h.started_ms = 777;
+    var peer = try h.addPeer("peer-target", "/Users/example/repo", "auto", .idle, null);
+    defer peer.withdraw(io, h.scope);
+    const long_intent: [2048]u8 = @splat('u');
+    const body = try alloc.alloc(u8, intercom.max_message_bytes - 1024);
+    defer alloc.free(body);
+    @memset(body, 'x');
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .session_message = h.handleFor("self-1"),
+        .session_message_user_intent = &long_intent,
+    };
+    const args = try alloc.print("{{\"action\":\"send\",\"to\":\"peer-target\",\"message\":\"{s}\",\"message_id\":\"big-1\"}}", .{body});
+    defer alloc.free(args);
+    const res = try runCall(alloc, ctx, args);
+    defer res.deinit(alloc);
+    try std.testing.expect(res == .success);
+    try std.testing.expect(std.mem.find(u8, resultText(res), "\"status\":\"queued\"") != null);
+
+    var drain = intercom.DrainSession.open(io, h.scope, "peer-target") orelse return error.TestUnexpectedResult;
+    defer drain.close(io);
+    var pending: [intercom.max_scan_entries]intercom.PendingEntry = undefined;
+    try std.testing.expectEqual(@as(usize, 1), drain.listPending(io, &pending));
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const msg = drain.readMessage(arena.allocator(), io, &pending[0]).ok;
+    try std.testing.expectEqual(body.len, msg.body.len);
+    try std.testing.expectEqual(@as(?[]const u8, null), msg.user_intent);
+    try std.testing.expectEqual(@as(?i64, null), msg.from_started_ms);
 }

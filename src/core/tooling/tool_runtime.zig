@@ -2678,7 +2678,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .session_message_pin = ctx.session_message_pin,
         .session_message_user_intent = if (comptime tool_dispatch.session_message_supported)
             if (!ctx.peer_tainted and ctx.session_message != null and ctx.session_message_user_opened and ctx.lifecycle_scope.kind == .interactive)
-                auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse ""
+                auto_classifier_context.currentUserRequestContext(ctx.root_user_intent_context) orelse ""
             else
                 ""
         else {},

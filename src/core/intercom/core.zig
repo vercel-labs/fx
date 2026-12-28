@@ -589,6 +589,13 @@ const PairCounts = struct {
         return true;
     }
 
+    pub fn clear(self: *PairCounts, peer_id: []const u8) void {
+        const idx = self.findIndex(hashPeerKey(peer_id)) orelse return;
+        const last = @min(@as(usize, self.len), lru_capacity) - 1;
+        if (idx != last) self.entries[idx] = self.entries[last];
+        self.len = @intCast(last);
+    }
+
     fn reset(self: *PairCounts) void {
         self.len = 0;
     }
@@ -634,13 +641,19 @@ pub const PeerGuardState = struct {
         return was_muted;
     }
 
-    /// Records a delivered inbound message in dedup, pair cap, rate limiter,
-    /// and hop watermark state.
+    /// Records a delivered inbound message in dedup and rate-limiter state. A
+    /// hop-0 delivery means a person is driving the exchange, so it clears the
+    /// sender's pair count and resets `max_seen_hop`; higher hops advance both.
     pub fn noteDelivered(self: *PeerGuardState, id16: [16]u8, sender_id: []const u8, hop: u8, now_ms: i64) void {
         self.dedup.insert(id16);
-        _ = self.pairs.record(sender_id);
         _ = self.rate.consume(sender_id, now_ms);
-        self.max_seen_hop = @max(self.max_seen_hop, hop);
+        if (hop == 0) {
+            self.pairs.clear(sender_id);
+            self.max_seen_hop = 0;
+        } else {
+            _ = self.pairs.record(sender_id);
+            self.max_seen_hop = @max(self.max_seen_hop, hop);
+        }
     }
 
     pub fn nextOutboundHop(self: *const PeerGuardState, is_peer_turn: bool) u8 {
@@ -670,7 +683,7 @@ pub const PeerGuardState = struct {
         if (input.hop > max_hop) return .{ .reason = .hop_limit };
         if (input.cross_class) return .{ .reason = .cross_class };
         if (input.untrusted_folder) return .{ .reason = .untrusted_folder };
-        if (self.pairs.atLimit(input.sender_id)) return .{ .reason = .pair_cap };
+        if (input.hop > 0 and self.pairs.atLimit(input.sender_id)) return .{ .reason = .pair_cap };
         switch (self.rate.check(input.sender_id, input.now_ms)) {
             .allowed => {},
             .limited => |retry_after_ms| return .{ .reason = .rate_limited, .retry_after_ms = retry_after_ms },
@@ -1014,8 +1027,8 @@ pub const SendPreflight = union(enum) {
     ready: u8,
 };
 
-/// Evaluates idempotency, mute, hop limit, and symmetric pair cap in order
-/// without mutating `guards`. Updates LRU recency in `receipts` on a hit.
+/// Evaluates idempotency, mute, hop limit, and (for `hop > 0`) symmetric pair
+/// cap in order without mutating `guards`. Updates LRU recency in `receipts` on a hit.
 pub fn evalSendPreflight(
     guards: ?*const PeerGuardState,
     receipts: ?*SentReceiptCache,
@@ -1038,7 +1051,7 @@ pub fn evalSendPreflight(
         if (g.muted) return .peer_muted;
         const hop = g.nextOutboundHop(is_peer_turn);
         if (hop > max_hop) return .hop_limit;
-        if (g.pairAtLimit(to_id)) return .pair_cap;
+        if (hop > 0 and g.pairAtLimit(to_id)) return .pair_cap;
         return .{ .ready = hop };
     }
     return .{ .ready = if (is_peer_turn) 1 else 0 };
@@ -1341,6 +1354,102 @@ test "PeerGuardState enforces guard order, non-mutation, hop cap, reset, and mod
     try std.testing.expect(PeerClass.classifyMode("Auto") == null);
     try std.testing.expect(PeerClass.classifyMode("full_access") == null);
     try std.testing.expect(PeerClass.classifyMode("yolo") == null);
+}
+
+test "hop-0 delivery clears pair count and hop watermark while agent loops remain capped" {
+    var guard: PeerGuardState = .{};
+    for (0..max_pair_messages) |_| try std.testing.expect(guard.pairs.record("alice"));
+    try std.testing.expect(guard.pairs.record("bob"));
+    guard.max_seen_hop = 9;
+
+    const inbound_hop1: InboundGuardInput = .{
+        .valid_envelope = true,
+        .hop = 1,
+        .cross_class = false,
+        .untrusted_folder = false,
+        .sender_id = "alice",
+        .now_ms = 20_000,
+        .queue_full = false,
+    };
+    try std.testing.expectEqual(RejectReason.pair_cap, guard.checkInboundGuards(inbound_hop1).?.reason);
+    var inbound_hop0 = inbound_hop1;
+    inbound_hop0.hop = 0;
+    try std.testing.expect(guard.checkInboundGuards(inbound_hop0) == null);
+    try std.testing.expectEqual(SendPreflight.pair_cap, evalSendPreflight(&guard, null, "alice", "m-peer", @splat(0), true));
+    try std.testing.expectEqual(SendPreflight{ .ready = 0 }, evalSendPreflight(&guard, null, "alice", "m-user", @splat(0), false));
+
+    const id0 = DedupRing.parseHex16("11111111111111111111111111111111").?;
+    guard.noteDelivered(id0, "alice", 0, 20_000);
+    try std.testing.expect(guard.dedup.contains(id0));
+    try std.testing.expect(!guard.pairAtLimit("alice"));
+    try std.testing.expectEqual(@as(u16, 1), guard.pairs.len);
+    try std.testing.expectEqual(@as(u8, 0), guard.max_seen_hop);
+    try std.testing.expectEqual(SendPreflight{ .ready = 1 }, evalSendPreflight(&guard, null, "alice", "m-next", @splat(0), true));
+    for (0..3) |_| try std.testing.expectEqual(RateDecision.allowed, guard.rate.consume("alice", 20_000));
+    try std.testing.expectEqual(RejectReason.rate_limited, guard.checkInboundGuards(inbound_hop0).?.reason);
+
+    guard.pairs.clear("missing");
+    try std.testing.expectEqual(@as(u16, 1), guard.pairs.len);
+    guard.pairs.clear("bob");
+    try std.testing.expectEqual(@as(u16, 0), guard.pairs.len);
+    guard.pairs.clear("bob");
+    try std.testing.expectEqual(@as(u16, 0), guard.pairs.len);
+
+    var name_buf: [16]u8 = undefined;
+    for (0..lru_capacity) |i| {
+        const peer = std.mem.print(&name_buf, "peer-{d}", .{i}) catch unreachable;
+        try std.testing.expect(guard.pairs.record(peer));
+    }
+    var overflow_hop0 = inbound_hop0;
+    overflow_hop0.sender_id = "peer-256";
+    try std.testing.expect(guard.checkInboundGuards(overflow_hop0) == null);
+    guard.pairs.clear("peer-0");
+    try std.testing.expect(guard.pairs.record("peer-256"));
+
+    // Agent-only loop (hop >= 1) remains capped at max_pair_messages (12).
+    var loop_guard: PeerGuardState = .{};
+    for (0..max_pair_messages) |i| {
+        const now_ms: i64 = @as(i64, @intCast(i + 1)) * @as(i64, rate_refill_ms);
+        try std.testing.expect(loop_guard.checkInboundGuards(.{
+            .valid_envelope = true,
+            .hop = 1,
+            .cross_class = false,
+            .untrusted_folder = false,
+            .sender_id = "agent-a",
+            .now_ms = now_ms,
+            .queue_full = false,
+        }) == null);
+        var id: [16]u8 = @splat(0);
+        id[0] = @intCast(i + 1);
+        loop_guard.noteDelivered(id, "agent-a", 1, now_ms);
+    }
+    const over_pair_ms: i64 = @as(i64, max_pair_messages + 1) * @as(i64, rate_refill_ms);
+    try std.testing.expectEqual(RejectReason.pair_cap, loop_guard.checkInboundGuards(.{
+        .valid_envelope = true,
+        .hop = 1,
+        .cross_class = false,
+        .untrusted_folder = false,
+        .sender_id = "agent-a",
+        .now_ms = over_pair_ms,
+        .queue_full = false,
+    }).?.reason);
+    try std.testing.expectEqual(SendPreflight.pair_cap, evalSendPreflight(&loop_guard, null, "agent-a", "m-over", @splat(0), true));
+
+    // Agent-only loop remains capped at max_hop (16).
+    var hop_guard: PeerGuardState = .{};
+    const id_max = DedupRing.parseHex16("22222222222222222222222222222222").?;
+    hop_guard.noteDelivered(id_max, "agent-a", max_hop, 10_000);
+    try std.testing.expectEqual(max_hop, hop_guard.max_seen_hop);
+    try std.testing.expectEqual(SendPreflight.hop_limit, evalSendPreflight(&hop_guard, null, "agent-b", "m-hop", @splat(0), true));
+    try std.testing.expectEqual(RejectReason.hop_limit, hop_guard.checkInboundGuards(.{
+        .valid_envelope = true,
+        .hop = max_hop + 1,
+        .cross_class = false,
+        .untrusted_folder = false,
+        .sender_id = "agent-b",
+        .now_ms = 10_000,
+        .queue_full = false,
+    }).?.reason);
 }
 
 test "RecordState marks dirty only on observed field changes" {

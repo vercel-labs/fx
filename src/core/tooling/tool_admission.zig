@@ -2900,6 +2900,20 @@ fn requestPermissionOutcomeResolved(
         );
     }
     const is_mcp_tool = if (dynamic_availability) |avail| avail == .available else false;
+    const peer_tainted = inputIsPeerTainted(input);
+    if (comptime experiment_build.included) {
+        if (peer_tainted and call.toolbox_lookup == null and std.mem.eql(u8, call.name, "monitor")) {
+            const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err|
+                return (try permissionTargetRefusal(arena, call, err)) orelse return err;
+            if (tool_args.optionalStringArg(args, "action")) |action| {
+                if (std.mem.eql(u8, action, "start")) {
+                    return .{
+                        .tool_failure = "Monitors and reminders cannot be started during a peer-tainted turn.",
+                    };
+                }
+            }
+        }
+    }
     const command_call = if (builtin_tools_built)
         isRunCommandCall(input, arena, call) catch |err|
             return (try permissionTargetRefusal(arena, call, err)) orelse return err
@@ -2917,7 +2931,6 @@ fn requestPermissionOutcomeResolved(
     // `shell` never names.
     // An MCP tool's call is hidden by either of its names; a toolbox open of
     // one is decided below as `mcp_select_tool` with them.
-    const peer_tainted = inputIsPeerTainted(input);
     const effective_rules = if (peer_tainted and permission_mode != .yolo)
         try permissions.stripAllowRules(arena, input.permission_rules)
     else
@@ -21369,4 +21382,76 @@ test "session_message send routes through auto_classifier with proven recipient 
     const cautioned = try requestPermissionOutcome(enabled, arena, send_call, .auto, &.{});
     try std.testing.expect(cautioned.decision.isDenied());
     try std.testing.expect(cautioned.session_message_pin == null);
+}
+
+test "monitor start is refused on peer-tainted turns and unaffected when untainted" {
+    if (comptime !experiment_build.included or !builtin_tools_built) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "ws");
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws");
+    defer alloc.free(ws);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    var fake: FakeAutoClassifier = .{};
+    var prompter: SequencePrompter = .{ .decisions = &.{ .once, .once } };
+    var clean = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    clean.workspace_root = ws;
+    clean.permission_prompter = prompter.prompter();
+
+    const cmd_start: ToolCall = .{
+        .id = "mon-cmd",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"echo hi\"}",
+    };
+    const rem_start: ToolCall = .{
+        .id = "mon-rem",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"prompt\":\"check\"}",
+    };
+    const list_call: ToolCall = .{
+        .id = "mon-list",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"list\"}",
+    };
+    const expected_refusal = "Monitors and reminders cannot be started during a peer-tainted turn.";
+
+    var tainted_flag = clean;
+    tainted_flag.peer_tainted = true;
+    var tainted_turn = clean;
+    tainted_turn.permission_review_turn.?.peer_tainted = true;
+
+    for ([_]Input{ tainted_flag, tainted_turn }) |tainted| {
+        for ([_]PermissionMode{ .auto, .ask, .yolo }) |mode| {
+            for ([_]ToolCall{ cmd_start, rem_start }) |call| {
+                const out = try requestPermissionOutcome(tainted, arena, call, mode, &.{});
+                try std.testing.expectEqual(ToolPermissionDecision.policy_denied, out.decision);
+                try std.testing.expect(out.execution_authority == null);
+                try std.testing.expectEqualStrings(expected_refusal, out.tool_failure orelse return error.TestExpectedRefusal);
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+
+    const list_out = try requestPermissionOutcome(tainted_flag, arena, list_call, .auto, &.{});
+    try std.testing.expect(list_out.tool_failure == null);
+    try std.testing.expect(list_out.decision != .policy_denied);
+
+    for ([_]ToolCall{ cmd_start, rem_start }) |call| {
+        const out = try requestPermissionOutcome(clean, arena, call, .ask, &.{});
+        try std.testing.expect(out.tool_failure == null);
+        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+    }
+    try std.testing.expectEqual(@as(usize, 2), prompter.calls);
 }

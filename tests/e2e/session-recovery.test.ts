@@ -609,10 +609,12 @@ test.skipIf(!tmuxAvailable())("a resumed screen shows a linked session's message
       tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume ${id}`, cwd: fixture.workspace, env, stderrPath });
       await tui.waitForComposer(TIMEOUT);
       if (author === "peer") {
-        // Both messages draw as the peer's rows, under its sender, and
-        // neither as the person's card.
+        // Both messages draw as the peer's rows with their 1-line inline
+        // previews, under its sender, and neither as the person's card.
         await tui.waitForPane((pane) => pane.split("Message received from @frontend").length === 3 && pane.includes("fx stopped before this turn finished"), TIMEOUT);
-        expect(await tui.capturePane()).not.toContain("PEER-");
+        const pane = await tui.capturePane();
+        expect(pane).toContain("Message received from @frontend: Which endpoint? PEER-OPEN-MARK");
+        expect(pane).toContain("Message received from @frontend: Use POST /login PEER-BUSY-MARK");
         // Reading them back sends nothing: the next request is the person's
         // own prompt, below.
         expect(gateway.requests).toHaveLength(before);

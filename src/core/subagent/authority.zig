@@ -450,21 +450,11 @@ pub const Resolver = struct {
     /// The authority of a turn on child `child_id` that no work of main's
     /// started, such as one the user typed on its screen: the same as
     /// a run's, with `permission_mode` in place of the work's where the host
-    /// can't say the parent's current mode. The child's profile still
-    /// narrows its tools, and its own mode still wins.
+    /// can't say the parent's current mode. `peer_tainted` carries whether the
+    /// non-in-flight turn is peer-tainted so capping and `resolveBase`
+    /// exclusion apply without requiring `child.active != null`. The child's
+    /// profile still narrows its tools, and its own mode still wins.
     pub fn resolveForUser(
-        self: *Resolver,
-        alloc: Allocator,
-        child_id: []const u8,
-        permission_mode: types.PermissionMode,
-    ) Error!Snapshot {
-        return self.resolveWith(alloc, child_id, .{ .user = .{ .mode = permission_mode } });
-    }
-
-    /// As `resolveForUser`, carrying whether the non-in-flight turn is
-    /// peer-tainted so capping and `resolveBase` exclusion apply without
-    /// requiring `child.active != null`.
-    pub fn resolveForUserWithTaint(
         self: *Resolver,
         alloc: Allocator,
         child_id: []const u8,
@@ -487,7 +477,7 @@ pub const Resolver = struct {
 
     const UserBasis = struct {
         mode: types.PermissionMode,
-        peer_tainted: bool = false,
+        peer_tainted: bool,
     };
 
     const Basis = union(enum) { work: bool, user: UserBasis, nested_host };
@@ -1545,7 +1535,7 @@ test "a subagent's own children are never given subagent, so fx nests two levels
     // Neither the work its parent sent nor a turn typed on its screen.
     for ([_]bool{ false, true }) |typed| {
         var snapshot = if (typed)
-            try resolver.resolveForUser(alloc, "authority-child", .ask)
+            try resolver.resolveForUser(alloc, "authority-child", .ask, false)
         else
             try resolver.resolve(alloc, "authority-child");
         defer snapshot.deinit(alloc);
@@ -1786,19 +1776,19 @@ test "a turn no work started is limited by the child's profile and the user's mo
 
     // A turn the user typed is still narrowed by the profile, whose mode
     // never goes above the user's.
-    var profiled = try resolver.resolveForUser(alloc, "profiled-child", .ask);
+    var profiled = try resolver.resolveForUser(alloc, "profiled-child", .ask, false);
     defer profiled.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), profiled.tools.len);
     try std.testing.expectEqualStrings("read_file", profiled.tools[0]);
     try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
 
     // Without a profile the user's mode decides, and nesting stays out.
-    var plain = try resolver.resolveForUser(alloc, "plain-child", .ask);
+    var plain = try resolver.resolveForUser(alloc, "plain-child", .ask, false);
     defer plain.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 3), plain.tools.len);
     try std.testing.expectEqual(types.PermissionMode.ask, plain.permission_mode);
 
-    try std.testing.expectError(error.ChildNotAttached, resolver.resolveForUser(alloc, "missing-child", .ask));
+    try std.testing.expectError(error.ChildNotAttached, resolver.resolveForUser(alloc, "missing-child", .ask, false));
 
     // A mode the user chose on a child's own screen wins over its profile's,
     // and leaves other children alone.
@@ -1808,11 +1798,11 @@ test "a turn no work started is limited by the child's profile and the user's mo
         }
     };
     resolver.host.child_permission_mode_fn = Own.mode;
-    var chosen = try resolver.resolveForUser(alloc, "profiled-child", .ask);
+    var chosen = try resolver.resolveForUser(alloc, "profiled-child", .ask, false);
     defer chosen.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.yolo, chosen.permission_mode);
     try std.testing.expectEqual(@as(usize, 1), chosen.tools.len);
-    var unchanged = try resolver.resolveForUser(alloc, "plain-child", .ask);
+    var unchanged = try resolver.resolveForUser(alloc, "plain-child", .ask, false);
     defer unchanged.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, unchanged.permission_mode);
 }
@@ -1946,7 +1936,7 @@ test "a child with no mode of its own follows its parent's current mode, under i
     var tightened = try resolver.resolve(alloc, "plain-child");
     defer tightened.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, tightened.permission_mode);
-    var typed = try resolver.resolveForUser(alloc, "plain-child", .yolo);
+    var typed = try resolver.resolveForUser(alloc, "plain-child", .yolo, false);
     defer typed.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, typed.permission_mode);
 
@@ -1969,7 +1959,7 @@ test "a child with no mode of its own follows its parent's current mode, under i
     var kept = try resolver.resolve(alloc, "plain-child");
     defer kept.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, kept.permission_mode);
-    var kept_typed = try resolver.resolveForUser(alloc, "plain-child", .auto);
+    var kept_typed = try resolver.resolveForUser(alloc, "plain-child", .auto, false);
     defer kept_typed.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.auto, kept_typed.permission_mode);
 
@@ -2246,7 +2236,7 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     defer own.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, own.permission_mode);
     try std.testing.expectEqual(types.PermissionMode.ask, try resolver.currentMode(alloc, "loose"));
-    var typed = try resolver.resolveForUser(alloc, "loose", .auto);
+    var typed = try resolver.resolveForUser(alloc, "loose", .auto, false);
     defer typed.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, typed.permission_mode);
     // Its tools are still the saved ones.
@@ -2561,7 +2551,7 @@ test "authority generation changes when only permission mode changes" {
 
     host.parent_mode = null;
     host.child_mode = null;
-    var user_yolo = try resolver.resolveForUser(alloc, "mode-child", .yolo);
+    var user_yolo = try resolver.resolveForUser(alloc, "mode-child", .yolo, false);
     defer user_yolo.deinit(alloc);
     try std.testing.expectEqual(yolo.generation, user_yolo.generation);
 }
@@ -2613,7 +2603,7 @@ test "authority generation stays stable when unrelated registry work or sibling 
     // 1. Subagent turn woken by its own child (`resolveForUser`): opening
     // `fxwake:...` in the parent's registry mid-review must not change the
     // authority generation when permissions and mode are unchanged.
-    var before_wake = try resolver.resolveForUser(alloc, "worker-child", .auto);
+    var before_wake = try resolver.resolveForUser(alloc, "worker-child", .auto, false);
     defer before_wake.deinit(alloc);
 
     {
@@ -2631,7 +2621,7 @@ test "authority generation stays stable when unrelated registry work or sibling 
         try store.save(alloc, loaded);
     }
 
-    var after_wake = try resolver.resolveForUser(alloc, "worker-child", .auto);
+    var after_wake = try resolver.resolveForUser(alloc, "worker-child", .auto, false);
     defer after_wake.deinit(alloc);
     try std.testing.expectEqual(before_wake.generation, after_wake.generation);
 

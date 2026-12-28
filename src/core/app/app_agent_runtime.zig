@@ -403,7 +403,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn resolveChildAuthoritySnapshot(run: *const agents.ChildRun, arena: Allocator, peer_tainted: bool) subagent_authority.Error!subagent_authority.Snapshot {
             if (userPermissionMode(run, peer_tainted)) |mode| {
-                return run.authority_resolver.resolveForUserWithTaint(arena, run.child_id, mode, peer_tainted);
+                return run.authority_resolver.resolveForUser(arena, run.child_id, mode, peer_tainted);
             }
             return run.authority_resolver.resolveWithTaint(arena, run.child_id, peer_tainted);
         }

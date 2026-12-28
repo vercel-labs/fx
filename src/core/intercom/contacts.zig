@@ -8,8 +8,8 @@
 //! active lock for the same chat id, and renames the lock into `<scope>/`.
 //! Writing an offer encodes into a fixed stack buffer (zero heap allocations),
 //! skips disk I/O when the SHA-256 digest matches the previous write, and
-//! atomically publishes `.tmp/<id>.<nonce16>.json` via `fsync` + `renameat` +
-//! `syncDir`.
+//! atomically publishes `.tmp/<id>.<nonce16>.json` via `renameat` (no `fsync`;
+//! offers are only live while their `flock` is held, which power loss releases).
 //!
 //! Scanning is read-only by default (`prune_stale = false`, `O_RDONLY` +
 //! `LOCK_SH | LOCK_NB`). When `prune_stale = true`, scanners serialize behind
@@ -127,7 +127,7 @@ pub fn unlinkOfferStem(dir: Io.Dir, stem: []const u8) void {
 const TakeError = error{ Busy, InvalidId, FileLocksUnsupported } ||
     sys.PrivateDirError || sys.LockError || sys.RenameError || Io.Dir.Iterator.Error;
 const WriteError = error{ IdMismatch, Invalid, RecordTooLarge } ||
-    sys.PrivateDirError || sys.SyncError || sys.RenameError || error{WriteFailed};
+    sys.PrivateDirError || sys.RenameError || error{WriteFailed};
 
 /// The lock and record metadata of one chat this process offers. Owned by the
 /// caller; `withdraw` removes its files and closes the lock descriptor.
@@ -231,14 +231,13 @@ pub const Offer = struct {
             created_tmp = true;
             defer temp.close(io);
             try sys.writeAll(temp, payload);
-            try sys.syncFile(temp);
         }
         var lock_buf: [name_buffer_bytes]u8 = undefined;
         const lock_name = formatName(&lock_buf, self.chatId(), &self.nonce, lock_suffix);
         if (!sys.stillAt(dir, self.lock, lock_name)) return error.FileNotFound;
+        // No fsync needed: offers are only live while their flock is held, and power loss releases all locks.
         try sys.renameAt(tmp_dir, tmp_name, dir, json_name);
         created_tmp = false;
-        sys.syncDir(dir);
         self.last_hash = digest;
         self.has_written = true;
     }

@@ -13372,6 +13372,39 @@ fn hasPeerMessage(messages: []const ChatMessage) bool {
     return false;
 }
 
+fn hasLocalUserMessage(messages: []const ChatMessage) bool {
+    for (messages) |message| {
+        if (message.role == .user and message.author == .user) return true;
+    }
+    return false;
+}
+
+fn turnIsPeerTainted(
+    config: *const Config,
+    job: *const QueuedPrompt,
+    peer_tainted_prefix: bool,
+    current_turn_messages: []const ChatMessage,
+) bool {
+    return config.peer_tainted or
+        job.author == .peer or
+        job.peer_tainted or
+        peer_tainted_prefix or
+        (if (job.resumed.checkpoint) |cp| cp.execution.peer_tainted_prefix else false) or
+        hasPeerMessage(current_turn_messages);
+}
+
+fn latchPeerTurn(
+    is_peer_turn: *bool,
+    taint_started_step: *?usize,
+    messages: []const ChatMessage,
+    step: usize,
+) void {
+    if (!is_peer_turn.* and hasPeerMessage(messages)) {
+        is_peer_turn.* = true;
+        if (taint_started_step.* == null) taint_started_step.* = step;
+    }
+}
+
 test "hasPeerMessage detects tainted child frames and ignores user messages quoting them" {
     const tainted = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\",\"peer_tainted\":true}\n";
     const clean = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"ok\"}\n";
@@ -13382,14 +13415,14 @@ test "hasPeerMessage detects tainted child frames and ignores user messages quot
 
 const max_peer_turn_steps: usize = 16;
 
-fn effectiveStepLimit(configured: usize, peer_turn: bool) usize {
+fn effectiveStepLimit(configured: usize, peer_turn: bool, taint_started_step: ?usize) usize {
     if (!peer_turn) return configured;
-    if (configured == 0) return max_peer_turn_steps;
-    return @min(configured, max_peer_turn_steps);
+    const peer_cap = (taint_started_step orelse 0) +| max_peer_turn_steps;
+    return if (configured == 0) peer_cap else @min(configured, peer_cap);
 }
 
-fn canSteerInStep(configured: usize, peer_turn: bool, step: usize) bool {
-    return !peer_turn or agent_steps.allowsStep(effectiveStepLimit(configured, peer_turn), step + 1);
+fn canSteerInStep(configured: usize, peer_turn: bool, taint_started_step: ?usize, step: usize) bool {
+    return !peer_turn or agent_steps.allowsStep(effectiveStepLimit(configured, peer_turn, taint_started_step), step + 1);
 }
 
 noinline fn buildReviewTurnContext(
@@ -13414,8 +13447,7 @@ noinline fn buildReviewTurnContext(
     else
         false;
     const has_suffix_peer = hasPeerMessage(current_turn_messages);
-    const peer_tainted = config.peer_tainted or job.author == .peer or job.peer_tainted or
-        peer_tainted_prefix or checkpoint_peer_prefix or has_suffix_peer;
+    const peer_tainted = turnIsPeerTainted(config, job, peer_tainted_prefix, current_turn_messages);
     const opener_evidence_omitted = (config.peer_tainted or job.peer_tainted) and !has_opening_peer;
     const peer_evidence_omitted = peer_tainted_prefix or checkpoint_peer_prefix or
         (config.origin == .subagent and config.peer_tainted) or
@@ -13435,8 +13467,8 @@ noinline fn buildReviewTurnContext(
         },
         .trusted_root_context = trusted_root_context,
         .peer_forwarded_root_context = if (comptime permission_auto_classifier.session_message_evidence_supported)
-            if (config.origin == .root and has_opening_peer and job.permission_mode == .auto and !peer_tainted_prefix and !checkpoint_peer_prefix and !has_suffix_peer)
-                auto_classifier_context.rootUserRequestContext(job.peerUserIntent()) orelse ""
+            if (config.origin == .root and has_opening_peer and job.permission_mode == .auto and !peer_tainted_prefix and !checkpoint_peer_prefix and !has_suffix_peer and !hasLocalUserMessage(current_turn_messages))
+                auto_classifier_context.currentUserRequestContext(job.peerUserIntent()) orelse ""
             else
                 ""
         else {},
@@ -15372,7 +15404,8 @@ fn processQueuedPromptLoop(
     else
         null;
     var step: usize = 0;
-    var is_peer_turn = config.peer_tainted or job.peer_tainted or job.author == .peer or finalization.peer_tainted_prefix or hasPeerMessage(within_turn_suffix.items);
+    var is_peer_turn = turnIsPeerTainted(&config, &job, finalization.peer_tainted_prefix, within_turn_suffix.items);
+    var peer_taint_started_step: ?usize = if (is_peer_turn) step else null;
     // Set when steering that came before the step's model replied joins the
     // step: the loop runs the step again with the steering, as a fresh first
     // attempt, and the step is not spent, nor does the host see a new one.
@@ -15384,13 +15417,13 @@ fn processQueuedPromptLoop(
         const note = job.untrusted_context orelse break :blk null;
         break :blk if (note.len > 0) note else null;
     } else null;
-    agent_steps_loop: while (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step)) : ({
-        if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+    agent_steps_loop: while (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step)) : ({
+        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
         step += @intFromBool(!steering_joins_step or is_peer_turn);
     }) {
         const joined_by_steering = steering_joins_step;
         steering_joins_step = false;
-        if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
         // Each step is one reply, which the user's Stop hooks judge on its own. A steering or
         // nudge continue loops back here too, so no earlier answer carries into the next reply.
         stop_state.user_stop_done = false;
@@ -15476,7 +15509,7 @@ fn processQueuedPromptLoop(
         const earlier_run_waited = earlier_run.waits();
         const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, step_ctx.step_id);
         step_ctx.peer_tainted = step_ctx.peer_tainted or hasPeerMessage(within_turn_suffix.items);
-        if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
         if (steering_action == .handoff) {
             // A resumed turn's first step keeps the text its earlier run
             // wrote, as a cancel before it does.
@@ -15504,9 +15537,7 @@ fn processQueuedPromptLoop(
             if (earlier_run.steered) {
                 step_cancel.resend.drop();
             } else if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) switch (try step_cancel.beforeRequest(earlier_run, semantic_presentation)) {
-                .steered => if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) {
-                    is_peer_turn = true;
-                },
+                .steered => latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step),
                 .interrupted => return,
             };
         }
@@ -15533,7 +15564,7 @@ fn processQueuedPromptLoop(
             @intFromBool(initial_decision_pending);
         var current_user_message_index = provider_prompt.current_user_index;
 
-        const step_limit = effectiveStepLimit(config.agent_step_limit, is_peer_turn);
+        const step_limit = effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step);
         debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, step_limit, gateway_instructions.items.len + gateway_messages.items.len });
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, step_limit, gateway_instructions.items.len + gateway_messages.items.len });
 
@@ -15728,7 +15759,7 @@ fn processQueuedPromptLoop(
                 switch (try step_cancel.endWithSteering(
                     try step_cancel.stopRequest(&request_recovery, &stream_ctx),
                     .turn,
-                    !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                    !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                 )) {
                     .steered => {
                         steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
@@ -15743,7 +15774,7 @@ fn processQueuedPromptLoop(
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
         defer mem_utils.deinit_arena(attempt_arena_state);
         attempt: while (true) {
-            if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+            latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
             // Every attempt of the request starts here: the first, each
@@ -15762,7 +15793,7 @@ fn processQueuedPromptLoop(
             if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.endWithSteering(
                 try step_cancel.stopRequest(&request_recovery, &stream_ctx),
                 .turn,
-                !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
             )) {
                 .steered => {
                     steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
@@ -16461,7 +16492,7 @@ fn processQueuedPromptLoop(
                             // image or `$skill` steer that the boundary reports
                             // as `.interrupt`, ends the turn as a cancelled
                             // compaction.
-                            if ((!is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1)) and
+                            if ((!is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) and
                                 try step_cancel.steerInStep(&stream_ctx))
                             {
                                 // `continue` targets the enclosing `attempt` loop, so peer turns exit to `agent_steps_loop` to charge the step.
@@ -16585,7 +16616,7 @@ fn processQueuedPromptLoop(
                         // A message queued while the compaction ran must ride the
                         // rebuilt request, not wait for the reply after it,
                         // unless a peer turn has already spent its final step.
-                        const post_compaction_action: SteeringBoundaryAction = if (canSteerInStep(config.agent_step_limit, is_peer_turn, step))
+                        const post_compaction_action: SteeringBoundaryAction = if (canSteerInStep(config.agent_step_limit, is_peer_turn, peer_taint_started_step, step))
                             try step_cancel.observeSteeringInStep(&stream_ctx, attempt_arena)
                         else
                             .none;
@@ -16720,7 +16751,7 @@ fn processQueuedPromptLoop(
                             switch (try step_cancel.endWithSteering(
                                 try step_cancel.stopRequest(&request_recovery, &stream_ctx),
                                 .turn,
-                                !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                                !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                             )) {
                                 .steered => {
                                     steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
@@ -16729,7 +16760,7 @@ fn processQueuedPromptLoop(
                                 .interrupted => return,
                             }
                         }
-                        if ((!is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1)) and
+                        if ((!is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) and
                             try step_cancel.steerInStep(&stream_ctx))
                         {
                             // The steering is new context for the response
@@ -17056,11 +17087,11 @@ fn processQueuedPromptLoop(
                             stopped.showed_text = stream_ctx.raw_text.items.len > 0;
                             noteModelCall(deps, finalization, stopped);
                         }
-                        if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+                        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
                         switch (try step_cancel.endWithSteering(
                             interruption_source,
                             .turn,
-                            !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                            !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                         )) {
                             .steered => {
                                 // No reply came: the cancel stopped the request
@@ -17541,11 +17572,11 @@ fn processQueuedPromptLoop(
                         if (wait == .yield_cancelled) {
                             stream_result.deinit(arena);
                             stream_result_set = false;
-                            if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+                            latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
                             switch (try step_cancel.endWithSteering(
                                 try step_cancel.stopRequest(&request_recovery, &stream_ctx),
                                 .turn,
-                                !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                                !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                             )) {
                                 .steered => {
                                     steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
@@ -17654,11 +17685,11 @@ fn processQueuedPromptLoop(
                 if (wait == .yield_cancelled) {
                     stream_result.deinit(arena);
                     stream_result_set = false;
-                    if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+                    latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
                     switch (try step_cancel.endWithSteering(
                         try step_cancel.stopRequest(&request_recovery, &stream_ctx),
                         .turn,
-                        !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                        !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                     )) {
                         .steered => {
                             steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
@@ -17857,14 +17888,14 @@ fn processQueuedPromptLoop(
                 // or whose reply failed or was cut off, gave none: the cancel
                 // came as it waited to resend or for the person, so its
                 // steering joins the step.
-                if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+                latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
                 const steering_joins_this_step = response_failure != null or settled_disposition != .completed;
                 // Esc on a request a model refused before it answered gives
                 // the prompt back in place of an interrupted turn.
                 switch (try step_cancel.endOrGiveBack(
                     stream_ctx.interruption_source_or(attempt_completion.content orelse ""),
                     .turn,
-                    (!is_peer_turn and steering_joins_this_step) or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                    (!is_peer_turn and steering_joins_this_step) or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                     cancelled_model_rejection,
                 )) {
                     .steered => {
@@ -18199,11 +18230,11 @@ fn processQueuedPromptLoop(
                                     stream_result.deinit(arena);
                                     stream_result_set = false;
                                 }
-                                if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+                                latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
                                 switch (try step_cancel.endWithSteering(
                                     try step_cancel.stopRequest(&request_recovery, &stream_ctx),
                                     .turn,
-                                    !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                                    !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                                 )) {
                                     .steered => {
                                         steering_joins_step = !(is_peer_turn or hasPeerMessage(within_turn_suffix.items));
@@ -18240,11 +18271,11 @@ fn processQueuedPromptLoop(
                         attempt_completion.tool_calls,
                         advertised_dynamic_tool_names,
                     );
-                    if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+                    latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
                     switch (try step_cancel.endWithSteering(
                         unjoined_partial,
                         .turn,
-                        !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                        !is_peer_turn or agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                     )) {
                         // The cancel came as the step waited to resend a
                         // request the provider failed, before any reply the
@@ -18631,7 +18662,7 @@ fn processQueuedPromptLoop(
         imitated_replies = if (reply_imitated) imitated_replies + 1 else 0;
         if (reply_imitated) {
             try stream_ctx.provisional_statuses.finishImitatedStarts(deps, stream_ctx.alloc, arena, turn_id);
-            const step_left = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1);
+            const step_left = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1);
             if (imitated_turn.decide(imitated_replies - 1, step_left) == .continue_turn) {
                 output_limit_cuts = 0;
                 if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) {
@@ -18720,7 +18751,7 @@ fn processQueuedPromptLoop(
             .cut_calls = calls.cut,
             .text = reply_text,
             .provider_executed = types.hasProviderExecutedCall(completion.tool_calls),
-            .step_left = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+            .step_left = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
         }) else null;
         if (disposition == .completed) try stream_ctx.start_response();
         var step_has_visible_tool_calls = false;
@@ -18984,7 +19015,7 @@ fn processQueuedPromptLoop(
             // The turn's text gains the notice, so it is never the provider's
             // content: the replay keeps no text part, and no part of a call
             // the turn does not send.
-            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1) and
+            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1) and
                 (try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, assistant_text, try cutReplyReplay(deps, arena, provider_replay, &.{}, false), .finalizing)) != .none)
             {
                 try endReply(deps);
@@ -19079,7 +19110,7 @@ fn processQueuedPromptLoop(
                 try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
-            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1))) {
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1))) {
                 try endReply(deps);
                 continue;
             }
@@ -19092,17 +19123,17 @@ fn processQueuedPromptLoop(
             {
                 // A stalled empty reply never reaches Stop: it nudges or fails below. The hooks are not asked,
                 // and marking the reply done gives the steering boundary the value a turn without hooks gets.
-                if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1) and !empty_other)
+                if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1) and !empty_other)
                     user_stop_message = user_hooks.stop(arena, rendered, stop_state.user_stop_continuations);
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
 
             // After the nudge the check below has closed the turn to mail, so a
             // second empty reply waits for nothing.
-            if (empty_other and !empty_reply_nudged and !lifecycle.view.hasStop() and agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1)) {
+            if (empty_other and !empty_reply_nudged and !lifecycle.view.hasStop() and agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) {
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
-            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1)) {
+            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) {
                 const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
                 if (steering_kind != .none) {
                     if (steering_kind == .child_only and has_content) {
@@ -19117,7 +19148,7 @@ fn processQueuedPromptLoop(
                 const provider_reason = completion.finish_reason_raw.slice();
                 // One nudge per stall, and never past the step limit
                 // (`tests/tla/agent_runtime/EmptyReply.tla` NoDoubleNudge, StepsBounded).
-                const nudge = !empty_reply_nudged and agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1);
+                const nudge = !empty_reply_nudged and agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1);
                 debug_trace.eventfDynamic("agent", if (nudge) "empty_reply_nudge" else "empty_reply_failed", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
                     provider_reason,
                     if (empty_reply_nudged) "true" else "false",
@@ -19225,7 +19256,7 @@ fn processQueuedPromptLoop(
                     .step_index = current_step_index,
                     .assistant_text = rendered,
                     .provider_disposition = disposition,
-                    .can_continue = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                    .can_continue = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                 },
             ) catch |err| switch (err) {
                 error.Cancelled => {
@@ -19238,7 +19269,7 @@ fn processQueuedPromptLoop(
                         peer_mail,
                         turn_id,
                         stop_state,
-                        agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                        agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                     )) continue :agent_steps_loop;
                     runtime_telemetry.traceCancelObserved(step_ctx, false);
                     try runtime_interruption.persistInterruptedTurnOnce(
@@ -19263,7 +19294,7 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1)))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)))
                         continue :agent_steps_loop;
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
@@ -20340,7 +20371,7 @@ fn processQueuedPromptLoop(
                         .root_user_evidence_complete = true,
                         .authorized_image_catalog = job.authorized_image_catalog,
                         .current_turn_messages = within_turn_suffix.items,
-                        .peer_tainted = config.peer_tainted or job.author == .peer or job.peer_tainted or finalization.peer_tainted_prefix or (if (job.resumed.checkpoint) |cp| cp.execution.peer_tainted_prefix else false) or hasPeerMessage(within_turn_suffix.items),
+                        .peer_tainted = turnIsPeerTainted(&config, &job, finalization.peer_tainted_prefix, within_turn_suffix.items),
                         .admitted_calls = parallel_scope.executable_admitted[0..executable_admitted_count],
                         .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                         .agent_settings = job.agent_settings,
@@ -21732,7 +21763,7 @@ fn processQueuedPromptLoop(
                 .root_user_evidence_complete = true,
                 .authorized_image_catalog = job.authorized_image_catalog,
                 .current_turn_messages = within_turn_suffix.items,
-                .peer_tainted = config.peer_tainted or job.author == .peer or job.peer_tainted or finalization.peer_tainted_prefix or (if (job.resumed.checkpoint) |cp| cp.execution.peer_tainted_prefix else false) or hasPeerMessage(within_turn_suffix.items),
+                .peer_tainted = turnIsPeerTainted(&config, &job, finalization.peer_tainted_prefix, within_turn_suffix.items),
                 .session_grants = execution_grants,
                 .live_authority = if (live_authority) |resolved| resolved.authority else null,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
@@ -22232,9 +22263,9 @@ fn processQueuedPromptLoop(
         if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
             runtime_telemetry.traceCancelObserved(step_ctx, true);
             try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-            if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+            latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
             if (step_batch.stop_reason == null and
-                agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1) and
+                agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1) and
                 (try append_pending_steering_after_assistant(
                     deps,
                     arena,
@@ -22271,7 +22302,7 @@ fn processQueuedPromptLoop(
             &step_batch,
             &within_turn_suffix,
         );
-        if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
+        latchPeerTurn(&is_peer_turn, &peer_taint_started_step, within_turn_suffix.items, step);
         if (step_batch.stop_reason) |hook_reason| {
             const hook_notice = try runtime_user_hooks.stopNoticeText(arena, hook_reason);
             deps.pushHookNotice(.warning, hook_notice) catch |err| debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
@@ -22301,7 +22332,7 @@ fn processQueuedPromptLoop(
             return;
         }
         if (retry_limit) |limit| {
-            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1)) {
+            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) {
                 const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, .finalizing);
                 switch (terminal_action) {
                     // The turn is already ending; an ineligible prompt runs as
@@ -22340,7 +22371,7 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
-            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, config.cancel_flag, terminal_history.?, terminal_replay, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1))) {
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, config.cancel_flag, terminal_history.?, terminal_replay, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1))) {
                 try endReply(deps);
                 continue;
             }
@@ -22351,12 +22382,12 @@ fn processQueuedPromptLoop(
             if (!(lifecycle.view.hasStop() and !stop_state.dispatched) and
                 user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done))
             {
-                if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1))
+                if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1))
                     user_stop_message = user_hooks.stop(arena, rendered, stop_state.user_stop_continuations);
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
 
-            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1)) {
+            if (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)) {
                 const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, terminal_history.?, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
                 if (steering_kind != .none) {
                     if (steering_kind == .child_only) {
@@ -22433,7 +22464,7 @@ fn processQueuedPromptLoop(
                     .step_index = current_step_index,
                     .assistant_text = rendered,
                     .provider_disposition = disposition,
-                    .can_continue = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                    .can_continue = agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                 },
             ) catch |err| switch (err) {
                 error.Cancelled => {
@@ -22446,7 +22477,7 @@ fn processQueuedPromptLoop(
                         peer_mail,
                         turn_id,
                         stop_state,
-                        agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1),
+                        agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1),
                     )) continue :agent_steps_loop;
                     runtime_telemetry.traceCancelObserved(step_ctx, false);
                     try runtime_interruption.persistInterruptedTurnOnce(
@@ -22471,7 +22502,7 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step + 1)))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, compacted_suffix_len, finalization, peer_mail, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step), step + 1)))
                         continue :agent_steps_loop;
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
@@ -22513,7 +22544,7 @@ fn processQueuedPromptLoop(
     runtime_telemetry.traceStepLimitReached(.{
         .ctx = last_step_ctx,
         .step_index = current_step_index,
-        .step_limit = effectiveStepLimit(config.agent_step_limit, is_peer_turn),
+        .step_limit = effectiveStepLimit(config.agent_step_limit, is_peer_turn, peer_taint_started_step),
         .gateway_message_count = last_gateway_message_count,
         .completed_tool_names = completed_tool_names.items,
         .last_tool_call_name = last_tool_call_name,
@@ -23678,17 +23709,28 @@ test "waitForUser checks sign_in_renewed immediately after publishing sign-in wa
 }
 
 test "effectiveStepLimit caps peer turns at max_peer_turn_steps and leaves non-peer turns unchanged" {
-    try std.testing.expectEqual(max_peer_turn_steps, effectiveStepLimit(0, true));
-    try std.testing.expectEqual(@as(usize, 5), effectiveStepLimit(5, true));
-    try std.testing.expectEqual(max_peer_turn_steps, effectiveStepLimit(max_peer_turn_steps, true));
-    try std.testing.expectEqual(max_peer_turn_steps, effectiveStepLimit(50, true));
-    try std.testing.expectEqual(@as(usize, 0), effectiveStepLimit(0, false));
-    try std.testing.expectEqual(@as(usize, 5), effectiveStepLimit(5, false));
-    try std.testing.expectEqual(@as(usize, 50), effectiveStepLimit(50, false));
-    try std.testing.expect(canSteerInStep(0, true, max_peer_turn_steps - 2));
-    try std.testing.expect(!canSteerInStep(0, true, max_peer_turn_steps - 1));
-    try std.testing.expect(!canSteerInStep(4, true, 3));
-    try std.testing.expect(canSteerInStep(0, false, max_peer_turn_steps - 1));
+    try std.testing.expectEqual(max_peer_turn_steps, effectiveStepLimit(0, true, null));
+    try std.testing.expectEqual(@as(usize, 5), effectiveStepLimit(5, true, null));
+    try std.testing.expectEqual(max_peer_turn_steps, effectiveStepLimit(max_peer_turn_steps, true, 0));
+    try std.testing.expectEqual(max_peer_turn_steps, effectiveStepLimit(50, true, 0));
+    try std.testing.expectEqual(@as(usize, 0), effectiveStepLimit(0, false, null));
+    try std.testing.expectEqual(@as(usize, 5), effectiveStepLimit(5, false, 20));
+    try std.testing.expectEqual(@as(usize, 50), effectiveStepLimit(50, false, null));
+    try std.testing.expect(canSteerInStep(0, true, 0, max_peer_turn_steps - 2));
+    try std.testing.expect(!canSteerInStep(0, true, 0, max_peer_turn_steps - 1));
+    try std.testing.expect(!canSteerInStep(4, true, 0, 3));
+    try std.testing.expect(canSteerInStep(0, false, null, max_peer_turn_steps - 1));
+
+    // Mid-turn taint grants max_peer_turn_steps starting from the step where taint began.
+    const mid_limit = effectiveStepLimit(0, true, 20);
+    try std.testing.expectEqual(@as(usize, 20) + max_peer_turn_steps, mid_limit);
+    try std.testing.expect(agent_steps.allowsStep(mid_limit, 20));
+    try std.testing.expect(agent_steps.allowsStep(mid_limit, 35));
+    try std.testing.expect(!agent_steps.allowsStep(mid_limit, 36));
+    try std.testing.expectEqual(@as(usize, 30), effectiveStepLimit(30, true, 20));
+    try std.testing.expectEqual(@as(usize, 36), effectiveStepLimit(50, true, 20));
+    try std.testing.expect(canSteerInStep(0, true, 20, 34));
+    try std.testing.expect(!canSteerInStep(0, true, 20, 35));
 }
 
 test "processAgentPrompt caps peer-tainted child and parent turns at max_peer_turn_steps" {
@@ -23944,10 +23986,21 @@ test "buildReviewTurnContext sets peer taint, opener, and omission across root a
         job.permission_mode = .yolo;
         const yolo_ctx = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
         try std.testing.expectEqualStrings("", yolo_ctx.peer_forwarded_root_context);
+
+        job.permission_mode = .auto;
+        const user_steer = [_]ChatMessage{.{ .role = .user, .author = .user, .content = "stop and run tests" }};
+        const with_user_steer = buildReviewTurnContext(&config, job.model, "", &user_steer, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("", with_user_steer.peer_forwarded_root_context);
+
+        var multi_buf = "current_request: deploy landing page\nfirst_root_user_request: older request\nrecent_root_user_request: prior request\n".*;
+        job.peer_user_intent = &multi_buf;
+        const trimmed = buildReviewTurnContext(&config, job.model, "", &.{}, &pending, active_api_key, &job, "c1", true, .none, &user_hooks, &review_wait_line, &refresher, false);
+        try std.testing.expectEqualStrings("current_request: deploy landing page\n", trimmed.peer_forwarded_root_context);
     }
 }
 
 test "peer_mail_persisted fires after write and sync and on ephemeral no-save turns" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
     const support = @import("tests/support.zig");
     const alloc = std.testing.allocator;
     const Host = struct {
@@ -24141,7 +24194,7 @@ test "carryPeerMentions probes live state at context entry, deduplicates checkpo
     try std.testing.expectEqual(@as(usize, 1), suffix.items.len);
     try std.testing.expect(suffix.items[0].role == .system and suffix.items[0].context_note);
     try std.testing.expectEqualStrings(
-        "<agent_mentions>\n[{\"session_id\":\"sess-live-1\",\"state\":\"working\"}]\n</agent_mentions>",
+        "<agent_mentions>\n[{\"session_id\":\"sess-live-1\",\"handle\":\"calm-fox\",\"state\":\"working\"}]\n</agent_mentions>",
         suffix.items[0].content.?,
     );
 
@@ -24156,7 +24209,7 @@ test "carryPeerMentions probes live state at context entry, deduplicates checkpo
     try carryPeerMentions(&test_deps, arena, &fresh, &refs);
     try std.testing.expectEqual(@as(usize, 2), probe.calls);
     try std.testing.expectEqualStrings(
-        "<agent_mentions>\n[{\"session_id\":\"sess-live-1\",\"state\":\"exited\"}]\n</agent_mentions>",
+        "<agent_mentions>\n[{\"session_id\":\"sess-live-1\",\"handle\":\"calm-fox\",\"state\":\"exited\"}]\n</agent_mentions>",
         fresh.items[0].content.?,
     );
 }

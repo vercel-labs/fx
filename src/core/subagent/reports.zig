@@ -594,9 +594,11 @@ fn unreadableFrameRow(alloc: Allocator, text: []const u8, is_report: bool, is_mo
 }
 
 /// The row of a turn a peer session's message opened. Owned.
-/// Keeps the inline status body-free (`from <name>`) with raw `body` preserved
-/// in `text` for the Ctrl+O detail view (which escapes control bytes there),
-/// avoiding double-encoding and inline `" · "` ambiguity in sender names.
+/// Valid named peer frames render a 1-line terminal-safe preview
+/// (`from <name>: <preview>`, or `from <name>` when the preview is empty),
+/// while malformed or unnamed frames remain body-free (`from another session`).
+/// Raw `body` is preserved in `text` for the Ctrl+O detail view (which escapes
+/// control bytes there).
 fn peerRow(alloc: Allocator, text: []const u8) error{OutOfMemory}!Row {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
@@ -1062,7 +1064,8 @@ fn fuzzPeerRow(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(!std.mem.eql(u8, shown.status, "from @"));
         try fuzz_seed.expectEqualEscaped(body, shown.text);
 
-        // Status is strictly body-free: swapping `body` for "" yields the exact same status.
+        // Valid named frames append only `subagentPreview(body)` when non-empty;
+        // unnamed fallback frames remain body-free (`from another session`).
         const empty_frame = try agent_frame.peerMessage(alloc, .{
             .name = name,
             .peer_id = peer_id,
@@ -1085,7 +1088,9 @@ fn fuzzPeerRow(_: void, smith: *std.testing.Smith) !void {
             try fuzz_seed.expectEqualEscaped(expected_status, shown.status);
         }
 
-        // A valid peer frame passed under `.child` stays `.peer` and body-free.
+        // A valid peer frame passed under `.child` stays `.peer` and uses the
+        // same `peerRow` helper (1-line terminal-safe preview when named,
+        // body-free when unnamed).
         const child_view = (try row(alloc, .{ .text = frame, .author = .child })).?;
         defer child_view.deinit(alloc);
         try std.testing.expectEqual(types.UpdateSource.peer, child_view.source);

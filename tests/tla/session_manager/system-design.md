@@ -3456,6 +3456,16 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
     message that joins a busy turn saves the frame as steering, which
     keeps no author, so live and replayed steering both take the peer
     from the frame (`agent_frame.isPeerFrame`).
+  - **Host-authored review intent (`#7749`):** while `agent_frame.peerMessage`
+    itself holds only what the agent wrote (and is all that is ever persisted
+    to `log.jsonl`), `SpoolMessage` may carry optional host-authored
+    `user_intent` (single canonical `current_request` line only, no prior
+    history) and `from_started_ms` strictly on clean user-opened `auto -> auto`
+    same-workspace `hop == 0` sends; the receiver holds `user_intent` solely in
+    memory for contextual `auto` review under a separate
+    `sending_session_current_request` label (never inside
+    `trusted_root_context`), never persists it, and drops it on local user
+    steering or mode change.
   - **Read back:** no reader takes either for the user's words: not the
     safety review's trusted requests, not the composer's recall, not
     `/fork`'s menu, and not an ACP client's replay. The screen shows each

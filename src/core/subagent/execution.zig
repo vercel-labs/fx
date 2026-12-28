@@ -70,7 +70,7 @@ fn liveSnapshot(
     alloc: Allocator,
 ) !authority_mod.Snapshot {
     return if (user_mode) |mode|
-        try resolver.resolveForUserWithTaint(alloc, child_id, mode, user_peer_tainted)
+        try resolver.resolveForUser(alloc, child_id, mode, user_peer_tainted)
     else
         try resolver.resolveWithTaint(alloc, child_id, user_peer_tainted);
 }

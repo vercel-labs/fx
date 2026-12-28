@@ -16,14 +16,14 @@
 //! (71 bytes total), so lexicographical sorting matches send order.
 //! Ack files are scoped by sender as `<sender_hex16>-<msg_id32>.json`
 //! (54 bytes total), preventing cross-sender idempotency collisions.
-//! Durability matches fx's repository-wide D3 `fsync` contract.
+//! Durability matches fx's repository-wide RULES D1 `fsync` contract.
 //!
 //! Wire schemas follow the canonical walkie-talkie contract verbatim:
-//! - `SpoolMessage` (13 fields, `<= 64 KiB` encoded JSON):
+//! - `SpoolMessage` (15 fields, `<= 64 KiB` encoded JSON):
 //!   `version`, `msg_id`, `source` (`"intercom"|"cli"`), `from_id`, `from_name`,
 //!   `from_mode` (`"ask"|"auto"|"full-access"`), `to_id`, `sent_ms`,
 //!   `hop` (`0..=16`), `reply_to?` (`1..=128 B`), `host` (`1..=255 B`), `body`,
-//!   `notify_when_idle?`.
+//!   `notify_when_idle?`, `user_intent?` (`<= 4 KiB`), `from_started_ms?` (`>= 0`).
 //! - `AckRecord` (7 fields, `<= 1 KiB` encoded JSON):
 //!   `version`, `msg_id`, `status` (`"delivered"|"denied"|"rejected"|"expired"`),
 //!   `reason?` (`1..=32 B [a-z0-9_]`), `seq?`, `at_ms`, `body_hash?` (`64 hex`).
@@ -2387,6 +2387,7 @@ test "spool strict codec, encodeMessageFixed cap, filename guards, skew clamp, a
 const spool_fuzz_buffer_bytes = max_message_bytes + 1;
 const ack_fuzz_buffer_bytes = max_ack_bytes + 1;
 const spool_filename_fuzz_buffer_bytes = contact.max_host_bytes + 1;
+const watches_fuzz_buffer_bytes = max_watches_bytes + 1;
 // `{"version":1,"msg_id":"<32>","status":"delivered","reason":"<32>","seq":<20>,"at_ms":<19>,"body_hash":"<64>"}`
 const max_encoded_ack_bytes = 256;
 
@@ -2631,6 +2632,54 @@ fn fuzzSpoolFilename(_: void, smith: *std.testing.Smith) anyerror!void {
     for ([_]usize{ max_reason_bytes, max_name_bytes, contact.max_host_bytes }) |cap| {
         try testing.expectEqual(strict_ok and len <= cap, validUtf8Text(bytes, cap, false));
         try testing.expectEqual(ws_ok and len <= cap, validUtf8Text(bytes, cap, true));
+    }
+}
+
+fn fuzzWatches(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [watches_fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const bytes = buffer[0..len];
+    const session_id = "self-session";
+    const now_ms: i64 = 1_000_000;
+
+    var out: [core.max_idle_watches]core.IdleWatch = undefined;
+    const count = parseWatchesJson(bytes, session_id, &out, now_ms);
+    try testing.expect(count <= core.max_idle_watches);
+    if (len == 0 or len > max_watches_bytes or !std.unicode.utf8ValidateSlice(bytes)) {
+        try testing.expectEqual(@as(usize, 0), count);
+        return;
+    }
+
+    var wire_buf: [core.max_idle_watches]WireWatch = undefined;
+    for (out[0..count], 0..) |*watch, i| {
+        try testing.expect(watch.watcher_len >= 1 and watch.watcher_len <= contact.max_id_bytes);
+        const id = watch.watcherId();
+        try testing.expect(validSessionId(id));
+        try testing.expect(!std.mem.eql(u8, id, session_id));
+        try testing.expect(watch.armed_ms >= 0);
+        try testing.expect(watch.expires_ms > now_ms);
+        try testing.expect(watch.expires_ms <= watch.armed_ms +| core.idle_watch_ttl_ms);
+        try testing.expect(watch.expires_ms <= now_ms +| core.idle_watch_ttl_ms);
+        for (out[0..i]) |*prev| {
+            try testing.expect(!std.mem.eql(u8, prev.watcherId(), id));
+        }
+        wire_buf[i] = .{
+            .watcher_id = id,
+            .armed_ms = watch.armed_ms,
+            .expires_ms = watch.expires_ms,
+        };
+    }
+
+    var encoded_buf: [max_watches_bytes]u8 = undefined;
+    var w: Io.Writer = .fixed(&encoded_buf);
+    try std.json.Stringify.value(wire_buf[0..count], .{}, &w);
+    var reparsed: [core.max_idle_watches]core.IdleWatch = undefined;
+    const reparsed_count = parseWatchesJson(w.buffered(), session_id, &reparsed, now_ms);
+    try testing.expectEqual(count, reparsed_count);
+    for (out[0..count], reparsed[0..reparsed_count]) |*want, *got| {
+        try testing.expectEqualStrings(want.watcherId(), got.watcherId());
+        try testing.expectEqual(want.armed_ms, got.armed_ms);
+        try testing.expectEqual(want.expires_ms, got.expires_ms);
     }
 }
 
@@ -2894,6 +2943,53 @@ test "the intercom_spool, intercom_ack, and intercom_spool_filename fuzz targets
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_spool, spool_fuzz_buffer_bytes);
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_ack, ack_fuzz_buffer_bytes);
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_spool_filename, spool_filename_fuzz_buffer_bytes);
+}
+
+test "an Intercom watches.json record parses safely on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzWatches, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            // Empty, canonical active, and extra-field arrays.
+            "[]",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":999000,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":0,\"expires_ms\":1000001,\"extra\":{\"nested\":[1,true,null]}}]",
+            // Expired, exact now_ms boundary, TTL-capped, and negative armed_ms.
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":0,\"expires_ms\":1000000}]",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":0,\"expires_ms\":999999}]",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":999000,\"expires_ms\":9223372036854775807}]",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":-1,\"expires_ms\":2000000}]",
+            // Duplicate watcher deduplication (newer replaces older; older ignored).
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100,\"expires_ms\":2000000},{\"watcher_id\":\"peer-1\",\"armed_ms\":200,\"expires_ms\":3000000},{\"watcher_id\":\"peer-1\",\"armed_ms\":50,\"expires_ms\":4000000}]",
+            // Self-watch, reserved "cli", invalid IDs, and max_id_bytes boundary.
+            "[{\"watcher_id\":\"self-session\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"cli\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"../bad\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\".hidden\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"" ++ fuzzRepeat("w", contact.max_id_bytes) ++ "\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"" ++ fuzzRepeat("w", contact.max_id_bytes + 1) ++ "\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            // Duplicate keys, escaped keys, wrong types, non-integer numbers, and missing fields.
+            "[{\"watcher_id\":\"peer-1\",\"watcher_id\":\"peer-2\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            "[{\"w\\u0061tcher_id\":\"peer-1\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100.5,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":\"100\",\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":9223372036854775808,\"expires_ms\":2000000}]",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100}]",
+            "[1,\"x\",null,true,{},{\"watcher_id\":\"peer-2\",\"armed_ms\":100,\"expires_ms\":2000000}]",
+            // Malformed, non-array, truncated, trailing bytes, non-UTF-8, and deep nesting.
+            "",
+            "{}",
+            "null",
+            "[",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100,\"expires_ms\":2000000}",
+            "[]x",
+            "\xff\xfe[]",
+            fuzzRepeat("[", 130) ++ fuzzRepeat("]", 130),
+        }) ++ @import("fuzz_corpus").intercom_watches.*),
+    });
+}
+
+test "the intercom_watches fuzz target's saved inputs fit its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_watches, watches_fuzz_buffer_bytes);
 }
 
 const spool_state_max_ops: u8 = 32;

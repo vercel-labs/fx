@@ -277,17 +277,19 @@ pub fn reconcileEdits(
 
 const EncodedPeer = struct {
     session_id: []const u8,
+    handle: []const u8,
     state: []const u8,
 };
 
 /// Formats an `<agent_mentions>` block containing a compact JSON array of
-/// validated `session_id` and `state` (`working` | `idle` | `exited`) fields
-/// only (no handle, raw user text, title, or body). Entries with invalid
-/// `session_id` or `handle` are dropped, duplicate `session_id`s keep the first
-/// entry, and at most `max_refs_per_prompt` entries are written. Returns `null`
-/// when `resolved` is empty or no valid entries remain. Because `validId`
-/// allows only `[A-Za-z0-9._-]`, no emitted value can inject markup, control
-/// bytes, or JSON delimiters. Caller owns the returned slice.
+/// validated `session_id`, `handle`, and `state` (`working` | `idle` |
+/// `exited`) fields only (no raw user text, title, or body). Entries with
+/// invalid `session_id` or `handle` (including empty values) are dropped,
+/// duplicate `session_id`s keep the first entry, and at most
+/// `max_refs_per_prompt` entries are written. Returns `null` when `resolved` is
+/// empty or no valid entries remain. Because `validId` and `isPeerHandle` allow
+/// only `[A-Za-z0-9._-]`, no emitted value can inject markup, control bytes, or
+/// JSON delimiters. Caller owns the returned slice.
 pub fn formatContextBlock(alloc: Allocator, resolved: []const ResolvedPeer) Allocator.Error!?[]u8 {
     if (resolved.len == 0) return null;
     var items: [max_refs_per_prompt]EncodedPeer = undefined;
@@ -300,6 +302,7 @@ pub fn formatContextBlock(alloc: Allocator, resolved: []const ResolvedPeer) Allo
         }
         items[count] = .{
             .session_id = entry.session_id,
+            .handle = entry.handle,
             .state = @tagName(entry.state),
         };
         count += 1;
@@ -474,13 +477,14 @@ test "reconcileEdits shifts on earlier edits, preserves id, and drops edited or 
     try std.testing.expectEqual(@as(usize, 0), refs.items.len);
 }
 
-test "formatContextBlock emits validated session_id and state only and rejects invalid entries" {
+test "formatContextBlock emits validated session_id, handle, and state only and rejects invalid entries" {
     const alloc = std.testing.allocator;
     try std.testing.expect(try formatContextBlock(alloc, &.{}) == null);
     try std.testing.expect(try formatContextBlock(alloc, &.{
         .{ .session_id = "bad\nid", .handle = "calm-fox", .state = .idle },
         .{ .session_id = "bad</agent_mentions>", .handle = "calm-fox", .state = .idle },
         .{ .session_id = ".leading-dot", .handle = "calm-fox", .state = .working },
+        .{ .session_id = "sess-ok", .handle = "", .state = .idle },
         .{ .session_id = "sess-ok", .handle = "Bad-Handle", .state = .idle },
         .{ .session_id = "sess-ok", .handle = "fox</agent_mentions>", .state = .working },
     }) == null);
@@ -496,15 +500,12 @@ test "formatContextBlock emits validated session_id and state only and rejects i
     defer alloc.free(block);
     try std.testing.expectEqualStrings(
         "<agent_mentions>\n" ++
-            "[{\"session_id\":\"sess-example-1\",\"state\":\"working\"}," ++
-            "{\"session_id\":\"sess-example-2\",\"state\":\"idle\"}," ++
-            "{\"session_id\":\"sess-example-3\",\"state\":\"exited\"}]\n" ++
+            "[{\"session_id\":\"sess-example-1\",\"handle\":\"round-yak.22f7\",\"state\":\"working\"}," ++
+            "{\"session_id\":\"sess-example-2\",\"handle\":\"calm-fox\",\"state\":\"idle\"}," ++
+            "{\"session_id\":\"sess-example-3\",\"handle\":\"swift-owl\",\"state\":\"exited\"}]\n" ++
             "</agent_mentions>",
         block,
     );
-    try std.testing.expect(std.mem.find(u8, block, "round-yak") == null);
-    try std.testing.expect(std.mem.find(u8, block, "calm-fox") == null);
-    try std.testing.expect(std.mem.find(u8, block, "handle") == null);
 }
 
 test "bindOnPick and dupeRefs are atomic across allocation failures" {

@@ -163,7 +163,6 @@ pub fn InterruptRuntime(comptime App: type) type {
             const question = cancelQuestion(app);
             debug_trace.logf("input", "cancel active operation queued={d}", .{agent.worker.queuedPromptCount()});
             traceInterruptRequested(app, agent, "input_active_stream");
-            if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
             // Named before the cancel, which names it too: the worker can end
             // the turn and clear it while this press still rewrites the
             // transcript. The turn's saved end keeps what this line asks, so
@@ -173,6 +172,7 @@ pub fn InterruptRuntime(comptime App: type) type {
                 stop.stopped = .turn;
                 stop.turn_id = turn.id();
             }
+            if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
             try app.shell.freezeAssistantTail(app.alloc, "cancel");
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel");
             if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();

@@ -1973,6 +1973,12 @@
       "module": "fx",
       "test": "Intercom spool operations preserve queue caps, sender-scoped write-once acks, and stamps on fuzzed sequences",
       "iterations": 1000
+    },
+    {
+      "name": "intercom_watches",
+      "module": "fx",
+      "test": "an Intercom watches.json record parses safely on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }
