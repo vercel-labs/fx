@@ -56,10 +56,11 @@ pub fn answersRetainedBytes(answers: []const types.QuestionAnswer) usize {
 
 /// Styles for Markdown shown outside the assistant's text, in the active theme.
 pub fn markdownStyles() transcript_blocks.Styles {
+    const styles = ui_render.currentStyles();
     return .{
         .reset_style = ui_render.reset_style,
-        .dim_style = ui_render.dim_style,
-        .code_highlight_theme = if (ui_render.is_light) .light else .dark,
+        .dim_style = styles.dim_style,
+        .code_highlight_theme = if (styles.is_light) .light else .dark,
     };
 }
 
@@ -128,7 +129,7 @@ fn writeQuestionAnswer(
     if (!try writeMarkdownQuestion(alloc, writer, question_prefix, indent, question, cols, checkpoint)) {
         try writeField(writer, question_prefix, indent, question, cols, null, checkpoint);
     }
-    try writeField(writer, indent, indent, answer, cols, ui_render.statusline_style, checkpoint);
+    try writeField(writer, indent, indent, answer, cols, ui_render.currentStyles().statusline_style, checkpoint);
 }
 
 /// Writes the question as Markdown, as the prompt showed it, with its rows

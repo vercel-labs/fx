@@ -1134,8 +1134,9 @@ fn accentTrailingDiffStats(
     text: []const u8,
     ambient_style: []const u8,
 ) ![]u8 {
-    const added_style = ui_render.diff_added_marker_style;
-    const removed_style = ui_render.diff_removed_marker_style;
+    const markers = ui_render.currentStyles();
+    const added_style = markers.diff_added_marker_style;
+    const removed_style = markers.diff_removed_marker_style;
     if (added_style.len == 0 and removed_style.len == 0) return try alloc.dupe(u8, text);
     const reset = "\x1b[0m";
 
@@ -2608,8 +2609,9 @@ fn pluralWord(count: usize, singular: []const u8, plural_form: []const u8) []con
 /// Writes " +N -M" with the same accents the rows' diff counts use, then
 /// returns to the header's own style.
 fn writeDiffTotals(writer: *std.Io.Writer, diff: DiffTotals, style: SummaryStyle) !void {
-    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, ui_render.diff_added_marker_style, style);
-    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, ui_render.diff_removed_marker_style, style);
+    const markers = ui_render.currentStyles();
+    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, markers.diff_added_marker_style, style);
+    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, markers.diff_removed_marker_style, style);
 }
 
 /// " +2", or with an accent, " <accent>+2<reset><text style>".

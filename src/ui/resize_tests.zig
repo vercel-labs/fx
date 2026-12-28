@@ -2431,10 +2431,11 @@ test "streamed inline code color survives shrink and grow" {
         .{ .light = false, .fg = 255 },
         .{ .light = true, .fg = 235 },
     };
-    defer assistant_presentation.applyTheme(shared_theme.builtin(false));
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
 
     for (cases) |case| {
-        assistant_presentation.applyTheme(shared_theme.builtin(case.light));
+        shared_theme.activate(shared_theme.builtin(case.light));
 
         var h = try Harness.init(std.testing.allocator, 40, 40, 4);
         defer h.deinit();

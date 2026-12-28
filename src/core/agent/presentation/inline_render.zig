@@ -1092,9 +1092,10 @@ fn emitTokens(
                 try restoreAfterSpan(alloc, out, code_close_ends, &drawn, depth, options);
             },
             .link_label => |around| {
-                try out.appendSlice(alloc, ansi.inline_code_open);
+                const code = ansi.inlineCodeMark();
+                try out.appendSlice(alloc, code.open);
                 try out.appendSlice(alloc, content);
-                try out.appendSlice(alloc, ansi.inline_code_close);
+                try out.appendSlice(alloc, code.close);
                 try restoreInLinkLabel(alloc, out, &drawn, depth_start, base, around);
             },
             .image_description => try out.appendSlice(alloc, content),
@@ -1369,7 +1370,8 @@ fn endsAttributeOf(closes: []const u8, open: []const u8) bool {
 
 /// A code span at the top level, linked when it holds only a URL.
 fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, link_id: *u32) !void {
-    try out.appendSlice(alloc, ansi.inline_code_open);
+    const code = ansi.inlineCodeMark();
+    try out.appendSlice(alloc, code.open);
     if (codeSpanUrlEnd(content)) |url_end| {
         const id = link_id.*;
         link_id.* +%= 1;
@@ -1384,7 +1386,7 @@ fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, 
     } else {
         try out.appendSlice(alloc, content);
     }
-    try out.appendSlice(alloc, ansi.inline_code_close);
+    try out.appendSlice(alloc, code.close);
 }
 
 /// A link inside a link label or an image description, as the text it shows.
@@ -2117,7 +2119,7 @@ test "open end runs an unpartnered backtick run to the end of the text" {
     const alloc = std.testing.allocator;
     const out = try renderMode(alloc, "a `b *c", true);
     defer alloc.free(out);
-    try std.testing.expect(std.mem.find(u8, out, ansi.inline_code_open) != null);
+    try std.testing.expect(std.mem.find(u8, out, ansi.inlineCodeMark().open) != null);
     try std.testing.expect(std.mem.find(u8, out, "b *c") != null);
 }
 
@@ -2423,10 +2425,11 @@ test "a code span in a link label shows as code, and the link color comes back a
     const shown = try shownTextForTest(alloc, out);
     defer alloc.free(shown);
     try std.testing.expectEqualStrings("PR #536 merged", shown);
+    const code_mark = ansi.inlineCodeMark();
     const code = try std.mem.concat(alloc, u8, &.{
-        ansi.inline_code_open,
+        code_mark.open,
         "PR #536",
-        ansi.inline_code_close,
+        code_mark.close,
         shared_theme.closingFor(link_style),
         ansi.underline_close,
         ansi.underline_open,
@@ -2497,7 +2500,7 @@ test "an image shows its description as plain text" {
     defer alloc.free(shown);
     try std.testing.expectEqualStrings("▧ alt c", shown);
     try std.testing.expect(std.mem.find(u8, out, ansi.bold_open) == null);
-    try std.testing.expect(std.mem.find(u8, out, ansi.inline_code_open) == null);
+    try std.testing.expect(std.mem.find(u8, out, ansi.inlineCodeMark().open) == null);
 }
 
 test "a bare URL keeps its underscores and stars as text" {
@@ -2614,7 +2617,8 @@ test "a table cell breaks its line at each form of <br> and keeps the rest liter
     }
     const code = try renderCellMode(alloc, "`a<br>b`", false);
     defer alloc.free(code);
-    const want_code = try std.mem.concat(alloc, u8, &.{ ansi.inline_code_open, "a<br>b", ansi.inline_code_close });
+    const code_mark = ansi.inlineCodeMark();
+    const want_code = try std.mem.concat(alloc, u8, &.{ code_mark.open, "a<br>b", code_mark.close });
     defer alloc.free(want_code);
     try std.testing.expectEqualStrings(want_code, code);
     // A link label renders with table_cell off, so its <br> stays text and the link stays on one line.

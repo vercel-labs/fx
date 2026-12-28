@@ -621,17 +621,49 @@ test "agentStyle keeps a name on one set color and leaves agents plain without a
     try std.testing.expectEqualStrings("", agentStyle(theme, ""));
 }
 
+/// Versioned semantic trace contract (`v=1`) for synchronized theme/style state.
+/// Emits strictly outside locks; reads deduplicate monotonically per generation.
+pub const SyncTrace = struct {
+    gen: std.atomic.Value(u32) = .init(1),
+    last_read: std.atomic.Value(u32) = .init(0),
+
+    pub fn writeUnsync(self: *SyncTrace, event: []const u8, light: bool) void {
+        const g = self.gen.fetchAdd(1, .monotonic) +% 1;
+        if (debug_trace.isScopeEnabled("theme")) emit(event, g, "none", light);
+    }
+
+    pub fn readUnsync(self: *SyncTrace, event: []const u8, light: bool) void {
+        if (!debug_trace.isScopeEnabled("theme")) return;
+        const g = self.gen.load(.monotonic);
+        if (self.last_read.fetchMax(g, .monotonic) >= g) return;
+        emit(event, g, "none", light);
+    }
+
+    noinline fn emit(event: []const u8, g: u32, sync: []const u8, light: bool) void {
+        debug_trace.logf("theme", "event={s} v=1 gen={d} sync={s} light={s}", .{
+            event,
+            g,
+            sync,
+            if (light) "true" else "false",
+        });
+    }
+};
+
 /// The theme currently applied to the process. Core producers that cannot
 /// import ui state read their colors through `current()`; `activate` is called
 /// by the ui layer whenever a theme is applied.
 var active_theme: Theme = fx_dark;
+var theme_trace: SyncTrace = .{};
 
-pub fn current() Theme {
-    return active_theme;
+pub noinline fn current() Theme {
+    const theme = active_theme;
+    theme_trace.readUnsync("theme.snapshot.read", theme.light);
+    return theme;
 }
 
-pub fn activate(theme: Theme) void {
+pub noinline fn activate(theme: Theme) void {
     active_theme = theme;
+    theme_trace.writeUnsync("theme.activate", theme.light);
 }
 
 /// The terminal's own light or dark mode, as the ui last detected it at

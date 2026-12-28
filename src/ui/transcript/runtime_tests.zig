@@ -15269,11 +15269,7 @@ test "retint rewrites inline code and links inside table cells" {
     // The table renders its cells in the theme active when it finishes.
     const previous = shared_theme.current();
     shared_theme.activate(custom_dark);
-    assistant_presentation.applyTheme(custom_dark);
-    defer {
-        shared_theme.activate(previous);
-        assistant_presentation.applyTheme(previous);
-    }
+    defer shared_theme.activate(previous);
     var table = try assistant_presentation.parseTablePayload(
         alloc,
         "| Command | Docs |\n" ++

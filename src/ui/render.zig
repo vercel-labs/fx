@@ -21,6 +21,8 @@ const user_message_card = @import("assistant/user_message_card.zig");
 
 pub const welcome_message_reserved_rows: u16 = 2;
 
+// Direct reads of these style globals are main-thread-only; off-UI callers
+// must read them via `currentStyles()`.
 pub var is_light: bool = false;
 pub var divider_style: []const u8 = shared_theme.fx_dark.divider_style;
 pub var hint_style: []const u8 = shared_theme.fx_dark.hint_style;
@@ -36,7 +38,7 @@ pub var red_style: []const u8 = shared_theme.fx_dark.red_style;
 /// A failed tool call's ✗ and the words that say it failed: the red of a
 /// named theme that sets its own, and dim under fx's themes, where a failure
 /// the model works past stays quiet.
-pub var failure_style: []const u8 = shared_theme.fx_dark.dim_style;
+var failure_style: []const u8 = shared_theme.fx_dark.dim_style;
 pub var diff_added_style: []const u8 = shared_theme.fx_dark.diff_added_style;
 pub var diff_removed_style: []const u8 = shared_theme.fx_dark.diff_removed_style;
 pub var diff_added_marker_style: []const u8 = "";
@@ -48,6 +50,30 @@ pub var permission_auto_style: []const u8 = shared_theme.fx_dark.permission_auto
 pub var accent_style: []const u8 = shared_theme.fx_dark.accent_style;
 pub var diff_added_word_style: []const u8 = shared_theme.fx_dark.diff_added_word_style;
 pub var diff_removed_word_style: []const u8 = shared_theme.fx_dark.diff_removed_word_style;
+
+pub const ActiveStyles = struct {
+    is_light: bool,
+    statusline_style: []const u8,
+    dim_style: []const u8,
+    failure_style: []const u8,
+    diff_added_style: []const u8,
+    diff_removed_style: []const u8,
+    diff_added_marker_style: []const u8,
+    diff_removed_marker_style: []const u8,
+    diff_added_word_style: []const u8,
+    diff_removed_word_style: []const u8,
+};
+
+var styles_trace: shared_theme.SyncTrace = .{};
+
+pub noinline fn currentStyles() ActiveStyles {
+    var out: ActiveStyles = undefined;
+    inline for (@typeInfo(ActiveStyles).@"struct".field_names) |name| {
+        @field(out, name) = @field(@This(), name);
+    }
+    styles_trace.readUnsync("theme.styles.read", out.is_light);
+    return out;
+}
 var active_terminal_background: ?TerminalRgb = null;
 
 var truecolor_enabled: bool = true;
@@ -116,9 +142,14 @@ pub fn initTheme(light: bool, terminal_bg: ?TerminalRgb) void {
 
 pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     shared_theme.activate(theme);
-    is_light = theme.light;
     active_terminal_background = terminal_bg;
-    assistant_presentation.applyTheme(theme);
+    const next_failure = failureStyle(theme, shared_theme.sourceName() != null);
+    // Terminal-following defaults keep diff markers monochrome. An explicit
+    // light/dark pin or named theme enables its green/red marker colors.
+    const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null;
+    const next_added_marker = if (!theme_selected) "" else if (truecolor_enabled) theme.diff_added_marker_truecolor else theme.diff_added_marker_fallback;
+    const next_removed_marker = if (!theme_selected) "" else if (truecolor_enabled) theme.diff_removed_marker_truecolor else theme.diff_removed_marker_fallback;
+    is_light = theme.light;
     divider_style = theme.divider_style;
     hint_style = theme.hint_style;
     statusline_style = theme.statusline_style;
@@ -130,29 +161,18 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     warning_style = theme.warning_style;
     green_style = theme.green_style;
     red_style = theme.red_style;
-    failure_style = failureStyle(theme, shared_theme.sourceName() != null);
+    failure_style = next_failure;
     diff_added_style = theme.diff_added_style;
     diff_removed_style = theme.diff_removed_style;
+    diff_added_marker_style = next_added_marker;
+    diff_removed_marker_style = next_removed_marker;
     approval_button_inactive_style = theme.approval_button_inactive_style;
     selected_completion_style = theme.selected_completion_style;
     permission_auto_style = theme.permission_auto_style;
     accent_style = theme.accent_style;
     diff_added_word_style = theme.diff_added_word_style;
     diff_removed_word_style = theme.diff_removed_word_style;
-
-    // Terminal-following defaults keep diff markers monochrome. An explicit
-    // light/dark pin or named theme enables its green/red marker colors.
-    const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null;
-    if (!theme_selected) {
-        diff_added_marker_style = "";
-        diff_removed_marker_style = "";
-    } else if (truecolor_enabled) {
-        diff_added_marker_style = theme.diff_added_marker_truecolor;
-        diff_removed_marker_style = theme.diff_removed_marker_truecolor;
-    } else {
-        diff_added_marker_style = theme.diff_added_marker_fallback;
-        diff_removed_marker_style = theme.diff_removed_marker_fallback;
-    }
+    styles_trace.writeUnsync("theme.styles.publish", theme.light);
 
     const shown_background = shownBackground(theme);
     shared_theme.noteShownBackground(if (shown_background != null) theme.light else null);
@@ -868,8 +888,14 @@ test "themeNeedsUpdate compares the active terminal background" {
 
 test "initTheme selects the light inline code foreground" {
     const alloc = std.testing.allocator;
-    assistant_presentation.applyTheme(shared_theme.builtin(false));
-    defer initTheme(false, null);
+    const saved_theme = shared_theme.current();
+    const saved_source = shared_theme.currentSource();
+    const saved_bg = activeTerminalBackground();
+    defer {
+        shared_theme.restoreSource(saved_source);
+        applyTheme(saved_theme, saved_bg);
+    }
+    shared_theme.activate(shared_theme.builtin(false));
 
     initTheme(true, null);
 

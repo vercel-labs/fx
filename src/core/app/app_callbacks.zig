@@ -78,6 +78,7 @@ fn preparedDiffPayloadWithFullAllocator(
     full_alloc: Allocator,
     handoff: file_mutation.CommittedFileHandoff,
 ) !diff_mod.DiffEntryPayload {
+    const styles = ui_render.currentStyles();
     return diff_mod.formatFileChangePayload(
         alloc,
         full_alloc,
@@ -88,13 +89,13 @@ fn preparedDiffPayloadWithFullAllocator(
             .lifecycle_id = snapshot.lifecycle_id,
         } else null,
         .{
-            .added_fg = ui_render.diff_added_style,
-            .removed_fg = ui_render.diff_removed_style,
-            .context_fg = ui_render.dim_style,
-            .added_marker_fg = ui_render.diff_added_marker_style,
-            .removed_marker_fg = ui_render.diff_removed_marker_style,
-            .added_word = ui_render.diff_added_word_style,
-            .removed_word = ui_render.diff_removed_word_style,
+            .added_fg = styles.diff_added_style,
+            .removed_fg = styles.diff_removed_style,
+            .context_fg = styles.dim_style,
+            .added_marker_fg = styles.diff_added_marker_style,
+            .removed_marker_fg = styles.diff_removed_marker_style,
+            .added_word = styles.diff_added_word_style,
+            .removed_word = styles.diff_removed_word_style,
             .reset = ui_render.reset_style,
         },
     );
@@ -610,9 +611,12 @@ pub fn Bindings(comptime App: type) type {
                 .note_steering_replaced_request = agentNoteSteeringReplacedRequest,
                 .report_usage = agentReportUsage,
                 .report_inner_tool_usage = agentReportInnerToolUsage,
-                .diff_marker_styles = .{
-                    .added = ui_render.diff_added_marker_style,
-                    .removed = ui_render.diff_removed_marker_style,
+                .diff_marker_styles = blk: {
+                    const styles = ui_render.currentStyles();
+                    break :blk .{
+                        .added = styles.diff_added_marker_style,
+                        .removed = styles.diff_removed_marker_style,
+                    };
                 },
             };
             if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
