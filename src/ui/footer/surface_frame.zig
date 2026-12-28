@@ -827,10 +827,8 @@ pub const SurfaceFooterMeasurement = struct {
         const picker_block_rows: u16 = footer_layout.pickerBlockRows(self.input_visible, self.picker_rows);
         const input_rows: u16 = if (self.transcript_viewer_active)
             footer_layout.transcript_viewer_rows
-        else if (self.input_visible)
-            self.footerReservedBaseRows() +| 1 +| self.input_extra
         else
-            3;
+            footer_layout.totalReservedRows(self.input_visible, self.composer_top_chrome_rows, if (self.input_visible) self.input_extra else 0);
         const natural_rows = input_rows +| banner_rows +| picker_block_rows;
         return .{
             .natural_rows = natural_rows,
@@ -3233,4 +3231,53 @@ test "surface footer measurement matches footer layout when an active inline pic
     });
     try plan.validate();
     try std.testing.expectEqual(neutral.natural_rows, footer_rows.total_rows);
+}
+
+test "queued steering banner stays painted above bottom-anchored modal footers" {
+    const alloc = std.testing.allocator;
+    const single = [_][]const u8{"QUEUED_MSG"};
+    const many = [_][]const u8{ "a1\na2", "b1\nb2", "c1\nc2", "QUEUED_MSG\nd2" };
+    const Case = struct { rows: u16, cols: u16, body: u16, msgs: []const []const u8, file: bool, banner: u16, overflow: bool };
+    for ([_]Case{
+        .{ .rows = 20, .cols = 80, .body = 30, .msgs = &single, .file = false, .banner = 2, .overflow = false },
+        .{ .rows = 79, .cols = 155, .body = 100, .msgs = &many, .file = false, .banner = 8, .overflow = false },
+        .{ .rows = 4, .cols = 80, .body = 10, .msgs = &single, .file = false, .banner = 1, .overflow = true },
+        .{ .rows = 20, .cols = 80, .body = 2, .msgs = &single, .file = false, .banner = 2, .overflow = false },
+        .{ .rows = 8, .cols = 80, .body = 30, .msgs = &single, .file = false, .banner = 2, .overflow = true },
+        .{ .rows = 5, .cols = 40, .body = 30, .msgs = &single, .file = false, .banner = 2, .overflow = true },
+        .{ .rows = 40, .cols = 120, .body = 50, .msgs = &single, .file = true, .banner = 2, .overflow = false },
+    }) |c| {
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        if (c.file) try std.testing.expect(try approval.syncRequest(alloc, .{ .label = "ignored", .file = surfaceTestApprovalFileRequest(surfaceTestApprovalProfilePreview()) }));
+        var ctx = surfaceTestContext(&input);
+        ctx.statusline_menu.active = !c.file;
+        ctx.steering_messages = c.msgs;
+        ctx.steering_waits_for_boundary = true;
+        var shell = surfaceTestShell(c.rows, c.cols);
+        defer shell.deinit(alloc);
+        var measured = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
+        defer measured.deinit(alloc);
+        const solved = render_engine.frame_layout.solve(.{ .terminal = shell.layout, .owned_top = 1, .footer = measured.frameLayoutMeasurement(), .transcript = .{ .natural_visual_rows = c.body } });
+        const plan = solved.toPaintPlan(.{ .footer_rows = measured.frameLayoutRows(shell.layout.rows, solved.footer_area.top), .viewport = currentSurfaceFooterTranscriptState(&shell).selection, .cursor_target = .{ .row = solved.footer_area.bottom, .col = 1, .visible = false } });
+        try std.testing.expectEqual(c.banner, plan.footer.banner_rows);
+        try std.testing.expectEqual(c.overflow, plan.footer.hint > c.rows);
+        var force = false;
+        var frame = try prepareMeasuredSurfaceFooterFrameForPlan(alloc, &shell, &force, approval.projection(), ctx, &measured, plan, FrameInvalidationSet.empty());
+        defer frame.deinit(alloc);
+        var saw = false;
+        for (frame.composed.rows.items) |r| {
+            if (r.row >= plan.footer.banner and r.row < plan.footer.top_divider and std.mem.find(u8, r.text.items, "┋ QUEUED_MSG") != null) saw = true;
+        }
+        try std.testing.expect(saw);
+    }
+    var shell = surfaceTestShell(5, 40);
+    defer shell.deinit(alloc);
+    const one = SurfaceFooterMeasurement{ .input_visible = false, .composer_top_chrome_rows = 0, .banner_active = true, .banner_rows = 1, .footer_extra = 1, .top_gap_rows = 1 };
+    const solved = render_engine.frame_layout.solve(.{ .terminal = shell.layout, .owned_top = 1, .footer = one.frameLayoutMeasurement(), .transcript = .{ .natural_visual_rows = 10 } });
+    const plan = solved.toPaintPlan(.{ .footer_rows = one.frameLayoutRows(5, solved.footer_area.top), .viewport = currentSurfaceFooterTranscriptState(&shell).selection, .cursor_target = .{ .row = 5, .col = 1, .visible = false } });
+    try std.testing.expectEqual(@as(u16, 2), plan.footer.top);
+    try std.testing.expectEqual(@as(u16, 1), plan.footer.banner_rows);
 }
