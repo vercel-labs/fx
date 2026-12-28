@@ -1200,12 +1200,12 @@ pub const Catalog = struct {
     /// The answer for a search that names a server needing a login, or one
     /// that is down. A server outside `access` is not named.
     fn renderUnavailable(c: *Catalog, alloc: Allocator, request: tool_mcp_runtime.SearchRequest, access: Access) !?[]u8 {
-        const named = request.server orelse request.query.raw;
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         for (c.servers, c.lists) |s, l| {
-            if (!c.allowsServer(access, s.name) or !tool_search.queryContainsCompleteIdentity(named, s.name)) continue;
-            if (l.state == .needs_login or s.held == .missing_env) debug_trace.logf("mcp", "event=server_unavailable_matched targeted={s} exact={s}", .{ if (request.server != null) "yes" else "no", if (request.server) |req| (if (std.mem.eql(u8, s.name, req)) "yes" else "no") else "na" });
+            if (!c.allowsServer(access, s.name)) continue;
+            if (if (request.server) |server| !std.mem.eql(u8, s.name, server) else !tool_search.queryContainsCompleteIdentity(request.query.raw, s.name)) continue;
+            if (l.state == .needs_login or s.held == .missing_env) debug_trace.logf("mcp", "event=server_unavailable_matched targeted={s} exact={s}", .{ if (request.server != null) "yes" else "no", if (request.server != null) "yes" else "na" });
             if (l.state == .needs_login) {
                 const how = signIn(c.runtime.options.slash_commands, s.source);
                 const refused = try c.runtime.loginReason(alloc, s.name);
@@ -3619,4 +3619,47 @@ test "McpToolBinding rejects every single-bit flip and Catalog.callTool pins fix
         try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = flipped }));
     }
     try testing.expect((try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding })) != null);
+}
+
+test "targeted unavailable lookup matches only the requested server" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(a, try std.Io.Dir.path.join(a, &.{ try @import("../shared/io.zig").dirRealpathAlloc(a, tmp.dir, "."), "mcp.log" }), "mcp");
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{ .{ .name = "db", .transport = .http, .url = "https://example.invalid/mcp", .bearer_token_env = @constCast("FX_MCP_TEST_DB_SECRET") }, .{ .name = "db.docs", .transport = .http, .url = "https://example.invalid/mcp" }, .{ .name = "DB", .transport = .http, .url = "https://example.invalid/mcp" } };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    c.lists[1].state = .needs_login;
+    c.lists[2].state = .failed;
+    const q = try lexical_relevance.prepare("db.docs");
+    const docs = (try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = "db.docs" }, .unrestricted)).?;
+    const upper = (try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = "DB" }, .unrestricted)).?;
+    c.lists[1].state = .loaded;
+    const db = (try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = "db" }, .unrestricted)).?;
+    const free = (try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = null }, .unrestricted)).?;
+    try testing.expect(std.mem.find(u8, docs, "db.docs") != null and std.mem.find(u8, docs, "FX_MCP_TEST_DB_SECRET") == null and std.mem.find(u8, upper, "server_failed") != null and std.mem.find(u8, upper, "FX_MCP_TEST_DB_SECRET") == null);
+    try testing.expect((try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = "db.docs" }, .unrestricted)) == null and std.mem.find(u8, db, "FX_MCP_TEST_DB_SECRET") != null and std.mem.find(u8, free, "FX_MCP_TEST_DB_SECRET") != null);
+    const log = try tmp.dir.readFileAlloc(testing.io, "mcp.log", a, .limited(64 * 1024));
+    var seen: u8 = 0;
+    var ls = std.mem.splitScalar(u8, log, '\n');
+    while (ls.next()) |line| {
+        var m: u8 = 0;
+        var it = std.mem.splitScalar(u8, line, ' ');
+        while (it.next()) |t| for ([_][]const u8{ "event=server_unavailable_matched", "targeted=yes", "targeted=no", "exact=yes", "exact=no", "exact=na" }, 0..) |w, i| if (std.mem.eql(u8, t, w)) {
+            m |= @as(u8, 1) << @intCast(i);
+        };
+        if (m & 1 != 0) seen |= (@as(u8, @intFromBool(m & 10 == 10))) | (@as(u8, @intFromBool(m & 18 == 18)) << 1) | (@as(u8, @intFromBool(m & 36 == 36)) << 2);
+    }
+    try testing.expectEqual(@as(u8, 5), seen);
 }
