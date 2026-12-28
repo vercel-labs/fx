@@ -16,6 +16,7 @@
   "tui-command-permissions.test.ts",
   "tui-full-transcript-brutal.test.ts",
   "tui-host-instances.test.ts",
+  "tui-intercom.test.ts",
   "tui-interrupt-recovery.test.ts",
   "tui-performance.test.ts",
   "tui-resume-brutal.test.ts",

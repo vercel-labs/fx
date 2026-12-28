@@ -1921,6 +1921,84 @@
       "iterations": 200000
     },
     {
+      "name": "agent_frame_peer",
+      "module": "fx",
+      "test": "peer frames agree between isPeerFrame and isPeerFrameNoAlloc, round-trip through peerMessage, and stay framed on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "subagent_peer_row",
+      "module": "fx",
+      "test": "a peer turn's text always draws as a terminal-safe body-free peer row, on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
+      "name": "peer_tool_group_projection",
+      "module": "fx",
+      "test": "peer session rows stay terminal-safe, bounded, and attributed on fuzzed inputs",
+      "iterations": 20000
+    },
+    {
+      "name": "model_context_carried",
+      "module": "fx",
+      "test": "carried context escaping removes carried tags, preserves UTF-8, and scalar encoding round-trips on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "stream_provider_handoff",
+      "module": "fx",
+      "test": "carryContextNotes preserves signed replay and escapes handoffs on fuzzed messages",
+      "iterations": 200000
+    },
+    {
+      "name": "toolbox_peer_payload",
+      "module": "fx",
+      "test": "omitsPeerPayload and mayHoldFetchUrl stay consistent and fail closed on fuzzed calls",
+      "iterations": 30000
+    },
+    {
+      "name": "intercom_contact_name",
+      "module": "fx",
+      "test": "an Intercom contact name, scope, and freshness order keep their laws on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "intercom_handles",
+      "module": "fx",
+      "test": "Intercom handles stay canonical and resolve fail-closed on fuzzed inputs",
+      "iterations": 400000
+    },
+    {
+      "name": "intercom_spool",
+      "module": "fx",
+      "test": "an Intercom spool message decodes or is refused on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "intercom_ack",
+      "module": "fx",
+      "test": "an Intercom ack record decodes or is refused on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "intercom_spool_filename",
+      "module": "fx",
+      "test": "an Intercom spool filename and text validators keep their invariants on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "intercom_spool_state",
+      "module": "fx",
+      "test": "Intercom spool operations preserve queue caps, sender-scoped write-once acks, and stamps on fuzzed sequences",
+      "iterations": 1000
+    },
+    {
+      "name": "intercom_watches",
+      "module": "fx",
+      "test": "an Intercom watches.json record parses safely on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "wildmatch_match",
       "module": "fx",
       "test": "wildmatch_match returns without crashing or hanging on fuzzed bytes",
