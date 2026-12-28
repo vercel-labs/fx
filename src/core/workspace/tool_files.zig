@@ -18,11 +18,18 @@ const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
+fn cancelRequested(cancel: ?*const std.atomic.Value(bool)) bool {
+    return if (cancel) |flag| flag.load(.acquire) else false;
+}
+
 pub const default_candidate_cap: usize = 100_000;
 const max_relative_path_bytes: usize = 2048;
 pub const default_skipped_names: []const []const u8 = &indexer.default_skipped_names;
 
 pub const Options = struct {
+    /// Turn cancel flag. A raise stops a fresh scan promptly and makes the
+    /// listing return `error.Cancelled`.
+    cancel: ?*const std.atomic.Value(bool) = null,
     candidate_cap: usize = default_candidate_cap,
     /// Maximum 1-based file depth relative to `absolute_root`, or null for
     /// unbounded traversal. Files directly inside `absolute_root` are depth 1.
@@ -63,7 +70,7 @@ pub const SkippedByName = struct {
     names: []const []const u8 = &.{},
 };
 
-pub const Error = Allocator.Error || error{FileNotFound};
+pub const Error = Allocator.Error || error{ FileNotFound, Cancelled };
 
 fn matchGlobPattern(context: ?*const anyopaque, relative_path: []const u8) bool {
     const pattern: *const glob_pattern.Pattern = @ptrCast(@alignCast(context.?));
@@ -79,6 +86,7 @@ pub fn patternFilter(pattern: *const glob_pattern.Pattern) indexer.FileFilter {
 /// Lists the files under `absolute_root`. `alloc` must be thread-safe; the
 /// result is owned by `arena`.
 pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, absolute_root: []const u8, options: Options) Error!Listing {
+    if (options.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
     if (relativeInside(workspace_root, absolute_root)) |subtree| {
         if (try listFromSnapshot(alloc, arena, workspace_root, subtree, options)) |listing| return listing;
     }
@@ -88,10 +96,10 @@ pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, abso
         .max_path_bytes = max_relative_path_bytes,
         .skipped_names = options.skipped_names,
         .file_filter = options.file_filter,
-    }, null) catch |err| switch (err) {
+    }, options.cancel) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.RootUnavailable => return error.FileNotFound,
-        error.Canceled => unreachable,
+        error.Canceled => return error.Cancelled,
     };
     defer result.deinit();
     debug_trace.logf("core", "tool files scanned entries={d} incomplete={} cap_reached={}", .{ result.tree.entries.len, result.tree.incomplete, result.tree.cap_reached });
@@ -136,20 +144,26 @@ fn capAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, candidate_cap:
     return !tree.cap_reached or (subtree.len == 0 and files == candidate_cap);
 }
 
-fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const u8, subtree: []const u8, options: Options) Allocator.Error!?Listing {
+fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const u8, subtree: []const u8, options: Options) (Allocator.Error || error{Cancelled})!?Listing {
+    if (cancelRequested(options.cancel)) return error.Cancelled;
     const roots = [_][]const u8{workspace_root};
     const path = (try file_index.snapshotPath(arena, &roots)) orelse return null;
     var snapshot = (try indexer.loadSnapshot(alloc, path, &roots)) orelse return null;
     defer snapshot.deinit();
+    if (cancelRequested(options.cancel)) return error.Cancelled;
     const tree = &snapshot.trees[0];
     const filter_state: FilterState = if (options.file_filter != null) .filtered else .unfiltered;
     const depth_scope: DepthScope = if (options.max_depth == null) .unbounded else .bounded;
     if (!capAllowsReuse(tree, subtree, options.candidate_cap, filter_state, depth_scope)) return null;
     if (!subtreeFromSnapshot(tree, subtree)) return null;
     if (!depthAllowsReuse(tree, subtree, options)) return null;
+    if (cancelRequested(options.cancel)) return error.Cancelled;
     if (!indexer.isCurrent(tree, workspace_root, options.skipped_names, if (subtree.len == 0) null else subtree)) return null;
+    if (cancelRequested(options.cancel)) return error.Cancelled;
     debug_trace.logf("core", "tool files reused snapshot entries={d} subtree_bytes={d}", .{ tree.entries.len, subtree.len });
-    return try collect(arena, tree, subtree, options);
+    const listing = try collect(arena, tree, subtree, options);
+    if (cancelRequested(options.cancel)) return error.Cancelled;
+    return listing;
 }
 
 /// The path of a file entry relative to `subtree`, or null when the entry is
@@ -354,6 +368,41 @@ test "hidden directory components exclude descendants but not hidden files" {
     try std.testing.expect(isHiddenName(".env"));
     try std.testing.expect(isHiddenName("..hidden"));
     try std.testing.expect(isHiddenName(".github"));
+}
+
+test "listing stops promptly when the cancel flag is raised during a walk" {
+    const CancelAfterFirst = struct {
+        flag: *std.atomic.Value(bool),
+        seen: *std.atomic.Value(usize),
+        fn matches(ctx: ?*const anyopaque, _: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            if (self.seen.fetchAdd(1, .monotonic) == 0) self.flag.store(true, .release);
+            return true;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "root");
+    for (0..200) |index| {
+        var name_buf: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name_buf, "root/f{d:0>3}.txt", .{index}), .data = "x" });
+    }
+    const root = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, "root");
+    var cancel = std.atomic.Value(bool).init(false);
+    var seen = std.atomic.Value(usize).init(0);
+    const filter: CancelAfterFirst = .{ .flag = &cancel, .seen = &seen };
+    const started_ns = @import("../shared/io.zig").nanoTimestamp();
+    try std.testing.expectError(error.Cancelled, list(std.testing.allocator, arena, root, root, .{
+        .cancel = &cancel,
+        .file_filter = .{ .context = &filter, .matches = CancelAfterFirst.matches },
+    }));
+    const elapsed_ns = @import("../shared/io.zig").nanoTimestamp() - started_ns;
+    try std.testing.expect(seen.load(.acquire) < 200);
+    try std.testing.expect(elapsed_ns < 5 * std.time.ns_per_s);
 }
 
 test "listing sees a file created a moment earlier and honors hidden and custom names" {
@@ -733,6 +782,79 @@ test "tool files listFromSnapshot filters complete snapshots and skips capped on
         .candidate_cap = 1,
         .file_filter = patternFilter(&pattern),
     })) == null);
+}
+
+test "tool files listFromSnapshot observes cancel raised while reusing a snapshot" {
+    const io_mod = @import("../shared/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "work");
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const work = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+
+    var work_dir = try std.Io.Dir.openDirAbsolute(io, work, .{});
+    defer work_dir.close(io);
+    const stat = try work_dir.stat(io);
+    const mtime_ns: i64 = @intCast(stat.mtime.nanoseconds);
+    const ctime_ns: i64 = @intCast(stat.ctime.nanoseconds);
+    const inode: u64 = @intCast(stat.inode);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const roots = [_][]const u8{work};
+    const snapshot_path = (try file_index.snapshotPath(arena, &roots)).?;
+    try std.Io.Dir.cwd().createDirPath(io, std.Io.Dir.path.dirname(snapshot_path).?);
+    const entries = [_]indexer.Entry{
+        .{ .path = "aaa.bin", .kind = .file },
+        .{ .path = "zzz.jsonl", .kind = .file },
+    };
+    const folders = [_]indexer.FolderStamp{.{ .rel = "", .inode = inode, .mtime_ns = mtime_ns, .ctime_ns = ctime_ns, .reusable = true }};
+    const tree: indexer.Tree = .{
+        .root = work,
+        .root_inode = inode,
+        .scan_started_ns = 0,
+        .repository = false,
+        .incomplete = false,
+        .cap_reached = false,
+        .skipped_overlong = 0,
+        .skipped_names = default_skipped_names,
+        .entries = &entries,
+        .folders = &folders,
+        .sources = &.{},
+    };
+    try indexer.saveSnapshot(arena, snapshot_path, &.{tree});
+
+    const RaiseOnFile = struct {
+        flag: *std.atomic.Value(bool),
+        fn matches(ctx: ?*const anyopaque, _: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            self.flag.store(true, .seq_cst);
+            return true;
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    const filter: RaiseOnFile = .{ .flag = &cancel };
+    const listing_result = list(alloc, arena, work, work, .{
+        .cancel = &cancel,
+        .file_filter = .{ .context = &filter, .matches = RaiseOnFile.matches },
+    });
+    if (listing_result) |listing| {
+        _ = listing;
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.Cancelled, err);
+    }
 }
 
 test "tool files completeness notes visit_limit_reached distinctly" {

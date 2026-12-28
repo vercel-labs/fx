@@ -100,6 +100,7 @@ fn callWithList(
     list_files: ListFilesFn,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
+    if (ctx.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
 
     // The scan and the per-call work use the scratch allocator, so each search
     // returns its memory when it ends; only the result body comes from
@@ -177,6 +178,7 @@ fn callWithList(
     const filter = HiddenPatternFilter.init(&compiled_pattern, list_options.include_hidden, root_relative, static_base);
     var options = list_options;
     options.skipped_names = ctx.ignored_list_entries;
+    options.cancel = ctx.cancel_flag;
     options.include_hidden = filter.includeHidden();
     if (options.include_hidden and !list_options.include_hidden) {
         debug_trace.logf("tool", "glob_files include_hidden enabled root_allows={} hidden_alts={d} total_alts={d}", .{ filter.root_allows_hidden, filter.hidden_alt_count, compiled_pattern.alternatives.len });
@@ -193,6 +195,7 @@ fn callWithList(
     if (root.is_directory) {
         const listing = list_files(ctx.scratch_allocator, arena, ctx.workspace_root, root.absolute, options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Cancelled => return error.Cancelled,
             error.FileNotFound => return tool_dispatch.failureWithScalar(ctx, "Unable to discover glob candidates: {f} ({s})", .{ model_context_encoding.scalar(root.absolute), @errorName(err) }),
         };
         const candidate_files = listing.files;
@@ -798,6 +801,35 @@ test "glob_files includes hidden directories named inside brace alternatives" {
     var hidden_files = try glob_pattern.Pattern.compile(alloc, "{.env,.gitignore}");
     defer hidden_files.deinit(alloc);
     try std.testing.expect(!shouldIncludeHidden(".", "{.env,.gitignore}", hidden_files));
+}
+
+test "glob_files returns error.Cancelled when the turn cancel flag is set" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const file = try writeTempFile(alloc, &tmp, "circuits-site/vercel.json", "{}\n");
+    defer alloc.free(file);
+    var input = Input{
+        .pattern = try alloc.dupe(u8, "*circuits*/**/vercel.json"),
+        .path = try alloc.dupe(u8, "."),
+    };
+    defer input.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(true);
+    const result = call(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = workspace,
+        .cancel_flag = &cancel,
+    }, .{ .ptr = &input, .deinit_fn = noopInputDeinit });
+    if (result) |value| {
+        var owned = value;
+        owned.deinit(alloc);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.Cancelled, err);
+    }
 }
 
 fn stubHiddenListing(_: Allocator, arena: Allocator, _: []const u8, _: []const u8, _: tool_files.Options) tool_files.Error!tool_files.Listing {

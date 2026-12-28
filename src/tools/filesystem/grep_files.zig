@@ -197,6 +197,7 @@ const CollectDirectoryFn = *const fn (
     bool,
     []const []const u8,
     ?glob_pattern.Pattern,
+    ?*const std.atomic.Value(bool),
 ) anyerror!grep_search.Result;
 const CollectFileFn = *const fn (
     Allocator,
@@ -205,6 +206,7 @@ const CollectFileFn = *const fn (
     []const u8,
     bool,
     ?glob_pattern.Pattern,
+    ?*const std.atomic.Value(bool),
 ) anyerror!grep_search.Result;
 const CollectDirectoryFilesFn = *const fn (
     Allocator,
@@ -215,6 +217,7 @@ const CollectDirectoryFilesFn = *const fn (
     bool,
     []const []const u8,
     ?glob_pattern.Pattern,
+    ?*const std.atomic.Value(bool),
 ) anyerror!grep_search.FilesResult;
 const CollectFileMatchFn = *const fn (
     Allocator,
@@ -223,6 +226,7 @@ const CollectFileMatchFn = *const fn (
     []const u8,
     bool,
     ?glob_pattern.Pattern,
+    ?*const std.atomic.Value(bool),
 ) anyerror!grep_search.FilesResult;
 const CountDirectoryFn = *const fn (
     Allocator,
@@ -233,6 +237,7 @@ const CountDirectoryFn = *const fn (
     bool,
     []const []const u8,
     ?glob_pattern.Pattern,
+    ?*const std.atomic.Value(bool),
 ) anyerror!grep_search.CountResult;
 const CountFileFn = *const fn (
     Allocator,
@@ -241,6 +246,7 @@ const CountFileFn = *const fn (
     []const u8,
     bool,
     ?glob_pattern.Pattern,
+    ?*const std.atomic.Value(bool),
 ) anyerror!grep_search.CountResult;
 
 const CallOps = struct {
@@ -262,6 +268,7 @@ const SearchOutcome = union(enum) {
 
 fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput, ops: CallOps) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
+    if (ctx.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
 
     // The scan and the per-call work use the scratch allocator, so each search
     // returns its memory when it ends; only the result body comes from
@@ -316,24 +323,24 @@ fn searchGrepRoot(
 ) tool_dispatch.DispatchError!SearchOutcome {
     return switch (root_stat.kind) {
         .directory => switch (input.mode) {
-            .count => .{ .count = ops.count_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
+            .count => .{ .count = ops.count_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
-            .files_with_matches => .{ .files = ops.collect_directory_files(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
+            .files_with_matches => .{ .files = ops.collect_directory_files(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
-            .matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
+            .matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
         },
         .file => switch (input.mode) {
-            .count => .{ .count = ops.count_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
+            .count => .{ .count = ops.count_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
-            .files_with_matches => .{ .files = ops.collect_file_match(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
+            .files_with_matches => .{ .files = ops.collect_file_match(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
-            .matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
+            .matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
         },
@@ -348,6 +355,7 @@ fn searchFailure(
     err: anyerror,
 ) tool_dispatch.DispatchError!SearchOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (err == error.Cancelled) return error.Cancelled;
     if (tool_result_errors.isFilesystemAccessDenied(err)) {
         return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", absolute_root, err) };
     }
@@ -1519,6 +1527,7 @@ fn failingCollectDirectory(
     _: bool,
     _: []const []const u8,
     _: ?glob_pattern.Pattern,
+    _: ?*const std.atomic.Value(bool),
 ) anyerror!grep_search.Result {
     return error.InjectedWalkFailure;
 }
@@ -1530,8 +1539,42 @@ fn failingCollectFile(
     _: []const u8,
     _: bool,
     _: ?glob_pattern.Pattern,
+    _: ?*const std.atomic.Value(bool),
 ) anyerror!grep_search.Result {
     return error.InjectedScanFailure;
+}
+
+test "grep_files returns error.Cancelled when the turn cancel flag is set" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const file = try writeTempFile(alloc, &tmp, "corpus/needle.txt", "needle\n");
+    defer alloc.free(file);
+    var input = Input{
+        .pattern = try alloc.dupe(u8, "needle"),
+        .path = try alloc.dupe(u8, "corpus"),
+        .include = null,
+        .case_insensitive = false,
+        .head_limit = output_cap,
+        .offset = 0,
+    };
+    defer input.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(true);
+    const result = call(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = workspace,
+        .cancel_flag = &cancel,
+    }, .{ .ptr = &input, .deinit_fn = noopInputDeinit });
+    if (result) |value| {
+        var owned = value;
+        owned.deinit(alloc);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.Cancelled, err);
+    }
 }
 
 test "grep_files decodes invalid argument shapes as failures" {
