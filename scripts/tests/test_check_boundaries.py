@@ -89,7 +89,7 @@ NAMED_FILES = (
     "benchmarks/approval_review.zig",
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
-    # The pure intercom core file scanned individually by INTERCOM_CORE_ACTS.
+    # The pure intercom core file scanned individually by ACTS.
     "src/core/intercom/core.zig",
     # The files an own-imports rule allows besides its own, each of which
     # must be in the tree.
@@ -2532,11 +2532,11 @@ class RulesTests(unittest.TestCase):
                 text = (ROOT / "scripts" / f"check-{name}-boundary.sh").read_text(encoding="utf-8")
                 self.assertIn(f"exec python3 -B -m scripts.check_boundaries {name}\n", text)
 
-    def test_intercom_bans_std_c_and_core_acts_without_blocking_std_crypto_or_bare_types(self) -> None:
+    def test_intercom_bans_std_c_and_core_acts_without_blocking_std_crypto(self) -> None:
         repo = Repo(self)
         repo.write({
             "src/core/intercom/sys.zig": 'const std = @import("std");\npub const H = std.crypto.hash.sha2.Sha256;\n// std.c allowed in comments\n',
-            "src/core/intercom/core.zig": 'const std = @import("std");\npub const ttl = 12 * std.time.ms_per_hour;\npub const R = union(enum) { dir: std.Io.Dir, missing };\n',
+            "src/core/intercom/core.zig": 'const std = @import("std");\npub const ttl = 12 * 60 * 60 * 1_000;\n',
         })
         ok = repo.check("intercom")
         self.assertEqual(0, ok.returncode, ok.stderr)
@@ -2544,7 +2544,9 @@ class RulesTests(unittest.TestCase):
             ("src/core/intercom/sys.zig", 'const std = @import("std");\nconst _f = std.c.flock;\n'),
             ("src/core/intercom/sys.zig", 'const std = @import("std");\ntest "t" { _ = std.c.getpid; }\n'),
             ("src/core/intercom/core.zig", 'const std = @import("std");\nconst d = std.Io.Dir.cwd;\n'),
+            ("src/core/intercom/core.zig", 'const std = @import("std");\npub const R = union(enum) { dir: std.Io.Dir, missing };\n'),
             ("src/core/intercom/core.zig", 'const std = @import("std");\nconst t = std.time.milliTimestamp;\n'),
+            ("src/core/intercom/core.zig", 'const std = @import("std");\npub const ttl = 12 * std.time.ms_per_hour;\n'),
             ("src/core/intercom/core.zig", 'var state: u8 = 0;\n'),
             ("src/core/intercom/core.zig", 'const A = Allocator;\n'),
         ):

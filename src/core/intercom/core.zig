@@ -694,7 +694,7 @@ pub const max_drain_batch_bytes: usize = 256 * 1024;
 /// Maximum distinct `notify_when_idle` watchers retained per session.
 pub const max_idle_watches: usize = 64;
 /// Lifetime (wall ms) of a persisted `notify_when_idle` watch before expiry.
-pub const idle_watch_ttl_ms: i64 = 12 * std.time.ms_per_hour;
+pub const idle_watch_ttl_ms: i64 = 12 * 60 * 60 * 1_000;
 /// Interval (awake ms) between non-blocking `flock` probes for armed watchers.
 pub const watch_probe_interval_ms: i64 = 30_000;
 
@@ -1089,13 +1089,6 @@ pub const ToolInfo = struct {
     }
 };
 
-/// Result of opening an independent descriptor for the intercom scope folder.
-pub const OpenScopeResult = union(enum) {
-    dir: std.Io.Dir,
-    missing,
-    failed,
-};
-
 test "IdleDebounce enforces 500 ms quiet window, 2 s max cap, bump, clear, and clock edges" {
     var d: IdleDebounce = .{};
     try std.testing.expect(!d.active());
@@ -1140,6 +1133,9 @@ test "IdleDebounce enforces 500 ms quiet window, 2 s max cap, bump, clear, and c
 }
 
 test "WatchSet deduplicates, prunes TTL expiry, enforces cap 64, and drains one-shot" {
+    comptime {
+        if (idle_watch_ttl_ms != 12 * std.time.ms_per_hour) @compileError("idle_watch_ttl_ms must equal 12 hours");
+    }
     var ws: WatchSet = .{};
     try std.testing.expect(ws.isEmpty());
     try std.testing.expectEqual(@as(usize, 0), ws.count());

@@ -135,6 +135,7 @@ test {
     _ = @import("core/app/app_process_runtime.zig");
     _ = @import("core/app/app_profile_runtime.zig");
     _ = @import("core/app/app_render_runtime.zig");
+    _ = @import("core/app/app_session_message_tool.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/app/app_theme_preview_runtime.zig");
     _ = @import("core/app/app_theme_runtime.zig");
@@ -215,6 +216,7 @@ test {
     _ = @import("core/cli/decision_line.zig");
     _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");
+    _ = @import("core/cli/doctor_intercom.zig");
     _ = @import("core/cli/doctor_probes.zig");
     _ = @import("core/cli/doctor_runtime.zig");
     _ = @import("core/cli/flag_placement.zig");
