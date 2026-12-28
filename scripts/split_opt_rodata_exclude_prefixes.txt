@@ -77,3 +77,14 @@ core.hosts.native_secret_store.loadCallback
 core.mcp.workspace_config.readFile
 core.shared.process_group.takeStart
 core.shared.process_group.withoutInheritedBridgeNames
+
+# Sixth-wave startup functions (from p4 verify lldb ensure_cold_rodata trace)
+ui.terminal.program_resume.takeToken
+ui.terminal.program_status.takeRelaunchRecord
+core.config.config_runtime.loadMergedSettingsDetailedFor
+
+# Seventh-wave startup functions (kept un-inlined by 2048/400 cold-frame-guard)
+core.session.session_authority.loadAuthorityMarkerOptional
+dynamic_library.DlDynLib.open
+core.shared.process_group.spawnListed
+core.output.output_contracts.StatusSnapshot.renderText

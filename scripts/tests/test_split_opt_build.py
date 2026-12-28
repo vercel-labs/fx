@@ -106,12 +106,18 @@ class RuleLoadingAndMatchingTests(unittest.TestCase):
         self.assertIsNone(sob.match_rules("crypto.Certificate.Bundle.deinit", hot))
         self.assertIsNone(sob.match_rules("crypto.25519.Ed25519.KeyPair.sign", hot))
         self.assertIsNone(sob.match_rules("crypto.25519.edwards25519.Fe.mul", hot))
+        self.assertIsNone(sob.match_rules("crypto.25519.field.Fe.invert", hot))
+        self.assertIn("crypto.25519.", hot.prefix_excludes)
+        self.assertNotIn("crypto.25519.Ed25519.KeyPair", hot.prefix_excludes)
+        self.assertNotIn("crypto.25519.edwards25519.", hot.prefix_excludes)
+        hot_text = sob.DEFAULT_HOT_PREFIXES.read_text(encoding="utf-8")
         self.assertNotIn("crypto.tls.Client.handshake", hot.prefix_excludes)
         self.assertNotIn("crypto.tls.Client.handshake", hot.exact_excludes)
-        self.assertNotIn(
-            "!crypto.tls.Client.handshake",
-            sob.DEFAULT_HOT_PREFIXES.read_text(encoding="utf-8"),
-        )
+        self.assertNotIn("!crypto.tls.Client.handshake", hot_text)
+        for line in hot_text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                self.assertNotIn("__func_", stripped)
 
         self.assertIsNotNone(sob.match_rules("core.config.load", hot))
         self.assertIsNone(sob.match_rules("core.config.settings_catalog.Menu.next", hot))
@@ -138,7 +144,26 @@ class RuleLoadingAndMatchingTests(unittest.TestCase):
         self.assertIsNotNone(sob.match_rules("core.shared.theme.resolve", hot))
         self.assertIsNotNone(sob.match_rules("approval_review.run", hot))
         self.assertIsNotNone(sob.match_rules("ui.render_engine.transcript_blocks.build", hot))
-        self.assertIsNotNone(sob.match_rules("ui.transcript.tool_group_projection.project", hot))
+        self.assertIsNotNone(
+            sob.match_rules("ui.render_engine.transcript_blocks.renderSemanticNoticeForPresentationInterruptible", hot)
+        )
+        self.assertIsNotNone(
+            sob.match_rules("ui.render_engine.transcript_blocks.appendLinkedNoticeText", hot)
+        )
+        self.assertIsNotNone(sob.match_rules("ui.transcript.tool_group_projection.fillProjection", hot))
+        self.assertIsNone(sob.match_rules("ui.transcript.tool_group_projection.writeGroupBlock", hot))
+        self.assertIsNotNone(sob.match_rules("core.shared.text_utils.encodeTerminalSafe", hot))
+        self.assertIsNotNone(sob.match_rules("core.shared.text_utils.IncrementalTerminalSafeEncoder.append", hot))
+        self.assertIsNone(sob.match_rules("core.shared.text_utils.matchesPasswordOrCookie", hot))
+        self.assertIsNone(sob.match_rules("core.shared.text_utils.maskToolSecrets", hot))
+        self.assertIsNotNone(sob.match_rules("session.loadFolded", hot))
+        self.assertIsNone(sob.match_rules("session.openForkWithChildren", hot))
+        for shadowed in (
+            "core.app.app_entry_runtime.",
+            "session.",
+            "core.shared.zstd_decompress.",
+        ):
+            self.assertNotIn(shadowed, hot.include_rules)
 
         self.assertIsNotNone(sob.match_rules("ui.terminal.write", hot))
         self.assertIsNone(sob.match_rules("ui.terminal.theme_monitor.Monitor.poll", hot))
@@ -342,6 +367,38 @@ class CliValidationAndArgvTests(unittest.TestCase):
         self.assertEqual(pathlib.Path("ex.txt"), ccr.rodata_exclude_functions)
         self.assertEqual(pathlib.Path("pref.txt"), ccr.rodata_exclude_prefixes)
 
+    def test_cold_frame_guard_and_cool_cold_std_flags(self) -> None:
+        defaults = sob.parse_args([])
+        self.assertTrue(defaults.cold_frame_guard)
+        self.assertEqual(2048, defaults.cold_frame_max_alloca)
+        self.assertEqual(400, defaults.cold_frame_max_insns)
+        self.assertTrue(defaults.cool_cold_std)
+
+        disabled = sob.parse_args(["--no-cold-frame-guard", "--no-cool-cold-std"])
+        self.assertFalse(disabled.cold_frame_guard)
+        self.assertFalse(disabled.cool_cold_std)
+
+        custom = sob.parse_args(
+            [
+                "--cold-frame-guard",
+                "--cold-frame-max-alloca",
+                "1024",
+                "--cold-frame-max-insns",
+                "200",
+                "--cool-cold-std",
+            ]
+        )
+        self.assertTrue(custom.cold_frame_guard)
+        self.assertEqual(1024, custom.cold_frame_max_alloca)
+        self.assertEqual(200, custom.cold_frame_max_insns)
+        self.assertTrue(custom.cool_cold_std)
+
+        for bad in (["--cold-frame-max-alloca", "0"], ["--cold-frame-max-insns", "-1"]):
+            with self.subTest(bad=bad):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                    sob.parse_args(bad)
+                self.assertEqual(2, ctx.exception.code)
+
     def test_accepts_all_artifacts_including_grep(self) -> None:
         for artifact in ("fx", "file_index", "grep", "ui_activity", "approval_review"):
             with self.subTest(artifact=artifact):
@@ -432,10 +489,36 @@ class CliValidationAndArgvTests(unittest.TestCase):
 
 
 class _FakeFunction:
-    def __init__(self, name: str, *, is_decl: bool = False, attrs: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        is_decl: bool = False,
+        attrs: set[str] | None = None,
+        linkage: int = sob.LLVM_LINKAGE_PRIVATE,
+        insns: list[tuple[int, int, int | None]] | None = None,
+        uses: list[object] | None = None,
+    ) -> None:
         self.name = name
         self.is_decl = is_decl
         self.attrs: set[str] = set(attrs or ())
+        self.linkage = linkage
+        # Each insn entry: (opcode, abi_size_bytes, array_count_or_none_for_dynamic).
+        self.insns: list[tuple[int, int, int | None]] = list(insns or ())
+        self.uses: list[object] = list(uses or ())
+
+
+class _FakeUser:
+    def __init__(
+        self,
+        kind: str,
+        *,
+        caller_idx: int = 0,
+        callee_idx: int = 0,
+    ) -> None:
+        self.kind = kind  # "call", "invoke", "callbr", "other"
+        self.caller_idx = caller_idx
+        self.callee_idx = callee_idx
 
 
 class _FakeLibLlvm:
@@ -456,6 +539,9 @@ class _FakeLibLlvm:
     def LLVMGetTarget(self, _mod: object) -> bytes:
         return b"aarch64-apple-macosx15.0.0"
 
+    def LLVMGetModuleDataLayout(self, _mod: object) -> int:
+        return 1
+
     def LLVMGetEnumAttributeKindForName(self, name: bytes, _length: int) -> int:
         return self.kind_by_name.get(name.decode("ascii"), 0)
 
@@ -467,6 +553,11 @@ class _FakeLibLlvm:
     ) -> str:
         return key.decode("ascii")
 
+    def LLVMRemoveStringAttributeAtIndex(
+        self, fn: int, _idx: int, key: bytes, _klen: int
+    ) -> None:
+        self.functions[fn - 1].attrs.discard(key.decode("ascii"))
+
     def LLVMGetFirstFunction(self, _mod: object) -> int:
         return 1 if self.functions else 0
 
@@ -476,11 +567,92 @@ class _FakeLibLlvm:
     def LLVMIsDeclaration(self, fn: int) -> int:
         return 1 if self.functions[fn - 1].is_decl else 0
 
+    def LLVMGetLinkage(self, fn: int) -> int:
+        return self.functions[fn - 1].linkage
+
     def LLVMGetEnumAttributeAtIndex(self, fn: int, _idx: int, kind: int) -> int:
         return 1 if self.name_by_kind[kind] in self.functions[fn - 1].attrs else 0
 
     def LLVMAddAttributeAtIndex(self, fn: int, _idx: int, attr: str) -> None:
         self.functions[fn - 1].attrs.add(attr)
+
+    def LLVMGetFirstBasicBlock(self, fn: int) -> int:
+        return fn if self.functions[fn - 1].insns else 0
+
+    def LLVMGetNextBasicBlock(self, _bb: int) -> int:
+        return 0
+
+    def LLVMGetFirstInstruction(self, bb: int) -> tuple[int, int] | None:
+        return (bb, 0) if self.functions[bb - 1].insns else None
+
+    def LLVMGetNextInstruction(self, inst: tuple[int, int]) -> tuple[int, int] | None:
+        fn_idx, pos = inst
+        nxt = pos + 1
+        return (fn_idx, nxt) if nxt < len(self.functions[fn_idx - 1].insns) else None
+
+    def LLVMGetInstructionOpcode(self, inst: tuple[int, int]) -> int:
+        fn_idx, pos = inst
+        return self.functions[fn_idx - 1].insns[pos][0]
+
+    def LLVMGetAllocatedType(self, inst: tuple[int, int]) -> tuple[str, int]:
+        fn_idx, pos = inst
+        return ("ty", self.functions[fn_idx - 1].insns[pos][1])
+
+    def LLVMTypeIsSized(self, _ty: tuple[str, int]) -> int:
+        return 1
+
+    def LLVMABISizeOfType(self, _dl: int, ty: tuple[str, int]) -> int:
+        return ty[1]
+
+    def LLVMGetNumOperands(self, inst: tuple[int, int]) -> int:
+        return 1 if self.LLVMGetInstructionOpcode(inst) == sob.LLVM_OPCODE_ALLOCA else 0
+
+    def LLVMGetOperand(self, inst: tuple[int, int], _idx: int) -> tuple[str, int | None]:
+        fn_idx, pos = inst
+        return ("cnt", self.functions[fn_idx - 1].insns[pos][2])
+
+    def LLVMIsAConstantInt(self, val: tuple[str, int | None]) -> int:
+        return 1 if val[1] is not None else 0
+
+    def LLVMTypeOf(self, _val: tuple[str, int | None]) -> str:
+        return "i64"
+
+    def LLVMGetIntTypeWidth(self, _ty: str) -> int:
+        return 64
+
+    def LLVMConstIntGetZExtValue(self, val: tuple[str, int | None]) -> int:
+        assert val[1] is not None
+        return val[1]
+
+    def LLVMGetFirstUse(self, fn: int) -> tuple[int, int] | None:
+        return (fn, 0) if self.functions[fn - 1].uses else None
+
+    def LLVMGetNextUse(self, use: tuple[int, int]) -> tuple[int, int] | None:
+        fn_idx, pos = use
+        nxt = pos + 1
+        return (fn_idx, nxt) if nxt < len(self.functions[fn_idx - 1].uses) else None
+
+    def LLVMGetUser(self, use: tuple[int, int]) -> object:
+        fn_idx, pos = use
+        return self.functions[fn_idx - 1].uses[pos]
+
+    def LLVMIsACallInst(self, user: object) -> int:
+        return 1 if isinstance(user, _FakeUser) and user.kind == "call" else 0
+
+    def LLVMIsAInvokeInst(self, user: object) -> int:
+        return 1 if isinstance(user, _FakeUser) and user.kind == "invoke" else 0
+
+    def LLVMIsACallBrInst(self, user: object) -> int:
+        return 1 if isinstance(user, _FakeUser) and user.kind == "callbr" else 0
+
+    def LLVMGetCalledValue(self, user: _FakeUser) -> int:
+        return user.callee_idx
+
+    def LLVMGetInstructionParent(self, user: _FakeUser) -> int:
+        return user.caller_idx
+
+    def LLVMGetBasicBlockParent(self, bb: int) -> int:
+        return bb
 
     def LLVMWriteBitcodeToFile(self, _mod: object, path: bytes) -> int:
         pathlib.Path(path.decode("utf-8")).write_bytes(sob.BITCODE_MAGIC + b"ok")
@@ -788,6 +960,7 @@ class DataSizePipelineTests(unittest.TestCase):
                     "--llvm-bin",
                     str(llvm_bin),
                     "--skip-link",
+                    "--no-cool-cold-std",
                     "--no-compact-error-names",
                     "--no-compress-cold-rodata",
                 ]
@@ -1016,6 +1189,316 @@ class DataSizePipelineTests(unittest.TestCase):
             self.assertTrue(written["compress_cold_rodata"])
             self.assertEqual(2, written["rodata_exclude_count"])
             self.assertEqual(str(pref.resolve()), written["inputs"]["rodata_exclude_prefixes"])
+
+
+class ColdFrameGuardAndCoolStdTests(unittest.TestCase):
+    def test_cold_frame_guard_thresholds_and_exclusions(self) -> None:
+        hot = sob.parse_rules(["hot."])
+        std = sob.parse_rules(["mem."])
+        nop = (1, 0, None)
+        alloca = sob.LLVM_OPCODE_ALLOCA
+        funcs = [
+            _FakeFunction("cold.small", insns=[(alloca, 64, 1), nop]),
+            _FakeFunction("cold.big_alloca", insns=[(alloca, 256, 2)]),  # 512 B >= 512
+            _FakeFunction("cold.big_insns", insns=[nop, nop, nop, nop]),  # 4 >= 4
+            _FakeFunction("cold.already_cold_big", attrs={"cold"}, insns=[(alloca, 512, 1)]),
+            _FakeFunction("cold.already_noinline", attrs={"noinline"}, insns=[(alloca, 1024, 1)]),
+            _FakeFunction("cold.alwaysinline_big", attrs={"alwaysinline"}, insns=[(alloca, 1024, 1)]),
+            _FakeFunction("cold.optnone_big", attrs={"optnone"}, insns=[(alloca, 1024, 1)]),
+            _FakeFunction("cold.naked_big", attrs={"naked"}, insns=[(alloca, 1024, 1)]),
+            _FakeFunction("hot.big", insns=[(alloca, 1024, 1)]),
+            _FakeFunction("hot.already_cold_big", attrs={"cold"}, insns=[(alloca, 1024, 1)]),
+            _FakeFunction("mem.big", insns=[(alloca, 1024, 1)]),
+        ]
+
+        def run(guard: bool) -> tuple[dict[str, set[str]], dict[str, object]]:
+            cloned = [
+                _FakeFunction(f.name, attrs=set(f.attrs), insns=list(f.insns)) for f in funcs
+            ]
+            lib = _FakeLibLlvm(cloned)
+            with tempfile.TemporaryDirectory(prefix="fx-split-opt-cfg-") as tmp:
+                work = pathlib.Path(tmp)
+                in_bc = work / "in.bc"
+                out_bc = work / "out.bc"
+                in_bc.write_bytes(sob.BITCODE_MAGIC)
+                with (
+                    mock.patch.object(sob, "_load_extended_libllvm", return_value=lib),
+                    mock.patch.object(sob, "_load_module", return_value=(object(), object())),
+                    mock.patch.object(sob, "_value_name", side_effect=lambda _l, fn: cloned[fn - 1].name),
+                ):
+                    stats = sob.annotate_bitcode(
+                        in_bc,
+                        out_bc,
+                        hot,
+                        std,
+                        libllvm_path=work / "libLLVM.dylib",
+                        cold_frame_guard=guard,
+                        cold_frame_max_alloca=512,
+                        cold_frame_max_insns=4,
+                    )
+            return {f.name: f.attrs for f in cloned}, stats
+
+        attrs_on, stats_on = run(True)
+        self.assertEqual(3, stats_on["cold_frame_guarded"])
+        self.assertEqual({"minsize", "cold"}, attrs_on["cold.small"])
+        self.assertEqual({"minsize", "cold", "noinline"}, attrs_on["cold.big_alloca"])
+        self.assertEqual({"minsize", "cold", "noinline"}, attrs_on["cold.big_insns"])
+        self.assertEqual({"minsize", "cold", "noinline"}, attrs_on["cold.already_cold_big"])
+        self.assertEqual({"minsize", "cold", "noinline"}, attrs_on["cold.already_noinline"])
+        self.assertEqual(1, stats_on["cold_noinline"])
+        self.assertNotIn("noinline", attrs_on["cold.alwaysinline_big"])
+        self.assertNotIn("noinline", attrs_on["cold.optnone_big"])
+        self.assertNotIn("noinline", attrs_on["cold.naked_big"])
+        self.assertNotIn("noinline", attrs_on["hot.big"])
+        self.assertNotIn("noinline", attrs_on["hot.already_cold_big"])
+        self.assertNotIn("noinline", attrs_on["mem.big"])
+
+        attrs_off, stats_off = run(False)
+        self.assertEqual(0, stats_off["cold_frame_guarded"])
+        self.assertEqual({"minsize", "cold"}, attrs_off["cold.big_alloca"])
+        self.assertEqual({"minsize", "cold"}, attrs_off["cold.big_insns"])
+        self.assertEqual({"minsize", "cold"}, attrs_off["cold.already_cold_big"])
+
+    def test_resolve_pinned_std_neutral_fixed_point(self) -> None:
+        candidates = ["a", "b", "c", "d", "e", "x", "y"]
+        # a -> b -> c -> a (cycle pinned by a), b -> d; x <-> y (cold-only cycle); e isolated.
+        edges = {
+            "a": ["b"],
+            "b": ["c", "d"],
+            "c": ["a"],
+            "x": ["y"],
+            "y": ["x"],
+        }
+        pinned = sob.resolve_pinned_std_neutral(candidates, ["a"], edges)
+        self.assertEqual({"a", "b", "c", "d"}, pinned)
+
+    def test_cool_cold_only_std_neutral_pinning_and_modes(self) -> None:
+        hot = sob.parse_rules(["hot.", "mem.hot_override"])
+        std = sob.parse_rules(["mem."])
+        for cold_mode, size_attr in (("oz", "minsize"), ("os", "optsize")):
+            with self.subTest(cold_mode=cold_mode):
+                # 1-based indices:
+                # 1: hot.caller
+                # 2: cold.caller (minsize/optsize)
+                # 3: mem.cold_leaf (called by cold.caller -> cool)
+                # 4: mem.cold_mid (called by cold.caller, calls mem.cold_deep -> cool)
+                # 5: mem.cold_deep (called by mem.cold_mid via invoke -> cool)
+                # 6: mem.hot_mid (called by hot.caller -> pin)
+                # 7: mem.hot_deep (called by mem.hot_mid -> transitively pinned)
+                # 8: mem.addr_taken (non-call user -> pin)
+                # 9: mem.public (external linkage -> pin)
+                # 10: mem.public_callee (called by mem.public -> transitively pinned)
+                # 11: mem.self_arg (call @11(ptr @11) -> pin)
+                # 12: mem.already_sized (skipped)
+                # 13: mem.hot_override (skipped)
+                self_arg_call = _FakeUser("call", caller_idx=2, callee_idx=11)
+                funcs = [
+                    _FakeFunction("hot.caller", attrs={"nooutline"}),
+                    _FakeFunction("cold.caller", attrs={size_attr, "cold"}),
+                    _FakeFunction(
+                        "mem.cold_leaf",
+                        attrs={"nooutline", "noinline"},
+                        uses=[_FakeUser("call", caller_idx=2, callee_idx=3)],
+                    ),
+                    _FakeFunction(
+                        "mem.cold_mid",
+                        attrs={"nooutline"},
+                        uses=[_FakeUser("call", caller_idx=2, callee_idx=4)],
+                    ),
+                    _FakeFunction(
+                        "mem.cold_deep",
+                        attrs={"nooutline"},
+                        uses=[_FakeUser("invoke", caller_idx=4, callee_idx=5)],
+                    ),
+                    _FakeFunction(
+                        "mem.hot_mid",
+                        attrs={"nooutline"},
+                        uses=[_FakeUser("call", caller_idx=1, callee_idx=6)],
+                    ),
+                    _FakeFunction(
+                        "mem.hot_deep",
+                        attrs={"nooutline"},
+                        uses=[_FakeUser("callbr", caller_idx=6, callee_idx=7)],
+                    ),
+                    _FakeFunction(
+                        "mem.addr_taken",
+                        attrs={"nooutline"},
+                        uses=[_FakeUser("other")],
+                    ),
+                    _FakeFunction(
+                        "mem.public",
+                        attrs={"nooutline"},
+                        linkage=0,
+                    ),
+                    _FakeFunction(
+                        "mem.public_callee",
+                        attrs={"nooutline"},
+                        uses=[_FakeUser("call", caller_idx=9, callee_idx=10)],
+                    ),
+                    _FakeFunction(
+                        "mem.self_arg",
+                        attrs={"nooutline"},
+                        uses=[self_arg_call, self_arg_call],
+                    ),
+                    _FakeFunction("mem.already_sized", attrs={size_attr}),
+                    _FakeFunction("mem.hot_override", attrs={"nooutline"}),
+                ]
+                lib = _FakeLibLlvm(funcs)
+                with tempfile.TemporaryDirectory(prefix="fx-split-opt-cool-") as tmp:
+                    work = pathlib.Path(tmp)
+                    in_bc = work / "opt.bc"
+                    out_bc = work / "cooled.bc"
+                    in_bc.write_bytes(sob.BITCODE_MAGIC)
+                    with (
+                        mock.patch.object(sob, "_load_extended_libllvm", return_value=lib),
+                        mock.patch.object(sob, "_load_module", return_value=(object(), object())),
+                        mock.patch.object(
+                            sob, "_value_name", side_effect=lambda _l, fn: funcs[fn - 1].name
+                        ),
+                    ):
+                        stats = sob.cool_cold_only_std_neutral(
+                            in_bc,
+                            out_bc,
+                            hot,
+                            std,
+                            libllvm_path=work / "libLLVM.dylib",
+                            cold_mode=cold_mode,
+                        )
+                    self.assertTrue(out_bc.is_file())
+
+                self.assertEqual(
+                    {"candidates": 9, "cooled_std_neutral": 3, "pinned_std_neutral": 6},
+                    stats,
+                )
+                by_name = {f.name: f.attrs for f in funcs}
+                self.assertEqual({"noinline", size_attr, "cold"}, by_name["mem.cold_leaf"])
+                self.assertEqual({size_attr, "cold"}, by_name["mem.cold_mid"])
+                self.assertEqual({size_attr, "cold"}, by_name["mem.cold_deep"])
+                for pinned_name in (
+                    "mem.hot_mid",
+                    "mem.hot_deep",
+                    "mem.addr_taken",
+                    "mem.public",
+                    "mem.public_callee",
+                    "mem.self_arg",
+                ):
+                    self.assertEqual({"nooutline"}, by_name[pinned_name], pinned_name)
+                self.assertEqual({size_attr}, by_name["mem.already_sized"])
+                self.assertEqual({"nooutline"}, by_name["mem.hot_override"])
+
+    def test_run_build_threads_cold_frame_guard_and_cool_cold_std(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-split-opt-p4-build-") as tmp:
+            root = pathlib.Path(tmp)
+            llvm_bin = root / "llvm" / "bin"
+            llvm_lib = root / "llvm" / "lib"
+            llvm_bin.mkdir(parents=True)
+            llvm_lib.mkdir(parents=True)
+            for tool in ("opt", "llc"):
+                p = llvm_bin / tool
+                p.write_text("#!/bin/sh\n", encoding="utf-8")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR)
+            (llvm_lib / ("libLLVM.dylib" if sys.platform == "darwin" else "libLLVM.so")).write_bytes(b"l")
+            reuse_bc = root / "reuse.bc"
+            reuse_bc.write_bytes(sob.BITCODE_MAGIC)
+
+            ann_kwargs: list[dict[str, object]] = []
+            cool_calls: list[tuple[pathlib.Path, pathlib.Path]] = []
+            llc_inputs: list[str] = []
+
+            def fake_annotate(_in, out_bc, *_a, **kwargs):
+                ann_kwargs.append(dict(kwargs))
+                out_bc.write_bytes(sob.BITCODE_MAGIC)
+                return {
+                    "module_triple": "aarch64-apple-macosx15.0.0",
+                    "total_defined": 10,
+                    "hot": 2,
+                    "std_neutral": 3,
+                    "cold": 5,
+                    "cold_noinline": 0,
+                    "cold_frame_guarded": 4 if kwargs["cold_frame_guard"] else 0,
+                    "already_cold": 0,
+                    "skipped": 0,
+                }
+
+            def fake_cool(in_bc, out_bc, *_a, **_k):
+                cool_calls.append((in_bc, out_bc))
+                out_bc.write_bytes(sob.BITCODE_MAGIC + b"cooled")
+                return {"candidates": 3, "cooled_std_neutral": 2, "pinned_std_neutral": 1}
+
+            def fake_run(cmd, *, timeout_s, cwd=None, env=None, **_kwargs):
+                if pathlib.Path(cmd[0]).name == "llc":
+                    llc_inputs.append(cmd[-3])
+                pathlib.Path(cmd[-1]).write_bytes(b"out")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            work_on = root / "on"
+            args_on = sob.parse_args(
+                [
+                    "--work-dir", str(work_on),
+                    "--reuse-bc", str(reuse_bc),
+                    "--llvm-bin", str(llvm_bin),
+                    "--skip-link",
+                    "--no-data-size-passes",
+                    "--cold-frame-max-alloca", "768",
+                    "--cold-frame-max-insns", "99",
+                ]
+            )
+            with (
+                mock.patch.object(sob, "annotate_bitcode", side_effect=fake_annotate),
+                mock.patch.object(sob, "cool_cold_only_std_neutral", side_effect=fake_cool),
+                mock.patch.object(sob.child_process, "run", side_effect=fake_run),
+                redirect_stdout(io.StringIO()),
+            ):
+                summary_on = sob.run_build(args_on, repo_root=REPO_ROOT)
+
+            self.assertEqual(1, len(cool_calls))
+            self.assertEqual(work_on / "fx.opt.bc", cool_calls[0][0])
+            self.assertEqual(work_on / "fx.cooled.bc", cool_calls[0][1])
+            self.assertEqual([str(work_on / "fx.cooled.bc")], llc_inputs)
+            self.assertTrue(ann_kwargs[0]["cold_frame_guard"])
+            self.assertEqual(768, ann_kwargs[0]["cold_frame_max_alloca"])
+            self.assertEqual(99, ann_kwargs[0]["cold_frame_max_insns"])
+            self.assertTrue(summary_on["cold_frame_guard"])
+            self.assertEqual(4, summary_on["cold_frame_guarded"])
+            self.assertEqual(4, summary_on["annotation"]["cold_frame_guarded"])
+            self.assertTrue(summary_on["cool_cold_std"])
+            self.assertEqual(2, summary_on["cooled_std_neutral"])
+            self.assertEqual(1, summary_on["pinned_std_neutral"])
+            self.assertEqual(str(work_on / "fx.cooled.bc"), summary_on["outputs"]["cooled_bc"])
+            self.assertEqual(str(work_on / "fx.cooled.bc"), summary_on["outputs"]["codegen_bc"])
+            self.assertIn("cool_cold_std", summary_on["timings_s"])
+            self.assertIn("cooled_bc", summary_on["sizes_bytes"])
+
+            work_off = root / "off"
+            args_off = sob.parse_args(
+                [
+                    "--work-dir", str(work_off),
+                    "--reuse-bc", str(reuse_bc),
+                    "--llvm-bin", str(llvm_bin),
+                    "--skip-link",
+                    "--no-data-size-passes",
+                    "--no-cold-frame-guard",
+                    "--no-cool-cold-std",
+                ]
+            )
+            with (
+                mock.patch.object(sob, "annotate_bitcode", side_effect=fake_annotate),
+                mock.patch.object(sob, "cool_cold_only_std_neutral", side_effect=fake_cool),
+                mock.patch.object(sob.child_process, "run", side_effect=fake_run),
+                redirect_stdout(io.StringIO()),
+            ):
+                summary_off = sob.run_build(args_off, repo_root=REPO_ROOT)
+
+            self.assertEqual(1, len(cool_calls))  # not called again
+            self.assertFalse(ann_kwargs[1]["cold_frame_guard"])
+            self.assertFalse(summary_off["cold_frame_guard"])
+            self.assertEqual(0, summary_off["cold_frame_guarded"])
+            self.assertFalse(summary_off["cool_cold_std"])
+            self.assertEqual(0, summary_off["cooled_std_neutral"])
+            self.assertEqual(0, summary_off["pinned_std_neutral"])
+            self.assertIsNone(summary_off["outputs"]["cooled_bc"])
+            self.assertEqual(str(work_off / "fx.opt.bc"), summary_off["outputs"]["codegen_bc"])
+            self.assertNotIn("cool_cold_std", summary_off["timings_s"])
 
 
 if __name__ == "__main__":

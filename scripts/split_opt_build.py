@@ -5,13 +5,16 @@ Emits unoptimized ReleaseSafe LLVM bitcode via `zig build pgso-ir` (or reuses
 an existing `.bc` with `--reuse-bc`), annotates defined functions in-place via
 LLVM's C API (`nooutline` for hot and std-neutral functions without `cold`,
 `minsize` + `cold` or `optsize` for cold functions including non-hot
-non-std-neutral `noinline` functions, preserving `noinline` and leaving
-skipped/already-cold functions safe), optimizes with
-`opt -passes=default<O3>,mergefunc,constmerge`, runs the profile-free post-`opt`
-`ir_size` / `ir_merge_similar` data-size passes (unless `--no-data-size-passes`),
-compiles with `llc -filetype=obj -O=3` (defaulting to the AArch64 cold machine
-outliner and `-aarch64-min-jump-table-entries=10` on `aarch64`), and
-links/strips/signs the output.
+non-std-neutral `noinline` functions, preserving `noinline` and attaching
+`noinline` to cold functions exceeding the mega-frame guard limits unless
+`--no-cold-frame-guard`, while leaving skipped/already-cold functions safe),
+optimizes with `opt -passes=default<O3>,mergefunc,constmerge`, cools surviving
+strictly cold-only `std_neutral` functions via `cool_cold_only_std_neutral`
+(unless `--no-cool-cold-std`), runs the profile-free post-`opt` `ir_size` /
+`ir_merge_similar` data-size passes (unless `--no-data-size-passes`), compiles
+with `llc -filetype=obj -O=3` (defaulting to the AArch64 cold machine outliner
+and `-aarch64-min-jump-table-entries=10` on `aarch64`), and links/strips/signs
+the output.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ import sys
 import tempfile
 import time
 import types
-from typing import Any
+from typing import Any, TypeVar
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -95,6 +98,15 @@ CLASS_HOT = "hot"
 CLASS_STD_NEUTRAL = "std_neutral"
 CLASS_ALREADY_COLD = "already_cold"
 CLASS_COLD = "cold"
+
+DEFAULT_COLD_FRAME_MAX_ALLOCA = 2048
+DEFAULT_COLD_FRAME_MAX_INSNS = 400
+LLVM_OPCODE_ALLOCA = 26
+LLVM_LINKAGE_INTERNAL = 8
+LLVM_LINKAGE_PRIVATE = 9
+NOOUTLINE_ATTR = b"nooutline"
+
+_NodeT = TypeVar("_NodeT")
 
 
 class SplitOptError(RuntimeError):
@@ -481,19 +493,104 @@ def build_llc_argv(
     return argv
 
 
+_EXTENDED_LLVM_SIGS: tuple[tuple[str, list[Any], Any], ...] = (
+    ("LLVMCreateStringAttribute", [C.c_void_p, C.c_char_p, C.c_uint, C.c_char_p, C.c_uint], C.c_void_p),
+    ("LLVMRemoveStringAttributeAtIndex", [C.c_void_p, C.c_uint, C.c_char_p, C.c_uint], None),
+    ("LLVMGetTarget", [C.c_void_p], C.c_char_p),
+    ("LLVMGetModuleDataLayout", [C.c_void_p], C.c_void_p),
+    ("LLVMGetInstructionOpcode", [C.c_void_p], C.c_int),
+    ("LLVMGetAllocatedType", [C.c_void_p], C.c_void_p),
+    ("LLVMTypeIsSized", [C.c_void_p], C.c_int),
+    ("LLVMABISizeOfType", [C.c_void_p, C.c_void_p], C.c_ulonglong),
+    ("LLVMIsAConstantInt", [C.c_void_p], C.c_void_p),
+    ("LLVMTypeOf", [C.c_void_p], C.c_void_p),
+    ("LLVMGetIntTypeWidth", [C.c_void_p], C.c_uint),
+    ("LLVMConstIntGetZExtValue", [C.c_void_p], C.c_ulonglong),
+    ("LLVMGetLinkage", [C.c_void_p], C.c_int),
+    ("LLVMGetFirstUse", [C.c_void_p], C.c_void_p),
+    ("LLVMGetNextUse", [C.c_void_p], C.c_void_p),
+    ("LLVMGetUser", [C.c_void_p], C.c_void_p),
+    ("LLVMIsACallInst", [C.c_void_p], C.c_void_p),
+    ("LLVMIsAInvokeInst", [C.c_void_p], C.c_void_p),
+    ("LLVMIsACallBrInst", [C.c_void_p], C.c_void_p),
+    ("LLVMGetCalledValue", [C.c_void_p], C.c_void_p),
+    ("LLVMGetInstructionParent", [C.c_void_p], C.c_void_p),
+    ("LLVMGetBasicBlockParent", [C.c_void_p], C.c_void_p),
+)
+
+
 def _load_extended_libllvm(libllvm_path: pathlib.Path | str) -> C.CDLL:
     lib = _load_libllvm(str(libllvm_path))
-    lib.LLVMCreateStringAttribute.argtypes = [
-        C.c_void_p,
-        C.c_char_p,
-        C.c_uint,
-        C.c_char_p,
-        C.c_uint,
-    ]
-    lib.LLVMCreateStringAttribute.restype = C.c_void_p
-    lib.LLVMGetTarget.argtypes = [C.c_void_p]
-    lib.LLVMGetTarget.restype = C.c_char_p
+    for name, argtypes, restype in _EXTENDED_LLVM_SIGS:
+        sym = getattr(lib, name)
+        sym.argtypes = argtypes
+        sym.restype = restype
     return lib
+
+
+def _resolve_enum_attr_kinds(lib: Any) -> dict[str, int]:
+    names = (b"minsize", b"optsize", b"cold", b"noinline", b"alwaysinline", b"optnone", b"naked")
+    kinds = {
+        raw.decode("ascii"): int(lib.LLVMGetEnumAttributeKindForName(raw, len(raw)))
+        for raw in names
+    }
+    if not all(kinds.values()):
+        raise SplitOptError("libLLVM failed to resolve a required enum attribute kind")
+    return kinds
+
+
+def _make_cold_frame_checker(
+    lib: Any,
+    data_layout: Any,
+    *,
+    max_alloca: int,
+    max_insns: int,
+):
+    first_bb = lib.LLVMGetFirstBasicBlock
+    next_bb = lib.LLVMGetNextBasicBlock
+    first_inst = lib.LLVMGetFirstInstruction
+    next_inst = lib.LLVMGetNextInstruction
+    get_opcode = lib.LLVMGetInstructionOpcode
+    get_alloc_ty = lib.LLVMGetAllocatedType
+    type_is_sized = lib.LLVMTypeIsSized
+    abi_size = lib.LLVMABISizeOfType
+    get_num_ops = lib.LLVMGetNumOperands
+    get_op = lib.LLVMGetOperand
+    is_const_int = lib.LLVMIsAConstantInt
+    type_of = lib.LLVMTypeOf
+    int_width = lib.LLVMGetIntTypeWidth
+    const_zext = lib.LLVMConstIntGetZExtValue
+
+    def exceeds(fn: Any) -> bool:
+        insns = 0
+        alloca_bytes = 0
+        bb = first_bb(fn)
+        while bb:
+            inst = first_inst(bb)
+            while inst:
+                insns += 1
+                if insns >= max_insns:
+                    return True
+                if data_layout and get_opcode(inst) == LLVM_OPCODE_ALLOCA:
+                    alloc_ty = get_alloc_ty(inst)
+                    if alloc_ty and type_is_sized(alloc_ty):
+                        elem_bytes = int(abi_size(data_layout, alloc_ty))
+                        if elem_bytes > 0:
+                            count = 1
+                            if get_num_ops(inst) >= 1:
+                                arr_size = get_op(inst, 0)
+                                if arr_size and is_const_int(arr_size):
+                                    if int_width(type_of(arr_size)) > 64:
+                                        return True
+                                    count = int(const_zext(arr_size))
+                            alloca_bytes += elem_bytes * count
+                            if alloca_bytes >= max_alloca:
+                                return True
+                inst = next_inst(inst)
+            bb = next_bb(bb)
+        return False
+
+    return exceeds
 
 
 def annotate_bitcode(
@@ -504,6 +601,9 @@ def annotate_bitcode(
     *,
     libllvm_path: pathlib.Path | str,
     cold_mode: str = "oz",
+    cold_frame_guard: bool = True,
+    cold_frame_max_alloca: int = DEFAULT_COLD_FRAME_MAX_ALLOCA,
+    cold_frame_max_insns: int = DEFAULT_COLD_FRAME_MAX_INSNS,
 ) -> dict[str, Any]:
     """Classify and optionally annotate every defined function in `in_bc`.
 
@@ -515,31 +615,51 @@ def annotate_bitcode(
     `optsize` (`os`) alongside their existing `cold` attribute. Non-hot,
     non-`std_neutral` `noinline` functions (without `cold`) receive
     `minsize` + `cold` (`oz`) or `optsize` (`os`) while preserving `noinline`.
+    When `cold_frame_guard` is enabled, non-`noinline` cold and non-hot
+    `already_cold` functions reaching `cold_frame_max_alloca` static alloca
+    bytes or `cold_frame_max_insns` instructions also receive `noinline` so
+    `opt`'s single-caller inlining bonus cannot glue mega-frames together.
     """
     if cold_mode not in COLD_MODES:
         raise SplitOptError(f"unsupported cold mode: {cold_mode}")
+    if cold_frame_max_alloca < 1:
+        raise SplitOptError(f"cold_frame_max_alloca must be >= 1 (got {cold_frame_max_alloca})")
+    if cold_frame_max_insns < 1:
+        raise SplitOptError(f"cold_frame_max_insns must be >= 1 (got {cold_frame_max_insns})")
     lib = _load_extended_libllvm(libllvm_path)
     ctx, mod = _load_module(lib, in_bc)
     try:
         raw_triple = lib.LLVMGetTarget(mod)
         module_triple = raw_triple.decode("utf-8", "replace") if raw_triple else ""
 
-        k_min = lib.LLVMGetEnumAttributeKindForName(b"minsize", 7)
-        k_opt = lib.LLVMGetEnumAttributeKindForName(b"optsize", 7)
-        k_cold = lib.LLVMGetEnumAttributeKindForName(b"cold", 4)
-        k_noinline = lib.LLVMGetEnumAttributeKindForName(b"noinline", 8)
-        k_alwaysinline = lib.LLVMGetEnumAttributeKindForName(b"alwaysinline", 12)
-        k_optnone = lib.LLVMGetEnumAttributeKindForName(b"optnone", 7)
-        k_naked = lib.LLVMGetEnumAttributeKindForName(b"naked", 5)
-        if not all((k_min, k_opt, k_cold, k_noinline, k_alwaysinline, k_optnone, k_naked)):
-            raise SplitOptError("libLLVM failed to resolve a required enum attribute kind")
+        kinds = _resolve_enum_attr_kinds(lib)
+        k_min = kinds["minsize"]
+        k_opt = kinds["optsize"]
+        k_cold = kinds["cold"]
+        k_noinline = kinds["noinline"]
+        k_alwaysinline = kinds["alwaysinline"]
+        k_optnone = kinds["optnone"]
+        k_naked = kinds["naked"]
 
         write = out_bc is not None
         a_min = lib.LLVMCreateEnumAttribute(ctx, k_min, 0) if write else None
         a_opt = lib.LLVMCreateEnumAttribute(ctx, k_opt, 0) if write else None
         a_cold = lib.LLVMCreateEnumAttribute(ctx, k_cold, 0) if write else None
+        a_noinline = lib.LLVMCreateEnumAttribute(ctx, k_noinline, 0) if write else None
         a_noout = (
-            lib.LLVMCreateStringAttribute(ctx, b"nooutline", 9, b"", 0) if write else None
+            lib.LLVMCreateStringAttribute(ctx, NOOUTLINE_ATTR, len(NOOUTLINE_ATTR), b"", 0)
+            if write
+            else None
+        )
+        frame_checker = (
+            _make_cold_frame_checker(
+                lib,
+                lib.LLVMGetModuleDataLayout(mod),
+                max_alloca=cold_frame_max_alloca,
+                max_insns=cold_frame_max_insns,
+            )
+            if cold_frame_guard
+            else None
         )
 
         counts: Counter[str] = Counter()
@@ -585,14 +705,19 @@ def annotate_bitcode(
                     if match_rules(name, hot_rules) is not None:
                         counts["hot_already_cold"] += 1
                         counts["untouched"] += 1
-                    elif cold_mode == "oz":
-                        if write:
-                            lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_min)
-                        counts["tagged_minsize_already_cold"] += 1
                     else:
-                        if write:
-                            lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_opt)
-                        counts["tagged_optsize_already_cold"] += 1
+                        if cold_mode == "oz":
+                            if write:
+                                lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_min)
+                            counts["tagged_minsize_already_cold"] += 1
+                        else:
+                            if write:
+                                lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_opt)
+                            counts["tagged_optsize_already_cold"] += 1
+                        if frame_checker is not None and not has_noinline and frame_checker(fn):
+                            if write:
+                                lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_noinline)
+                            counts["cold_frame_guarded"] += 1
                 elif bucket == CLASS_HOT:
                     counts["hot"] += 1
                     if has_noinline:
@@ -626,6 +751,10 @@ def annotate_bitcode(
                         if write:
                             lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_opt)
                         counts["tagged_optsize"] += 1
+                    if frame_checker is not None and not has_noinline and frame_checker(fn):
+                        if write:
+                            lib.LLVMAddAttributeAtIndex(fn, ATTR_INDEX_FUNCTION, a_noinline)
+                        counts["cold_frame_guarded"] += 1
             fn = lib.LLVMGetNextFunction(fn)
 
         if out_bc is not None:
@@ -653,6 +782,7 @@ def annotate_bitcode(
         "hot_noinline": counts["hot_noinline"],
         "std_neutral_noinline": counts["std_neutral_noinline"],
         "cold_noinline": counts["cold_noinline"],
+        "cold_frame_guarded": counts["cold_frame_guarded"],
         "skipped": counts["skipped"],
         "skipped_noinline": counts["skipped_noinline"],
         "skipped_special": counts["skipped_special"],
@@ -664,6 +794,161 @@ def annotate_bitcode(
         "untouched": counts["untouched"],
         "hot_prefix_hits": {rule: hot_hits.get(rule, 0) for rule in hot_rules.include_rules},
         "std_prefix_hits": {rule: std_hits.get(rule, 0) for rule in std_rules.include_rules},
+    }
+
+
+def resolve_pinned_std_neutral(
+    candidates: Iterable[_NodeT],
+    initially_pinned: Iterable[_NodeT],
+    callees_by_caller: Mapping[_NodeT, Iterable[_NodeT]],
+) -> set[_NodeT]:
+    """Propagate pinning from callers to candidate `std_neutral` callees."""
+    candidate_set = set(candidates)
+    pinned = set(initially_pinned) & candidate_set
+    worklist = list(pinned)
+    while worklist:
+        caller = worklist.pop()
+        for callee in callees_by_caller.get(caller, ()):
+            if callee in candidate_set and callee not in pinned:
+                pinned.add(callee)
+                worklist.append(callee)
+    return pinned
+
+
+def cool_cold_only_std_neutral(
+    in_bc: pathlib.Path,
+    out_bc: pathlib.Path | None,
+    hot_rules: RuleSet,
+    std_rules: RuleSet,
+    *,
+    libllvm_path: pathlib.Path | str,
+    cold_mode: str = "oz",
+) -> dict[str, int]:
+    """Cool surviving post-`opt` `std_neutral` functions reachable only from cold code.
+
+    Inspects every defined `std_neutral` function that is not hot-matched, not
+    already size-tagged (`minsize` in `oz`, `minsize`/`optsize` in `os`), and
+    not `alwaysinline`/`optnone`/`naked`. A candidate is pinned if it has
+    non-internal/non-private linkage, any use other than as the sole direct
+    callee of a `call`/`invoke`/`callbr` instruction, any direct caller that is
+    neither a cold-sized function nor a candidate, or (via fixed point) any
+    pinned candidate caller. Every remaining unpinned candidate has
+    `"nooutline"` removed and receives `minsize` (`oz`) or `optsize` (`os`)
+    plus `cold`.
+    """
+    if cold_mode not in COLD_MODES:
+        raise SplitOptError(f"unsupported cold mode: {cold_mode}")
+    lib = _load_extended_libllvm(libllvm_path)
+    ctx, mod = _load_module(lib, in_bc)
+    try:
+        kinds = _resolve_enum_attr_kinds(lib)
+        k_min = kinds["minsize"]
+        k_opt = kinds["optsize"]
+        k_cold = kinds["cold"]
+        k_alwaysinline = kinds["alwaysinline"]
+        k_optnone = kinds["optnone"]
+        k_naked = kinds["naked"]
+
+        get_attr = lib.LLVMGetEnumAttributeAtIndex
+        is_decl = lib.LLVMIsDeclaration
+        get_linkage = lib.LLVMGetLinkage
+        local_linkages = (LLVM_LINKAGE_INTERNAL, LLVM_LINKAGE_PRIVATE)
+
+        cold_caller_fns: set[Any] = set()
+        candidates: list[Any] = []
+        initially_pinned: set[Any] = set()
+
+        fn = lib.LLVMGetFirstFunction(mod)
+        while fn:
+            if not is_decl(fn):
+                has_min = bool(get_attr(fn, ATTR_INDEX_FUNCTION, k_min))
+                has_opt = bool(get_attr(fn, ATTR_INDEX_FUNCTION, k_opt))
+                is_already_sized = has_min or (cold_mode == "os" and has_opt)
+                if is_already_sized:
+                    cold_caller_fns.add(fn)
+                else:
+                    name = _value_name(lib, fn)
+                    if (
+                        not name.startswith("llvm.")
+                        and not get_attr(fn, ATTR_INDEX_FUNCTION, k_alwaysinline)
+                        and not get_attr(fn, ATTR_INDEX_FUNCTION, k_optnone)
+                        and not get_attr(fn, ATTR_INDEX_FUNCTION, k_naked)
+                        and match_rules(name, hot_rules) is None
+                        and match_rules(name, std_rules) is not None
+                    ):
+                        candidates.append(fn)
+                        if get_linkage(fn) not in local_linkages:
+                            initially_pinned.add(fn)
+            fn = lib.LLVMGetNextFunction(fn)
+
+        candidate_set = set(candidates)
+        callees_by_caller: dict[Any, list[Any]] = {}
+        first_use = lib.LLVMGetFirstUse
+        next_use = lib.LLVMGetNextUse
+        get_user = lib.LLVMGetUser
+        is_call = lib.LLVMIsACallInst
+        is_invoke = lib.LLVMIsAInvokeInst
+        is_callbr = lib.LLVMIsACallBrInst
+        get_called_value = lib.LLVMGetCalledValue
+        get_inst_parent = lib.LLVMGetInstructionParent
+        get_bb_parent = lib.LLVMGetBasicBlockParent
+
+        for cand in candidates:
+            if cand in initially_pinned:
+                continue
+            seen_call_users: set[Any] = set()
+            use = first_use(cand)
+            while use:
+                user = get_user(use)
+                if (
+                    not user
+                    or user in seen_call_users
+                    or not (is_call(user) or is_invoke(user) or is_callbr(user))
+                    or get_called_value(user) != cand
+                ):
+                    initially_pinned.add(cand)
+                    break
+                seen_call_users.add(user)
+                bb = get_inst_parent(user)
+                caller = get_bb_parent(bb) if bb else None
+                if not caller:
+                    initially_pinned.add(cand)
+                    break
+                if caller in candidate_set:
+                    callees_by_caller.setdefault(caller, []).append(cand)
+                elif caller not in cold_caller_fns:
+                    initially_pinned.add(cand)
+                    break
+                use = next_use(use)
+
+        pinned = resolve_pinned_std_neutral(candidates, initially_pinned, callees_by_caller)
+        to_cool = [cand for cand in candidates if cand not in pinned]
+
+        if out_bc is not None:
+            if to_cool:
+                a_size = lib.LLVMCreateEnumAttribute(
+                    ctx, k_min if cold_mode == "oz" else k_opt, 0
+                )
+                a_cold = lib.LLVMCreateEnumAttribute(ctx, k_cold, 0)
+                remove_str_attr = lib.LLVMRemoveStringAttributeAtIndex
+                add_attr = lib.LLVMAddAttributeAtIndex
+                noout_len = len(NOOUTLINE_ATTR)
+                for cand in to_cool:
+                    remove_str_attr(cand, ATTR_INDEX_FUNCTION, NOOUTLINE_ATTR, noout_len)
+                    add_attr(cand, ATTR_INDEX_FUNCTION, a_size)
+                    add_attr(cand, ATTR_INDEX_FUNCTION, a_cold)
+            out_bc.parent.mkdir(parents=True, exist_ok=True)
+            rc = lib.LLVMWriteBitcodeToFile(mod, str(out_bc).encode("utf-8"))
+            if rc != 0:
+                raise SplitOptError(f"LLVMWriteBitcodeToFile failed for {out_bc}")
+    finally:
+        lib.LLVMDisposeModule(mod)
+        lib.LLVMContextDispose(ctx)
+
+    return {
+        "candidates": len(candidates),
+        "cooled_std_neutral": len(to_cool),
+        "pinned_std_neutral": len(pinned),
     }
 
 
@@ -1287,6 +1572,34 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: enabled on aarch64, disabled on non-aarch64; aarch64 targets only).",
     )
     parser.add_argument(
+        "--cold-frame-guard",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Attach noinline pre-opt to cold functions exceeding --cold-frame-max-alloca "
+        "or --cold-frame-max-insns (default: enabled).",
+    )
+    parser.add_argument(
+        "--cold-frame-max-alloca",
+        type=int,
+        default=DEFAULT_COLD_FRAME_MAX_ALLOCA,
+        help="Static alloca byte threshold for --cold-frame-guard "
+        f"(default: {DEFAULT_COLD_FRAME_MAX_ALLOCA}).",
+    )
+    parser.add_argument(
+        "--cold-frame-max-insns",
+        type=int,
+        default=DEFAULT_COLD_FRAME_MAX_INSNS,
+        help="Instruction count threshold for --cold-frame-guard "
+        f"(default: {DEFAULT_COLD_FRAME_MAX_INSNS}).",
+    )
+    parser.add_argument(
+        "--cool-cold-std",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Post-opt, remove nooutline and tag surviving strictly cold-only std_neutral "
+        "functions for size + cold (default: enabled).",
+    )
+    parser.add_argument(
         "--data-size-passes",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1369,6 +1682,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error(
             f"--cold-machine-outliner is only supported on aarch64 targets (got {args.target})"
         )
+    if args.cold_frame_max_alloca < 1:
+        parser.error("--cold-frame-max-alloca must be >= 1")
+    if args.cold_frame_max_insns < 1:
+        parser.error("--cold-frame-max-insns must be >= 1")
     return args
 
 
@@ -1445,13 +1762,18 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         std_rules,
         libllvm_path=libllvm_path,
         cold_mode=args.cold_mode,
+        cold_frame_guard=args.cold_frame_guard,
+        cold_frame_max_alloca=args.cold_frame_max_alloca,
+        cold_frame_max_insns=args.cold_frame_max_insns,
     )
     timings["annotate"] = round(time.perf_counter() - ann_t0, 4)
     sizes["annotated_bc"] = annotated_bc.stat().st_size
+    cold_frame_guarded = int(annotation.get("cold_frame_guarded", 0))
     print(
         f"[annotate] total={annotation['total_defined']} hot={annotation['hot']} "
         f"std_neutral={annotation['std_neutral']} cold={annotation['cold']} "
         f"cold_noinline={annotation['cold_noinline']} "
+        f"cold_frame_guarded={cold_frame_guarded} "
         f"already_cold={annotation['already_cold']} skipped={annotation['skipped']} "
         f"wall={timings['annotate']:.3f}s",
         flush=True,
@@ -1465,12 +1787,41 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
     commands["opt"] = opt_cmd
     sizes["opt_bc"] = opt_bc.stat().st_size
 
-    codegen_bc = opt_bc
+    post_opt_bc = opt_bc
+    cooled_bc: pathlib.Path | None = None
+    cool_stats: dict[str, int] = {
+        "candidates": 0,
+        "cooled_std_neutral": 0,
+        "pinned_std_neutral": 0,
+    }
+    if args.cool_cold_std:
+        cooled_bc = work_dir / f"{args.artifact}.cooled.bc"
+        cool_t0 = time.perf_counter()
+        cool_stats = cool_cold_only_std_neutral(
+            opt_bc,
+            cooled_bc,
+            hot_rules,
+            std_rules,
+            libllvm_path=libllvm_path,
+            cold_mode=args.cold_mode,
+        )
+        timings["cool_cold_std"] = round(time.perf_counter() - cool_t0, 4)
+        sizes["cooled_bc"] = cooled_bc.stat().st_size
+        print(
+            f"[cool-cold-std] candidates={cool_stats['candidates']} "
+            f"cooled={cool_stats['cooled_std_neutral']} "
+            f"pinned={cool_stats['pinned_std_neutral']} "
+            f"wall={timings['cool_cold_std']:.3f}s",
+            flush=True,
+        )
+        post_opt_bc = cooled_bc
+
+    codegen_bc = post_opt_bc
     data_size_passes: list[dict[str, Any]] = []
     rodata_exclude_count = 0
     if args.data_size_passes:
         codegen_bc, data_size_passes, pass_cmds = run_data_size_passes(
-            opt_bc,
+            post_opt_bc,
             work_dir,
             artifact=args.artifact,
             opt_path=opt_path,
@@ -1552,6 +1903,13 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         "optimize": OPTIMIZE_MODE,
         "cold_mode": args.cold_mode,
         "cold_machine_outliner": args.cold_machine_outliner,
+        "cold_frame_guard": args.cold_frame_guard,
+        "cold_frame_max_alloca": args.cold_frame_max_alloca,
+        "cold_frame_max_insns": args.cold_frame_max_insns,
+        "cold_frame_guarded": cold_frame_guarded,
+        "cool_cold_std": args.cool_cold_std,
+        "cooled_std_neutral": int(cool_stats.get("cooled_std_neutral", 0)),
+        "pinned_std_neutral": int(cool_stats.get("pinned_std_neutral", 0)),
         "data_size_passes_enabled": args.data_size_passes,
         "compact_error_names": bool(
             args.data_size_passes and args.artifact == "fx" and not args.no_compact_error_names
@@ -1577,6 +1935,7 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         "outputs": {
             "annotated_bc": str(annotated_bc),
             "opt_bc": str(opt_bc),
+            "cooled_bc": str(cooled_bc) if cooled_bc is not None else None,
             "codegen_bc": str(codegen_bc),
             "object": str(obj_path),
             "kept_object": str(kept_obj) if kept_obj is not None else None,
