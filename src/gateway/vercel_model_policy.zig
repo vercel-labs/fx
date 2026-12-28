@@ -850,7 +850,8 @@ const deepseek_vision_image_limits: image_data.ImageLimits = .{
 };
 const openai_image_limits: image_data.ImageLimits = .{ .max_images = 1500, .cliff = null };
 const gemini_gateway_image_limits: image_data.ImageLimits = .{ .max_images = 3000, .cliff = null };
-const gemini_studio_image_limits: image_data.ImageLimits = .{ .max_images = 3600, .cliff = null };
+// A tool result takes PNG, JPEG, and WebP only (aistudio.google.com/docs/function-calling).
+const gemini_studio_image_limits: image_data.ImageLimits = .{ .max_images = 3600, .cliff = null, .tool_gifs = false };
 
 const large_image_claude_families = [_][]const u8{
     "claude-opus-",

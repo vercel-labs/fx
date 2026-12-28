@@ -2884,6 +2884,140 @@ class DifferentialAndRefreshRegressionTests(unittest.TestCase):
                 else:
                     self.assertNotIn("allowed_functions", captured[0])
 
+    def test_distributed_candidate_and_heavy_relink_cold_pre_minsize_callers(self) -> None:
+        from unittest import mock
+        from scripts.pgso import pipeline, qualify
+        from scripts.pgso.model import BuildIdentity
+        from scripts.pgso.pipeline import PipelinePaths
+
+        class _Stop(Exception):
+            pass
+
+        # 1. Full distributed mode (distributed.py:2003): selector="fx" must keep cold-pre-minsize off.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            seed_paths = PipelinePaths.create(root / "seed")
+            seed_paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+            seed_paths.control_binary.write_bytes(b"ctrl")
+            seed_paths.merged_profile.write_bytes(b"prof")
+            seed_paths.bitcode.write_bytes(b"BC\xc0\xde")
+            bench_prof = root / "bench.profdata"
+            bench_prof.write_bytes(b"bench")
+            shards_dir = root / "shards"
+            shards_dir.mkdir()
+            (shards_dir / "profile.profdata").write_bytes(b"shard")
+            (shards_dir / "manifest.json").write_text(
+                json.dumps({"profile_sha256": hashlib.sha256(b"shard").hexdigest()}),
+                encoding="utf-8",
+            )
+            identity = BuildIdentity(
+                source_sha="a" * 40,
+                target="aarch64-linux",
+                host_arch="aarch64",
+                zig_version="0.17.1",
+                llvm_version="22.1.8",
+                bitcode_sha256=hashlib.sha256(b"BC\xc0\xde").hexdigest(),
+                corpus_sha256="c" * 64,
+                update_channel="stable",
+                generation_flags=(),
+            )
+            seed_evidence = {"instrumented": {"sha256": "d" * 64}, "control": {"sha256": "e" * 64}}
+            fake_tc = mock.Mock(
+                target="aarch64-linux",
+                platform=mock.Mock(
+                    STARTUP_SCENARIOS=("direct-help",),
+                    STARTUP_EXCLUDE_SCENARIOS=("direct-help",),
+                    control_identity_from_evidence=mock.Mock(return_value={"arch": "aarch64"}),
+                ),
+            )
+            fake_corpus = mock.Mock(scenarios=(), manifest_sha256=identity.corpus_sha256)
+            linked = {"file_index": mock.Mock(pair=mock.Mock(merged_profile=bench_prof))}
+            seen_fx: list[tuple[str, bool]] = []
+
+            def fake_apply(_tc, paths, _sha, **kwargs):
+                explicit = kwargs.get("enable_cold_pre_minsize")
+                effective = (
+                    pipeline.cold_pre_minsize_enabled(paths.selector)
+                    if explicit is None
+                    else explicit
+                )
+                seen_fx.append((paths.selector, bool(effective)))
+                raise _Stop()
+
+            args = distributed._parser().parse_args([
+                "candidate",
+                "--seed-dir", str(root / "seed"),
+                "--shards-dir", str(shards_dir),
+                "--output-dir", str(root / "out"),
+                "--llvm-bin", "/tmp/llvm/bin",
+            ])
+            with (
+                mock.patch.object(distributed, "load_corpus", return_value=fake_corpus),
+                mock.patch.object(distributed, "_load_seed", return_value=(seed_paths, seed_evidence, identity)),
+                mock.patch.object(distributed.Toolchain, "discover", return_value=fake_tc),
+                mock.patch.object(distributed, "_validate_toolchain"),
+                mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}),
+                mock.patch.object(distributed, "merge_profile_batch", return_value=1),
+                mock.patch.object(distributed, "collect_startup_profiles", return_value={}),
+                mock.patch.object(distributed, "build_profile_linked_benchmarks", return_value=linked),
+                mock.patch.object(distributed, "exempt_cold_startup_functions", return_value={}),
+                mock.patch.object(distributed, "collect_no_merge_functions", return_value=None),
+                mock.patch.object(distributed, "collect_cold_rodata_exclude_functions", return_value=None),
+                mock.patch.object(distributed, "apply_profile", side_effect=fake_apply),
+                self.assertRaises(_Stop),
+            ):
+                distributed.run_candidate(args)
+            self.assertEqual([("fx", False)], seen_fx)
+
+        # 2. Heavy benchmark relink (qualify.py:1111): selector="ui_activity" must keep cold-pre-minsize on.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            prod_paths = PipelinePaths.create(root / "prod")
+            prod_paths.merged_profile.write_bytes(b"prod-prof")
+            pair_paths = PipelinePaths.create(root / "prod/heavy/ui_activity", selector="ui_activity")
+            pair_paths.bitcode.write_bytes(b"BC\xc0\xde")
+            plan = next(p for p in qualify.BENCHMARK_PLANS if p.selector == "ui_activity")
+            pair = qualify.BenchmarkPair(
+                selector=plan.selector,
+                control_binary=pair_paths.control_binary,
+                candidate_binary=pair_paths.candidate_binary,
+                bitcode_sha256=hashlib.sha256(b"BC\xc0\xde").hexdigest(),
+                merged_raw_profiles=1,
+                merged_profile=pair_paths.merged_profile,
+                profile_use_ir=pair_paths.profile_use_ir,
+                candidate_profile=pair_paths.merged_profile,
+                bitcode=pair_paths.bitcode,
+            )
+            supp_path = root / "supp.proftext"
+            supp_path.write_text("", encoding="utf-8")
+            supp = qualify.ProfileSupplement(
+                text="",
+                function_names=("fx;ui.activity.step",),
+                total_counter_value=10,
+                source_function_names=(f"{plan.profile_module};ui.activity.step",),
+            )
+            linked_bench = qualify.ProfileLinkedBenchmark(pair=pair, supplement_path=supp_path, supplement=supp)
+            seen_heavy: list[tuple[str, bool]] = []
+
+            def fake_heavy_apply(_tc, paths, _sha, **kwargs):
+                explicit = kwargs.get("enable_cold_pre_minsize")
+                effective = (
+                    pipeline.cold_pre_minsize_enabled(paths.selector)
+                    if explicit is None
+                    else explicit
+                )
+                seen_heavy.append((paths.selector, bool(effective)))
+                raise _Stop()
+
+            mapped = mock.Mock(compatible_function_names=("ui.activity.step",))
+            with (
+                mock.patch.object(qualify, "create_mapped_benchmark_profile", return_value=mapped),
+                mock.patch.object(qualify, "apply_profile", side_effect=fake_heavy_apply),
+                self.assertRaises(_Stop),
+            ):
+                qualify.relink_profile_linked_benchmark(mock.Mock(), prod_paths, plan, linked_bench)
+            self.assertEqual([("ui_activity", True)], seen_heavy)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -378,7 +378,6 @@ pub const Config = struct {
     skill_root_policy: skill_contract.RootPolicy,
     ignored_list_entries: []const []const u8,
     max_list_entries: usize,
-    max_read_file_bytes: usize,
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
@@ -2629,7 +2628,6 @@ fn runNonInteractiveWithDeps(
                 .prompt_policy = cfg.prompt_policy,
                 .ignored_list_entries = cfg.ignored_list_entries,
                 .max_list_entries = cfg.max_list_entries,
-                .max_read_file_bytes = cfg.max_read_file_bytes,
                 .max_read_file_lines = cfg.max_read_file_lines,
                 .max_read_file_line_len = cfg.max_read_file_line_len,
                 .max_command_output_bytes = cfg.max_command_output_bytes,
@@ -6374,7 +6372,6 @@ fn workflowConfig(cfg: Config) @import("cli_ask.zig").Config {
         .skill_root_policy = cfg.skill_root_policy,
         .ignored_list_entries = cfg.ignored_list_entries,
         .max_list_entries = cfg.max_list_entries,
-        .max_read_file_bytes = cfg.max_read_file_bytes,
         .max_read_file_lines = cfg.max_read_file_lines,
         .max_read_file_line_len = cfg.max_read_file_line_len,
         .max_command_output_bytes = cfg.max_command_output_bytes,
@@ -8590,7 +8587,6 @@ test "ACP command routes parsed options and launch config through the injected r
                 std.mem.eql(u8, cfg.prompt_policy.system_prompt, expected.prompt_policy.system_prompt) and
                 cfg.ignored_list_entries.len == expected.ignored_list_entries.len and
                 cfg.max_list_entries == expected.max_list_entries and
-                cfg.max_read_file_bytes == expected.max_read_file_bytes and
                 cfg.max_read_file_lines == expected.max_read_file_lines and
                 cfg.max_read_file_line_len == expected.max_read_file_line_len and
                 cfg.max_command_output_bytes == expected.max_command_output_bytes and
@@ -11467,7 +11463,6 @@ fn testConfig() Config {
         .skill_root_policy = .{ .managed_root_source = .global_fx },
         .ignored_list_entries = &.{},
         .max_list_entries = 10,
-        .max_read_file_bytes = 1024,
         .max_read_file_lines = 100,
         .max_read_file_line_len = 200,
         .max_command_output_bytes = 4096,

@@ -172,6 +172,36 @@ for (const { message, code = "invalid_request", sent, shows } of [
   else assert.doesNotMatch(text, /without the/);
 }
 
+// 2c. A model that only makes images: Google refuses it, or it answers with only
+// an image. Each ends on a clear error after one request, never on "Done.".
+// The app holds the key, so fx never repeats Google's own sentence.
+{
+  const onlyImage = sse(
+    ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_image", status: "in_progress", object: "interaction", model: "gemini-3.1-flash-image" } }],
+    ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+    ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "image", mime_type: "image/png", data: "A".repeat(2_000_000) } }],
+    ["step.stop", { event_type: "step.stop", index: 0 }],
+    ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_image", status: "completed", usage: { total_input_tokens: 12, total_output_tokens: 1290 } } }],
+    ["done", "[DONE]"],
+  );
+  const refusal = () => Response.json({ error: { code: "invalid_request", message: "Function calling is not enabled. gm-model-key" } }, { status: 400 });
+  // fx keeps the answered turn in the session, so it ends with end_turn, as its
+  // other kept failures do (tests/tla/acp/AcpStopReasons.tla).
+  for (const [answer, stopReason, shows, model = "gemini-3.1-flash-image"] of [
+    [() => onlyImage, "end_turn", /gemini-3\.1-flash-image answered with only an image or other media, which fx cannot show\. Choose a chat model\./],
+    [refusal, "refused", /gemini-3\.1-flash-image is not made for chat\. Choose a chat model\./],
+    [refusal, "refused", /Gemini request failed \(HTTP 400\)\./, "gemini-4-hydrogen"],
+  ]) {
+    const world = googleWorld({ answer });
+    const { result, text, turnEvents } = await runTurn({ model, fetch: world.fetch, credentials: () => ({ apiKey: "gm-model-key" }) }, "draw a cat");
+    assert.equal(world.log.length, 1);
+    assert.match(text + JSON.stringify(turnEvents), shows);
+    assert.equal(result.stopReason, stopReason);
+    assert.doesNotMatch(text, /Done\.|Google says/);
+    assertNoSecrets(turnEvents, ["gm-model-key"]);
+  }
+}
+
 // 3. A tool call round-trips through Gemini Interactions, preserving thought replay.
 {
   const world = googleWorld({ answer: (index) => index === 0 ? toolCallReply : textReply("alpha is beta") });
@@ -191,6 +221,25 @@ for (const { message, code = "invalid_request", sent, shows } of [
   assert.match(secondInput, /sig-step-0/, "thought signature replays on the next turn");
   assert.match(secondInput, /value of alpha is beta/);
   assert.equal(second.headers.get("x-goog-api-key"), "gm-tools");
+}
+
+// 3b. An image a host tool returns rides in its function result.
+{
+  const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=";
+  const world = googleWorld({ answer: (index) => index === 0 ? toolCallReply : textReply("a small dot") });
+  const lookup = {
+    name: "lookup",
+    description: "Looks up a picture",
+    idempotent: true,
+    inputSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+    execute: async () => ({ type: "libfx.tool-result", text: "the picture", images: [{ type: "image", data, mimeType: "image/png" }] }),
+  };
+  const { result, text } = await runTurn({ fetch: world.fetch, credentials: () => ({ apiKey: "gm-tool-image" }), tools: [lookup] }, "look up alpha");
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(text, "a small dot");
+  const step = JSON.parse(replyRequests(world.log)[1].body).input.find((entry) => entry.type === "function_result");
+  assert.deepEqual(step.result.at(-1), { type: "image", mime_type: "image/png", data });
+  assert.match(step.result[0].text, /the picture/);
 }
 
 // 4. A server that quotes the Gemini API key back in an error never leaks it

@@ -10,6 +10,7 @@ const image_attachments = @import("../../images/image_attachments.zig");
 const image_data = @import("../../images/image_data.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const execution_memory = @import("execution_memory.zig");
 
 const Allocator = std.mem.Allocator;
@@ -187,7 +188,7 @@ pub noinline fn projectNativeImages(
     learned_request_bytes: ?usize,
     tool_text_limit: usize,
 ) Allocator.Error!NativeProjection {
-    const absolute = try filterImageDimensions(arena, cache_alloc, cache, messages, provider_limits.max_dimension_px, std.math.maxInt(usize), tool_text_limit);
+    const absolute = try filterImageDimensions(arena, cache_alloc, cache, messages, provider_limits.max_dimension_px, provider_limits.tool_gifs, std.math.maxInt(usize), tool_text_limit);
     const pre_build_sizes = try imageSizes(arena, absolute.messages);
     const prebuild = try withholdImagesPastLimit(arena, absolute.messages, .{
         .max_request_bytes = largestRequestBytes(learned_request_bytes),
@@ -196,7 +197,7 @@ pub noinline fn projectNativeImages(
     const remaining = pre_build_sizes.len - prebuild.withheld;
     const cliff = if (provider_limits.cliff) |c|
         if (remaining > c.max_full_res_images)
-            try filterImageDimensions(arena, cache_alloc, cache, prebuild.messages, c.max_dimension_px, remaining - c.max_full_res_images, tool_text_limit)
+            try filterImageDimensions(arena, cache_alloc, cache, prebuild.messages, c.max_dimension_px, true, remaining - c.max_full_res_images, tool_text_limit)
         else
             DimensionProjection{ .messages = prebuild.messages }
     else
@@ -221,6 +222,7 @@ fn filterImageDimensions(
     cache: *image_attachments.AttachmentDimensionCache,
     messages: []const ChatMessage,
     max_dimension: u32,
+    tool_gifs: bool,
     max_drops: usize,
     tool_text_limit: usize,
 ) Allocator.Error!DimensionProjection {
@@ -281,7 +283,7 @@ fn filterImageDimensions(
                         .dimensions_exceed_limit
                     else if (image.data.len > image_data.max_encoded_image_bytes)
                         .encoded_too_large
-                    else if (!image_data.supportedMediaType(image.mime_type))
+                    else if (!image_data.supportedMediaType(image.mime_type) or (!tool_gifs and std.mem.eql(u8, image.mime_type, "image/gif")))
                         .unsupported_media_type
                     else
                         null
@@ -295,7 +297,10 @@ fn filterImageDimensions(
                     kept_tool_images = try .initCapacity(arena, memory.tool_images.len);
                     kept_tool_images.?.appendSliceAssumeCapacity(memory.tool_images[0..image_index]);
                 }
-                execution_memory.writeWithheldToolImageNotice(&notes.writer, image, max_dimension) catch return error.OutOfMemory;
+                (if (reason == .unsupported_media_type)
+                    fmt_rt.print(&notes.writer, "[Image not sent: this provider takes no {s} from a tool. To see it, save it as PNG and read that file.]\n", .{image.mime_type})
+                else
+                    execution_memory.writeWithheldToolImageNotice(&notes.writer, image, max_dimension)) catch return error.OutOfMemory;
                 reasons[@backingInt(reason)] += 1;
                 drops_left -= 1;
             }
@@ -303,8 +308,11 @@ fn filterImageDimensions(
         if (kept_tool_images) |kept| {
             const out = projected orelse try arena.dupe(ChatMessage, messages);
             projected = out;
-            out[index].tool_result_memory.?.tool_images = kept.items;
-            out[index].content = try prependNotice(arena, notes.written(), out[index].content orelse "", tool_text_limit);
+            const content = out[index].content orelse "";
+            // A denied call sends no image, and a note would hide the denial.
+            const denied = message.tool_result_status == .failure and tool_result_errors.toolPermissionDenialReason(content) != null;
+            out[index].tool_result_memory.?.tool_images = if (denied) &.{} else kept.items;
+            if (!denied) out[index].content = try prependNotice(arena, notes.written(), content, tool_text_limit);
         }
     }
     return .{ .messages = projected orelse messages, .withheld = max_drops - drops_left, .reasons = reasons };
@@ -1129,6 +1137,60 @@ test "count caps at 601, 1501, 3001, and 3601 and ImageRefusals 3600 cap + OOM s
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "projectNativeImages gives a tool's image the limits of the same attached image, but no GIF where the provider takes none" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cache: image_attachments.AttachmentDimensionCache = .empty;
+    defer cache.deinit(arena);
+    const limits: image_data.ImageLimits = .{ .max_images = 3, .cliff = null, .tool_gifs = false };
+
+    const large = try arena.alloc(u8, 4_100_000);
+    @memset(large, 0xaa);
+    @memcpy(large[0..24], image_data.testPngHeader(64, 64)[0..24]);
+    // One image alone, at and past each limit; then more images than fit.
+    const Case = struct { bytes: []const u8, count: usize = 1, kept: usize };
+    for ([_]Case{
+        .{ .bytes = &image_data.testPngHeader(8000, 1), .kept = 1 },
+        .{ .bytes = &image_data.testPngHeader(8001, 1), .kept = 0 },
+        .{ .bytes = large, .kept = 0 },
+        .{ .bytes = "not an image", .kept = 0 },
+        .{ .bytes = &image_data.testPngHeader(3420, 2224), .count = 3, .kept = 3 },
+        .{ .bytes = &image_data.testPngHeader(64, 64), .count = 5, .kept = 3 },
+    }) |case| {
+        const attached = try arena.alloc(types.ImageAttachment, case.count);
+        for (attached, 0..) |*image, at| image.* = .{ .id = at + 1, .path = @constCast("/tmp/a.png"), .media_type = @constCast("image/png"), .inline_data = @constCast(case.bytes) };
+        const encoded = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(case.bytes.len));
+        _ = std.base64.standard.Encoder.encode(encoded, case.bytes);
+        const from_tool = try arena.alloc(types.ToolImage, case.count);
+        for (from_tool) |*image| image.* = .{ .data = encoded, .mime_type = @constCast("image/png") };
+        const by_user = try projectNativeImages(arena, arena, &cache, &.{.{ .role = .user, .content = "u", .images = attached }}, limits, null, 4096);
+        const by_tool = try projectNativeImages(arena, arena, &cache, &.{.{ .role = .tool, .content = "t", .tool_result_memory = .{ .tool_images = from_tool } }}, limits, null, 4096);
+        try std.testing.expectEqual(case.kept, by_user.messages[0].images.len);
+        try std.testing.expectEqual(case.kept, by_tool.messages[0].tool_result_memory.?.tool_images.len);
+        try std.testing.expectEqual(by_user.absolute_withheld, by_tool.absolute_withheld);
+        try std.testing.expectEqual(by_user.prebuild_withheld, by_tool.prebuild_withheld);
+    }
+
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    const images = [_]types.ToolImage{
+        .{ .data = @constCast("R0lGODlhAQABAA=="), .mime_type = @constCast("image/gif") },
+        try testEncodedPngToolImage(arena, 1, 1),
+    };
+    const messages = [_]ChatMessage{
+        .{ .role = .tool, .content = "two images", .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .content = denial, .tool_result_status = .failure, .tool_result_memory = .{ .tool_images = &images } },
+    };
+    const sent = (try projectNativeImages(arena, arena, &cache, &messages, limits, null, 4096)).messages;
+    try std.testing.expectEqual(@as(usize, 1), sent[0].tool_result_memory.?.tool_images.len);
+    try std.testing.expectEqualStrings("[Image not sent: this provider takes no image/gif from a tool. To see it, save it as PNG and read that file.]\ntwo images", sent[0].content.?);
+    try std.testing.expectEqual(@as(usize, 0), sent[1].tool_result_memory.?.tool_images.len);
+    try std.testing.expectEqualStrings(denial, sent[1].content.?);
+    // A provider that takes GIFs from a tool gets them all.
+    const all = (try projectNativeImages(arena, arena, &cache, messages[0..1], .conservative, null, 4096)).messages;
+    try std.testing.expectEqual(@as(usize, 2), all[0].tool_result_memory.?.tool_images.len);
 }
 
 test "projectNativeImages splits absolute-cap reasons and matches attachment MIME parity" {

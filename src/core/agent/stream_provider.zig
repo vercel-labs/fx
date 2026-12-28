@@ -1300,8 +1300,8 @@ pub const Provider = struct {
     /// Pure provider-owned slicing when one reply becomes separate history units.
     project_replay_fn: ?*const fn (Allocator, ?types.ProviderReplay, []const types.ToolCall, bool, bool) anyerror!?types.ProviderReplay = null,
     split_terminal_replay_fn: ?*const fn (Allocator, types.ProviderReplay, []const u8) anyerror!?TerminalReplay = null,
-    /// The largest request body this provider's transport can carry, when it
-    /// has its own limit below any provider's.
+    /// The largest request body this provider or its transport takes, when it
+    /// has its own limit.
     max_request_bytes: ?usize = null,
     /// Models to name when the account cannot use the request's model, best
     /// first. Static data; empty names none.

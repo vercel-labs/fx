@@ -66,7 +66,6 @@ const default_ignored_list_entries = [_][]const u8{
     "target",
 };
 pub const default_max_list_entries: usize = 100;
-const default_max_read_file_bytes: usize = 50 * 1024;
 pub const default_read_file_lines: usize = 400;
 pub const default_max_read_file_lines: usize = 1000;
 pub const default_max_read_file_line_len: usize = 2000;
@@ -295,7 +294,6 @@ pub const DispatchContext = struct {
     access_scope: ?workspace_access.AccessScope = null,
     ignored_list_entries: []const []const u8 = &default_ignored_list_entries,
     max_list_entries: usize = default_max_list_entries,
-    max_read_file_bytes: usize = default_max_read_file_bytes,
     max_read_file_lines: usize = default_max_read_file_lines,
     max_read_file_line_len: usize = default_max_read_file_line_len,
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,

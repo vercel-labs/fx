@@ -767,7 +767,6 @@ const Runtime = struct {
                 .prompt_policy = .{ .system_prompt = "" },
                 .ignored_list_entries = &.{},
                 .max_list_entries = 0,
-                .max_read_file_bytes = 0,
                 .max_read_file_lines = 0,
                 .max_read_file_line_len = 0,
                 .max_command_output_bytes = 0,

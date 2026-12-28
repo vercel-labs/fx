@@ -221,7 +221,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         .model_view_covers_full_file = model_view_covers_full_file,
     });
 
-    const range_token = selectEditRangeToken(target, &selected, records.items.len, scan, snapshot_covers_full_file);
+    const range_token = selectEditRangeToken(target, text, &selected, records.items.len, scan, snapshot_covers_full_file);
     var range_buf: [edit_range.max_token_bytes]u8 = undefined;
     const range_text: ?[]const u8 = if (range_token) |token| edit_range.format(token, &range_buf) else null;
 
@@ -400,7 +400,6 @@ const LineRecord = struct {
 
 const ReadScan = struct {
     total_lines: usize,
-    content_hash: core_types.ContentHash,
     display_truncated: bool,
     content_truncated: bool,
 };
@@ -456,9 +455,6 @@ fn selectLinesFromContent(
     max_line_len: usize,
     records: *std.ArrayList(LineRecord),
 ) !ReadScan {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(content);
-
     var selection = LineSelectionState{
         .alloc = alloc,
         .input = input,
@@ -480,7 +476,6 @@ fn selectLinesFromContent(
 
     return .{
         .total_lines = total_lines,
-        .content_hash = hasher.finalResult(),
         .display_truncated = selection.display_truncated,
         .content_truncated = selection.content_truncated,
     };
@@ -491,6 +486,7 @@ fn selectLinesFromContent(
 /// exists and was shown in full from a complete file read.
 fn selectEditRangeToken(
     canonical_path: []const u8,
+    content: []const u8,
     input: *const Input,
     returned_lines: usize,
     scan: ReadScan,
@@ -502,7 +498,9 @@ fn selectEditRangeToken(
     if (returned_lines != req_count or req_start > scan.total_lines) return null;
     const end_line = std.math.add(usize, req_start - 1, req_count) catch return null;
     if (end_line > scan.total_lines) return null;
-    return edit_range.create(canonical_path, scan.content_hash, req_start, req_count);
+    var content_hash: core_types.ContentHash = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &content_hash, .{});
+    return edit_range.create(canonical_path, content_hash, req_start, req_count);
 }
 
 fn modelViewCoversFullFile(input: *const Input, scan: ReadScan, returned_lines: usize) bool {
@@ -1437,11 +1435,10 @@ test "read_file for_edit emits a verified edit_range only for fully shown reques
         const token = edit_range.parse(raw_token) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(usize, 2), token.start_line);
         try std.testing.expectEqual(@as(usize, 2), token.line_count);
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update(content);
-        const content_hash = hasher.finalResult();
-        try std.testing.expect(edit_range.verify(token, canonical, content_hash));
-        try std.testing.expect(!edit_range.verify(token, "/other/sample.txt", content_hash));
+        var expected_hash: core_types.ContentHash = undefined;
+        std.crypto.hash.sha2.Sha256.hash(content, &expected_hash, .{});
+        try std.testing.expect(edit_range.verify(token, canonical, expected_hash));
+        try std.testing.expect(!edit_range.verify(token, "/other/sample.txt", expected_hash));
     }
 
     // Out-of-bounds, past-EOF, missing/zero range args, empty, and binary reads omit edit_range.

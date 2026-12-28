@@ -4719,6 +4719,7 @@ test "later applicable selection cleans partial allocation failures" {
 }
 
 const GitInfo = struct {
+    in_repo: bool = false,
     branch: ?[]const u8 = null,
     worktree: GitWorktreeState = .unknown,
     remote: ?GitHubRepoIdentity = null,
@@ -4790,14 +4791,17 @@ fn writeTurnContext(
     var out: std.Io.Writer.Allocating = .init(arena);
     defer out.deinit();
 
+    const root_text = if (workspace_root.len > 0) workspace_root else "(unavailable)";
     try out.writer.writeAll("<fx-turn-context>\n");
     try out.writer.print("fx_version: {s}\nfx_channel: {s}\n", .{ build_options.app_version, build_options.update_channel });
     try out.writer.writeAll("workspace_root: ");
-    try model_context_encoding.writeScalar(&out.writer, if (workspace_root.len > 0) workspace_root else "(unavailable)");
+    try model_context_encoding.writeScalar(&out.writer, root_text);
     try out.writer.writeByte('\n');
-    try out.writer.writeAll("current_directory: ");
-    try model_context_encoding.writeScalar(&out.writer, cwd);
-    try out.writer.writeByte('\n');
+    if (!std.mem.eql(u8, cwd, root_text)) {
+        try out.writer.writeAll("current_directory: ");
+        try model_context_encoding.writeScalar(&out.writer, cwd);
+        try out.writer.writeByte('\n');
+    }
     try out.writer.print("operating_system: {s}\n", .{os_text});
     try out.writer.writeAll("shell_path: ");
     try model_context_encoding.writeScalar(&out.writer, shell);
@@ -4817,7 +4821,9 @@ fn writeTurnContext(
         try model_context_encoding.writeScalar(&out.writer, branch);
         try out.writer.writeByte('\n');
     }
-    try out.writer.print("git_worktree: {s}\n", .{git.worktree.label()});
+    if (git.in_repo) {
+        try out.writer.print("git_worktree: {s}\n", .{git.worktree.label()});
+    }
     if (git.remote) |remote| {
         try out.writer.writeAll("github_repo: ");
         try model_context_encoding.writeScalar(&out.writer, remote.repo);
@@ -4850,8 +4856,10 @@ fn buildTurnContextFragmentForHost(
     defer out.deinit();
     try out.writer.print("<fx-turn-context>\nfx_version: {s}\nfx_channel: {s}\nworkspace_root: ", .{ build_options.app_version, build_options.update_channel });
     try model_context_encoding.writeScalar(&out.writer, workspace.root);
-    try out.writer.writeAll("\ncurrent_directory: ");
-    try model_context_encoding.writeScalar(&out.writer, workspace.cwd);
+    if (!std.mem.eql(u8, workspace.cwd, workspace.root)) {
+        try out.writer.writeAll("\ncurrent_directory: ");
+        try model_context_encoding.writeScalar(&out.writer, workspace.cwd);
+    }
     try out.writer.print("\noperating_system: {s}\nshell_path: just-bash\ndate_utc: {s}\n", .{ os_text, date_text });
     if (model.len > 0) {
         try out.writer.writeAll("model: ");
@@ -4937,6 +4945,7 @@ fn collectGitInfo(arena: Allocator, workspace_root: []const u8) !GitInfo {
         try collectGitHubRepoIdentity(arena, common_git_dir, started_ns);
 
     return .{
+        .in_repo = true,
         .branch = try branchFromHead(arena, head),
         .worktree = detectGitWorktreeState(arena, workspace_root, git_dir.?, started_ns),
         .remote = remote,
@@ -5883,7 +5892,8 @@ test "turn context names the workspace root as the current directory, not the pr
     try std.testing.expect(!std.mem.eql(u8, workspace, process_directory));
 
     const fragment = try writeTurnContext(arena, workspace, "", null);
-    try expectContains(fragment, try arena.print("workspace_root: {s}\ncurrent_directory: {s}\n", .{ workspace, workspace }));
+    try expectContains(fragment, try arena.print("workspace_root: {s}\n", .{workspace}));
+    try expectNotContains(fragment, "current_directory: ");
     try expectNotContains(fragment, try arena.print("current_directory: {s}\n", .{process_directory}));
 }
 
@@ -5967,7 +5977,7 @@ test "git info reads worktree branch from gitdir and origin config from commondi
     try std.testing.expect(std.mem.find(u8, fragment, "github_repo: vercel-labs/fx") != null);
 }
 
-test "turn context reports unknown git worktree outside git repos" {
+test "turn context omits unknown git worktree outside git repos" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5981,7 +5991,7 @@ test "turn context reports unknown git worktree outside git repos" {
 
     const fragment = try writeTurnContext(arena_state.allocator(), workspace, "", null);
     try std.testing.expect(std.mem.find(u8, fragment, "git_branch: ") == null);
-    try std.testing.expect(std.mem.find(u8, fragment, "git_worktree: unknown") != null);
+    try std.testing.expect(std.mem.find(u8, fragment, "git_worktree: ") == null);
 }
 
 test "turn context selection is byte identical on the native path" {

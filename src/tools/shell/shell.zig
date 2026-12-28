@@ -3261,7 +3261,7 @@ fn formatSnapshotWithLimitTracked(
     accepted_bytes: ?u32,
     max_bytes: usize,
 ) !FormattedSnapshot {
-    const inline_max_bytes = tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external);
+    const inline_max_bytes = tool_result_limits.effectiveInlineCap(max_bytes, .shell);
     if (try formatModelSafeSnapshotRaw(
         alloc,
         snapshot,
@@ -3280,8 +3280,12 @@ fn formatSnapshotWithLimitTracked(
     }
 
     const has_handle = snapshot.output_file != null;
+    const preview_max_bytes = if (has_handle)
+        tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external)
+    else
+        inline_max_bytes;
     var minimum: usize = 0;
-    var maximum: usize = inline_max_bytes;
+    var maximum: usize = preview_max_bytes;
     var best: ?[]u8 = null;
     errdefer if (best) |value| alloc.free(value);
     while (minimum <= maximum) {
@@ -3308,13 +3312,13 @@ fn formatSnapshotWithLimitTracked(
             split.head,
             marker,
             split.tail,
-            inline_max_bytes,
+            preview_max_bytes,
         )) orelse {
             if (content_budget == 0) break;
             maximum = content_budget - 1;
             continue;
         };
-        if (candidate.body.len <= inline_max_bytes) {
+        if (candidate.body.len <= preview_max_bytes) {
             if (best) |value| alloc.free(value);
             best = candidate.body;
             minimum = content_budget + 1;
@@ -6265,7 +6269,7 @@ test "shell snapshot keeps bounded head tail and control metadata" {
     }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
-    try std.testing.expect(body.len <= 16 * 1024);
+    try std.testing.expect(body.len > 12 * 1024 and body.len <= 16 * 1024);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const object = parsed.value.object;
@@ -6278,6 +6282,242 @@ test "shell snapshot keeps bounded head tail and control metadata" {
     try std.testing.expect(std.mem.find(u8, projected, "HEAD_SENTINEL") != null);
     try std.testing.expect(std.mem.find(u8, projected, "TAIL_SENTINEL") != null);
     try std.testing.expect(std.mem.find(u8, projected, "bytes omitted") != null);
+}
+
+test "shell snapshot keeps 48 KiB output inline and truncates over 64 KiB with handle" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+
+    // 48 KiB completed output fits inside the 64 KiB inline cap without truncation.
+    const output_48k = "HEAD_48K\n" ++ text_utils.repeat("a", 48 * 1024) ++ "\nTAIL_48K";
+    const inline_body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, output_48k, false, false, test_replay_handle), null, tool_result_limits.default_max_tool_result_bytes)).body;
+    defer alloc.free(inline_body);
+    try std.testing.expect(inline_body.len > 48 * 1024 and inline_body.len <= 64 * 1024);
+    var inline_parsed = try std.json.parseFromSlice(std.json.Value, alloc, inline_body, .{});
+    defer inline_parsed.deinit();
+    const inline_obj = inline_parsed.value.object;
+    try std.testing.expect(inline_obj.get("output_truncated") == null);
+    try std.testing.expect(inline_obj.get("full_output_handle") == null);
+    try std.testing.expectEqualStrings(output_48k, inline_obj.get("output_delta").?.string);
+
+    // 40 KiB running snapshot also stays inline without truncation.
+    const output_40k = "RUN_HEAD\n" ++ text_utils.repeat("r", 40 * 1024) ++ "\nRUN_TAIL";
+    const running_body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(.running, output_40k, false, false, null), null, tool_result_limits.default_max_tool_result_bytes)).body;
+    defer alloc.free(running_body);
+    try std.testing.expect(running_body.len <= 64 * 1024);
+    var running_parsed = try std.json.parseFromSlice(std.json.Value, alloc, running_body, .{});
+    defer running_parsed.deinit();
+    try std.testing.expect(running_parsed.value.object.get("output_truncated") == null);
+    try std.testing.expectEqualStrings(output_40k, running_parsed.value.object.get("output_delta").?.string);
+
+    // 50 KiB raw output whose JSON-escaped form exceeds 64 KiB truncates to a 16 KiB preview with handle.
+    const escaped_over = "ESC_HEAD\n" ++ text_utils.repeat("a", 30 * 1024) ++ text_utils.repeat("\n", 20 * 1024) ++ "ESC_TAIL";
+    const escaped_body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, escaped_over, false, false, test_replay_handle), null, tool_result_limits.default_max_tool_result_bytes)).body;
+    defer alloc.free(escaped_body);
+    try std.testing.expect(escaped_body.len > 12 * 1024 and escaped_body.len <= 16 * 1024);
+    var escaped_parsed = try std.json.parseFromSlice(std.json.Value, alloc, escaped_body, .{});
+    defer escaped_parsed.deinit();
+    const escaped_obj = escaped_parsed.value.object;
+    try std.testing.expect(escaped_obj.get("output_truncated").?.bool);
+    try std.testing.expectEqualStrings(test_replay_handle, escaped_obj.get("full_output_handle").?.string);
+    const escaped_delta = escaped_obj.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, escaped_delta, "ESC_HEAD") != null);
+    try std.testing.expect(std.mem.find(u8, escaped_delta, "ESC_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, escaped_delta, "bytes omitted") != null);
+}
+
+test "shell snapshot exact 64 KiB boundary and 70 KiB without replay handle" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+    const states = [_]managed_execution.SnapshotState{ .running, completed };
+
+    // 70 KiB with no replay handle truncates into the 64 KiB cap (not 16 KiB) and omits handle wording.
+    const output_70k = "NH_HEAD\n" ++ text_utils.repeat("n", 70 * 1024) ++ "\nNH_TAIL";
+    for (states) |state| {
+        const res = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(state, output_70k, false, false, null), null, 64 * 1024);
+        defer alloc.free(res.body);
+        try std.testing.expect(res.inexact);
+        try std.testing.expect(res.body.len > 60 * 1024 and res.body.len <= 64 * 1024);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, res.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expect(obj.get("output_truncated").?.bool);
+        try std.testing.expect(obj.get("full_output_handle") == null);
+        const delta = obj.get("output_delta").?.string;
+        try std.testing.expect(std.mem.find(u8, delta, "bytes omitted") != null);
+        try std.testing.expect(std.mem.find(u8, delta, "use full_output_handle") == null);
+    }
+
+    // Exact 64 KiB serialized JSON stays inline; 64 KiB + 1 drops to 16 KiB with handle or 64 KiB without.
+    const empty_body = try formatSnapshotRaw(alloc, testReplaySnapshot(completed, "", false, false, test_replay_handle), null, "", false, false);
+    defer alloc.free(empty_body);
+    const exact_payload_len = 64 * 1024 - empty_body.len;
+    const exact_buf = try alloc.alloc(u8, exact_payload_len + 1);
+    defer alloc.free(exact_buf);
+    @memset(exact_buf, 'a');
+
+    const fit = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, exact_buf[0..exact_payload_len], false, false, test_replay_handle), null, 64 * 1024);
+    defer alloc.free(fit.body);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), fit.body.len);
+    try std.testing.expect(!fit.inexact);
+    var fit_parsed = try std.json.parseFromSlice(std.json.Value, alloc, fit.body, .{});
+    defer fit_parsed.deinit();
+    try std.testing.expect(fit_parsed.value.object.get("output_truncated") == null);
+    try std.testing.expect(fit_parsed.value.object.get("full_output_handle") == null);
+
+    const over_with_handle = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, exact_buf, false, false, test_replay_handle), null, 64 * 1024);
+    defer alloc.free(over_with_handle.body);
+    try std.testing.expect(over_with_handle.inexact);
+    try std.testing.expect(over_with_handle.body.len > 12 * 1024 and over_with_handle.body.len <= 16 * 1024);
+    var owh_parsed = try std.json.parseFromSlice(std.json.Value, alloc, over_with_handle.body, .{});
+    defer owh_parsed.deinit();
+    try std.testing.expect(owh_parsed.value.object.get("output_truncated").?.bool);
+    try std.testing.expectEqualStrings(test_replay_handle, owh_parsed.value.object.get("full_output_handle").?.string);
+
+    const over_no_handle = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, exact_buf, false, false, null), null, 64 * 1024);
+    defer alloc.free(over_no_handle.body);
+    try std.testing.expect(over_no_handle.inexact);
+    try std.testing.expect(over_no_handle.body.len > 60 * 1024 and over_no_handle.body.len <= 64 * 1024);
+    var onh_parsed = try std.json.parseFromSlice(std.json.Value, alloc, over_no_handle.body, .{});
+    defer onh_parsed.deinit();
+    try std.testing.expect(onh_parsed.value.object.get("output_truncated").?.bool);
+    try std.testing.expect(onh_parsed.value.object.get("full_output_handle") == null);
+
+    // 32 KiB escaped (NUL/invalid UTF-8) stays inline with handle; ANSI SGR stays model-safe without handle.
+    const esc_32k = text_utils.repeat("e", 32 * 1024) ++ "\x00\xff";
+    const esc_res = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, esc_32k, false, false, test_replay_handle), null, 64 * 1024);
+    defer alloc.free(esc_res.body);
+    try std.testing.expect(esc_res.inexact and esc_res.body.len <= 64 * 1024);
+    var esc_parsed = try std.json.parseFromSlice(std.json.Value, alloc, esc_res.body, .{});
+    defer esc_parsed.deinit();
+    try std.testing.expect(esc_parsed.value.object.get("output_truncated") == null);
+    try std.testing.expect(esc_parsed.value.object.get("output_terminal_safe").?.bool);
+    try std.testing.expectEqualStrings(test_replay_handle, esc_parsed.value.object.get("full_output_handle").?.string);
+
+    const ansi_32k = "\x1b[1m" ++ text_utils.repeat("s", 32 * 1024) ++ "\x1b[0m";
+    const ansi_res = try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, ansi_32k, false, false, test_replay_handle), null, 64 * 1024);
+    defer alloc.free(ansi_res.body);
+    try std.testing.expect(!ansi_res.inexact and ansi_res.body.len <= 64 * 1024);
+    var ansi_parsed = try std.json.parseFromSlice(std.json.Value, alloc, ansi_res.body, .{});
+    defer ansi_parsed.deinit();
+    try std.testing.expect(ansi_parsed.value.object.get("output_terminal_safe") == null);
+    try std.testing.expect(ansi_parsed.value.object.get("full_output_handle") == null);
+}
+
+test "shell snapshot formatSnapshotWithLimitTracked invariants across seeded inputs" {
+    const alloc = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x7709_0002);
+    const rand = prng.random();
+    const key_caps = [_]usize{ 0, 10, 128, 1024, 8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024 };
+    const utf8_chunks = [_][]const u8{ "\xc3\xa9", "\xe2\x98\x83", "\xf0\x9f\x98\x80", "a" };
+    const esc_bytes = "a\"b\\c\nd\re\tf";
+    const hostile_bytes = [_]u8{ 0x00, 0xff, 0x1b, 'x', 'y', '\n' };
+    var payload_buf = try alloc.alloc(u8, 80 * 1024);
+    defer alloc.free(payload_buf);
+
+    for (0..256) |_| {
+        const max_bytes: usize = if (rand.intRangeAtMost(u8, 0, 9) < 6)
+            key_caps[rand.intRangeLessThan(usize, 0, key_caps.len)]
+        else
+            rand.intRangeAtMost(usize, 0, 128 * 1024);
+
+        const len: usize = switch (rand.intRangeAtMost(u8, 0, 3)) {
+            0 => rand.intRangeAtMost(usize, 0, 64),
+            1 => rand.intRangeAtMost(usize, 16 * 1024 - 512, 16 * 1024 + 512),
+            2 => rand.intRangeAtMost(usize, 64 * 1024 - 512, 64 * 1024 + 512),
+            else => rand.intRangeAtMost(usize, 0, payload_buf.len),
+        };
+        const byte_class = rand.intRangeAtMost(u8, 0, 3);
+        var pos: usize = 0;
+        switch (byte_class) {
+            0 => while (pos < len) : (pos += 1) {
+                payload_buf[pos] = 'a' + rand.intRangeLessThan(u8, 0, 26);
+            },
+            1 => while (pos < len) : (pos += 1) {
+                payload_buf[pos] = esc_bytes[rand.intRangeLessThan(usize, 0, esc_bytes.len)];
+            },
+            2 => while (pos < len) {
+                const chunk = utf8_chunks[rand.intRangeLessThan(usize, 0, utf8_chunks.len)];
+                if (pos + chunk.len <= len) {
+                    @memcpy(payload_buf[pos .. pos + chunk.len], chunk);
+                    pos += chunk.len;
+                } else {
+                    payload_buf[pos] = 'u';
+                    pos += 1;
+                }
+            },
+            else => while (pos < len) : (pos += 1) {
+                payload_buf[pos] = hostile_bytes[rand.intRangeLessThan(usize, 0, hostile_bytes.len)];
+            },
+        }
+
+        const has_handle = rand.boolean();
+        const is_running = rand.boolean();
+        const in_truncated = rand.boolean();
+        const in_incomplete = rand.boolean();
+        const in_prior_truncated = rand.boolean();
+        const accepted_bytes: ?u32 = if (rand.boolean()) 42 else null;
+        const state: managed_execution.SnapshotState = if (is_running) .running else .{ .completed = .{ .exit_code = 0 } };
+        var snap = testReplaySnapshot(
+            state,
+            payload_buf[0..len],
+            in_truncated,
+            in_incomplete,
+            if (has_handle) test_replay_handle else null,
+        );
+        snap.prior_output_truncated = in_prior_truncated;
+        if (len >= 16 and in_truncated and rand.boolean()) {
+            const head_len = rand.intRangeAtMost(usize, 0, len / 2);
+            const tail_start = rand.intRangeAtMost(usize, head_len, len);
+            snap.output_gap = .{
+                .head_len = head_len,
+                .tail_start = tail_start,
+                .tail_starts_line = rand.boolean(),
+                .omitted_bytes = 100,
+            };
+        }
+
+        const res = try formatSnapshotWithLimitTracked(alloc, snap, accepted_bytes, max_bytes);
+        defer alloc.free(res.body);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(res.body));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, res.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const delta_str = obj.get("output_delta").?.string;
+        try std.testing.expect(std.unicode.utf8ValidateSlice(delta_str));
+        const res_truncated = if (obj.get("output_truncated")) |v| v.bool else false;
+        const res_escaped = if (obj.get("output_terminal_safe")) |v| v.bool else false;
+        const res_handle = obj.get("full_output_handle");
+
+        const inline_cap = tool_result_limits.effectiveInlineCap(max_bytes, .shell);
+        const preview_cap = if (has_handle)
+            tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external)
+        else
+            inline_cap;
+
+        const expect_handle = has_handle and (res_truncated or in_incomplete or res_escaped or in_prior_truncated);
+        try std.testing.expectEqual(expect_handle, res_handle != null);
+
+        if (!res_truncated) {
+            try std.testing.expectEqual(res_escaped or in_truncated or in_incomplete, res.inexact);
+            if (len > 0) try std.testing.expect(res.body.len <= inline_cap);
+        } else {
+            try std.testing.expect(res.inexact);
+            if (delta_str.len > 0) {
+                if (!in_truncated) {
+                    try std.testing.expect(res.body.len <= preview_cap);
+                } else {
+                    try std.testing.expect(res.body.len <= inline_cap);
+                }
+            } else {
+                const empty_trunc = try formatSnapshotRaw(alloc, snap, accepted_bytes, "", true, true);
+                defer alloc.free(empty_trunc);
+                if (len > 0 and !in_truncated and snap.output_gap == null) {
+                    try std.testing.expect(preview_cap < empty_trunc.len + truncation_marker_max_bytes + 64);
+                }
+            }
+        }
+    }
 }
 
 test "shell snapshot projects hostile bytes as readable terminal-safe text" {
@@ -6475,7 +6715,8 @@ test "ended captured shell emits full_output_handle after JSON-truncated running
     });
     defer started.deinit(alloc);
     try progress.ready.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } });
-    var started_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &started, .run);
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .max_tool_result_bytes = 16 * 1024 };
+    var started_res = try finishPrepared(ctx, &runtime, &started, .run);
     defer started_res.deinit(alloc);
     try std.testing.expect(started_res == .success);
 
@@ -6487,7 +6728,7 @@ test "ended captured shell emits full_output_handle after JSON-truncated running
 
     var mid = try runtime.wait(alloc, execution_id, 0, null);
     defer mid.deinit(alloc);
-    var mid_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &mid, .command);
+    var mid_res = try finishPrepared(ctx, &runtime, &mid, .command);
     defer mid_res.deinit(alloc);
     try std.testing.expect(mid_res == .success);
     var mid_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mid_res.success, .{});
@@ -6504,7 +6745,7 @@ test "ended captured shell emits full_output_handle after JSON-truncated running
 
     var done = try runtime.wait(alloc, execution_id, 5_000, null);
     defer done.deinit(alloc);
-    var done_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &done, .command);
+    var done_res = try finishPrepared(ctx, &runtime, &done, .command);
     defer done_res.deinit(alloc);
     try std.testing.expect(done_res == .success);
     var done_parsed = try std.json.parseFromSlice(std.json.Value, alloc, done_res.success, .{});

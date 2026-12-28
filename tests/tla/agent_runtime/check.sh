@@ -16,6 +16,7 @@
 #   ignore-limit      a nudge sent with no step left                        StepsBounded
 #   placeholder       a second empty reply ends with "Done."                NoPlaceholder
 #   nudge-text        a reply with text that stops for other is nudged      NudgeOnlyAfterEmptyOther
+#   nudge-media       an answer of only an image or other media is nudged   NudgeOnlyAfterEmptyOther
 #   summarize-first   "Summarize what you just did." sent instead           EverySeparateEmptyNudged
 #
 # ImitatedTurn.tla is a reply that goes on past its end with the next message
@@ -113,6 +114,7 @@ EmptyReply empty-reply-mutation-double-nudge NoDoubleNudge
 EmptyReply empty-reply-mutation-ignore-limit StepsBounded
 EmptyReply empty-reply-mutation-placeholder NoPlaceholder
 EmptyReply empty-reply-mutation-nudge-text NudgeOnlyAfterEmptyOther
+EmptyReply empty-reply-mutation-nudge-media NudgeOnlyAfterEmptyOther
 EmptyReply empty-reply-mutation-summarize-first EverySeparateEmptyNudged
 MalformedToolCall malformed-tool-call -
 MalformedToolCall malformed-tool-call-deep -

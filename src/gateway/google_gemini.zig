@@ -64,6 +64,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
     .fixed_efforts_fn = fixedEfforts,
+    .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
     .fallback_models = &google_gemini_models.fallback_models,
 };
 
@@ -431,8 +432,10 @@ pub fn classifyHttpFailure(
             const message = if (kind == .invalid_request and
                 stream_provider.isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast(body) }))
                 try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message)
+            else if (kind == .invalid_request and !other.blocked and google_gemini_models.isNonChat(model))
+                try std.mem.concat(alloc, u8, &.{ model, " is not made for chat. Choose a chat model." })
             else
-                try alloc.print("Gemini request failed (HTTP {d}).", .{other.status});
+                try formatFailedRequestMessage(alloc, status_code, body, credential_secret);
             break :blk .{
                 .kind = kind,
                 .message = message,
@@ -519,6 +522,22 @@ fn accountChangeFailure(
     };
 }
 
+/// An HTTP 400 shows Google's own sentence, but only when fx holds the
+/// credential and can mask it; a host's key could be quoted in it (RULES S3).
+fn formatFailedRequestMessage(
+    alloc: Allocator,
+    status_code: u16,
+    body: []const u8,
+    credential_secret: ?[]const u8,
+) Allocator.Error![]u8 {
+    if (status_code == 400 and credential_secret != null) {
+        const detail = try extractRedactedRefusalDetail(alloc, body, credential_secret, .sentence_only);
+        defer if (detail) |text| secret.zeroAndFree(alloc, text);
+        if (detail) |text| return std.mem.concat(alloc, u8, &.{ "Google says: ", text });
+    }
+    return alloc.print("Gemini request failed (HTTP {d}).", .{status_code});
+}
+
 fn formatRefusedApiKeyMessage(
     alloc: Allocator,
     status_code: u16,
@@ -527,7 +546,7 @@ fn formatRefusedApiKeyMessage(
 ) Allocator.Error![]u8 {
     // With a key only the host holds, nothing masks the detail, so the copy
     // and the growing print go back wiped.
-    const detail = try extractRedactedRefusalDetail(alloc, body, credential_secret);
+    const detail = try extractRedactedRefusalDetail(alloc, body, credential_secret, .or_whole_body);
     defer if (detail) |text| secret.zeroAndFree(alloc, text);
     if (detail) |text| {
         return secret.allocPrint(alloc, "Google refused this Gemini API key (HTTP {d}). {s}", .{ status_code, text });
@@ -535,10 +554,14 @@ fn formatRefusedApiKeyMessage(
     return alloc.print("Google refused this Gemini API key (HTTP {d}).", .{status_code});
 }
 
+/// What of a refusal to show when its body holds no `error.message`.
+const NoSentence = enum { sentence_only, or_whole_body };
+
 fn extractRedactedRefusalDetail(
     alloc: Allocator,
     body: []const u8,
     credential_secret: ?[]const u8,
+    no_sentence: NoSentence,
 ) Allocator.Error!?[]u8 {
     var key_slot: [1][]const u8 = undefined;
     const secrets = chat_completions_protocol.secretList(&key_slot, credential_secret);
@@ -555,7 +578,7 @@ fn extractRedactedRefusalDetail(
     var wiping: secret.Wiping = .init(alloc);
     const extracted = try extractErrorMessage(wiping.allocator(), bounded);
     defer if (extracted) |text| secret.zeroAndFree(alloc, text);
-    const candidate = extracted orelse bounded;
+    const candidate = extracted orelse if (no_sentence == .or_whole_body) bounded else return null;
     // The decoded message is masked whole before its trim and its cut: a
     // key that starts or ends with a space would lose it to the trim, and
     // the rest of it would match no mask.
@@ -1209,6 +1232,24 @@ fn testInteractionSse(
         "data: [DONE]\n\n";
 }
 
+test "only a gemini 400 with a sentence shows what Google says, and only when fx holds the key" {
+    const alloc = std.testing.allocator;
+    const refusal = "{\"error\":{\"message\":\"Function calling is not enabled for this model.\"}}";
+    const Case = struct { status: u16 = 400, body: []const u8 = refusal, key: ?[]const u8 = "held-gemini-key", shows: []const u8 };
+    for ([_]Case{
+        .{ .shows = "Google says: Function calling is not enabled for this model." },
+        .{ .key = null, .shows = "Gemini request failed (HTTP 400)." },
+        .{ .status = 409, .shows = "Gemini request failed (HTTP 409)." },
+        .{ .body = "", .shows = "Gemini request failed (HTTP 400)." },
+        .{ .body = "<html>Bad Request</html>", .shows = "Gemini request failed (HTTP 400)." },
+        .{ .body = "{\"error\":{\"code\":\"invalid_request\",\"message\":\" \"}}", .shows = "Gemini request failed (HTTP 400)." },
+    }) |case| {
+        const message = try formatFailedRequestMessage(alloc, case.status, case.body, case.key);
+        defer alloc.free(message);
+        try std.testing.expectEqualStrings(case.shows, message);
+    }
+}
+
 test "Google Gemini constants match Google docs and 3600s stall budget" {
     try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com", default_base_url);
     try std.testing.expectEqualStrings("/v1beta/interactions", api_key_path);
@@ -1781,7 +1822,7 @@ test "Google Gemini's refusal detail shows none of the bytes of a key that its c
         defer alloc.free(message);
         const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
         defer alloc.free(body);
-        const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
+        const detail = (try extractRedactedRefusalDetail(alloc, body, key, .or_whole_body)).?;
         defer secret.zeroAndFree(alloc, detail);
         try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
         try std.testing.expectEqualStrings(stars[0..before_cut], detail[kept_bytes - before_cut .. kept_bytes]);
@@ -1797,7 +1838,7 @@ test "Google Gemini's refusal detail with no key near its cut keeps every byte b
     defer alloc.free(message);
     const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
     defer alloc.free(body);
-    const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
+    const detail = (try extractRedactedRefusalDetail(alloc, body, key, .or_whole_body)).?;
     defer secret.zeroAndFree(alloc, detail);
     const filler: [39]u8 = @splat('x');
     const stars: [key.len]u8 = @splat('*');
@@ -1810,7 +1851,7 @@ test "Google Gemini's refusal detail keeps the shared limit and leaves out a lin
     const alloc = std.testing.allocator;
     const filler = text_utils.repeat("x", types.provider_failure_detail_max_bytes - 40);
     const body = "{\"error\":{\"code\":403,\"message\":\"" ++ filler ++ " https://example.com/" ++ text_utils.repeat("a", 60) ++ " then retry.\"}}";
-    const detail = (try extractRedactedRefusalDetail(alloc, body, null)).?;
+    const detail = (try extractRedactedRefusalDetail(alloc, body, null, .or_whole_body)).?;
     defer secret.zeroAndFree(alloc, detail);
     try std.testing.expectEqualStrings(filler ++ "...", detail);
 }
@@ -1822,7 +1863,7 @@ test "Google Gemini's plain-text refusal shows none of a key that its parse boun
     // bound leaves out its 7 masked bytes, and only spaces are left.
     const spaces: [max_refusal_parse_bytes - 7]u8 = @splat(' ');
     const body = &spaces ++ key;
-    const detail = try extractRedactedRefusalDetail(alloc, body, key);
+    const detail = try extractRedactedRefusalDetail(alloc, body, key, .or_whole_body);
     defer if (detail) |text| secret.zeroAndFree(alloc, text);
     try std.testing.expectEqual(@as(?[]u8, null), detail);
 }
@@ -1841,7 +1882,7 @@ test "Google Gemini's refusal detail keeps no start of a key fx does not hold th
             defer alloc.free(message);
             const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
             defer alloc.free(body);
-            const detail = (try extractRedactedRefusalDetail(alloc, body, "held-gemini-key")).?;
+            const detail = (try extractRedactedRefusalDetail(alloc, body, "held-gemini-key", .or_whole_body)).?;
             defer secret.zeroAndFree(alloc, detail);
             const shown = try text_utils.maskSecretsCutShort(arena, detail);
             try std.testing.expect(std.mem.find(u8, shown, "Leak") == null);
@@ -1853,7 +1894,7 @@ test "Google Gemini's refusal detail keeps no start of a key fx does not hold th
     // spaces come before it.
     const key = "AIzaSyLeakBound0123456789abcdefghijklm";
     const spaces: [max_refusal_parse_bytes - 7]u8 = @splat(' ');
-    const detail = try extractRedactedRefusalDetail(alloc, &spaces ++ key, "held-gemini-key");
+    const detail = try extractRedactedRefusalDetail(alloc, &spaces ++ key, "held-gemini-key", .or_whole_body);
     defer if (detail) |text| secret.zeroAndFree(alloc, text);
     try std.testing.expectEqual(@as(?[]u8, null), detail);
 }
