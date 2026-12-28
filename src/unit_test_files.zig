@@ -93,6 +93,7 @@ test {
     _ = @import("core/agent/runtime/tests/gateway_flow.zig");
     _ = @import("core/agent/runtime/tests/interruption_flow.zig");
     _ = @import("core/agent/runtime/tests/tool_flow.zig");
+    _ = @import("core/agent/runtime/tests/user_stop_hooks.zig");
     _ = @import("core/agent/runtime/text_completion.zig");
     _ = @import("core/agent/runtime/tool_admission.zig");
     _ = @import("core/agent/runtime/tool_batch.zig");
