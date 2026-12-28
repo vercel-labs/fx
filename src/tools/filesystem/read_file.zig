@@ -173,18 +173,23 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     };
 
     const zio = io_mod.getIo();
-    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), target, .no_follow) catch |err| {
+    const opened = io_mod.openExistingReadOnlyRegularFileWithStat(std.Io.Dir.cwd(), target, .no_follow) catch |err| {
         return readFileFailure(
             ctx.allocator,
             if (err == error.DurablePathUnsafe) error.NotRegularFile else err,
             target,
         );
     };
+    var file = opened.file;
     defer file.close(zio);
-
-    const stat = file.stat(zio) catch |err| {
-        return readFileFailure(ctx.allocator, err, target);
-    };
+    const stat = opened.stat;
+    if (ctx.expected_read_identity) |expected| {
+        const dev = pathing.descriptorDevice(file.handle) catch return .{ .failure = try ctx.allocator.dupe(u8, core_types.target_changed_tool_result_output) };
+        const actual = pathing.fileIdentity(dev, stat);
+        if (actual.device != expected.device or actual.inode != expected.inode or actual.kind != expected.kind) {
+            return .{ .failure = try ctx.allocator.dupe(u8, core_types.target_changed_tool_result_output) };
+        }
+    }
     const truncated_by_size = stat.size > max_snapshot_file_bytes;
     const read_len: usize = @intCast(@min(stat.size, max_snapshot_file_bytes));
     const content = try arena.alloc(u8, read_len);

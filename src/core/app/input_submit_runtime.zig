@@ -1168,6 +1168,9 @@ pub fn SubmitRuntime(comptime App: type) type {
                     return;
                 }
             }
+            if (comptime agents.hasAgentField(App, "approval_prompt")) if (comptime @hasField(@TypeOf(agents.screenAgentOf(app).approval_prompt), "last_digit_request_id")) if (!agents.screenAgentOf(app).approval_prompt.isActive()) {
+                agents.screenAgentOf(app).approval_prompt.last_digit_request_id = 0;
+            };
             if (comptime agents.hasAgentField(App, "worker")) {
                 if (comptime @hasDecl(@TypeOf(agents.screenAgentOf(app).worker), "compactionActivitySnapshot")) {
                     const observed = agents.screenAgentOf(app).worker.compactionActivitySnapshot();

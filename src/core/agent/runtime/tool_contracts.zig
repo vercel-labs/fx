@@ -11,6 +11,8 @@ const result_commit = @import("../../tooling/result_commit.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
+pub const PendingCall = tool_dispatch.PendingCall;
+pub const AwaitCall = tool_dispatch.AwaitCall;
 pub const vision = @import("vision_contracts.zig");
 
 test {
@@ -118,6 +120,7 @@ pub const ToolExecutionResult = struct {
     deferred_tool_completion: ?DeferredToolCompletion = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
     result_commit: ?result_commit.Token = null,
+    pending_call: ?*PendingCall = null,
     /// Set when the tool returned early because new steering arrived (for
     /// example a `shell` call returning running with `steering_notice`), so
     /// the orchestrator defers remaining unexecuted calls in the same batch.
@@ -215,6 +218,10 @@ pub const ToolExecutionRequest = struct {
     /// True when a later ready call in the same assistant batch is still slated
     /// to execute, letting `shell` skip its solo-run yield floor.
     has_trailing_ready_call: bool = false,
+    defer_wait: bool = false,
+    steer_yield_immediate: bool = false,
+    await_call: ?*const AwaitCall = null,
+    expected_read_identity: @FieldType(command_admission.PermissionOutcome, "expected_read_identity") = null,
 };
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;

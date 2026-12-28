@@ -8852,9 +8852,9 @@ fn writeGroupBlock(
     const group_open = may_grow and groupStaysOpen(entries, status_indices, details, detail_indices);
     // A group whose only calls name nothing yet shows nothing until they do.
     if (rows.items.len == 0 and unshown.count() > 0) return "";
-    if (group_open and !collapse_tool_calls and rows.items.len > 0) rows.items[rows.items.len - 1].group_open = true;
     var tally: StoryTally = .{ .search_sites = &search_sites, .group_open = group_open };
     var active_indices: std.ArrayList(usize) = .empty;
+    var any_running = false;
     var focused_in_group = false;
     for (status_indices) |status_index| {
         const entry = entries[status_index];
@@ -8866,9 +8866,13 @@ fn writeGroupBlock(
         // folded change counts on its file's row, and a call with no row yet
         // is not counted at all.
         if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id) or unshown.contains(entry_id)) continue;
-        if (collapse_tool_calls and isRunningCall(detail)) try active_indices.append(scratch, status_index);
+        if (isRunningCall(detail)) {
+            any_running = true;
+            if (collapse_tool_calls) try active_indices.append(scratch, status_index);
+        }
         try tally.observe(scratch, entry, detail);
     }
+    if (group_open and !collapse_tool_calls and !any_running and rows.items.len > 0) rows.items[rows.items.len - 1].group_open = true;
     try tally.subagent_rows.note(scratch, rows.items);
     try countWaitMessages(scratch, entries, rows.items, wait_messages, counted_messages);
     // Single failure and timeout tally over all shown rows (any tool kind).
