@@ -970,53 +970,6 @@ fn append_immediate_steering_after_cancel(
     return true;
 }
 
-/// Handles a cancel at the turn's Stop boundary: steering that stopped the
-/// user's Stop hooks joins the turn; without it the turn is interrupted.
-fn finishCancelledStop(
-    deps: *const AgentRuntimeDeps,
-    arena: Allocator,
-    within_turn_suffix: *std.ArrayList(ChatMessage),
-    finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
-    turn_id: u64,
-    completed_tool_names: [][]u8,
-    interrupted_persisted: *bool,
-    step_ctx: TraceContext,
-    stop_state: *CommonStopState,
-    finish_trace: *PromptFinishTrace,
-    step_left: bool,
-) !bool {
-    if (step_left and try append_immediate_steering_after_cancel(
-        deps,
-        arena,
-        within_turn_suffix,
-        finalization,
-        turn_id,
-        "",
-    )) {
-        stop_state.retained_candidate = null;
-        stop_state.retained_candidate_is_synthetic = false;
-        stop_state.latest_partial = null;
-        return true;
-    }
-    runtime_telemetry.traceCancelObserved(step_ctx, false);
-    try runtime_interruption.persistInterruptedTurnOnce(
-        deps,
-        finalization,
-        job,
-        null,
-        null,
-        completed_tool_names,
-        interrupted_persisted,
-        step_ctx,
-        within_turn_suffix.items,
-        stop_state.retained_candidate,
-        &stop_state.terminal_materializing,
-    );
-    finish_trace.finish("interrupted");
-    return false;
-}
-
 /// Continues the turn with steering that waited out a Stop hook which allowed
 /// the reply, such as steering submitted while a provider-executed tool's
 /// step still counted as running. The reply stays in the turn, and the next
@@ -18667,24 +18620,6 @@ fn processQueuedPromptLoop(
                 }
             }
 
-            if (config.cancel_flag.load(.seq_cst)) {
-                if (!has_content) {
-                    try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
-                }
-                try within_turn_suffix.append(arena, .{
-                    .role = .assistant,
-                    .content = history_text,
-                    .provider_replay = history_replay,
-                    .standalone_response = true,
-                });
-                stop_state.retained_candidate = history_text;
-                stop_state.retained_candidate_is_synthetic = !has_content;
-                stop_state.latest_partial = null;
-                try endReply(deps);
-                if (try finishCancelledStop(deps, arena, &within_turn_suffix, finalization, job, turn_id, completed_tool_names.items, &interrupted_persisted, step_ctx, stop_state, &finish_trace, agent_steps.allowsStep(config.agent_step_limit, step + 1))) continue;
-                return;
-            }
-
             if (empty_other) {
                 const provider_reason = completion.finish_reason_raw.slice();
                 // One nudge per stall, and never past the step limit
@@ -18787,10 +18722,6 @@ fn processQueuedPromptLoop(
             // A Stop hook or steering may ask for another reply.
             try endReply(deps);
 
-            if (config.cancel_flag.load(.seq_cst)) {
-                if (try finishCancelledStop(deps, arena, &within_turn_suffix, finalization, job, turn_id, completed_tool_names.items, &interrupted_persisted, step_ctx, stop_state, &finish_trace, agent_steps.allowsStep(config.agent_step_limit, step + 1))) continue;
-                return;
-            }
             if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                 continue;
             stop_state.user_stop_done = true;
@@ -21855,22 +21786,6 @@ fn processQueuedPromptLoop(
                 }
             }
 
-            if (config.cancel_flag.load(.seq_cst)) {
-                const retained_final = try arena.dupe(u8, raw_final);
-                try within_turn_suffix.append(arena, .{
-                    .role = .assistant,
-                    .content = terminal_history.?,
-                    .provider_replay = terminal_replay,
-                    .standalone_response = true,
-                });
-                stop_state.retained_candidate = retained_final;
-                stop_state.retained_candidate_is_synthetic = false;
-                stop_state.latest_partial = null;
-                try endReply(deps);
-                if (try finishCancelledStop(deps, arena, &within_turn_suffix, finalization, job, turn_id, completed_tool_names.items, &interrupted_persisted, step_ctx, stop_state, &finish_trace, agent_steps.allowsStep(config.agent_step_limit, step + 1))) continue;
-                return;
-            }
-
             if (stopGateClosed(stop_state, &user_hooks)) {
                 try endReply(deps);
 
@@ -21927,10 +21842,6 @@ fn processQueuedPromptLoop(
             stop_state.latest_partial = null;
             try endReply(deps);
 
-            if (config.cancel_flag.load(.seq_cst)) {
-                if (try finishCancelledStop(deps, arena, &within_turn_suffix, finalization, job, turn_id, completed_tool_names.items, &interrupted_persisted, step_ctx, stop_state, &finish_trace, agent_steps.allowsStep(config.agent_step_limit, step + 1))) continue;
-                return;
-            }
             if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                 continue;
             stop_state.user_stop_done = true;
