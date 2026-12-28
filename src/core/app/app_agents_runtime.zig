@@ -2633,23 +2633,11 @@ pub fn Runtime(comptime App: type) type {
             return app.intercom.enabled;
         }
 
-        fn instanceHandle(app: *App, child: ?*ChildAgent, buf: []u8) ?[]const u8 {
-            if (comptime !experiment_build.native or !intercom.supported) return null;
-            if (!walkieTalkieOn(app)) return null;
-            if (child) |value| if (value.agent.role == .subagent) return null;
-            const agent = targetAgent(app, child);
-            const title = app_session_runtime.Runtime(App).explicitSessionTitle(agent) orelse return null;
-            return intercom.formatTitleExcerpt(title, 32, buf);
-        }
-
         /// How the waiting note names agent `child`, null for the first
         /// instance: an instance by its place, "fx 3", while several are
-        /// open, else "main" (or its session title excerpt when
-        /// `experimental.walkie_talkie` is active); a subagent by its own name.
-        /// May use `buf`.
+        /// open, else "main"; a subagent by its own name. May use `buf`.
         pub fn noteName(app: *App, child: ?*ChildAgent, buf: []u8) []const u8 {
             if (child) |value| if (value.agent.role == .subagent) return value.displayName();
-            if (instanceHandle(app, child, buf)) |handle| return handle;
             if (openInstanceCount(app) <= 1) return "main";
             const number = instanceNumber(app, child) orelse return "fx";
             return std.mem.print(buf, "fx {d}", .{number}) catch "fx";
@@ -4201,11 +4189,6 @@ pub fn Runtime(comptime App: type) type {
             var held_buf: [40]u8 = undefined;
             const held_suffix = formatHeldPeerSuffix(instanceDeferredHeldPeerCount(app, app.agent_on_screen), &held_buf);
             if (openAgentCount(app) <= 1 and !hasActiveMonitors(app)) {
-                var handle_buf: [max_instance_label_bytes]u8 = undefined;
-                if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
-                    const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
-                    return std.mem.print(&app.instances.label_buf, "{s}{s}{s}", .{ handle, suffix, held_suffix }) catch "";
-                }
                 if (instancePeerMuted(app, app.agent_on_screen)) {
                     return std.mem.print(&app.instances.label_buf, "muted{s}", .{held_suffix}) catch "";
                 }
@@ -4239,16 +4222,10 @@ pub fn Runtime(comptime App: type) type {
         fn footerName(app: *App, buf: []u8) []const u8 {
             if (app.agent_on_screen) |child| if (child.agent.role == .subagent) return child.footerLabel();
             const total = openInstanceCount(app);
-            var handle_buf: [max_instance_label_bytes]u8 = undefined;
-            if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
-                const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
-                if (total <= 1) return std.mem.print(buf, "{s}{s}", .{ handle, suffix }) catch "fx";
-                const position = instanceNumber(app, app.agent_on_screen) orelse 1;
-                return std.mem.print(buf, "{s} {d}/{d}{s}", .{ handle, position, total, suffix }) catch "fx";
-            }
-            if (total <= 1) return "main";
+            const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
+            if (total <= 1) return if (suffix.len == 0) "main" else (std.mem.print(buf, "main{s}", .{suffix}) catch "main");
             const position = instanceNumber(app, app.agent_on_screen) orelse 1;
-            return std.mem.print(buf, "fx {d}/{d}", .{ position, total }) catch "fx";
+            return std.mem.print(buf, "fx {d}/{d}{s}", .{ position, total, suffix }) catch "fx";
         }
 
         fn instancePeerMuted(app: *App, child: ?*ChildAgent) bool {

@@ -213,7 +213,6 @@ pub const Agent = struct {
     /// Resolved display title for this agent's session. The agent owns these
     /// bytes; empty means no title has been derived or restored yet.
     session_title: std.ArrayList(u8) = .empty,
-    session_title_explicit: bool = false,
     total_input_tokens: u64 = 0,
     total_output_tokens: u64 = 0,
     total_web_search_requests: u64 = 0,
