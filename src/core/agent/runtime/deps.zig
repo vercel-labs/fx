@@ -490,6 +490,11 @@ pub const AgentRuntimeDeps = struct {
     /// carries is never only in memory when the model has it (`RULES.md`
     /// H1). Null on hosts that keep no session log.
     sync_session_log: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+    /// Called on the worker thread once a peer message's prompt or steering
+    /// entry has been persisted and synced to the session log (or right away
+    /// when the host sets neither `append_turn_piece` nor
+    /// `recovery_checkpoint`). `msg_id` is borrowed for the call.
+    peer_mail_persisted: ?*const fn (ctx: *anyopaque, msg_id: []const u8) void = null,
     /// This turn, in the host's record of the turns whose cancel their log
     /// keeps (D108). A close writes no clean record for the request of a
     /// turn whose mark was asked for: its mark decides the next launch

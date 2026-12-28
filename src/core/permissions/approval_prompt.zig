@@ -1,4 +1,6 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const diff_mod = @import("../output/diff.zig");
 const approval_decision = @import("approval_decision.zig");
@@ -7,10 +9,15 @@ const session_permission_state = @import("session_permission_state.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Whether host-owned `peer_message` approval state and branches compile into
+/// this build (stripped in stable, `libfx`, and WASM builds).
+pub const peer_message_enabled = experiment_build.native and !host_target.is_wasm;
+
 const peer_message_id_bit: u64 = @as(u64, 1) << 63;
 
 /// Whether `id` lies in the host-owned `peer_message` request ID space.
-pub fn isPeerMessageRequestId(id: u64) bool {
+pub inline fn isPeerMessageRequestId(id: u64) bool {
+    if (comptime !peer_message_enabled) return false;
     return (id & peer_message_id_bit) != 0;
 }
 
@@ -86,46 +93,94 @@ const OwnedPeerMessage = struct {
     }
 };
 
-pub const Projection = struct {
-    request: permission_request.PermissionRequest,
-    choice_index: u8,
-    amendment_choice: ?u8,
-    allow_draft: []const u8,
-    allow_draft_cursor: usize,
-    deny_draft: []const u8,
-    deny_draft_cursor: usize,
-    review: ?*const diff_mod.FileReview,
-    peer_message: ?PeerMessageView = null,
+fn ProjectionType(comptime enabled: bool) type {
+    if (enabled) {
+        return struct {
+            const Self = @This();
+            request: permission_request.PermissionRequest,
+            choice_index: u8,
+            amendment_choice: ?u8,
+            allow_draft: []const u8,
+            allow_draft_cursor: usize,
+            deny_draft: []const u8,
+            deny_draft_cursor: usize,
+            review: ?*const diff_mod.FileReview,
+            peer_message: ?PeerMessageView = null,
 
-    pub fn can_amend_selected_choice(self: Projection) bool {
-        return self.request.amendment_allowed and
-            (self.choice_index == 0 or self.choice_index == 2);
-    }
+            pub fn can_amend_selected_choice(self: Self) bool {
+                return self.request.amendment_allowed and
+                    (self.choice_index == 0 or self.choice_index == 2);
+            }
 
-    pub fn amendmentChoice(self: Projection) ?u8 {
-        return self.amendment_choice;
-    }
+            pub fn amendmentChoice(self: Self) ?u8 {
+                return self.amendment_choice;
+            }
 
-    pub fn draftForChoice(self: Projection, choice: u8) []const u8 {
-        return switch (choice) {
-            0 => self.allow_draft,
-            2 => self.deny_draft,
-            else => "",
+            pub fn draftForChoice(self: Self, choice: u8) []const u8 {
+                return switch (choice) {
+                    0 => self.allow_draft,
+                    2 => self.deny_draft,
+                    else => "",
+                };
+            }
+
+            pub fn draftCursorForChoice(self: Self, choice: u8) usize {
+                return switch (choice) {
+                    0 => self.allow_draft_cursor,
+                    2 => self.deny_draft_cursor,
+                    else => 0,
+                };
+            }
+
+            pub fn currentReview(self: Self) ?*const diff_mod.FileReview {
+                return self.review;
+            }
         };
     }
+    return struct {
+        const Self = @This();
+        request: permission_request.PermissionRequest,
+        choice_index: u8,
+        amendment_choice: ?u8,
+        allow_draft: []const u8,
+        allow_draft_cursor: usize,
+        deny_draft: []const u8,
+        deny_draft_cursor: usize,
+        review: ?*const diff_mod.FileReview,
+        comptime peer_message: ?PeerMessageView = null,
 
-    pub fn draftCursorForChoice(self: Projection, choice: u8) usize {
-        return switch (choice) {
-            0 => self.allow_draft_cursor,
-            2 => self.deny_draft_cursor,
-            else => 0,
-        };
-    }
+        pub fn can_amend_selected_choice(self: Self) bool {
+            return self.request.amendment_allowed and
+                (self.choice_index == 0 or self.choice_index == 2);
+        }
 
-    pub fn currentReview(self: Projection) ?*const diff_mod.FileReview {
-        return self.review;
-    }
-};
+        pub fn amendmentChoice(self: Self) ?u8 {
+            return self.amendment_choice;
+        }
+
+        pub fn draftForChoice(self: Self, choice: u8) []const u8 {
+            return switch (choice) {
+                0 => self.allow_draft,
+                2 => self.deny_draft,
+                else => "",
+            };
+        }
+
+        pub fn draftCursorForChoice(self: Self, choice: u8) usize {
+            return switch (choice) {
+                0 => self.allow_draft_cursor,
+                2 => self.deny_draft_cursor,
+                else => 0,
+            };
+        }
+
+        pub fn currentReview(self: Self) ?*const diff_mod.FileReview {
+            return self.review;
+        }
+    };
+}
+
+pub const Projection = ProjectionType(peer_message_enabled);
 
 pub const ApprovalPrompt = struct {
     request: ?permission_request.OwnedPermissionRequest = null,
@@ -138,7 +193,7 @@ pub const ApprovalPrompt = struct {
     rule_management: ?session_permission_state.OwnedConfirmedRuleEvent = null,
     /// Host-owned slot for a held cross-class or untrusted-folder peer message.
     /// Never originates from `permission_gate` or `tool_admission`.
-    peer_message: ?OwnedPeerMessage = null,
+    peer_message: if (peer_message_enabled) ?OwnedPeerMessage else void = if (peer_message_enabled) null else {},
     /// The request is a command's `fx mcp call` or a held peer message, which
     /// the person answers on screen whether or not a turn runs. A subagent's is
     /// the person's even in a run its parent started, so it shows wherever the
@@ -153,7 +208,8 @@ pub const ApprovalPrompt = struct {
         return self.request != null;
     }
 
-    pub fn isPeerMessage(self: ApprovalPrompt) bool {
+    pub inline fn isPeerMessage(self: ApprovalPrompt) bool {
+        if (comptime !peer_message_enabled) return false;
         return self.peer_message != null;
     }
 
@@ -170,7 +226,10 @@ pub const ApprovalPrompt = struct {
             .deny_draft = self.decision.draftForChoice(2),
             .deny_draft_cursor = self.decision.draftCursorForChoice(2),
             .review = self.currentReview(),
-            .peer_message = if (self.peer_message) |*pm| pm.view() else null,
+            .peer_message = if (comptime peer_message_enabled)
+                (if (self.peer_message) |*pm| pm.view() else null)
+            else
+                null,
         };
     }
 
@@ -181,9 +240,11 @@ pub const ApprovalPrompt = struct {
     pub fn clearWithReason(self: *ApprovalPrompt, alloc: Allocator, reason: []const u8) void {
         if (self.request) |*request| request.deinit(alloc);
         if (self.rule_management) |*event| event.deinit(alloc);
-        if (self.peer_message) |*pm| pm.deinit(alloc);
+        if (comptime peer_message_enabled) {
+            if (self.peer_message) |*pm| pm.deinit(alloc);
+            self.peer_message = null;
+        }
         self.rule_management = null;
-        self.peer_message = null;
         self.request = null;
         self.any_time = false;
         self.decision.reset(alloc, reason);
@@ -251,6 +312,7 @@ pub const ApprovalPrompt = struct {
         label: []const u8,
         meta: PeerMessageView,
     ) !void {
+        if (comptime !peer_message_enabled) return;
         const request: permission_request.PermissionRequest = .{
             .id = peer_message_id_bit | seq,
             .label = label,
@@ -353,9 +415,11 @@ pub const ApprovalPrompt = struct {
     pub fn clearAfterAcceptedSubmission(self: *ApprovalPrompt, alloc: Allocator) void {
         if (self.request) |*request| request.deinit(alloc);
         if (self.rule_management) |*event| event.deinit(alloc);
-        if (self.peer_message) |*pm| pm.deinit(alloc);
+        if (comptime peer_message_enabled) {
+            if (self.peer_message) |*pm| pm.deinit(alloc);
+            self.peer_message = null;
+        }
         self.rule_management = null;
-        self.peer_message = null;
         self.request = null;
         self.any_time = false;
         self.decision.resetAfterSubmission(alloc);
@@ -552,6 +616,18 @@ fn checkApprovalPromptCloneAllocationFailures(alloc: Allocator) !void {
 }
 
 test "approval prompt peer_message defaults to deny, separates ids, resets any_time, and restricts cli to two choices" {
+    try std.testing.expect(@sizeOf(ProjectionType(false)) < @sizeOf(ProjectionType(true)));
+    try std.testing.expectEqual(@as(?PeerMessageView, null), (@as(ProjectionType(false), .{
+        .request = .{ .label = "ok" },
+        .choice_index = 0,
+        .amendment_choice = null,
+        .allow_draft = "",
+        .allow_draft_cursor = 0,
+        .deny_draft = "",
+        .deny_draft_cursor = 0,
+        .review = null,
+    })).peer_message);
+    if (comptime !peer_message_enabled) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var prompt = ApprovalPrompt{};
     defer prompt.deinit(alloc);

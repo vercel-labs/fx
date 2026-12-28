@@ -1971,7 +1971,7 @@
     {
       "name": "intercom_spool_state",
       "module": "fx",
-      "test": "Intercom spool operations preserve queue caps, write-once acks, stamps, and retirement on fuzzed sequences",
+      "test": "Intercom spool operations preserve queue caps, sender-scoped write-once acks, and stamps on fuzzed sequences",
       "iterations": 1000
     }
   ]

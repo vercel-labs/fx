@@ -208,7 +208,7 @@ pub const Agent = struct {
         errdefer types.freeHistoryTurn(alloc, copy);
         try self.history.append(alloc, copy);
         self.fresh = false;
-        if (turnHasPeerFrame(copy)) self.peer_seen.store(true, .release);
+        self.notePeerSeenForTurn(copy);
     }
 
     pub fn clearHistory(self: *Agent, alloc: Allocator) void {
@@ -222,7 +222,12 @@ pub const Agent = struct {
         self.peer_seen.store(false, .release);
     }
 
-    fn notePeerSeenInHistory(self: *Agent, history: []const types.HistoryTurn) void {
+    pub fn notePeerSeenForTurn(self: *Agent, turn: types.HistoryTurn) void {
+        if (self.peer_seen.load(.acquire)) return;
+        if (turnHasPeerFrame(turn)) self.peer_seen.store(true, .release);
+    }
+
+    pub fn notePeerSeenInHistory(self: *Agent, history: []const types.HistoryTurn) void {
         if (self.peer_seen.load(.acquire)) return;
         for (history) |turn| {
             if (turnHasPeerFrame(turn)) {
@@ -1782,6 +1787,21 @@ test "Agent peer_seen latches on peer frame and resets only in clearHistory" {
         .assistant = @constCast("done"),
     } }};
     try agent.restoreHistory(alloc, &with_peer);
+    try std.testing.expect(agent.peer_seen.load(.acquire));
+
+    // notePeerSeenForTurn also inspects saved_execution before callers drop it.
+    agent.clearHistory(alloc);
+    var steering = [_]types.PersistedSteering{.{ .text = frame, .after_tool_step_count = 0 }};
+    agent.notePeerSeenForTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("plain") },
+        .assistant = @constCast("done"),
+        .saved_execution = .{ .steering = &steering },
+    } });
+    try std.testing.expect(agent.peer_seen.load(.acquire));
+
+    // notePeerSeenInHistory latches on a history slice directly.
+    agent.clearHistory(alloc);
+    agent.notePeerSeenInHistory(&with_peer);
     try std.testing.expect(agent.peer_seen.load(.acquire));
 }
 

@@ -176,6 +176,12 @@ pub fn permissionTargetForCall(
         return webFetchDomainTargetForUrl(arena, try tool_args.requiredStringArg(args, "url"));
     }
 
+    if (comptime experiment_build.native and build_options.builtin_tools) {
+        if (std.mem.eql(u8, call.name, "session_message")) {
+            return sessionMessageTargetForCall(arena, call.arguments_json);
+        }
+    }
+
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
 
     return switch (target_kind) {
@@ -1944,6 +1950,31 @@ pub fn ruleDecisionForPermissionPattern(rules: types.PermissionRuleSet, permissi
     return evaluateRulesetForToolSet(rules, permission, null, pattern) orelse fallback;
 }
 
+/// Returns `rules` with `.allow` entries removed while preserving original
+/// order, so a later `.allow` rule cannot shadow an earlier `.deny` or `.ask`
+/// rule (for example on a peer-tainted turn). Returns `rules` unchanged when
+/// it contains no `.allow` rule; otherwise the returned slice is owned by
+/// `arena` and its rule strings remain borrowed.
+pub fn stripAllowRules(
+    arena: std.mem.Allocator,
+    rules: types.PermissionRuleSet,
+) std.mem.Allocator.Error!types.PermissionRuleSet {
+    var kept: usize = 0;
+    for (rules.rules) |rule| {
+        if (rule.action != .allow) kept += 1;
+    }
+    if (kept == rules.rules.len) return rules;
+    if (kept == 0) return .{};
+    const filtered = try arena.alloc(types.PermissionRule, kept);
+    var out: usize = 0;
+    for (rules.rules) |rule| {
+        if (rule.action == .allow) continue;
+        filtered[out] = rule;
+        out += 1;
+    }
+    return .{ .rules = filtered };
+}
+
 /// The permission rules every MCP path uses for an agent running in `mode`: none in full access, the
 /// host's `rules` otherwise. Each reader passes the mode of the agent that uses the tool. The model is
 /// tests/tla/mcp_host/McpRules.tla (`FullAccessIgnoresRules`, `DenyHoldsOutside`, `PathsAgree`).
@@ -2308,6 +2339,22 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
     }
     try appendOwnedGrant(alloc, &grants, permission, pattern, shell_epoch);
     return grants.toOwnedSlice(alloc);
+}
+
+fn sessionMessageTargetForCall(arena: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error![]const u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, arena, arguments_json, .{
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return arena.dupe(u8, "session_message"),
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return arena.dupe(u8, "session_message");
+    if (tool_args.optionalStringArg(parsed.value.object, "action")) |action| {
+        if (std.mem.eql(u8, action, "list")) return arena.dupe(u8, "list");
+        if (std.mem.eql(u8, action, "status")) return arena.dupe(u8, "status");
+    }
+    return arena.dupe(u8, "session_message");
 }
 
 fn isSessionMessagePermission(permission: []const u8) bool {
@@ -5443,6 +5490,67 @@ test "session_message session grants require exact non-wildcard targets" {
     try std.testing.expectEqual(@as(usize, 3), stored.items.len);
     try std.testing.expect(sessionGrantMatch(stored.items, "session_message", "send:peer-a") != null);
     try std.testing.expect(sessionGrantMatch(stored.items, "session_message", "send:peer-b") == null);
+}
+
+test "permissionTargetForCall scopes session_message list and status without granting send" {
+    if (comptime !(experiment_build.native and build_options.builtin_tools)) return;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const list_target = try permissionTargetForCall(arena, "/tmp/workspace", .{
+        .id = "sm-list",
+        .name = "session_message",
+        .arguments_json = "{\"action\":\"list\",\"to\":null,\"message\":null}",
+    }, .none);
+    try std.testing.expectEqualStrings("list", list_target);
+    const list_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "session_message", list_target, .none, 0);
+    defer types.freePermissionGrantSlice(alloc, list_grants);
+    try std.testing.expectEqual(@as(usize, 1), list_grants.len);
+    try std.testing.expectEqualStrings("list", list_grants[0].target_path);
+
+    const status_target = try permissionTargetForCall(arena, "/tmp/workspace", .{
+        .id = "sm-status",
+        .name = "session_message",
+        .arguments_json = "{\"action\":\"status\",\"message_id\":\"m1\"}",
+    }, .none);
+    try std.testing.expectEqualStrings("status", status_target);
+    const status_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "session_message", status_target, .none, 0);
+    defer types.freePermissionGrantSlice(alloc, status_grants);
+    try std.testing.expectEqual(@as(usize, 1), status_grants.len);
+    try std.testing.expectEqualStrings("status", status_grants[0].target_path);
+
+    try std.testing.expect(sessionGrantMatch(list_grants, "session_message", list_target) != null);
+    try std.testing.expect(sessionGrantMatch(list_grants, "session_message", status_target) == null);
+    try std.testing.expect(sessionGrantMatch(status_grants, "session_message", list_target) == null);
+
+    const ungrantable_args = [_][]const u8{
+        "{\"action\":\"send\",\"to\":\"@amber-acorn\",\"message\":\"hi\"}",
+        "{\"action\":\"list\",\"action\":\"send\"}",
+        "{\"action\":\"send\",\"action\":\"list\"}",
+        "{\"action\":\" list \"}",
+        "{\"action\":\"LIST\"}",
+        "{\"action\":null}",
+        "{\"action\":1}",
+        "{}",
+        "[]",
+        "{not-json",
+        "{\"action\":\"list\"} trailing",
+    };
+    for (ungrantable_args) |args_json| {
+        const target = try permissionTargetForCall(arena, "/tmp/workspace", .{
+            .id = "sm-other",
+            .name = "session_message",
+            .arguments_json = args_json,
+        }, .none);
+        try std.testing.expectEqualStrings("session_message", target);
+        try std.testing.expect(sessionGrantMatch(list_grants, "session_message", target) == null);
+        try std.testing.expect(sessionGrantMatch(status_grants, "session_message", target) == null);
+        const suggested = try suggestedSessionGrants(alloc, "/tmp/workspace", "session_message", target, .none, 0);
+        defer types.freePermissionGrantSlice(alloc, suggested);
+        try std.testing.expectEqual(@as(usize, 0), suggested.len);
+    }
 }
 
 test "inherited rules combine as stricter across path, web_fetch, MCP, and hidden tool checks" {

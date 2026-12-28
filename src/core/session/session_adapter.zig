@@ -291,26 +291,8 @@ fn processId() i64 {
 // ---------------------------------------------------------------------------
 // Store: one per process
 
-const ManagerLife = struct {
-    refs: std.atomic.Value(usize) = .init(1),
-    manager: *sm.Manager,
-
-    fn retain(self: *ManagerLife) void {
-        _ = self.refs.fetchAdd(1, .monotonic);
-    }
-
-    fn release(self: *ManagerLife) void {
-        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
-        traceWiring("StoreClose", "-", "", processId());
-        const alloc = self.manager.gpa;
-        self.manager.deinit();
-        alloc.destroy(self);
-    }
-};
-
 pub const Store = struct {
     manager: *sm.Manager,
-    life: *ManagerLife,
     /// `$HOME`, owned: the base of `~/.fx/sessions/v2` and of the side folders.
     home: []u8,
     /// Read once, for the wiring trace: not a call per append.
@@ -345,12 +327,9 @@ pub const Store = struct {
             .continuation_types = &continuation_item_types,
             .diagnostics = .{ .context = null, .emit = traceDiagnostic },
         });
-        errdefer manager.deinit();
         const pid = processId();
-        const life = try alloc.create(ManagerLife);
-        life.* = .{ .manager = manager };
         traceWiring("StoreOpen", "-", "", pid);
-        return .{ .manager = manager, .life = life, .home = owned_home, .pid = pid };
+        return .{ .manager = manager, .home = owned_home, .pid = pid };
     }
 
     /// `home` as every read of its sessions takes it: resolved as v1
@@ -403,8 +382,9 @@ pub const Store = struct {
 
     /// Every Session must be closed first.
     pub fn deinit(store: *Store, alloc: Allocator) void {
+        traceWiring("StoreClose", "-", "", store.pid);
+        store.manager.deinit();
         alloc.free(store.home);
-        store.life.release();
         store.* = undefined;
     }
 
@@ -1983,7 +1963,7 @@ pub const Resumed = struct {
 /// the other is wanted, and no store takes the session's own lock.
 const BlobHost = struct {
     alloc: Allocator,
-    manager_life: *ManagerLife,
+    store: *Store,
     /// The session's id, owned.
     id: []u8,
     life: std.Io.Mutex = .init,
@@ -2031,9 +2011,7 @@ const BlobHost = struct {
     fn create(alloc: Allocator, store: *Store, handle: sm.Session) !*BlobHost {
         const host = try alloc.create(BlobHost);
         errdefer alloc.destroy(host);
-        const id = try alloc.dupe(u8, handle.id());
-        store.life.retain();
-        host.* = .{ .alloc = alloc, .manager_life = store.life, .id = id, .session = handle };
+        host.* = .{ .alloc = alloc, .store = store, .id = try alloc.dupe(u8, handle.id()), .session = handle };
         return host;
     }
 
@@ -2067,7 +2045,7 @@ const BlobHost = struct {
         host.life.lockUncancelable(io);
         defer host.life.unlock(io);
         if (host.session) |handle| return handle.read(sa, from_cursor, direction, limit);
-        return host.manager_life.manager.read(sa, host.id, from_cursor, direction, limit);
+        return host.store.manager.read(sa, host.id, from_cursor, direction, limit);
     }
 
     fn put(ctx: *anyopaque, bytes: []const u8) session_child_store.BlobError!Hash {
@@ -2229,7 +2207,7 @@ const BlobHost = struct {
 
     fn get(ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize) session_child_store.BlobError![]u8 {
         const host = from(ctx);
-        const bytes = host.manager_life.manager.getBlob(alloc, host.id, hash) catch |err| return blobReadFailed(err);
+        const bytes = host.store.manager.getBlob(alloc, host.id, hash) catch |err| return blobReadFailed(err);
         if (bytes.len > max_bytes) {
             alloc.free(bytes);
             return error.BlobTooLarge;
@@ -2239,7 +2217,7 @@ const BlobHost = struct {
 
     fn path(ctx: *anyopaque, alloc: Allocator, hash: []const u8) session_child_store.BlobError![]u8 {
         const host = from(ctx);
-        return host.manager_life.manager.blobPath(alloc, host.id, hash) catch |err| blobReadFailed(err);
+        return host.store.manager.blobPath(alloc, host.id, hash) catch |err| blobReadFailed(err);
     }
 
     fn blobReadFailed(err: sm.BlobError) session_child_store.BlobError {
@@ -2278,10 +2256,8 @@ const BlobHost = struct {
         host.records.deinit(host.alloc);
         host.records_added.deinit(host.alloc);
         host.pending.deinit(host.alloc);
-        const manager_life = host.manager_life;
         host.alloc.free(host.id);
         host.alloc.destroy(host);
-        manager_life.release();
     }
 };
 
@@ -6308,7 +6284,7 @@ pub const Session = struct {
                     .compacted_summary => return,
                 };
                 // Another agent's message is no prompt to fork before (D103,
-                // D125).
+                // D127).
                 if (user.author.framedBySender()) return;
                 const prompt = try sink.alloc.dupe(u8, user.text);
                 errdefer sink.alloc.free(prompt);
@@ -9473,6 +9449,7 @@ noinline fn replay(
                                 } else {
                                     debug_trace.logf("session", "event=sessions_v2_replay_yielded session={s} turn={d} dropped=yielded_turn reason=continued", .{ src.id, value.number });
                                     continued_kept = value.kept;
+                                    if (value.turn.interrupted.execution.peer_tainted_prefix) peer_tainted_prefix = true;
                                     dropReplaced(alloc, &replaced);
                                     replaced = value;
                                     held = null;
@@ -10264,8 +10241,13 @@ const StoppedTurnScan = struct {
     found: Session.InterruptedRequest = .{ .record = null, .saved_ms = 0 },
     record_seen: bool = false,
     has_prompt: bool = false,
-    /// A linked session's message opened the turn (D125).
+    /// A linked session's message opened the turn (D127).
     peer_opened: bool = false,
+    /// A `.child` `author` item (or an unreadable/unknown tag that
+    /// `decodeAuthor` maps to `.child`) was recorded on the stopped turn.
+    non_user_author: bool = false,
+    /// The stopped turn's `.user` item starts with a peer-source frame.
+    peer_framed_prompt: bool = false,
     marked_closed: bool = false,
     yield_scan: YieldScan = .{},
     /// The newest end read, until the line before it shows whether its
@@ -10351,8 +10333,28 @@ const StoppedTurnScan = struct {
         scan.yield_scan.item(piece.type);
         if (scan.found.saved_ms == 0) scan.found.saved_ms = ts_ms;
         if (std.mem.eql(u8, piece.type, itemType(.turn_completed).?)) return .none;
-        if (std.mem.eql(u8, piece.type, itemType(.user).?)) scan.has_prompt = true;
-        if (std.mem.eql(u8, piece.type, author_type) and try decodeAuthor(a, try src.pieceData(a, piece)) == .peer) scan.peer_opened = true;
+        if (std.mem.eql(u8, piece.type, itemType(.user).?)) {
+            scan.has_prompt = true;
+            const UserText = struct { text: []const u8 };
+            const data = try src.pieceData(a, piece);
+            const parsed = json_decode.text_only.parseFromSliceLeaky(UserText, a, data, .{
+                .ignore_unknown_fields = true,
+                .allocate = .alloc_if_needed,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (parsed) |wire| {
+                if (agent_frame.hasPeerSource(wire.text)) scan.peer_framed_prompt = true;
+            }
+        }
+        if (std.mem.eql(u8, piece.type, author_type)) {
+            switch (try decodeAuthor(a, try src.pieceData(a, piece))) {
+                .peer => scan.peer_opened = true,
+                .child => scan.non_user_author = true,
+                .user, .parent => {},
+            }
+        }
         if (std.mem.eql(u8, piece.type, closing_type)) scan.marked_closed = true;
         if (std.mem.eql(u8, piece.type, continued_type)) {
             scan.found.crashes = continuedCrashes(a, try src.pieceData(a, piece));
@@ -10378,8 +10380,8 @@ const StoppedTurnScan = struct {
         const stopped = scan.stopped orelse return null;
         if (!scan.has_prompt) return null;
         // Reading a peer session's message back never starts work: its turn
-        // stays stopped, and the person goes on from it with a message (D125).
-        if (scan.peer_opened) {
+        // stays stopped, and the person goes on from it with a message (D127).
+        if (scan.peer_opened or (scan.non_user_author and scan.peer_framed_prompt)) {
             debug_trace.logf("session", "event=sessions_v2_stopped_turn_not_resumed session={s} turn={d} reason=peer_opened", .{ id, stopped.turn });
             return null;
         }
@@ -10527,7 +10529,7 @@ fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
 
 /// Who an `author` item names. Anything other than a readable `user`,
 /// `parent`, or `peer` is read as a subagent's, so no item a reader cannot
-/// read ever counts as the user's words. A release from before D125 reads
+/// read ever counts as the user's words. A release from before D127 reads
 /// `peer` that way too.
 fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAuthor {
     const Wire = struct { by: []const u8 };
@@ -12794,6 +12796,66 @@ test "a turn a linked session's message opened is never sent again on resume, an
         var restored = try r.restore(testing.allocator);
         defer restored.deinit(testing.allocator);
         try testing.expectEqual(author, restored.history[0].interrupted.user.author);
+    }
+}
+
+test "a stopped peer-framed turn with child or unknown author is never auto-resumed" {
+    const peer_text = try agent_frame.peerMessage(testing.allocator, .{ .name = "frontend", .peer_id = "peer_1", .message_id = "m1", .text = "go" });
+    defer testing.allocator.free(peer_text);
+    const child_text = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"output\":\"ok\"}\n";
+
+    const Case = struct { author: types.MessageAuthor, text: []const u8, rewrite_unknown: bool, expect_resumable: bool };
+    for ([_]Case{
+        .{ .author = .child, .text = peer_text, .rewrite_unknown = false, .expect_resumable = false },
+        .{ .author = .peer, .text = peer_text, .rewrite_unknown = true, .expect_resumable = false },
+        .{ .author = .child, .text = child_text, .rewrite_unknown = false, .expect_resumable = true },
+        .{ .author = .user, .text = peer_text, .rewrite_unknown = false, .expect_resumable = true },
+    }) |case| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var model = "m".*;
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try s.appendProgressWithRecord(.{ .text = @constCast(case.text), .author = case.author }, .{}, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        s.close();
+
+        if (case.rewrite_unknown) {
+            const io = io_mod.getIo();
+            const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+            defer testing.allocator.free(log_path);
+            const saved = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+            defer testing.allocator.free(saved);
+            const needle = "\"type\":\"" ++ author_type ++ "\",\"data\":{\"by\":\"peer\"}";
+            const replacement = "\"type\":\"" ++ author_type ++ "\",\"data\":{\"by\":\"future\"}";
+            var patched: std.ArrayList(u8) = .empty;
+            defer patched.deinit(testing.allocator);
+            var lines = std.mem.splitScalar(u8, saved, '\n');
+            var changed = false;
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                const at = std.mem.find(u8, line, needle) orelse {
+                    try patched.appendSlice(testing.allocator, line);
+                    try patched.append(testing.allocator, '\n');
+                    continue;
+                };
+                const crc_at = std.mem.findLast(u8, line, ",\"crc\":\"") orelse return error.TestExpectedChecksum;
+                const start = patched.items.len;
+                try patched.appendSlice(testing.allocator, line[0..at]);
+                try patched.appendSlice(testing.allocator, replacement);
+                try patched.appendSlice(testing.allocator, line[at + needle.len .. crc_at]);
+                const crc = std.hash.crc.@"CRC-32/ISCSI".hash(patched.items[start..]);
+                try patched.print(testing.allocator, ",\"crc\":\"{x:0>8}\"}}\n", .{crc});
+                changed = true;
+            }
+            try testing.expect(changed);
+            try t.tmp.dir.writeFile(io, .{ .sub_path = log_path, .data = patched.items });
+        }
+
+        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        defer r.close();
+        try testing.expectEqual(case.expect_resumable, (try r.interruptedRequest()) != null);
     }
 }
 
@@ -20845,7 +20907,7 @@ test "fork points list every turn's prompt, an interrupted one included (D58)" {
     try testing.expect(points[0].turn < points[1].turn and points[1].turn < points[2].turn);
 }
 
-test "fork points leave out turns a subagent's report or message, or a linked session's message, opened, also after a resume (D103, D125)" {
+test "fork points leave out turns a subagent's report or message, or a linked session's message, opened, also after a resume (D103, D127)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -31225,4 +31287,43 @@ test "peer_tainted_prefix survives compaction trim and superseded cut-copy reloa
             .cut_copy_committed => try testing.expect(restored.history[1].assistant.execution.peer_tainted_prefix),
         }
     }
+}
+
+test "copy-format continuation preserves peer_tainted_prefix from a replaced held turn" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try s.appendProgress(user, .{ .peer_tainted_prefix = true }, .{});
+        try testing.expect(try s.markYielded());
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, peer_tainted_prefix_type));
+
+    // Continuing with an empty base selects the copy format (`{}`), and
+    // committing without `peer_tainted_prefix` mimics an older release.
+    {
+        const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        defer c.close();
+        c.setContinuesYielded(&types.ExecutionMemory{}, 0);
+        try c.appendProgress(user, .{}, .{});
+        try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
+    }
+    const marker = try lastItemData(t.store.manager, id, continued_type);
+    defer testing.allocator.free(marker);
+    try testing.expectEqualStrings("{}", marker);
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, peer_tainted_prefix_type));
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    try testing.expect(restored.history[0].assistant.execution.peer_tainted_prefix);
 }

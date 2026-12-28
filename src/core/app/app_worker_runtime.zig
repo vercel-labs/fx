@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const agent_frame = @import("../shared/agent_frame.zig");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
 const monitor_supported = @import("../monitor/monitor.zig").supported;
@@ -48,6 +49,12 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
 const HeadSegmentProgress = worker_runtime.HeadSegmentProgress;
+
+/// Whether a drained `.append_agent_message` event carries peer taint, derived
+/// from the event itself rather than the worker's live active-turn flag.
+fn agentMessageEventIsPeerTainted(author: types.MessageAuthor, text: []const u8, explicit_taint: bool) bool {
+    return explicit_taint or author == .peer or (author != .user and agent_frame.isPeerTaintedFrameNoAlloc(text));
+}
 
 pub const AuthoritativeStartHold = authoritative_start_test_controls.Hold;
 
@@ -2248,7 +2255,8 @@ pub fn Runtime(comptime App: type) type {
                         // linked session's as the peer's.
                         try handlers.write_user_prompt(handlers.ctx, .{ .text = msg.text, .author = msg.author });
                         if (comptime agents.hasAgentField(App, "child_run")) {
-                            if (agent.child_run != null and agent.worker.activeTurnIsPeerTainted()) {
+                            const explicit_taint = if (comptime @hasField(@TypeOf(msg), "peer_tainted")) msg.peer_tainted else false;
+                            if (agent.child_run != null and agentMessageEventIsPeerTainted(msg.author, msg.text, explicit_taint)) {
                                 app_agents_runtime.Runtime(App).promoteChildPeerTaint(app, agent);
                             }
                         }
@@ -2392,6 +2400,13 @@ pub fn Runtime(comptime App: type) type {
                             defer question_snapshot.deinit(app.alloc);
                             if (comptime @hasDecl(App, "returnLentQuestion")) {
                                 if (!isSubagent(app, agent)) app.returnLentQuestion();
+                            }
+                            if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "isPeerMessage")) {
+                                if (agent.approval_prompt.isPeerMessage()) {
+                                    if (comptime @hasDecl(App, "preemptPeerMessageApproval")) {
+                                        app.preemptPeerMessageApproval(agent);
+                                    }
+                                }
                             }
                             const was_active = agent.question_prompt.isActive();
                             agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries) catch |err| {
@@ -3631,6 +3646,7 @@ const FakeWorker = struct {
 const FakeApprovalPrompt = struct {
     sync_count: usize = 0,
     force_active: bool = false,
+    peer_message: bool = false,
     request: ?permission_request.OwnedPermissionRequest = null,
     review: ?diff_mod.OwnedReview = null,
     /// The review the owned copy was taken from, only to tell one review from
@@ -3703,6 +3719,10 @@ const FakeApprovalPrompt = struct {
 
     fn isActive(self: FakeApprovalPrompt) bool {
         return self.force_active or self.request != null;
+    }
+
+    pub fn isPeerMessage(self: FakeApprovalPrompt) bool {
+        return self.peer_message;
     }
 };
 
@@ -3994,6 +4014,8 @@ const FakeApp = struct {
     /// The one approval request id the parent is to answer, as the app's
     /// `approvalWaitsOnPerson` reads it from the shown prompt.
     parent_routed_request: ?u64 = null,
+    peer_message_preempt_count: usize = 0,
+    peer_message_preempted_before_question: bool = false,
 
     fn init(alloc: std.mem.Allocator) FakeApp {
         return .{ .alloc = alloc };
@@ -4025,6 +4047,15 @@ const FakeApp = struct {
 
     pub fn beginRecoverySignIn(self: *FakeApp, _: anytype) !void {
         self.recovery_sign_in_starts += 1;
+    }
+
+    pub fn preemptPeerMessageApproval(self: *FakeApp, target: @TypeOf(&self.main_agent)) void {
+        self.peer_message_preempt_count += 1;
+        if (!target.question_prompt.isActive()) {
+            self.peer_message_preempted_before_question = true;
+        }
+        target.approval_prompt.peer_message = false;
+        target.approval_prompt.force_active = false;
     }
 
     fn pacerCallbacks(self: *FakeApp) void {
@@ -10182,4 +10213,41 @@ test "program status writes only a turn's result once a restart lets the held tu
     app.program_status_reports.clearRetainingCapacity();
     RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_500);
     try std.testing.expectEqualStrings("", app.program_status_reports.items);
+}
+
+test "question_requested preempts an active peer_message approval before activating question_prompt" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().worker.processing = true;
+    app.agent().approval_prompt.force_active = true;
+    app.agent().approval_prompt.peer_message = true;
+    app.agent().worker.pending_question = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);
+    try tickNoop(&app);
+
+    try std.testing.expectEqual(@as(usize, 1), app.peer_message_preempt_count);
+    try std.testing.expect(app.peer_message_preempted_before_question);
+    try std.testing.expect(!app.agent().approval_prompt.isPeerMessage());
+    try std.testing.expect(app.agent().question_prompt.isActive());
+
+    // A non-peer approval prompt is not preempted by question_requested.
+    app.agent().question_prompt.active = false;
+    app.agent().approval_prompt.force_active = true;
+    app.agent().approval_prompt.peer_message = false;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);
+    try tickNoop(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.peer_message_preempt_count);
+}
+
+test "agentMessageEventIsPeerTainted inspects the event instead of live turn state" {
+    const clean_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"output\":\"ok\"}\n";
+    const tainted_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    const peer_msg = agent_frame.message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n";
+    try std.testing.expect(!agentMessageEventIsPeerTainted(.child, clean_report, false));
+    try std.testing.expect(agentMessageEventIsPeerTainted(.child, clean_report, true));
+    try std.testing.expect(agentMessageEventIsPeerTainted(.child, tainted_report, false));
+    try std.testing.expect(agentMessageEventIsPeerTainted(.peer, "unframed", false));
+    try std.testing.expect(agentMessageEventIsPeerTainted(.peer, peer_msg, false));
+    try std.testing.expect(!agentMessageEventIsPeerTainted(.user, tainted_report, false));
 }

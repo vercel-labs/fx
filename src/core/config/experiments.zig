@@ -83,18 +83,14 @@ fn readProfile(experiment: Experiment) bool {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const root = (profile_paths.activeRoot(alloc, io_mod.homeDir()) catch return false) orelse return false;
-    const path = std.Io.Dir.path.join(alloc, &.{ root, "settings.json" }) catch return false;
-    return enabledInFile(alloc, path, experiment);
-}
-
-/// Whether the settings file at `path` turns `experiment` on. A missing,
-/// unreadable, or malformed file leaves it off.
-fn enabledInFile(alloc: std.mem.Allocator, path: []const u8, experiment: Experiment) bool {
-    var parsed = (config_runtime.readSettingsFileJson(alloc, path) catch |err| {
+    const bytes = (config_runtime.readProfileSettings(alloc) catch |err| {
         debug_trace.logf("config", "experiment {t} stays off: the profile settings did not load: {t}", .{ experiment, err });
         return false;
     }) orelse return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| {
+        debug_trace.logf("config", "experiment {t} stays off: the profile settings did not load: {t}", .{ experiment, err });
+        return false;
+    };
     defer parsed.deinit();
     return enabledInValue(parsed.value, experiment);
 }
@@ -116,14 +112,29 @@ test "each experiment is a secret child of the experimental setting" {
     try std.testing.expectEqual(experiment_count, experimental.extra.?.secret_children.len);
 }
 
+fn writePrivateSettings(dir: std.Io.Dir, sub_dir: []const u8, text: []const u8) !void {
+    const io = io_mod.getIo();
+    try dir.createDir(io, sub_dir, .fromMode(0o700));
+    const fx_dir = try dir.openDir(io, sub_dir, .{ .iterate = true });
+    defer fx_dir.close(io);
+    try fx_dir.writeFile(io, .{ .sub_path = "settings.json", .data = text, .flags = .{ .permissions = .fromMode(0o600) } });
+}
+
 fn expectFile(text: []const u8, experiment: Experiment, expected: bool) !void {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "settings.json", .data = text });
-    const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "settings.json");
-    defer alloc.free(path);
-    try std.testing.expectEqual(expected, enabledInFile(alloc, path, experiment));
+    try writePrivateSettings(tmp.dir, ".fx", text);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+    try std.testing.expectEqual(expected, readProfile(experiment));
 }
 
 test "an experiment is on only when the profile's top level sets it to true" {
@@ -141,13 +152,18 @@ test "a workspace override in the profile can't turn an experiment on" {
 
 test "a missing profile settings file leaves every experiment off" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "settings.json" });
-    defer alloc.free(path);
-    try std.testing.expect(!enabledInFile(alloc, path, .inline_tool_images));
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+    try std.testing.expect(!readProfile(.inline_tool_images));
 }
 
 test "stable builds compile every experiment to off" {
@@ -163,6 +179,101 @@ test "walkie_talkie reads only the profile top-level boolean and forceForTest ov
     try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"walkie_talkie\":true}}}}", .walkie_talkie, false);
     const previous = on(.walkie_talkie);
     defer forceForTest(.walkie_talkie, previous);
+    try std.testing.expect(previous);
     forceForTest(.walkie_talkie, false);
     try std.testing.expect(!on(.walkie_talkie));
+    forceForTest(.walkie_talkie, true);
+    try std.testing.expect(on(.walkie_talkie));
+}
+
+test "readProfile enforces homeDir, root symlink, and group/other write permission checks" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const enabled_json = "{\"experimental\":{\"walkie_talkie\":true}}";
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+
+    // Empty and relative HOME without FX_HOME stay off.
+    for ([_][]const u8{ "", "relative-home" }) |bad_home| {
+        var environ = std.process.Environ.Map.init(alloc);
+        defer environ.deinit();
+        try environ.put("HOME", bad_home);
+        io_mod.setEnvironMap(&environ);
+        defer io_mod.resetEnvironForTest();
+        try std.testing.expect(!readProfile(.walkie_talkie));
+    }
+
+    // Unset HOME with a private FX_HOME loads settings from FX_HOME.
+    try writePrivateSettings(tmp.dir, "custom-fx", enabled_json);
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "custom-fx");
+    defer alloc.free(fx_home);
+    {
+        var environ = std.process.Environ.Map.init(alloc);
+        defer environ.deinit();
+        io_mod.setEnvironMap(&environ);
+        defer io_mod.resetEnvironForTest();
+        try profile_paths.useFxHome(fx_home, null);
+        defer profile_paths.resetFxHomeForTest();
+        try std.testing.expect(readProfile(.walkie_talkie));
+    }
+
+    // A symlinked profile root is rejected.
+    try tmp.dir.createDir(io, "home-link", .fromMode(0o700));
+    try writePrivateSettings(tmp.dir, "outside", enabled_json);
+    tmp.dir.symLink(io, "../outside", "home-link/.fx", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    const home_link = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home-link");
+    defer alloc.free(home_link);
+    {
+        var environ = std.process.Environ.Map.init(alloc);
+        defer environ.deinit();
+        try environ.put("HOME", home_link);
+        io_mod.setEnvironMap(&environ);
+        defer io_mod.resetEnvironForTest();
+        try std.testing.expect(!readProfile(.walkie_talkie));
+    }
+
+    // Group/other-writable profile dir or settings.json is rejected without tightening modes.
+    try tmp.dir.createDir(io, "home-perm", .fromMode(0o700));
+    try writePrivateSettings(tmp.dir, "home-perm/.fx", enabled_json);
+    const home_perm = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home-perm");
+    defer alloc.free(home_perm);
+    const root_dir = try tmp.dir.openDir(io, "home-perm/.fx", .{ .iterate = true });
+    defer root_dir.close(io);
+    defer root_dir.setPermissions(io, .fromMode(0o700)) catch {};
+
+    var perm_env = std.process.Environ.Map.init(alloc);
+    defer perm_env.deinit();
+    try perm_env.put("HOME", home_perm);
+    io_mod.setEnvironMap(&perm_env);
+    defer io_mod.resetEnvironForTest();
+
+    inline for (.{ 0o777, 0o775 }) |dir_mode| {
+        root_dir.setPermissions(io, .fromMode(dir_mode)) catch return error.SkipZigTest;
+        try std.testing.expect(!readProfile(.walkie_talkie));
+        try std.testing.expect(io_mod.othersCanWrite((try root_dir.stat(io)).permissions));
+    }
+
+    root_dir.setPermissions(io, .fromMode(0o755)) catch return error.SkipZigTest;
+    inline for (.{ 0o666, 0o664 }) |file_mode| {
+        const file = try root_dir.openFile(io, "settings.json", .{ .mode = .read_write });
+        defer file.close(io);
+        file.setPermissions(io, .fromMode(file_mode)) catch return error.SkipZigTest;
+        try std.testing.expect(!readProfile(.walkie_talkie));
+        try std.testing.expect(io_mod.othersCanWrite((try file.stat(io)).permissions));
+    }
+
+    {
+        const file = try root_dir.openFile(io, "settings.json", .{ .mode = .read_write });
+        defer file.close(io);
+        file.setPermissions(io, .fromMode(0o600)) catch return error.SkipZigTest;
+    }
+    root_dir.setPermissions(io, .fromMode(0o700)) catch return error.SkipZigTest;
+    try std.testing.expect(readProfile(.walkie_talkie));
 }

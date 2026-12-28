@@ -541,6 +541,10 @@ pub fn Bindings(comptime App: type) type {
                     if (agent.session_persistence.v2 != null) SessionCallbacks.syncWritten else null
                 else
                     null,
+                .peer_mail_persisted = if (comptime experiment_build.native and app_intercom_runtime.supported and !host_target.is_wasm and @hasField(App, "intercom") and @FieldType(App, "intercom") != void)
+                    agentPeerMailPersisted
+                else
+                    null,
                 .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
                     agent.session_persistence.v2 != null
                 else
@@ -1178,6 +1182,13 @@ pub fn Bindings(comptime App: type) type {
             return app_intercom_runtime.Runtime(App).probePeerMentions(appOf(agent), refs, out);
         }
 
+        fn agentPeerMailPersisted(ctx: *anyopaque, msg_id: []const u8) void {
+            if (comptime !(experiment_build.native and app_intercom_runtime.supported and !host_target.is_wasm and @hasField(App, "intercom") and @FieldType(App, "intercom") != void)) return;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const chat_id = app_session_runtime.Runtime(App).activeSessionId(agent) orelse return;
+            app_intercom_runtime.Runtime(App).notePeerMailPersisted(appOf(agent), chat_id, msg_id);
+        }
+
         fn copyOwnedSteering(arena: std.mem.Allocator, owned: []worker_runtime.SteeringMessage) ![]worker_runtime.SteeringMessage {
             if (owned.len == 0) return &.{};
             defer worker_runtime.freeSteeringMessages(std.heap.c_allocator, owned);
@@ -1189,6 +1200,8 @@ pub fn Bindings(comptime App: type) type {
                     .author = message.author,
                     .peer_tainted = message.peer_tainted,
                     .input_id = message.input_id,
+                    .peer_msg_id = message.peer_msg_id,
+                    .peer_msg_id_len = message.peer_msg_id_len,
                     .peer_mentions = if (comptime experiment_build.native and !host_target.is_wasm)
                         try agent_mentions.dupeRefs(arena, message.peer_mentions)
                     else {},

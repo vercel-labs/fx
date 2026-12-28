@@ -3398,7 +3398,7 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   sync, for a cost no measure showed; or keep D3's limit for tool calls.
   No TLA+ change: the specs model a kill, which keeps written bytes, and
   `SessionLog.tla` already models what a sync makes durable.
-- **D125 Decision (amends D103):** a message from the agent of another fx
+- **D127 Decision (amends D103):** a message from the agent of another fx
   session has its own author, `peer`.
   It holds only what that agent wrote and what fx knows of its delivery,
   never words of either person (no `user_typed`, prompt, draft, history,
@@ -3435,7 +3435,7 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
     that setting.
 
   **Why:** a peer's words are another agent's untrusted output, and the
-  only words with the user's authority are the user's (S2). The
+  only words with the user's authority are the user's (RULES S2). The
   subagent message header is the only frame the last stable release
   already reads as another agent's in steering, which keeps no author;
   any other header it would read as the user's steering. **Alternative:** a

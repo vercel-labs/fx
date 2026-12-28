@@ -4408,10 +4408,6 @@ pub fn Runtime(comptime App: type) type {
             // the agent leaving and never shows over the next one's (RULES D9),
             // and so do `/status`, `/permissions`, `/statusline`, and
             // `/workspace`, which showed the screen that leaves.
-            if (comptime @hasField(App, "terminal")) {
-                // Safe to ignore: `leaveAlternateScreen` keeps `alternate_screen_owner` set on error for render drift recovery, and `attach` clears shell state below (RULES S6).
-                _ = app_lifecycle.closeFullTranscriptIfActive(app.alloc, &app.terminal, &app.shell, &app.metrics) catch {};
-            }
             if (comptime @hasDecl(App, "closeFooterMenusForSwitch")) app.closeFooterMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
             // The sign-in picker and its key field take every key on screen,
             // so they close before another agent's draft shows.
@@ -4513,7 +4509,6 @@ pub fn Runtime(comptime App: type) type {
             var search: composer_stash.State = if (searching) composer_stash.State.capture(app.input_runtime.composerStashView()) else .{};
             if (searching) putDraftBack(app);
             leaving.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
-            app.shell.discardFullTranscriptForScreenChange();
             app.shell.swapSlot(&leaving.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &leaving.pacer);
             std.mem.swap(bool, &app.fast_mode, &leaving.fast_mode);
@@ -4949,7 +4944,7 @@ pub fn Runtime(comptime App: type) type {
             if (!walkieTalkieOn(app) or !experiments.on(.walkie_talkie)) return;
             const own_host = app_session_runtime.Runtime(App).ownSubagentHost(screen);
             const screen_child = hostedOf(app, screen);
-            const parent_host: ?*subagent_tool_host.Runtime = if (screen_child) |child| hostOf(app, child) else null;
+            const parent_host: ?*subagent_tool_host.Runtime = if (screen_child) |child| if (child.agent.role == .subagent) hostOf(app, child) else null else null;
             var order: std.ArrayList(?*ChildAgent) = .empty;
             defer order.deinit(app.alloc);
             try fullSwitchList(app, &order);
@@ -5124,7 +5119,11 @@ pub fn Runtime(comptime App: type) type {
             if (receiver.worker.stopsForRestart()) return error.ReceiverRestarting;
             // The receiver outlives the sender's call: a tree closes its
             // subagents' threads before the agents that started them.
-            if (!receiver.worker.reserveAgentMessage()) return error.QueueFull;
+            switch (receiver.worker.tryReserveAgentMessage()) {
+                .reserved => {},
+                .closed => return error.AgentGone,
+                .queue_full => return error.QueueFull,
+            }
         }
 
         pub fn releaseMessagePlace(app: *App, host: *subagent_tool_host.Runtime, from_owner: bool) void {
@@ -5560,7 +5559,7 @@ pub fn Runtime(comptime App: type) type {
             app.main_screen.deinit(app.alloc);
             app.main_screen = .{};
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
-            app.instances.first_open = false;
+            @atomicStore(bool, &app.instances.first_open, false, .release);
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
             if (comptime hasFullAgentsMenu()) {
                 const menu = &app.instances.agents_menu;
@@ -5965,17 +5964,43 @@ pub fn Runtime(comptime App: type) type {
             // begins no next turn before the loop saves this one's end, so the
             // turn that runs now is this one, or none once it ended.
             const turn_id = child.agent.worker.activeTurnId();
-            const turn_tainted = if (turn_id != 0) child.agent.worker.turnWasPeerTainted(turn_id) else child.agent.worker.lastTurnIsPeerTainted();
+            const initial_tainted = begunTurnPeerTainted(&child.agent.worker, turn_id);
+            const cleared_prior_taint = started_by == .user and clearPriorTurnTaint(run, initial_tainted);
+            // Re-check after `swap(false, .seq_cst)`: the worker updates turn taint
+            // under `worker_mutex` before setting `acquired_peer_taint`, so any taint
+            // cleared by `swap` is observed here and never lost.
+            const turn_tainted = initial_tainted or (cleared_prior_taint and begunTurnPeerTainted(&child.agent.worker, turn_id));
             const inherited_tainted = started_by != .user and run.isPeerTainted();
             const peer_tainted = inherited_tainted or turn_tainted;
-            const permission_mode: types.PermissionMode = if (peer_tainted) run.admission.permission_mode else .ask;
-            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null, peer_tainted, permission_mode)) |work_id| {
+            if (peer_tainted) run.markPeerTainted();
+            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null, peer_tainted, .ask)) |work_id| {
                 run.resetTurnState();
                 run.turn_work_id = work_id;
                 run.turn_work_turn_id = turn_id;
-                if (started_by == .user and !turn_tainted) run.acquired_peer_taint.store(false, .release);
-                if (peer_tainted) run.markPeerTainted();
+                if (peer_tainted or run.acquired_peer_taint.load(.acquire) or begunTurnPeerTainted(&child.agent.worker, turn_id)) {
+                    run.markPeerTainted();
+                    _ = host.promotePeerTaint(child.id, work_id);
+                }
+            } else if (cleared_prior_taint) {
+                run.markPeerTainted();
             }
+        }
+
+        fn begunTurnPeerTainted(worker: *worker_runtime.WorkerRuntime, turn_id: u64) bool {
+            return if (turn_id != 0) worker.turnWasPeerTainted(turn_id) else worker.lastTurnIsPeerTainted();
+        }
+
+        fn nextTurnPeerTainted(worker: *worker_runtime.WorkerRuntime, next_turn_id: u64, prev_turn_id: u64) bool {
+            if (next_turn_id != 0) return worker.turnWasPeerTainted(next_turn_id);
+            if (worker.activeTurnIsPeerTainted()) return true;
+            if (prev_turn_id == 0) return worker.lastTurnIsPeerTainted();
+            return worker.lastBegunTurn() != prev_turn_id and worker.lastTurnIsPeerTainted();
+        }
+
+        fn clearPriorTurnTaint(run: *agents.ChildRun, already_tainted: bool) bool {
+            if (already_tainted) return false;
+            const was_tainted = run.isPeerTainted();
+            return run.acquired_peer_taint.swap(false, .seq_cst) or was_tainted;
         }
 
         /// Promotes peer taint acquired during `agent`'s active turn into both
@@ -6059,13 +6084,24 @@ pub fn Runtime(comptime App: type) type {
         /// so it opens the next work.
         fn endAndFollowUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, worker: *worker_runtime.WorkerRuntime, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             const handed_off = run.handed_off;
+            const prev_turn_id = run.turn_work_turn_id;
             endUserWork(alloc, host, run, worker, outcome, reply);
+            if (!handed_off) return;
             const next_turn_id = worker.handOffPromptTurnId();
-            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker, if (next_turn_id != 0) next_turn_id else null)) |work_id| {
+            const initial_tainted = nextTurnPeerTainted(worker, next_turn_id, prev_turn_id);
+            const cleared_prior_taint = clearPriorTurnTaint(run, initial_tainted);
+            const pre_tainted = initial_tainted or (cleared_prior_taint and nextTurnPeerTainted(worker, next_turn_id, prev_turn_id));
+            if (pre_tainted) run.markPeerTainted();
+            if (host.beginUserWork(alloc, run.child_id, worker, if (next_turn_id != 0) next_turn_id else null)) |work_id| {
                 run.turn_work_id = work_id;
                 run.turn_work_turn_id = next_turn_id;
-                run.acquired_peer_taint.store(next_turn_id != 0 and worker.turnWasPeerTainted(next_turn_id), .release);
-            };
+                if (pre_tainted or run.acquired_peer_taint.load(.acquire) or nextTurnPeerTainted(worker, next_turn_id, prev_turn_id)) {
+                    run.markPeerTainted();
+                    _ = host.promotePeerTaint(run.child_id, work_id);
+                }
+            } else if (cleared_prior_taint) {
+                run.markPeerTainted();
+            }
         }
 
         /// Ends the work a user's turn opened, once.
@@ -7449,4 +7485,227 @@ test "full transcript screen isolation: attach clears while visitScreen preserve
     try std.testing.expect(app.shell.full_transcript_installed_page_retired);
     try std.testing.expect(task.cancel_requested.load(.acquire));
     try std.testing.expectEqual(reports_before, input_loop_guard.reportCountForTest());
+}
+
+test "noteChildTurnBegun and endAndFollowUserWork clear stale taint without dropping concurrent peer steering" {
+    const alloc = std.testing.allocator;
+    const subagent_domain = @import("../subagent/domain.zig");
+    const TestApp = struct {
+        alloc: Allocator,
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*ChildAgent) = .empty,
+        screen_owner: ?*agents.Agent = null,
+    };
+    const Helpers = struct {
+        fn noAuthority(_: ?*anyopaque, _: Allocator, _: []const u8) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+            return error.HostAuthorityUnavailable;
+        }
+
+        fn makePrompt(a: Allocator, text: []const u8, author: types.MessageAuthor, peer_tainted: bool) !worker_runtime.QueuedPrompt {
+            return .{
+                .author = author,
+                .peer_tainted = peer_tainted,
+                .prompt = try a.dupe(u8, text),
+                .images = &.{},
+                .model = try a.dupe(u8, "test-model"),
+                .api_key = try a.dupe(u8, "test-key"),
+                .permission_mode = .auto,
+                .history = try a.alloc(types.HistoryTurn, 0),
+                .grants = try a.alloc(types.PermissionGrant, 0),
+            };
+        }
+
+        fn activeWorkInfo(parent: *subagent_child_state.TestParent, a: Allocator, child_id: []const u8) !struct { peer_tainted: bool, mode: types.PermissionMode } {
+            var lock = parent.stateStore().acquireLock();
+            defer lock.release();
+            var reg = try parent.stateStore().load(a);
+            defer reg.deinit(a);
+            const active = reg.findById(child_id).?.active.?;
+            return .{ .peer_tainted = active.peer_tainted, .mode = active.permission_mode };
+        }
+    };
+
+    var parent: subagent_child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var registry = try subagent_child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var init_work: subagent_child_state.ActiveWork = .{
+        .id = try alloc.dupe(u8, "work-0"),
+        .message = try alloc.dupe(u8, "init"),
+        .permission_mode = .auto,
+        .created_at_ms = 1,
+    };
+    defer init_work.deinit(alloc);
+    try registry.appendPersistent(alloc, "child-1", "worker", "", init_work);
+    try parent.stateStore().save(alloc, registry);
+    try registry.finish(alloc, "child-1", "work-0", .completed, null);
+    try parent.stateStore().save(alloc, registry);
+
+    const host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Helpers.noAuthority }, .{});
+    defer host.deinit();
+
+    var app: TestApp = .{ .alloc = alloc };
+    defer app.child_agents.deinit(alloc);
+    defer app.main_agent.worker.deinit(alloc);
+    app.main_agent.session_persistence.subagent_host = host;
+
+    var child_id = "child-1".*;
+    var child: ChildAgent = .{ .id = &child_id, .agent = .{ .role = .subagent } };
+    defer child.agent.worker.deinit(alloc);
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .rules = .{},
+    });
+    child.agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-1"),
+        .admission = admission,
+        .authority_resolver = host.authorityResolver(),
+    };
+    defer if (child.agent.child_run) |*run| {
+        if (run.turn_work_id.len > 0) Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+        run.deinit(alloc);
+        child.agent.child_run = null;
+    };
+    try app.child_agents.append(alloc, &child);
+    const run = &child.agent.child_run.?;
+
+    // A clean user turn clears stale `acquired_peer_taint` and records `.ask` fallback mode.
+    {
+        run.markPeerTainted();
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "clean", .user, false));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+
+        Runtime(TestApp).noteChildTurnBegun(&app, &child.agent, .user);
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(!run.acquired_peer_taint.load(.acquire));
+        const info = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(!info.peer_tainted);
+        try std.testing.expectEqual(types.PermissionMode.ask, info.mode);
+        Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+    }
+
+    // A user turn that already absorbed peer-tainted steering stays tainted and promotes the host work,
+    // while keeping `.ask` fallback mode even when the prior admission was `.yolo`.
+    {
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "clean-start", .user, false));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+        try child.agent.worker.postMail(alloc, try Helpers.makePrompt(alloc, "peer steer", .peer, true));
+        switch (try child.agent.worker.takeSteeringBoundary(alloc, work.prompt.turn_id, .model)) {
+            .continue_turn => |msgs| worker_runtime.freeSteeringMessages(alloc, msgs),
+            else => return error.TestUnexpectedResult,
+        }
+        run.markPeerTainted();
+
+        Runtime(TestApp).noteChildTurnBegun(&app, &child.agent, .user);
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(run.acquired_peer_taint.load(.acquire));
+        const info = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(info.peer_tainted);
+        try std.testing.expectEqual(types.PermissionMode.ask, info.mode);
+
+        // `endAndFollowUserWork` hands off to a clean turn and clears stale taint.
+        run.handed_off = true;
+        child.agent.worker.hand_off_prompt_turn_id = work.prompt.turn_id + 100;
+        Runtime(TestApp).endAndFollowUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(!run.acquired_peer_taint.load(.acquire));
+        const clean_next = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(!clean_next.peer_tainted);
+        Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+    }
+
+    // `endAndFollowUserWork` handing off to an already-tainted turn keeps `acquired_peer_taint`
+    // and promotes taint on the newly opened user work.
+    {
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "next-tainted", .user, true));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+        run.handed_off = true;
+        child.agent.worker.hand_off_prompt_turn_id = work.prompt.turn_id;
+        Runtime(TestApp).endAndFollowUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(run.acquired_peer_taint.load(.acquire));
+        const tainted_next = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(tainted_next.peer_tainted);
+        Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+    }
+
+    // Failing to open turn work restores prior taint instead of clearing it.
+    {
+        var missing_id = "missing-child".*;
+        child.id = &missing_id;
+        defer child.id = &child_id;
+        run.markPeerTainted();
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "clean-missing", .user, false));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+
+        Runtime(TestApp).noteChildTurnBegun(&app, &child.agent, .user);
+        try std.testing.expectEqual(@as(usize, 0), run.turn_work_id.len);
+        try std.testing.expect(run.acquired_peer_taint.load(.acquire));
+    }
+
+    // Concurrent peer steering arriving while `beginTurnWork` is blocked on the
+    // state store lock is neither overwritten back to false nor missed on the host work.
+    if (comptime !builtin.single_threaded) {
+        run.markPeerTainted();
+        try child.agent.worker.enqueuePrompt(alloc, try Helpers.makePrompt(alloc, "raced", .user, false));
+        const work = (try child.agent.worker.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+        defer worker_runtime.freeWorkItem(alloc, work);
+        defer child.agent.worker.finishProcessing();
+
+        var store_lock = parent.stateStore().acquireLock();
+        var released = false;
+        defer if (!released) store_lock.release();
+
+        const Runner = struct {
+            fn call(a: *TestApp, agent: *agents.Agent) void {
+                Runtime(TestApp).noteChildTurnBegun(a, agent, .user);
+            }
+        };
+        const thread = try std.Thread.spawn(.{}, Runner.call, .{ &app, &child.agent });
+        var joined = false;
+        defer {
+            if (!released) {
+                store_lock.release();
+                released = true;
+            }
+            if (!joined) thread.join();
+        }
+
+        const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+        while (run.acquired_peer_taint.load(.acquire)) {
+            if (io_mod.awakeMilliTimestamp() >= deadline) return error.TestUnexpectedResult;
+            std.Thread.yield() catch {};
+        }
+
+        try child.agent.worker.postMail(alloc, try Helpers.makePrompt(alloc, "late peer steer", .peer, true));
+        switch (try child.agent.worker.takeSteeringBoundary(alloc, work.prompt.turn_id, .model)) {
+            .continue_turn => |msgs| worker_runtime.freeSteeringMessages(alloc, msgs),
+            else => return error.TestUnexpectedResult,
+        }
+        run.markPeerTainted();
+
+        store_lock.release();
+        released = true;
+        thread.join();
+        joined = true;
+
+        try std.testing.expect(run.turn_work_id.len > 0);
+        try std.testing.expect(run.acquired_peer_taint.load(.acquire));
+        const info = try Helpers.activeWorkInfo(&parent, alloc, "child-1");
+        try std.testing.expect(info.peer_tainted);
+        Runtime(TestApp).endUserWork(alloc, host, run, &child.agent.worker, .completed, "");
+    }
 }

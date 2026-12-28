@@ -48,7 +48,7 @@ pub fn isFrame(text: []const u8) bool {
         monitorHeaderLen(text) != null;
 }
 
-/// The `source` of a peer session's message frame (D125).
+/// The `source` of a peer session's message frame (D127).
 pub const peer_source = "intercom";
 
 /// A message from the agent of another fx session:
@@ -68,7 +68,7 @@ const PeerMessage = struct {
 /// message header, then one JSON line that fx writes. Every saved-session
 /// reader, an older release too, knows the header as untrusted agent output
 /// and never as the user's words; the `source` field tells this fx it is a
-/// peer's (D125). The sender's text is a JSON string, so it can add no field
+/// peer's (D127). The sender's text is a JSON string, so it can add no field
 /// and no frame. A field that is not UTF-8, or an empty name, address, or
 /// id, would make a frame no reader can name a sender from, so it is
 /// refused. Caller owns the result.
@@ -111,7 +111,7 @@ const parent_peer_tainted_source = "parent_peer_tainted";
 const parent_peer_tainted_prefix = message_header ++ "{\"agent\":\"parent\",\"source\":\"" ++ parent_peer_tainted_source ++ "\",\"message\":\"";
 const parent_peer_tainted_suffix = "\"}\n";
 
-fn isParentPeerTaintedFrame(text: []const u8) bool {
+pub fn isParentPeerTaintedFrame(text: []const u8) bool {
     if (text.len < parent_peer_tainted_prefix.len + parent_peer_tainted_suffix.len) return false;
     if (!std.mem.startsWith(u8, text, parent_peer_tainted_prefix) or !std.mem.endsWith(u8, text, parent_peer_tainted_suffix)) {
         return false;
@@ -333,7 +333,7 @@ pub fn isPeerFrameNoAlloc(text: []const u8) bool {
 /// Whether `text` begins with `message_header` and its JSON object carries a
 /// top-level `"source":"intercom"` string field, even when other peer fields
 /// are missing or a later field is truncated. Keeps incomplete or damaged saved
-/// peer steering attributed to `.peer` (D125).
+/// peer steering attributed to `.peer` (D127).
 pub fn hasPeerSource(text: []const u8) bool {
     if (!std.mem.startsWith(u8, text, message_header)) return false;
     const json_line = std.mem.trimEnd(u8, text[message_header.len..], "\n");

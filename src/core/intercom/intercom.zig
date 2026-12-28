@@ -89,6 +89,7 @@ pub const auditOrRepair = contacts.auditOrRepair;
 
 pub const Doorbell = doorbell.Doorbell;
 pub const ringDoorbell = doorbell.ring;
+pub const ringInScope = doorbell.ringInScope;
 
 pub const pollInboxStamp = spool.pollInboxStamp;
 pub const Source = spool.Source;
@@ -113,7 +114,11 @@ pub const DrainSession = spool.DrainSession;
 pub const hasPendingMail = spool.hasPendingMail;
 pub const spoolEnqueue = spool.enqueue;
 pub const readAck = spool.readAck;
+pub const readAckForSender = spool.readAckForSender;
 pub const matchPendingBody = spool.matchPendingBody;
+pub const matchPendingBodyForSender = spool.matchPendingBodyForSender;
+pub const computeBodyHash = spool.computeBodyHash;
+pub const ackBodyHashMatches = spool.ackBodyHashMatches;
 pub const saveWatches = spool.saveWatches;
 pub const loadWatches = spool.loadWatches;
 pub const watcherAlive = spool.watcherAlive;

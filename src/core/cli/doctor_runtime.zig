@@ -747,6 +747,7 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
     }
     try appendSessionsCountCheck(checks, alloc, report.sessions, report.latest orelse "", report.unconverted > 0);
     if (options.intercom_check) |check_intercom| {
+        if (options.halt) |halt| if (halt.requested(halt.context)) return;
         try check_intercom(checks, alloc, options.orphans == .remove);
     }
 }
@@ -2144,4 +2145,60 @@ test "git config null byte warns in doctor git check" {
     try std.testing.expectEqual(@as(usize, 1), checks.items.len);
     try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
     try std.testing.expect(std.mem.find(u8, checks.items[0].detail, "null byte") != null);
+}
+
+test "appendStateChecks skips intercom_check after halt but still runs it after deadline stop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+
+    const Flag = struct {
+        fn requested(context: *anyopaque) bool {
+            const flag: *const bool = @ptrCast(context);
+            return flag.*;
+        }
+    };
+    const Probe = struct {
+        var calls: usize = 0;
+        fn run(_: *std.ArrayList(Check), _: Allocator, _: bool) anyerror!void {
+            calls += 1;
+        }
+    };
+
+    Probe.calls = 0;
+    var halted = true;
+    var stopped = false;
+    {
+        var checks: std.ArrayList(Check) = .empty;
+        defer releaseChecks(alloc, &checks);
+        try appendStateChecks(&checks, alloc, .{
+            .orphans = .remove,
+            .halt = .{ .context = &halted, .requested = Flag.requested },
+            .intercom_check = Probe.run,
+        });
+        try std.testing.expectEqual(@as(usize, 0), Probe.calls);
+    }
+
+    halted = false;
+    stopped = true;
+    {
+        var checks: std.ArrayList(Check) = .empty;
+        defer releaseChecks(alloc, &checks);
+        try appendStateChecks(&checks, alloc, .{
+            .orphans = .remove,
+            .stop = .{ .context = &stopped, .requested = Flag.requested },
+            .halt = .{ .context = &halted, .requested = Flag.requested },
+            .intercom_check = Probe.run,
+        });
+        try std.testing.expectEqual(@as(usize, 1), Probe.calls);
+    }
 }
