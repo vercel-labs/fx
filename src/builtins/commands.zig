@@ -1133,7 +1133,7 @@ test "fx config help names settings by their current keys" {
         if (spec.kind == .config) break spec;
     } else unreachable;
     var checked: usize = 0;
-    var lines: command_specs.PackedLineIter = .{ .bytes = spec.details.slice(top_level_registry.blob) };
+    var lines: command_specs.PackedLineIter = .{ .bytes = spec.details.slice(top_level_registry.helpBlob()) };
     while (lines.next()) |line| {
         var words = std.mem.tokenizeAny(u8, line, " ,;:()");
         while (words.next()) |raw| {
@@ -1262,11 +1262,12 @@ test "built-in statusline help and completion include workspace" {
 
 test "every launch flag appears in fx --help" {
     const cli_flags = @import("../core/cli/cli_flags.zig");
+    const help_blob = top_level_registry.helpBlob();
     outer: for (0..launch_options.len()) |i| {
         const name = cli_flags.flagName(launch_options.flag(i));
         if (std.mem.eql(u8, name, "--yolo")) continue;
         for (top_level_registry.flags) |flag| {
-            var parts = std.mem.splitSequence(u8, flag.usage.slice(top_level_registry.blob), ", ");
+            var parts = std.mem.splitSequence(u8, flag.usage.slice(help_blob), ", ");
             while (parts.next()) |part| {
                 const end = std.mem.findScalar(u8, part, ' ') orelse part.len;
                 if (std.mem.eql(u8, part[0..end], name)) continue :outer;
@@ -1278,7 +1279,7 @@ test "every launch flag appears in fx --help" {
     // And the other way: help shows no launch flag the parser doesn't read,
     // apart from the resume words, help, and version, which fx reads first.
     for (top_level_registry.flags) |flag| {
-        var parts = std.mem.splitSequence(u8, flag.usage.slice(top_level_registry.blob), ", ");
+        var parts = std.mem.splitSequence(u8, flag.usage.slice(help_blob), ", ");
         part: while (parts.next()) |part| {
             const name = part[0 .. std.mem.findScalar(u8, part, ' ') orelse part.len];
             for ([_][]const u8{ "-c", "--continue", "-r", "--resume", "-h", "--help", "-v", "--version" }) |early| {
@@ -1337,10 +1338,11 @@ fn expectPackedSubcommandsEqual(
     expected: []const command_specs.SubcommandDoc,
     actual: []const command_specs.PackedSubcommand,
 ) !void {
+    const help_blob = registry.helpBlob();
     try std.testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |doc, packed_sub| {
-        try std.testing.expectEqualStrings(doc.usage, packed_sub.usage.slice(registry.blob));
-        try std.testing.expectEqualStrings(doc.description, packed_sub.description.slice(registry.blob));
+        try std.testing.expectEqualStrings(doc.usage, packed_sub.usage.slice(help_blob));
+        try std.testing.expectEqualStrings(doc.description, packed_sub.description.slice(help_blob));
         try std.testing.expectEqual(doc.settable_key, packed_sub.settable_key);
         try expectPackedOptionsEqual(doc.options, registry.subcommandOptions(packed_sub));
         try expectPackedSubcommandsEqual(registry, doc.subcommands, registry.subcommandChildren(packed_sub));
@@ -1348,22 +1350,23 @@ fn expectPackedSubcommandsEqual(
 }
 
 test "packed command registries match source tables entry by entry" {
+    const help_blob = top_level_registry.helpBlob();
     try std.testing.expectEqual(top_level_specs_src.len, top_level_registry.specs.len);
     for (top_level_specs_src, top_level_registry.specs) |src, packed_spec| {
         try std.testing.expectEqual(src.kind, packed_spec.kind);
         try std.testing.expectEqualStrings(src.token, packed_spec.token.slice(top_level_registry.blob));
         try expectPackedWordsEqual(src.aliases, packed_spec.aliases.slice(top_level_registry.blob));
-        try std.testing.expectEqualStrings(src.usage, packed_spec.usage.slice(top_level_registry.blob));
-        try std.testing.expectEqualStrings(src.summary, packed_spec.summary.slice(top_level_registry.blob));
+        try std.testing.expectEqualStrings(src.usage, packed_spec.usage.slice(help_blob));
+        try std.testing.expectEqualStrings(src.summary, packed_spec.summary.slice(help_blob));
         if (src.help_title) |title| {
-            try std.testing.expectEqualStrings(title, packed_spec.help_title.optional(top_level_registry.blob) orelse return error.TestExpectedEqual);
+            try std.testing.expectEqualStrings(title, packed_spec.help_title.optional(help_blob) orelse return error.TestExpectedEqual);
         } else {
-            try std.testing.expect(packed_spec.help_title.optional(top_level_registry.blob) == null);
+            try std.testing.expect(packed_spec.help_title.optional(help_blob) == null);
         }
         try std.testing.expectEqual(src.hidden_from_top_level_help, packed_spec.hidden_from_top_level_help);
         try expectPackedOptionsEqual(src.options, top_level_registry.specOptions(packed_spec));
         try expectPackedSubcommandsEqual(top_level_registry, src.subcommands, top_level_registry.specSubcommands(packed_spec));
-        try expectPackedLinesEqual(src.details, packed_spec.details.slice(top_level_registry.blob));
+        try expectPackedLinesEqual(src.details, packed_spec.details.slice(help_blob));
         try std.testing.expectEqual(src.kind, topLevelKindFromToken(src.token).?);
         for (src.aliases) |alias| {
             try std.testing.expectEqual(src.kind, topLevelKindFromToken(alias).?);
@@ -1376,33 +1379,33 @@ test "packed command registries match source tables entry by entry" {
         try std.testing.expectEqual(src_group.entries.len, entries.len);
         for (src_group.entries, entries) |src_entry, packed_entry| {
             try std.testing.expectEqual(src_entry.kind, packed_entry.kind);
-            try std.testing.expectEqualStrings(src_entry.usage, packed_entry.usage.slice(top_level_registry.blob));
+            try std.testing.expectEqualStrings(src_entry.usage, packed_entry.usage.slice(help_blob));
             if (src_entry.summary) |s| {
-                try std.testing.expectEqualStrings(s, packed_entry.summary.optional(top_level_registry.blob) orelse return error.TestExpectedEqual);
+                try std.testing.expectEqualStrings(s, packed_entry.summary.optional(help_blob) orelse return error.TestExpectedEqual);
             } else {
-                try std.testing.expect(packed_entry.summary.optional(top_level_registry.blob) == null);
+                try std.testing.expect(packed_entry.summary.optional(help_blob) == null);
             }
         }
     }
 
     try std.testing.expectEqual(top_level_flags_src.len, top_level_registry.flags.len);
     for (top_level_flags_src, top_level_registry.flags) |src_flag, packed_flag| {
-        try std.testing.expectEqualStrings(src_flag.usage, packed_flag.usage.slice(top_level_registry.blob));
-        try std.testing.expectEqualStrings(src_flag.description, packed_flag.description.slice(top_level_registry.blob));
+        try std.testing.expectEqualStrings(src_flag.usage, packed_flag.usage.slice(help_blob));
+        try std.testing.expectEqualStrings(src_flag.description, packed_flag.description.slice(help_blob));
     }
 
     try std.testing.expectEqual(top_level_examples_src.len, top_level_registry.examples.len);
     for (top_level_examples_src, top_level_registry.examples) |src_ex, packed_ex| {
-        try std.testing.expectEqualStrings(src_ex.command, packed_ex.command.slice(top_level_registry.blob));
-        try std.testing.expectEqualStrings(src_ex.description, packed_ex.description.slice(top_level_registry.blob));
+        try std.testing.expectEqualStrings(src_ex.command, packed_ex.command.slice(help_blob));
+        try std.testing.expectEqualStrings(src_ex.description, packed_ex.description.slice(help_blob));
     }
 
-    try expectPackedLinesEqual(&top_level_notes_src, top_level_registry.notes.slice(top_level_registry.blob));
+    try expectPackedLinesEqual(&top_level_notes_src, top_level_registry.notes.slice(help_blob));
 
     try std.testing.expectEqual(top_level_resources_src.len, top_level_registry.resources.len);
     for (top_level_resources_src, top_level_registry.resources) |src_res, packed_res| {
-        try std.testing.expectEqualStrings(src_res.label, packed_res.label.slice(top_level_registry.blob));
-        try std.testing.expectEqualStrings(src_res.value, packed_res.value.slice(top_level_registry.blob));
+        try std.testing.expectEqualStrings(src_res.label, packed_res.label.slice(help_blob));
+        try std.testing.expectEqualStrings(src_res.value, packed_res.value.slice(help_blob));
         try std.testing.expectEqual(src_res.link, packed_res.link);
     }
 

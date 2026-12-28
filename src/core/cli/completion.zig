@@ -157,17 +157,18 @@ fn addSubcommands(
     parent_path: []const u8,
     subcommands: []const PackedSubcommand,
 ) !void {
+    const help_blob = registry.helpBlob();
     for (subcommands) |sub| {
-        const name = sub.name(registry.blob);
+        const name = sub.name(help_blob);
         {
             const parent = try model.node(arena, parent_path);
-            try addEntry(arena, &parent.words, .{ .name = name, .description = sub.description.slice(registry.blob) });
+            try addEntry(arena, &parent.words, .{ .name = name, .description = sub.description.slice(help_blob) });
         }
         const path = try fmt_rt.allocPrint(arena, "{s} {s}", .{ parent_path, name });
         const child = try model.node(arena, path);
         try addOptions(model, arena, child, registry.subcommandOptions(sub));
         try addEntry(arena, &child.flags, help_flag);
-        if (sub.takesSettingKey(registry.blob)) child.keys = if (sub.settable_key) .settable else .all;
+        if (sub.takesSettingKey(help_blob)) child.keys = if (sub.settable_key) .settable else .all;
         try addSubcommands(model, arena, registry, path, registry.subcommandChildren(sub));
     }
 }
@@ -202,12 +203,13 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
     var model: Model = .{};
     _ = try model.node(arena, "");
 
+    const help_blob = registry.helpBlob();
     for (registry.specs) |spec| {
         if (spec.hidden_from_top_level_help) continue;
         const token = spec.token.slice(registry.blob);
         {
             const root = try model.node(arena, "");
-            try addEntry(arena, &root.words, .{ .name = token, .description = spec.summary.slice(registry.blob) });
+            try addEntry(arena, &root.words, .{ .name = token, .description = spec.summary.slice(help_blob) });
         }
         const command = try model.node(arena, token);
         try addOptions(&model, arena, command, registry.specOptions(spec));
@@ -221,7 +223,7 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
     var scratch: Node = .{ .path = "" };
     try addOptions(&launch_model, arena, &scratch, launch_options);
     const root = try model.node(arena, "");
-    for (registry.flags) |flag| try addTopLevelFlag(&model, arena, root, registry.blob, flag, launch_model.values.items);
+    for (registry.flags) |flag| try addTopLevelFlag(&model, arena, root, help_blob, flag, launch_model.values.items);
 
     for (settings_keys.keys) |key| {
         // Old names, maps, a key fx refuses, and `$schema`, which is for
