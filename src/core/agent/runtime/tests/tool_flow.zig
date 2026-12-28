@@ -13610,7 +13610,7 @@ test "committed file handoff stays off the turn arena across repeated edit_file 
     }
 }
 
-test "steering yield defers remaining sequential and parallel batch calls without skipping blocked ones" {
+test "steering yield runs remaining sequential and parallel batch calls without skipping blocked ones" {
     const alloc = std.testing.allocator;
     // 1. Batch: [terminal (yields), read_file_1, read_file_2 (trailing parallel group), write_file].
     {
@@ -13624,9 +13624,9 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         defer hooks.deinit();
         hooks.exec_plans = &.{
             .{ .result = .{ .model_output = "{\"state\":\"running\",\"steering_notice\":\"read\"}", .yielded_for_steering = true } },
-            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
-            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
-            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+            .{ .result = .{ .model_output = "READ_OK" } },
+            .{ .result = .{ .model_output = "READ_OK" } },
+            .{ .result = .{ .model_output = "WRITE_1" } },
         };
         var gateway = FakeGateway.init(alloc, &.{
             .{ .tool_calls = &calls, .streamed_tool_starts = &calls },
@@ -13640,15 +13640,13 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
         try std.testing.expectEqual(@as(usize, 2), gateway.index);
-        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
-        try std.testing.expectEqualStrings("s1", hooks.executed_call_ids.items[0]);
+        try std.testing.expectEqual(@as(usize, 4), hooks.executed_call_ids.items.len);
         const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
         try std.testing.expectEqual(@as(usize, 4), results.len);
         try std.testing.expectEqualStrings("{\"state\":\"running\",\"steering_notice\":\"read\"}", results[0].output);
-        for (results[1..]) |res| {
-            try std.testing.expectEqualStrings(types.deferred_tool_result_output, res.output);
-            try std.testing.expect(res.status == .failure);
-        }
+        try std.testing.expectEqualStrings("READ_OK", results[1].output);
+        try std.testing.expectEqualStrings("READ_OK", results[2].output);
+        try std.testing.expectEqualStrings("WRITE_1", results[3].output);
     }
 
     // 2. Non-yielding call lets the rest of the batch run as before.
@@ -13686,7 +13684,7 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         defer hooks.deinit();
         hooks.exec_plans = &.{
             .{ .result = .{ .model_output = "yielded", .yielded_for_steering = true } },
-            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+            .{ .result = .{ .model_output = "WRITE_AFTER_BAD" } },
         };
         var gateway = FakeGateway.init(alloc, &.{
             .{ .tool_calls = &calls },
@@ -13695,11 +13693,11 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         defer gateway.deinit();
         var fixture = PromptFixture{};
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
-        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+        try std.testing.expectEqual(@as(usize, 2), hooks.executed_call_ids.items.len);
         const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
         try std.testing.expectEqual(@as(usize, 3), results.len);
         try std.testing.expect(!std.mem.eql(u8, types.deferred_tool_result_output, results[1].output));
-        try std.testing.expectEqualStrings(types.deferred_tool_result_output, results[2].output);
+        try std.testing.expectEqualStrings("WRITE_AFTER_BAD", results[2].output);
     }
 
     // 4. Yielding on the last call in a batch is a clean no-op with no extra results.

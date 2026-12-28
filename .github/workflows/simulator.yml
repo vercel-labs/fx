@@ -40,10 +40,13 @@ jobs:
         run: tests/sim/get-builds.sh fx-linux-x86_64 "Build fx (ReleaseSafe)" tests/sim/builds
 
       - name: Setup Bun
-        if: steps.fx.outputs.ready == 'true'
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.3.14"
+
+      - name: Test the tree check
+        working-directory: tests/sim
+        run: bun test ./tree.test.ts
 
       - name: Build the box
         if: steps.fx.outputs.ready == 'true'
@@ -53,6 +56,15 @@ jobs:
       - name: Run the stories
         if: steps.fx.outputs.ready == 'true'
         run: tests/sim/report.sh 4
+
+      - name: Keep what a broken story left
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-linux-attempt-${{ github.run_attempt }}
+          path: tests/sim/out
+          if-no-files-found: ignore
+          retention-days: 3
 
   # Waits on Linux, so that no Mac is busy with waiting.
   macos-build:
@@ -90,3 +102,12 @@ jobs:
 
       - name: Run the stories
         run: tests/sim/report.sh 2
+
+      - name: Keep what a broken story left
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-macos-attempt-${{ github.run_attempt }}
+          path: tests/sim/out
+          if-no-files-found: ignore
+          retention-days: 3

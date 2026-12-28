@@ -313,6 +313,9 @@ pub const DispatchContext = struct {
     /// Set when a later ready call in the same assistant batch is still slated
     /// to execute, so a short captured `run` yield keeps its requested duration.
     has_trailing_ready_call: bool = false,
+    defer_wait: bool = false,
+    steer_yield_immediate: bool = false,
+    expected_read_identity: ?*const file_mutation_contract.FileIdentity = null,
     output_chunk_lifecycle_id: ?core_types.ToolLifecycleId = null,
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
@@ -408,6 +411,7 @@ pub const DispatchContext = struct {
     model_content_kind_sink: ?*ModelContentKind = null,
     command_result_json_sink: ?*?[]const u8 = null,
     result_commit_sink: ?*?result_commit.Token = null,
+    pending_call_sink: ?*?*PendingCall = null,
     display_output_sink: ?*?[]u8 = null,
     status_detail_sink: ?*?[]u8 = null,
     yielded_for_steering_sink: ?*bool = null,
@@ -534,6 +538,22 @@ const RuntimeProviderKind = enum {
 const CapturedCommandFn = *const fn (ToolInput) bool;
 /// Names the action a model call without one means, or null when it is not
 /// exactly one. See `Tool.infer_action_fn`.
+pub const PendingCall = struct {
+    handle_id: []const u8,
+    started_at_ms: i64 = 0,
+    change_seq: u64 = 0,
+    run: managed_execution.PendingRun,
+    reason_line: ?[]const u8 = null,
+    bridge_registration: ?*anyopaque = null,
+};
+pub const AwaitCall = struct {
+    call: *PendingCall,
+    action: enum { poll, wait, cancel } = .poll,
+    since_seq: u64 = 0,
+    timeout_ms: i64 = 10,
+};
+pub const PendingConflict = struct { handle_id: []const u8, immediate_stop: bool };
+const PendingConflictFn = *const fn (Allocator, []const u8) ?PendingConflict;
 pub const InferActionFn = *const fn (std.json.ObjectMap) ?[]const u8;
 const ProcessLocalFn = *const fn (ToolInput) bool;
 
@@ -659,6 +679,7 @@ pub const Tool = struct {
     /// it out before the call is stored or admitted, so admission and decode
     /// read the same arguments.
     infer_action_fn: ?InferActionFn = null,
+    pending_conflict_fn: ?PendingConflictFn = null,
     /// The tool's own rules for validate-then-repair at intake, beyond what
     /// its schema says (`tool_input_repair.zig`).
     input_rules: tool_repair.ToolRules = .{},
@@ -1397,6 +1418,12 @@ pub fn reportToolResultMemory(ctx: DispatchContext, memory: core_types.ToolResul
 pub fn reportCommandResultJson(ctx: DispatchContext, json: []const u8) void {
     const sink = ctx.command_result_json_sink orelse return;
     sink.* = json;
+}
+
+pub fn pendingConflict(registry: Registry, alloc: Allocator, call: core_types.ToolCall) ?PendingConflict {
+    const tool = registry.lookup(call.name) orelse return null;
+    const f = tool.pending_conflict_fn orelse return null;
+    return f(alloc, call.arguments_json);
 }
 
 pub fn reportResultCommit(ctx: DispatchContext, token: result_commit.Token) void {

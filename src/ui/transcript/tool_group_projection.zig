@@ -8865,7 +8865,12 @@ fn writeGroupBlock(
     const group_open = may_grow and groupStaysOpen(entries, status_indices, details, detail_indices);
     // A group whose only calls name nothing yet shows nothing until they do.
     if (rows.items.len == 0 and unshown.count() > 0) return "";
-    if (group_open and !collapse_tool_calls and rows.items.len > 0) rows.items[rows.items.len - 1].group_open = true;
+    if (group_open and !collapse_tool_calls and rows.items.len > 0) {
+        const earlier_running = for (rows.items[0 .. rows.items.len - 1]) |row| {
+            if (isRunningCall(row.detail)) break true;
+        } else false;
+        if (!earlier_running) rows.items[rows.items.len - 1].group_open = true;
+    }
     var tally: StoryTally = .{ .search_sites = &search_sites, .group_open = group_open };
     var active_indices: std.ArrayList(usize) = .empty;
     var focused_in_group = false;

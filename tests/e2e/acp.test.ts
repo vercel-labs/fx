@@ -3599,6 +3599,13 @@ test("ACP finishes tool calls that a cancel stopped before they ran", async () =
   const gateway = startFakeGateway([
     fakeGatewaySse([
       { type: "tool-call", toolCallId: "call_slow", toolName: "shell", input: { request: { action: "run", yield_time_ms: 30_000, command: "sleep 5; echo slow" } } },
+      // Fill the 16-slot deferred shell window so call_skipped (#17) stays unstarted when session/cancel fires.
+      ...Array.from({ length: 15 }, (_, i) => ({
+        type: "tool-call" as const,
+        toolCallId: `call_fill_${i + 1}`,
+        toolName: "shell",
+        input: { request: { action: "run", yield_time_ms: 30_000, command: "sleep 5" } },
+      })),
       { type: "tool-call", toolCallId: "call_skipped", toolName: "shell", input: { request: { action: "run", command: "echo skipped" } } },
       { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
     ]),

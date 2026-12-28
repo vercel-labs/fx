@@ -3,7 +3,7 @@
 // happened on disk, or in the gateway's log of requests.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
@@ -18,6 +18,7 @@ import {
   shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
+  startUpgradeServer,
   nonRepeatingText,
   TmuxSession,
   tmuxAvailable,
@@ -855,6 +856,44 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("/hook list");
     await session.waitForText("sleepy", 10_000);
     await session.waitForComposer(TIMEOUT);
+  },
+  TEST_TIMEOUT,
+);
+
+/** The pane's last row with text: the footer's status line. */
+function footerStatus(pane: string): string {
+  return pane.trimEnd().split("\n").at(-1) ?? "";
+}
+test.skipIf(!tmuxAvailable())(
+  "Ctrl+G still works while a status note shows",
+  async () => {
+    const fixture = makeFixture();
+    const installedFx = join(fixture.root, "fx");
+    copyFileSync(FX_BIN, installedFx); chmodSync(installedFx, 0o755);
+    const gateway = startFakeGateway([fakeGatewayFinalText("unused")], { models: () => catalog });
+    const release = startUpgradeServer(fixture.root, join(fixture.root, "upgrade-argv.log"));
+    try {
+      const session = await TmuxSession.create({
+        cmd: shellQuote(installedFx), cwd: fixture.workspace, width: 120, height: 32,
+        env: fxEnv(fixture, gateway, {
+          FX_AUTO_UPGRADE: "1", FX_TEST_UPGRADE_BASE_URL: release.baseUrl, FX_TEST_UPGRADE_IDLE_QUIET_MS: "3600000",
+        }),
+      });
+      shell = { session, gateway, fixture };
+      await session.waitForComposer(TIMEOUT);
+      await session.waitForText("Update ready: ctrl+g to reload", TIMEOUT * 2);
+      await session.sendText("/copy nosuch");
+      await session.waitForPane((pane) => footerStatus(pane).includes("No assistant reply to copy."), TIMEOUT);
+      await session.sendLiteralText("draft");
+      await session.waitForPane((pane) => pane.includes("┃ draft"), 5_000);
+      expect(footerStatus(await session.capturePane())).toContain("No assistant reply to copy.");
+      await session.sendHexBytes(["07"]);
+      await session.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
+      await session.sendHexBytes(["07"]);
+      await session.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+    } finally {
+      release.stop();
+    }
   },
   TEST_TIMEOUT,
 );

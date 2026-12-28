@@ -15,7 +15,7 @@ pub const FooterRows = struct {
     bottom_divider: u16,
     hint: u16,
     total_rows: u16,
-    composer_top_chrome_rows: u16 = 1,
+    composer_top_chrome_rows: u16 = 0,
 };
 
 pub const Input = struct {
@@ -34,6 +34,10 @@ pub const Input = struct {
 
 pub fn reservedBaseRows(input_visible: bool, composer_top_chrome_rows: u16) u16 {
     return if (input_visible) 2 +| composer_top_chrome_rows else 3;
+}
+
+pub fn totalReservedRows(input_visible: bool, composer_top_chrome_rows: u16, extra_rows: u16) u16 {
+    return reservedBaseRows(input_visible, composer_top_chrome_rows) +| @intFromBool(input_visible) +| extra_rows;
 }
 
 /// Rows the picker block adds to the footer: a modal panel sits between the
@@ -61,9 +65,9 @@ pub fn resolve(input: Input) FooterRows {
     }
 
     const composer_top_chrome_rows: u16 = if (input.input_visible) input.composer_top_chrome_rows else 1;
-    const reserved: u32 = @as(u32, reservedBaseRows(input.input_visible, composer_top_chrome_rows)) + @as(u32, input.extra_input_rows);
-    const max_top: u16 = if (@as(u32, input.terminal_rows) > reserved)
-        @intCast(@as(u32, input.terminal_rows) - reserved)
+    const total_reserved = totalReservedRows(input.input_visible, composer_top_chrome_rows, input.extra_input_rows);
+    const max_top: u16 = if (input.terminal_rows > total_reserved)
+        input.terminal_rows - total_reserved + 1
     else
         1;
     const outer_top = @min(input.footer_top_for_extra + input.activity_offset, max_top);
@@ -274,13 +278,13 @@ test "footer rows can replace input row with picker panel" {
         .picker_rows = 7,
         .banner_active = false,
     });
-    try std.testing.expectEqual(@as(u16, 14), rows.top);
-    try std.testing.expectEqual(@as(u16, 14), rows.top_divider);
-    try std.testing.expectEqual(@as(u16, 14), rows.input_base);
-    try std.testing.expectEqual(@as(u16, 14), rows.picker_divider);
-    try std.testing.expectEqual(@as(u16, 15), rows.picker_start);
-    try std.testing.expectEqual(@as(u16, 22), rows.bottom_divider);
-    try std.testing.expectEqual(@as(u16, 23), rows.hint);
+    try std.testing.expectEqual(@as(u16, 15), rows.top);
+    try std.testing.expectEqual(@as(u16, 15), rows.top_divider);
+    try std.testing.expectEqual(@as(u16, 15), rows.input_base);
+    try std.testing.expectEqual(@as(u16, 15), rows.picker_divider);
+    try std.testing.expectEqual(@as(u16, 16), rows.picker_start);
+    try std.testing.expectEqual(@as(u16, 23), rows.bottom_divider);
+    try std.testing.expectEqual(@as(u16, 24), rows.hint);
 }
 
 test "footer rows reserve an active steering banner" {
@@ -329,4 +333,66 @@ test "picker block rows add an inline divider only when picker rows are non-zero
     try std.testing.expectEqual(@as(u16, 4), pickerBlockRows(true, 3));
     try std.testing.expectEqual(@as(u16, 0), pickerBlockRows(false, 0));
     try std.testing.expectEqual(@as(u16, 3), pickerBlockRows(false, 3));
+}
+
+test "bottom-anchored modal banners align flush with the terminal bottom and keep unclamped hint on overflow" {
+    for ([_]u16{ 0, 1 }) |chrome| {
+        for ([_]u16{ 1, 2, 8 }) |banner| {
+            const natural: u16 = 8 + banner;
+            const top: u16 = 24 - natural + 1;
+            const rows = resolve(.{ .footer_top_for_extra = top, .terminal_rows = 24, .activity_offset = 0, .extra_input_rows = banner + 5, .input_extra = 0, .input_visible = false, .composer_top_chrome_rows = chrome, .picker_rows = 5, .banner_active = true, .banner_rows = banner });
+            try std.testing.expectEqual(top, rows.top);
+            try std.testing.expectEqual(top, rows.banner);
+            try std.testing.expect(rows.banner_active);
+            try std.testing.expectEqual(banner, rows.banner_rows);
+            try std.testing.expectEqual(top + banner, rows.top_divider);
+            try std.testing.expectEqual(@as(u16, 24), rows.hint);
+            try std.testing.expectEqual(natural, rows.total_rows);
+        }
+    }
+    var term_rows: u16 = 1;
+    while (term_rows <= 80) : (term_rows += 1) {
+        for ([_]bool{ false, true }) |visible| {
+            var banner: u16 = 0;
+            while (banner <= 8) : (banner += 1) {
+                var picker: u16 = 0;
+                while (picker <= 15) : (picker += 1) {
+                    const extra = banner + pickerBlockRows(visible, picker);
+                    const natural: u16 = 3 + extra;
+                    const expected_top: u16 = if (term_rows >= natural) term_rows - natural + 1 else 1;
+                    const rows = resolve(.{ .footer_top_for_extra = term_rows, .terminal_rows = term_rows, .activity_offset = 0, .extra_input_rows = extra, .input_extra = 0, .input_visible = visible, .composer_top_chrome_rows = 0, .picker_rows = picker, .banner_active = banner > 0, .banner_rows = banner });
+                    try std.testing.expectEqual(expected_top, rows.top);
+                    try std.testing.expectEqual(banner, rows.banner_rows);
+                    try std.testing.expectEqual(expected_top + natural - 1, rows.hint);
+                    try std.testing.expectEqual(natural, rows.total_rows);
+                }
+            }
+        }
+    }
+}
+
+test "footer layout fuzz: fixed seed preserves modal bottom anchor across bounded ranges" {
+    var prng = std.Random.DefaultPrng.init(20261228);
+    const rand = prng.random();
+    for (0..500) |_| {
+        const terminal_rows = rand.intRangeAtMost(u16, 1, 1000);
+        const input_visible = rand.boolean();
+        const chrome = rand.intRangeAtMost(u16, 0, 2);
+        const banner_rows = rand.intRangeAtMost(u16, 0, 16);
+        const picker_rows = rand.intRangeAtMost(u16, 0, 64);
+        const extra_input_rows = rand.intRangeAtMost(u16, 0, 32);
+        const requested_top = rand.intRangeAtMost(u16, 1, terminal_rows + 8);
+        const rows = resolve(.{ .footer_top_for_extra = requested_top, .terminal_rows = terminal_rows, .activity_offset = 0, .extra_input_rows = extra_input_rows, .input_extra = 0, .input_visible = input_visible, .composer_top_chrome_rows = chrome, .picker_rows = picker_rows, .banner_active = banner_rows > 0, .banner_rows = banner_rows });
+        const base: u16 = if (input_visible) 3 + chrome else 3;
+        const total = base +| extra_input_rows;
+        const max_top: u16 = if (terminal_rows > total) terminal_rows - total + 1 else 1;
+        const expected_top = @min(requested_top, max_top);
+        const expected_total = 3 + (if (input_visible) chrome else 0) + banner_rows + pickerBlockRows(input_visible, picker_rows);
+        try std.testing.expect(rows.top >= 1 and rows.top <= terminal_rows);
+        try std.testing.expectEqual(expected_top, rows.top);
+        try std.testing.expectEqual(banner_rows, rows.banner_rows);
+        try std.testing.expectEqual(expected_top + banner_rows, rows.top_divider);
+        try std.testing.expectEqual(expected_top + expected_total - 1, rows.hint);
+        try std.testing.expectEqual(expected_total, rows.total_rows);
+    }
 }

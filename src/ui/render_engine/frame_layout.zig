@@ -535,18 +535,16 @@ fn hashU16(hasher: *std.hash.Wyhash, value: u16) void {
 
 fn shiftFooterRows(rows: footer_layout.FooterRows, top: u16) footer_layout.FooterRows {
     if (top == 0 or rows.top == top) return rows;
-    return .{
-        .top = top,
-        .top_divider = shiftRow(rows.top_divider, rows.top, top),
-        .banner = shiftRow(rows.banner, rows.top, top),
-        .banner_active = rows.banner_active,
-        .input_base = shiftRow(rows.input_base, rows.top, top),
-        .picker_divider = shiftRow(rows.picker_divider, rows.top, top),
-        .picker_start = shiftRow(rows.picker_start, rows.top, top),
-        .bottom_divider = shiftRow(rows.bottom_divider, rows.top, top),
-        .hint = shiftRow(rows.hint, rows.top, top),
-        .total_rows = rows.total_rows,
-    };
+    var shifted = rows;
+    shifted.top = top;
+    shifted.top_divider = shiftRow(rows.top_divider, rows.top, top);
+    shifted.banner = shiftRow(rows.banner, rows.top, top);
+    shifted.input_base = shiftRow(rows.input_base, rows.top, top);
+    shifted.picker_divider = shiftRow(rows.picker_divider, rows.top, top);
+    shifted.picker_start = shiftRow(rows.picker_start, rows.top, top);
+    shifted.bottom_divider = shiftRow(rows.bottom_divider, rows.top, top);
+    shifted.hint = shiftRow(rows.hint, rows.top, top);
+    return shifted;
 }
 
 fn shiftRow(row: u16, old_top: u16, new_top: u16) u16 {
@@ -1242,4 +1240,37 @@ fn testFooterRows(top: u16, rows: u16) footer_layout.FooterRows {
         .hint = top + rows - 1,
         .total_rows = rows,
     };
+}
+
+test "toPaintPlan preserves banner row metadata across footer shifts and handles an empty footer" {
+    const Case = struct { rows: u16, cols: u16, banner: u16, picker: u16, input_top: u16 };
+    for ([_]Case{
+        .{ .rows = 20, .cols = 80, .banner = 2, .picker = 5, .input_top = 10 },
+        .{ .rows = 20, .cols = 80, .banner = 2, .picker = 5, .input_top = 13 },
+        .{ .rows = 79, .cols = 155, .banner = 8, .picker = 5, .input_top = 63 },
+    }) |c| {
+        const total = 3 + c.banner + c.picker;
+        const layout = solve(.{ .terminal = testLayout(c.rows, c.cols), .owned_top = 1, .footer = .{ .natural_rows = total, .min_rows = 1, .max_rows = total, .picker_rows = c.picker, .banner_rows = c.banner }, .transcript = .{ .natural_visual_rows = c.rows + 10 } });
+        const top = c.rows - total + 1;
+        const div = c.input_top + c.banner;
+        const unshifted = footer_layout.FooterRows{ .top = c.input_top, .top_divider = div, .banner = c.input_top, .banner_active = true, .banner_rows = c.banner, .input_base = div, .picker_divider = div, .picker_start = div + 1, .bottom_divider = div + 1 + c.picker, .hint = c.input_top + total - 1, .total_rows = total, .composer_top_chrome_rows = 0 };
+        const shifted = shiftFooterRows(unshifted, top);
+        try std.testing.expectEqual(c.banner, shifted.banner_rows);
+        try std.testing.expectEqual(@as(u16, 0), shifted.composer_top_chrome_rows);
+        try std.testing.expectEqual(top + c.banner, shifted.top_divider);
+        const plan = layout.toPaintPlan(.{ .footer_rows = unshifted, .viewport = .{ .top_row = 1, .bottom_row = layout.transcript_area.bottom, .start_line = 0, .partial_skip_rows = 0, .line_count = layout.transcript_area.height(), .last_visible_row = layout.transcript_area.bottom }, .cursor_target = .{ .row = c.rows, .col = 1, .visible = false } });
+        try std.testing.expectEqual(top, plan.footer.top);
+        try std.testing.expectEqual(top, plan.footer.banner);
+        try std.testing.expect(plan.footer.banner_active);
+        try std.testing.expectEqual(c.banner, plan.footer.banner_rows);
+        try std.testing.expectEqual(@as(u16, 0), plan.footer.composer_top_chrome_rows);
+        try std.testing.expectEqual(c.rows, plan.footer.hint);
+        try plan.validate();
+    }
+    const empty_layout = solve(.{ .terminal = testLayout(20, 80), .owned_top = 1, .footer = .{ .natural_rows = 0, .min_rows = 0, .max_rows = 0 }, .transcript = .{ .natural_visual_rows = 2 } });
+    try std.testing.expect(empty_layout.footer_area.isEmpty());
+    const empty_plan = empty_layout.toPaintPlan(.{ .footer_rows = .{ .top = 20, .top_divider = 20, .banner = 20, .input_base = 20, .picker_divider = 20, .picker_start = 20, .bottom_divider = 20, .hint = 20, .total_rows = 0 }, .viewport = .{ .top_row = 1, .bottom_row = 2, .start_line = 0, .partial_skip_rows = 0, .line_count = 2, .last_visible_row = 2 }, .cursor_target = .{ .row = 2, .col = 1, .visible = false } });
+    try std.testing.expectEqual(@as(u16, 0), empty_plan.footer.total_rows);
+    try std.testing.expectEqual(@as(u16, 20), empty_plan.footer.top);
+    try empty_plan.validate();
 }

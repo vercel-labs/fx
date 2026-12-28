@@ -90,6 +90,7 @@ test {
     _ = @import("core/agent/runtime/tests/authority_check_fuzz.zig");
     _ = @import("core/agent/runtime/tests/authority_lifetime.zig");
     _ = @import("core/agent/runtime/tests/decision_matrix.zig");
+    _ = @import("core/agent/runtime/tests/deferred_shell_run_test.zig");
     _ = @import("core/agent/runtime/tests/finalization_flow.zig");
     _ = @import("core/agent/runtime/tests/gateway_flow.zig");
     _ = @import("core/agent/runtime/tests/interruption_flow.zig");

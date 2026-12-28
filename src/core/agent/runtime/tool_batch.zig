@@ -262,6 +262,13 @@ pub fn isLiveAuthorityNotExecuted(execution: *const ToolExecutionResult) bool {
         std.mem.eql(u8, execution.model_output, types.deferred_tool_result_output);
 }
 
+pub noinline fn recordToolActivity(hooks: *const AgentRuntimeDeps, call: ToolCall, phase: runtime_deps.ToolActivityPhase, step_ctx: TraceContext) void {
+    const recorder = hooks.tool_activity_recorder orelse return;
+    recorder.record(call.id, call.name, phase) catch |err| {
+        debug_trace.eventf("subagent", "tool_activity_projection_lag", step_ctx, "call_id={s} tool_name={s} phase={s} outcome={s}", .{ call.id, call.name, @tagName(phase), @errorName(err) });
+    };
+}
+
 pub fn assembleParallelToolResults(
     arena: Allocator,
     hooks: *const AgentRuntimeDeps,
@@ -330,26 +337,7 @@ pub fn assembleParallelToolResults(
                 advertised_dynamic_tool_names,
             );
             debug_trace.eventf("tool", "after_tool_execution", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ original_call.id, original_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
-            if (hooks.tool_activity_recorder) |recorder| {
-                const phase: runtime_deps.ToolActivityPhase = if (execution.status == .success)
-                    .succeeded
-                else
-                    .failed;
-                recorder.record(original_call.id, original_call.name, phase) catch |err| {
-                    debug_trace.eventf(
-                        "subagent",
-                        "tool_activity_projection_lag",
-                        step_ctx,
-                        "call_id={s} tool_name={s} phase={s} outcome={s}",
-                        .{
-                            original_call.id,
-                            original_call.name,
-                            @tagName(phase),
-                            @errorName(err),
-                        },
-                    );
-                };
-            }
+            recordToolActivity(hooks, original_call, if (execution.status == .success) .succeeded else .failed, step_ctx);
         } else if (original_call.argument_integrity != .valid) {
             _ = try provisional_statuses.finishExecutedCall(
                 hooks,
@@ -635,7 +623,7 @@ pub fn processCommittedFileResult(
     completed_tool_names.appendAssumeCapacity(committed_file_tool_name);
 }
 
-pub fn appendOrdinaryExecutedResult(
+pub noinline fn appendOrdinaryExecutedResult(
     tool_registry: tool_dispatch.Registry,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),

@@ -251,6 +251,9 @@ pub const Context = struct {
     command_replay_capture: ?*command_replay_store.Capture = null,
     command_replay_unavailable: bool = false,
     has_trailing_ready_call: bool = false,
+    defer_wait: bool = false,
+    steer_yield_immediate: bool = false,
+    expected_read_identity: @FieldType(tool_dispatch.DispatchContext, "expected_read_identity") = null,
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
@@ -511,10 +514,51 @@ pub fn checkToolAvailability(ctx: Context, arena: Allocator, call: ToolCall) !?[
     );
 }
 
+noinline fn recordToolDiag(ctx: *const Context, request: *const tool_contracts.ToolExecutionRequest, started_at_ms: i64, call_dir: []const u8, model_output: []const u8, outcome: @TypeOf(classifyReturnedToolCallOutcome(.{ .model_output = "" })), reads_startup_files: bool) void {
+    diagnostics.recordToolCallResult(.{ .name = request.call.name, .arguments_json = request.call.arguments_json, .model_output = model_output, .outcome = outcome, .started_at_ms = started_at_ms, .subagent_id = ctx.lifecycle_scope.subagent_id orelse 0, .turn_id = request.trace_turn_id, .step_id = request.trace_step_id, .chat = ctx.trace_chat, .call_id = request.call.id, .dir = call_dir, .reads_startup_files = reads_startup_files });
+}
+
+noinline fn awaitPendingCall(ctx: *const Context, request: *const tool_contracts.ToolExecutionRequest, await_call: *const tool_dispatch.AwaitCall) !ToolExecutionResult {
+    var dispatch_ctx = typedDispatchContextForCall(ctx.*, request.result_allocator, request.call);
+    dispatch_ctx.scratch_allocator = request.call_allocator;
+    dispatch_ctx.steer_yield_immediate = request.steer_yield_immediate;
+    dispatch_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
+    var dispatch_metadata: DispatchMetadata = .{};
+    dispatch_metadata.attach(&dispatch_ctx);
+    var result_commit_token: ?result_commit.Token = null;
+    dispatch_ctx.result_commit_sink = &result_commit_token;
+    var pending_slot: ?*tool_dispatch.PendingCall = null;
+    dispatch_ctx.pending_call_sink = &pending_slot;
+    const call_dir = workspace_access.AccessScope.primaryDirectoryOf(ctx.access_scope, ctx.workspace_root);
+    const dispatched = shell_impl.awaitDeferred(&dispatch_ctx, await_call) catch |err| {
+        if (result_commit_token) |token| token.cancel();
+        recordToolDiag(ctx, request, await_call.call.started_at_ms, call_dir, "", classifyToolExecutionError(err), false);
+        return err;
+    };
+    if (pending_slot) |still_pending| return .{ .model_output = "", .pending_call = still_pending };
+    const auth_res: tool_dispatch.AuthorizedDispatchResult = switch (dispatched) {
+        .success => |b| .{ .status = .success, .body = b },
+        .failure => |b| .{ .status = .failure, .body = b },
+        .rich => unreachable,
+    };
+    var execution = toolExecutionResultFromDispatch(auth_res, dispatch_metadata);
+    execution.model_output = auth_res.body;
+    if (execution.display_output == null) execution.display_output = dispatch_metadata.display_output;
+    execution.result_commit = result_commit_token;
+    if (await_call.action == .cancel) execution.cancelled = true;
+    const outcome = classifyReturnedToolCallOutcome(execution);
+    recordToolDiag(ctx, request, await_call.call.started_at_ms, call_dir, execution.model_output, outcome, outcome == .command_failed and callReadsStartupFiles(ctx.*, tool_dispatch.presentation_scratch_allocator, request.call));
+    return execution;
+}
+
 pub fn executeToolCallAuthorized(
     ctx: Context,
     request: tool_contracts.ToolExecutionRequest,
 ) !ToolExecutionResult {
+    if (request.await_call) |await_call| {
+        if (comptime !builtin_tools_built) return error.UnsupportedTool;
+        return awaitPendingCall(&ctx, &request, await_call);
+    }
     var replay_continuation_transferred = request.command_replay_capture == null;
     defer if (!replay_continuation_transferred) {
         request.command_replay_capture.?.abort(request.result_allocator);
@@ -555,6 +599,9 @@ pub fn executeToolCallAuthorized(
     execution_ctx.command_replay_capture = request.command_replay_capture;
     execution_ctx.command_replay_unavailable = request.command_replay_unavailable;
     execution_ctx.has_trailing_ready_call = request.has_trailing_ready_call;
+    execution_ctx.defer_wait = request.defer_wait;
+    execution_ctx.steer_yield_immediate = request.steer_yield_immediate;
+    execution_ctx.expected_read_identity = request.expected_read_identity;
 
     const started_at_ms = io_mod.milliTimestamp();
     // The trace lists the call while it runs; its tool record comes when it
@@ -610,44 +657,16 @@ pub fn executeToolCallAuthorized(
             request.classification_complete,
             request.authorized_image_catalog,
         )) catch |err| {
-        diagnostics.recordToolCallResult(.{
-            .name = request.call.name,
-            .arguments_json = request.call.arguments_json,
-            .model_output = "",
-            .outcome = classifyToolExecutionError(err),
-            .started_at_ms = started_at_ms,
-            .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
-            .turn_id = request.trace_turn_id,
-            .step_id = request.trace_step_id,
-            .chat = execution_ctx.trace_chat,
-            .call_id = request.call.id,
-            .dir = call_dir,
-            // The tool returned no result, so nothing shows that a command
-            // ran: a run cancelled or out of time before it started ends here,
-            // as does a shell that could not start.
-            .reads_startup_files = false,
-        });
+        recordToolDiag(&execution_ctx, &request, started_at_ms, call_dir, "", classifyToolExecutionError(err), false);
         return if (err == error.CancelledBeforeExecution) error.Cancelled else err;
     };
-    const outcome = classifyReturnedToolCallOutcome(result);
-    diagnostics.recordToolCallResult(.{
-        .name = request.call.name,
-        .arguments_json = request.call.arguments_json,
-        .model_output = result.model_output,
-        .outcome = outcome,
-        .started_at_ms = started_at_ms,
-        .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
-        .turn_id = request.trace_turn_id,
-        .step_id = request.trace_step_id,
-        .chat = execution_ctx.trace_chat,
-        .call_id = request.call.id,
-        .dir = call_dir,
-        // Only a command that ran leaves a command result, which makes the call
-        // `command_failed`; a call refused before its command started, and one
-        // that succeeded, are not resolved again.
-        .reads_startup_files = builtin_tools_built and outcome == .command_failed and
-            callReadsStartupFiles(execution_ctx, tool_dispatch.presentation_scratch_allocator, request.call),
-    });
+    var final_result = result;
+    if (final_result.pending_call != null) {
+        final_result.pending_call.?.started_at_ms = started_at_ms;
+        return final_result;
+    }
+    const outcome = classifyReturnedToolCallOutcome(final_result);
+    recordToolDiag(&execution_ctx, &request, started_at_ms, call_dir, result.model_output, outcome, builtin_tools_built and outcome == .command_failed and callReadsStartupFiles(execution_ctx, tool_dispatch.presentation_scratch_allocator, request.call));
     if (request.command_replay_capture) |continued| {
         replay_continuation_transferred = result.command_replay_capture == continued;
     }
@@ -1040,6 +1059,8 @@ fn executeRegisteredTool(
     dispatch_metadata.attach(&dispatch_ctx);
     var result_commit_token: ?result_commit.Token = null;
     dispatch_ctx.result_commit_sink = &result_commit_token;
+    var pending_call_token: ?*tool_dispatch.PendingCall = null;
+    dispatch_ctx.pending_call_sink = &pending_call_token;
     dispatch_ctx.execution_authority = authority;
     dispatch_ctx.mcp_call_options = .{
         .observer = ctx.observer,
@@ -1123,6 +1144,7 @@ fn executeRegisteredTool(
     }
     execution.context_notices = context_notice_sink.notices.items;
     execution.result_commit = result_commit_token;
+    execution.pending_call = pending_call_token;
     if (dispatch_ctx.cancel_flag) |cancel_flag| {
         if (cancel_flag.load(.seq_cst) and
             tool_dispatch.cancelMakesCommandCancelled(registry, call.name))
@@ -2117,7 +2139,7 @@ const DispatchMetadata = struct {
     }
 };
 
-fn toolExecutionResultFromDispatch(
+noinline fn toolExecutionResultFromDispatch(
     result: tool_dispatch.AuthorizedDispatchResult,
     metadata: DispatchMetadata,
 ) ToolExecutionResult {
@@ -2607,6 +2629,9 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .cancel_flag = runtimeCancelFlag(ctx),
         .tool_yield_flag = &ctx.worker.tool_yield_requested,
         .has_trailing_ready_call = ctx.has_trailing_ready_call,
+        .defer_wait = ctx.defer_wait,
+        .steer_yield_immediate = ctx.steer_yield_immediate,
+        .expected_read_identity = ctx.expected_read_identity,
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
@@ -2715,7 +2740,7 @@ fn runtimeCancelFlag(ctx: Context) *std.atomic.Value(bool) {
     return ctx.cancel_flag orelse &ctx.worker.worker_cancel_requested;
 }
 
-fn typedDispatchContextForCall(
+noinline fn typedDispatchContextForCall(
     ctx: Context,
     arena: Allocator,
     call: ToolCall,

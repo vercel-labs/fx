@@ -64,6 +64,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
     .fixed_efforts_fn = fixedEfforts,
+    .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
     .fallback_models = &google_gemini_models.fallback_models,
 };
 

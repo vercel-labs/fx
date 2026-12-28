@@ -1601,6 +1601,7 @@ pub fn Runtime(comptime App: type) type {
                 error.SessionScrollbackHandoffIncomplete,
                 => {
                     agent.session_persistence.pending_live_session_policy = policy;
+                    app.shell.render_requests.request(.footer);
                     debug_trace.logf("session", "event=live_session_transition_deferred reason=scrollback_handoff err={s}", .{@errorName(err)});
                     return true;
                 },

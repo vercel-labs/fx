@@ -1354,7 +1354,7 @@ const AcpContext = struct {
     /// empty grants slice (overwritten by `admission.grants` in
     /// `subagent_agent_adapter.run`), which lives as long as the run and is
     /// zeroed when it ends (`ModelRoute.deinit`).
-    fn toolContextWithSignIn(
+    noinline fn toolContextWithSignIn(
         self: *AcpContext,
         sign_in: ToolSignIn,
         permission_grants: []const PermissionGrant,
@@ -5651,6 +5651,18 @@ fn executeToolCall(
     request: agent_runtime.ToolExecutionRequest,
 ) !ToolExecutionResult {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    if (request.await_call != null) {
+        if (comptime host_target.is_wasm) unreachable;
+        const tc = ctx.toolContextWithSignIn(.{ .api_key = "", .credential_source = null, .account_id = null, .gateway_team = null }, &.{});
+        const result = tool_runtime.executeToolCallAuthorized(tc, request) catch |err| {
+            if (pendingToolCallId(ctx, request.call_allocator, request.call)) |id| {
+                sendAuthorizedToolCallError(ctx, request, id, err, formatToolExecutionError(raw_ctx, request.result_allocator, request.call.name, err) catch @errorName(err));
+            } else |_| {} // Best-effort error notify when ACP id cannot be allocated.
+            return err;
+        };
+        if (result.pending_call != null) return result;
+        return completeAuthorizedToolCallTransport(ctx, request, try pendingToolCallId(ctx, request.call_allocator, request.call), result);
+    }
 
     const acp_id = try pendingToolCallId(ctx, request.call_allocator, request.call);
     // Best-effort progress update; a missed final update is closed at turn end.
@@ -5704,6 +5716,7 @@ fn executeToolCall(
         return err;
     };
 
+    if (result.pending_call != null) return result;
     ctx.rememberRanMcpTool(tool_sign_in.allocator(), request.call);
     return completeAuthorizedToolCallTransport(ctx, request, acp_id, result);
 }

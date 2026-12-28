@@ -598,27 +598,28 @@ pub fn composeHintRow(
     }
     // The right side reads status, then the background work, then the agent
     // indicator, as in "update ready: ctrl+g to reload · 1 subagent working ·
-    // 1 monitor · fx 1/3 ↓". When the row is short the background work first
-    // drops its verb, then gives way as one, so no count hides another. It
-    // gives way before the status, which names a key to press.
+    // 1 monitor · fx 1/3 ↓". A fresh status note shows for its short time
+    // above the long statuses, which keep their own order and return when the
+    // note goes. Only a hidden agent's waiting note outranks it. When the row
+    // is short the background work first drops its verb, then gives way as
+    // one, so no count hides another. It gives way before the status, which
+    // names a key to press.
     var note_buf: [max_status_line_len]u8 = undefined;
     const fitted_note = fitStatusNote(ctx.status_note, ctx.agent_label, width, &note_buf);
-    const shows_note = ctx.waiting_note.len == 0 and ctx.upgrade_status.len == 0 and
-        ctx.hook_status.len == 0 and ctx.status_note.len > 0;
+    const shows_note = ctx.waiting_note.len == 0 and ctx.status_note.len > 0;
     const status_text = if (ctx.waiting_note.len > 0)
         ctx.waiting_note
+    else if (ctx.status_note.len > 0)
+        fitted_note
     else if (ctx.upgrade_status.len > 0)
         ctx.upgrade_status
     else if (ctx.hook_status.len > 0)
         ctx.hook_status
-    else if (ctx.status_note.len > 0)
-        fitted_note
     else if (ctx.trace_status.len > 0)
         ctx.trace_status
     else
         ctx.mcp_status;
-    var visible_background = ctx.background;
-    if (render_input.monitorWaitShown(ctx, approval_active)) visible_background.monitors = 0;
+    const visible_background = ctx.background;
     var whole_background_buf: [max_background_note_len]u8 = undefined;
     const whole_background = backgroundNote(visible_background, .whole, &whole_background_buf);
     var short_background_buf: [max_background_note_len]u8 = undefined;
@@ -2730,47 +2731,39 @@ test "a hidden agent's waiting note takes the subagents' count's place and keeps
     try std.testing.expectEqualStrings("helper needs approval · 1 monitor · main ↓", hintRowRightText(row.items, &right_buf));
 }
 
-test "monitor activity: hint row omits duplicate monitor count while activity row shows monitor wait, and keeps it during turns, approvals, or reminders" {
+test "monitor activity: hint row renders ctx.background directly once inline wait hosting zeroes duplicate counts" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var right_buf: [256]u8 = undefined;
 
-    // Idle with monitor wait row visible: no duplicate "1 monitor" on the status line.
+    // Hosted inline: render runtime zeroes both counts, leaving the right side empty or agent_label only.
     var ctx = testRenderContext(&input);
-    ctx.background = .{ .monitors = 1 };
-    ctx.subagent_wait = "• Waiting on 1 monitor (12s) · ↓ to view";
-    ctx.monitor_wait_active = true;
     var idle_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer idle_row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("", hintRowRightText(idle_row.items, &right_buf));
 
-    // Mixed idle: subagent count stays on status line, monitor count is not duplicated.
     ctx.agent_label = "main ↓";
-    ctx.background = .{ .working_subagents = 1, .monitors = 1 };
-    ctx.subagent_wait = "• Waiting on 1 subagent and 1 monitor (12s) · ↓ to view";
-    var mixed_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
-    defer mixed_row.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("1 subagent working · main ↓", hintRowRightText(mixed_row.items, &right_buf));
+    var hosted_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer hosted_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("main ↓", hintRowRightText(hosted_row.items, &right_buf));
 
-    // Foreground turn active: activity row shows the turn, so status line shows both counts.
+    // Unhosted (busy turn, approval, or no summary host): ctx.background carries both counts.
+    ctx.background = .{ .working_subagents = 1, .monitors = 1 };
     var busy_ctx = ctx;
     busy_ctx.stream.active = true;
     var busy_row = try composeHintRow(std.testing.allocator, false, busy_ctx, .hidden, 120);
     defer busy_row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("1 subagent working · 1 monitor · main ↓", hintRowRightText(busy_row.items, &right_buf));
 
-    // Approval active: activity row is hidden, so status line keeps the monitor count.
     var approval_row = try composeHintRow(std.testing.allocator, true, ctx, .hidden, 120);
     defer approval_row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("1 subagent working · 1 monitor · main ↓", hintRowRightText(approval_row.items, &right_buf));
 
-    // Reminder-only (monitor_wait_active = false): status line shows "1 monitor".
-    var rem_ctx = testRenderContext(&input);
-    rem_ctx.background = .{ .monitors = 1 };
-    rem_ctx.monitor_wait_active = false;
-    var rem_row = try composeHintRow(std.testing.allocator, false, rem_ctx, .hidden, 120);
-    defer rem_row.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("1 monitor", hintRowRightText(rem_row.items, &right_buf));
+    var mon_ctx = testRenderContext(&input);
+    mon_ctx.background = .{ .monitors = 1 };
+    var mon_row = try composeHintRow(std.testing.allocator, false, mon_ctx, .hidden, 120);
+    defer mon_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 monitor", hintRowRightText(mon_row.items, &right_buf));
 }
 
 test "compose hint row shows a status note in place of the trace status, in red when it says something failed" {
@@ -2792,12 +2785,12 @@ test "compose hint row shows a status note in place of the trace status, in red 
     try std.testing.expectEqualStrings("Failed to copy to clipboard.", hintRowRightText(failed.items, &right_buf));
     try std.testing.expect(std.mem.find(u8, failed.items, ui_render.red_style) != null);
 
-    // A running /hook command keeps the row, and a gone note gives it back to the trace status.
+    // A fresh note keeps the row over a running /hook command, and a gone note gives it back to the trace status.
     ctx.hook_status = "Running /hook test… Esc twice stops it";
     var hook = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer hook.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("Running /hook test… Esc twice stops it", hintRowRightText(hook.items, &right_buf));
-    try std.testing.expect(std.mem.find(u8, hook.items, ui_render.red_style) == null);
+    try std.testing.expectEqualStrings("Failed to copy to clipboard.", hintRowRightText(hook.items, &right_buf));
+    try std.testing.expect(std.mem.find(u8, hook.items, ui_render.red_style) != null);
     ctx.hook_status = "";
     ctx.status_note = "";
     var gone = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
@@ -2805,6 +2798,61 @@ test "compose hint row shows a status note in place of the trace status, in red 
     try std.testing.expectEqualStrings("Preparing trace…", hintRowRightText(gone.items, &right_buf));
 }
 
+const LongStatus = enum { upgrade, hook, trace, mcp };
+fn setLongStatus(ctx: *RenderContext, field: LongStatus, text: []const u8) void {
+    switch (field) {
+        .upgrade => ctx.upgrade_status = text,
+        .hook => ctx.hook_status = text,
+        .trace => ctx.trace_status = text,
+        .mcp => ctx.mcp_status = text,
+    }
+}
+test "compose hint row shows a fresh note over every long state and returns the state text" {
+    const cases = [_]struct { field: LongStatus, text: []const u8 }{
+        .{ .field = .upgrade, .text = "Update ready: ctrl+g to reload" },
+        .{ .field = .upgrade, .text = "Update ready · restarts when idle · ctrl+g to cancel" },
+        .{ .field = .upgrade, .text = "Restart pending · ctrl+g to cancel" },
+        .{ .field = .upgrade, .text = "Update failed" },
+        .{ .field = .hook, .text = "Running /hook test… Esc twice stops it" },
+        .{ .field = .trace, .text = "Preparing trace…" },
+        .{ .field = .mcp, .text = "MCP: 1 server needs sign-in" },
+    };
+    const note = "Trace saved. Review and redact it before sharing.";
+    for (cases) |case| {
+        var input = InputRuntime{};
+        defer input.deinit(std.testing.allocator);
+        var ctx = testRenderContext(&input);
+        var right_buf: [512]u8 = undefined;
+        setLongStatus(&ctx, case.field, case.text);
+        ctx.status_note = note;
+        var noted = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+        defer noted.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(note, hintRowRightText(noted.items, &right_buf));
+        ctx.status_note = "";
+        var returned = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+        defer returned.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.text, hintRowRightText(returned.items, &right_buf));
+    }
+}
+test "compose hint row without a note shows update, hook, trace, and mcp in that order" {
+    const states = [_]struct { field: LongStatus, text: []const u8 }{
+        .{ .field = .upgrade, .text = "Update ready: ctrl+g to reload" },
+        .{ .field = .hook, .text = "Running /hook test… Esc twice stops it" },
+        .{ .field = .trace, .text = "Preparing trace…" },
+        .{ .field = .mcp, .text = "MCP: 1 server needs sign-in" },
+    };
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    var right_buf: [512]u8 = undefined;
+    for (states) |state| setLongStatus(&ctx, state.field, state.text);
+    for (states) |state| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(state.text, hintRowRightText(row.items, &right_buf));
+        setLongStatus(&ctx, state.field, "");
+    }
+}
 test "compose hint row cuts a status note that would not fit, and keeps the model name" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
