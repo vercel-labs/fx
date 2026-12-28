@@ -87,6 +87,27 @@ async function trustOwnFromOtherFolder(world: HookWorld): Promise<void> {
   ).toBe(0);
 }
 
+async function fxAt(
+  world: HookWorld,
+  cwd: string,
+  args: string[],
+): Promise<Awaited<ReturnType<typeof runFx>>> {
+  return runFx(args, {
+    cwd,
+    env: { HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+    timeoutMs: HOOK_TIMEOUT,
+  });
+}
+
+function expectFolderUntrusted(world: HookWorld, folder: string, label: string): void {
+  if (!existsSync(world.trustFile)) return;
+  const trust = JSON.parse(readFileSync(world.trustFile, "utf8")) as { folders?: string[] };
+  expect(
+    trust.folders ?? [],
+    `hooks v2 is missing or wrong: ${label}: fx hook add trusted the current folder`,
+  ).not.toContain(folder);
+}
+
 function fileBytes(paths: string[]): Array<string | null> {
   return paths.map((path) => (existsSync(path) ? readFileSync(path).toString("base64") : null));
 }
@@ -1043,6 +1064,85 @@ describe("[dev-experiment:hooks] hook trust", () => {
     } finally {
       fixture.stop();
     }
+  }, HOOK_TIMEOUT);
+
+  test("[D16] fx hook add for the user's own file does not trust a folder's .mcp.json servers", async () => {
+    const world = makeWorld();
+    const fixture = startModernMcpHttpFixture("json");
+    try {
+      writeFileSync(
+        join(world.workspace, ".mcp.json"),
+        JSON.stringify({ mcpServers: { fixture: { type: "http", url: fixture.url } } }),
+      );
+      const guard = world.answers("no-rm", { decision: "deny", reason: REASON });
+      const added = await world.fx([
+        "hook",
+        "add",
+        "no-rm",
+        "PreToolUse",
+        "--tool",
+        "shell",
+        "--",
+        guard,
+      ]);
+      expect(
+        added.code,
+        `hooks v2 is missing or wrong: D16: fx hook add failed: ${added.stderr}`,
+      ).toBe(0);
+      expectFolderUntrusted(world, world.workspace, "D16 untrusted .mcp.json");
+      const turn = await world.ask("Run the tool.", toolResponses(world, "tool-1"), {
+        flags: ["--auto", "--no-save"],
+      });
+      expect(turn.code, turn.stderr).toBe(0);
+      expectHookRan(world, "no-rm");
+      expectToolNotRun(world, "tool-1", "D16 added hook runs with no trust step");
+      expect(
+        turn.stderr,
+        `hooks v2 is missing or wrong: D16: expected the unapproved .mcp.json server message, got ${turn.stderr}`,
+      ).toContain("skipped unapproved project MCP servers: fixture");
+      expect(
+        fixture.requests,
+        "hooks v2 is missing or wrong: D16: fx hook add started the untrusted .mcp.json server",
+      ).toHaveLength(0);
+      const settings = readFileSync(join(world.home, ".fx", "settings.json"), "utf8");
+      expect(
+        settings,
+        "hooks v2 is missing or wrong: D16: fx hook add saved an approval for the folder's .mcp.json servers",
+      ).not.toContain("enableAllProjectMcpServers");
+      expect(settings).not.toContain("enabledMcpjsonServers");
+    } finally {
+      fixture.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[D16] fx hook add in the home folder adds and trusts the own hook without trusting the folder", async () => {
+    const world = makeWorld();
+    const guard = world.answers("no-rm", { decision: "deny", reason: REASON });
+    const added = await fxAt(world, world.home, [
+      "hook",
+      "add",
+      "no-rm",
+      "PreToolUse",
+      "--tool",
+      "shell",
+      "--",
+      guard,
+    ]);
+    expect(
+      added.code,
+      `hooks v2 is missing or wrong: D16: fx hook add in the home folder failed: ${added.stderr}`,
+    ).toBe(0);
+    expectFolderUntrusted(world, world.home, "D16 home folder");
+    const settings = readFileSync(join(world.home, ".fx", "settings.json"), "utf8");
+    expect(
+      settings,
+      "hooks v2 is missing or wrong: D16: fx hook add in the home folder saved a folder approval",
+    ).not.toContain("enableAllProjectMcpServers");
+    expect(settings).not.toContain("enabledMcpjsonServers");
+    const turn = await askTool(world, "tool-1");
+    expect(turn.code, turn.stderr).toBe(0);
+    expectHookRan(world, "no-rm");
+    expectToolNotRun(world, "tool-1", "D16 home folder add runs in a normal project with no trust step");
   }, HOOK_TIMEOUT);
 
   test("[D13] two fx hook disable commands at once keep both changes, ten times", async () => {
