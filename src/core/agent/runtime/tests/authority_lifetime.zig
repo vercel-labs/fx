@@ -643,7 +643,6 @@ const NestedExec = struct {
             .worker = self.worker,
             .permission_prompter = self.prompter.prompter(),
             .session = self.session,
-            .context_registry = .{ .default_provider = builtin_context.provider },
             .output_chunk_ctx = undefined,
             .on_output_chunk = noopOutput,
             .advertised_dynamic_tool_names = live.integrations,

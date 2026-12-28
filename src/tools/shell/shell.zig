@@ -63,7 +63,7 @@ const ShellInput = struct {
     clean_start: bool = false,
 };
 
-pub const Input = struct {
+const Input = struct {
     action: Action,
     command: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
@@ -654,11 +654,6 @@ fn effective_interact_yield_time(
     return @min(requested_ms, managed_contract.max_yield_time_ms);
 }
 
-// Advisory only: none of these values enters the executable decode path.
-fn request_correction(alloc: Allocator, args_json: []const u8, supports_tty: bool) Allocator.Error![]u8 {
-    return requestCorrectionFor(alloc, alloc, args_json, supports_tty, false);
-}
-
 /// The caller owns the returned correction, allocated in `alloc`. The parse
 /// and the suggested retry are built in `scratch_alloc` and freed on return.
 fn requestCorrectionFor(
@@ -957,10 +952,8 @@ fn actionFieldCorrection(
         return null;
     }
     return .{
-        .action = @tagName(action),
         .invalid_fields = scratch.invalid_fields.items,
         .missing_fields = scratch.missing_fields[0..missing_count],
-        .allowed_fields = field_contract.allowed,
         .conflicts = scratch.conflicts[0..conflict_count],
     };
 }
@@ -1370,7 +1363,7 @@ fn attachSteeringNotice(alloc: Allocator, body: []u8) Allocator.Error!SteeringYi
 /// call started the command, so steering moved a command of this turn to
 /// the background: it is marked as detached by steering in this call's
 /// turn, and an explicit cancel of that turn stops it
-/// (`stopSteeringDetached`). An `interact` poll passes false, so a command
+/// (`stopDetachedForTurn`). An `interact` poll passes false, so a command
 /// the model left in the background itself, or one from an earlier turn,
 /// keeps running. On failure it gives up the result's delivery, and the
 /// caller still owns `body`.
@@ -1448,12 +1441,15 @@ fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
     return result;
 }
 
-/// Stops every command that steering moved to the background during turn
-/// `turn_id`, after an explicit cancel of that turn, the way the `stop`
-/// action does: gracefully first, then by force if the command still runs.
-/// Commands the model left in the background itself and those of other
-/// turns keep running. `ctx` must not carry the cancelled turn's cancel
-/// flag, or the stop itself would be cancelled.
+/// Stops detached commands from `turn_id` asynchronously without shutting down
+/// `managed_executions`, the way the `stop` action does: gracefully first, then
+/// by force if the command still runs. When `include_timeout_yielded` is true
+/// (used for subagent turns), nonzero-`yield_time_ms` commands started in
+/// `turn_id` that timed out into the background are stopped in the same job
+/// alongside steering-detached commands. Commands the model left in the
+/// background itself and those of other turns keep running. `ctx` must not
+/// carry the cancelled turn's cancel flag, or the stop itself would be
+/// cancelled.
 ///
 /// The stops run in the background, as tasks of the command runtime's
 /// background group (`managed_execution.Runtime.startBackground`), so the
@@ -1473,18 +1469,6 @@ fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
 /// adds another 2 s wait. A stop the busy terminal client refuses runs
 /// again (`max_busy_terminal_attempts`), which can add up to about 3.1 s
 /// for each command; process exit ends those waits at once.
-fn stopSteeringDetached(
-    ctx: tool_dispatch.DispatchContext,
-    turn_id: u64,
-) Allocator.Error!void {
-    return stopDetachedForTurn(ctx, turn_id, false);
-}
-
-/// Stops detached commands from `turn_id` asynchronously without shutting down
-/// `managed_executions`. When `include_timeout_yielded` is true (used for
-/// subagent turns), nonzero-`yield_time_ms` commands started in `turn_id` that
-/// timed out into the background are stopped in the same job alongside
-/// steering-detached commands.
 pub fn stopDetachedForTurn(
     ctx: tool_dispatch.DispatchContext,
     turn_id: u64,
@@ -1540,7 +1524,7 @@ pub fn stopDetachedForTurn(
 /// rest, so one cancel uses at most this many and leaves room for the others.
 const max_parallel_detached_stops = 8;
 
-/// The commands of one `stopSteeringDetached` and what their stops need
+/// The commands of one `stopDetachedForTurn` and what their stops need
 /// after the call that took them returns. The call's context borrows the
 /// turn's state, so the job keeps its own copies: of the strings, and of
 /// the session's side-file capability. The command runtime and the terminal
@@ -2260,7 +2244,7 @@ fn callTtyRun(
         if (try sandboxRefusal(ctx, command)) |refusal| return refusal;
     }
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
-    const owner = ctx.session_child_capability orelse return unavailable(ctx);
+    if (ctx.session_child_capability == null) return unavailable(ctx);
     const durable_session_id = ctx.terminal_owner_session_id orelse return unavailable(ctx);
     const command = input.command orelse return unavailable(ctx);
     const cwd = resolveCwd(ctx.allocator, ctx, input.cwd, true) catch |err| {
@@ -2398,7 +2382,6 @@ fn callTtyRun(
     endTtyStartMark(ctx, started.session.session_id);
     start_marked = false;
     defer prepared.deinit(ctx.allocator);
-    _ = owner;
     noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
     // A tty run is local (admission refuses any other), so no host timeout line applies.
@@ -2714,7 +2697,7 @@ fn executeAuthorizedTerminal(
             owned.authority = authority.view();
             break :blk owned;
         } },
-        .start, .inspect, .list, .resize => return error.InvalidTerminalRequest,
+        .start, .inspect, .list => return error.InvalidTerminalRequest,
     };
     return executeTerminal(ctx, authorized);
 }
@@ -3262,19 +3245,6 @@ fn cancelManagedDelivery(raw: *anyopaque, reservation_id: u64) void {
     };
 }
 
-fn formatSnapshot(
-    alloc: Allocator,
-    snapshot: managed_execution.Snapshot,
-    accepted_bytes: ?u32,
-) ![]u8 {
-    return formatSnapshotWithLimit(
-        alloc,
-        snapshot,
-        accepted_bytes,
-        tool_result_limits.default_max_tool_result_bytes,
-    );
-}
-
 const FormattedSnapshot = struct {
     body: []u8,
     inexact: bool,
@@ -3284,15 +3254,6 @@ const ModelSafeSnapshot = struct {
     body: []u8,
     escaped: bool,
 };
-
-fn formatSnapshotWithLimit(
-    alloc: Allocator,
-    snapshot: managed_execution.Snapshot,
-    accepted_bytes: ?u32,
-    max_bytes: usize,
-) ![]u8 {
-    return (try formatSnapshotWithLimitTracked(alloc, snapshot, accepted_bytes, max_bytes)).body;
-}
 
 fn formatSnapshotWithLimitTracked(
     alloc: Allocator,
@@ -3805,11 +3766,6 @@ fn ensureEnterableDirectory(path: []const u8) !void {
     if (comptime host_target.is_wasm) return;
     if (!std.Io.Dir.path.isAbsolute(path)) return;
     const io = io_mod.getIo();
-    if (comptime builtin.target.os.tag == .windows) {
-        var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
-        dir.close(io);
-        return;
-    }
     const stat = try io_mod.statFileWithIo(io, std.Io.Dir.cwd(), path, .{});
     if (stat.kind != .directory) return error.NotDir;
     try std.Io.Dir.accessAbsolute(io, path, .{ .execute = true });
@@ -3885,10 +3841,6 @@ fn sessionPresentation(
     };
 }
 
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 test "shell action fields are closed and command authority covers every run" {
     try std.testing.expectEqualSlices(
         []const u8,
@@ -3961,7 +3913,7 @@ fn loadRemoteSetupPolicy(alloc: std.mem.Allocator, dir: std.Io.Dir, config: ?[]c
 fn primeRemoteLoginUser(policy: *sandbox_runner.Policy) !void {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(remote_test_token, &digest, .{});
-    try policy.remote_host.user_check.storeWithTeam(policy.gpa, digest, "usr_1", "team_1");
+    try policy.remote_host.slot.storeCheckedUser(digest, "usr_1", "team_1");
 }
 
 test "a default DispatchContext gives E10 for a remote run that needs setup" {
@@ -4679,7 +4631,7 @@ test "shell action repair rejects leaked markup, bad prefixes, NUL, and oversize
 }
 
 fn actionProblemFor(alloc: Allocator, args_json: []const u8) ![]u8 {
-    const corr = try request_correction(alloc, args_json, true);
+    const corr = try requestCorrectionFor(alloc, alloc, args_json, true, false);
     defer alloc.free(corr);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, corr, .{});
     defer parsed.deinit();
@@ -4770,7 +4722,7 @@ test "a run with no command gets one clear problem" {
     // Mish's trace: deepseek/deepseek-v4.1-flash-1017 sent exactly this. No
     // field holds the command, so nothing can repair it.
     try expectShellRepair("{\"action\": \"run\"}", null);
-    const correction = try request_correction(std.testing.allocator, "{\"action\": \"run\"}", true);
+    const correction = try requestCorrectionFor(std.testing.allocator, std.testing.allocator, "{\"action\": \"run\"}", true, false);
     defer std.testing.allocator.free(correction);
     try std.testing.expectEqualStrings(
         "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"command is required for run.\"]}}",
@@ -5303,18 +5255,18 @@ test "shell request correction releases partial allocations" {
 
 test "shell request correction canonicalizes nested shell members" {
     const alloc = std.testing.allocator;
-    const first = try request_correction(alloc,
+    const first = try requestCorrectionFor(alloc, alloc,
         \\{"command":"true","tty":true,"shell":{"kind":"executable","path":"/bin/bash","clean_start":false}}
-    , true);
+    , true, false);
     defer alloc.free(first);
-    const reordered = try request_correction(alloc,
+    const reordered = try requestCorrectionFor(alloc, alloc,
         \\{"shell":{"clean_start":false,"path":"/bin/bash","kind":"executable"},"tty":true,"command":"true"}
-    , true);
+    , true, false);
     defer alloc.free(reordered);
     try std.testing.expectEqualStrings(first, reordered);
-    const omitted = try request_correction(alloc,
+    const omitted = try requestCorrectionFor(alloc, alloc,
         \\{"command":"true","tty":true,"shell":{"path":"/bin/bash","kind":"executable"}}
-    , true);
+    , true, false);
     defer alloc.free(omitted);
     try std.testing.expect(std.mem.find(u8, omitted, "clean_start") == null);
 }
@@ -5328,7 +5280,7 @@ test "shell request correction bounds feedback and preserves input bytes" {
         .x = null,
     }, .{});
     defer alloc.free(source);
-    const correction = try request_correction(alloc, source, true);
+    const correction = try requestCorrectionFor(alloc, alloc, source, true, false);
     defer alloc.free(correction);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, correction, .{});
     defer parsed.deinit();
@@ -5337,18 +5289,18 @@ test "shell request correction bounds feedback and preserves input bytes" {
 
     const long_key = try alloc.print("{{\"command\":\"true\",\"{s}\":null}}", .{key});
     defer alloc.free(long_key);
-    const bounded = try request_correction(alloc, long_key, true);
+    const bounded = try requestCorrectionFor(alloc, alloc, long_key, true, false);
     defer alloc.free(bounded);
     try std.testing.expect(std.unicode.utf8ValidateSlice(bounded));
     const too_large = try alloc.alloc(u8, 16 * 1024 + 1);
     defer alloc.free(too_large);
     @memset(too_large, ' ');
-    const failure = try request_correction(alloc, too_large, true);
+    const failure = try requestCorrectionFor(alloc, alloc, too_large, true, false);
     defer alloc.free(failure);
     try std.testing.expect(failure.len < 512);
     try std.testing.expect(std.mem.find(u8, failure, "retry_with") == null);
 
-    const tty = try request_correction(alloc, "{\"command\":\"true\",\"tty\":true}", true);
+    const tty = try requestCorrectionFor(alloc, alloc, "{\"command\":\"true\",\"tty\":true}", true, false);
     defer alloc.free(tty);
     try std.testing.expect(std.mem.find(u8, tty, "retry_with") != null);
 }
@@ -5871,7 +5823,7 @@ test "only a result whose wait ended past the limit after seeing it under carrie
 
 test "lost shell snapshot preserves indeterminate execution guidance" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-lost"),
         .command = @constCast("mutating-command"),
         .cwd = @constCast("/tmp"),
@@ -5879,7 +5831,7 @@ test "lost shell snapshot preserves indeterminate execution guidance" {
         .state = .lost,
         .output_delta = @constCast(""),
         .output_truncated = false,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -5895,7 +5847,7 @@ test "lost shell snapshot preserves indeterminate execution guidance" {
 
 test "a finished command that printed nothing reads as its status alone" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-quiet"),
         .command = @constCast("true"),
         .cwd = @constCast("/tmp"),
@@ -5904,7 +5856,7 @@ test "a finished command that printed nothing reads as its status alone" {
         .output_delta = @constCast(""),
         .output_truncated = false,
         .duration_ms = 12,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
         "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":12,\"output_delta\":\"\"}",
@@ -5914,7 +5866,7 @@ test "a finished command that printed nothing reads as its status alone" {
 
 test "a finished terminal run still names its backend" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-tty"),
         .command = @constCast("tty"),
         .cwd = @constCast("/tmp"),
@@ -5923,7 +5875,7 @@ test "a finished terminal run still names its backend" {
         .backend = .tty,
         .output_delta = @constCast("/dev/ttys001\n"),
         .output_truncated = false,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
         "{\"state\":\"completed\",\"backend\":\"tty\",\"exit_code\":7,\"output_delta\":\"/dev/ttys001\\n\"}",
@@ -5933,7 +5885,7 @@ test "a finished terminal run still names its backend" {
 
 test "a command still running names its session with the backend and persistence" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-live"),
         .command = @constCast("sleep 30"),
         .cwd = @constCast("/tmp"),
@@ -5941,7 +5893,7 @@ test "a command still running names its session with the backend and persistence
         .state = .running,
         .output_delta = @constCast("partial\n"),
         .output_truncated = false,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
         "{\"session_id\":\"shell-live\",\"state\":\"running\",\"backend\":\"captured\",\"persistence\":\"process\",\"output_delta\":\"partial\\n\"}",
@@ -5951,7 +5903,7 @@ test "a command still running names its session with the backend and persistence
 
 test "a running command says how long it has run and been quiet, and asks for a check at the limit" {
     const alloc = std.testing.allocator;
-    const under = try formatSnapshot(alloc, .{
+    const under = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-live"),
         .command = @constCast("sleep 30"),
         .cwd = @constCast("/tmp"),
@@ -5961,13 +5913,13 @@ test "a running command says how long it has run and been quiet, and asks for a 
         .output_truncated = false,
         .running_ms = 4_000,
         .quiet_ms = 3_000,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(under);
     try std.testing.expectEqualStrings(
         "{\"session_id\":\"shell-live\",\"state\":\"running\",\"backend\":\"captured\",\"persistence\":\"process\",\"running_ms\":4000,\"quiet_ms\":3000,\"output_delta\":\"\"}",
         under,
     );
-    const quiet = try formatSnapshot(alloc, .{
+    const quiet = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-live"),
         .command = @constCast("sleep 300"),
         .cwd = @constCast("/tmp"),
@@ -5978,7 +5930,7 @@ test "a running command says how long it has run and been quiet, and asks for a 
         .running_ms = 185_000,
         .quiet_ms = 150_000,
         .quiet_notice = true,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(quiet);
     try std.testing.expectEqualStrings(
         "{\"session_id\":\"shell-live\",\"state\":\"running\",\"backend\":\"captured\",\"persistence\":\"process\",\"running_ms\":185000,\"quiet_ms\":150000,\"quiet_notice\":\"No output for 2 min. Check whether this command is still working or has hung; a server or watcher can stay quiet while it works.\",\"output_delta\":\"\"}",
@@ -6014,7 +5966,7 @@ test "quietNoticeText reports active CPU, writes, or both, and leaves inactive t
     );
 
     const alloc = std.testing.allocator;
-    const active_json = try formatSnapshot(alloc, .{
+    const active_json = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-active"),
         .command = @constCast("clang -c foo.c"),
         .cwd = @constCast("/tmp"),
@@ -6026,7 +5978,7 @@ test "quietNoticeText reports active CPU, writes, or both, and leaves inactive t
         .quiet_ms = 150_000,
         .quiet_notice = true,
         .quiet_activity = .{ .cpu = true },
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(active_json);
     try std.testing.expectEqualStrings(
         "{\"session_id\":\"shell-active\",\"state\":\"running\",\"backend\":\"captured\",\"persistence\":\"process\",\"running_ms\":185000,\"quiet_ms\":150000,\"quiet_notice\":\"No output for 2 min, still active (using CPU).\",\"output_delta\":\"\"}",
@@ -6036,7 +5988,7 @@ test "quietNoticeText reports active CPU, writes, or both, and leaves inactive t
 
 test "completed shell snapshot reports incomplete output without losing status" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-incomplete"),
         .command = @constCast("mutating-command"),
         .cwd = @constCast("/tmp"),
@@ -6045,7 +5997,7 @@ test "completed shell snapshot reports incomplete output without losing status" 
         .output_delta = @constCast("partial output"),
         .output_truncated = false,
         .output_incomplete = true,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6063,7 +6015,7 @@ test "completed shell snapshot reports incomplete output without losing status" 
 
 test "completed shell snapshot with shell parse error carries rewrite guidance" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-parse-error"),
         .command = @constCast("grep -rn '"),
         .cwd = @constCast("/tmp"),
@@ -6072,7 +6024,7 @@ test "completed shell snapshot with shell parse error carries rewrite guidance" 
         .output_delta = @constCast("zsh:1: unmatched '\n"),
         .output_truncated = false,
         .stderr_bytes = "zsh:1: unmatched '\n".len,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6090,7 +6042,7 @@ test "completed zsh parse error after earlier delivered output carries no guidan
     // An earlier `running` observation already delivered `built\n`, so the
     // command ran before an `eval` inside it failed to parse.
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-parse-error-later"),
         .command = @constCast("echo built; sleep 2; eval 'echo \"'"),
         .cwd = @constCast("/tmp"),
@@ -6100,7 +6052,7 @@ test "completed zsh parse error after earlier delivered output carries no guidan
         .output_truncated = false,
         .stdout_bytes = "built\n".len,
         .stderr_bytes = "(eval):1: unmatched \"\n".len,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6110,7 +6062,7 @@ test "completed zsh parse error after earlier delivered output carries no guidan
 
 test "completed shell snapshot with usage error carries argument guidance" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-usage-error"),
         .command = @constCast("grep -n"),
         .cwd = @constCast("/tmp"),
@@ -6118,7 +6070,7 @@ test "completed shell snapshot with usage error carries argument guidance" {
         .state = .{ .completed = .{ .exit_code = 2 } },
         .output_delta = @constCast("usage: grep [-abcdDEFGHhIiJLlMmnOopqRSsUVvwXxZz] [-A num] [-B num]\n\t[-e pattern] [-f file] [--binary-files=value]\n"),
         .output_truncated = false,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6133,7 +6085,7 @@ test "completed shell snapshot with usage error carries argument guidance" {
 
 test "completed shell snapshot with ordinary failure has no retry guidance" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-ordinary-failure"),
         .command = @constCast("grep needle /nonexistent"),
         .cwd = @constCast("/tmp"),
@@ -6141,7 +6093,7 @@ test "completed shell snapshot with ordinary failure has no retry guidance" {
         .state = .{ .completed = .{ .exit_code = 2 } },
         .output_delta = @constCast("grep: /nonexistent: No such file or directory\n"),
         .output_truncated = false,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6151,7 +6103,7 @@ test "completed shell snapshot with ordinary failure has no retry guidance" {
 
 test "failure guidance detects signatures in raw output when emitted text is encoded" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-usage-encoded"),
         .command = @constCast("grep -n"),
         .cwd = @constCast("/tmp"),
@@ -6159,7 +6111,7 @@ test "failure guidance detects signatures in raw output when emitted text is enc
         .state = .{ .completed = .{ .exit_code = 2 } },
         .output_delta = @constCast("usage: grep [-abcdDEFGHhIiJLlMmnOopqRSsUVvwXxZz]\npartial \x00 binary\n"),
         .output_truncated = false,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6173,7 +6125,7 @@ test "failure guidance detects signatures in raw output when emitted text is enc
 
 test "incomplete output guidance takes precedence over failure guidance" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-incomplete-usage"),
         .command = @constCast("grep -n"),
         .cwd = @constCast("/tmp"),
@@ -6182,7 +6134,7 @@ test "incomplete output guidance takes precedence over failure guidance" {
         .output_delta = @constCast("usage: grep [-abcdDEFGHhIiJLlMmnOopqRSsUVvwXxZz]\n"),
         .output_truncated = false,
         .output_incomplete = true,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6301,7 +6253,7 @@ test "failure guidance detectors match only their signatures" {
 test "shell snapshot keeps bounded head tail and control metadata" {
     const alloc = std.testing.allocator;
     const output = "HEAD_SENTINEL\n" ++ text_utils.repeat("x", 70 * 1024) ++ "\nTAIL_SENTINEL";
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-large"),
         .command = @constCast("large-output"),
         .cwd = @constCast("/tmp"),
@@ -6310,7 +6262,7 @@ test "shell snapshot keeps bounded head tail and control metadata" {
         .output_delta = @constCast(output),
         .output_truncated = false,
         .output_file = @constCast("fx-command-replay-large.bin"),
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     try std.testing.expect(body.len <= 16 * 1024);
@@ -6331,7 +6283,7 @@ test "shell snapshot keeps bounded head tail and control metadata" {
 test "shell snapshot projects hostile bytes as readable terminal-safe text" {
     const alloc = std.testing.allocator;
     const raw = "\x1b[31mRED\x1b[0m\rREWRITE\t\x00\xff\nCONTROL_TAIL\n";
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-hostile"),
         .command = @constCast("hostile-output"),
         .cwd = @constCast("/tmp"),
@@ -6340,7 +6292,7 @@ test "shell snapshot projects hostile bytes as readable terminal-safe text" {
         .output_delta = @constCast(raw),
         .output_truncated = false,
         .output_file = @constCast("fx-command-replay-hostile.bin"),
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6364,7 +6316,7 @@ test "shell snapshot projects hostile bytes as readable terminal-safe text" {
 test "shell snapshot keeps a hostile output tail within the result limit" {
     const alloc = std.testing.allocator;
     const raw = text_utils.repeat("\xff", 70 * 1024) ++ "\nCONTROL_TAIL";
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-hostile-large"),
         .command = @constCast("hostile-large-output"),
         .cwd = @constCast("/tmp"),
@@ -6373,7 +6325,7 @@ test "shell snapshot keeps a hostile output tail within the result limit" {
         .output_delta = @constCast(raw),
         .output_truncated = false,
         .output_file = @constCast("fx-command-replay-hostile-large.bin"),
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     try std.testing.expect(body.len <= 16 * 1024);
@@ -6412,7 +6364,7 @@ fn testReplaySnapshot(
 
 fn expectReplayHandle(snapshot: managed_execution.Snapshot, expected: ?[]const u8) !void {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, snapshot, null);
+    const body = (try formatSnapshotWithLimitTracked(alloc, snapshot, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
@@ -6426,13 +6378,13 @@ fn expectReplayHandle(snapshot: managed_execution.Snapshot, expected: ?[]const u
 
 test "a complete printable shell result leaves out its replay handle" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, testReplaySnapshot(
+    const body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(
         .{ .completed = .{ .exit_code = 0 } },
         "hi\n\x1b[1mbold\x1b[0m\n",
         false,
         false,
         test_replay_handle,
-    ), null);
+    ), null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
         "{\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"hi\\n\\u001b[1mbold\\u001b[0m\\n\"}",
@@ -6808,7 +6760,7 @@ test "a shell result clipped only by the result limit keeps its handle" {
         false,
         test_replay_handle,
     );
-    const body = try formatSnapshotWithLimit(alloc, snapshot, null, 1024);
+    const body = (try formatSnapshotWithLimitTracked(alloc, snapshot, null, 1024)).body;
     defer alloc.free(body);
     try std.testing.expect(body.len <= 1024);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6841,7 +6793,7 @@ fn parseOmittedMarker(delta: []const u8) !struct { head: []const u8, marker: []c
 test "truncated shell snapshot without output_file omits the full_output_handle hint" {
     const alloc = std.testing.allocator;
     const output = "HEAD\n" ++ text_utils.repeat("r", 4 * 1024) ++ "\nTAIL";
-    const body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(.running, output, false, false, null), null, 1024);
+    const body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(.running, output, false, false, null), null, 1024)).body;
     defer alloc.free(body);
     try std.testing.expect(body.len <= 1024);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6858,7 +6810,7 @@ test "truncated shell snapshot without output_file omits the full_output_handle 
     try std.testing.expect(std.mem.endsWith(u8, output, parts.tail));
 
     // Tiny budget fallback with an empty delta must not flip output_truncated true.
-    const empty_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(.{ .completed = .{ .exit_code = 0 } }, "", false, false, null), null, 16);
+    const empty_body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(.{ .completed = .{ .exit_code = 0 } }, "", false, false, null), null, 16)).body;
     defer alloc.free(empty_body);
     var empty_parsed = try std.json.parseFromSlice(std.json.Value, alloc, empty_body, .{});
     defer empty_parsed.deinit();
@@ -6879,7 +6831,7 @@ test "truncated shell snapshot reports exact omitted byte counts across digit bo
         var small_snap = testReplaySnapshot(completed, small, false, false, maybe_handle);
         small_snap.prior_output_truncated = true;
         for (450..650) |limit| {
-            const body = try formatSnapshotWithLimit(alloc, small_snap, null, limit);
+            const body = (try formatSnapshotWithLimitTracked(alloc, small_snap, null, limit)).body;
             defer alloc.free(body);
             try std.testing.expect(body.len <= limit);
             var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6902,7 +6854,7 @@ test "truncated shell snapshot reports exact omitted byte counts across digit bo
 
     // UTF-8 multi-byte boundaries keep exact byte counts.
     const utf8 = text_utils.repeat("h\xc3\xa9llo\n", 400);
-    const utf8_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, utf8, false, false, test_replay_handle), null, 1024);
+    const utf8_body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, utf8, false, false, test_replay_handle), null, 1024)).body;
     defer alloc.free(utf8_body);
     var utf8_parsed = try std.json.parseFromSlice(std.json.Value, alloc, utf8_body, .{});
     defer utf8_parsed.deinit();
@@ -6925,7 +6877,7 @@ test "truncated shell snapshot reports exact omitted byte counts across digit bo
         .tail_starts_line = false,
         .omitted_bytes = gap_omitted,
     };
-    const gap_body = try formatSnapshotWithLimit(alloc, snap, null, 64 * 1024);
+    const gap_body = (try formatSnapshotWithLimitTracked(alloc, snap, null, 64 * 1024)).body;
     defer alloc.free(gap_body);
     var gap_parsed = try std.json.parseFromSlice(std.json.Value, alloc, gap_body, .{});
     defer gap_parsed.deinit();
@@ -6942,7 +6894,7 @@ test "truncated shell snapshot preserves CR LF TAB and marker newlines while esc
     const head_raw = "H1\r\nH2\t\x1b[31mRED\x1b[0m\x00AFTER\n";
     const tail_raw = "\nT1\t\x1b[32mGRN\x1b[0m\xc2\x9b\u{202e}\xffTAIL\r\n";
     const raw = head_raw ++ text_utils.repeat("m", 4 * 1024) ++ tail_raw;
-    const body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, raw, false, false, test_replay_handle), null, 1024);
+    const body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, raw, false, false, test_replay_handle), null, 1024)).body;
     defer alloc.free(body);
     try std.testing.expect(body.len <= 1024);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -6960,7 +6912,7 @@ test "truncated shell snapshot preserves CR LF TAB and marker newlines while esc
 
     // When only head contains NUL, tail's raw ESC is still escaped because output_terminal_safe is true.
     const one_side = "A\x00B\n" ++ text_utils.repeat("z", 4 * 1024) ++ "\n\x1b[32mOK\n";
-    const one_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, one_side, false, false, test_replay_handle), null, 1024);
+    const one_body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(completed, one_side, false, false, test_replay_handle), null, 1024)).body;
     defer alloc.free(one_body);
     var one_parsed = try std.json.parseFromSlice(std.json.Value, alloc, one_body, .{});
     defer one_parsed.deinit();
@@ -6971,7 +6923,7 @@ test "truncated shell snapshot preserves CR LF TAB and marker newlines while esc
 
 test "running shell snapshot leaves continuation intent to the caller" {
     const alloc = std.testing.allocator;
-    const body = try formatSnapshot(alloc, .{
+    const body = (try formatSnapshotWithLimitTracked(alloc, .{
         .execution_id = @constCast("shell-running"),
         .command = @constCast("long-command"),
         .cwd = @constCast("/tmp"),
@@ -6979,7 +6931,7 @@ test "running shell snapshot leaves continuation intent to the caller" {
         .state = .running,
         .output_delta = @constCast(""),
         .output_truncated = false,
-    }, null);
+    }, null, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -7026,7 +6978,6 @@ test "registered shell empty observation waits through one managed execution" {
         .captured_command_fn = isCapturedCommand,
         .process_local_fn = isProcessLocal,
         .reads_only_fn = readsOnly,
-        .irreversible_fn = isIrreversible,
     };
     const registry = tool_dispatch.Registry{ .tools = &.{spec} };
     var environment_arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -7071,7 +7022,7 @@ test "registered shell empty observation waits through one managed execution" {
         },
     );
     defer started.deinit(alloc);
-    try std.testing.expectEqual(tool_dispatch.DispatchResult.Status.success, started.status);
+    try std.testing.expectEqual(tool_dispatch.AuthorizedDispatchResult.Status.success, started.status);
     try std.testing.expect(std.mem.find(u8, started.body, "\"state\":\"running\"") != null);
     var started_json = try std.json.parseFromSlice(std.json.Value, alloc, started.body, .{});
     defer started_json.deinit();
@@ -7110,7 +7061,7 @@ test "registered shell empty observation waits through one managed execution" {
         },
     );
     defer waited.deinit(alloc);
-    try std.testing.expectEqual(tool_dispatch.DispatchResult.Status.success, waited.status);
+    try std.testing.expectEqual(tool_dispatch.AuthorizedDispatchResult.Status.success, waited.status);
     try std.testing.expect(std.mem.find(u8, waited.body, "\"state\":\"completed\"") != null);
     try std.testing.expect(std.mem.find(u8, waited.body, "done") != null);
     try std.testing.expectEqual(@as(usize, "done".len), streamed_bytes.load(.seq_cst));
@@ -7261,7 +7212,6 @@ const SteeringCancelTest = struct {
         .captured_command_fn = isCapturedCommand,
         .process_local_fn = isProcessLocal,
         .reads_only_fn = readsOnly,
-        .irreversible_fn = isIrreversible,
     }} };
 
     fn init(self: *SteeringCancelTest, alloc: Allocator) !void {
@@ -7355,11 +7305,11 @@ const SteeringCancelTest = struct {
     /// run when it returns. Their job uses the testing allocator, so a job
     /// the runtime's shutdown does not free fails the test.
     fn cancelTurn(self: *SteeringCancelTest, turn_id: u64) !void {
-        try stopSteeringDetached(.{
+        try stopDetachedForTurn(.{
             .allocator = self.alloc,
             .lifecycle_allocator = self.alloc,
             .managed_executions = &self.runtime,
-        }, turn_id);
+        }, turn_id, false);
     }
 
     fn state(self: *SteeringCancelTest, started: Started) ?managed_execution.SnapshotState {
@@ -8037,23 +7987,36 @@ const idle_command = "exec sleep 30";
 
 /// Waits for `text` in the output of a running terminal, as another call that names it would.
 fn waitForTerminalOutput(t: *TtySteeringCancelTest, session_id: []const u8, text: []const u8) !void {
+    const store = t.client.storeForTest() orelse return error.TestNoBackend;
     var authority = try reloadTerminalAuthority(t.context(), session_id);
     defer authority.deinit();
-    var executed = try executeTerminal(t.context(), .{ .wait = .{
-        .session_id = session_id,
-        .return_when = .{ .match = text },
-        .safety_ceiling_ms = 10_000,
-        .authority = authority.view(),
-    } });
-    defer executed.deinit(t.alloc);
-    const outcome = switch (executed.result.view()) {
-        .success => |success| switch (success) {
-            .wait => |value| value.outcome,
-            else => return error.TestUnexpectedResult,
-        },
-        .failure => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqual(terminal_contracts.ReturnOutcome.condition_met, outcome);
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 10_000;
+    var cursor: terminal_contracts.RawCursor = .{ .segment = 1, .offset = 0 };
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(t.alloc);
+    while (true) {
+        const seq = store.output_seq_for_test();
+        var executed = try executeTerminal(t.context(), .{ .read = .{
+            .session_id = session_id,
+            .cursor = cursor,
+            .authority = authority.view(),
+        } });
+        defer executed.deinit(t.alloc);
+        const page = switch (executed.result.view()) {
+            .success => |success| switch (success) {
+                .read => |value| value,
+                else => return error.TestUnexpectedResult,
+            },
+            .failure => return error.TestUnexpectedResult,
+        };
+        if (page.output.len != 0) try seen.appendSlice(t.alloc, page.output);
+        if (page.raw_range) |range| cursor = range.end;
+        if (std.mem.find(u8, seen.items, text) != null) return;
+        if (page.output.len == 0 and page.session.lifecycle != .starting and page.session.lifecycle != .running) {
+            return error.TestUnexpectedResult;
+        }
+        try store.wait_output_change_for_test(seq, deadline_ms);
+    }
 }
 
 const plain_mode = StartMode{ .steered = false, .yield_ms = 0 };
@@ -8569,7 +8532,7 @@ test "a turn cancel stops a steered tty command while the terminal client is ful
         BusyRefusalGate.disarm();
         releaser.await(io) catch {};
     }
-    try stopSteeringDetached(t.context(), 5);
+    try stopDetachedForTurn(t.context(), 5, false);
     // The stops run in the background; a close's shutdown awaits them.
     t.runtime.shutdown();
     BusyRefusalGate.disarm();
@@ -8741,7 +8704,7 @@ test "a turn cancel gives up a steered tty stop the full terminal client keeps r
     // `max_busy_terminal_attempts` times and give up, and the command still
     // runs. The waits between the runs add up to about 3.1 s.
     const started_ms = io_mod.milliTimestamp();
-    try stopSteeringDetached(t.context(), 5);
+    try stopDetachedForTurn(t.context(), 5, false);
     // The stops run in the background; a close's shutdown awaits them, and
     // does not cut the retries short.
     t.runtime.shutdown();
@@ -8858,7 +8821,7 @@ test "process exit during a busy-client retry ends the steered stop at once and 
     // before triggering process exit.
     BusyRefusalGate.arm(false);
     defer BusyRefusalGate.disarm();
-    try stopSteeringDetached(t.context(), 5);
+    try stopDetachedForTurn(t.context(), 5, false);
     try std.testing.expect(testing_event.setInTime(&test_busy_refused));
 
     // Exit ends the waits at once, and the stop logs what it dropped.
@@ -9063,7 +9026,7 @@ fn fuzzShellActionRepair(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw_corr = try request_correction(arena, raw, false);
+    const raw_corr = try requestCorrectionFor(arena, arena, raw, false, false);
     try std.testing.expect(std.unicode.utf8ValidateSlice(raw_corr));
     if (!std.unicode.utf8ValidateSlice(raw)) return;
     var encoded: std.Io.Writer.Allocating = .init(arena);
@@ -9080,7 +9043,7 @@ fn fuzzShellActionRepair(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqualStrings(raw, parsed.object.get("command").?.string);
         try std.testing.expect(std.mem.findScalar(u8, raw, 0) == null);
     }
-    const corr = try request_correction(arena, encoded.written(), false);
+    const corr = try requestCorrectionFor(arena, arena, encoded.written(), false, false);
     try std.testing.expect(std.unicode.utf8ValidateSlice(corr) and corr.len <= 1024);
     const err = (try std.json.parseFromSliceLeaky(std.json.Value, arena, corr, .{})).object.get("error").?.object;
     try std.testing.expectEqualStrings("invalid_shell_request", err.get("code").?.string);

@@ -637,7 +637,7 @@ test "attachPath resolves relative image paths from the workspace" {
 fn expectBadgeProjection(alloc: std.mem.Allocator, app: *const FakeApp, expected: []const u8) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    _ = try image_attachments.expandPlaceholdersWithBadges(
+    try image_attachments.expandPlaceholdersWithBadges(
         alloc,
         &out.writer,
         app.input_runtime.edit_state.input.items,

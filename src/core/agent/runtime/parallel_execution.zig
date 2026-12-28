@@ -7,6 +7,7 @@ const skill_contract = @import("../../skills/skill_contract.zig");
 const types = @import("../../shared/types.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_projection = @import("../../tooling/tool_projection.zig");
+const context_contract = @import("../../workspace/context_contract.zig");
 const io_mod = @import("../../shared/io.zig");
 
 const runtime_deps = @import("deps.zig");
@@ -15,7 +16,7 @@ const agent_stream_provider = @import("../stream_provider.zig");
 const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 const Allocator = std.mem.Allocator;
-const builtin_tools_built = build_options.builtin_tools and !build_options.libfx;
+const builtin_tools_built = !build_options.libfx;
 const subagent_tool = if (builtin_tools_built) @import("../../../tools/agent/subagent.zig") else struct {
     pub const Target = union(enum) { none, named: []const u8, many: []const []const u8, unknown };
 };
@@ -159,7 +160,6 @@ pub const ParallelToolAttempt = union(enum) {
 
 pub const ParallelRunResult = struct {
     attempts: []ParallelToolAttempt,
-    first_cancelled_index: ?usize = null,
 
     pub fn deinit(self: *ParallelRunResult, alloc: Allocator) void {
         for (self.attempts) |attempt| freeParallelToolAttempt(alloc, attempt);
@@ -185,7 +185,6 @@ pub const ParallelHookExecContext = struct {
     step_id: u64 = 0,
     credential: types.CredentialLease = .{ .direct = .{} },
     root_user_intent_context: []const u8,
-    root_user_evidence_complete: bool = false,
     authorized_image_catalog: []const types.ImageAttachment = &.{},
     current_turn_messages: []const ChatMessage,
     admitted_calls: []const AdmittedParallelCall,
@@ -288,7 +287,7 @@ pub fn runSequentialCalls(
         initialized += 1;
         observeParallelAttempt(options, alloc, call, attempt, index);
     }
-    return .{ .attempts = attempts, .first_cancelled_index = first_cancelled_index };
+    return .{ .attempts = attempts };
 }
 
 pub fn runParallelCalls(
@@ -364,7 +363,6 @@ pub fn runParallelCalls(
 
     return .{
         .attempts = attempts,
-        .first_cancelled_index = first_cancelled_index,
     };
 }
 
@@ -490,18 +488,21 @@ fn assertExhaustiveFieldGroups(comptime T: type, comptime groups: []const []cons
 }
 
 comptime {
-    // ToolExecutionRequest (31 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
+    // ToolExecutionRequest (27 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
     assertExhaustiveFieldGroups(ToolExecutionRequest, &.{
         &.{ "skill_locations", "credential", "root_user_intent_context", "root_user_evidence_complete", "authorized_image_catalog", "current_turn_messages", "advertised_dynamic_tool_names", "agent_settings", "toolbox_behind", "toolbox_mcp_servers", "presentation_group_id", "trace_turn_id", "trace_step_id" },
         &.{ "call", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id" },
         &.{ "call_allocator", "result_allocator" },
-        &.{ "observer", "handoff_allocator", "authority", "root_user_messages", "expected_mcp_runtime_generation", "expected_mcp_binding", "command_timeout_started_ms", "command_replay_capture", "command_replay_unavailable", "has_trailing_ready_call" },
+        &.{ "observer", "handoff_allocator", "authority", "expected_mcp_runtime_generation", "expected_mcp_binding", "has_trailing_ready_call" },
     });
-    // ToolExecutionResult (26 fields): copy_value, dupe_owned, reject, reject_and_release.
+}
+
+comptime {
+    // ToolExecutionResult (24 fields): copy_value, dupe_owned, reject, reject_and_release.
     assertExhaustiveFieldGroups(ToolExecutionResult, &.{
         &.{ "model_content_kind", "status", "cancelled", "failure_kind", "web_search_completion", "web_fetch_completion", "inner_usage" },
         &.{ "model_output", "display_output", "status_detail", "system_notice", "interactive_notice", "context_notices", "command_result_json", "subagent_completion", "tool_result_memory" },
-        &.{ "diff_entry", "finish_turn", "selected_dynamic_tools", "retired_dynamic_tool_names", "tool_result_memory_prepared", "committed_file_handoff", "deferred_tool_completion", "yielded_for_steering" },
+        &.{ "selected_dynamic_tools", "retired_dynamic_tool_names", "tool_result_memory_prepared", "committed_file_handoff", "deferred_tool_completion", "yielded_for_steering" },
         &.{ "command_replay_capture", "result_commit" },
     });
 }
@@ -532,7 +533,7 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .credential = exec_ctx.credential,
         .permission_mode = admitted.permission_mode,
         .root_user_intent_context = exec_ctx.root_user_intent_context,
-        .root_user_evidence_complete = exec_ctx.root_user_evidence_complete,
+        .root_user_evidence_complete = true,
         .authorized_image_catalog = exec_ctx.authorized_image_catalog,
         .current_turn_messages = exec_ctx.current_turn_messages,
         .session_grants = admitted.session_grants,
@@ -560,9 +561,7 @@ noinline fn duplicateParallelToolResult(
     call: ToolCall,
     execution: *ToolExecutionResult,
 ) Allocator.Error!ParallelToolResult {
-    const has_unsupported = execution.diff_entry != null or
-        execution.finish_turn or
-        execution.selected_dynamic_tools.len != 0 or
+    const has_unsupported = execution.selected_dynamic_tools.len != 0 or
         execution.retired_dynamic_tool_names.len != 0 or
         execution.tool_result_memory_prepared or
         execution.committed_file_handoff != null or
@@ -612,7 +611,7 @@ noinline fn duplicateParallelToolResult(
     if (execution.interactive_notice) |notice| {
         duplicated_execution.interactive_notice = try types.dupeSemanticNotice(alloc, notice);
     }
-    duplicated_execution.context_notices = try duplicateContextNotices(alloc, execution.context_notices);
+    duplicated_execution.context_notices = try context_contract.dupeOwnedStrings(alloc, execution.context_notices);
     if (execution.command_result_json) |json| {
         duplicated_execution.command_result_json = try alloc.dupe(u8, json);
     }
@@ -690,22 +689,6 @@ noinline fn freeOwnedToolExecutionResult(alloc: Allocator, result: *const ToolEx
         alloc.free(status.model);
         if (status.session_title) |title| alloc.free(title);
     }
-}
-
-fn duplicateContextNotices(alloc: Allocator, notices: []const []const u8) Allocator.Error![]const []const u8 {
-    if (notices.len == 0) return &.{};
-
-    const duplicated = try alloc.alloc([]const u8, notices.len);
-    var copied: usize = 0;
-    errdefer {
-        for (duplicated[0..copied]) |notice| alloc.free(notice);
-        alloc.free(duplicated);
-    }
-    for (notices, 0..) |notice, i| {
-        duplicated[i] = try alloc.dupe(u8, notice);
-        copied += 1;
-    }
-    return duplicated;
 }
 
 fn freeContextNotices(alloc: Allocator, notices: []const []const u8) void {
@@ -1030,7 +1013,6 @@ test "parallel read-only execution preserves order and failure fan-in" {
     try std.testing.expect(std.mem.find(u8, run.attempts[1].completed.execution.model_output, "TestExpectedEqual") != null);
     try std.testing.expectEqualStrings("third", run.attempts[2].completed.call_id);
     try std.testing.expectEqualStrings("third output", run.attempts[2].completed.execution.model_output);
-    try std.testing.expect(run.first_cancelled_index == null);
     try std.testing.expect(fixture.max_in_flight.load(.seq_cst) > 1);
 }
 
@@ -1100,7 +1082,6 @@ test "parallel read-only execution preserves exact cancelled identity and comple
     defer run.deinit(alloc);
 
     try std.testing.expect(fixture.cancel_flag.load(.seq_cst));
-    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
     try std.testing.expectEqualStrings("first", run.attempts[0].completed.call_id);
     try std.testing.expect(run.attempts[1] == .cancelled);
     try std.testing.expectEqualStrings("third", run.attempts[2].completed.call_id);
@@ -1123,7 +1104,6 @@ test "parallel workers start no execution when owner cancellation is already set
     var run = try runParallelCallsForTest(alloc, &calls, &fixture);
     defer run.deinit(alloc);
 
-    try std.testing.expectEqual(@as(?usize, 0), run.first_cancelled_index);
     try std.testing.expect(run.attempts[0] == .cancelled);
     try std.testing.expect(run.attempts[1] == .cancelled);
     try std.testing.expectEqual(@as(usize, 0), fixture.max_in_flight.load(.seq_cst));
@@ -1164,7 +1144,6 @@ test "parallel read-only execution does not relabel earlier ordinary cancellatio
     defer run.deinit(alloc);
 
     try std.testing.expect(fixture.cancel_flag.load(.seq_cst));
-    try std.testing.expect(run.first_cancelled_index == null);
     try std.testing.expectEqual(.failure, run.attempts[0].completed.execution.status);
     try std.testing.expect(std.mem.find(
         u8,
@@ -1199,7 +1178,6 @@ test "parallel read-only execution reports no active call when cancellation foll
     defer run.deinit(alloc);
 
     try std.testing.expect(fixture.cancel_flag.load(.seq_cst));
-    try std.testing.expect(run.first_cancelled_index == null);
     try std.testing.expect(run.attempts[0] == .completed);
     try std.testing.expect(run.attempts[1] == .completed);
 }
@@ -1246,7 +1224,6 @@ test "a sequential run pulses before each call, and a cancel the pulse learns of
     try std.testing.expectEqual(@as(usize, 2), pulse.runs);
     try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
     try std.testing.expect(run.attempts[1] == .cancelled);
-    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
 }
 
 /// Sets the cancel flag in the first pulse after a call ran, and fails every
@@ -1294,7 +1271,6 @@ test "a sequential run pulses no more after a call is cancelled, so a later puls
     try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
     try std.testing.expect(run.attempts[1] == .cancelled);
     try std.testing.expect(run.attempts[2] == .cancelled);
-    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
 }
 
 test "a sequential call the turn's cancel ended is cancelled, and an ordinary error.Cancelled stays a failure" {
@@ -1330,13 +1306,11 @@ test "a sequential call the turn's cancel ended is cancelled, and an ordinary er
             try std.testing.expectEqual(@as(usize, 2), pulse.runs);
             try std.testing.expect(run.attempts[0] == .cancelled);
             try std.testing.expect(run.attempts[1] == .cancelled);
-            try std.testing.expectEqual(@as(?usize, 0), run.first_cancelled_index);
         } else {
             try std.testing.expectEqual(.failure, run.attempts[0].completed.execution.status);
             // The error text lives until the result copies it.
             try std.testing.expectEqualStrings("read_file failed with Cancelled", run.attempts[0].completed.execution.model_output);
             try std.testing.expectEqualStrings("second output", run.attempts[1].completed.execution.model_output);
-            try std.testing.expect(run.first_cancelled_index == null);
         }
     }
 }
@@ -1782,7 +1756,6 @@ test "parallel batch contract: parallelWorkerMain propagates fatal errors and ow
     });
     defer run_owned.deinit(alloc);
     try std.testing.expect(run_owned.attempts[0] == .cancelled);
-    try std.testing.expectEqual(@as(?usize, 0), run_owned.first_cancelled_index);
 
     var unowned: CancelCtx = .{ .set_owner = false };
     var run_unowned = try runParallelCalls(alloc, &calls, .{
@@ -1795,7 +1768,6 @@ test "parallel batch contract: parallelWorkerMain propagates fatal errors and ow
     defer run_unowned.deinit(alloc);
     try std.testing.expect(run_unowned.attempts[0] == .completed);
     try std.testing.expect(run_unowned.attempts[0].completed.execution.cancelled);
-    try std.testing.expect(run_unowned.first_cancelled_index == null);
 }
 
 test "parallel batch contract: runParallelCalls sequential runs in order and cancels trailing calls" {
@@ -1835,5 +1807,4 @@ test "parallel batch contract: runParallelCalls sequential runs in order and can
     try std.testing.expect(run.attempts[0] == .completed);
     try std.testing.expect(run.attempts[1] == .cancelled);
     try std.testing.expect(run.attempts[2] == .cancelled);
-    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
 }

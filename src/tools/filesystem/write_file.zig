@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const max_content_bytes = file_mutation_contract.max_preparation_bytes;
 
 /// Typed input for the built-in write_file tool.
-pub const Input = struct {
+const Input = struct {
     path: []u8,
     content: []u8,
 
@@ -96,11 +96,6 @@ pub fn call(
 /// Reports that write_file mutates filesystem state.
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
-}
-
-/// Reports that write_file can destroy prior file content.
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return true;
 }
 
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}

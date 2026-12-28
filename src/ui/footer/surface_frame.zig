@@ -5,7 +5,6 @@ const composer_menu = @import("../../core/app/composer_menu.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const diff_mod = @import("../../core/output/diff.zig");
-const io_mod = @import("../../core/shared/io.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
@@ -44,7 +43,6 @@ const Allocator = std.mem.Allocator;
 const activity_overlay = render_engine.activity_overlay;
 const footer_layout = render_engine.footer_layout;
 const paint_plan = render_engine.paint_plan;
-const Metrics = types.Metrics;
 const ActivityProjection = activity_runtime.ActivityProjection;
 const ActivityPlacement = activity_overlay.ActivityPlacement;
 const FooterRows = footer_layout.FooterRows;
@@ -59,13 +57,6 @@ const FooterPlannerInput = footer_paint_plan.FooterPlannerInput;
 const FooterTranscriptState = footer_paint_plan.FooterTranscriptState;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
-const SurfaceFooterReservation = struct {
-    bottom_reserved_rows: u16 = 0,
-    place_mid_line_active: bool = false,
-    precomputed: bool = false,
-    transcript_state: ?FooterTranscriptState = null,
-};
-
 pub const SurfaceFooterFrame = struct {
     paint: PaintPlan,
     composed: footer_viewport.ComposedFooterFrame,
@@ -73,7 +64,6 @@ pub const SurfaceFooterFrame = struct {
     tool_activity_label: std.ArrayList(u8) = .empty,
     shimmer_pos: i16 = -render_request.animation_padding,
     thinking_blink: render_request.ActivityBlink = .animation,
-    trace_paint_frame: bool = false,
 
     pub fn deinit(self: *SurfaceFooterFrame, alloc: Allocator) void {
         self.composed.deinit(alloc);
@@ -90,15 +80,8 @@ pub const SurfaceFooterFrame = struct {
     }
 };
 
-const FooterSurfaceProjectionMode = enum {
-    measurement,
-    reservation,
-    frame,
-};
-
 const FooterSurfaceActivity = struct {
     projection: ActivityProjection,
-    active_label: ?[]const u8,
 
     fn resolve(
         buf: []u8,
@@ -106,19 +89,14 @@ const FooterSurfaceActivity = struct {
         approval: ?ApprovalProjection,
         ctx: RenderContext,
     ) FooterSurfaceActivity {
-        const projection = render_input.frameOwnedActivityProjection(buf, shell, ctx, approval);
         return .{
-            .projection = projection,
-            .active_label = render_input.activityProjectionLabel(projection),
+            .projection = render_input.frameOwnedActivityProjection(buf, shell, ctx, approval),
         };
     }
 };
 
 const FooterSurfaceProjection = struct {
-    active_label: ?[]const u8,
     activity_projection: ActivityProjection,
-    input_display: []const u8,
-    input_cursor: usize,
     input_summary: visual_layout.Summary,
     input_window: visual_layout.VisibleWindow,
     input_extra: u16,
@@ -142,13 +120,11 @@ const FooterSurfaceProjection = struct {
     picker_window_start: usize,
     picker_loading: bool,
     picker_failed: bool,
-    slash_completion_count: usize,
     slash_menu_layout: ?picker_presentation.SlashMenuLayout,
     prepared_slash_menu: picker_presentation.PreparedSlashMenu,
     picker_start_col: u16,
     file_approval_active: bool,
     transcript_viewer_active: bool,
-    allocated_rows: ?u16,
     /// See `SurfaceFooterMeasurement.shown_surface`.
     shown_surface: []const u8 = "composer",
 
@@ -161,192 +137,7 @@ const FooterSurfaceProjection = struct {
         self.prepared_slash_menu = .{};
         return prepared;
     }
-
-    fn framePlannerInput(
-        self: *const FooterSurfaceProjection,
-        ctx: RenderContext,
-        approval: ?ApprovalProjection,
-        place_mid_line_active: bool,
-        applied_bottom_reserved_rows: u16,
-        transcript_state: ?FooterTranscriptState,
-    ) FooterPlannerInput {
-        return .{
-            .active_label = self.active_label,
-            .activity_projection = self.activity_projection,
-            .ctx = ctx,
-            .place_mid_line_active = place_mid_line_active,
-            .input_extra = self.input_extra,
-            .input_visible = self.input_visible,
-            .key_field_shows = self.key_field_shows,
-            .composer_top_chrome_rows = self.composer_top_chrome_rows,
-            .picker_rows = self.picker_rows,
-            .footer_gap_active = self.footer_gap_active,
-            .banner_active = self.banner_active,
-            .banner_rows = self.banner_rows,
-            .footer_extra_rows = self.footer_extra,
-            .allocated_rows = self.allocated_rows,
-            .applied_bottom_reserved_rows = applied_bottom_reserved_rows,
-            .approval = approval,
-            .input_display = self.input_display,
-            .input_cursor = self.input_cursor,
-            .input_summary = self.input_summary,
-            .input_window = self.input_window,
-            .total_lines = self.total_lines,
-            .show_picker = self.show_picker,
-            .picker_kind = self.picker_kind,
-            .picker_items = self.picker_items,
-            .picker_annotations = self.picker_annotations,
-            .picker_detail_lines = self.picker_detail_lines,
-            .file_picker_items = self.file_picker_items,
-            .picker_selection_index = self.picker_selection_index,
-            .picker_window_start = self.picker_window_start,
-            .picker_loading = self.picker_loading,
-            .picker_failed = self.picker_failed,
-            .slash_completion_count = self.slash_completion_count,
-            .slash_menu_layout = self.slash_menu_layout,
-            .prepared_slash_menu = if (self.picker_kind == .slash) &self.prepared_slash_menu else null,
-            .picker_start_col = self.picker_start_col,
-            .transcript_state = transcript_state,
-        };
-    }
-
-    fn reservationPlannerInput(
-        self: *const FooterSurfaceProjection,
-        ctx: RenderContext,
-        place_mid_line_active: bool,
-        applied_bottom_reserved_rows: u16,
-        transcript_state: FooterTranscriptState,
-    ) FooterPlannerInput {
-        return .{
-            .active_label = self.active_label,
-            .activity_projection = self.activity_projection,
-            .ctx = ctx,
-            .place_mid_line_active = place_mid_line_active,
-            .input_extra = self.input_extra,
-            .input_visible = self.input_visible,
-            .composer_top_chrome_rows = self.composer_top_chrome_rows,
-            .picker_rows = self.picker_rows,
-            .slash_completion_count = self.slash_completion_count,
-            .banner_active = self.banner_active,
-            .banner_rows = self.banner_rows,
-            .allocated_rows = self.allocated_rows,
-            .applied_bottom_reserved_rows = applied_bottom_reserved_rows,
-            .transcript_state = transcript_state,
-        };
-    }
 };
-
-const BottomReservationState = struct {
-    place_mid_line_active: bool = false,
-    applied_bottom_reserved_rows: u16 = 0,
-};
-
-const BottomReservationTraceAnchor = struct {
-    cursor_row: u16,
-    cursor_col: u16,
-    last_visible_row: u16,
-};
-
-fn bottomReservationTraceAnchorFromTranscript(state: FooterTranscriptState) BottomReservationTraceAnchor {
-    return .{
-        .cursor_row = state.cursor_row,
-        .cursor_col = state.cursor_col,
-        .last_visible_row = state.selection.last_visible_row,
-    };
-}
-
-fn bottomReservationTraceAnchorFromShell(shell: *const TranscriptRuntime) BottomReservationTraceAnchor {
-    return .{
-        .cursor_row = shell.cursor_row,
-        .cursor_col = shell.cursor_col,
-        .last_visible_row = shell.last_visible_transcript_last_row,
-    };
-}
-
-fn activeLabelHash(active_label: ?[]const u8) u64 {
-    return if (active_label) |label| std.hash.Wyhash.hash(0, label) else 0;
-}
-
-fn activeLabelLen(active_label: ?[]const u8) usize {
-    return if (active_label) |label| label.len else 0;
-}
-
-fn applyPreparedTransientReservation(
-    bottom_reservation: *BottomReservationState,
-    frame_plan: footer_paint_plan.FooterFramePlan,
-    active_label: ?[]const u8,
-    trace: BottomReservationTraceAnchor,
-) void {
-    if (frame_plan.bottom_reservation_reason != .transient_midline) return;
-    debug_trace.logf(
-        "frame_plan",
-        "footer_reserve_transient_rows_prepared rows={d} cursor={d},{d} label_bytes={d} label_hash={x}",
-        .{
-            frame_plan.paint.bottom_reserved_rows,
-            trace.cursor_row,
-            trace.cursor_col,
-            activeLabelLen(active_label),
-            activeLabelHash(active_label),
-        },
-    );
-    bottom_reservation.place_mid_line_active = true;
-    bottom_reservation.applied_bottom_reserved_rows = frame_plan.paint.bottom_reserved_rows;
-}
-
-fn replanWithBottomReservation(
-    shell: *TranscriptRuntime,
-    frame_plan: *footer_paint_plan.FooterFramePlan,
-    bottom_reservation: BottomReservationState,
-    base_input: FooterPlannerInput,
-) void {
-    var replanned_input = base_input;
-    replanned_input.place_mid_line_active = bottom_reservation.place_mid_line_active;
-    replanned_input.applied_bottom_reserved_rows = bottom_reservation.applied_bottom_reserved_rows;
-    frame_plan.* = footer_paint_plan.planFooterPaint(shell, replanned_input);
-}
-
-fn applyResolvedBottomReservation(
-    shell: *TranscriptRuntime,
-    frame_plan: *footer_paint_plan.FooterFramePlan,
-    bottom_reservation: *BottomReservationState,
-    active_label: ?[]const u8,
-    trace: BottomReservationTraceAnchor,
-    force_redraw: *bool,
-    base_input: FooterPlannerInput,
-) void {
-    if (frame_plan.bottom_reservation_reason == .transient_midline) {
-        debug_trace.logf(
-            "frame_plan",
-            "footer_reserve_transient_rows rows={d} cursor={d},{d} label_bytes={d} label_hash={x}",
-            .{
-                frame_plan.paint.bottom_reserved_rows,
-                trace.cursor_row,
-                trace.cursor_col,
-                activeLabelLen(active_label),
-                activeLabelHash(active_label),
-            },
-        );
-        bottom_reservation.place_mid_line_active = true;
-        bottom_reservation.applied_bottom_reserved_rows = frame_plan.paint.bottom_reserved_rows;
-        replanWithBottomReservation(shell, frame_plan, bottom_reservation.*, base_input);
-        force_redraw.* = true;
-    }
-
-    if (frame_plan.bottom_reservation_reason != .idle_footer_gap) return;
-    debug_trace.logf(
-        "frame_plan",
-        "footer_reserve_idle_gap rows={d} cursor={d},{d} last_row={d}",
-        .{
-            frame_plan.paint.bottom_reserved_rows,
-            trace.cursor_row,
-            trace.cursor_col,
-            trace.last_visible_row,
-        },
-    );
-    bottom_reservation.applied_bottom_reserved_rows = frame_plan.paint.bottom_reserved_rows;
-    replanWithBottomReservation(shell, frame_plan, bottom_reservation.*, base_input);
-    force_redraw.* = true;
-}
 
 fn steeringBannerRowsForLayout(
     ctx: RenderContext,
@@ -417,32 +208,21 @@ fn buildFooterSurfaceProjection(
     approval: ?ApprovalProjection,
     ctx: RenderContext,
     activity: FooterSurfaceActivity,
-    mode: FooterSurfaceProjectionMode,
 ) !FooterSurfaceProjection {
     const viewer_active = ctx.transcript_depth.active();
     const activity_projection: ActivityProjection = if (viewer_active) .none else activity.projection;
-    const active_label = if (viewer_active) null else activity.active_label;
     const approval_active = approval != null;
-    const question_projection = switch (mode) {
-        .reservation => null,
-        .measurement, .frame => if (!viewer_active and !approval_active) ctx.question else null,
-    };
+    const question_projection = if (!viewer_active and !approval_active) ctx.question else null;
     // The wait card takes the block the question panel takes, and only when
     // no approval or question has it.
-    const wait_card_projection = switch (mode) {
-        .reservation => null,
-        .measurement, .frame => if (!viewer_active and !approval_active and question_projection == null) ctx.wait_card else null,
-    };
+    const wait_card_projection = if (!viewer_active and !approval_active and question_projection == null) ctx.wait_card else null;
     const compact_command_menu = if (!viewer_active and !approval_active and question_projection == null and wait_card_projection == null)
         render_input.activeCompactCommandMenu(ctx)
     else
         null;
     const compact_command_active = compact_command_menu != null;
-    const modal_active = !viewer_active and switch (mode) {
-        .reservation => approval_active or compact_command_active,
-        .measurement, .frame => approval_active or question_projection != null or wait_card_projection != null or compact_command_active,
-    };
-    const input_visible = ctx.composer_visible and !modal_active and !viewer_active;
+    const modal_active = !viewer_active and (approval_active or question_projection != null or wait_card_projection != null or compact_command_active);
+    const input_visible = !modal_active and !viewer_active;
     const composer_top_chrome_rows = footer_paint_plan.composerTopChromeRows();
     // The menu block draws only the surface on top, the one the keys go to
     // (`composer_menu.Surface`).
@@ -600,10 +380,7 @@ fn buildFooterSurfaceProjection(
         composer_top_chrome_rows,
         geometry.input_extra,
     );
-    const banner_active = switch (mode) {
-        .reservation => modal_active or banner_rows > 0,
-        .measurement, .frame => banner_rows > 0,
-    };
+    const banner_active = banner_rows > 0;
     const list_picker_rows = picker_presentation.activeListPickerReservedRows(
         shell.layout.rows,
         geometry.input_extra,
@@ -769,21 +546,9 @@ fn buildFooterSurfaceProjection(
         list_picker_rows
     else
         0;
-    const allocated_rows: ?u16 = switch (mode) {
-        .measurement => null,
-        .reservation, .frame => if (viewer_active)
-            footer_layout.transcript_viewer_rows
-        else if (file_request) |request|
-            approval_ui.fileApprovalDesiredRows(request.preview) +| banner_rows
-        else
-            null,
-    };
     const picker_extra: u16 = footer_layout.pickerBlockRows(input_visible, picker_rows);
     return .{
-        .active_label = active_label,
         .activity_projection = activity_projection,
-        .input_display = ctx.input.edit_state.input.items,
-        .input_cursor = ctx.input.edit_state.cursor,
         .input_summary = geometry.summary,
         .input_window = geometry.window,
         .input_extra = geometry.input_extra,
@@ -807,13 +572,11 @@ fn buildFooterSurfaceProjection(
         .picker_window_start = picker_window_start,
         .picker_loading = picker_loading,
         .picker_failed = picker_failed,
-        .slash_completion_count = geometry.slash_completion_count,
         .slash_menu_layout = slash_menu_layout,
         .prepared_slash_menu = prepared_slash_menu,
         .picker_start_col = geometry.picker_start_col,
         .file_approval_active = file_request != null,
         .transcript_viewer_active = viewer_active,
-        .allocated_rows = allocated_rows,
         .shown_surface = if (viewer_active)
             "full_transcript"
         else if (sizing_request) |request|
@@ -856,11 +619,10 @@ fn recordFooterFrameTrace(
     shell: *TranscriptRuntime,
     ctx: RenderContext,
     input: FooterFrameTraceInput,
-) bool {
+) void {
     const activity_kind_id: u8 = switch (input.activity) {
         .none => 0,
         .transient_row => 1,
-        .overlay_entry => 2,
     };
     const trace_external_invalid = !input.footer_clean_allowed and
         shell.paint_trace.transcript_log_frame;
@@ -884,7 +646,6 @@ fn recordFooterFrameTrace(
         const activity_kind: []const u8 = switch (input.activity) {
             .none => "none",
             .transient_row => "transient",
-            .overlay_entry => "overlay_entry",
         };
         var fallback_label_buf: [256]u8 = undefined;
         const label = render_input.activityFallbackLabel(&fallback_label_buf, input.activity_projection, ctx);
@@ -909,15 +670,12 @@ fn recordFooterFrameTrace(
             },
         );
     }
-
-    return footer_trace_frame;
 }
 
 const SurfaceFooterFrameAssembly = struct {
     paint: PaintPlan,
     planner_input: FooterPlannerInput,
     activity_projection: ActivityProjection,
-    trace_paint_frame: bool,
 };
 
 fn assembleSurfaceFooterFrame(
@@ -962,7 +720,6 @@ fn assembleSurfaceFooterFrame(
         .tool_activity_label = tool_activity_label,
         .shimmer_pos = assembly.planner_input.ctx.shimmer_pos,
         .thinking_blink = render_input.frameActivityBlink(assembly.planner_input.ctx),
-        .trace_paint_frame = assembly.trace_paint_frame,
     };
 }
 
@@ -990,11 +747,7 @@ fn retargetFooterRow(row: u16, old_footer: footer_layout.FooterRows, new_footer:
 
 pub const SurfaceFooterMeasurement = struct {
     active_label: std.ArrayList(u8) = .empty,
-    active_label_present: bool = false,
     activity_projection: ActivityProjection = .none,
-    input_display_owned: std.ArrayList(u8) = .empty,
-    input_display: []const u8 = "",
-    input_cursor: usize = 0,
     input_summary: visual_layout.Summary = .{
         .total_rows = 1,
         .cursor = .{ .raw_offset = 0, .row_index = 0, .content_column = 0 },
@@ -1022,7 +775,6 @@ pub const SurfaceFooterMeasurement = struct {
     picker_window_start: usize = 0,
     picker_loading: bool = false,
     picker_failed: bool = false,
-    slash_completion_count: usize = 0,
     slash_menu_layout: ?picker_presentation.SlashMenuLayout = null,
     prepared_slash_menu: picker_presentation.PreparedSlashMenu = .{},
     picker_start_col: u16 = 1,
@@ -1036,12 +788,7 @@ pub const SurfaceFooterMeasurement = struct {
 
     pub fn deinit(self: *SurfaceFooterMeasurement, alloc: Allocator) void {
         self.active_label.deinit(alloc);
-        self.input_display_owned.deinit(alloc);
         self.prepared_slash_menu.deinit(alloc);
-    }
-
-    fn activeLabel(self: *const SurfaceFooterMeasurement) ?[]const u8 {
-        return render_input.activityProjectionLabel(self.activity_projection);
     }
 
     pub fn changesFooterReservation(self: *const SurfaceFooterMeasurement, shell: *const TranscriptRuntime) bool {
@@ -1071,7 +818,7 @@ pub const SurfaceFooterMeasurement = struct {
         };
     }
 
-    pub noinline fn footerReservedBaseRows(self: *const SurfaceFooterMeasurement) u16 {
+    noinline fn footerReservedBaseRows(self: *const SurfaceFooterMeasurement) u16 {
         return footer_layout.surfaceBaseRows(self.transcript_viewer_active, self.input_visible, self.composer_top_chrome_rows);
     }
 
@@ -1090,7 +837,6 @@ pub const SurfaceFooterMeasurement = struct {
             .min_rows = 1,
             .max_rows = natural_rows,
             .top_gap_rows = self.top_gap_rows,
-            .input_rows = if (self.input_visible) self.total_lines else 0,
             .picker_rows = self.picker_rows,
             .banner_rows = banner_rows,
         };
@@ -1125,39 +871,16 @@ pub const SurfaceFooterMeasurement = struct {
         self: *const SurfaceFooterMeasurement,
         ctx: RenderContext,
         approval: ?ApprovalProjection,
-        place_mid_line_active: bool,
-        applied_bottom_reserved_rows: u16,
-        transcript_state: ?FooterTranscriptState,
-        banner_active: bool,
-        input_extra: u16,
-        picker_rows: u16,
     ) FooterPlannerInput {
-        const banner_rows: u16 = if (self.banner_rows > 0) self.banner_rows else if (banner_active) 1 else 0;
         return .{
-            .active_label = self.activeLabel(),
-            .activity_projection = self.activity_projection,
             .ctx = ctx,
-            .place_mid_line_active = place_mid_line_active,
-            .input_extra = input_extra,
             .input_visible = self.input_visible,
             .key_field_shows = self.key_field_shows,
             .composer_top_chrome_rows = self.composer_top_chrome_rows,
-            .picker_rows = picker_rows,
-            .footer_gap_active = self.footer_gap_active,
-            .banner_active = banner_active,
-            .banner_rows = banner_rows,
-            .footer_extra_rows = self.footer_extra,
-            .allocated_rows = if (self.file_approval_active or self.transcript_viewer_active)
-                self.frameLayoutMeasurement().natural_rows
-            else
-                null,
-            .applied_bottom_reserved_rows = applied_bottom_reserved_rows,
+            .picker_rows = self.picker_rows,
             .approval = approval,
-            .input_display = self.input_display,
-            .input_cursor = self.input_cursor,
             .input_summary = self.input_summary,
             .input_window = self.input_window,
-            .total_lines = self.total_lines,
             .show_picker = self.show_picker,
             .picker_kind = self.picker_kind,
             .picker_items = self.picker_items,
@@ -1168,32 +891,10 @@ pub const SurfaceFooterMeasurement = struct {
             .picker_window_start = self.picker_window_start,
             .picker_loading = self.picker_loading,
             .picker_failed = self.picker_failed,
-            .slash_completion_count = self.slash_completion_count,
             .slash_menu_layout = self.slash_menu_layout,
             .prepared_slash_menu = if (self.picker_kind == .slash) &self.prepared_slash_menu else null,
             .picker_start_col = self.picker_start_col,
-            .transcript_state = transcript_state,
         };
-    }
-
-    fn actualPlannerInput(
-        self: *const SurfaceFooterMeasurement,
-        ctx: RenderContext,
-        approval: ?ApprovalProjection,
-        place_mid_line_active: bool,
-        applied_bottom_reserved_rows: u16,
-        transcript_state: ?FooterTranscriptState,
-    ) FooterPlannerInput {
-        return self.plannerInput(
-            ctx,
-            approval,
-            place_mid_line_active,
-            applied_bottom_reserved_rows,
-            transcript_state,
-            self.banner_active,
-            self.input_extra,
-            self.picker_rows,
-        );
     }
 };
 
@@ -1263,7 +964,6 @@ pub noinline fn measureSurfaceFooter(
         approval,
         ctx,
         activity,
-        .measurement,
     );
     defer projection.deinit(alloc);
     switch (projection.activity_projection) {
@@ -1272,14 +972,12 @@ pub noinline fn measureSurfaceFooter(
             var copied = slot;
             if (slot.thinking_label) |label| {
                 try measurement.active_label.appendSlice(alloc, label);
-                measurement.active_label_present = true;
                 copied.thinking_label = measurement.active_label.items;
             }
             measurement.activity_projection = .{ .tool_slot = copied };
         },
         .turn_thinking => |thinking| {
             try measurement.active_label.appendSlice(alloc, thinking.label);
-            measurement.active_label_present = true;
             measurement.activity_projection = .{ .turn_thinking = .{
                 .label = measurement.active_label.items,
                 .tone = thinking.tone,
@@ -1287,14 +985,11 @@ pub noinline fn measureSurfaceFooter(
         },
     }
 
-    measurement.input_display = projection.input_display;
-    measurement.input_cursor = projection.input_cursor;
     measurement.input_summary = projection.input_summary;
     measurement.input_window = projection.input_window;
     measurement.total_lines = projection.total_lines;
     measurement.input_extra = projection.input_extra;
     measurement.composer_top_chrome_rows = projection.composer_top_chrome_rows;
-    measurement.slash_completion_count = projection.slash_completion_count;
     measurement.slash_menu_layout = projection.slash_menu_layout;
     measurement.prepared_slash_menu = projection.takePreparedSlashMenu();
     measurement.input_visible = projection.input_visible;
@@ -1351,7 +1046,7 @@ pub noinline fn prepareMeasuredSurfaceFooterFrameForPlan(
     if (footer_reservation_changed) paint.footer_clean_allowed = false;
     try paint.validate();
 
-    const footer_trace_frame = recordFooterFrameTrace(shell, ctx, .{
+    recordFooterFrameTrace(shell, ctx, .{
         .rows = paint.footer,
         .activity = paint.activity,
         .footer_clean_allowed = paint.footer_clean_allowed,
@@ -1361,15 +1056,8 @@ pub noinline fn prepareMeasuredSurfaceFooterFrameForPlan(
 
     return assembleSurfaceFooterFrame(alloc, shell, .{
         .paint = paint,
-        .planner_input = measurement.actualPlannerInput(
-            ctx,
-            approval,
-            false,
-            0,
-            null,
-        ),
+        .planner_input = measurement.plannerInput(ctx, approval),
         .activity_projection = measurement.activity_projection,
-        .trace_paint_frame = footer_trace_frame,
     });
 }
 
@@ -1401,7 +1089,6 @@ pub fn commitSurfaceFooterFrame(
         geometry,
         &frame.composed,
     );
-    shell.footer_viewport.trace_paint_frame = frame.trace_paint_frame;
 }
 
 /// The surface name of an approval, inline in the footer or on the approval screen.
@@ -1421,220 +1108,7 @@ pub fn noteShownSurface(shell: *TranscriptRuntime, surface: []const u8) void {
 pub noinline fn currentSurfaceFooterTranscriptState(shell: *const TranscriptRuntime) FooterTranscriptState {
     return .{
         .selection = footer_paint_plan.currentViewportSelection(shell),
-        .cursor_row = shell.cursor_row,
-        .cursor_col = shell.cursor_col,
-        .replaceable_row = shell.replaceable_row,
-        .bottom_reserved_rows = shell.last_paint_bottom_reserved_rows,
     };
-}
-
-noinline fn resolveSurfaceFooterReservation(
-    alloc: Allocator,
-    shell: *TranscriptRuntime,
-    force_redraw: *bool,
-    approval: ?ApprovalProjection,
-    ctx: RenderContext,
-    transcript_state: FooterTranscriptState,
-) !SurfaceFooterReservation {
-    var active_buf: [256]u8 = undefined;
-    const activity = FooterSurfaceActivity.resolve(&active_buf, shell, approval, ctx);
-    const activity_projection = activity.projection;
-    const active_label = activity.active_label;
-    const trace = bottomReservationTraceAnchorFromTranscript(transcript_state);
-
-    var bottom_reservation = BottomReservationState{};
-    const input_visible_for_transient =
-        ctx.composer_visible and approval == null;
-    const composer_top_chrome_rows_for_transient = footer_paint_plan.composerTopChromeRows();
-    const banner_rows_for_transient = steeringBannerRowsForLayout(
-        ctx,
-        shell.layout.cols,
-        shell.layout.rows,
-        input_visible_for_transient,
-        composer_top_chrome_rows_for_transient,
-        0,
-    );
-    const banner_active_for_transient = approval != null or banner_rows_for_transient > 0;
-    var frame_plan = footer_paint_plan.planFooterPaint(shell, .{
-        .active_label = active_label,
-        .activity_projection = activity_projection,
-        .ctx = ctx,
-        .place_mid_line_active = bottom_reservation.place_mid_line_active,
-        .input_extra = 0,
-        .input_visible = input_visible_for_transient,
-        .composer_top_chrome_rows = composer_top_chrome_rows_for_transient,
-        .picker_rows = 0,
-        .banner_active = banner_active_for_transient,
-        .banner_rows = banner_rows_for_transient,
-        .transcript_state = transcript_state,
-    });
-    applyPreparedTransientReservation(&bottom_reservation, frame_plan, active_label, trace);
-
-    var projection = try buildFooterSurfaceProjection(
-        alloc,
-        shell,
-        approval,
-        ctx,
-        activity,
-        .reservation,
-    );
-    defer projection.deinit(alloc);
-    if (try surface_invalidation.applyReservationFooterExtraUpdate(shell, force_redraw, .{
-        .footer_extra = projection.footer_extra,
-        .footer_reserved_base_rows = footer_layout.surfaceBaseRows(projection.transcript_viewer_active, projection.input_visible, projection.composer_top_chrome_rows),
-        .input_extra = projection.input_extra,
-        .banner_active = projection.banner_active,
-        .picker_rows = projection.picker_rows,
-        .show_picker = projection.show_picker,
-    })) {
-        bottom_reservation.applied_bottom_reserved_rows = 0;
-    }
-
-    const reservation_input = projection.reservationPlannerInput(
-        ctx,
-        bottom_reservation.place_mid_line_active,
-        bottom_reservation.applied_bottom_reserved_rows,
-        transcript_state,
-    );
-    frame_plan = footer_paint_plan.planFooterPaint(shell, reservation_input);
-    applyResolvedBottomReservation(shell, &frame_plan, &bottom_reservation, active_label, trace, force_redraw, reservation_input);
-
-    return .{
-        .bottom_reserved_rows = bottom_reservation.applied_bottom_reserved_rows,
-        .place_mid_line_active = bottom_reservation.place_mid_line_active,
-        .precomputed = true,
-    };
-}
-
-noinline fn prepareSurfaceFooterFrameWithReservation(
-    alloc: Allocator,
-    shell: *TranscriptRuntime,
-    metrics: *Metrics,
-    force_redraw: *bool,
-    approval: ?ApprovalProjection,
-    ctx: RenderContext,
-    reservation: SurfaceFooterReservation,
-    attempt_invalidations: FrameInvalidationSet,
-) !SurfaceFooterFrame {
-    return prepareSurfaceFooterFrameInternal(alloc, shell, metrics, force_redraw, approval, ctx, reservation, attempt_invalidations);
-}
-
-fn prepareSurfaceFooterFrameInternal(
-    alloc: Allocator,
-    shell: *TranscriptRuntime,
-    metrics: *Metrics,
-    force_redraw: *bool,
-    approval: ?ApprovalProjection,
-    ctx: RenderContext,
-    reservation: SurfaceFooterReservation,
-    attempt_invalidations: FrameInvalidationSet,
-) !SurfaceFooterFrame {
-    _ = metrics;
-    var active_buf: [256]u8 = undefined;
-    const activity = FooterSurfaceActivity.resolve(&active_buf, shell, approval, ctx);
-    const activity_projection = activity.projection;
-    const active_label = activity.active_label;
-    const trace = bottomReservationTraceAnchorFromShell(shell);
-
-    var bottom_reservation = BottomReservationState{
-        .place_mid_line_active = reservation.place_mid_line_active,
-        .applied_bottom_reserved_rows = reservation.bottom_reserved_rows,
-    };
-    var frame_plan: footer_paint_plan.FooterFramePlan = undefined;
-
-    if (!reservation.precomputed) {
-        const input_visible_for_transient =
-            ctx.composer_visible and approval == null;
-        const composer_top_chrome_rows_for_transient = footer_paint_plan.composerTopChromeRows();
-        const banner_rows_for_transient = steeringBannerRowsForLayout(
-            ctx,
-            shell.layout.cols,
-            shell.layout.rows,
-            input_visible_for_transient,
-            composer_top_chrome_rows_for_transient,
-            0,
-        );
-        const banner_active_for_transient = approval != null or banner_rows_for_transient > 0;
-        const visible_banner_active_for_transient = banner_rows_for_transient > 0;
-        frame_plan = footer_paint_plan.planFooterPaint(shell, .{
-            .active_label = active_label,
-            .activity_projection = activity_projection,
-            .ctx = ctx,
-            .place_mid_line_active = bottom_reservation.place_mid_line_active,
-            .input_extra = 0,
-            .input_visible = input_visible_for_transient,
-            .composer_top_chrome_rows = composer_top_chrome_rows_for_transient,
-            .picker_rows = 0,
-            .footer_gap_active = banner_active_for_transient,
-            .banner_active = visible_banner_active_for_transient,
-            .banner_rows = banner_rows_for_transient,
-        });
-        bottom_reservation.applied_bottom_reserved_rows = 0;
-        applyPreparedTransientReservation(&bottom_reservation, frame_plan, active_label, trace);
-    }
-
-    var projection = try buildFooterSurfaceProjection(
-        alloc,
-        shell,
-        approval,
-        ctx,
-        activity,
-        .frame,
-    );
-    defer projection.deinit(alloc);
-    const footer_extra_update: surface_invalidation.FooterExtraUpdate = .{
-        .footer_extra = projection.footer_extra,
-        .footer_reserved_base_rows = footer_layout.surfaceBaseRows(projection.transcript_viewer_active, projection.input_visible, projection.composer_top_chrome_rows),
-        .input_extra = projection.input_extra,
-        .banner_active = projection.footer_gap_active,
-        .picker_rows = projection.picker_rows,
-        .show_picker = projection.show_picker,
-    };
-    const footer_extra_invalidation = try surface_invalidation.frameFooterExtraInvalidation(shell, footer_extra_update);
-    if (surface_invalidation.applyFrameFooterExtraUpdate(shell, force_redraw, footer_extra_update)) {
-        if (!reservation.precomputed) bottom_reservation.applied_bottom_reserved_rows = 0;
-    }
-
-    const frame_input = projection.framePlannerInput(
-        ctx,
-        null,
-        bottom_reservation.place_mid_line_active,
-        bottom_reservation.applied_bottom_reserved_rows,
-        reservation.transcript_state,
-    );
-    frame_plan = footer_paint_plan.planFooterPaint(shell, frame_input);
-    if (!reservation.precomputed) {
-        applyResolvedBottomReservation(shell, &frame_plan, &bottom_reservation, active_label, trace, force_redraw, frame_input);
-    }
-
-    if (footer_extra_invalidation) |range| {
-        footer_paint_plan.appendFooterFrameInvalidation(&frame_plan.paint.invalidation, range);
-    }
-    surface_invalidation.mergeAttemptInvalidations(attempt_invalidations, &frame_plan.paint);
-    var structural_plan = frame_plan.paint;
-    structural_plan.cursor_target = null;
-    try structural_plan.validate();
-
-    const footer_trace_frame = recordFooterFrameTrace(shell, ctx, .{
-        .rows = frame_plan.paint.footer,
-        .activity = frame_plan.paint.activity,
-        .footer_clean_allowed = frame_plan.paint.footer_clean_allowed,
-        .activity_projection = projection.activity_projection,
-        .force_redraw = force_redraw.*,
-    });
-
-    return assembleSurfaceFooterFrame(alloc, shell, .{
-        .paint = frame_plan.paint,
-        .planner_input = projection.framePlannerInput(
-            ctx,
-            approval,
-            bottom_reservation.place_mid_line_active,
-            bottom_reservation.applied_bottom_reserved_rows,
-            null,
-        ),
-        .activity_projection = projection.activity_projection,
-        .trace_paint_frame = footer_trace_frame,
-    });
 }
 
 fn footerGeometryForRows(rows: FooterRows, activity: ActivityPlacement) footer_viewport.Geometry {
@@ -1642,7 +1116,6 @@ fn footerGeometryForRows(rows: FooterRows, activity: ActivityPlacement) footer_v
         .top = rows.top,
         .top_divider = rows.top_divider,
         .input_base = rows.input_base,
-        .bottom_divider = rows.bottom_divider,
         .hint = rows.hint,
         .activity_row = activity.row(),
     };
@@ -1662,6 +1135,68 @@ fn surfaceTestContext(input: *InputRuntime) RenderContext {
         .model = "gpt-5.1",
         .input = input,
     };
+}
+
+fn prepareMeasuredTestFooterFrameFromMeasurement(
+    alloc: Allocator,
+    shell: *TranscriptRuntime,
+    force_redraw: *bool,
+    approval: ?ApprovalProjection,
+    ctx: RenderContext,
+    measurement: *const SurfaceFooterMeasurement,
+) !SurfaceFooterFrame {
+    const frame_activity: render_engine.frame_layout.ActivityState = switch (measurement.activity_projection) {
+        .none => .none,
+        .turn_thinking, .tool_slot => .{ .thinking = .{
+            .gap_above_activity = 0,
+            .footer_gap_after_activity = if (measurement.footer_gap_active) 0 else 1,
+        } },
+    };
+    const solved = render_engine.frame_layout.solve(.{
+        .terminal = shell.layout,
+        .owned_top = shell.owned_top_row,
+        .footer = measurement.frameLayoutMeasurement(),
+        .transcript = .{ .natural_visual_rows = 0 },
+        .activity = frame_activity,
+    });
+    const footer_rows = measurement.frameLayoutRows(shell.layout.rows, solved.footer_area.top);
+    const activity = render_engine.activity_placement.resolve(
+        measurement.activity_projection,
+        frame_activity,
+        solved,
+    );
+    const plan = solved.toPaintPlan(.{
+        .footer_rows = footer_rows,
+        .viewport = currentSurfaceFooterTranscriptState(shell).selection,
+        .activity = activity,
+        .cursor_target = .{
+            .row = @min(footer_rows.input_base, shell.layout.rows),
+            .col = 1,
+            .visible = measurement.input_visible,
+        },
+    });
+    return prepareMeasuredSurfaceFooterFrameForPlan(
+        alloc,
+        shell,
+        force_redraw,
+        approval,
+        ctx,
+        measurement,
+        plan,
+        FrameInvalidationSet.empty(),
+    );
+}
+
+fn prepareMeasuredTestFooterFrame(
+    alloc: Allocator,
+    shell: *TranscriptRuntime,
+    force_redraw: *bool,
+    approval: ?ApprovalProjection,
+    ctx: RenderContext,
+) !SurfaceFooterFrame {
+    var measurement = try measureSurfaceFooter(alloc, shell, approval, ctx);
+    defer measurement.deinit(alloc);
+    return prepareMeasuredTestFooterFrameFromMeasurement(alloc, shell, force_redraw, approval, ctx, &measurement);
 }
 
 test "a change of the footer's top surface is one renderer event with the screen size, and no change records none" {
@@ -1687,7 +1222,7 @@ test "a change of the footer's top surface is one renderer event with the screen
     var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
     const count = diagnostics.snapshotRenderEvents(&events);
     try std.testing.expectEqual(@as(usize, 2), count);
-    try std.testing.expectEqual(diagnostics.RenderEventKind.surface, events[0].kind);
+    try std.testing.expectEqual(.surface, events[0].kind);
     try std.testing.expectEqualStrings("surface=models was=composer cols=38 rows=13", events[0].detail());
     try std.testing.expectEqualStrings("surface=composer was=models cols=104 rows=28", events[1].detail());
 }
@@ -1768,7 +1303,6 @@ test "surface footer frame snapshots manual compaction blink with an inactive st
     defer input.deinit(alloc);
     var shell = surfaceTestShell(24, 80);
     defer shell.deinit(alloc);
-    var metrics = Metrics{};
     var force_redraw = false;
     var ctx = surfaceTestContext(&input);
     ctx.compaction = .{ .revision = 1, .operation = .{
@@ -1779,7 +1313,7 @@ test "surface footer frame snapshots manual compaction blink with an inactive st
         .started_at_ms = 1_000,
     } };
     ctx.now_ms = 1_500;
-    var frame = try prepareSurfaceFooterFrameWithReservation(alloc, &shell, &metrics, &force_redraw, null, ctx, .{}, FrameInvalidationSet.empty());
+    var frame = try prepareMeasuredTestFooterFrame(alloc, &shell, &force_redraw, null, ctx);
     defer frame.deinit(alloc);
     try std.testing.expectEqual(render_request.ActivityBlink.dark, frame.thinking_blink);
     try std.testing.expect(std.mem.find(u8, frame.activity_label.items, "Compacting 0% (0s)") != null);
@@ -1802,21 +1336,17 @@ test "surface footer frame snapshots the thinking blink from the frame clock" {
     for (cases) |case| {
         var shell = surfaceTestShell(24, 80);
         defer shell.deinit(alloc);
-        var metrics = Metrics{};
         var force_redraw = false;
         var ctx = surfaceTestContext(&input);
         ctx.stream = .{ .active = true, .turn_started_ms = 1_000 };
         ctx.now_ms = case.now_ms;
 
-        var frame = try prepareSurfaceFooterFrameWithReservation(
+        var frame = try prepareMeasuredTestFooterFrame(
             alloc,
             &shell,
-            &metrics,
             &force_redraw,
             approval.projection(),
             ctx,
-            .{},
-            FrameInvalidationSet.empty(),
         );
         defer frame.deinit(alloc);
 
@@ -1832,7 +1362,6 @@ test "a waiting prompt's first frame paints its bullet whatever animation phase 
     defer input.deinit(alloc);
     var shell = surfaceTestShell(24, 80);
     defer shell.deinit(alloc);
-    var metrics = Metrics{};
     var force_redraw = false;
     // A prompt sent while "Waiting on 1 subagent" was animating, at a phase
     // in the bullet's off half. Its clock starts at that Enter.
@@ -1843,7 +1372,7 @@ test "a waiting prompt's first frame paints its bullet whatever animation phase 
     ctx.shimmer_pos = 4;
     try std.testing.expect(!render_request.markerBlinkVisible(ctx.shimmer_pos));
 
-    var frame = try prepareSurfaceFooterFrameWithReservation(alloc, &shell, &metrics, &force_redraw, null, ctx, .{}, FrameInvalidationSet.empty());
+    var frame = try prepareMeasuredTestFooterFrame(alloc, &shell, &force_redraw, null, ctx);
     defer frame.deinit(alloc);
     try std.testing.expectEqualStrings("• Working (0s)", frame.label());
 
@@ -1859,7 +1388,7 @@ test "a waiting prompt's first frame paints its bullet whatever animation phase 
         .thinking_blink = frame.thinking_blink,
     });
     try std.testing.expect(painted.painted);
-    try std.testing.expectEqual(@as(u21, '•'), surface.cellAt(painted.row, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '•'), surface.cellAt(surface.plan.activity.row().?, 1).?.codepoint);
 }
 
 fn surfaceTestShell(rows: u16, cols: u16) TranscriptRuntime {
@@ -1870,8 +1399,6 @@ fn surfaceTestShell(rows: u16, cols: u16) TranscriptRuntime {
             .content_bottom = @max(rows -| 4, 1),
             .divider_top_row = @max(rows -| 3, 1),
             .input_row = @max(rows -| 2, 1),
-            .divider_bottom_row = @max(rows -| 1, 1),
-            .hint_row = rows,
         },
         .owned_top_row = 1,
         .viewport_top_row = 1,
@@ -1908,8 +1435,6 @@ test "surface footer measurement preserves the narrow tool activity projection" 
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .last_visible_transcript_tail_kind = .tool_status,
     };
@@ -1932,7 +1457,6 @@ test "surface footer measurement preserves the narrow tool activity projection" 
     var measurement = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
     defer measurement.deinit(alloc);
 
-    try std.testing.expect(measurement.active_label_present);
     switch (measurement.activity_projection) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
@@ -1965,7 +1489,6 @@ test "surface footer measurement preserves route recovery status tone" {
     var measurement = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
     defer measurement.deinit(alloc);
 
-    try std.testing.expect(measurement.active_label_present);
     switch (measurement.activity_projection) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.danger, thinking.tone);
@@ -1987,14 +1510,12 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .last_visible_transcript_tail_kind = .assistant_turn,
     };
     defer shell.deinit(alloc);
 
-    var metrics = Metrics{};
+    var metrics = types.Metrics{};
     try shell.writeTranscript(alloc, &metrics, "one\ntwo\nthree\nfour\n", true);
     const status_id = try shell.appendRawTranscriptEntryClassified(alloc, "running read-only tools\n", .tool_status);
     shell.last_viewport_selection = .{
@@ -2006,8 +1527,6 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
         .last_visible_row = 1,
         .tail_kind = .assistant_turn,
     };
-    try std.testing.expect(shell.rowForEntryId(status_id) == null);
-
     const approval = ApprovalPrompt{};
     const ctx: RenderContext = .{
         .stream = .{
@@ -2030,7 +1549,6 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
     var measurement = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
     defer measurement.deinit(alloc);
 
-    try std.testing.expect(measurement.active_label_present);
     switch (measurement.activity_projection) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
@@ -2056,8 +1574,6 @@ test "surface footer measurement reserves rows for vertical slash completions" {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .owned_top_row = 1,
         .viewport_top_row = 1,
@@ -2124,7 +1640,6 @@ test "surface footer omits the picker for zero slash results" {
     defer measurement.deinit(alloc);
 
     try std.testing.expect(!measurement.show_picker);
-    try std.testing.expectEqual(@as(usize, 0), measurement.slash_completion_count);
     try std.testing.expectEqual(@as(u16, 0), measurement.picker_rows);
     try std.testing.expectEqual(@as(u16, 0), measurement.footer_extra);
     try std.testing.expect(measurement.slash_menu_layout == null);
@@ -2262,17 +1777,13 @@ fn surfaceTestHintRow(alloc: Allocator, approval: ?ApprovalProjection, ctx: Rend
     const cols: u16 = 100;
     var shell = surfaceTestShell(24, cols);
     defer shell.deinit(alloc);
-    var metrics = Metrics{};
     var force_redraw = false;
-    var frame = try prepareSurfaceFooterFrameWithReservation(
+    var frame = try prepareMeasuredTestFooterFrame(
         alloc,
         &shell,
-        &metrics,
         &force_redraw,
         approval,
         ctx,
-        .{},
-        FrameInvalidationSet.empty(),
     );
     defer frame.deinit(alloc);
     for (frame.composed.rows.items) |row| {
@@ -2382,16 +1893,11 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
     }
 }
 
-/// How a test prepares the footer frame: in one step, or as the app does
-/// each frame, measured first and painted on the solved layout.
-const SurfaceTestFramePath = enum { reservation, measured };
-
-/// Writes every row of the footer that `approval` and `ctx` draw on `path`,
-/// as a terminal shows them, one line each, to `screen`, and its hint row to
+/// Writes every row of the footer that `approval` and `ctx` draw, as a
+/// terminal shows them, one line each, to `screen`, and its hint row to
 /// `hint`.
 fn surfaceTestFooterScreen(
     alloc: Allocator,
-    path: SurfaceTestFramePath,
     approval: ?ApprovalProjection,
     ctx: RenderContext,
     screen: *std.ArrayList(u8),
@@ -2402,48 +1908,7 @@ fn surfaceTestFooterScreen(
     var shell = surfaceTestShell(24, cols);
     defer shell.deinit(alloc);
     var force_redraw = false;
-    var frame = switch (path) {
-        .reservation => reservation: {
-            var metrics = Metrics{};
-            break :reservation try prepareSurfaceFooterFrameWithReservation(
-                alloc,
-                &shell,
-                &metrics,
-                &force_redraw,
-                approval,
-                ctx,
-                .{},
-                FrameInvalidationSet.empty(),
-            );
-        },
-        .measured => measured: {
-            var measurement = try measureSurfaceFooter(alloc, &shell, approval, ctx);
-            defer measurement.deinit(alloc);
-            const solved = render_engine.frame_layout.solve(.{
-                .terminal = shell.layout,
-                .owned_top = shell.owned_top_row,
-                .footer = measurement.frameLayoutMeasurement(),
-                .transcript = .{ .natural_visual_rows = 0 },
-            });
-            const footer_rows = measurement.frameLayoutRows(shell.layout.rows, solved.footer_area.top);
-            const plan = solved.toPaintPlan(.{
-                .footer_rows = footer_rows,
-                .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
-                .activity = .none,
-                .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
-            });
-            break :measured try prepareMeasuredSurfaceFooterFrameForPlan(
-                alloc,
-                &shell,
-                &force_redraw,
-                approval,
-                ctx,
-                &measurement,
-                plan,
-                FrameInvalidationSet.empty(),
-            );
-        },
-    };
+    var frame = try prepareMeasuredTestFooterFrame(alloc, &shell, &force_redraw, approval, ctx);
     defer frame.deinit(alloc);
     for (frame.composed.rows.items) |row| {
         var grid = try vt_emulator.Grid.init(alloc, cols, 1);
@@ -2568,20 +2033,18 @@ test "the key field, and its row while the key saves, shows in the composer colu
             .question => ctx.question = question.projection(),
         }
         const shown_approval = if (case.cover == .approval) approval.projection() else no_approval.projection();
-        for (std.enums.values(SurfaceTestFramePath)) |path| {
-            var screen: std.ArrayList(u8) = .empty;
-            defer screen.deinit(alloc);
-            var hint: std.ArrayList(u8) = .empty;
-            defer hint.deinit(alloc);
-            try surfaceTestFooterScreen(alloc, path, shown_approval, ctx, &screen, &hint);
-            for (case.shows) |text| {
-                // The hint row names the field's keys exactly when the
-                // column draws the field.
-                const where = if (std.mem.eql(u8, text, key_hint)) hint.items else screen.items;
-                try std.testing.expect(std.mem.find(u8, where, text) != null);
-            }
-            for (case.hides) |text| try std.testing.expect(std.mem.find(u8, screen.items, text) == null);
+        var screen: std.ArrayList(u8) = .empty;
+        defer screen.deinit(alloc);
+        var hint: std.ArrayList(u8) = .empty;
+        defer hint.deinit(alloc);
+        try surfaceTestFooterScreen(alloc, shown_approval, ctx, &screen, &hint);
+        for (case.shows) |text| {
+            // The hint row names the field's keys exactly when the
+            // column draws the field.
+            const where = if (std.mem.eql(u8, text, key_hint)) hint.items else screen.items;
+            try std.testing.expect(std.mem.find(u8, where, text) != null);
         }
+        for (case.hides) |text| try std.testing.expect(std.mem.find(u8, screen.items, text) == null);
     }
 }
 
@@ -2713,17 +2176,13 @@ test "surface footer places the cursor after the Vercel team query" {
         .team_query = "play",
     };
 
-    var metrics = Metrics{};
     var force_redraw = false;
-    var frame = try prepareSurfaceFooterFrameWithReservation(
+    var frame = try prepareMeasuredTestFooterFrame(
         alloc,
         &shell,
-        &metrics,
         &force_redraw,
         approval.projection(),
         ctx,
-        .{},
-        FrameInvalidationSet.empty(),
     );
     defer frame.deinit(alloc);
 
@@ -2741,17 +2200,13 @@ fn expectHiddenCursorOnLastFooterRow(
 ) !void {
     var shell = surfaceTestShell(rows, cols);
     defer shell.deinit(alloc);
-    var metrics = Metrics{};
     var force_redraw = false;
-    var frame = try prepareSurfaceFooterFrameWithReservation(
+    var frame = try prepareMeasuredTestFooterFrame(
         alloc,
         &shell,
-        &metrics,
         &force_redraw,
         approval,
         ctx,
-        .{},
-        FrameInvalidationSet.empty(),
     );
     defer frame.deinit(alloc);
 
@@ -2772,7 +2227,7 @@ fn expectHiddenCursorOnLastFooterRow(
     defer shadow.deinit();
     var surface = try render_engine.frame_surface.FrameSurface.initFromShadow(alloc, frame.paint, shadow);
     defer surface.deinit();
-    _ = try footer_viewport.paintFooterIntoSurface(&surface, &frame.composed);
+    try footer_viewport.paintFooterIntoSurface(&surface, &frame.composed);
     try surface.validate();
 }
 
@@ -2867,8 +2322,6 @@ test "surface footer keeps the Vercel team query and cursor in bounds at 1 to 4 
         shell.layout.content_bottom = 1;
         shell.layout.divider_top_row = 1;
         shell.layout.input_row = @min(rows, 2);
-        shell.layout.divider_bottom_row = @min(rows, 3);
-        shell.layout.hint_row = rows;
         shell.cursor_row = 1;
         var ctx = surfaceTestContext(&input);
         ctx.auth_picker = auth_runtime.PickerView{
@@ -2881,25 +2334,13 @@ test "surface footer keeps the Vercel team query and cursor in bounds at 1 to 4 
             .fx_login_session_available = true,
             .team_query = "play",
         };
-        var metrics = Metrics{};
         var force_redraw = false;
-        const reservation = try resolveSurfaceFooterReservation(
+        var frame = try prepareMeasuredTestFooterFrame(
             alloc,
             &shell,
             &force_redraw,
             approval.projection(),
             ctx,
-            currentSurfaceFooterTranscriptState(&shell),
-        );
-        var frame = try prepareSurfaceFooterFrameWithReservation(
-            alloc,
-            &shell,
-            &metrics,
-            &force_redraw,
-            approval.projection(),
-            ctx,
-            reservation,
-            FrameInvalidationSet.empty(),
         );
         defer frame.deinit(alloc);
         try std.testing.expect(frame.composed.cursor.row >= 1 and frame.composed.cursor.row <= rows);
@@ -2937,25 +2378,13 @@ test "surface footer renders menus and viewers at 1 to 4 rows with cursor in bou
                 .wait_card => ctx.wait_card = &card,
                 .full_transcript => ctx.transcript_depth = .full,
             }
-            var metrics = Metrics{};
             var force_redraw = false;
-            const reservation = try resolveSurfaceFooterReservation(
+            var frame = try prepareMeasuredTestFooterFrame(
                 alloc,
                 &shell,
                 &force_redraw,
                 null,
                 ctx,
-                currentSurfaceFooterTranscriptState(&shell),
-            );
-            var frame = try prepareSurfaceFooterFrameWithReservation(
-                alloc,
-                &shell,
-                &metrics,
-                &force_redraw,
-                null,
-                ctx,
-                reservation,
-                FrameInvalidationSet.empty(),
             );
             defer frame.deinit(alloc);
             try std.testing.expect(frame.composed.cursor.row >= 1 and frame.composed.cursor.row <= rows);
@@ -2989,25 +2418,14 @@ test "surface footer keeps the Vercel team query and cursor visible at minimum h
     defer measurement.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 1), measurement.picker_rows);
 
-    var metrics = Metrics{};
     var force_redraw = false;
-    const reservation = try resolveSurfaceFooterReservation(
+    var frame = try prepareMeasuredTestFooterFrameFromMeasurement(
         alloc,
         &shell,
         &force_redraw,
         approval.projection(),
         ctx,
-        currentSurfaceFooterTranscriptState(&shell),
-    );
-    var frame = try prepareSurfaceFooterFrameWithReservation(
-        alloc,
-        &shell,
-        &metrics,
-        &force_redraw,
-        approval.projection(),
-        ctx,
-        reservation,
-        FrameInvalidationSet.empty(),
+        &measurement,
     );
     defer frame.deinit(alloc);
 
@@ -3049,25 +2467,14 @@ test "surface footer keeps the selected auth source visible at minimum height" {
     defer measurement.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 1), measurement.picker_rows);
 
-    var metrics = Metrics{};
     var force_redraw = false;
-    const reservation = try resolveSurfaceFooterReservation(
+    var frame = try prepareMeasuredTestFooterFrameFromMeasurement(
         alloc,
         &shell,
         &force_redraw,
         approval.projection(),
         ctx,
-        currentSurfaceFooterTranscriptState(&shell),
-    );
-    var frame = try prepareSurfaceFooterFrameWithReservation(
-        alloc,
-        &shell,
-        &metrics,
-        &force_redraw,
-        approval.projection(),
-        ctx,
-        reservation,
-        FrameInvalidationSet.empty(),
+        &measurement,
     );
     defer frame.deinit(alloc);
 
@@ -3096,69 +2503,10 @@ test "surface footer measurement caps active picker reservation in tiny terminal
     try std.testing.expectEqual(PickerKind.slash, measurement.picker_kind);
     try std.testing.expect(measurement.picker_rows < input_presentation.max_model_picker_rows);
     try std.testing.expectEqual(@as(u16, 1), measurement.picker_rows);
-    try std.testing.expect(!measurement.slash_menu_layout.?.show_header);
     try std.testing.expect(measurement.frameLayoutMeasurement().natural_rows <= shell.layout.rows);
 
     const rows = measurement.frameLayoutRows(shell.layout.rows, 1);
     try std.testing.expect(rows.hint <= shell.layout.rows);
-}
-
-test "footer reservation traces stale off-screen external clear" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
-    defer alloc.free(trace_path);
-
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "frame_plan");
-
-    var input = InputRuntime{};
-    defer input.deinit(alloc);
-    const approval = ApprovalPrompt{};
-    var shell = TranscriptRuntime{
-        .layout = .{
-            .rows = 6,
-            .cols = 8,
-            .content_bottom = 2,
-            .divider_top_row = 3,
-            .input_row = 4,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
-        },
-        .owned_top_row = 1,
-        .viewport_top_row = 1,
-        .cursor_row = 1,
-        .cursor_col = 1,
-        .extra_input_rows = 1,
-    };
-    defer shell.deinit(alloc);
-    shell.footer_viewport.has_frame = true;
-    shell.footer_viewport.geometry.top = 9;
-
-    var force_redraw = false;
-    _ = try resolveSurfaceFooterReservation(
-        alloc,
-        &shell,
-        &force_redraw,
-        approval.projection(),
-        surfaceTestContext(&input),
-        currentSurfaceFooterTranscriptState(&shell),
-    );
-
-    try std.testing.expectEqual(@as(u16, 0), shell.extra_input_rows);
-    try std.testing.expect(shell.footer_viewport.externally_invalidated);
-    try std.testing.expect(shell.render_requests.pendingInvalidations().isEmpty());
-    try std.testing.expect(force_redraw);
-
-    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
-    defer file.close(std.testing.io);
-    const trace = try io_mod.readFileToEnd(alloc, &file, 4096);
-    defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "footer_extra_invalidation_skip reason=external_clear top=9 rows=6 skip=off_screen_stale_footer") != null);
 }
 
 test "measured footer preparation skips stale off-screen invalidation and stays dirty" {
@@ -3176,8 +2524,6 @@ test "measured footer preparation skips stale off-screen invalidation and stays 
             .content_bottom = 2,
             .divider_top_row = 3,
             .input_row = 4,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
         },
         .owned_top_row = 1,
         .viewport_top_row = 1,
@@ -3244,8 +2590,6 @@ test "measured footer preparation propagates invalid zero geometry" {
             .content_bottom = 2,
             .divider_top_row = 3,
             .input_row = 4,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
         },
         .owned_top_row = 1,
         .viewport_top_row = 1,
@@ -3298,165 +2642,6 @@ test "measured footer preparation propagates invalid zero geometry" {
     try std.testing.expect(!force_redraw);
 }
 
-test "surface footer reservation rejects zero invalidation geometry before mutation" {
-    const alloc = std.testing.allocator;
-    var input = InputRuntime{};
-    defer input.deinit(alloc);
-
-    const approval = ApprovalPrompt{};
-    var shell = TranscriptRuntime{
-        .layout = .{
-            .rows = 6,
-            .cols = 8,
-            .content_bottom = 2,
-            .divider_top_row = 3,
-            .input_row = 4,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
-        },
-        .owned_top_row = 1,
-        .viewport_top_row = 1,
-        .cursor_row = 1,
-        .cursor_col = 1,
-        .extra_input_rows = 1,
-    };
-    defer shell.deinit(alloc);
-    shell.footer_viewport.has_frame = true;
-    shell.footer_viewport.geometry.top = 0;
-
-    var force_redraw = false;
-    const ctx = surfaceTestContext(&input);
-    try std.testing.expectError(
-        error.InvalidFooterInvalidationGeometry,
-        resolveSurfaceFooterReservation(
-            alloc,
-            &shell,
-            &force_redraw,
-            approval.projection(),
-            ctx,
-            currentSurfaceFooterTranscriptState(&shell),
-        ),
-    );
-
-    try std.testing.expectEqual(@as(u16, 1), shell.extra_input_rows);
-    try std.testing.expectEqual(@as(u16, 3), shell.footer_reserved_base_rows);
-    try std.testing.expect(!shell.footer_viewport.externally_invalidated);
-    try std.testing.expect(shell.render_requests.pendingInvalidations().isEmpty());
-    try std.testing.expect(!force_redraw);
-}
-
-test "surface footer preparation rejects zero invalidation geometry before mutation" {
-    const alloc = std.testing.allocator;
-    var input = InputRuntime{};
-    defer input.deinit(alloc);
-
-    const approval = ApprovalPrompt{};
-    var shell = TranscriptRuntime{
-        .layout = .{
-            .rows = 6,
-            .cols = 8,
-            .content_bottom = 2,
-            .divider_top_row = 3,
-            .input_row = 4,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
-        },
-        .owned_top_row = 1,
-        .viewport_top_row = 1,
-        .cursor_row = 1,
-        .cursor_col = 1,
-        .extra_input_rows = 1,
-    };
-    defer shell.deinit(alloc);
-    shell.footer_viewport.has_frame = true;
-    shell.footer_viewport.geometry.top = 0;
-
-    var metrics = Metrics{};
-    var force_redraw = false;
-    const ctx = surfaceTestContext(&input);
-    const result = prepareSurfaceFooterFrameWithReservation(
-        alloc,
-        &shell,
-        &metrics,
-        &force_redraw,
-        approval.projection(),
-        ctx,
-        .{ .precomputed = true },
-        FrameInvalidationSet.empty(),
-    );
-    if (result) |frame_value| {
-        var frame = frame_value;
-        defer frame.deinit(alloc);
-        return error.TestExpectedError;
-    } else |err| {
-        try std.testing.expectEqual(error.InvalidFooterInvalidationGeometry, err);
-    }
-
-    try std.testing.expectEqual(@as(u16, 1), shell.extra_input_rows);
-    try std.testing.expectEqual(@as(u16, 3), shell.footer_reserved_base_rows);
-    try std.testing.expect(!shell.footer_viewport.externally_invalidated);
-    try std.testing.expect(shell.render_requests.pendingInvalidations().isEmpty());
-    try std.testing.expect(!force_redraw);
-}
-
-test "surface footer preparation retains stale and current footer invalidations" {
-    const alloc = std.testing.allocator;
-    var input = InputRuntime{};
-    defer input.deinit(alloc);
-
-    const approval = ApprovalPrompt{};
-    var shell = TranscriptRuntime{
-        .layout = .{
-            .rows = 24,
-            .cols = 80,
-            .content_bottom = 20,
-            .divider_top_row = 21,
-            .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
-        },
-        .owned_top_row = 1,
-        .viewport_top_row = 1,
-        .cursor_row = 1,
-        .cursor_col = 1,
-        .extra_input_rows = 1,
-    };
-    defer shell.deinit(alloc);
-    shell.footer_viewport.has_frame = true;
-    shell.footer_viewport.geometry.top = 3;
-
-    var metrics = Metrics{};
-    var force_redraw = false;
-    var frame = try prepareSurfaceFooterFrameWithReservation(
-        alloc,
-        &shell,
-        &metrics,
-        &force_redraw,
-        approval.projection(),
-        surfaceTestContext(&input),
-        .{ .precomputed = true },
-        FrameInvalidationSet.empty(),
-    );
-    defer frame.deinit(alloc);
-
-    try frame.paint.validate();
-    try std.testing.expect(surfaceHasInvalidation(
-        frame.paint.invalidation,
-        .external_clear,
-        1,
-        3,
-    ));
-    try std.testing.expect(surfaceHasInvalidation(
-        frame.paint.invalidation,
-        .external_clear,
-        3,
-        24,
-    ));
-    try std.testing.expectEqual(@as(u16, 0), shell.extra_input_rows);
-    try std.testing.expect(shell.footer_viewport.externally_invalidated);
-    try std.testing.expect(force_redraw);
-}
-
 fn surfaceHasInvalidation(
     set: paint_plan.FrameInvalidationSet,
     reason: paint_plan.FrameInvalidationReason,
@@ -3483,7 +2668,6 @@ test "surface footer measurement exposes neutral frame layout measurement" {
     try std.testing.expectEqual(@as(u16, 11), neutral.natural_rows);
     try std.testing.expectEqual(@as(u16, 1), neutral.min_rows);
     try std.testing.expectEqual(@as(u16, 11), neutral.max_rows);
-    try std.testing.expectEqual(@as(u16, 3), neutral.input_rows);
     try std.testing.expectEqual(@as(u16, 3), neutral.picker_rows);
     try std.testing.expectEqual(@as(u16, 1), neutral.banner_rows);
     try std.testing.expectEqual(@as(u16, 0), neutral.top_gap_rows);
@@ -3548,7 +2732,6 @@ test "approval surface footer measurement accounts for both divider rails" {
     try std.testing.expectEqual(interaction_state.approval_panel_rows_spacious + 3, neutral.natural_rows);
     try std.testing.expectEqual(@as(u16, 1), neutral.min_rows);
     try std.testing.expectEqual(interaction_state.approval_panel_rows_spacious + 3, neutral.max_rows);
-    try std.testing.expectEqual(@as(u16, 0), neutral.input_rows);
     try std.testing.expectEqual(interaction_state.approval_panel_rows_spacious, neutral.picker_rows);
 }
 
@@ -3559,8 +2742,6 @@ test "command approval fit includes the steering banner" {
         .content_bottom = 7,
         .divider_top_row = 8,
         .input_row = 9,
-        .divider_bottom_row = 10,
-        .hint_row = 11,
     };
     const label = "shell.run 12345678901234567";
 
@@ -3598,8 +2779,6 @@ test "zero-width command approval footer sizing reserves no inline rows" {
             .content_bottom = 26,
             .divider_top_row = 27,
             .input_row = 28,
-            .divider_bottom_row = 29,
-            .hint_row = 30,
         },
         .owned_top_row = 1,
         .viewport_top_row = 1,
@@ -3646,8 +2825,6 @@ test "command approval footer sizing paths use the complete command" {
             .content_bottom = 26,
             .divider_top_row = 27,
             .input_row = 28,
-            .divider_bottom_row = 29,
-            .hint_row = 30,
         },
         .owned_top_row = 1,
         .viewport_top_row = 1,
@@ -3657,9 +2834,10 @@ test "command approval footer sizing paths use the complete command" {
     defer shell.deinit(alloc);
 
     const request = prompt.request.?.view();
-    const label_only_rows = try approval_ui.inlineApprovalPanelRows(
+    const label_only_rows = try approval_ui.inlineApprovalPanelRowsForCommand(
         alloc,
         request.label,
+        null,
         shell.layout.cols,
         shell.layout.rows,
     );
@@ -3693,42 +2871,25 @@ test "command approval footer sizing paths use the complete command" {
     try std.testing.expectEqual(expected_rows + 3, measured.frameLayoutMeasurement().natural_rows);
     try std.testing.expectEqual(expected_rows, measured.picker_rows);
 
-    var force_redraw = false;
-    _ = try resolveSurfaceFooterReservation(
-        alloc,
-        &shell,
-        &force_redraw,
-        prompt.projection(),
-        ctx,
-        currentSurfaceFooterTranscriptState(&shell),
-    );
-    try std.testing.expectEqual(expected_rows, shell.extra_input_rows);
-    try std.testing.expectEqual(@as(u16, 3), shell.footer_reserved_base_rows);
-
     shell.extra_input_rows = 0;
     shell.footer_viewport.has_frame = true;
     shell.footer_viewport.geometry = .{
         .top = 27,
         .top_divider = 27,
         .input_base = 28,
-        .bottom_divider = 29,
         .hint = 30,
     };
-    var metrics = Metrics{};
-    var frame = try prepareSurfaceFooterFrameWithReservation(
+    var force_redraw = false;
+    var frame = try prepareMeasuredTestFooterFrameFromMeasurement(
         alloc,
         &shell,
-        &metrics,
         &force_redraw,
         prompt.projection(),
         ctx,
-        .{ .precomputed = true },
-        FrameInvalidationSet.empty(),
+        &measured,
     );
     defer frame.deinit(alloc);
 
-    try std.testing.expectEqual(expected_rows, shell.extra_input_rows);
-    try std.testing.expectEqual(@as(u16, 3), shell.footer_reserved_base_rows);
     var saw_end = false;
     for (frame.composed.rows.items) |row| {
         saw_end = saw_end or std.mem.find(u8, row.text.items, "SURFACE_COMMAND_END") != null;
@@ -3738,7 +2899,7 @@ test "command approval footer sizing paths use the complete command" {
 
 test "surface footer measurement rows do not reserve activity space" {
     const measurement = SurfaceFooterMeasurement{
-        .active_label_present = true,
+        .activity_projection = .{ .turn_thinking = .{ .label = "thinking" } },
         .input_extra = 1,
         .footer_extra = 1,
     };
@@ -3759,8 +2920,6 @@ test "current footer transcript state clamps stale viewport selection after shri
             .content_bottom = 4,
             .divider_top_row = 5,
             .input_row = 6,
-            .divider_bottom_row = 7,
-            .hint_row = 8,
         },
         .viewport_top_row = 1,
         .owned_top_row = 1,
@@ -3883,33 +3042,6 @@ test "commitSurfaceFooterFrame commits measured reserved base rows" {
     try std.testing.expect(shell.footer_viewport.has_frame);
 }
 
-test "commitSurfaceFooterFrame preserves hidden composed cursor" {
-    const alloc = std.testing.allocator;
-    var title = std.ArrayList(u8).empty;
-    try title.appendSlice(alloc, "  Bash command");
-
-    var frame = SurfaceFooterFrame{
-        .paint = surfaceTestRetargetPaintPlan(20),
-        .composed = .{},
-    };
-    defer frame.deinit(alloc);
-    try frame.composed.pushComposedRow(alloc, 20, &title);
-    frame.composed.cursor = .{ .row = 20, .col = 1 };
-    frame.composed.cursor_visible = false;
-
-    var shell = TranscriptRuntime{
-        .layout = frame.paint.layout,
-        .owned_top_row = 1,
-        .extra_input_rows = 7,
-    };
-    defer shell.deinit(alloc);
-
-    commitSurfaceFooterFrame(alloc, &shell, &frame, null);
-
-    try std.testing.expect(shell.footer_viewport.has_frame);
-    try std.testing.expect(!shell.footer_viewport.cursor_visible);
-}
-
 test "transcript viewer reserves a blank row above its navigation footer" {
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
@@ -3923,8 +3055,6 @@ test "transcript viewer reserves a blank row above its navigation footer" {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .owned_top_row = 1,
         .viewport_top_row = 1,
@@ -3965,8 +3095,6 @@ fn surfaceTestRetargetPaintPlan(top: u16) PaintPlan {
             .content_bottom = top - 1,
             .divider_top_row = rows.top_divider,
             .input_row = rows.input_base,
-            .divider_bottom_row = rows.bottom_divider,
-            .hint_row = rows.hint,
         },
         .viewport = .{
             .top_row = 1,
@@ -3985,8 +3113,6 @@ fn surfaceTestRetargetPaintPlan(top: u16) PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = top + 1, .col = 4, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -4018,62 +3144,6 @@ fn surfaceTestApprovalFileRequest(
     };
 }
 
-test "file approval reservation-only sizing matches measured subagent view" {
-    const alloc = std.testing.allocator;
-    var input = InputRuntime{};
-    defer input.deinit(alloc);
-    var prompt = ApprovalPrompt{};
-    defer prompt.deinit(alloc);
-    try std.testing.expect(try prompt.syncRequest(alloc, .{
-        .label = "ignored",
-        .file = surfaceTestApprovalFileRequest(surfaceTestApprovalProfilePreview()),
-    }));
-
-    var shell = TranscriptRuntime{
-        .layout = .{
-            .rows = 24,
-            .cols = 96,
-            .content_bottom = 20,
-            .divider_top_row = 21,
-            .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
-        },
-        .owned_top_row = 1,
-        .viewport_top_row = 1,
-        .cursor_row = 10,
-        .cursor_col = 1,
-    };
-    defer shell.deinit(alloc);
-
-    const ctx = surfaceTestContext(&input);
-
-    var measured = try measureSurfaceFooter(
-        alloc,
-        &shell,
-        prompt.projection(),
-        ctx,
-    );
-    defer measured.deinit(alloc);
-    var force_redraw = false;
-    _ = try resolveSurfaceFooterReservation(
-        alloc,
-        &shell,
-        &force_redraw,
-        prompt.projection(),
-        ctx,
-        currentSurfaceFooterTranscriptState(&shell),
-    );
-    try std.testing.expectEqual(
-        measured.footer_extra,
-        shell.extra_input_rows,
-    );
-    try std.testing.expectEqual(
-        approval_ui.fileApprovalPickerRows(prompt.request.?.file.?),
-        measured.picker_rows,
-    );
-}
-
 test "file approval preparation over active subagent view keeps a valid footer invalidation" {
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
@@ -4092,8 +3162,6 @@ test "file approval preparation over active subagent view keeps a valid footer i
             .content_bottom = 36,
             .divider_top_row = 37,
             .input_row = 38,
-            .divider_bottom_row = 39,
-            .hint_row = 40,
         },
         .owned_top_row = 1,
         .viewport_top_row = 1,
@@ -4106,23 +3174,22 @@ test "file approval preparation over active subagent view keeps a valid footer i
         .top = 37,
         .top_divider = 37,
         .input_base = 38,
-        .bottom_divider = 39,
         .hint = 40,
     };
 
     const ctx = surfaceTestContext(&input);
 
-    var metrics = Metrics{};
+    var measured = try measureSurfaceFooter(alloc, &shell, prompt.projection(), ctx);
+    defer measured.deinit(alloc);
+
     var force_redraw = false;
-    var frame = try prepareSurfaceFooterFrameWithReservation(
+    var frame = try prepareMeasuredTestFooterFrameFromMeasurement(
         alloc,
         &shell,
-        &metrics,
         &force_redraw,
         prompt.projection(),
         ctx,
-        .{ .precomputed = true },
-        FrameInvalidationSet.empty(),
+        &measured,
     );
     defer frame.deinit(alloc);
 
@@ -4135,7 +3202,7 @@ test "file approval preparation over active subagent view keeps a valid footer i
     ));
     try std.testing.expectEqual(
         approval_ui.fileApprovalPickerRows(prompt.request.?.file.?),
-        shell.extra_input_rows,
+        measured.picker_rows,
     );
 }
 

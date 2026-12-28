@@ -115,7 +115,7 @@ pub fn openAITextMetadataForSend(model: []const u8, options: model_capabilities.
     return if (keep) .keep else .strip;
 }
 
-pub const ProviderCompaction = model_capabilities.ProviderCompaction;
+const ProviderCompaction = model_capabilities.ProviderCompaction;
 
 /// The provider whose own on-demand compaction writes `model`'s compaction
 /// block. Its block keeps the reasoning of the turns sent after it, which
@@ -1096,8 +1096,8 @@ test "imageLimits resolves all seven provider and model matrix rows" {
         try std.testing.expectEqual(c.expected, c.fn_ptr(c.model));
     }
     // DeepSeek cliff triggers at >=15 (max_full_res_images = 14) and abs cap is 8192.
-    try std.testing.expectEqual(@as(?u32, null), deepseek_vision_image_limits.cliffDimension(14));
-    try std.testing.expectEqual(@as(?u32, 4096), deepseek_vision_image_limits.cliffDimension(15));
+    try std.testing.expectEqual(@as(usize, 14), deepseek_vision_image_limits.cliff.?.max_full_res_images);
+    try std.testing.expectEqual(@as(u32, 4096), deepseek_vision_image_limits.cliff.?.max_dimension_px);
     try std.testing.expectEqual(@as(u32, 8192), deepseek_vision_image_limits.max_dimension_px);
     // contextWindowSize remains unchanged.
     try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize("anthropic/claude-sonnet-4.6"));

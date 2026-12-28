@@ -2,15 +2,12 @@ const std = @import("std");
 const types = @import("../../core/shared/types.zig");
 const activity_overlay = @import("activity_overlay.zig");
 const footer_layout = @import("footer_layout.zig");
+const frame_scroll_plan = @import("frame_scroll_plan.zig");
 const paint_plan = @import("paint_plan.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
 const viewport_selection = @import("viewport_selection.zig");
 
 const Layout = types.Layout;
-
-const FramePlacementPolicy = enum {
-    compact_until_full,
-};
 
 pub const FrameRect = struct {
     top: u16 = 0,
@@ -44,7 +41,6 @@ pub const FooterMeasurement = struct {
     min_rows: u16,
     max_rows: u16,
     top_gap_rows: u16 = 0,
-    input_rows: u16 = 1,
     picker_rows: u16 = 0,
     banner_rows: u16 = 0,
 };
@@ -53,13 +49,7 @@ pub const TranscriptFlowPreview = struct {
     natural_visual_rows: u16,
     trailing_boundary_blank_rows: u16 = 0,
     footer_boundary_gap_rows: u16 = 0,
-    cursor_row: u16 = 1,
-    cursor_col: u16 = 1,
-    replaceable_row: u16 = 1,
     tail_kind: ?transcript_blocks.TranscriptBlockKind = null,
-    replaceable_active: bool = false,
-    split_prefix_lines: usize = 0,
-    split_suffix_start_line: usize = 0,
     /// Set by `frame_fixed_point.solve` when it shortens the body to the
     /// prepared projection and rows of the source lie above that projection,
     /// in scrollback.
@@ -69,7 +59,6 @@ pub const TranscriptFlowPreview = struct {
 pub const ActivityState = union(enum) {
     none,
     thinking: Thinking,
-    overlay_entry: u16,
 
     pub fn thinkingAfterUserTurn() ActivityState {
         return .{ .thinking = .{
@@ -78,7 +67,7 @@ pub const ActivityState = union(enum) {
         } };
     }
 
-    pub const Thinking = struct {
+    const Thinking = struct {
         gap_above_activity: u16,
         activity_rows: u16 = 1,
         footer_gap_after_activity: u16 = 0,
@@ -88,7 +77,6 @@ pub const ActivityState = union(enum) {
 
 pub const BodyMode = enum {
     transcript,
-    subagent_panel,
 };
 
 pub const CommittedLayoutSnapshot = struct {
@@ -156,7 +144,6 @@ pub const CommittedLayoutSnapshot = struct {
             .blank_area = rectFromBand(plan.blank_band),
             .footer_gap_area = rectFromBand(plan.footer_gap_band),
             .solved_frame_height = owned_band.height(),
-            .placement_policy = .compact_until_full,
         };
         layout.layout_id = layoutId(layout);
         return fromLayout(layout);
@@ -181,7 +168,6 @@ pub const SolveInput = struct {
     prompt_turn: PromptTurnReservation = .{},
     body_mode: BodyMode = .transcript,
     prior: CommittedLayoutSnapshot = .{},
-    placement_policy: FramePlacementPolicy = .compact_until_full,
 };
 
 const PreservedRowReleasePlan = struct {
@@ -203,7 +189,6 @@ pub const FrameLayout = struct {
     blank_area: FrameRect,
     footer_gap_area: FrameRect,
     solved_frame_height: u16,
-    placement_policy: FramePlacementPolicy,
 
     pub fn toPaintPlan(self: FrameLayout, options: PaintPlanOptions) paint_plan.PaintPlan {
         const footer_rows = shiftFooterRows(options.footer_rows, self.footer_area.top);
@@ -218,8 +203,6 @@ pub const FrameLayout = struct {
             .content_bottom = if (self.body_area.isEmpty()) self.owned_top else self.body_area.bottom,
             .divider_top_row = footer_rows.top_divider,
             .input_row = footer_rows.input_base,
-            .divider_bottom_row = footer_rows.bottom_divider,
-            .hint_row = footer_rows.hint,
         };
 
         return .{
@@ -237,8 +220,6 @@ pub const FrameLayout = struct {
             .footer_clean_allowed = options.invalidation.isEmpty(),
             .synchronized_update = options.synchronized_update,
             .cursor_target = options.cursor_target,
-            .bottom_reserved_rows = 0,
-            .preserve_scrollback = options.preserve_scrollback,
             .reset_terminal = options.reset_terminal,
         };
     }
@@ -251,7 +232,6 @@ const PaintPlanOptions = struct {
     invalidation: paint_plan.FrameInvalidationSet = paint_plan.FrameInvalidationSet.empty(),
     synchronized_update: bool = true,
     cursor_target: ?paint_plan.FrameCursorTarget = null,
-    preserve_scrollback: bool = true,
     reset_terminal: bool = false,
 };
 
@@ -275,7 +255,7 @@ pub fn replyAreaCapacity(
 
 pub fn solve(input: SolveInput) FrameLayout {
     const terminal_rows = input.terminal.rows;
-    const owned_top = clampOwnedTop(input.owned_top, terminal_rows);
+    const owned_top = frame_scroll_plan.normalizeOwnedTop(input.owned_top, terminal_rows);
     const available_rows = rowsAvailableBelow(terminal_rows, owned_top);
     const footer_height = solveFooterHeight(input.footer, available_rows);
     const reservation = solveActivityReservation(input, footer_height, available_rows);
@@ -283,7 +263,7 @@ pub fn solve(input: SolveInput) FrameLayout {
     const reserved_activity_rows = reservation.boundary_gap +| reservation.activity_rows +| reservation.footer_gap;
     const body_capacity = available_rows -| footer_height -| reserved_activity_rows;
     const natural_body_rows = switch (input.body_mode) {
-        .transcript, .subagent_panel => input.transcript.natural_visual_rows,
+        .transcript => input.transcript.natural_visual_rows,
     };
     const transcript_height = @min(natural_body_rows, body_capacity);
     const natural_content_rows = transcript_height +| reserved_activity_rows +| footer_height;
@@ -336,7 +316,6 @@ pub fn solve(input: SolveInput) FrameLayout {
         .blank_area = blank_area,
         .footer_gap_area = footer_gap_area,
         .solved_frame_height = solved_frame_height,
-        .placement_policy = input.placement_policy,
     };
     result.layout_id = layoutId(result);
     return result;
@@ -431,7 +410,7 @@ fn solveActivityReservation(input: SolveInput, footer_height: u16, available_row
                 .footer_gap = thinking.footer_gap_after_activity,
             };
         },
-        .overlay_entry, .none => {},
+        .none => {},
     }
     const transcript_gap = @max(
         input.transcript.trailing_boundary_blank_rows,
@@ -442,12 +421,6 @@ fn solveActivityReservation(input: SolveInput, footer_height: u16, available_row
         return .{ .boundary_gap = idle_gap };
     }
     return .{};
-}
-
-fn clampOwnedTop(owned_top: u16, terminal_rows: u16) u16 {
-    if (terminal_rows == 0) return 0;
-    if (owned_top == 0) return 1;
-    return @min(owned_top, terminal_rows);
 }
 
 fn rowsAvailableBelow(terminal_rows: u16, owned_top: u16) u16 {
@@ -519,7 +492,6 @@ fn layoutId(layout: FrameLayout) u64 {
     hashRect(&hasher, layout.blank_area);
     hashRect(&hasher, layout.footer_gap_area);
     hashU16(&hasher, layout.solved_frame_height);
-    hashU16(&hasher, @backingInt(layout.placement_policy));
     const value = hasher.final();
     return if (value == 0) 1 else value;
 }
@@ -559,7 +531,7 @@ fn shiftActivity(
     row: ?u16,
     row_count: u16,
     tool_row: ?u16,
-    transcript_area: FrameRect,
+    _: FrameRect,
 ) activity_overlay.ActivityPlacement {
     return switch (activity) {
         .transient_row => |transient| if (row) |solved_row|
@@ -572,12 +544,6 @@ fn shiftActivity(
             } }
         else
             .none,
-        .overlay_entry => |overlay_row| blk: {
-            break :blk if (transcript_area.containsRow(overlay_row))
-                .{ .overlay_entry = overlay_row }
-            else
-                .none;
-        },
         .none => .none,
     };
 }
@@ -589,8 +555,6 @@ fn testLayout(rows: u16, cols: u16) Layout {
         .content_bottom = if (rows > 4) rows - 4 else 1,
         .divider_top_row = if (rows > 3) rows - 3 else 1,
         .input_row = if (rows > 2) rows - 2 else 1,
-        .divider_bottom_row = if (rows > 1) rows - 1 else 1,
-        .hint_row = rows,
     };
 }
 
@@ -724,7 +688,6 @@ test "preserved row release planner uses footer picker geometry" {
             .natural_rows = 8,
             .min_rows = 1,
             .max_rows = 8,
-            .input_rows = 1,
             .picker_rows = 4,
         },
         .transcript = .{ .natural_visual_rows = 0 },
@@ -762,24 +725,6 @@ test "preserved row release planner returns zero release for invalid dimensions"
 
     try std.testing.expectEqual(@as(u16, 0), zero_rows.released_rows);
     try std.testing.expectEqual(@as(u16, 0), zero_cols.released_rows);
-}
-
-test "layout id ignores non layout-affecting cursor column changes" {
-    const base = solve(.{
-        .terminal = testLayout(24, 80),
-        .owned_top = 4,
-        .footer = testFooter(4),
-        .transcript = .{ .natural_visual_rows = 3, .cursor_col = 1 },
-    });
-    const repaint = solve(.{
-        .terminal = testLayout(24, 80),
-        .owned_top = 4,
-        .footer = testFooter(4),
-        .transcript = .{ .natural_visual_rows = 3, .cursor_col = 18 },
-    });
-
-    try std.testing.expect(base.layout_id != 0);
-    try std.testing.expectEqual(base.layout_id, repaint.layout_id);
 }
 
 test "prompt turn reservation aligns pending frames with thinking" {
@@ -991,7 +936,7 @@ test "wrapped status activity falls back to one row when full height is short" {
     try std.testing.expectEqual(paint_plan.FrameBand{ .top = 3, .bottom = 3, .owner = .activity }, plan.activity_band);
     try std.testing.expectEqual(@as(u16, 1), switch (plan.activity) {
         .transient_row => |activity| activity.row_count,
-        .none, .overlay_entry => 0,
+        .none => 0,
     });
     try plan.validate();
 }
@@ -1197,35 +1142,7 @@ test "toPaintPlan derives commit bands from solved layout" {
     try std.testing.expect(plan.invalidation.isEmpty());
     try std.testing.expectEqual(@as(u16, 8), plan.footer.top);
     try std.testing.expectEqual(@as(u16, 11), plan.footer.hint);
-    try std.testing.expectEqual(@as(u16, 0), plan.bottom_reserved_rows);
     try std.testing.expect(plan.reset_terminal);
-    try plan.validate();
-}
-
-test "toPaintPlan suppresses overlay activity outside solved transcript area" {
-    const layout = solve(.{
-        .terminal = testLayout(24, 80),
-        .owned_top = 4,
-        .footer = testFooter(4),
-        .transcript = .{ .natural_visual_rows = 2 },
-        .activity = .{ .overlay_entry = 9 },
-    });
-    const plan = layout.toPaintPlan(.{
-        .footer_rows = testFooterRows(1, 4),
-        .viewport = .{
-            .top_row = 4,
-            .bottom_row = 5,
-            .start_line = 0,
-            .partial_skip_rows = 0,
-            .line_count = 2,
-            .last_visible_row = 5,
-        },
-        .activity = .{ .overlay_entry = 9 },
-        .cursor_target = .{ .row = 8, .col = 1, .visible = true },
-    });
-
-    try std.testing.expectEqual(paint_plan.FrameBand{ .top = 4, .bottom = 5, .owner = .transcript }, plan.transcript_band);
-    try std.testing.expect(plan.activity == .none);
     try plan.validate();
 }
 

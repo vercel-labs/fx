@@ -107,7 +107,6 @@ const BackgroundSessionPolicy = session_persistence.BackgroundSessionPolicy;
 const LiveSessionWait = session_persistence.LiveSessionWait;
 pub const SessionPickerScope = session_persistence.SessionPickerScope;
 pub const ResumeHandoffIntent = session_persistence.ResumeHandoffIntent;
-pub const SessionPicker = session_persistence.SessionPicker;
 const SessionPickerCatalogCache = session_persistence.SessionPickerCatalogCache;
 const SessionPickerLoad = session_persistence.SessionPickerLoad;
 const TitleGenerationLoad = session_persistence.TitleGenerationLoad;
@@ -138,7 +137,6 @@ fn hostCommit(_: ?*anyopaque, alloc: Allocator, state: session_codec.DurableSess
 fn hostList(_: ?*anyopaque, alloc: Allocator) anyerror![]js_host_session_store.Metadata {
     return js_host_session_store.list(alloc);
 }
-pub const TranscriptArchiveBoundaries = session_persistence.TranscriptArchiveBoundaries;
 const optionalStringEql = session_persistence.optionalStringEql;
 const applySessionPickerCatalogPage = session_persistence.applySessionPickerCatalogPage;
 const selectionAfterLoadedPage = session_persistence.selectionAfterLoadedPage;
@@ -217,7 +215,7 @@ test "a save-failure notice counts as painted only when its row or a later one w
     const RowProvenance = transcript_blocks.RowProvenance;
     const earlier = [_]RowProvenance{
         .{ .row = 1, .source = .{ .entry = .{ .entry_id = 6, .entry_class = .system_notice } } },
-        .{ .row = 2, .source = .boundary_blank },
+        .{ .row = 2, .source = .block_separator },
     };
     try std.testing.expect(!savedNoticePainted(&earlier, 7));
     try std.testing.expect(!savedNoticePainted(&[_]RowProvenance{}, 7));
@@ -1397,7 +1395,7 @@ pub fn Runtime(comptime App: type) type {
         /// The transcript window drops entries only once the session log holds
         /// them, so it follows whether `agent`'s session writes one; only the
         /// transcript in context is set.
-        pub fn syncTranscriptWindowSaveMode(app: *App, agent: *AppAgent) void {
+        fn syncTranscriptWindowSaveMode(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "shell")) return;
             if (comptime !@hasDecl(@TypeOf(app.shell), "setTranscriptWindowSaved")) return;
             if (!transcriptInContext(app, agent)) return;
@@ -1565,7 +1563,7 @@ pub fn Runtime(comptime App: type) type {
                         debug_trace.logf("session", "event=live_session_transition_deferred reason=resize_pending", .{});
                         return;
                     }
-                    applyLiveSessionTransition(app, agent, policy) catch |err| {
+                    applyLiveSessionTransition(app, agent) catch |err| {
                         if (handleScrollbackHandoffError(app, agent, policy, err)) return;
                         return err;
                     };
@@ -1707,7 +1705,7 @@ pub fn Runtime(comptime App: type) type {
                             }
                         }
                     }
-                    applyIdleLiveSessionTransition(app, agent, policy, true) catch |err| {
+                    applyIdleLiveSessionTransition(app, agent, true) catch |err| {
                         if (handleScrollbackHandoffError(app, agent, policy, err)) return;
                         return err;
                     };
@@ -1721,9 +1719,8 @@ pub fn Runtime(comptime App: type) type {
         fn applyLiveSessionTransition(
             app: *App,
             agent: *AppAgent,
-            background_policy: BackgroundSessionPolicy,
         ) !void {
-            try prepareLiveSessionTransition(app, agent, background_policy, true);
+            try prepareLiveSessionTransition(app, agent, true);
             try installFreshLiveSession(app, agent);
         }
 
@@ -2074,7 +2071,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn prepareLiveSessionResume(app: *App, agent: *AppAgent) !void {
-            try prepareLiveSessionTransition(app, agent, .stop_forget, false);
+            try prepareLiveSessionTransition(app, agent, false);
         }
 
         pub fn finishLiveSessionResume(app: *App) !void {
@@ -2086,7 +2083,6 @@ pub fn Runtime(comptime App: type) type {
         fn prepareLiveSessionTransition(
             app: *App,
             agent: *AppAgent,
-            background_policy: BackgroundSessionPolicy,
             preserve_scrollback: bool,
         ) !void {
             // No queued prompt starts from the cancel below until the worker is idle, so the count, the ids, and
@@ -2103,7 +2099,7 @@ pub fn Runtime(comptime App: type) type {
             }
             errdefer noteSwitchLosses(app, agent);
             agent.worker.waitUntilIdle();
-            try applyIdleLiveSessionTransition(app, agent, background_policy, preserve_scrollback);
+            try applyIdleLiveSessionTransition(app, agent, preserve_scrollback);
         }
 
         fn beginLiveSessionCancellation(app: *App, agent: *AppAgent) void {
@@ -2123,7 +2119,7 @@ pub fn Runtime(comptime App: type) type {
                     agent.session_persistence.switch_deferred_save_failure = failure;
                 }
             }
-            app_worker_runtime.Runtime(App).clearPacer(app, agent, "session_switch");
+            app_worker_runtime.Runtime(App).clearPacer(app, "session_switch");
             if (comptime @hasDecl(App, "clearPendingSubmissionForSessionTransition")) {
                 // A switch can begin its cancellation twice, and only the first finds the prompt.
                 const dropped = App.clearPendingSubmissionForSessionTransition(app, agent);
@@ -2188,7 +2184,6 @@ pub fn Runtime(comptime App: type) type {
         fn applyIdleLiveSessionTransition(
             app: *App,
             agent: *AppAgent,
-            background_policy: BackgroundSessionPolicy,
             preserve_scrollback: bool,
         ) !void {
             // Read before the handoff moves the painted rows; applied only once
@@ -2221,12 +2216,6 @@ pub fn Runtime(comptime App: type) type {
             retireLiveSessionCompaction(agent);
             clearCachedSessionTitle(app, agent);
             agent.worker.discardEvents(std.heap.c_allocator);
-
-            if (comptime @hasField(App, "subagents") and
-                @hasDecl(@TypeOf(app.subagents), "clearProjection"))
-            {
-                app.subagents.clearProjection(app.alloc);
-            }
 
             // What the session saved, read before it closes, for a fresh
             // session `installFreshLiveSession` starts next; a resume leaves
@@ -2277,7 +2266,6 @@ pub fn Runtime(comptime App: type) type {
             // instance's records and totals stay.
             closeTraceChat(agent);
             if (comptime agents.hasAgentField(App, "trace_restored")) agent.trace_restored = null;
-            _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
             // The closed session's close keeps the cancel (`Session.close`),
             // and its "Cancelling…" line went with its transcript.
@@ -2537,10 +2525,6 @@ pub fn Runtime(comptime App: type) type {
             try app.shell.requestTerminalReset(&app.metrics);
         }
 
-        fn resumeRequestedJsHostSession(app: *App, agent: *AppAgent) !void {
-            return resumeRequestedJsHostSessionWithNotice(app, agent, .session);
-        }
-
         fn resumeRequestedJsHostSessionWithNotice(
             app: *App,
             agent: *AppAgent,
@@ -2789,11 +2773,6 @@ pub fn Runtime(comptime App: type) type {
             requestPickerFrame(app);
         }
 
-        /// The session the picker shows as opening, for its row.
-        fn openingSessionId(agent: *const AppAgent) ?[]const u8 {
-            return agent.session_persistence.session_picker_open.openingId();
-        }
-
         /// Esc while a session opens: drops the open, and the picker stays.
         /// Returns whether one was opening.
         pub fn cancelSessionPickerOpen(app: *App, agent: *AppAgent) bool {
@@ -2988,7 +2967,7 @@ pub fn Runtime(comptime App: type) type {
         /// stage, or replays a slice of the session's newest cycle, and
         /// installs the session once its transcript is finalized
         /// (`tests/tla/session_picker/SessionOpen.tla`).
-        pub fn pollSessionPickerOpen(app: *App, agent: *AppAgent) !void {
+        fn pollSessionPickerOpen(app: *App, agent: *AppAgent) !void {
             const open = &agent.session_persistence.session_picker_open;
             if (open.replaying()) |task| {
                 advancePickerReplay(app, agent, task) catch |err| failPickerOpen(app, agent, task, err);
@@ -4267,7 +4246,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Notes the request the newest turn left unfinished, if a crash or a
         /// close ended it (`tests/tla/recovery/Resume.tla` AutoResumes).
-        pub fn noteInterruptedRequest(agent: *AppAgent, v2: *session_adapter.Session) void {
+        fn noteInterruptedRequest(agent: *AppAgent, v2: *session_adapter.Session) void {
             agent.session_persistence.pending_request_resume = null;
             agent.session_persistence.pending_resume_yielded = false;
             const found = (v2.interruptedRequest() catch |err| {
@@ -5010,7 +4989,7 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        pub fn cancelSessionPicker(app: *App, agent: *AppAgent) void {
+        fn cancelSessionPicker(app: *App, agent: *AppAgent) void {
             const picker = &agent.session_persistence.session_picker;
             const loader = &agent.session_persistence.session_picker_load;
             if (loader.task) |task| loader.cancelGeneration(task.request.generation);
@@ -5112,7 +5091,7 @@ pub fn Runtime(comptime App: type) type {
                         // The worker's queue is allocated with `c_allocator`, by
                         // `postAgentMessage` and by the worker threads, so the
                         // turn is added with the same allocator.
-                        agent.worker.acknowledgeFinishCommittedTurn(std.heap.c_allocator, turn, ownership, agent.session.max_history_turns);
+                        agent.worker.acknowledgeFinishCommittedTurn(std.heap.c_allocator, turn, ownership);
                         return;
                     }
                 }
@@ -5183,7 +5162,7 @@ pub fn Runtime(comptime App: type) type {
             return save_failure;
         }
 
-        pub fn writeSaveFailureNotice(app: *App, failure: anyerror) !void {
+        fn writeSaveFailureNotice(app: *App, failure: anyerror) !void {
             const entry_id_before = nextTranscriptEntryId(app);
             defer rememberWrittenSaveFailure(app, entry_id_before, failure);
             if (comptime @hasDecl(App, "writeDomainNotice")) {
@@ -5970,7 +5949,7 @@ pub fn Runtime(comptime App: type) type {
             });
         }
 
-        pub fn clearCachedSessionTitle(app: *App, agent: *AppAgent) void {
+        fn clearCachedSessionTitle(app: *App, agent: *AppAgent) void {
             if (comptime !agents.hasAgentField(App, "session_title")) return;
             agent.session_title.clearRetainingCapacity();
             syncTerminalTitle(app, agent);
@@ -5993,7 +5972,14 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "terminalTitle")) {
                 return app.terminalTitle();
             }
-            if (comptime builtin.is_test) return host_capability.unavailable_terminal_title;
+            if (comptime builtin.is_test) return .{
+                .set_fn = struct {
+                    fn ignore(_: ?*anyopaque, _: []const u8) void {}
+                }.ignore,
+                .clear_fn = struct {
+                    fn ignore(_: ?*anyopaque) void {}
+                }.ignore,
+            };
             @compileError("interactive session runtime requires a terminal title host capability");
         }
 
@@ -6044,7 +6030,7 @@ pub fn Runtime(comptime App: type) type {
         /// Derives and caches the title on the first turn of a fresh session.
         /// Derivation freezes at the first usable prompt, so this is a no-op
         /// once a title is cached.
-        pub fn ensureCachedSessionTitle(app: *App, agent: *AppAgent) !void {
+        fn ensureCachedSessionTitle(app: *App, agent: *AppAgent) !void {
             if (comptime !agents.hasAgentField(App, "session_title")) return;
             if (agent.session_title.items.len > 0) return;
             var display = session_display_metadata.deriveFromHistory(
@@ -6082,7 +6068,6 @@ pub fn Runtime(comptime App: type) type {
                 .provider_supports_titles = title_model != null,
                 .session_untitled = agent.session_title.items.len == 0 and
                     agent.session.agent.history.items.len == 0,
-                .recovery_replay = false,
                 .task_running = agent.session_persistence.title_generation.task != null,
                 .title_started = agent.session_persistence.title_generation.startedFor(session_id),
             };
@@ -6380,8 +6365,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        pub const RenameError = session_display_metadata.TitleError || error{NoActiveSession};
-
         /// Renames the active session in memory and in session metadata.
         pub fn renameActiveSession(app: *App, agent: *AppAgent, raw: []const u8) !void {
             const title = try session_display_metadata.validateTitle(raw);
@@ -6452,7 +6435,7 @@ pub fn Runtime(comptime App: type) type {
         /// Stops the subagent host, joining its child threads, before the
         /// session they append to can close (`tests/tla/session_manager/Wiring.tla`
         /// ParentOutlivesChildren).
-        pub fn disableSubagentHost(app: *App, agent: *AppAgent) void {
+        fn disableSubagentHost(app: *App, agent: *AppAgent) void {
             if (agent.session_persistence.subagent_host) |host| {
                 host.deinit();
                 agent.session_persistence.subagent_host = null;
@@ -7663,13 +7646,6 @@ pub fn Runtime(comptime App: type) type {
             return sink.appendUserTurn(user, has_prior_turns);
         }
 
-        fn replayHistory(app: *App, agent: *AppAgent, history: []const types.HistoryTurn) !void {
-            var sink = LiveHistorySink(App){ .app = app, .agent = agent };
-            var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
-            defer labels.deinit(app.alloc);
-            return replayHistoryToSink(app, agent, &sink, history, &labels);
-        }
-
         fn replayHistoryToSink(
             app: *App,
             agent: *AppAgent,
@@ -7764,34 +7740,6 @@ pub fn Runtime(comptime App: type) type {
                     },
                 }
             }
-        }
-
-        /// Replay canonical session turns into a detached presentation using
-        /// the exact same tool, message, markdown, diff, and command-output
-        /// adapters as ordinary session resume.
-        pub fn appendHistoryToDetachedProjection(
-            app: *App,
-            agent: *AppAgent,
-            projection: anytype,
-            history: []const types.HistoryTurn,
-            has_prior_turns: *bool,
-        ) !void {
-            var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
-            defer labels.deinit(app.alloc);
-            var sink = DetachedHistorySink(@TypeOf(projection.*)){
-                .app = app,
-                .projection = projection,
-                .labels = &labels,
-                .agent = agent,
-            };
-            return replayHistoryToSinkIncremental(
-                app,
-                agent,
-                &sink,
-                history,
-                has_prior_turns,
-                &labels,
-            );
         }
 
         /// The call a saved call shows as: for a toolbox run of a built-in
@@ -8045,13 +7993,6 @@ pub fn Runtime(comptime App: type) type {
                 try attachReplayedMcpToolName(app, agent, sink, entry_id, alias);
             }
             return true;
-        }
-
-        fn writeExecutionHistory(app: *App, agent: *AppAgent, execution: types.ExecutionMemory) !void {
-            var sink = LiveHistorySink(App){ .app = app, .agent = agent };
-            var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
-            defer labels.deinit(app.alloc);
-            return writeExecutionHistoryToSink(app, agent, &sink, execution, &labels);
         }
 
         fn writeExecutionHistoryToSink(
@@ -9994,7 +9935,6 @@ const FakeWorker = struct {
     acknowledgements_with_turn: usize = 0,
     acknowledged_answer: ?[]const u8 = null,
     acknowledged_ownership: bool = false,
-    acknowledged_history_limit: usize = 0,
     /// The person's queued prompts that have not started: the session log's input ids of the recorded ones, and
     /// how many others there are. A queue clear forgets them.
     queued_recorded_ids: []const u64 = &.{},
@@ -10016,7 +9956,6 @@ const FakeWorker = struct {
         _: Allocator,
         turn: types.HistoryTurn,
         ownership: ?types.SnapshotFileOwnership,
-        max_history_turns: usize,
     ) void {
         self.acknowledgements_with_turn += 1;
         self.acknowledged_answer = switch (turn) {
@@ -10024,7 +9963,6 @@ const FakeWorker = struct {
             else => null,
         };
         self.acknowledged_ownership = ownership != null;
-        self.acknowledged_history_limit = max_history_turns;
     }
 
     pub fn isCancelRequested(self: *const FakeWorker) bool {
@@ -10130,7 +10068,7 @@ const TestApp = struct {
         total_input_tokens: u64 = 0,
         total_output_tokens: u64 = 0,
         total_web_search_requests: u64 = 0,
-        routed_model: agents.RoutedModel = .{},
+        routed_model: @FieldType(agents.Agent, "routed_model") = .{},
         session: session_runtime.SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: Persistence = .{},
         stream: types.StreamState = .{},
@@ -10146,8 +10084,6 @@ const TestApp = struct {
         .content_bottom = 21,
         .divider_top_row = 22,
         .input_row = 23,
-        .divider_bottom_row = 24,
-        .hint_row = 22,
     } },
     metrics: types.Metrics = .{},
     requested_resume: ?TestResumeTarget = null,
@@ -10560,6 +10496,22 @@ const TestApp = struct {
     }
 };
 
+fn replayHistoryForTest(app: *TestApp, history: []const types.HistoryTurn) !void {
+    const R = Runtime(TestApp);
+    var sink = R.LiveHistorySink(TestApp){ .app = app, .agent = app.agent() };
+    var labels = R.HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+    defer labels.deinit(app.alloc);
+    return R.replayHistoryToSink(app, app.agent(), &sink, history, &labels);
+}
+
+fn writeExecutionHistoryForTest(app: *TestApp, execution: types.ExecutionMemory) !void {
+    const R = Runtime(TestApp);
+    var sink = R.LiveHistorySink(TestApp){ .app = app, .agent = app.agent() };
+    var labels = R.HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+    defer labels.deinit(app.alloc);
+    return R.writeExecutionHistoryToSink(app, app.agent(), &sink, execution, &labels);
+}
+
 const FakeJsHostSessionStore = struct {
     state: ?session_codec.DurableSessionState = null,
     revision: []const u8 = "revision-1",
@@ -10643,7 +10595,7 @@ fn makeJsHostTestState(
 ) !session_codec.DurableSessionState {
     const history = try alloc.alloc(types.HistoryTurn, 1);
     errdefer alloc.free(history);
-    history[0] = try session_runtime.makeAssistantTurn(alloc, user, assistant);
+    history[0] = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast(user) }, .assistant = @constCast(assistant) } });
     errdefer session_runtime.freeHistoryTurn(alloc, history[0]);
     const owned_id = try alloc.dupe(u8, id);
     errdefer alloc.free(owned_id);
@@ -10707,7 +10659,7 @@ test "js-host resume restores transcript context preferences and revision" {
     // A routed model from the session open before the resume.
     app.agent().routed_model.note(.{ .at_ms = 1, .provider = "gateway", .model = "restored/model", .routed_model = "openai/gpt-5" });
 
-    try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+    try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, (&app).agent(), .session);
 
     try std.testing.expect(app.agent().routed_model.routedFor("gateway", "restored/model") == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
@@ -10796,7 +10748,7 @@ test "a launch's flags replace what a resumed session saved, and the session kee
     app.agent().session_persistence.js_host_store = fake.store();
     app.requested_resume = .last;
 
-    try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+    try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, (&app).agent(), .session);
 
     const preferences = app.agent().session_persistence.session_preferences.?;
     try std.testing.expectEqualStrings("flag/model", preferences.model);
@@ -11114,7 +11066,7 @@ test "a libfx terminal session continues the turn its reload stopped" {
     (&app).agent().session_persistence.js_host_store = fake.store();
     app.requested_resume = .last;
 
-    try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+    try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, (&app).agent(), .session);
     Runtime(TestApp).startPendingResume(&app, (&app).agent());
 
     try std.testing.expectEqual(@as(usize, 1), app.continued_count);
@@ -11138,7 +11090,7 @@ test "js-host compaction store failure preserves live history and revision" {
     try configureTestPreferences(&app);
     app.agent().session_persistence.js_host_store = fake.store();
     app.requested_resume = .last;
-    try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+    try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, (&app).agent(), .session);
     const summary: types.CompactedSummaryHistoryTurn = .{
         .summary = @constCast("<context_handoff>new summary</context_handoff>"),
         .removed_turn_count = 1,
@@ -11196,7 +11148,7 @@ test "js-host resume store failures and missing records fall back to fresh sessi
         app.requested_resume = .last;
         app.agent().routed_model.note(.{ .at_ms = 1, .provider = "gateway", .model = "fresh/model", .routed_model = "openai/gpt-5" });
 
-        try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+        try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, (&app).agent(), .session);
 
         try std.testing.expect(app.agent().routed_model.routedFor("gateway", "fresh/model") == null);
         const owner = app.agent().session_persistence.js_host_session orelse
@@ -11233,7 +11185,7 @@ test "js-host picker request stays unsupported and starts fresh" {
     app.agent().session_persistence.js_host_store = fake.store();
     app.requested_resume = .pick;
 
-    try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+    try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, (&app).agent(), .session);
 
     try std.testing.expect(app.agent().session_persistence.js_host_session != null);
     try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
@@ -11265,7 +11217,7 @@ test "js-host completed and interrupted turns propagate revisions preserve owner
     app.agent().session_persistence.js_host_store = fake.store();
     try Runtime(TestApp).beginFreshJsHostSession(&app, (&app).agent(), null);
 
-    const first_turn = try session_runtime.makeAssistantTurn(alloc, "first prompt", "first reply");
+    const first_turn = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("first prompt") }, .assistant = @constCast("first reply") } });
     defer session_runtime.freeHistoryTurn(alloc, first_turn);
     try Runtime(TestApp).appendHistoryTurn(&app, (&app).agent(), first_turn);
     Runtime(TestApp).commitJsHostSnapshotEnabled(&app, (&app).agent(), "history_turn", .clear);
@@ -12052,8 +12004,8 @@ test "beginFresh and enableSessionStores create per-session stores" {
     Runtime(TestApp).enableSessionStores(&app, (&app).agent());
     try std.testing.expect(app.agent().session_persistence.subagent_host != null);
     const host = app.agent().session_persistence.subagent_host.?;
-    var host_authority = try host.host_authority.resolve_fn(
-        host.host_authority.context,
+    var host_authority = try host.authority_resolver.host.resolve_fn(
+        host.authority_resolver.host.context,
         alloc,
         app.agent().session_persistence.v2.?.id(),
     );
@@ -12118,7 +12070,7 @@ test "resume handoff owns the exact non-pristine session id" {
     try configureTestPreferences(&app);
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
-    const turn = try session_runtime.makeAssistantTurn(alloc, "question", "answer");
+    const turn = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } });
     defer session_runtime.freeHistoryTurn(alloc, turn);
     try Runtime(TestApp).appendHistoryTurn(&app, (&app).agent(), turn);
     const expected_id = try alloc.dupe(
@@ -12152,7 +12104,7 @@ test "resume handoff suppresses session id allocation failure" {
     try configureTestPreferences(&app);
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
-    const turn = try session_runtime.makeAssistantTurn(alloc, "question", "answer");
+    const turn = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } });
     defer session_runtime.freeHistoryTurn(alloc, turn);
     try Runtime(TestApp).appendHistoryTurn(&app, (&app).agent(), turn);
     Runtime(TestApp).requestResumeHandoff((&app).agent());
@@ -12234,8 +12186,8 @@ test "interactive subagent host resolves current tools rules grants and integrat
     const host = app.agent().session_persistence.subagent_host.?;
     const root_id = app.agent().session_persistence.v2.?.id();
 
-    var initial = try host.host_authority.resolve_fn(
-        host.host_authority.context,
+    var initial = try host.authority_resolver.host.resolve_fn(
+        host.authority_resolver.host.context,
         alloc,
         root_id,
     );
@@ -12244,8 +12196,8 @@ test "interactive subagent host resolves current tools rules grants and integrat
 
     try app.permission_engine.allow(alloc, "run_command", "zig build test", 0);
     try app.mcp_tool_names.append(alloc, try alloc.dupe(u8, "mcp_fixture_echo"));
-    var changed = try host.host_authority.resolve_fn(
-        host.host_authority.context,
+    var changed = try host.authority_resolver.host.resolve_fn(
+        host.authority_resolver.host.context,
         alloc,
         root_id,
     );
@@ -12265,8 +12217,8 @@ test "interactive subagent host resolves current tools rules grants and integrat
         try types.dupePermissionRuleSet(alloc, .{ .rules = &denied_rules }),
     );
     alloc.free(app.mcp_tool_names.pop().?);
-    var revoked = try host.host_authority.resolve_fn(
-        host.host_authority.context,
+    var revoked = try host.authority_resolver.host.resolve_fn(
+        host.authority_resolver.host.context,
         alloc,
         root_id,
     );
@@ -12307,7 +12259,7 @@ test "execution replay keeps an inline command preview when its stored output is
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 0), app.notices.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.completed_tool_statuses.items.len);
@@ -12363,7 +12315,7 @@ test "a resume shows each saved fx mcp call row right after its shell call's row
     defer app.deinit();
     var fixture: BridgeReplayFixture = .{};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), fixture.execution());
+    try writeExecutionHistoryForTest(&app, fixture.execution());
 
     const statuses = app.completed_tool_statuses.items;
     errdefer for (statuses) |status| std.debug.print("row: {s}", .{status});
@@ -12450,7 +12402,7 @@ test "a resumed MCP call names the server and tool its session recorded, and a f
     try std.testing.expect(std.mem.find(u8, lines.items, "Team notes to echo · safety caution") != null);
     try std.testing.expect(std.mem.find(u8, lines.items, "mcp_") == null);
 
-    var group = try tool_group_projection.buildStyled(alloc, projection.runtime.notebook.entries.items, projection.runtime.notebook.tool_details.items, 120, .{}, .{});
+    var group = try tool_group_projection.buildStyledFocusedInterruptible(alloc, projection.runtime.notebook.entries.items, projection.runtime.notebook.tool_details.items, 120, null, false, false, .{}, .{}, null);
     defer group.deinit(alloc);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
@@ -12511,9 +12463,17 @@ test "a resumed cancelled MCP call names the server and tool its session recorde
     var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
     defer projection.deinit();
     var has_prior_turns = false;
-    try Runtime(TestApp).appendHistoryToDetachedProjection(&app, app.agent(), &projection, &history, &has_prior_turns);
+    var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+    defer labels.deinit(app.alloc);
+    var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+        .app = &app,
+        .projection = &projection,
+        .labels = &labels,
+        .agent = app.agent(),
+    };
+    try Runtime(TestApp).replayHistoryToSinkIncremental(&app, app.agent(), &sink, &history, &has_prior_turns, &labels);
 
-    var group = try tool_group_projection.buildStyled(alloc, projection.runtime.notebook.entries.items, projection.runtime.notebook.tool_details.items, 120, .{}, .{});
+    var group = try tool_group_projection.buildStyledFocusedInterruptible(alloc, projection.runtime.notebook.entries.items, projection.runtime.notebook.tool_details.items, 120, null, false, false, .{}, .{}, null);
     defer group.deinit(alloc);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
@@ -12553,7 +12513,15 @@ test "a resumed monitor's messages read as monitor updates, as they do live" {
     var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
     defer projection.deinit();
     var has_prior_turns = false;
-    try Runtime(TestApp).appendHistoryToDetachedProjection(&app, app.agent(), &projection, &history, &has_prior_turns);
+    var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+    defer labels.deinit(app.alloc);
+    var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+        .app = &app,
+        .projection = &projection,
+        .labels = &labels,
+        .agent = app.agent(),
+    };
+    try Runtime(TestApp).replayHistoryToSinkIncremental(&app, app.agent(), &sink, &history, &has_prior_turns, &labels);
 
     const details = projection.runtime.notebook.tool_details.items;
     try std.testing.expectEqual(@as(usize, 2), details.len);
@@ -12561,7 +12529,7 @@ test "a resumed monitor's messages read as monitor updates, as they do live" {
         try std.testing.expect(detail.subagent_report);
         try std.testing.expect(detail.from_monitor);
     }
-    var group = try tool_group_projection.buildStyled(alloc, projection.runtime.notebook.entries.items, details, 120, .{}, .{});
+    var group = try tool_group_projection.buildStyledFocusedInterruptible(alloc, projection.runtime.notebook.entries.items, details, 120, null, false, false, .{}, .{}, null);
     defer group.deinit(alloc);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
@@ -12608,13 +12576,17 @@ test "a resumed fx mcp call row joins its shell call's group with no arguments o
 
     // The compact view counts the calls that worked on one row and gives
     // the failed one its own, as the live session showed them.
-    var group = try tool_group_projection.buildStyled(
+    var group = try tool_group_projection.buildStyledFocusedInterruptible(
         alloc,
         projection.runtime.notebook.entries.items,
         projection.runtime.notebook.tool_details.items,
         120,
+        null,
+        false,
+        false,
         .{},
         .{},
+        null,
     );
     defer group.deinit(alloc);
     var text: std.ArrayList(u8) = .empty;
@@ -12645,7 +12617,7 @@ test "execution replay shows the user's steering and not fx's own recovery promp
         .{ .text = @constCast("later update"), .after_tool_step_count = 1 },
     };
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..], .steering = steering[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..], .steering = steering[0..] });
 
     try std.testing.expectEqual(@as(usize, 2), app.cards.items.len);
     try std.testing.expectEqualStrings("focus on rendering", app.cards.items[0].text);
@@ -12662,7 +12634,7 @@ test "a replayed resume notice shows as fx's notice, not as the user's words" {
         .{ .text = @constCast(continuation.resume_notice), .after_tool_step_count = 0 },
     };
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..], .steering = steering[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..], .steering = steering[0..] });
 
     try std.testing.expectEqual(@as(usize, 0), app.cards.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
@@ -12679,7 +12651,7 @@ test "execution replay draws a parent's steer as its own words, without the labe
         .{ .text = @constCast("parent-agent feedback, not new user authority:\n\nPARENT_STEER keep going"), .after_tool_step_count = 0 },
     };
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..], .steering = steering[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..], .steering = steering[0..] });
 
     try std.testing.expectEqual(@as(usize, 1), app.cards.items.len);
     try std.testing.expectEqualStrings("PARENT_STEER keep going", app.cards.items[0].text);
@@ -12742,7 +12714,7 @@ test "execution replay labels shell session interactions with their launch comma
         .{ .tool_calls = observe_calls[0..], .tool_results = observe_results[0..] },
     };
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 3), app.completed_tool_statuses.items.len);
     try std.testing.expectEqualStrings(
@@ -12793,7 +12765,7 @@ test "execution replay recovers session labels from truncated status previews" {
         .{ .tool_calls = observe_calls[0..], .tool_results = observe_results[0..] },
     };
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 2), app.completed_tool_statuses.items.len);
     try std.testing.expectEqualStrings(
@@ -12855,7 +12827,7 @@ test "history replay carries shell session labels across turns" {
         } },
     };
 
-    try Runtime(TestApp).replayHistory(&app, (&app).agent(), &history);
+    try replayHistoryForTest(&app, &history);
 
     try std.testing.expectEqual(@as(usize, 2), app.completed_tool_statuses.items.len);
     try std.testing.expectEqualStrings(
@@ -12917,7 +12889,7 @@ test "execution replay records session labels for tty-launched sessions" {
         } },
     };
 
-    try Runtime(TestApp).replayHistory(&app, (&app).agent(), &history);
+    try replayHistoryForTest(&app, &history);
 
     // A tty-launched session is recorded the same way, so the observe row
     // renders the launch command instead of the raw session id.
@@ -12998,7 +12970,7 @@ test "execution replay names the call whose saved output a later read opens" {
         } },
     };
 
-    try Runtime(TestApp).replayHistory(&app, (&app).agent(), &history);
+    try replayHistoryForTest(&app, &history);
 
     const statuses = app.completed_tool_statuses.items;
     try std.testing.expectEqual(@as(usize, 6), statuses.len);
@@ -13305,7 +13277,7 @@ test "execution replay renders persisted permission feedback after its tool resu
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 1), app.completed_tool_statuses.items.len);
     try std.testing.expectEqualStrings("● Completed write_file\n", app.completed_tool_statuses.items[0]);
@@ -13381,7 +13353,7 @@ test "execution replay preserves permission denial reasons" {
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqualSlices(
         types.ToolOutcomeKind,
@@ -13426,7 +13398,7 @@ test "execution replay writes completed status before saved command output" {
         .tool_results = line_results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&line_app, (&line_app).agent(), .{ .tool_steps = line_steps[0..] });
+    try writeExecutionHistoryForTest(&line_app, .{ .tool_steps = line_steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 4), line_app.command_output_writes.items.len);
     try std.testing.expectEqual(.stdout, line_app.command_output_writes.items[0].stream);
@@ -13653,7 +13625,7 @@ test "historical command replay prefers tagged frames and preserves exit outcome
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqualStrings("● Exited 7 run_command\n", app.completed_tool_statuses.items[0]);
     try std.testing.expectEqual(@as(usize, 3), app.command_output_writes.items.len);
@@ -13706,7 +13678,7 @@ test "historical command timeout preserves its typed outcome" {
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqualStrings(
         "● Timed out run_command\n",
@@ -13775,7 +13747,7 @@ test "historical terminal actions preserve typed return and failure causes" {
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 3), app.completed_tool_statuses.items.len);
     try std.testing.expectEqualStrings(
@@ -13821,7 +13793,7 @@ test "execution replay releases action-formatting scratch allocations" {
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqualStrings("● Completed read_file\n", app.completed_tool_statuses.items[0]);
     try std.testing.expectEqualSlices(
@@ -13938,7 +13910,7 @@ test "execution replay projects answered questions as a semantic card and retain
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 0), app.completed_tool_statuses.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.historical_question_entry_ids.items.len);
@@ -13973,7 +13945,7 @@ test "execution replay projects a question answered through toolbox as a direct 
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 0), app.completed_tool_statuses.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.historical_question_entry_ids.items.len);
@@ -14026,7 +13998,7 @@ test "execution replay keeps invalid question results on the generic path" {
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 0), app.historical_question_entry_ids.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.completed_tool_statuses.items.len);
@@ -14056,7 +14028,7 @@ test "execution replay keeps provider-executed question results on the generic p
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 0), app.historical_question_entry_ids.items.len);
     try std.testing.expectEqual(@as(usize, 4), app.completed_tool_statuses.items.len);
@@ -14133,7 +14105,7 @@ test "execution replay preserves paired deferred tools without command output" {
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqualSlices(
         types.ToolOutcomeKind,
@@ -14199,7 +14171,7 @@ test "execution replay keeps failed and unpaired persisted results visible witho
         .tool_results = results[0..],
     }};
 
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
 
     try std.testing.expectEqual(@as(usize, 0), app.notices.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.completed_tool_statuses.items.len);
@@ -14327,7 +14299,7 @@ test "upgrade resume restores active session with the installed version notice" 
     try std.testing.expectEqualStrings(session_id, app.agent().session_persistence.v2.?.id());
     try std.testing.expect(app.agent().session_persistence.subagent_host != null);
     try std.testing.expectEqual(@as(usize, 3), app.agent().session.historyLen());
-    const context = try app.agent().session.snapshotContextHistory(alloc);
+    const context = try session_runtime.snapshotOwnedContextHistory(alloc, app.agent().session.agent.history.items, 0, app.agent().session.max_history_turns);
     defer session_runtime.freeHistoryTurnSlice(alloc, context);
     try std.testing.expectEqual(@as(usize, 3), context.len);
     try std.testing.expectEqualStrings("hello", context[0].assistant.user.text);
@@ -14634,7 +14606,7 @@ test "interactive session resume uses the live transition and shared restore pat
     // Enter only starts the open: the session it replaces stays until the
     // install (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
     try std.testing.expectEqual(@as(usize, 0), app.live_resume_prepare_count);
-    try std.testing.expectEqualStrings(saved_session_id, Runtime(TestApp).openingSessionId(app.agent()).?);
+    try std.testing.expectEqualStrings(saved_session_id, app.agent().session_persistence.session_picker_open.openingId().?);
     try waitForSessionPickerOpen(&app);
     try std.testing.expectEqual(@as(usize, 1), app.live_resume_prepare_count);
     try std.testing.expectEqual(@as(usize, 1), app.live_resume_finish_count);
@@ -14697,7 +14669,7 @@ test "interactive session resume preserves the current writer when the target is
     try std.testing.expect(picker.active);
     try std.testing.expectEqualStrings("missing-session", picker.selectedId("").?);
     try std.testing.expectEqual(session_catalog.ResumeFailure.unavailable, picker.selection_failure.?);
-    try std.testing.expect(Runtime(TestApp).openingSessionId(app.agent()) == null);
+    try std.testing.expect(app.agent().session_persistence.session_picker_open.openingId() == null);
     try std.testing.expectEqual(@as(usize, 0), app.live_resume_prepare_count);
 }
 
@@ -14734,7 +14706,7 @@ test "Esc while a picked session opens keeps the open session, frees the pick, a
 
     try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
     try std.testing.expect(Runtime(TestApp).cancelSessionPickerOpen(&app, (&app).agent()));
-    try std.testing.expect(Runtime(TestApp).openingSessionId(app.agent()) == null);
+    try std.testing.expect(app.agent().session_persistence.session_picker_open.openingId() == null);
     try waitForSessionPickerOpen(&app);
     try std.testing.expectEqualStrings(current_id, app.agent().session_persistence.v2.?.id());
     try std.testing.expect(picker.active);
@@ -14986,7 +14958,7 @@ test "a launch resume of a session another fx holds opens the picker on its busy
 
 test "a failure notice that names a moved-from session shows its saved title as terminal-safe text" {
     const alloc = std.testing.allocator;
-    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    var picker: session_persistence.SessionPicker = .{ .active = true, .load_state = .ready };
     defer picker.deinit(alloc);
     var summary = session_store.SessionSummary{
         .id = try alloc.dupe(u8, "titled"),
@@ -15700,12 +15672,13 @@ fn expectCancelledHistoryKeepsAuthoritativeReplay() !void {
         history[0].interrupted.cancelled_command.?
             .command_artifact_handle orelse return error.TestExpectedArtifactHandle,
     );
-    const page = try command_replay_store.readAgentPageManaged(
+    const page = try command_replay_store.readAgentPageManagedWithCap(
         alloc,
         capability,
         stored.handle,
         1,
         4096,
+        @import("../tooling/tool_result_limits.zig").default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(
@@ -15983,7 +15956,7 @@ test "history replay keeps compaction handoffs internal" {
             .{ .compacted_summary = .{ .summary = @constCast(summary), .removed_turn_count = 1, .compaction_count = 2 } },
         };
 
-        try Runtime(TestApp).replayHistory(&app, (&app).agent(), &history);
+        try replayHistoryForTest(&app, &history);
 
         try std.testing.expectEqual(@as(usize, 0), app.notices.items.len);
         try std.testing.expectEqual(@as(usize, 1), app.cards.items.len);
@@ -16018,7 +15991,7 @@ test "zero-output cancelled command restores detail without an output block" {
         .cancelled_command = .{},
     } }};
 
-    try Runtime(TestApp).replayHistory(&app, (&app).agent(), &history);
+    try replayHistoryForTest(&app, &history);
 
     try std.testing.expectEqual(@as(usize, 1), app.completed_tool_statuses.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.command_output_writes.items.len);
@@ -16070,7 +16043,7 @@ test "a cancelled call that is no command keeps its row on replay, in place of t
         defer app.deinit();
         app.bare_denied_action = case.bare;
         const history = [_]types.HistoryTurn{.{ .interrupted = case.turn }};
-        try Runtime(TestApp).replayHistory(&app, (&app).agent(), &history);
+        try replayHistoryForTest(&app, &history);
         const rows: usize = if (case.row) 1 else 0;
         try std.testing.expectEqual(rows, app.completed_tool_statuses.items.len);
         try std.testing.expectEqual(rows, app.cancelled_call_detail_count);
@@ -16226,7 +16199,7 @@ test "cancelled command replay rejects unsafe handles without partial output" {
                 .framed_bytes = 32,
             } } },
         } }};
-        try Runtime(TestApp).replayHistory(&app, (&app).agent(), &history);
+        try replayHistoryForTest(&app, &history);
     }
 
     try std.testing.expectEqual(unsafe_handles.len, app.completed_tool_statuses.items.len);
@@ -16290,12 +16263,13 @@ test "authoritative cancelled replay survives history insertion failure" {
             },
         } }),
     );
-    const page = try command_replay_store.readAgentPageManaged(
+    const page = try command_replay_store.readAgentPageManagedWithCap(
         alloc,
         capability,
         descriptor.handle,
         1,
         4096,
+        @import("../tooling/tool_result_limits.zig").default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "externally owned") != null);
@@ -16318,9 +16292,9 @@ test "context checkpoint persists before releasing summarized model memory" {
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
 
-    const first = try session_runtime.makeAssistantTurn(alloc, "first", "one");
+    const first = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("one") } });
     defer session_runtime.freeHistoryTurn(alloc, first);
-    const second = try session_runtime.makeAssistantTurn(alloc, "second", "two");
+    const second = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("second") }, .assistant = @constCast("two") } });
     defer session_runtime.freeHistoryTurn(alloc, second);
     try Runtime(TestApp).appendHistoryTurn(&app, (&app).agent(), first);
     try Runtime(TestApp).appendHistoryTurn(&app, (&app).agent(), second);
@@ -16394,12 +16368,13 @@ test "handle-free conversation result is externalized before live commit" {
         live_result.output_handle.?,
         stored_result.output_handle.?,
     );
-    const stored = try result_store.readByRangeManaged(
+    const stored = try result_store.readByRangeManagedWithCap(
         alloc,
         try resumed.childCapability(),
         live_result.output_handle.?,
         0,
         64,
+        result_store.read_max_bytes,
     );
     defer alloc.free(stored);
     try std.testing.expect(std.mem.find(u8, stored, "done") != null);
@@ -16460,7 +16435,7 @@ test "appendFinishedPrompt transfers snapshot ownership after history acceptance
     try std.testing.expectEqual(@as(usize, 1), probe.transfers);
 }
 
-test "appendFinishedPrompt gives the worker the turn it committed, with its snapshot files and the history limit" {
+test "appendFinishedPrompt gives the worker the turn it committed, with its snapshot files" {
     const alloc = std.testing.allocator;
     var app = try TestApp.init(alloc, "/tmp/workspace");
     defer app.deinit();
@@ -16479,7 +16454,6 @@ test "appendFinishedPrompt gives the worker the turn it committed, with its snap
     try std.testing.expectEqual(@as(usize, 0), worker.acknowledgements_without_turn);
     try std.testing.expectEqualStrings("done", worker.acknowledged_answer.?);
     try std.testing.expect(worker.acknowledged_ownership);
-    try std.testing.expectEqual(@as(usize, 8), worker.acknowledged_history_limit);
 }
 
 test "appendFinishedPrompt acknowledges a turn it could not commit without the turn" {
@@ -16584,7 +16558,7 @@ test "appendFinishedPrompt keeps the session alive when the turn cannot be saved
     try std.testing.expect(std.mem.find(u8, app.notices.items[0], "Couldn't save this turn") != null);
 
     // A later clean turn still persists; the writer is not latched shut.
-    const clean = try session_runtime.makeAssistantTurn(alloc, "next", "fine");
+    const clean = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("next") }, .assistant = @constCast("fine") } });
     defer session_runtime.freeHistoryTurn(alloc, clean);
     try Runtime(TestApp).appendFinishedPrompt(&app, (&app).agent(), .{ .turn = clean });
 
@@ -16650,7 +16624,7 @@ test "the app commits each finished prompt with the capture token it carries, ev
         CaptureLabelRecorder.label = name;
         captures.start(context, &persistence.write_mutex);
         const token = captures.end(context, &persistence.write_mutex).?;
-        turn.* = try session_runtime.makeAssistantTurn(alloc, name, "ok");
+        turn.* = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast(name) }, .assistant = @constCast("ok") } });
         made += 1;
         prompt.* = .{ .turn = turn.*, .capture_turn = @backingInt(token) };
     }
@@ -16743,7 +16717,7 @@ test "appendHistoryTurn preserves canonical turns above the context limit" {
     const users = [_][]const u8{ "one", "two", "three" };
     const assistants = [_][]const u8{ "first", "second", "third" };
     for (users, assistants) |user, assistant| {
-        const turn = try session_runtime.makeAssistantTurn(alloc, user, assistant);
+        const turn = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast(user) }, .assistant = @constCast(assistant) } });
         defer session_runtime.freeHistoryTurn(alloc, turn);
         try Runtime(TestApp).appendHistoryTurn(&app, (&app).agent(), turn);
     }
@@ -16848,7 +16822,7 @@ test "session picker refresh preserves selection and loaded pagination" {
     const alloc = std.testing.allocator;
     var cache: SessionPickerCatalogCache = .{};
     defer cache.catalog.deinit(alloc);
-    var picker: SessionPicker = .{ .active = true };
+    var picker: session_persistence.SessionPicker = .{ .active = true };
     defer picker.deinit(alloc);
 
     for ([_][]const u8{ "one", "two", "three" }, 0..) |id, index| {
@@ -17472,7 +17446,7 @@ test "session picker current mode filters workspace and all mode includes every 
 
 test "session picker excludes empty sessions and reports loading" {
     const alloc = std.testing.allocator;
-    var picker: SessionPicker = .{ .active = true, .load_state = .loading };
+    var picker: session_persistence.SessionPicker = .{ .active = true, .load_state = .loading };
     defer picker.deinit(alloc);
 
     try std.testing.expect(picker.isLoading());
@@ -17491,7 +17465,7 @@ test "session picker excludes empty sessions and reports loading" {
 
 test "session picker navigation clamps at both ends instead of wrapping" {
     const alloc = std.testing.allocator;
-    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    var picker: session_persistence.SessionPicker = .{ .active = true, .load_state = .ready };
     defer picker.deinit(alloc);
 
     for ([_][]const u8{ "first", "second" }) |id| {
@@ -17518,7 +17492,7 @@ test "session picker navigation clamps at both ends instead of wrapping" {
 
 test "a session picker move starts from the rows a short terminal draws" {
     const alloc = std.testing.allocator;
-    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    var picker: session_persistence.SessionPicker = .{ .active = true, .load_state = .ready };
     defer picker.deinit(alloc);
     for ([_][]const u8{ "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9" }) |id| {
         var summary = session_store.SessionSummary{
@@ -17562,7 +17536,7 @@ test "session picker selects the first visible session from a loaded page" {
 
 test "session picker clears selection feedback when the target context changes" {
     const alloc = std.testing.allocator;
-    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    var picker: session_persistence.SessionPicker = .{ .active = true, .load_state = .ready };
     defer picker.deinit(alloc);
 
     var first = session_store.SessionSummary{
@@ -17611,7 +17585,7 @@ test "session picker summary append releases ownership when cloning fails" {
     var failing = std.testing.FailingAllocator.init(alloc, .{
         .fail_index = 0,
     });
-    var picker: SessionPicker = .{};
+    var picker: session_persistence.SessionPicker = .{};
     try std.testing.expectError(
         error.OutOfMemory,
         picker.appendSummary(failing.allocator(), &summary),
@@ -18000,7 +17974,7 @@ test "renameActiveSession saves the title with the session" {
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
     Runtime(TestApp).enableSessionStores(&app, (&app).agent());
-    const turn = try session_runtime.makeAssistantTurn(alloc, "question", "answer");
+    const turn = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } });
     defer session_runtime.freeHistoryTurn(alloc, turn);
     try Runtime(TestApp).appendHistoryTurn(&app, (&app).agent(), turn);
 
@@ -18867,7 +18841,7 @@ test "a failed history delivery is kept for shutdown, and later turns still save
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
     Runtime(TestApp).recordShutdownFailure((&app).agent(), error.InputOutput);
-    const turn = try session_runtime.makeAssistantTurn(alloc, "request", "answer");
+    const turn = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("request") }, .assistant = @constCast("answer") } });
     defer session_runtime.freeHistoryTurn(alloc, turn);
     try Runtime(TestApp).appendHistoryTurn(&app, (&app).agent(), turn);
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
@@ -18974,8 +18948,6 @@ const Eb03SwitchApp = struct {
         .content_bottom = 21,
         .divider_top_row = 22,
         .input_row = 23,
-        .divider_bottom_row = 24,
-        .hint_row = 22,
     } },
     metrics: types.Metrics = .{},
     terminal: shell_runtime.TerminalState = .{},
@@ -19100,7 +19072,7 @@ fn eb03DrainPendingInputRestore(app: anytype, agent: anytype) !void {
     try Runtime(@TypeOf(app.*)).pollPendingInputRestore(app, agent);
     restore_test_controls.awaitRunning(&agent.session_persistence.pending_input_restore);
     try Runtime(@TypeOf(app.*)).pollPendingInputRestore(app, agent);
-    if (agent.session_persistence.pending_input_restore.isActive()) {
+    if (agent.session_persistence.pending_input_restore.state != .idle) {
         return error.TestPendingInputRestoreStillActive;
     }
 }
@@ -20414,14 +20386,14 @@ test "eb03: restore result is held while recovering and applied on first poll af
     // Poll before the first frame commits: result must be held, composer empty, no restore notice.
     const notices_before = app.notices.items.len;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
-    try std.testing.expect(app.agent().session_persistence.pending_input_restore.isActive());
+    try std.testing.expect(app.agent().session_persistence.pending_input_restore.state != .idle);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before, app.notices.items.len);
 
     // The first frame's commit ends the unwritten state; next poll applies it at once.
     app.shell.flow_unwritten = false;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
-    try std.testing.expect(!app.agent().session_persistence.pending_input_restore.isActive());
+    try std.testing.expect(app.agent().session_persistence.pending_input_restore.state == .idle);
     try std.testing.expectEqualStrings("held until handoff", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
 }
@@ -20644,32 +20616,19 @@ test "the Rex rule takes its state folder from the first open instance once the 
 
 /// Traces one scope into a temporary file while a test runs, and reads back what it wrote.
 const TraceCapture = struct {
-    tmp: std.testing.TmpDir,
-    path: []u8,
+    file: debug_trace.TestTraceFile,
 
     fn start(alloc: std.mem.Allocator, scope: []const u8) !TraceCapture {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(dir_path);
-        const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, "trace.log" });
-        errdefer alloc.free(path);
-        debug_trace.resetForTest();
-        try debug_trace.configureForTestWithScopes(alloc, path, scope);
-        return .{ .tmp = tmp, .path = path };
+        return .{ .file = try debug_trace.TestTraceFile.start(alloc, "trace.log", scope) };
     }
 
     /// Stops the trace and returns what it wrote. The caller frees it.
     fn finish(self: *const TraceCapture, alloc: std.mem.Allocator) ![]u8 {
-        debug_trace.shutdown();
-        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{});
-        defer file.close(io_mod.getIo());
-        return io_mod.readFileToEnd(alloc, &file, 4096);
+        return self.file.finish(alloc, 4096);
     }
 
     fn deinit(self: *TraceCapture, alloc: std.mem.Allocator) void {
-        alloc.free(self.path);
-        self.tmp.cleanup();
+        self.file.deinit(alloc);
     }
 };
 
@@ -20755,7 +20714,6 @@ test "a resume report with no open instance writes nothing and traces the drop" 
 
     var capture = try TraceCapture.start(alloc, "program_resume");
     defer capture.deinit(alloc);
-    defer debug_trace.resetForTest();
     Runtime(FakeApp).reportProgramResume(&app);
     const trace = try capture.finish(alloc);
     defer alloc.free(trace);
@@ -20798,7 +20756,6 @@ test "the Rex rule start is traced and starts nothing when no instance is open" 
 
     var capture = try TraceCapture.start(alloc, "rex_rule");
     defer capture.deinit(alloc);
-    defer debug_trace.resetForTest();
     Runtime(FakeApp).startRexRule(&app, "/Users/example/.fx/sessions/second-session");
     const trace = try capture.finish(alloc);
     defer alloc.free(trace);
@@ -20850,7 +20807,6 @@ test "a deferred Rex session rename with no open instance is traced and sent now
 
     var capture = try TraceCapture.start(alloc, "rex_rename");
     defer capture.deinit(alloc);
-    defer debug_trace.resetForTest();
     Runtime(RexRenameApp).renameRexSessionAfterFirstFrame(&app);
     const trace = try capture.finish(alloc);
     defer alloc.free(trace);
@@ -20868,7 +20824,6 @@ test "a Rex session rename with no open instance is traced and sent nowhere" {
 
     var capture = try TraceCapture.start(alloc, "rex_rename");
     defer capture.deinit(alloc);
-    defer debug_trace.resetForTest();
     Runtime(RexRenameApp).renameRexSession(&app, &app.main_agent);
     const trace = try capture.finish(alloc);
     defer alloc.free(trace);
@@ -20891,7 +20846,7 @@ fn openInterruptedStore(alloc: Allocator, root: []const u8) !*session_adapter.St
         .language = .literal("en"),
         .permission_state = .{},
     });
-    try session.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    try session.appendProgressForTest(.{ .text = @constCast("go") }, .{}, .{});
     session.close();
     return store;
 }
@@ -20967,7 +20922,6 @@ test "an interrupted turn hint is dropped with a trace when the first instance h
 
     var capture = try TraceCapture.start(alloc, "session");
     defer capture.deinit(alloc);
-    defer debug_trace.resetForTest();
     Runtime(InterruptedHintApp).collectInterruptedTurnHint(&app);
     const trace = try capture.finish(alloc);
     defer alloc.free(trace);
@@ -21066,8 +21020,6 @@ const SwitchSaveNoticeApp = struct {
         .content_bottom = 21,
         .divider_top_row = 22,
         .input_row = 23,
-        .divider_bottom_row = 24,
-        .hint_row = 22,
     } },
     metrics: types.Metrics = .{},
     terminal: shell_runtime.TerminalState = .{},
@@ -21423,7 +21375,7 @@ test "a turn end that a close held back is no save failure: a waiting switch sti
     // The turn's pieces are saved, and then the close marks its session, so
     // the session holds back the turn's cancelled end.
     const user: types.UserTurn = .{ .text = @constCast("work") };
-    try v2.appendProgress(user, .{}, .{});
+    try v2.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     _ = session_adapter.closeOpenTurns();
     // /new waits for the turn, and a real save failure finished first.
     app.agent().session_persistence.pending_live_session_policy = .carry_forward;

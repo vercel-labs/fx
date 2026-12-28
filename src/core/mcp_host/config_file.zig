@@ -71,7 +71,7 @@ pub const Removed = struct {
 };
 
 /// The file without `name`, or null when `name` isn't in it.
-pub fn remove(alloc: Allocator, file: File, text: []const u8, name: []const u8) Error!?Removed {
+fn remove(alloc: Allocator, file: File, text: []const u8, name: []const u8) Error!?Removed {
     try requireShallow(text);
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
@@ -560,7 +560,6 @@ test "read takes a file of exactly max_read_bytes and refuses one byte more" {
 }
 
 test "the profile is replaced durably: a held descriptor keeps the old file, the new one is private, and nothing else is left" {
-    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = io_mod.getIo();
     var tmp = testing.tmpDir(.{});
@@ -615,7 +614,6 @@ test "the profile is replaced durably: a held descriptor keeps the old file, the
 }
 
 test "a symlinked profile is refused, and the file it points to is left as it was" {
-    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = io_mod.getIo();
     var tmp = testing.tmpDir(.{});

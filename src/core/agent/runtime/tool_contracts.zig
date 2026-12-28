@@ -100,8 +100,6 @@ pub const ToolExecutionResult = struct {
     cancelled: bool = false,
     status_detail: ?[]const u8 = null,
     failure_kind: ToolFailureKind = .none,
-    diff_entry: ?DiffEntryPayload = null,
-    finish_turn: bool = false,
     system_notice: ?[]const u8 = null,
     interactive_notice: ?types.SemanticNotice = null,
     context_notices: []const []const u8 = &.{},
@@ -171,7 +169,6 @@ pub const ToolExecutionRequest = struct {
     /// Borrowed root-user evidence for subagent execution. This is never
     /// populated from an assistant-authored task prompt.
     root_user_intent_context: []const u8 = "",
-    root_user_messages: []const []const u8 = &.{},
     root_user_evidence_complete: bool = false,
     /// Borrowed caller-owned catalog of images authorized for this call. The
     /// executor must not retain this slice or any attachment pointer.
@@ -198,11 +195,6 @@ pub const ToolExecutionRequest = struct {
     /// The owning agent loop already ran its policy-neutral idempotency and
     /// availability classifiers for this exact effective call.
     classification_complete: bool = false,
-    /// Timeout origin retained across preparation and execution.
-    command_timeout_started_ms: ?i64 = null,
-    /// Continues accepted-byte capture across the prepared execution.
-    command_replay_capture: ?*command_replay_store.Capture = null,
-    command_replay_unavailable: bool = false,
     /// Present for interactive tool calls so streamed command output can stay
     /// attached to the status row that owns this exact call.
     lifecycle_id: ?types.ToolLifecycleId = null,

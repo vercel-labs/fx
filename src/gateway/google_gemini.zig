@@ -230,11 +230,6 @@ pub fn modelsUrl(alloc: Allocator, page_token: ?[]const u8) ![]u8 {
 }
 
 /// Caller owns the returned endpoint URL.
-fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8 {
-    return selectEndpointForRoute(alloc, .api_key, override_url);
-}
-
-/// Caller owns the returned endpoint URL.
 pub fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
     return selectEndpointForRoute(alloc, route, io_mod.getenv(base_url_env));
 }
@@ -409,11 +404,11 @@ pub fn classifyHttpFailure(
                     .retry_after_seconds = parsed_retry_after,
                 };
             }
-            break :blk try planRouteNotEntitledFailure(alloc, parsed_retry_after);
+            break :blk try accountChangeFailure(alloc, plan_not_entitled_cli_message, plan_not_entitled_tui_message, parsed_retry_after);
         },
         .api_key_invalid => blk: {
-            if (route == .api_key) break :blk try refusedApiKeyFailure(alloc, parsed_retry_after);
-            break :blk try planRouteNotEntitledFailure(alloc, parsed_retry_after);
+            if (route == .api_key) break :blk try accountChangeFailure(alloc, refused_api_key_cli_message, refused_api_key_tui_message, parsed_retry_after);
+            break :blk try accountChangeFailure(alloc, plan_not_entitled_cli_message, plan_not_entitled_tui_message, parsed_retry_after);
         },
         .server_error => .{
             .kind = stream_provider.FailureKind.fromHttpStatus(status),
@@ -506,23 +501,15 @@ fn simpleFailurePlan(
     };
 }
 
-fn planRouteNotEntitledFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.Error!HttpFailurePlan {
-    const message = try alloc.dupe(u8, plan_not_entitled_cli_message);
+fn accountChangeFailure(
+    alloc: Allocator,
+    cli_message: []const u8,
+    tui_message: []const u8,
+    retry_after_seconds: ?u64,
+) Allocator.Error!HttpFailurePlan {
+    const message = try alloc.dupe(u8, cli_message);
     errdefer alloc.free(message);
-    const interactive_message = try alloc.dupe(u8, plan_not_entitled_tui_message);
-    return .{
-        .kind = .forbidden,
-        .needs_account_change = true,
-        .message = message,
-        .interactive_message = interactive_message,
-        .retry_after_seconds = retry_after_seconds,
-    };
-}
-
-fn refusedApiKeyFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.Error!HttpFailurePlan {
-    const message = try alloc.dupe(u8, refused_api_key_cli_message);
-    errdefer alloc.free(message);
-    const interactive_message = try alloc.dupe(u8, refused_api_key_tui_message);
+    const interactive_message = try alloc.dupe(u8, tui_message);
     return .{
         .kind = .forbidden,
         .needs_account_change = true,
@@ -1237,7 +1224,7 @@ test "Google Gemini constants match Google docs and 3600s stall budget" {
 
 test "Google Gemini base URL override accepts loopback HTTP only" {
     const alloc = std.testing.allocator;
-    const default_url = try selectInteractionsEndpoint(alloc, null);
+    const default_url = try selectEndpointForRoute(alloc, .api_key, null);
     defer alloc.free(default_url);
     try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/interactions", default_url);
 
@@ -1248,7 +1235,7 @@ test "Google Gemini base URL override accepts loopback HTTP only" {
         "http://[::1]:9001",
     }) |override| {
         errdefer std.debug.print("failed case: {s}\n", .{override});
-        const url = try selectInteractionsEndpoint(alloc, override);
+        const url = try selectEndpointForRoute(alloc, .api_key, override);
         defer alloc.free(url);
         try std.testing.expect(std.mem.endsWith(u8, url, "/v1beta/interactions"));
         try std.testing.expect(std.mem.find(u8, url, "?key=") == null);
@@ -1262,7 +1249,7 @@ test "Google Gemini base URL override accepts loopback HTTP only" {
         "http://user@127.0.0.1:8080",
     }) |bad| {
         errdefer std.debug.print("failed case: {s}\n", .{bad});
-        try std.testing.expectError(error.InvalidE2EGeminiBaseUrl, selectInteractionsEndpoint(alloc, bad));
+        try std.testing.expectError(error.InvalidE2EGeminiBaseUrl, selectEndpointForRoute(alloc, .api_key, bad));
     }
 }
 

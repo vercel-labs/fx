@@ -172,32 +172,6 @@ pub const ObjectSchema = struct {
         return p.properties[obj.props_start + index].name.slice(p.blob);
     }
 
-    pub fn propertyDescription(self: ObjectSchema, index: usize) []const u8 {
-        const p = self.pool.?;
-        const obj = p.objects[self.object_index];
-        return p.properties[obj.props_start + index].description.slice(p.blob);
-    }
-
-    pub fn propertyBounds(self: ObjectSchema, index: usize) ?PropertyBounds {
-        const p = self.pool.?;
-        const obj = p.objects[self.object_index];
-        const idx = p.properties[obj.props_start + index].bounds_index;
-        if (idx == no_index) return null;
-        return p.bounds[idx];
-    }
-
-    pub fn propertyIndex(self: ObjectSchema, name: []const u8) ?usize {
-        const count = self.propertyCount();
-        for (0..count) |i| {
-            if (std.mem.eql(u8, self.propertyName(i), name)) return i;
-        }
-        return null;
-    }
-
-    pub fn hasProperty(self: ObjectSchema, name: []const u8) bool {
-        return self.propertyIndex(name) != null;
-    }
-
     pub fn propertyType(self: ObjectSchema, index: usize) JsonType {
         const p = self.pool.?;
         return p.properties[p.objects[self.object_index].props_start + index].json_type;

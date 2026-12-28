@@ -415,7 +415,7 @@ pub fn Runtime(comptime App: type) type {
             return types.dupePermissionRuleSet(alloc, permissions.mcpRules(mode, app.permission_engine.rules));
         }
 
-        pub fn selectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
+        fn selectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
             _ = try trySelectMode(app, agent, mode, .shortcut);
         }
 
@@ -455,13 +455,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `/permissions reset` on `agent`'s screen: its permission owner goes
-        /// back to ask with no session approvals.
-        pub fn reset(app: *App, agent: *AppAgent) !void {
-            _ = try tryReset(app, agent, .shortcut);
-        }
-
-        /// Resets as `reset` does. The mode change the reset makes (to ask) waits for a ConfigChange hook as
-        /// `trySelectMode` does. `refused` means nothing changed.
+        /// back to ask with no session approvals. The mode change the reset makes
+        /// (to ask) waits for a ConfigChange hook as `trySelectMode` does.
+        /// `refused` means nothing changed.
         pub fn tryReset(app: *App, agent: *AppAgent, origin: ChangeOrigin) !ModeChange {
             const current = modeOf(app, agent);
             if (current != .ask) {
@@ -916,7 +912,7 @@ test "app_permission_runtime reset clears grants before syncing permission state
     app.permission_engine.mode = .auto;
     try app.permission_engine.allow(std.testing.allocator, "run_command", "/tmp/workspace::git status", 0);
 
-    try Runtime(TestApp).reset(&app, (&app).agent());
+    _ = try Runtime(TestApp).tryReset(&app, (&app).agent(), .shortcut);
 
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
     try std.testing.expectEqual(@as(usize, 0), app.permission_engine.grants.items.len);

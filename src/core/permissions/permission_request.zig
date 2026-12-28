@@ -6,7 +6,7 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const max_external_scope_tail_bytes =
+const max_external_scope_tail_bytes =
     file_mutation_contract.max_external_scope_tail_bytes;
 pub const max_tool_arguments_preview_bytes = diff_mod.max_encoded_label_bytes;
 const max_explanation_bytes: usize = 256;
@@ -14,7 +14,7 @@ const max_subagent_origin_bytes: usize = 128;
 /// The longest MCP server or tool name a request carries. MCP tool names are
 /// at most 128 characters, and fx's own server names are short config keys.
 const max_mcp_name_bytes: usize = 256;
-pub const FileApprovalIntent = file_mutation_contract.FileApprovalIntent;
+const FileApprovalIntent = file_mutation_contract.FileApprovalIntent;
 pub const FileApprovalScope = file_mutation_contract.FileApprovalScope;
 
 pub const FileApprovalRequest = struct {

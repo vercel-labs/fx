@@ -184,7 +184,6 @@ pub fn handleNewLibfxSession(
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session_id_owned = false;
     model_owned = false;
@@ -240,7 +239,6 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session_id_owned = false;
     model_owned = false;
@@ -347,7 +345,6 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(4),
         .cancel_flag = .init(false),
-        .pending_prompt_id = null,
     };
     defer active.session_rt.deinit(alloc);
     defer active.sink.close();
@@ -781,7 +778,6 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     sink_owned = false;
     sid_owned = false;
@@ -1198,7 +1194,7 @@ fn loadProjectMcpConfigs(
         choices.choices,
     );
     errdefer workspace.deinit(alloc);
-    traceAcpWorkspaceDiagnostics(workspace.diagnostics.items);
+    builtin_mcp.traceWorkspaceDiagnostics("ACP ", workspace.diagnostics.items);
     // Project servers run in the session's workspace, which a client `cwd`
     // may have moved away from the directory fx was launched in.
     for (workspace.configs.items) |*config| {
@@ -1206,30 +1202,6 @@ fn loadProjectMcpConfigs(
         config.cwd = try alloc.dupe(u8, workspace_root);
     }
     return workspace;
-}
-
-fn traceAcpWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
-    if (!debug_trace.isScopeEnabled("mcp")) return;
-    for (diagnostics) |diagnostic| {
-        var name_buf: [256]u8 = undefined;
-        var variable_buf: [160]u8 = undefined;
-        debug_trace.logf(
-            "mcp",
-            "ACP workspace MCP config skipped cause={s} server={s} field={s} variable={s}",
-            .{
-                @tagName(diagnostic.cause),
-                if (diagnostic.server_name) |name|
-                    debug_trace.terminalPreview(name_buf[0..], name)
-                else
-                    "none",
-                if (diagnostic.environment_field) |field| @tagName(field) else "none",
-                if (diagnostic.environment_variable) |name|
-                    debug_trace.terminalPreview(variable_buf[0..], name)
-                else
-                    "none",
-            },
-        );
-    }
 }
 
 fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8) bool {
@@ -1618,7 +1590,6 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .session_rt = activation.session_rt,
         .mcp_host = activation.mcp_host,
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     // The session lives in `state.active_session` until the next switch,
     // which closes its store first (`releaseActiveSession`).
@@ -4995,7 +4966,7 @@ test "a load of the active journaled libfx session replays the history its journ
     try handleNewLibfxSession(&state, arena, &new_msg);
     const active = &state.active_session.?;
     try active.sink.openJournalForTest(arena, active.session_id, prompt_handler.journalWire(&state), false);
-    try active.session_rt.appendAssistantHistoryTurn(arena, "journaled question", "journaled answer");
+    try active.session_rt.appendHistoryEntry(arena, .{ .assistant = .{ .user = .{ .text = @constCast("journaled question") }, .assistant = @constCast("journaled answer") } });
 
     var load_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-load.jsonl", .{ .read = true });
     defer load_capture.close(io_mod.getIo());
@@ -5221,7 +5192,6 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer {
         state.active_session.?.session_rt.deinit(alloc);
@@ -5330,7 +5300,6 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer {
         state.active_session.?.session_rt.deinit(alloc);
@@ -5414,7 +5383,6 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer if (state.active_session != null) {
         state.active_session.?.session_rt.deinit(alloc);
@@ -5697,10 +5665,10 @@ test "traceAcpWorkspaceDiagnostics emits lines only when mcp scope is enabled" {
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
 
-    traceAcpWorkspaceDiagnostics(&diagnostics);
+    builtin_mcp.traceWorkspaceDiagnostics("ACP ", &diagnostics);
 
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "paint");
-    traceAcpWorkspaceDiagnostics(&diagnostics);
+    builtin_mcp.traceWorkspaceDiagnostics("ACP ", &diagnostics);
     debug_trace.shutdown();
     const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
     defer alloc.free(filtered_trace);
@@ -5708,7 +5676,7 @@ test "traceAcpWorkspaceDiagnostics emits lines only when mcp scope is enabled" {
 
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
-    traceAcpWorkspaceDiagnostics(&diagnostics);
+    builtin_mcp.traceWorkspaceDiagnostics("ACP ", &diagnostics);
     debug_trace.shutdown();
     const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
     defer alloc.free(enabled_trace);
