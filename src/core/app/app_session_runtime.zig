@@ -121,6 +121,11 @@ pub const FolderRelaunch = session_persistence.FolderRelaunch;
 pub fn initPersistence(storage: *Persistence) void {
     Persistence.initInto(storage);
     if (comptime host_target.is_wasm) storage.js_host_store = host_js_store;
+    traceAuthority("instance_init_persistence");
+}
+
+pub noinline fn traceAuthority(step: []const u8) void {
+    debug_trace.eventf("authority", "transition", .{}, "v=1 contract=authority_visibility step={s}", .{step});
 }
 
 /// The wasm host's snapshot store, for the terminal app's sessions.
@@ -1463,6 +1468,7 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
+            traceAuthority("session_publish");
             agent.session_persistence.history_ran_here = true;
         }
 
@@ -3192,6 +3198,7 @@ pub fn Runtime(comptime App: type) type {
             const v2 = task.takeSession();
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
+            traceAuthority("session_publish");
             agent.session_persistence.history_ran_here = task.ran_only_here and !task.request.fork;
             errdefer closeWritableSession(app, agent);
             syncTranscriptWindowSaveMode(app, agent);
@@ -3489,6 +3496,7 @@ pub fn Runtime(comptime App: type) type {
 
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
+            traceAuthority("session_publish");
             v2_owned = false;
             errdefer closeWritableSession(app, agent);
             // Before the replay: the resume projection copies the window's
@@ -4416,12 +4424,15 @@ pub fn Runtime(comptime App: type) type {
             var resumed = try v2.durableState(app.alloc, app.workspace_root);
             defer resumed.deinit(app.alloc);
             agent.session_persistence.v2 = v2;
+            traceAuthority("session_publish");
             // A subagent captures its own turns as the first agent does (D98).
             agent.session_persistence.workspace_capture = app.main_agent.session_persistence.workspace_capture;
             v2_owned = false;
             errdefer {
                 clearAcceptedInputHooks(agent);
                 agent.session_persistence.v2 = null;
+                traceAuthority("session_unpublish");
+                traceAuthority("session_close_begin");
                 v2.close();
             }
             try restoreChildState(app, agent, resumed.state);
@@ -6438,8 +6449,10 @@ pub fn Runtime(comptime App: type) type {
         /// ParentOutlivesChildren).
         fn disableSubagentHost(app: *App, agent: *AppAgent) void {
             if (agent.session_persistence.subagent_host) |host| {
+                traceAuthority("host_close_begin");
                 host.deinit();
                 agent.session_persistence.subagent_host = null;
+                traceAuthority("host_unpublish");
             }
             if (agent.session_persistence.v2_children) |children| {
                 children.deinit();
@@ -8948,8 +8961,10 @@ pub fn Runtime(comptime App: type) type {
             }
             app_lifecycle.CloseTrace.begin("subagent_host_close");
             disableSubagentHost(app, agent);
+            traceAuthority("session_close_begin");
             v2.close();
             agent.session_persistence.v2 = null;
+            traceAuthority("session_unpublish");
             agent.session_persistence.history_ran_here = false;
             return handoff;
         }
@@ -8982,6 +8997,7 @@ pub fn Runtime(comptime App: type) type {
                 app.alloc.destroy(children);
                 return;
             };
+            traceAuthority("host_publish");
             agent.session_persistence.v2_children = children;
             bindToolboxBehind(app, agent.session_persistence.subagent_host.?);
             // The person answers every agent's prompts in the terminal, so a
@@ -8995,6 +9011,10 @@ pub fn Runtime(comptime App: type) type {
                 // and its children are as deep as fx nests.
                 host.owner_has_parent = agent.role == .subagent;
                 host.authority_resolver.children_nest = agent.role != .subagent;
+            }
+            traceAuthority("host_configured");
+            if (comptime @hasDecl(App, "postSubagentReport")) {
+                const host = agent.session_persistence.subagent_host.?;
                 if (comptime runtime_profile.allows(App, .auto_upgrade)) {
                     // Saves the continuations before the reports below, so
                     // the fold skips the works they replace. Their slots start

@@ -5360,8 +5360,10 @@ pub fn Runtime(comptime App: type) type {
             shareRestartPhase(app, &child.agent);
             installCooperativePulse(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
-            defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            try app.child_agents.append(app.alloc, child);
+            const appended = app.child_agents.append(app.alloc, child);
+            app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            try appended;
+            app_session_runtime.traceAuthority("instance_publish");
             return child;
         }
 
@@ -5369,8 +5371,10 @@ pub fn Runtime(comptime App: type) type {
         /// trace, with the host as its parent.
         pub fn nameInstance(app: *App, child: *ChildAgent, session_id: ?[]const u8) !void {
             const id = try app.alloc.dupe(u8, session_id orelse "instance");
+            app_session_runtime.traceAuthority("child_id_free");
             app.alloc.free(child.id);
             child.id = id;
+            app_session_runtime.traceAuthority("child_id_swap");
             child.agent.worker.trace_agent = child.id;
             child.agent.worker.trace_registered = true;
             debug_trace.eventf("host", "agent_registered", .{}, "agent={s} parent=host", .{child.id});
@@ -5417,6 +5421,7 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            app_session_runtime.traceAuthority("first_instance_unpublish");
             if (comptime hasFullAgentsMenu()) {
                 const menu = &app.instances.agents_menu;
                 if (menu.monitor_owner == .first) menu.monitor_owner = .none;
@@ -5690,14 +5695,17 @@ pub fn Runtime(comptime App: type) type {
                 var buffer: program_status.SubagentReportBuffer = undefined;
                 if (child.status_record.clear(&buffer, child.id)) |report| app.writeProgramStatus(report);
             }
+            var removed = false;
             {
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
                 defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
                 for (app.child_agents.items, 0..) |entry, index| if (entry == child) {
                     _ = app.child_agents.orderedRemove(index);
+                    removed = true;
                     break;
                 };
             }
+            if (removed) app_session_runtime.traceAuthority("child_unpublish");
             if (comptime @hasField(App, "instances")) {
                 const menu = &app.instances.agents_menu;
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
@@ -6120,7 +6128,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn shutdownInContext(context: void, app: *App, agent: *agents.Agent) anyerror!void {
             try closeInContext(context, app, agent);
-            app_lifecycle.CloseTrace.begin("worker_cleanup");
             try freeInContext(context, app, agent);
         }
 
@@ -6158,6 +6165,8 @@ pub fn Runtime(comptime App: type) type {
         /// Frees `agent`'s state, once `closeInContext` closed it and no slot
         /// thread holds its worker.
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
+            app_lifecycle.CloseTrace.begin("worker_cleanup");
+            app_session_runtime.traceAuthority("agent_free_begin");
             agent.managed_executions.deinit();
             if (comptime monitor.supported and agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
             // Its waiting prompt and the ones held behind it never reached its worker. Their image snapshot
