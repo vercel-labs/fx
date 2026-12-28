@@ -69,6 +69,7 @@ const CheckName = enum {
     state,
     session,
     sessions,
+    intercom,
     git,
     gh,
     skills,
@@ -80,7 +81,7 @@ const CheckName = enum {
             .config, .env, .hooks, .env_secrets, .fast_talker, .startup, .profiles => .config,
             .auth, .provider, .model => .auth,
             .mcp_config, .mcp => .mcp,
-            .state, .session, .sessions => .sessions,
+            .state, .session, .sessions, .intercom => .sessions,
             .git, .gh => .git,
             .skills => .skills,
             .themes => .themes,
@@ -660,6 +661,9 @@ fn formatConfigLoadFailure(alloc: Allocator, prefix: []const u8, err: anyerror) 
     return alloc.print("{s}: {f}", .{ prefix, error_words.of(err) });
 }
 
+/// Optional callback appending native-only Intercom checks during session doctor.
+const IntercomCheckFn = *const fn (*std.ArrayList(Check), Allocator, bool) anyerror!void;
+
 /// How `appendStateChecks` checks the saved sessions.
 pub const StateOptions = struct {
     orphans: session_adapter.OrphanSweep = .count,
@@ -672,6 +676,8 @@ pub const StateOptions = struct {
     /// The limit `stop` enforces, in milliseconds, for the report; null when
     /// there is none.
     limit_ms: ?i64 = null,
+    /// Appended after session checks when provided by the native CLI surface.
+    intercom_check: ?IntercomCheckFn = null,
 };
 
 /// Reports damaged sessions, and counts side folders whose session is gone
@@ -740,6 +746,10 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         try appendCheckOwned(checks, alloc, .sessions, .ok, detail);
     }
     try appendSessionsCountCheck(checks, alloc, report.sessions, report.latest orelse "", report.unconverted > 0);
+    if (options.intercom_check) |check_intercom| {
+        if (options.halt) |halt| if (halt.requested(halt.context)) return;
+        try check_intercom(checks, alloc, options.orphans == .remove);
+    }
 }
 
 fn keptFoldersDetail(alloc: Allocator, kept: usize) ![]u8 {
@@ -2135,4 +2145,60 @@ test "git config null byte warns in doctor git check" {
     try std.testing.expectEqual(@as(usize, 1), checks.items.len);
     try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
     try std.testing.expect(std.mem.find(u8, checks.items[0].detail, "null byte") != null);
+}
+
+test "appendStateChecks skips intercom_check after halt but still runs it after deadline stop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+
+    const Flag = struct {
+        fn requested(context: *anyopaque) bool {
+            const flag: *const bool = @ptrCast(context);
+            return flag.*;
+        }
+    };
+    const Probe = struct {
+        var calls: usize = 0;
+        fn run(_: *std.ArrayList(Check), _: Allocator, _: bool) anyerror!void {
+            calls += 1;
+        }
+    };
+
+    Probe.calls = 0;
+    var halted = true;
+    var stopped = false;
+    {
+        var checks: std.ArrayList(Check) = .empty;
+        defer releaseChecks(alloc, &checks);
+        try appendStateChecks(&checks, alloc, .{
+            .orphans = .remove,
+            .halt = .{ .context = &halted, .requested = Flag.requested },
+            .intercom_check = Probe.run,
+        });
+        try std.testing.expectEqual(@as(usize, 0), Probe.calls);
+    }
+
+    halted = false;
+    stopped = true;
+    {
+        var checks: std.ArrayList(Check) = .empty;
+        defer releaseChecks(alloc, &checks);
+        try appendStateChecks(&checks, alloc, .{
+            .orphans = .remove,
+            .stop = .{ .context = &stopped, .requested = Flag.requested },
+            .halt = .{ .context = &halted, .requested = Flag.requested },
+            .intercom_check = Probe.run,
+        });
+        try std.testing.expectEqual(@as(usize, 1), Probe.calls);
+    }
 }
