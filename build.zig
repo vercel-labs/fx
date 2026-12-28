@@ -144,6 +144,7 @@ pub fn build(b: *std.Build) void {
 
     attachColdBlobs(b, exe.root_module);
     attachProtocol(b, exe.root_module);
+    attachLibfxHooks(b, exe.root_module);
     if (coverage_dir) |dir| {
         attachCoverage(b, exe, target, optimize, dir, null);
     }
@@ -171,6 +172,7 @@ pub fn build(b: *std.Build) void {
     watcher_session_manager.addImport("testing_permissions", testing_permissions);
     attachColdBlobs(b, watcher_check.root_module);
     attachProtocol(b, watcher_check.root_module);
+    attachLibfxHooks(b, watcher_check.root_module);
     watcher_check.expect_errors = .{ .contains = "a gateway request's watcher runs beside the request, so a single-threaded build cannot send one" };
     const watcher_check_step = b.step("check-single-threaded-watcher", "Check that a single-threaded build refuses the gateway's cancel watcher");
     watcher_check_step.dependOn(&watcher_check.step);
@@ -297,6 +299,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&runTests(b, protocol_tests).step);
+    // The libfx hooks module's tests (attachLibfxHooks). Zig runs a test only
+    // in the build whose root module holds its file, so fx's own tests skip them.
+    const libfx_hooks_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/libfx/hooks/hooks.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&runTests(b, libfx_hooks_tests).step);
     test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("build_test_env.zig"),
         .target = target,
@@ -400,6 +410,7 @@ pub fn build(b: *std.Build) void {
 
     attachColdBlobs(b, benchmark_exports_mod);
     attachProtocol(b, benchmark_exports_mod);
+    attachLibfxHooks(b, benchmark_exports_mod);
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
     run_bench.addPassthruArgs();
@@ -796,6 +807,7 @@ fn addWasmArtifact(
     const install_wasm = b.addInstallArtifact(wasm_exe, .{});
     attachColdBlobs(b, wasm_exe.root_module);
     attachProtocol(b, wasm_exe.root_module);
+    attachLibfxHooks(b, wasm_exe.root_module);
     const wasm_step = b.step(name ++ "-wasm", description);
     wasm_step.dependOn(&install_wasm.step);
     b.getInstallStep().dependOn(&install_wasm.step);
@@ -898,6 +910,7 @@ fn addNapiArtifact(
     lib.linker_allow_shlib_undefined = true;
     attachColdBlobs(b, lib.root_module);
     attachProtocol(b, lib.root_module);
+    attachLibfxHooks(b, lib.root_module);
     if (coverage_dir) |dir| {
         attachCoverage(b, lib, target, napi_optimize, dir, true);
     }
@@ -1289,6 +1302,7 @@ fn createFuzzFxRoot(
     });
     attachColdBlobs(b, fuzz_root);
     attachProtocol(b, fuzz_root);
+    attachLibfxHooks(b, fuzz_root);
     fuzz_root.addImport("build_options", build_options_module);
     fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_root.addImport("fuzz_seed", fuzz_seed);
@@ -1460,4 +1474,21 @@ fn attachProtocol(b: *std.Build, mod: *std.Build.Module) void {
         break :blk created;
     };
     mod.addImport("protocol", protocol);
+}
+
+var cached_libfx_hooks: ?*std.Build.Module = null;
+
+/// Gives `mod` the module `libfx_hooks`, src/libfx/hooks/, which host code
+/// imports by name. A module's files can import only files in its own folder,
+/// so a file in src/libfx/hooks/ that imports one outside it does not build.
+/// The module takes its target and options from each root module that imports it.
+fn attachLibfxHooks(b: *std.Build, mod: *std.Build.Module) void {
+    const libfx_hooks = cached_libfx_hooks orelse blk: {
+        const created = b.createModule(.{
+            .root_source_file = b.path("src/libfx/hooks/hooks.zig"),
+        });
+        cached_libfx_hooks = created;
+        break :blk created;
+    };
+    mod.addImport("libfx_hooks", libfx_hooks);
 }

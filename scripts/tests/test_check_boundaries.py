@@ -198,6 +198,7 @@ class Repo:
             shutil.copy(check, self.path / "scripts" / check.name)
         self.write({name: "" for name in NAMED_FILES})
         self.write({f"{folder}/{door}": "" for folder, door in FRONT_DOORS.values()})
+        self.write({"src/libfx/hooks/hooks.zig": "", "src/host/hooks/hooks.zig": ""})
         self.write({place if place.endswith(".zig") else f"{place}/placeholder.zig": "" for place in NO_REACH_PLACES})
         # The toolbox rule's constant, which its module must declare.
         self.write({"src/core/tooling/toolbox.zig": 'pub const tool_name = "toolbox";\n'})

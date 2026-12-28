@@ -717,6 +717,28 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "The regex front door that hooks import does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
             globals=True,
         ),
+        OwnImports(
+            "src/libfx/hooks",
+            "The libfx hooks module decides and imports only std and its own files:",
+        ),
+        Scan(
+            "src/libfx/hooks",
+            (
+                r"std\.Io(?!\.Writer)",
+                r"std\.(?:fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
+                r"std\.crypto\.random(?![A-Za-z0-9_])",
+                r"std\.debug\.print",
+                r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
+            ),
+            "The libfx hooks module does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals:",
+            globals=True,
+        ),
+        OwnImports(
+            "src/host/hooks",
+            "The host hooks module may import only std, its own files, the libfx hooks module, and the shared helpers it runs on:",
+            names=frozenset({"std", "libfx_hooks"}),
+            paths=("src/core/shared/debug_trace.zig", "src/core/shared/input_loop_guard.zig"),
+        ),
     ),
     "indexer": (
         FrontDoor("src/core/indexer", "indexer.zig", "Only src/core/indexer/indexer.zig may be imported from outside the indexer:"),

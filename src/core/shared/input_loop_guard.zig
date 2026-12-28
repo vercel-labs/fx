@@ -90,6 +90,11 @@ pub fn leave() void {
     on_input_loop = false;
 }
 
+/// Whether the calling thread is the input loop entered with `enter`.
+pub fn onInputLoop() bool {
+    return on_input_loop;
+}
+
 /// Reports work that is about to wait on something outside the calling
 /// thread, such as a server, a child process, or another thread. `kind` names
 /// the door it goes through. Work on any other thread passes silently, and so
