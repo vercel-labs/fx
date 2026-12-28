@@ -573,6 +573,7 @@ fn expectedPermissionDeniedMessage(reason: types.ToolPermissionDenialReason) ?[]
         .review_caution => "Action held after safety review",
         .review_evidence_incomplete => "Safety review evidence incomplete; action held",
         .review_unavailable => "Safety reviewer unavailable; action held",
+        .control_file => "only you can change this file",
         .policy_denied, .permission_required => null,
     };
 }

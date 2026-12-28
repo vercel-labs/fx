@@ -13349,7 +13349,7 @@ test "execution replay preserves permission denial reasons" {
     var results: [reasons.len]types.PersistedToolResult = undefined;
     for (reasons, 0..) |reason, index| {
         outputs[index] = switch (reason) {
-            .review_caution, .review_evidence_incomplete, .review_unavailable => try tool_result_errors.toolReviewHeldJson(
+            .review_caution, .review_evidence_incomplete, .review_unavailable, .control_file => try tool_result_errors.toolReviewHeldJson(
                 alloc,
                 "run_command",
                 reason,

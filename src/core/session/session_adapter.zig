@@ -57,6 +57,7 @@ const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
 const compactor = @import("../compactor/compactor.zig");
+const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
@@ -8429,6 +8430,28 @@ const TurnNumbers = struct {
 /// kept). A turn a crash or close ended has no `interruption` item and
 /// comes back interrupted: `failed` after a crash, `cancelled` after a
 /// close. Caller owns the result.
+const VerifiedTurns = struct { items: [][]u8, complete: bool, damaged: bool };
+fn collectVerifiedUserTurnsBefore(src: Source, alloc: Allocator, stop_offset: u64) !VerifiedTurns {
+    var scratch = std.heap.ArenaAllocator.init(src.store.manager.gpa);
+    defer scratch.deinit();
+    const Collector = struct {
+        sa: Allocator,
+        turns: std.ArrayList([]const u8) = .empty,
+        pub fn turn(self: *@This(), v: types.HistoryTurn, _: ?u64) !void {
+            defer types.freeHistoryTurn(self.sa, v);
+            if (v != .compacted_summary and (if (v == .assistant) v.assistant.user else v.interrupted.user).author == .user and (if (v == .assistant) v.assistant.user else v.interrupted.user).text.len > 0) try self.turns.append(self.sa, try self.sa.dupe(u8, (if (v == .assistant) v.assistant.user else v.interrupted.user).text));
+        }
+        pub fn summary(_: *@This(), _: []const u8) !void {}
+    };
+    var col: Collector = .{ .sa = scratch.allocator() };
+    var damaged = false;
+    var sink = ReplaySink.init(&col);
+    sink.damaged = &damaged;
+    sink.stop_offset = stop_offset;
+    try replay(src, col.sa, .start, null, sink);
+    const p = try auto_classifier_context.packVerifiedUserTurns(alloc, col.turns.items, !damaged);
+    return .{ .items = p.items, .complete = p.complete, .damaged = damaged };
+}
 fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, numbers: ?TurnNumbers) !Restored {
     var restored = try settingsFrom(alloc, sa, state);
     errdefer restored.deinit(alloc);
@@ -8480,6 +8503,10 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             covered = .{ .tool_steps = start.keep_tool_steps, .steering = start.keep_steering };
             from = .{ .at = try src.findTurnStart(cursor, start.keep_from_turn.?) };
         };
+        const res: VerifiedTurns = if ((if (from == .at) from.at.offset else offset) == 0) .{ .items = history.items[0].compacted_summary.root_user_messages, .complete = true, .damaged = false } else collectVerifiedUserTurnsBefore(src, alloc, if (from == .at) from.at.offset else offset) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else .{ .items = history.items[0].compacted_summary.root_user_messages, .complete = false, .damaged = true };
+        history.items[0].compacted_summary.root_user_messages = res.items;
+        history.items[0].compacted_summary.root_user_messages_complete = res.complete;
+        history.items[0].compacted_summary.verified_root_user_messages = !res.damaged;
     }
     const cycle_start: u64 = switch (from) {
         .at => |cursor| cursor.offset,

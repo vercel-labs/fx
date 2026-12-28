@@ -10369,7 +10369,7 @@ pub const TranscriptRuntime = struct {
                 .completed
             else
                 .failed,
-            if (deferred or permission_denied) null else presentation_result,
+            if (deferred) null else if (permission_denied) (if (tool_result_errors.isToolReviewHeldOutput(result.output)) result.output else null) else presentation_result,
             if (deferred or permission_denied) null else .{
                 .output_handle = if (shell_command or has_plain_display) null else result.output_handle,
                 .preview = projected_shell_result orelse result.preview,
@@ -25344,4 +25344,19 @@ test "a live tool group on a full screen never shows fewer lines than a frame pa
 
 test "every saved input of the live_tool_rows fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").live_tool_rows, live_tool_rows_buffer_bytes);
+}
+
+test "auto_review attachHistoricalToolDetail preserves tool_review_held result on resume" {
+    const alloc = std.testing.allocator;
+    var rt: TranscriptRuntime = .{};
+    defer rt.deinit(alloc);
+    const caution_json = "{\"error\":{\"type\":\"tool_review_held\",\"tool_name\":\"shell\",\"reason\":\"review_caution\",\"held\":true,\"advice\":\"Push was not asked for in this chat.\",\"suggestion\":\"x\"}}";
+    const ctrl_json = "{\"error\":{\"type\":\"tool_review_held\",\"tool_name\":\"write_file\",\"reason\":\"control_file\",\"held\":true,\"advice\":\"only you can change this file\",\"target\":\"~/.fx/settings.json\",\"suggestion\":\"x\"}}";
+    const deny_json = "{\"error\":{\"type\":\"tool_permission_denied\",\"tool_name\":\"shell\",\"reason\":\"policy_denied\",\"denied\":true,\"suggestion\":\"x\"}}";
+    try rt.attachHistoricalToolDetail(alloc, 1, .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git push\"}" }, .command, .{ .tool_call_id = @constCast("c1"), .tool_name = @constCast("shell"), .status = .failure, .output = @constCast(caution_json), .output_bytes = caution_json.len, .stored_output_bytes = caution_json.len });
+    try rt.attachHistoricalToolDetail(alloc, 2, .{ .id = "c2", .name = "write_file", .arguments_json = "{\"path\":\"link\"}" }, .write, .{ .tool_call_id = @constCast("c2"), .tool_name = @constCast("write_file"), .status = .failure, .output = @constCast(ctrl_json), .output_bytes = ctrl_json.len, .stored_output_bytes = ctrl_json.len });
+    try rt.attachHistoricalToolDetail(alloc, 3, .{ .id = "c3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"rm -rf /\"}" }, .command, .{ .tool_call_id = @constCast("c3"), .tool_name = @constCast("shell"), .status = .failure, .output = @constCast(deny_json), .output_bytes = deny_json.len, .stored_output_bytes = deny_json.len });
+    try std.testing.expectEqualStrings(caution_json, rt.toolDetailPtr(1).?.result.?);
+    try std.testing.expectEqualStrings(ctrl_json, rt.toolDetailPtr(2).?.result.?);
+    try std.testing.expect(rt.toolDetailPtr(3).?.result == null);
 }

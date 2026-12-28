@@ -2514,6 +2514,7 @@ fn formatToolAction(
         return formatMissingSpecToolAction(arena, state, denied_label, call.name);
     if (try tool_presentation.formatRunCommandActivity(arena, ctx.tool_registry, ctx.workspace_root, call)) |activity| {
         defer arena.free(activity.detail);
+        if (state == .denied and std.mem.eql(u8, denied_label orelse "", "Held")) if (display_target) |target| return formatToolActionValue(arena, "Held", target);
         const base_label = if (activity.compatibility_tool) |compatibility_tool|
             specLabel(compatibility_tool, state, denied_label)
         else if (try ownCommandLabel(arena, spec, call, state, denied_label)) |own|

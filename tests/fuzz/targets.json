@@ -1931,6 +1931,12 @@
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "auto_review_v4",
+      "module": "fx",
+      "test": "auto_review classifies, matches, formats, and parses or refuses fuzzed bytes cleanly",
+      "iterations": 400000
     }
   ]
 }

@@ -795,7 +795,7 @@ fn streamAgentCompletion(
     // provider context; title side calls use `side_call` so they never steal
     // foreground's pre-warmed socket or stall behind its longer drain budget.
     const pools: ?*http_pool.PoolPair = if (context) |ctx| @ptrCast(@alignCast(ctx)) else null;
-    const is_side = request.purpose == .title;
+    const is_side = request.purpose == .title or request.purpose == .permission_review;
     const credential_source = request.credential.credentialSource();
     if (credential_source == .configured) return agent_stream_provider_contract.failResult(error.ConfiguredCredentialCannotAuthorizeGateway);
     if (credential_source == .chatgpt_subscription or

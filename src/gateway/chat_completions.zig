@@ -484,7 +484,7 @@ fn fetch_cli_catalog(raw: ?*anyopaque, alloc: Allocator, input: gateway_provider
 const Review = struct { definition: *const definitions.Definition, input: classifier.ProviderInput };
 fn review(raw: ?*anyopaque, alloc: Allocator, input: classifier.ProviderInput, request: classifier.ReviewRequest) !classifier.ParseOutcome {
     var state = Review{ .definition = definition_at(raw), .input = input };
-    return classifier.Reviewer.withTransportModel(.{ .context = &state, .build_fn = build_review, .send_fn = send_review }, input.cancel_flag, classifier.Reviewer.default_timeout_ms, state.definition.reviewer_model orelse request.review_turn.model).review(alloc, request);
+    return classifier.Reviewer.withTransportModel(.{ .context = &state, .build_fn = build_review, .send_fn = send_review }, input.cancel_flag, classifier.Reviewer.default_timeout_ms, if (input.reviewer_model.len > 0) input.reviewer_model else (state.definition.reviewer_model orelse request.review_turn.model)).review(alloc, request);
 }
 fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const u8, instructions: []const types.ChatMessage, messages: []const types.ChatMessage, follow_up: []const types.ChatMessage, target_id: []const u8, deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool)) ![]u8 {
     // This reviewer does not read stored answers, so it never gets read turns.
@@ -496,7 +496,7 @@ fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const
     // call stays out of the request; the user message carries the exact action
     // and its call ID as text (`tests/tla/auto_classifier/ReviewPacket.tla`
     // ReviewNeverRejected, NoReasoningToReviewer).
-    const context = try review_messages.pendingToolReviewContext(alloc, messages, target_id, deadline, cancel);
+    const context: []const types.ChatMessage = if (messages.len == 1 and messages[0].role == .user and messages[0].tool_calls.len == 0) messages else try review_messages.pendingToolReviewContext(alloc, messages, target_id, deadline, cancel);
     debug_trace.logf("permission", "event=auto_review_pending_call_omitted reason=chat_completions_text_only target_call_id={s}", .{target_id});
     const output_limit = if (state.definition.metadata_for(model)) |metadata| @min(metadata.max_output_tokens orelse 2048, 2048) else 2048;
     return build(@ptrCast(@constCast(state.definition)), alloc, .{ .model = model, .instructions = instructions, .messages = context, .tools = .{ .additional_functions = &.{classifier.function_schema} }, .tool_choice = .required, .provider_options = .{}, .max_output_tokens = output_limit });
@@ -988,4 +988,25 @@ test "a custom connection's Fast Talker reply: a refused model is one failure se
         try std.testing.expectEqual(@as(usize, 3), custom.harness.server.received().len);
         try custom.harness.expectNoGatewayRequest();
     }
+}
+
+test "auto_review chat_completions review honors input.reviewer_model override" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc, "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://localhost:1234/v1\",\"auth\":{\"type\":\"none\"}}}");
+    defer registry.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "cc.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, path, "permission");
+    _ = try review(@ptrCast(@constCast(registry.get("local").?)), alloc, .{ .credential = "tok", .reviewer_model = "override-cc", .cancel_flag = &cancel }, .{ .review_turn = .{ .model = "m", .pending_assistant = .{ .role = .assistant }, .target_call_id = "", .origin = .root }, .targets = &.{}, .action = .{ .command = .{ .command = "ls", .resolved_cwd = "/tmp", .background = false, .target_os = .linux, .environment = .{ .clean = "/bin/sh" } } } });
+    debug_trace.shutdown();
+    const log = try tmp.dir.readFileAlloc(std.testing.io, "cc.log", alloc, .limited(16 * 1024));
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "reviewer_model=override-cc ") != null);
 }

@@ -463,6 +463,8 @@ test {
     _ = @import("core/permissions/approval_prompt.zig");
     _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/permissions/auto_classifier_context.zig");
+    _ = @import("core/permissions/auto_review.zig");
+    _ = @import("core/permissions/auto_review_test.zig");
     _ = @import("core/permissions/command_admission.zig");
     _ = @import("core/permissions/control_file_targets.zig");
     _ = @import("core/permissions/direct_command.zig");

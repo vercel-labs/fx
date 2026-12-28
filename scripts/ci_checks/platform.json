@@ -665,6 +665,19 @@
       },
       "why": "Fuzz target attached_selection covering src/builtins/context.zig."
     },
+    "fuzz:auto_review_v4": {
+      "covers": [
+        "src/core/permissions/auto_review.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/auto_review_v4/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "auto_review_v4"
+      },
+      "why": "Fuzz target auto_review_v4 covering src/core/permissions/auto_review.zig."
+    },
     "fuzz:base64_decode": {
       "covers": [
         "src/core/shared/base64_decode.zig"

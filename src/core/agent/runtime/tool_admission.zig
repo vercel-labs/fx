@@ -39,7 +39,7 @@ const TerminalValidationDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const RetryIdentity = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const max_turn_review_holds: usize = 64;
-const max_turn_unavailable_reviews: usize = 64;
+pub const max_turn_unavailable_reviews: usize = 64;
 const max_consecutive_malformed_argument_batches: usize = 3;
 const max_identical_failure_entries: usize = 256;
 pub const max_rejected_argument_bytes: usize = file_mutation_contract.max_preparation_bytes;
@@ -91,7 +91,7 @@ pub const TurnReviewCache = struct {
                 if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
                 return;
             },
-            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => return,
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .control_file, .policy_denied, .permission_required => return,
         }
         const exact_id = permissionActionId(call);
         for (self.holds.items) |entry| {
@@ -121,7 +121,7 @@ pub const TurnReviewCache = struct {
                     .detail = .{ .evidence_incomplete = explanation },
                 });
             },
-            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .review_unavailable, .policy_denied, .permission_required => unreachable,
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .review_unavailable, .control_file, .policy_denied, .permission_required => unreachable,
         }
     }
 
@@ -1659,6 +1659,7 @@ pub noinline fn permissionDeniedStatusLabel(reason: types.ToolPermissionDenialRe
         .review_caution => "Safety caution",
         .review_evidence_incomplete => "Review evidence incomplete",
         .review_unavailable => "Review unavailable",
+        .control_file => "Held",
         .policy_denied => "Denied",
         .permission_required => "Permission required",
     };

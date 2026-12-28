@@ -255,6 +255,7 @@ pub fn expandPendingToolReviewMessages(
 ) ![]ChatMessage {
     const budget = BuildBudget{ .deadline = deadline, .cancel_flag = cancel_flag };
     try budget.check();
+    if (messages.len == 1 and messages[0].role == .user and messages[0].tool_calls.len == 0) return alloc.dupe(ChatMessage, messages);
     try validatePendingToolReviewMessages(alloc, messages, target_call_id, budget);
     try budget.check();
 

@@ -410,7 +410,7 @@ const FileTargetPolicyDecision = union(enum) {
 /// files the same two ways). A process with no home folder has no trust file, so nothing is refused. Names compare as
 /// a folding file system compares them (`name_fold.zig`), because on macOS a name that differs in case, or in a letter
 /// APFS reads as an ASCII one, can be the same file.
-fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
+pub fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     const home = io_mod.homeDir() orelse return false;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

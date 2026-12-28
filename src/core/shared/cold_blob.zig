@@ -100,6 +100,7 @@ pub const review_policy = LazyBlob(
     cold_blobs.review_policy_compressed,
     cold_blobs.review_policy_raw_len,
 );
+pub const auto_review_policy = LazyBlob("auto_review_policy", cold_blobs.auto_review_policy_compressed, cold_blobs.auto_review_policy_raw_len);
 
 pub const bring_back = LazyBlob(
     "bring_back",

@@ -75,6 +75,14 @@ ReviewWait review-wait-mutation-parent-word RunsOnlyApproved
 ReviewWait review-wait-mutation-unbounded RetriesBounded
 ReviewWait review-wait-mutation-runs-unavailable RunsOnlyApproved
 ReviewWait review-wait-mutation-no-review-again ReviewsAgain
+ReviewWait review-wait-v4 -
+ReviewWait review-wait-v4-mutant-prompts-unavail V4NeverAsksOnAutoReview
+ReviewWait review-wait-v4-mutant-prompts-control V4ControlFileAlwaysHeld
+ReviewWait review-wait-v4-mutant-runs-timeout V4RunsOnlyApproved
+ReviewWait review-wait-v4-mutant-retry-permanent V4NoRetryAfterPermanent
+AutoReviewV4Trust auto-review-v4-trust -
+AutoReviewV4Trust mutant-dirty-exec-direct DirtyExecNeverSkipsReview
+AutoReviewV4Trust mutant-trust-unsafe-fallback TrustFileUnsafeNeverTrusts
 TrustedContext trusted-context-b -
 TrustedContext trusted-context-a -
 TrustedContext trusted-context-today TrustOnlyUser

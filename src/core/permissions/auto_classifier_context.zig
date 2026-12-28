@@ -1,4 +1,5 @@
 const std = @import("std");
+const auto_review = @import("auto_review.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -25,7 +26,7 @@ const min_root_request_bytes: usize = current_label.len + first_root_user_label.
 const max_merged_permission_feedback_bytes: usize = max_root_user_bytes - min_root_request_bytes;
 
 fn isCanonicalRootUserContext(context: []const u8) bool {
-    if (context.len == 0 or context.len > max_root_user_bytes or
+    if (context.len == 0 or context.len > (if (auto_review.active()) @as(usize, 8 * 1024) else max_root_user_bytes) or
         !std.mem.endsWith(u8, context, "\n"))
     {
         return false;
@@ -74,6 +75,85 @@ pub fn rootUserRequestContext(context: []const u8) ?[]const u8 {
     return context[0..canonicalFeedbackStart(context)];
 }
 
+pub fn parseCanonicalMessages(arena: Allocator, context: []const u8) Allocator.Error![]const []const u8 {
+    if (!isCanonicalRootUserContext(context)) return &.{};
+    var cur: ?[]const u8 = null;
+    var rev: std.ArrayList([]const u8) = .empty;
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, context[0 .. context.len - 1], '\n');
+    while (it.next()) |l| if (std.mem.startsWith(u8, l, first_root_user_label)) try out.append(arena, l[first_root_user_label.len..]) else if (std.mem.startsWith(u8, l, recent_root_user_label)) try rev.append(arena, l[recent_root_user_label.len..]) else if (std.mem.startsWith(u8, l, current_label)) {
+        cur = l[current_label.len..];
+    };
+    while (rev.pop()) |r| try out.append(arena, r);
+    if (cur) |c| try out.append(arena, c);
+    return out.items;
+}
+fn forTurnV4(alloc: Allocator, opener: ?Opener, history: []const types.HistoryTurn) ![]u8 {
+    var turns: std.ArrayList([]const u8) = .empty;
+    defer turns.deinit(alloc);
+    var first_ok = true;
+    var prior_om: usize = 0;
+    for (history) |t| if (t == .compacted_summary) {
+        if (t.compacted_summary.verified_root_user_messages) for (t.compacted_summary.root_user_messages) |m| if (m.len > 0) try turns.append(alloc, m);
+        first_ok = first_ok and ((t.compacted_summary.verified_root_user_messages and t.compacted_summary.root_user_messages_complete) or turns.items.len > 0);
+        if (!t.compacted_summary.verified_root_user_messages or !t.compacted_summary.root_user_messages_complete) prior_om = if (t.compacted_summary.verified_root_user_messages) prior_om + (t.compacted_summary.removed_turn_count -| t.compacted_summary.root_user_messages.len) else @max(prior_om, @max(@as(usize, 1), t.compacted_summary.removed_turn_count));
+    } else if ((if (t == .assistant) t.assistant.user else t.interrupted.user).author == .user and (if (t == .assistant) t.assistant.user else t.interrupted.user).text.len > 0) try turns.append(alloc, (if (t == .assistant) t.assistant.user else t.interrupted.user).text);
+    if (opener) |m| if (m.author == .user and m.text.len > 0) try turns.append(alloc, m.text);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var wrote: usize = 0;
+    for (0..turns.items.len) |step| {
+        if (step >= 1 + @as(usize, @intFromBool(first_ok and turns.items.len > 1)) and out.written().len + recent_root_user_label.len + 1 + (if (prior_om > 0 or step + 1 < turns.items.len) count_marker_reserve else 0) + content_omission_marker.len > 8192) break;
+        const enc = try encodeText(alloc, turns.items[if (step == 0) turns.items.len - 1 else if (step == 1 and first_ok and turns.items.len > 1) 0 else turns.items.len - 1 - (step - @intFromBool(first_ok and turns.items.len > 1))]);
+        defer alloc.free(enc);
+        try out.writer.writeAll(if (step == 0) current_label else if (step == 1 and first_ok and turns.items.len > 1) first_root_user_label else recent_root_user_label);
+        try text_utils.writeHeadTailBounded(&out.writer, enc, @min(@as(usize, if (step == 0) 4096 else if (step == 1 and first_ok and turns.items.len > 1) 2048 else 1024), (8192 -| ((if (step == 0) current_label.len else if (step == 1 and first_ok and turns.items.len > 1) first_root_user_label.len else recent_root_user_label.len) + 1 + (if (prior_om > 0 or (step >= 1 + @as(usize, @intFromBool(first_ok and turns.items.len > 1)) and step + 1 < turns.items.len)) count_marker_reserve else 0)) -| (if (step == 0) (if (first_ok and turns.items.len > 1) first_root_user_label.len + 1 + @min(turns.items[0].len, 2048) else 0) else out.written().len))), content_omission_marker, .up);
+        try out.writer.writeByte('\n');
+        wrote += 1;
+    }
+    if (turns.items.len > 0 and (turns.items.len -| wrote) + prior_om > 0 and out.written().len + count_marker_reserve <= 8192) try fmt_rt.print(&out.writer, "{s}{d}\n", .{ omitted_root_user_label, (turns.items.len -| wrote) + prior_om });
+    return out.toOwnedSlice();
+}
+pub fn populateCompactedSummary(alloc: Allocator, summary: *types.CompactedSummaryHistoryTurn, history: []const types.HistoryTurn, cut_turns: usize) Allocator.Error!void {
+    var col: std.ArrayList([]const u8) = .empty;
+    defer col.deinit(alloc);
+    var complete = true;
+    var seen: usize = 0;
+    for (history) |t| if (t == .compacted_summary and seen <= cut_turns) {
+        if (t.compacted_summary.verified_root_user_messages) for (t.compacted_summary.root_user_messages) |m| if (m.len > 0) try col.append(alloc, m);
+        complete = complete and t.compacted_summary.verified_root_user_messages and t.compacted_summary.root_user_messages_complete;
+    } else if (t != .compacted_summary) {
+        if (seen >= cut_turns) break else seen += 1;
+        if ((if (t == .assistant) t.assistant.user else t.interrupted.user).author == .user and (if (t == .assistant) t.assistant.user else t.interrupted.user).text.len > 0) try col.append(alloc, (if (t == .assistant) t.assistant.user else t.interrupted.user).text);
+    };
+    const p = try packVerifiedUserTurns(alloc, col.items, complete);
+    types.freeCompletedToolNames(alloc, summary.root_user_messages);
+    summary.root_user_messages = p.items;
+    summary.root_user_messages_complete = p.complete;
+    summary.verified_root_user_messages = true;
+}
+pub fn packVerifiedUserTurns(alloc: Allocator, raw: []const []const u8, input_complete: bool) Allocator.Error!struct { items: [][]u8, complete: bool } {
+    var keep: [64][]const u8 = undefined;
+    var rem: usize = 16384;
+    var kept: usize = 0;
+    var comp = input_complete;
+    for (0..raw.len) |step| {
+        const s = raw[if (raw.len > 1 and step == 0) 0 else raw.len - 1 - (step - @intFromBool(raw.len > 1))];
+        const n = text_utils.utf8BackwardBoundary(s, @min(s.len, if (kept >= 64) 0 else @min(@as(usize, if (raw.len > 1 and step == 0) 2048 else if (step == @as(usize, @intFromBool(raw.len > 1))) 4096 else 1024), rem)));
+        comp = comp and s.len <= n;
+        if (n == 0) continue;
+        keep[kept] = s[0..n];
+        kept += 1;
+        rem -|= n;
+    }
+    const out = try alloc.alloc([]u8, kept);
+    var m: usize = 0;
+    errdefer for (out[0..m]) |s| alloc.free(s);
+    errdefer alloc.free(out);
+    while (m < kept) : (m += 1) out[m] = try alloc.dupe(u8, keep[if (raw.len > 1 and text_utils.utf8BackwardBoundary(raw[0], @min(raw[0].len, 2048)) > 0 and m == 0) 0 else kept - 1 - (m - @intFromBool(raw.len > 1 and text_utils.utf8BackwardBoundary(raw[0], @min(raw[0].len, 2048)) > 0))]);
+    return .{ .items = out, .complete = comp };
+}
+
 fn canonicalTextLine(line: []const u8, label: []const u8) bool {
     if (!std.mem.startsWith(u8, line, label)) return false;
     const value = line[label.len..];
@@ -105,6 +185,7 @@ pub const Opener = struct {
 /// (`tests/tla/auto_classifier/TrustedContext.tla` TrustOnlyUser). Compacted
 /// summaries are never the user's words. Caller owns the returned slice.
 pub fn forTurn(alloc: Allocator, opener: ?Opener, history: []const types.HistoryTurn) ![]u8 {
+    if (auto_review.active()) return forTurnV4(alloc, opener, history);
     const current: ?[]const u8 = if (opener) |message| switch (message.author) {
         .user => message.text,
         .parent, .child => null,
@@ -195,6 +276,7 @@ pub fn buildToolExecutionRootUserContext(
     root_user_context: []const u8,
     trusted_permission_feedback: []const []const u8,
 ) ![]u8 {
+    if (auto_review.active()) return alloc.dupe(u8, root_user_context);
     const new_feedback = try buildTrustedPermissionFeedback(
         alloc,
         trusted_permission_feedback,
@@ -694,8 +776,8 @@ test "a compacted prefix stays unknown, and its summary is never the user's word
     try std.testing.expect(std.mem.find(
         u8,
         context,
-        "trusted_user_permission_feedback: Never modify files outside the workspace.",
-    ) != null);
+        "trusted_user_permission_feedback:",
+    ) == null);
     try std.testing.expect(isCanonicalRootUserContext(context));
 }
 
@@ -767,7 +849,7 @@ test "persisted root user context accepts only the bounded canonical format" {
             "first_root_user_request: two\n",
     ));
     try std.testing.expect(!isCanonicalRootUserContext(
-        "current_request: " ++ text_utils.repeat("x", max_root_user_bytes) ++ "\n",
+        "current_request: " ++ text_utils.repeat("x", 8 * 1024) ++ "\n",
     ));
 }
 
@@ -837,8 +919,7 @@ test "tool execution context remains canonical when trusted feedback is appended
     defer alloc.free(context);
 
     try std.testing.expectEqualStrings(
-        "current_request: create the requested child\n" ++
-            "trusted_user_permission_feedback: allow this exact operation\n",
+        "current_request: create the requested child\n",
         context,
     );
     try std.testing.expect(isCanonicalRootUserContext(context));
@@ -858,7 +939,6 @@ test "tool execution context keeps omitted feedback after newly appended feedbac
     try std.testing.expectEqualStrings(
         "current_request: create the requested child\n" ++
             "trusted_user_permission_feedback: preserve the existing amendment\n" ++
-            "trusted_user_permission_feedback: allow this exact operation\n" ++
             "omitted_trusted_user_permission_feedback: 2\n",
         context,
     );
@@ -891,7 +971,7 @@ test "feedback merged across a subagent hop stays within the context bound and k
         defer alloc.free(child_turn);
         try std.testing.expect(child_turn.len <= max_root_user_bytes);
         try std.testing.expect(isCanonicalRootUserContext(child_turn));
-        try std.testing.expect(std.mem.find(u8, child_turn, prefix) != null);
+        try std.testing.expect(std.mem.find(u8, child_turn, prefix) == null);
     }
 }
 

@@ -1959,6 +1959,7 @@ pub const FakeAgentRuntimeDeps = struct {
         _: ?[]const u8,
     ) !command_admission.PermissionOutcome {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (review_turn.prefetch_capture != null and self.permission_request_override == null) return .{ .decision = .permission_required };
         if (self.permission_request_override) |override| {
             return override.request_fn(
                 override.context,

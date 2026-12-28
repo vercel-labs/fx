@@ -666,7 +666,7 @@ pub fn noPersonRefusal(alloc: std.mem.Allocator, workspace_root: []const u8, con
 }
 
 /// How the person reads `target`: under `~/.fx` (or `$FX_HOME`) or `~`, else as it is.
-fn displayTarget(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
+pub fn displayTarget(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
     if (try fxFolder(arena)) |folder| {
         const root = folder.resolved;
         if (name_fold.restInside(root, target)) |rest| return arena.print("{s}/{s}", .{ profile_paths.displayRoot(), rest });

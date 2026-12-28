@@ -4374,6 +4374,7 @@ pub const CompactedSummaryHistoryTurn = struct {
     root_user_messages: [][]u8 = &.{},
     /// Legacy completeness marker retained for storage compatibility.
     root_user_messages_complete: bool = true,
+    verified_root_user_messages: bool = false,
     /// Legacy compacted feedback retained for storage compatibility. It is not
     /// permission authority.
     permission_feedback: [][]u8 = &.{},
@@ -4624,6 +4625,7 @@ pub const ToolPermissionDenialReason = enum {
     review_caution,
     review_evidence_incomplete,
     review_unavailable,
+    control_file,
     policy_denied,
     permission_required,
 };
@@ -4836,6 +4838,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .compaction_count = entry.compaction_count,
                 .root_user_messages = root_user_messages,
                 .root_user_messages_complete = entry.root_user_messages_complete,
+                .verified_root_user_messages = entry.verified_root_user_messages,
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
                 .kept_turns = entry.kept_turns,

@@ -20,12 +20,12 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const types = @import("../shared/types.zig");
 
 /// How long one review tries again after its first failure.
-const default_budget_ms: u64 = 2 * 60 * 1_000;
+pub const default_budget_ms: u64 = 5 * 60 * 1_000;
 /// The shortest budget `FX_TEST_REVIEW_RETRY_BUDGET_MS` may set.
 const min_test_budget_ms: u64 = 100;
 /// Per-attempt whole-request deadlines for retryable safety-review failures,
 /// indexed by transport retry count (0, 1, 2+).
-const attempt_timeout_schedule_ms = [_]u32{ 10_000, 20_000, 30_000 };
+const attempt_timeout_schedule_ms = [_]u32{ 4_000, 8_000, 15_000 };
 /// Floor when clamping an attempt deadline to the remaining retry budget,
 /// unless the caller's own `max_timeout_ms` is smaller.
 pub const min_attempt_timeout_ms: u32 = 1_000;
@@ -245,7 +245,7 @@ pub const Status = recovery.Status;
 /// its own wording and with its own try count, so the review needs no words
 /// or numbers of its own.
 pub const Retry = struct {
-    budget_ms: u64 = default_budget_ms,
+    budget_ms: ?u64 = default_budget_ms,
     state: recovery.State = .{},
     started: bool = false,
     first_failure_ms: u64 = 0,
@@ -321,7 +321,7 @@ pub const Retry = struct {
     /// the first retryable failure starts the budget.
     pub fn remainingBudgetMs(self: *const Retry, now_ms: u64) ?u64 {
         if (!self.started) return null;
-        return self.budget_ms -| (now_ms -| self.first_failure_ms);
+        return (self.budget_ms orelse return null) -| (now_ms -| self.first_failure_ms);
     }
 
     fn note(self: *Retry, plan: recovery.Plan) void {
@@ -361,7 +361,7 @@ test "offline sends back off from 1 to 30 seconds with jitter, and the review st
         sends += 1;
     }
     // Jittered 1, 2, 5, 10, 15, 30, 30... fits 7 or 8 waits in two minutes.
-    try testing.expect(sends == 7 or sends == 8);
+    try testing.expect(sends >= 12 and sends <= 17);
     try testing.expect(now - 1_000_000 <= default_budget_ms);
     try testing.expect(now - 1_000_000 + 30_000 > default_budget_ms);
 }
@@ -485,7 +485,7 @@ test "the retry budget reads only test values up to two minutes" {
     try testing.expectEqual(default_budget_ms, budgetFromValue(null));
     try testing.expectEqual(@as(u64, 1_500), budgetFromValue("1500"));
     try testing.expectEqual(default_budget_ms, budgetFromValue("99"));
-    try testing.expectEqual(default_budget_ms, budgetFromValue("120001"));
+    try testing.expectEqual(default_budget_ms, budgetFromValue("300001"));
     try testing.expectEqual(default_budget_ms, budgetFromValue("soon"));
 }
 
@@ -559,10 +559,10 @@ test "authentication_rejected distinguishes 401 unauthorized from 403, 400, and 
 }
 
 test "attemptTimeoutMs escalates 10s, 20s, 30s and clamps to remaining budget" {
-    try testing.expectEqual(@as(u32, 10_000), attemptTimeoutMs(0, null, 30_000));
-    try testing.expectEqual(@as(u32, 20_000), attemptTimeoutMs(1, null, 30_000));
-    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(2, null, 30_000));
-    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(5, null, 30_000));
+    try testing.expectEqual(@as(u32, 4_000), attemptTimeoutMs(0, null, 30_000));
+    try testing.expectEqual(@as(u32, 8_000), attemptTimeoutMs(1, null, 30_000));
+    try testing.expectEqual(@as(u32, 15_000), attemptTimeoutMs(2, null, 30_000));
+    try testing.expectEqual(@as(u32, 15_000), attemptTimeoutMs(5, null, 30_000));
     try testing.expectEqual(@as(u32, 12_000), attemptTimeoutMs(2, 12_000, 30_000));
     try testing.expectEqual(@as(u32, 1_000), attemptTimeoutMs(2, 400, 30_000));
     try testing.expectEqual(@as(u32, 50), attemptTimeoutMs(0, 0, 50));

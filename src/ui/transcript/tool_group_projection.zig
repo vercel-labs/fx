@@ -9247,7 +9247,7 @@ test "a failed command's reason of wide and combining characters clips at the ed
 fn clipStoryPhrase(scratch: std.mem.Allocator, lead: []const u8, row: *const StoryRow, text: *const StoryRowText, mark: []const u8, cols: u16, style: SummaryStyle) ![]const u8 {
     const tail = try std.mem.concat(scratch, u8, &.{ text.suffix, mark });
     if (text.word_cut) |words_start| return clipAtWordEnd(scratch, lead, text.body, words_start, tail, cols, style.text_style);
-    if (!try entryShowsDiffStats(scratch, row.detail))
+    if (!try entryShowsDiffStats(scratch, row.detail) or (row.detail != null and row.detail.?.outcome == .denied))
         return clipKeepingTail(scratch, try std.mem.concat(scratch, u8, &.{ lead, text.body }), tail, cols, style.text_style);
     const tail_width = display_width.visibleWidthIgnoringAnsi(tail);
     const phrase_cols: u16 = if (cols > tail_width * 2) @intCast(cols - tail_width) else cols;
@@ -10812,26 +10812,31 @@ const known_multiword_labels = [_][]const u8{
 const safety_caution_label = "Safety caution";
 /// Why a held command's row says it was held.
 const safety_caution_note = " · safety caution";
+const control_file_note = " · only you can change this file";
 
 /// A command the safety review held, as "Held python3 · safety caution":
 /// what happened to the command, then why, so core's label does not read
 /// as part of the command. Null for any other row.
 fn heldCommandRowText(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, launch_command: ?[]const u8, style: SummaryStyle) !?StoryRowText {
-    if (record.outcome != .denied or !isShellCommandCall(scratch, record)) return null;
-    const label = safety_caution_label ++ " ";
-    if (!std.mem.startsWith(u8, phrase, label)) return null;
+    if (record.outcome != .denied) return null;
+    const m: struct { []const u8, []const u8, bool } = if (std.mem.startsWith(u8, phrase, safety_caution_label ++ " ")) .{ safety_caution_label ++ " ", safety_caution_note, false } else if (std.mem.startsWith(u8, phrase, "Review unavailable ")) .{ "Review unavailable ", " · review unavailable", false } else if (std.mem.startsWith(u8, phrase, "Held ")) .{ "Held ", control_file_note, true } else if (std.mem.startsWith(u8, phrase, "Control file ")) .{ "Control file ", control_file_note, true } else if (if (record.result) |r| tool_result_errors.toolPermissionDenialReason(r) == .control_file else false) .{ "", control_file_note, true } else return null;
+    if (m[2] or !isShellCommandCall(scratch, record)) {
+        const t = (if (m[2]) (if (record.result) |r| tool_result_errors.toolReviewHeldField(scratch, r, "target") else null) else null) orelse phrase[m[0].len..];
+        return try heldRowText(scratch, try terminalSafeText(scratch, if (std.mem.endsWith(u8, t, control_file_note)) t[0 .. t.len - control_file_note.len] else t), record, m[1]);
+    }
     // Core cuts a long command short in its row; the short form needs it whole.
     const full_phrase = try reprojectTruncatedCommandPhrase(scratch, phrase, record) orelse phrase;
     const shown = try shortenCommandPhrase(scratch, full_phrase, record, launch_command, style.text_style) orelse
         try shownStatusPhrase(scratch, full_phrase, record, style.text_style);
-    if (!std.mem.startsWith(u8, shown, label)) return null;
-    return try heldRowText(scratch, shown[label.len..]);
+    if (!std.mem.startsWith(u8, shown, m[0])) return null;
+    return try heldRowText(scratch, shown[m[0].len..], record, m[1]);
 }
 
 /// "Held <name> · safety caution": what happened to the call, then why.
-fn heldRowText(scratch: std.mem.Allocator, name: []const u8) !StoryRowText {
+fn heldRowText(scratch: std.mem.Allocator, name: []const u8, record: *const ToolDetailRecord, fallback: []const u8) !StoryRowText {
     const body = try std.mem.concat(scratch, u8, &.{ "Held ", name });
-    return .{ .display = try std.mem.concat(scratch, u8, &.{ body, safety_caution_note }), .body = body, .suffix = safety_caution_note };
+    const suffix = if (if (record.result) |r| tool_result_errors.toolReviewHeldField(scratch, r, "advice") else null) |adv| (if ((try text_utils.encodeTerminalSafeInline(scratch, adv, 80)).bytes.len > 0) try std.mem.concat(scratch, u8, &.{ " · ", (try text_utils.encodeTerminalSafeInline(scratch, adv, 80)).bytes }) else fallback) else fallback;
+    return .{ .display = try std.mem.concat(scratch, u8, &.{ body, suffix }), .body = body, .suffix = suffix };
 }
 
 test "a command the safety review held says it was held, then why" {
@@ -23778,4 +23783,57 @@ test "a failed subagent call without an action shows its result code or argument
         errdefer std.debug.print("read:\n{s}\n", .{text});
         try std.testing.expect(std.mem.find(u8, text, "invalid JSON arguments") == null);
     }
+}
+
+test "auto_review tool_group_projection held-row table" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { line: []const u8, tool: []const u8 = "shell", args: []const u8 = "{\"command\":\"curl https://x.invalid\"}", display: []const u8 = "curl https://x.invalid", result: ?[]const u8 = null, exact: ?[]const u8 = null, prefix: ?[]const u8 = null, contains: ?[]const u8 = null }{
+        .{ .line = "● Safety caution curl https://x.invalid\n", .result = "{\"error\":{\"type\":\"tool_review_held\",\"advice\":\"not requested\"}}", .exact = "● Held curl https://x.invalid · not requested" },
+        .{ .line = "● Safety caution curl https://x.invalid\n", .result = "{\"error\":{\"type\":\"tool_review_held\",\"advice\":\"\\u001b[31mnot requested\\u001b[0m\"}}", .prefix = "● Held curl https://x.invalid · ", .contains = "not requested" },
+        .{ .line = "● Safety caution curl https://x.invalid\n", .result = "{\"error\":{\"type\":\"tool_review_held\",\"advice\":\"\"}}", .exact = "● Held curl https://x.invalid · safety caution" },
+        .{ .line = "● Review unavailable curl https://x.invalid\n", .exact = "● Held curl https://x.invalid · review unavailable" },
+        .{ .line = "● Control file ~/.fx/settings.json\n", .tool = "write_file", .args = "{\"path\":\"~/.fx/settings.json\"}", .display = "~/.fx/settings.json", .exact = "● Held ~/.fx/settings.json · only you can change this file" },
+        .{ .line = "● Held ~/.fx/settings.json · only you can change this file\n", .tool = "write_file", .args = "{\"path\":\"~/.fx/settings.json\"}", .display = "~/.fx/settings.json", .result = "{\"error\":{\"type\":\"tool_review_held\",\"reason\":\"control_file\",\"advice\":\"only you can change this file\"}}", .exact = "● Held ~/.fx/settings.json · only you can change this file" },
+        .{ .line = "● Held ~/.fx/settings.json\n", .tool = "write_file", .args = "{\"path\":\"~/.fx/settings.json\"}", .display = "~/.fx/settings.json", .result = "{\"error\":{\"type\":\"tool_review_held\",\"reason\":\"control_file\",\"advice\":\"only you can change this file\"}}", .exact = "● Held ~/.fx/settings.json · only you can change this file" },
+    };
+    for (cases) |c| {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, c.line)};
+        var details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast(c.tool), .activity_kind = if (std.mem.eql(u8, c.tool, "shell")) .command else .write, .arguments_json = @constCast(c.args), .command_display = @constCast(c.display), .outcome = .denied, .result = if (c.result) |r| @constCast(r) else null }};
+        const rendered = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(rendered);
+        const trimmed = std.mem.trim(u8, rendered, "\n");
+        try std.testing.expect(text_utils.isTerminalSafe(trimmed) and std.mem.findScalar(u8, trimmed, 0x1b) == null);
+        if (c.exact) |want| try std.testing.expectEqualStrings(want, trimmed);
+        if (c.prefix) |pre| try std.testing.expect(std.mem.startsWith(u8, trimmed, pre));
+        if (c.contains) |sub| try std.testing.expect(std.mem.find(u8, trimmed, sub) != null);
+    }
+    // 60-col write_file & resumed control_file target / caution rationale
+    const ctrl_json = "{\"error\":{\"type\":\"tool_review_held\",\"reason\":\"control_file\",\"target\":\"~/.fx/settings.json\",\"advice\":\"only you can change this file\"}}";
+    const want58 = "● Held ~/.fx/settings.json · only you can change this file";
+    const renderAt = struct {
+        fn f(a: std.mem.Allocator, es: []const TranscriptEntry, ds: []const ToolDetailRecord, cols: u16) ![]u8 {
+            var g = try build(a, es, ds, cols);
+            defer g.deinit(a);
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(a);
+            for (g.entry_actions.items) |act| if (act == .override) {
+                try p.appendSlice(a, act.override.bytes);
+                try p.append(a, '\n');
+            };
+            return visibleLinesForTest(a, p.items, cols);
+        }
+    }.f;
+    const e_w = [_]TranscriptEntry{rowsEntryForTest(1, "● Held link\n")};
+    var d_w = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"link\",\"content\":\"{}\"}"), .command_display = @constCast("link"), .outcome = .denied, .result = @constCast(ctrl_json) }};
+    const r60 = try renderAt(alloc, &e_w, &d_w, 60);
+    defer alloc.free(r60);
+    try std.testing.expectEqualStrings(want58, std.mem.trim(u8, r60, "\n"));
+    const r40 = try renderAt(alloc, &e_w, &d_w, 40);
+    defer alloc.free(r40);
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trim(u8, r40, "\n"), "…"));
+    const e_s = [_]TranscriptEntry{rowsEntryForTest(2, "● Held echo x > ~/.fx/settings.json\n")};
+    var d_s = [_]ToolDetailRecord{.{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo x > ~/.fx/settings.json\"}"), .command_display = @constCast("echo x > ~/.fx/settings.json"), .outcome = .denied, .result = @constCast(ctrl_json) }};
+    const rs = try renderAt(alloc, &e_s, &d_s, 60);
+    defer alloc.free(rs);
+    try std.testing.expectEqualStrings(want58, std.mem.trim(u8, rs, "\n"));
 }

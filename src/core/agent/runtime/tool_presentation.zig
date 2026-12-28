@@ -665,6 +665,9 @@ pub const ProvisionalToolStatuses = struct {
         label: []const u8,
         advertised_dynamic_tool_names: []const []const u8,
     ) !bool {
+        return self.finishDeniedCallWithResult(hooks, alloc, arena, turn_id, call, authoritative_started, display_target, label, advertised_dynamic_tool_names, null);
+    }
+    pub fn finishDeniedCallWithResult(self: *ProvisionalToolStatuses, hooks: *const AgentRuntimeDeps, alloc: Allocator, arena: Allocator, turn_id: u64, call: ToolCall, authoritative_started: bool, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8, safe_result: ?[]const u8) !bool {
         const recorded_terminal = try self.recordTerminal(alloc, call.id);
         if (!recorded_terminal) return false;
         errdefer self.forgetTerminal(alloc, call.id);
@@ -680,7 +683,7 @@ pub const ProvisionalToolStatuses = struct {
             self.forgetTerminal(alloc, call.id);
             return false;
         };
-        try finishDeniedToolStatus(
+        try finishDeniedToolStatusInternal(
             hooks,
             arena,
             turn_id,
@@ -689,6 +692,9 @@ pub const ProvisionalToolStatuses = struct {
             display_target,
             label,
             advertised_dynamic_tool_names,
+            safe_result,
+            null,
+            null,
         );
         if (target.tracked_id) |tracked_id| self.forget(alloc, tracked_id);
         return true;
