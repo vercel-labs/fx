@@ -12370,7 +12370,7 @@ test "empty toolbox catalog omits toolbox and menu and promotes install_skill in
     };
 
     const Case = struct {
-        kind: hooks.ScopeKind,
+        kind: runtime_lifecycle.ScopeKind,
         names: []const []const u8,
         fns: []const model_tool_schema.FunctionSchema,
         behind: []const []const u8,
@@ -12421,7 +12421,7 @@ test "empty toolbox catalog omits toolbox and menu and promotes install_skill in
         config.toolbox_behind = case.behind;
         var agent: runtime_agent.Agent = .{};
         defer agent.deinit(alloc);
-        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        var lifecycle = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
         lifecycle.scope.kind = case.kind;
         try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, fixture.job(), lifecycle);
         debug_trace.shutdown();
@@ -12510,7 +12510,7 @@ test "non-empty or resumed toolbox catalog keeps toolbox and menu unchanged" {
             } };
             job.history = &history;
         }
-        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        var lifecycle = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
         lifecycle.scope.kind = .ask;
         try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, job, lifecycle);
         try std.testing.expect(agent.toolbox_menu.get() != null);
@@ -12578,7 +12578,7 @@ test "toolbox catalog transitions from empty to non-empty and stays pinned when 
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
 
-    for ([_]hooks.ScopeKind{ .acp, .interactive }) |kind| {
+    for ([_]runtime_lifecycle.ScopeKind{ .acp, .interactive }) |kind| {
         for ([_]bool{ true, false }) |use_skill| {
             const completions = [_]support.FakeCompletion{
                 .{ .content = "Done 1" },
@@ -12593,7 +12593,7 @@ test "toolbox catalog transitions from empty to non-empty and stays pinned when 
             var fixture = support.PromptFixture{};
             var agent: runtime_agent.Agent = .{};
             defer agent.deinit(alloc);
-            var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root);
+            var lifecycle = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, fixture.config().workspace_root);
             lifecycle.scope.kind = kind;
             var turn2_menu: ?[]u8 = null;
             defer if (turn2_menu) |buf| alloc.free(buf);
@@ -12683,7 +12683,7 @@ test "resumed toolbox restores saved menu even when empty and stays omitted with
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
 
-    for ([_]hooks.ScopeKind{ .acp, .interactive }) |kind| {
+    for ([_]runtime_lifecycle.ScopeKind{ .acp, .interactive }) |kind| {
         for ([_]bool{ true, false }) |has_saved| {
             var file_buf: [64]u8 = undefined;
             const file_name = try std.mem.print(&file_buf, "{s}-{s}.log", .{ @tagName(kind), if (has_saved) "saved" else "empty" });
@@ -12712,7 +12712,7 @@ test "resumed toolbox restores saved menu even when empty and stays omitted with
             } }};
             var job = fixture.job();
             job.history = &history;
-            var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+            var lifecycle = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
             lifecycle.scope.kind = kind;
             try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, job, lifecycle);
             debug_trace.shutdown();
@@ -12801,7 +12801,7 @@ test "empty toolbox omission keeps diagnostics warning and handles registry with
         config.skill_catalog = .{ .skills = &.{}, .diagnostics = &skill_diagnostics };
         var agent: runtime_agent.Agent = .{};
         defer agent.deinit(alloc);
-        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        var lifecycle = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
         lifecycle.scope.kind = .acp;
         try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, fixture.job(), lifecycle);
         debug_trace.shutdown();
@@ -12833,7 +12833,7 @@ test "empty toolbox omission keeps diagnostics warning and handles registry with
     }
 
     // Minimal registry lacking install_skill skips promotion without panicking.
-    for ([_]hooks.ScopeKind{ .interactive, .acp }) |kind| {
+    for ([_]runtime_lifecycle.ScopeKind{ .interactive, .acp }) |kind| {
         var file_buf: [32]u8 = undefined;
         const file_name = try std.mem.print(&file_buf, "min-{s}.log", .{@tagName(kind)});
         const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, file_name });
@@ -12854,7 +12854,7 @@ test "empty toolbox omission keeps diagnostics warning and handles registry with
         config.toolbox_behind = &.{"install_skill"};
         var agent: runtime_agent.Agent = .{};
         defer agent.deinit(alloc);
-        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        var lifecycle = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
         lifecycle.scope.kind = kind;
         try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, fixture.job(), lifecycle);
         debug_trace.shutdown();
@@ -12894,7 +12894,7 @@ test "toolbox catalog omission keeps scope, promotion, and kept-menu invariants 
         builtin_tools.grep_files,
     };
     const minimal_registry: tool_dispatch.Registry = .{ .tools = &minimal_tools };
-    const scopes = [_]hooks.ScopeKind{ .interactive, .ask, .acp, .subagent };
+    const scopes = [_]runtime_lifecycle.ScopeKind{ .interactive, .ask, .acp, .subagent };
     const skill_pool = [_]skill_runtime.Skill{
         .{ .name = "review", .description = "Review a change.", .path = "/skills/review", .source = .global_fx },
         .{ .name = "deploy", .description = "Deploy a service.", .path = "/skills/deploy", .source = .global_fx },
@@ -12998,7 +12998,7 @@ test "toolbox catalog omission keeps scope, promotion, and kept-menu invariants 
         defer agent.deinit(alloc);
         if (kept) try agent.toolbox_menu.keep(alloc, "", saved_menu, 42);
 
-        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        var lifecycle = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
         lifecycle.scope.kind = scope;
         var finalization = TurnFinalizationGuard.init(&deps, 1, lifecycle);
         defer finalization.deinit();

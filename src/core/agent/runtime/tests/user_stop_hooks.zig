@@ -2,10 +2,14 @@ const std = @import("std");
 const types = @import("../../../shared/types.zig");
 const io_mod = @import("../../../shared/io.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
+const testing_fifo = @import("../../../shared/testing_fifo.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
 const test_support = @import("support.zig");
+
+/// A whole turn with a hook process must fit, also on a busy machine.
+const hook_start_bound_ms = 20_000;
 
 const FakeCompletion = test_support.FakeCompletion;
 const FakeGateway = test_support.FakeGateway;
@@ -90,6 +94,10 @@ fn readOutputOrEmpty(alloc: Allocator, fixture: *StopFixture, name: []const u8) 
     };
 }
 
+fn workspaceFifoPath(alloc: Allocator, fixture: *StopFixture, name: []const u8) ![:0]u8 {
+    return std.Io.Dir.path.joinZ(alloc, &.{ fixture.workspace, name });
+}
+
 /// A real user hook in a temporary profile, running `stop-hook.sh` from the workspace.
 const UserStopHook = struct {
     fixture: StopFixture,
@@ -125,32 +133,39 @@ const UserStopHook = struct {
 };
 
 const CancelWhenStarts = struct {
-    dir: std.Io.Dir,
-    started: []const u8,
+    fifo: [*:0]const u8,
+    guard: *testing_fifo.WriterGuard,
     cancel: *std.atomic.Value(bool),
     fired: bool = false,
+    failure: ?anyerror = null,
 
     fn run(self: *CancelWhenStarts) void {
-        var waited_ms: usize = 0;
-        while (waited_ms < 20_000) : (waited_ms += 5) {
-            if (self.dir.access(io_mod.getIo(), self.started, .{})) |_| {
-                self.cancel.store(true, .seq_cst);
-                self.fired = true;
-                return;
-            } else |_| {}
-            io_mod.sleep(5 * std.time.ns_per_ms);
+        const fd = std.c.open(self.fifo, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        if (fd < 0) {
+            self.failure = error.FifoOpenFailed;
+            return;
         }
+        defer _ = std.c.close(fd);
+        var byte: [1]u8 = undefined;
+        const count = std.c.read(fd, &byte, 1);
+        if (self.guard.fired.load(.seq_cst) or count != 1) {
+            self.failure = error.HookDidNotStart;
+            return;
+        }
+        self.cancel.store(true, .seq_cst);
+        self.fired = true;
     }
 };
 
 const SteerWhenStarts = struct {
     alloc: Allocator,
-    dir: std.Io.Dir,
-    started: []const u8,
+    started_fifo: [*:0]const u8,
+    started_guard: *testing_fifo.WriterGuard,
     worker: *worker_runtime.WorkerRuntime,
     text: []const u8,
     mail: bool = false,
-    write_marker: ?[]const u8 = null,
+    posted_fifo: ?[*:0]const u8 = null,
+    posted_guard: ?*testing_fifo.ReaderGuard = null,
     admitted: bool = false,
     cut_short: bool = false,
     failure: ?anyerror = null,
@@ -178,22 +193,32 @@ const SteerWhenStarts = struct {
         }
         self.admitted = true;
         self.cut_short = self.worker.isCancelRequested();
-        if (self.write_marker) |name| {
-            var file = self.dir.createFile(io_mod.getIo(), name, .{}) catch |err| {
-                self.failure = err;
+        if (self.posted_fifo) |fifo| {
+            const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
+            if (fd < 0) {
+                self.failure = error.FifoOpenFailed;
+                return;
+            }
+            const written = std.c.write(fd, "x", 1);
+            _ = std.c.close(fd);
+            if (self.posted_guard) |guard| if (guard.fired.load(.seq_cst)) {
+                self.failure = error.HookDidNotWait;
                 return;
             };
-            file.close(io_mod.getIo());
+            if (written != 1) {
+                self.failure = error.FifoWriteFailed;
+                return;
+            }
         }
     }
 
     fn waitForHook(self: *SteerWhenStarts) !void {
-        var waited_ms: usize = 0;
-        while (waited_ms < 20_000) : (waited_ms += 5) {
-            if (self.dir.access(io_mod.getIo(), self.started, .{})) |_| return else |_| {}
-            io_mod.sleep(5 * std.time.ns_per_ms);
-        }
-        return error.HookDidNotStart;
+        const fd = std.c.open(self.started_fifo, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        if (fd < 0) return error.FifoOpenFailed;
+        defer _ = std.c.close(fd);
+        var byte: [1]u8 = undefined;
+        const count = std.c.read(fd, &byte, 1);
+        if (self.started_guard.fired.load(.seq_cst) or count != 1) return error.HookDidNotStart;
     }
 
     fn postReport(self: *SteerWhenStarts) !void {
@@ -290,23 +315,34 @@ test "a cancel while a user Stop hook runs keeps the completed answer" {
     var turn: TurnRun = undefined;
     try turn.initWithScript(alloc,
         \\echo ran >> hook.log
-        \\touch started
+        \\printf x > started
         \\sleep 20
         \\
     , null);
     defer turn.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var guard_finished = false;
+    defer if (!guard_finished) started_guard.finish();
     var gateway = FakeGateway.init(alloc, &.{.{ .content = "FIRST_ANSWER" }});
     defer gateway.deinit();
     var canceller: CancelWhenStarts = .{
-        .dir = turn.hook.fixture.tmp.dir,
-        .started = "workspace/started",
+        .fifo = started_fifo.ptr,
+        .guard = &started_guard,
         .cancel = &turn.worker.worker_cancel_requested,
     };
     const thread = try std.Thread.spawn(.{}, CancelWhenStarts.run, .{&canceller});
 
     try turn.run(alloc, &gateway);
     thread.join();
+    started_guard.finish();
+    guard_finished = true;
 
+    try std.testing.expectEqual(@as(?anyerror, null), canceller.failure);
+    try std.testing.expect(!started_guard.fired.load(.seq_cst));
     try std.testing.expect(canceller.fired);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try turn.expectOneCompletedTurn("FIRST_ANSWER", 0);
@@ -391,21 +427,28 @@ test "a steering message during a user Stop hook joins the turn for every final 
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
         const script =
+            \\if [ -e hook.log ]; then echo ran >> hook.log; exit 0; fi
             \\echo ran >> hook.log
-            \\if [ -e started ]; then exit 0; fi
-            \\touch started
+            \\printf x > started
             \\sleep 20
             \\
         ;
         var turn: TurnRun = undefined;
         try turn.initWithScript(alloc, script, null);
         defer turn.deinit(alloc);
+        const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+        defer alloc.free(started_fifo);
+        try testing_fifo.makeFifo(started_fifo.ptr);
+        var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+        try started_guard.start(started_fifo.ptr);
+        var guard_finished = false;
+        defer if (!guard_finished) started_guard.finish();
         var gateway = FakeGateway.init(alloc, &.{ case.first, .{ .content = "Updated answer" } });
         defer gateway.deinit();
         var steer: SteerWhenStarts = .{
             .alloc = alloc,
-            .dir = turn.hook.fixture.tmp.dir,
-            .started = "workspace/started",
+            .started_fifo = started_fifo.ptr,
+            .started_guard = &started_guard,
             .worker = &turn.worker,
             .text = "also check the docs",
         };
@@ -413,8 +456,11 @@ test "a steering message during a user Stop hook joins the turn for every final 
 
         try turn.run(alloc, &gateway);
         thread.join();
+        started_guard.finish();
+        guard_finished = true;
 
         try std.testing.expectEqual(@as(?anyerror, null), steer.failure);
+        try std.testing.expect(!started_guard.fired.load(.seq_cst));
         try std.testing.expect(steer.admitted);
         try std.testing.expect(steer.cut_short);
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
@@ -428,18 +474,26 @@ test "a steering message as the user's Stop hook starts joins the turn" {
     const alloc = std.testing.allocator;
     var turn: TurnRun = undefined;
     try turn.initWithScript(alloc,
-        \\if [ -e started ]; then exit 0; fi
-        \\touch started
+        \\if [ -e hook.log ]; then exit 0; fi
+        \\echo ran >> hook.log
+        \\printf x > started
         \\sleep 20
         \\
     , null);
     defer turn.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var guard_finished = false;
+    defer if (!guard_finished) started_guard.finish();
     var gateway = FakeGateway.init(alloc, &.{ .{ .content = "First answer" }, .{ .content = "Updated answer" } });
     defer gateway.deinit();
     var steer: SteerWhenStarts = .{
         .alloc = alloc,
-        .dir = turn.hook.fixture.tmp.dir,
-        .started = "workspace/started",
+        .started_fifo = started_fifo.ptr,
+        .started_guard = &started_guard,
         .worker = &turn.worker,
         .text = "STEER_AS_USER_STOP_STARTS",
     };
@@ -447,8 +501,11 @@ test "a steering message as the user's Stop hook starts joins the turn" {
 
     try turn.run(alloc, &gateway);
     thread.join();
+    started_guard.finish();
+    guard_finished = true;
 
     try std.testing.expectEqual(@as(?anyerror, null), steer.failure);
+    try std.testing.expect(!started_guard.fired.load(.seq_cst));
     try std.testing.expect(steer.admitted);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try test_support.expectBodyContainsInOrder(&gateway, 1, &.{ "First answer", "user_steering", "STEER_AS_USER_STOP_STARTS" });
@@ -459,30 +516,54 @@ test "a subagent's report as the user's Stop hook starts joins the turn" {
     const alloc = std.testing.allocator;
     var turn: TurnRun = undefined;
     try turn.initWithScript(alloc,
-        \\touch started
-        \\i=0
-        \\while [ ! -e posted ]; do sleep 0.01; i=$((i+1)); [ $i -gt 500 ] && exit 0; done
-        \\echo ran >> hook.log
+        \\if [ ! -e hook.log ]; then
+        \\  echo ran >> hook.log
+        \\  printf x > started
+        \\  cat posted > /dev/null
+        \\else
+        \\  echo ran >> hook.log
+        \\fi
         \\
     , null);
     defer turn.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    const posted_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "posted");
+    defer alloc.free(posted_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    try testing_fifo.makeFifo(posted_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var posted_guard: testing_fifo.ReaderGuard = .{ .bound_ms = hook_start_bound_ms };
+    try posted_guard.start(posted_fifo.ptr);
+    var started_done = false;
+    var posted_done = false;
+    defer if (!started_done) started_guard.finish();
+    defer if (!posted_done) posted_guard.finish();
     var gateway = FakeGateway.init(alloc, &.{ .{ .content = "First answer" }, .{ .content = "Updated answer" } });
     defer gateway.deinit();
     var report: SteerWhenStarts = .{
         .alloc = alloc,
-        .dir = turn.hook.fixture.tmp.dir,
-        .started = "workspace/started",
+        .started_fifo = started_fifo.ptr,
+        .started_guard = &started_guard,
         .worker = &turn.worker,
         .text = "REPORT_AS_USER_STOP_STARTS",
         .mail = true,
-        .write_marker = "workspace/posted",
+        .posted_fifo = posted_fifo.ptr,
+        .posted_guard = &posted_guard,
     };
     const thread = try std.Thread.spawn(.{}, SteerWhenStarts.run, .{&report});
 
     try turn.run(alloc, &gateway);
     thread.join();
+    started_guard.finish();
+    started_done = true;
+    posted_guard.finish();
+    posted_done = true;
 
     try std.testing.expectEqual(@as(?anyerror, null), report.failure);
+    try std.testing.expect(!started_guard.fired.load(.seq_cst));
+    try std.testing.expect(!posted_guard.fired.load(.seq_cst));
     try std.testing.expect(report.admitted);
     try std.testing.expect(!report.cut_short);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
