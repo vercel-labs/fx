@@ -789,6 +789,13 @@ pub fn Runtime(comptime App: type) type {
             // A sign-out of the selected provider changes the credential a waiting prompt would use.
             if (logout_provider.eql(selected_provider) and try refuseCredentialChange(app, agent, .sign_out)) return;
             const hold_turn_start = logout_provider.eql(selected_provider) and logout_provider != .gateway;
+            // Release a parked prompt awaiting sign-in before taking the turn-start hold
+            // when idle, and whenever gateway sign-out proceeds without holding (RULES D9).
+            if (logout_provider.eql(selected_provider) and promptAwaitsSignIn(agent) and
+                (!hold_turn_start or (!agent.stream.active and agent.worker.queuedPromptCount() == 0)))
+            {
+                cancelPromptRetryAfterAuthToComposer(app, agent);
+            }
             if (hold_turn_start and (agent.stream.active or !agent.worker.tryHoldTurnStart())) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
@@ -1363,12 +1370,17 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn applyLogoutResult(app: *App, result: login_flow.LogoutResult) !void {
-            // Logging out is an explicit rejection of that credential, so a
-            // remembered pointer to it would silently reactivate on next login.
-            // A remembered source always wins resolution, so an active fx login
-            // is the only way one can be remembered; clearing otherwise is a
-            // no-op against a store that holds nothing.
-            if (app.auth.credentialSource() == .fx_login) forgetCredentialSource(app);
+            // Clear matching saved `fx_login` selections (top-level and active workspace)
+            // once local removal is durable, even without a deleted session or active
+            // `fx_login`, so a retired selection cannot stick (RULES D1, RULES S3).
+            if (comptime !host_target.is_wasm) if (!result.local_durability_failed) {
+                const ws_root: ?[]const u8 = if (comptime @hasField(App, "workspace_root")) app.workspace_root else null;
+                if (config_runtime.clearSavedGatewayFxLoginSourceForWorkspace(app.alloc, ws_root)) |cleared| {
+                    if (cleared) debug_trace.logf("auth", "credential choice cleared", .{});
+                } else |err| {
+                    debug_trace.logf("auth", "credential choice not cleared err={s}", .{@errorName(err)});
+                }
+            };
             errdefer if (result.session_deleted) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "logout");
             const changed = try app.auth.reconcileAfterFxLoginLogout(app.alloc);
             applyCredentialChange(app, changed);
@@ -3948,6 +3960,10 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        fn cancelPromptRetryAfterAuthToComposer(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(App, "cancelPromptRetryAfterAuthToComposer")) app.cancelPromptRetryAfterAuthToComposer(agent);
+        }
+
         fn resumePromptAfterAuth(app: *App, agent: *AppAgent) !void {
             continueRequestsWaitingForSignIn(app, agent);
             if (comptime @hasDecl(App, "resumePromptAfterAuth")) {
@@ -5851,6 +5867,116 @@ test "a sign-out of the selected provider waits while a prompt that passed its c
     };
 }
 
+test "logout cancels awaiting_auth prompts according to provider hold rules" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+
+    const Case = struct {
+        selected: model_provider.ProviderId,
+        target: []const u8,
+        stream_active: bool = false,
+        queued_prompts: usize = 0,
+        try_hold: bool = true,
+        expect_cancelled: bool,
+        expect_refused: bool = false,
+    };
+    const cases = [_]Case{
+        // Gateway sign-out does not hold turn start, so parked prompts are dropped even when busy.
+        .{ .selected = .gateway, .target = "", .expect_cancelled = true },
+        .{ .selected = .gateway, .target = "vercel", .stream_active = true, .expect_cancelled = true },
+        .{ .selected = .gateway, .target = "vercel", .queued_prompts = 1, .expect_cancelled = true },
+        // Idle non-gateway sign-out drops the parked prompt to release its hold and proceed.
+        .{ .selected = .codex, .target = "codex", .try_hold = false, .expect_cancelled = true },
+        // Busy non-gateway sign-out refuses without dropping the parked prompt.
+        .{ .selected = .codex, .target = "codex", .stream_active = true, .try_hold = false, .expect_cancelled = false, .expect_refused = true },
+        .{ .selected = .codex, .target = "codex", .queued_prompts = 1, .try_hold = false, .expect_cancelled = false, .expect_refused = true },
+        // Signing out of a non-selected provider leaves the selected provider's parked prompt alone.
+        .{ .selected = .gateway, .target = "codex", .expect_cancelled = false },
+    };
+    const LogoutHoldApp = struct {
+        pub const host_profile = runtime_profile.native;
+        alloc: std.mem.Allocator = std.testing.allocator,
+        selected_provider: model_provider.ProviderId = .gateway,
+        selected_model: std.ArrayList(u8) = .empty,
+        main_agent: struct {
+            session: FakeWarmingSession = .{},
+            submission: @import("input_submit_runtime.zig").State = .{},
+            stream: struct { active: bool = false } = .{},
+            worker: struct {
+                queued_prompts: usize = 0,
+                try_hold_turn_start: bool = true,
+                fn queuedPromptCount(self: @This()) usize {
+                    return self.queued_prompts;
+                }
+                fn tryHoldTurnStart(self: @This()) bool {
+                    return self.try_hold_turn_start;
+                }
+                fn releaseTurnStartHold(_: @This()) void {}
+            } = .{},
+        } = .{},
+        auth: TestAuth = .{},
+        model_cache: TestModelCache = .{},
+        shell: struct {
+            render_requests: TestRenderRequests = .{},
+            worker_status: @import("../output/worker_status.zig").State = .none,
+            pub fn worker_status_state(self: *@This()) *@import("../output/worker_status.zig").State {
+                return &self.worker_status;
+            }
+        } = .{},
+        transcript: std.ArrayList(u8) = .empty,
+        retry_cancel_count: usize = 0,
+        release_hold_on_retry_cancel: bool = false,
+        fn deinit(self: *@This()) void {
+            self.selected_model.deinit(self.alloc);
+            self.transcript.deinit(self.alloc);
+        }
+        fn agent(self: *@This()) *@TypeOf(self.main_agent) {
+            return &self.main_agent;
+        }
+        pub fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+        pub fn cancelPromptRetryAfterAuth(self: *@This(), prompt_agent: anytype) void {
+            self.retry_cancel_count += 1;
+            prompt_agent.submission.retry_after_auth = false;
+            if (self.release_hold_on_retry_cancel) {
+                prompt_agent.submission.pending = null;
+                prompt_agent.worker.try_hold_turn_start = true;
+            }
+        }
+        pub fn cancelPromptRetryAfterAuthToComposer(self: *@This(), prompt_agent: anytype) void {
+            self.cancelPromptRetryAfterAuth(prompt_agent);
+        }
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            try self.transcript.appendSlice(self.alloc, notice.body);
+        }
+    };
+    for (cases) |case| {
+        var app: LogoutHoldApp = .{
+            .selected_provider = case.selected,
+            .release_hold_on_retry_cancel = true,
+        };
+        defer app.deinit();
+        app.agent().stream.active = case.stream_active;
+        app.agent().worker.queued_prompts = case.queued_prompts;
+        app.agent().worker.try_hold_turn_start = case.try_hold;
+        app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} }, .phase = .awaiting_auth };
+        app.agent().submission.retry_after_auth = true;
+        defer app.agent().submission.pending = null;
+
+        try Runtime(LogoutHoldApp).runLogoutCommand(&app, (&app).agent(), case.target);
+
+        const refused = std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null;
+        try std.testing.expectEqual(case.expect_refused, refused);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.expect_cancelled)), app.retry_cancel_count);
+        try std.testing.expectEqual(!case.expect_cancelled, app.agent().submission.retry_after_auth);
+        try std.testing.expectEqual(case.expect_cancelled, app.agent().submission.pending == null);
+    }
+}
+
 const TestSelectedTeam = struct {
     fn deinit(_: *TestSelectedTeam, _: std.mem.Allocator) void {}
 };
@@ -6400,6 +6526,7 @@ const TestApp = struct {
             queued_prompts: usize = 0,
             continue_requested: bool = false,
             end_requested: bool = false,
+            try_hold_turn_start: bool = true,
 
             fn queuedPromptCount(self: @This()) usize {
                 return self.queued_prompts;
@@ -6413,8 +6540,8 @@ const TestApp = struct {
                 self.end_requested = true;
             }
 
-            fn tryHoldTurnStart(_: @This()) bool {
-                return true;
+            fn tryHoldTurnStart(self: @This()) bool {
+                return self.try_hold_turn_start;
             }
 
             fn releaseTurnStartHold(_: @This()) void {}
@@ -6439,6 +6566,8 @@ const TestApp = struct {
     team_catalog_fetches: usize = 0,
     /// How many times a prompt and the waits for a sign-in were continued.
     prompt_resumes: usize = 0,
+    retry_cancel_count: usize = 0,
+    release_hold_on_retry_cancel: bool = false,
     shell: struct {
         render_requests: TestRenderRequests = .{},
         worker_status: @import("../output/worker_status.zig").State = .none,
@@ -6461,8 +6590,17 @@ const TestApp = struct {
         prompt_agent.submission.retry_after_auth = true;
     }
 
-    pub fn cancelPromptRetryAfterAuth(_: *TestApp, prompt_agent: anytype) void {
+    pub fn cancelPromptRetryAfterAuth(self: *TestApp, prompt_agent: anytype) void {
+        self.retry_cancel_count += 1;
         prompt_agent.submission.retry_after_auth = false;
+        if (self.release_hold_on_retry_cancel) {
+            prompt_agent.submission.pending = null;
+            prompt_agent.worker.try_hold_turn_start = true;
+        }
+    }
+
+    pub fn cancelPromptRetryAfterAuthToComposer(self: *TestApp, prompt_agent: anytype) void {
+        self.cancelPromptRetryAfterAuth(prompt_agent);
     }
 
     pub fn resumePromptAfterAuth(self: *TestApp, _: anytype) !void {
@@ -7553,6 +7691,14 @@ test "prompt credential refresh preserves catalog for secret rotation" {
 }
 
 test "logout result reconciles live auth and renders only sanitized notices" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.logout_changed = true;
@@ -7573,6 +7719,14 @@ test "logout result reconciles live auth and renders only sanitized notices" {
 }
 
 test "logout durability failure still reconciles live auth" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.logout_changed = true;
@@ -7588,6 +7742,68 @@ test "logout durability failure still reconciles live auth" {
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not confirm durable fx logout.") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, login_flow.remote_revocation_warning) != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "current source is unchanged") == null);
+}
+
+test "applyLogoutResult clears matching workspace fx_login selection when durable" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(zio, "home/.fx");
+    var fx_dir = try tmp.dir.openDir(zio, "home/.fx", .{ .iterate = true });
+    defer fx_dir.close(zio);
+    fx_dir.setPermissions(zio, std.Io.File.Permissions.fromMode(0o700)) catch {};
+    const initial = "{\"credential_source\":\"stored_key\",\"workspaces\":{\"/a/b\":{\"credential_source\":\"fx_login\"},\"/a/b/\":{\"credential_source\":\"fx_login\"},\"/other\":{\"credential_source\":\"fx_login\"}}}\n";
+    {
+        var f = try fx_dir.createFile(zio, "settings.json", .{ .truncate = true });
+        defer f.close(zio);
+        try f.writeStreamingAll(zio, initial);
+        f.setPermissions(zio, std.Io.File.Permissions.fromMode(0o600)) catch {};
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+
+    const WorkspaceLogoutApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8,
+        auth: TestAuth = .{},
+        main_agent: struct { session: FakeWarmingSession = .{} } = .{},
+        model_cache: TestModelCache = .{},
+        shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+        fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+    };
+
+    var app: WorkspaceLogoutApp = .{ .workspace_root = "/a/b" };
+    app.auth.active_source = .chatgpt_subscription;
+
+    // A durability failure leaves saved selections untouched (RULES D1).
+    try Runtime(WorkspaceLogoutApp).applyLogoutResult(&app, .{ .session_deleted = true, .local_durability_failed = true });
+    {
+        var f = try fx_dir.openFile(zio, "settings.json", .{});
+        defer f.close(zio);
+        const bytes = try io_mod.readFileToEnd(alloc, &f, 4096);
+        defer alloc.free(bytes);
+        try std.testing.expectEqualStrings(initial, bytes);
+    }
+
+    // Durable logout clears dangling matching workspace pins even when session_deleted is false and another source is active.
+    try Runtime(WorkspaceLogoutApp).applyLogoutResult(&app, .{ .session_deleted = false, .local_durability_failed = false });
+    {
+        var f = try fx_dir.openFile(zio, "settings.json", .{});
+        defer f.close(zio);
+        const bytes = try io_mod.readFileToEnd(alloc, &f, 4096);
+        defer alloc.free(bytes);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("stored_key", parsed.value.object.get("credential_source").?.string);
+        const ws = parsed.value.object.get("workspaces").?.object;
+        try std.testing.expect(!ws.get("/a/b").?.object.contains("credential_source"));
+        try std.testing.expect(!ws.get("/a/b/").?.object.contains("credential_source"));
+        try std.testing.expectEqualStrings("fx_login", ws.get("/other").?.object.get("credential_source").?.string);
+    }
 }
 
 test "a logout that fails before its revocation starts gives the lease back, so a retry while the TUI stays open sends it" {
@@ -7962,12 +8178,14 @@ const StartupCredentialTestEnv = struct {
         errdefer self.map.deinit();
         try self.map.put("FX_DISABLE_KEYCHAIN", "1");
         for (entries) |entry| try self.map.put(entry[0], entry[1]);
+        profile_paths.resetFxHomeForTest();
         io_mod.setEnvironMap(&self.map);
         return self;
     }
 
     fn deinit(self: *StartupCredentialTestEnv, alloc: std.mem.Allocator) void {
         io_mod.resetEnvironForTest();
+        profile_paths.resetFxHomeForTest();
         self.map.deinit();
         alloc.destroy(self);
     }
@@ -9364,6 +9582,13 @@ test "a configured switch after the connection was removed from settings names t
 }
 
 test "cache warming stop: app auth runtime cancels warming on auth and route changes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    const env = try StartupCredentialTestEnv.install(std.testing.allocator, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(std.testing.allocator);
+
     var app: TestApp = .{};
     defer app.deinit();
     const R = Runtime(TestApp);
@@ -9417,12 +9642,6 @@ test "cache warming stop: app auth runtime cancels warming on auth and route cha
     try std.testing.expectEqual(@as(usize, 5), app.main_agent.session.cancels);
 
     // /logout vercel routes to logoutFxLogin and cancels warming when auth changed.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(home);
-    const env = try StartupCredentialTestEnv.install(std.testing.allocator, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
-    defer env.deinit(std.testing.allocator);
     app.auth.logout_changed = true;
     try R.runLogoutCommand(&app, app.agent(), "vercel");
     try std.testing.expectEqual(@as(usize, 6), app.main_agent.session.cancels);

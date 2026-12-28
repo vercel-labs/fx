@@ -375,13 +375,14 @@ const user_preference_fields = [_]UserPreferenceField{
 
 const SettingsMutation = union(enum) {
     user: UserSettingsPatch,
+    clear_credential_source: struct { expected: types.CredentialSource, workspace_root: ?[]const u8 },
     workspace_directory: WorkspaceDirectoryMutation,
     permission: PermissionMutation,
     project_mcp: ProjectMcpMutation,
 
     fn operation(self: SettingsMutation) []const u8 {
         return switch (self) {
-            .user => "user_patch",
+            .user, .clear_credential_source => "user_patch",
             .workspace_directory => "workspace_directory_patch",
             .permission => "permission_patch",
             .project_mcp => "project_mcp_patch",
@@ -390,7 +391,7 @@ const SettingsMutation = union(enum) {
 
     fn scope(self: SettingsMutation) SettingsScope {
         return switch (self) {
-            .user => .user,
+            .user, .clear_credential_source => .user,
             .workspace_directory => .local,
             .permission => |mutation| switch (mutation.scope) {
                 .user => .user,
@@ -406,6 +407,7 @@ const SettingsMutation = union(enum) {
                 "commit_first"
             else
                 "runtime_first",
+            .clear_credential_source => "runtime_first",
             .workspace_directory => "commit_first",
             .permission => "commit_first",
             .project_mcp => "commit_first",
@@ -415,9 +417,7 @@ const SettingsMutation = union(enum) {
     fn isEmpty(self: SettingsMutation) bool {
         return switch (self) {
             .user => |patch| patch.isEmpty(),
-            .workspace_directory => false,
-            .permission => false,
-            .project_mcp => false,
+            .clear_credential_source, .workspace_directory, .permission, .project_mcp => false,
         };
     }
 };
@@ -1000,6 +1000,7 @@ fn validateWorkspaceRoot(workspace_root: []const u8) !void {
 fn validateMutation(mutation: SettingsMutation) !void {
     switch (mutation) {
         .user => |patch| try validateUserPatch(patch),
+        .clear_credential_source => {},
         .workspace_directory => |workspace| {
             try validateWorkspaceRoot(workspace.workspace_root);
             if (workspace.observed_sources.len > workspace_access.max_additional_directories) {
@@ -1366,6 +1367,69 @@ test "clearing the credential choice removes the key rather than blanking it" {
     try std.testing.expect(!application.changed);
 }
 
+test "conditional credential source clear handles dual keys, all variants, and empty workspace" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expect(!(SettingsMutation{ .clear_credential_source = .{ .expected = .fx_login, .workspace_root = null } }).isEmpty());
+    try std.testing.expectEqualStrings("", normalizeWorkspaceRoot(""));
+    try std.testing.expectEqualStrings("/", normalizeWorkspaceRoot("/"));
+    try std.testing.expectEqualStrings("/", normalizeWorkspaceRoot("//"));
+    try std.testing.expectEqualStrings("/a/b", normalizeWorkspaceRoot("/a/b"));
+    try std.testing.expectEqualStrings("/a/b", normalizeWorkspaceRoot("/a/b/"));
+    try std.testing.expectEqualStrings("/a/b", normalizeWorkspaceRoot("/a/b//"));
+
+    // Both "/a/b" and "/a/b/" are cleared whether called with or without trailing slash, leaving {} when empty.
+    const dual_json = "{\"credential_source\":\"stored_key\",\"workspaces\":{\"/a/b\":{\"credential_source\":\"fx_login\",\"theme\":\"light\"},\"/a/b/\":{\"credential_source\":\"fx_login\"},\"/other\":{\"credential_source\":\"fx_login\"}}}";
+    for ([_][]const u8{ "/a/b", "/a/b/" }) |ws_arg| {
+        var probe = try std.json.parseFromSliceLeaky(std.json.Value, a, dual_json, .{});
+        try std.testing.expect(clearMatchingCredentialSource(&probe.object, ws_arg, .fx_login));
+        var root = try std.json.parseFromSliceLeaky(std.json.Value, a, dual_json, .{});
+        const applied = try applyMutationToRoot(a, &root, .{ .clear_credential_source = .{ .expected = .fx_login, .workspace_root = ws_arg } });
+        try std.testing.expect(applied.changed);
+        try std.testing.expectEqualStrings("stored_key", root.object.get("credential_source").?.string);
+        const ws_map = root.object.get("workspaces").?.object;
+        try std.testing.expect(!ws_map.get("/a/b").?.object.contains("credential_source"));
+        try std.testing.expectEqualStrings("light", ws_map.get("/a/b").?.object.get("theme").?.string);
+        try std.testing.expectEqual(@as(usize, 0), ws_map.get("/a/b/").?.object.count());
+        try std.testing.expectEqualStrings("fx_login", ws_map.get("/other").?.object.get("credential_source").?.string);
+        try std.testing.expect(!clearMatchingCredentialSource(&root.object, ws_arg, .fx_login));
+    }
+
+    // Every non-fx_login CredentialSource (persisted and runtime-only) is preserved.
+    for (std.enums.values(types.CredentialSource)) |source| {
+        if (source == .fx_login) continue;
+        const json = try a.print(
+            "{{\"credential_source\":\"{s}\",\"workspaces\":{{\"/a/b\":{{\"credential_source\":\"{s}\"}}}}}}",
+            .{ @tagName(source), @tagName(source) },
+        );
+        var root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+        try std.testing.expect(!clearMatchingCredentialSource(&root.object, "/a/b", .fx_login));
+        const applied = try applyMutationToRoot(a, &root, .{ .clear_credential_source = .{ .expected = .fx_login, .workspace_root = "/a/b" } });
+        try std.testing.expect(!applied.changed);
+        try std.testing.expectEqualStrings(@tagName(source), root.object.get("credential_source").?.string);
+        try std.testing.expectEqualStrings(@tagName(source), root.object.get("workspaces").?.object.get("/a/b").?.object.get("credential_source").?.string);
+    }
+
+    // Empty workspace root never matches a literal workspaces[""] entry, non-string values stay intact, and non-object workspaces fail closed.
+    var empty_ws = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"credential_source\":123,\"workspaces\":{\"\":{\"credential_source\":\"fx_login\"},\"/a/b\":null}}",
+        .{},
+    );
+    try std.testing.expect(!clearMatchingCredentialSource(&empty_ws.object, "", .fx_login));
+    const empty_res = try applyMutationToRoot(a, &empty_ws, .{ .clear_credential_source = .{ .expected = .fx_login, .workspace_root = "" } });
+    try std.testing.expect(!empty_res.changed);
+    try std.testing.expectEqualStrings("fx_login", empty_ws.object.get("workspaces").?.object.get("").?.object.get("credential_source").?.string);
+    try std.testing.expect(empty_ws.object.get("credential_source").? == .integer);
+
+    var bad_ws = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"credential_source\":\"fx_login\",\"workspaces\":123}", .{});
+    try std.testing.expectError(error.InvalidSettingsFormat, applyMutationToRoot(a, &bad_ws, .{ .clear_credential_source = .{ .expected = .fx_login, .workspace_root = "/a/b" } }));
+}
+
 test "ultrafast user patch writes a profile-owned bool" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1471,6 +1535,10 @@ fn applyMutationToRoot(
     const retired_settings_removed = removeRetiredPresentationSettings(&root.object);
     var application = try switch (mutation) {
         .user => |patch| applyUserPatchToRoot(arena, root, patch),
+        .clear_credential_source => |clear| blk: {
+            if (root.object.get("workspaces")) |workspaces| if (workspaces != .object) return error.InvalidSettingsFormat;
+            break :blk PatchApplication{ .changed = clearMatchingCredentialSource(&root.object, clear.workspace_root, clear.expected) };
+        },
         .workspace_directory => |workspace| applyWorkspaceDirectoryMutationToRoot(
             arena,
             root,
@@ -1481,6 +1549,63 @@ fn applyMutationToRoot(
     };
     application.changed = application.changed or retired_settings_removed or older_removed;
     return application;
+}
+
+/// Trims trailing `/` bytes from `workspace_root`, preserving `"/"` (RULES A4).
+pub fn normalizeWorkspaceRoot(workspace_root: []const u8) []const u8 {
+    var end = workspace_root.len;
+    while (end > 1 and workspace_root[end - 1] == '/') end -= 1;
+    return workspace_root[0..end];
+}
+
+/// Removes `credential_source` matching `expected` on `root` and every
+/// `workspaces` entry whose normalized root matches non-empty `ws_root` (RULES A4).
+noinline fn clearMatchingCredentialSource(root: *std.json.ObjectMap, ws_root: ?[]const u8, expected: types.CredentialSource) bool {
+    const name = @tagName(expected);
+    var matched = false;
+    if (root.get("credential_source")) |v| if (v == .string and std.mem.eql(u8, v.string, name)) {
+        _ = root.orderedRemove("credential_source");
+        matched = true;
+    };
+    const raw = ws_root orelse return matched;
+    if (raw.len == 0) return matched;
+    const workspaces = root.getPtr("workspaces") orelse return matched;
+    if (workspaces.* != .object) return matched;
+    const target = normalizeWorkspaceRoot(raw);
+    var it = workspaces.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* != .object or !std.mem.eql(u8, normalizeWorkspaceRoot(entry.key_ptr.*), target)) continue;
+        if (entry.value_ptr.object.get("credential_source")) |v| if (v == .string and std.mem.eql(u8, v.string, name)) {
+            _ = entry.value_ptr.object.orderedRemove("credential_source");
+            matched = true;
+        };
+    }
+    return matched;
+}
+
+/// Clears `credential_source` equal to `expected` from top-level and every
+/// `workspaces` entry matching `workspace_root` after normalization. Reads in
+/// `.read_only` mode first so absent, unmatched, corrupt, or oversized settings
+/// leave disk untouched; returns `true` only when a write commits (RULES D1, RULES D2).
+pub noinline fn clearCredentialSourceInHome(alloc: Allocator, home: []const u8, expected: types.CredentialSource, workspace_root: ?[]const u8) !bool {
+    {
+        var read_store = try Store.initFromHome(alloc, home, .read_only);
+        defer read_store.deinit(alloc);
+        var raw = try read_store.loadRawPrimary(alloc);
+        defer raw.deinit(alloc);
+        const bytes = switch (raw) {
+            .bytes => |v| v,
+            .absent, .oversized => return false,
+        };
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else false;
+        defer parsed.deinit();
+        if (parsed.value != .object or !clearMatchingCredentialSource(&parsed.value.object, workspace_root, expected)) return false;
+    }
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+    var outcome = try store.applyMutation(alloc, .{ .clear_credential_source = .{ .expected = expected, .workspace_root = workspace_root } });
+    defer outcome.deinit(alloc);
+    return outcome == .committed;
 }
 
 fn applyUserPatchToRoot(
@@ -2507,7 +2632,7 @@ fn validateCandidate(
     if (parsed.value != .object) return error.InvalidSettingsFormat;
     try validateKnownSettingsObject(parsed.value.object, false);
     const workspace_root = switch (mutation) {
-        .user => return,
+        .user, .clear_credential_source => return,
         .workspace_directory => |workspace| workspace.workspace_root,
         .permission => |permission| switch (permission.scope) {
             .user => return,
@@ -5748,4 +5873,95 @@ test "fixed-seed permission patch sequences preserve deny and ask rules verbatim
             }
         }
     }
+}
+
+const logout_credential_source_clear_buffer_bytes = 2048;
+
+fn fuzzLogoutCredentialSourceClear(_: void, smith: *std.testing.Smith) !void {
+    var buf: [logout_credential_source_clear_buffer_bytes]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+    if (input.len < 2) return;
+
+    const sources = std.enums.values(types.CredentialSource);
+    const expected = sources[input[0] % sources.len];
+    const expected_name = @tagName(expected);
+    const ws_len = @min(@as(usize, input[1]), input.len - 2);
+    const ws_root = input[2 .. 2 + ws_len];
+    const json_bytes = input[2 + ws_len ..];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var root = std.json.parseFromSliceLeaky(std.json.Value, a, json_bytes, .{}) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return;
+    };
+    if (root != .object) return;
+    var expected_root = try std.json.parseFromSliceLeaky(std.json.Value, a, json_bytes, .{});
+
+    var expect_changed = false;
+    if (expected_root.object.get("credential_source")) |v| {
+        if (v == .string and std.mem.eql(u8, v.string, expected_name)) {
+            _ = expected_root.object.orderedRemove("credential_source");
+            expect_changed = true;
+        }
+    }
+    const workspaces_non_object = if (expected_root.object.get("workspaces")) |w| w != .object else false;
+    if (ws_root.len > 0 and !workspaces_non_object) {
+        const trimmed_ws = std.mem.trimEnd(u8, ws_root, "/");
+        const want_ws = if (trimmed_ws.len == 0) "/" else trimmed_ws;
+        if (expected_root.object.getPtr("workspaces")) |ws_map| {
+            var it = ws_map.object.iterator();
+            while (it.next()) |entry| {
+                const tk = std.mem.trimEnd(u8, entry.key_ptr.*, "/");
+                const norm_k = if (tk.len == 0 and entry.key_ptr.len > 0) "/" else tk;
+                if (entry.value_ptr.* == .object and std.mem.eql(u8, norm_k, want_ws)) {
+                    if (entry.value_ptr.object.get("credential_source")) |v| {
+                        if (v == .string and std.mem.eql(u8, v.string, expected_name)) {
+                            _ = entry.value_ptr.object.orderedRemove("credential_source");
+                            expect_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const mutation: SettingsMutation = .{ .clear_credential_source = .{ .expected = expected, .workspace_root = ws_root } };
+    try std.testing.expect(!mutation.isEmpty());
+    var probe = try std.json.parseFromSliceLeaky(std.json.Value, a, json_bytes, .{});
+    try std.testing.expectEqual(expect_changed, clearMatchingCredentialSource(&probe.object, ws_root, expected));
+    try std.testing.expectEqualStrings(try serializeJson(a, expected_root), try serializeJson(a, probe));
+
+    if (workspaces_non_object) {
+        try std.testing.expectError(error.InvalidSettingsFormat, applyMutationToRoot(a, &root, mutation));
+        return;
+    }
+
+    try renameOlderSettings(a, &expected_root.object);
+    const retired_removed = removeRetiredPresentationSettings(&expected_root.object);
+    const first = try applyMutationToRoot(a, &root, mutation);
+    try std.testing.expectEqual(expect_changed or retired_removed, first.changed);
+    try std.testing.expectEqualStrings(try serializeJson(a, expected_root), try serializeJson(a, root));
+    try std.testing.expect(!clearMatchingCredentialSource(&root.object, ws_root, expected));
+    try std.testing.expect(!(try applyMutationToRoot(a, &root, mutation)).changed);
+}
+
+test "logout_credential_source_clear clears only matching top-level and normalized workspace entries" {
+    try std.testing.fuzz({}, fuzzLogoutCredentialSourceClear, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x02\x04/a/b{\"credential_source\":\"stored_key\",\"workspaces\":{\"/a/b\":{\"credential_source\":\"fx_login\"},\"/a/b/\":{\"credential_source\":\"fx_login\"}}}",
+            "\x02\x00{\"credential_source\":\"fx_login\",\"workspaces\":{\"\":{\"credential_source\":\"fx_login\"}}}",
+            "\x02\x01/{\"credential_source\":\"fx_login\",\"workspaces\":123}",
+            "\x02\x01/{broken",
+        }) ++ @import("fuzz_corpus").logout_credential_source_clear.*),
+    });
+}
+
+test "every saved input of the logout_credential_source_clear fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(
+        @import("fuzz_corpus").logout_credential_source_clear,
+        logout_credential_source_clear_buffer_bytes,
+    );
 }

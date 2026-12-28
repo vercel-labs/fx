@@ -59,6 +59,7 @@ const execution_process_provider = @import("../execution/process_provider.zig");
 const github_publish = @import("../github/github_publish.zig");
 const github_workflows = @import("../github/github_workflows.zig");
 const host = @import("../hosts/host.zig");
+const host_target = @import("../hosts/target.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const oauth = @import("../auth/oauth.zig");
@@ -2755,26 +2756,26 @@ fn runNonInteractiveWithDeps(
                     return .handled_failure;
                 },
             };
-            if (!result.local_durability_failed) {
-                var preference = config_runtime.attemptUserPreferences(
-                    alloc,
-                    .{ .clear_credential_source = true },
-                );
-                defer preference.deinit(alloc);
-                switch (preference) {
-                    .outcome => {},
-                    .failure => |failure| {
-                        debug_trace.logf(
-                            "auth",
-                            "logout credential preference clear failed err={t}",
-                            .{failure.err},
-                        );
-                        if (hangup_watch.hungUp()) return error.TerminalHungUp;
-                        try writeStderr(deps, "fx logout: signed out, but failed to clear the saved fx login selection\n");
-                        return .handled_failure;
-                    },
-                }
-            }
+            // Also runs when `session_deleted` is false so a dangling `fx_login`
+            // selection is cleared after an earlier removal; `.read_only` pre-check
+            // leaves unmatched profiles untouched and `error.OutOfMemory` propagates.
+            if (comptime !host_target.is_wasm) if (!result.local_durability_failed) {
+                const workspace_root: ?[]u8 = io_mod.realpathAlloc(alloc, ".") catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                defer if (workspace_root) |path| alloc.free(path);
+                _ = config_runtime.clearSavedGatewayFxLoginSourceForWorkspace(alloc, workspace_root) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    debug_trace.logf("auth", "logout credential preference clear failed err={t}", .{err});
+                    if (hangup_watch.hungUp()) return error.TerminalHungUp;
+                    try writeStderr(deps, if (result.session_deleted)
+                        "fx logout: signed out, but failed to clear the saved fx login selection\n"
+                    else
+                        "fx logout: failed to clear the saved fx login selection\n");
+                    return .handled_failure;
+                };
+            };
             // A hang-up during the revocation still lets the local sign-out
             // finish above: the login is gone, so its selection goes too.
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
