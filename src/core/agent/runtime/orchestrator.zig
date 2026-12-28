@@ -15598,6 +15598,14 @@ const PendingCallScope = struct {
         }
     }
 
+    noinline fn syncForCall(self: *PendingCallScope, scratch: Allocator, call: ToolCall, allow_stop: bool, steering_yielded: *bool, finalization: *TurnFinalizationGuard, job: *const QueuedPrompt, partial_assistant: []const u8, interrupted_persisted: *bool, stop_state: *CommonStopState, finish_trace: *PromptFinishTrace, later: []const ToolCall) !bool {
+        if (tool_dispatch.pendingConflict(self.deps.tool_registry, scratch, call)) |c| if (c.immediate_stop == allow_stop) try self.resolveConflict(c, steering_yielded);
+        if (!allow_stop) while (self.len >= max_pending and !self.cancelled_any) try self.flushPendingCalls(.at_least_one, 0, steering_yielded);
+        if (!self.cancelled_any) return false;
+        try self.persistCancelled(finalization, job, partial_assistant, interrupted_persisted, stop_state, finish_trace, later, true);
+        return true;
+    }
+
     noinline fn resolveConflict(self: *PendingCallScope, conflict: tool_dispatch.PendingConflict, steering_yielded: *bool) !void {
         const idx = self.findByHandle(conflict.handle_id) orelse return;
         const slot = self.slots[idx];
@@ -20440,6 +20448,7 @@ fn processQueuedPromptLoop(
             var tool_call = toolbox_subjects[tool_call_index] orelse identity_call;
             tool_call.resolved_display_target = effective_tool_calls[tool_call_index].resolved_display_target;
             tool_call.step_order = effective_tool_calls[tool_call_index].step_order;
+            if (pending_scope.len > 0 and try pending_scope.syncForCall(tool_call_arena, tool_call, false, &steering_yielded, finalization, &job, partial_assistant, &interrupted_persisted, stop_state, &finish_trace, effective_tool_calls[tool_call_index..])) return;
             const root_live_permission_mode = snapshotRootPermissionMode(deps);
             const root_action_permission_mode = permissionModeForAction(
                 job.permission_mode,
@@ -22247,18 +22256,7 @@ fn processQueuedPromptLoop(
                 try finalization.track_agent_terminal_lease(session_id);
             }
 
-            if (pending_scope.len > 0) {
-                if (tool_dispatch.pendingConflict(deps.tool_registry, call_allocator, execution_call)) |conflict| {
-                    try pending_scope.resolveConflict(conflict, &steering_yielded);
-                }
-                while (pending_scope.len >= PendingCallScope.max_pending and !pending_scope.cancelled_any) {
-                    try pending_scope.flushPendingCalls(.at_least_one, 0, &steering_yielded);
-                }
-                if (pending_scope.cancelled_any) {
-                    try pending_scope.persistCancelled(finalization, &job, partial_assistant, &interrupted_persisted, stop_state, &finish_trace, effective_tool_calls[tool_call_index..], true);
-                    return;
-                }
-            }
+            if (pending_scope.len > 0 and try pending_scope.syncForCall(call_allocator, execution_call, true, &steering_yielded, finalization, &job, partial_assistant, &interrupted_persisted, stop_state, &finish_trace, effective_tool_calls[tool_call_index..])) return;
             debug_trace.eventf("tool", "before_tool_execution", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
             debug_trace.eventf("tool", "execution_start", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
             recordToolActivity(deps, tool_call, .started, step_ctx);

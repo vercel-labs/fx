@@ -590,6 +590,7 @@ export function sampleRssKb(pid: number): number | null {
     const out = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5_000,
     }).trim();
     const kb = Number.parseInt(out, 10);
     return Number.isSafeInteger(kb) && kb >= 0 ? kb : null;

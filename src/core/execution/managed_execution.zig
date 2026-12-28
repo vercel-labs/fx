@@ -1133,6 +1133,7 @@ const Entry = struct {
 pub const Runtime = struct {
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
+    any_changed_mutex: std.Io.Mutex = .init,
     any_changed: std.Io.Condition = .init,
     change_seq: u64 = 0,
     entries: [max_entries]?*Entry = @splat(null),
@@ -1232,18 +1233,18 @@ pub const Runtime = struct {
     }
 
     fn signalAnyChanged(self: *Runtime, zio: std.Io) void {
-        self.mutex.lockUncancelable(zio);
+        self.any_changed_mutex.lockUncancelable(zio);
         self.change_seq +%= 1;
         self.any_changed.broadcast(zio);
-        self.mutex.unlock(zio);
+        self.any_changed_mutex.unlock(zio);
     }
 
     pub noinline fn waitAnyChanged(self: *Runtime, since_seq: u64, timeout_ms: i64) u64 {
         const zio = io_mod.getIo();
-        self.mutex.lockUncancelable(zio);
-        defer self.mutex.unlock(zio);
+        self.any_changed_mutex.lockUncancelable(zio);
+        defer self.any_changed_mutex.unlock(zio);
         if (self.change_seq == since_seq and timeout_ms > 0) {
-            self.any_changed.waitTimeout(zio, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(@min(timeout_ms, capturedWaitPollMs())), .clock = .awake } }) catch {}; // Canceled/Timeout re-poll with latest sequence.
+            self.any_changed.waitTimeout(zio, &self.any_changed_mutex, .{ .duration = .{ .raw = .fromMilliseconds(@min(timeout_ms, capturedWaitPollMs())), .clock = .awake } }) catch {}; // Canceled/Timeout re-poll with latest sequence.
         }
         return self.change_seq;
     }

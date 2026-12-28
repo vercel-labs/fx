@@ -412,14 +412,6 @@ fn makeWorkerPrompt(alloc: Allocator, text: []const u8) !worker_runtime.QueuedPr
     };
 }
 
-fn countLogEntries(hooks: *const FakeAgentRuntimeDeps, exact: []const u8) usize {
-    var total: usize = 0;
-    for (hooks.log.items) |entry| {
-        if (std.mem.eql(u8, entry, exact)) total += 1;
-    }
-    return total;
-}
-
 fn findGroupEventLineIndex(trace: []const u8, event_needle: []const u8, count: usize) ?usize {
     var buf: [32]u8 = undefined;
     const count_needle = std.mem.print(&buf, "count={d}", .{count}) catch return null;
@@ -441,10 +433,6 @@ fn findGroupEventLineIndex(trace: []const u8, event_needle: []const u8, count: u
 
 fn hasGroupStartWithCount(trace: []const u8, count: usize) bool {
     return findGroupEventLineIndex(trace, "event=parallel_tool_group_start", count) != null;
-}
-
-fn hasGroupFinishWithCount(trace: []const u8, count: usize) bool {
-    return findGroupEventLineIndex(trace, "event=parallel_tool_group_finish", count) != null;
 }
 
 fn enablePreparationContext(hooks: *FakeAgentRuntimeDeps) void {
