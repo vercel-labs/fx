@@ -64,6 +64,29 @@ fn capturedWaitPollMs() i64 {
     return captured_wait_poll_ms;
 }
 
+/// Lifecycle events (v=1) cover captured admission, delete-mark, release, and
+/// live-runtime removal (not TTY admission, tombstone eviction, spawn rollback,
+/// or runtime teardown).
+const trace_scope = "managed-execution";
+
+const TraceId = struct {
+    const max_len = 256;
+    buf: [max_len]u8 = undefined,
+    len: u16 = 0,
+
+    fn capture(trace_on: bool, id: []const u8) ?TraceId {
+        if (!trace_on) return null;
+        const n = @min(id.len, max_len);
+        var out: TraceId = .{ .len = @intCast(n) };
+        @memcpy(out.buf[0..n], id[0..n]);
+        return out;
+    }
+
+    fn slice(self: *const TraceId) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 fn traceDroppedCrossing(
     quiet_wait: quiet_notice.Wait,
     now_ms: i64,
@@ -2192,6 +2215,16 @@ pub const Runtime = struct {
     };
 
     fn admitCaptured(self: *Runtime, input: StartCapturedInput) !AdmissionResult {
+        const trace_on = debug_trace.isScopeEnabled(trace_scope);
+        var admitted: ?struct { created: bool, active_operations: usize, pending_delete: bool } = null;
+        defer if (trace_on) if (admitted) |info| {
+            const id = input.execution_id[0..@min(input.execution_id.len, TraceId.max_len)];
+            debug_trace.logf(
+                trace_scope,
+                "event=execution.entry.admitted v=1 id={s} created={} active_operations={d} pending_delete={}",
+                .{ id, info.created, info.active_operations, info.pending_delete },
+            );
+        };
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
@@ -2200,6 +2233,11 @@ pub const Runtime = struct {
             if (!existing.matchesCapturedInput(input)) {
                 return error.ExecutionIdentityConflict;
             }
+            admitted = .{
+                .created = false,
+                .active_operations = existing.active_operations,
+                .pending_delete = existing.pending_delete,
+            };
             return .{ .entry = existing, .created = false };
         }
         const live_count = self.liveCountLocked() + self.pending_admissions;
@@ -2224,6 +2262,11 @@ pub const Runtime = struct {
         const next = contract.transition(entry.state, entry.barrier, .child_started);
         entry.state = next.state;
         entry.barrier = next.barrier;
+        admitted = .{
+            .created = true,
+            .active_operations = entry.active_operations,
+            .pending_delete = entry.pending_delete,
+        };
         return .{ .entry = entry, .created = true };
     }
 
@@ -2438,24 +2481,48 @@ pub const Runtime = struct {
     }
 
     fn releaseEntry(self: *Runtime, entry: *Entry) void {
+        const trace_on = debug_trace.isScopeEnabled(trace_scope);
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         std.debug.assert(entry.active_operations > 0);
         entry.active_operations -= 1;
         const destroy = entry.active_operations == 0 and entry.pending_delete;
         if (destroy) self.removeEntryLocked(entry);
+        const active_operations = entry.active_operations;
+        const pending_delete = entry.pending_delete;
+        const trace_id = TraceId.capture(trace_on, entry.execution_id);
         self.mutex.unlock(zio);
+        if (trace_id) |captured| {
+            debug_trace.logf(
+                trace_scope,
+                "event=execution.entry.released v=1 id={s} active_operations={d} pending_delete={} destroy={}",
+                .{ captured.slice(), active_operations, pending_delete, destroy },
+            );
+        }
         if (destroy) {
             self.joinEntry(entry);
             entry.deinit();
+            if (trace_id) |captured| {
+                debug_trace.logf(trace_scope, "event=execution.entry.destroyed v=1 id={s}", .{captured.slice()});
+            }
         }
     }
 
     fn markDelete(self: *Runtime, entry: *Entry) void {
+        const trace_on = debug_trace.isScopeEnabled(trace_scope);
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         entry.pending_delete = true;
+        const trace_id = TraceId.capture(trace_on, entry.execution_id);
+        const active_operations = entry.active_operations;
         self.mutex.unlock(zio);
+        if (trace_id) |captured| {
+            debug_trace.logf(
+                trace_scope,
+                "event=execution.entry.delete_marked v=1 id={s} active_operations={d}",
+                .{ captured.slice(), active_operations },
+            );
+        }
     }
 
     fn clearAuthorityLocked(self: *Runtime, entry: *Entry) void {
@@ -3717,7 +3784,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
 
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
-    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=quiet_crossing_dropped reason=cancelled execution=managed-cancel-run-quiet quiet_ms=") != null);
     try std.testing.expect(std.mem.find(u8, trace, "event=quiet_crossing_dropped reason=cancelled execution=managed-cancel-wait-quiet quiet_ms=") != null);
