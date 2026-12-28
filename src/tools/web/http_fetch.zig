@@ -3100,7 +3100,8 @@ const RawResponseConnector = struct {
     }
 };
 
-fn compressFlateForTest(alloc: Allocator, plain: []const u8, container: std.compress.flate.Container) ![]u8 {
+/// The caller frees the compressed test body with `alloc`.
+pub fn compressFlateForTest(alloc: Allocator, plain: []const u8, container: std.compress.flate.Container) ![]u8 {
     var output = try std.Io.Writer.Allocating.initCapacity(alloc, 64);
     defer output.deinit();
     var scratch: [std.compress.flate.max_window_len]u8 = undefined;
@@ -3230,7 +3231,7 @@ test "web_fetch decoded body cap is inclusive" {
     }
 }
 
-test "web_fetch leaves redirects ahead of content encoding and rejects encoded error statuses" {
+test "web_fetch handles redirects before decoding and rejects malformed gzip error bodies" {
     const alloc = std.testing.allocator;
     var target = try url_policy.normalize(alloc, "https://example.com/start");
     defer target.deinit(alloc);

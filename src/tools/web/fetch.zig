@@ -22,6 +22,7 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 const max_failure_body_preview_bytes: usize = 4096;
+const non_success_status_suggestion = "Use web_fetch only for URLs expected to return a 2xx HTTP response.";
 
 pub const Input = fetch_args.Input;
 pub const decode = fetch_args.decode;
@@ -302,7 +303,7 @@ fn nonSuccessFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Fail
         .tool_name = "web_fetch",
         .message = message,
         .details = &details,
-        .suggestion = "Use web_fetch only for URLs expected to return a 2xx HTTP response.",
+        .suggestion = non_success_status_suggestion,
     });
 }
 
@@ -328,7 +329,7 @@ fn unexpectedEncodingFailure(alloc: Allocator, url: []const u8, failure: http_fe
         .message = owned_message orelse "web_fetch received unsupported content encoding",
         .details = &details,
         .suggestion = if (non_success)
-            "Use web_fetch only for URLs expected to return a 2xx HTTP response."
+            non_success_status_suggestion
         else
             "Use a URL that serves identity-encoded text content.",
     });
@@ -1618,15 +1619,7 @@ test "web_fetch reports exact failures for valid and corrupt gzip responses" {
     };
 
     for (cases) |case| {
-        const compressed: ?[]u8 = if (case.compress) blk: {
-            var output = try std.Io.Writer.Allocating.initCapacity(alloc, 64);
-            defer output.deinit();
-            var scratch: [std.compress.flate.max_window_len]u8 = undefined;
-            var compressor = try std.compress.flate.Compress.init(&output.writer, &scratch, .gzip, .fastest);
-            try compressor.writer.writeAll(case.body);
-            try compressor.finish();
-            break :blk try output.toOwnedSlice();
-        } else null;
+        const compressed = if (case.compress) try http_fetch.compressFlateForTest(alloc, case.body, .gzip) else null;
         defer if (compressed) |buf| alloc.free(buf);
 
         var transport = MockTransport{
