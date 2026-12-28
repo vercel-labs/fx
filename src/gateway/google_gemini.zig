@@ -437,7 +437,7 @@ pub fn classifyHttpFailure(
                 stream_provider.isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast(body) }))
                 try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message)
             else if (kind == .invalid_request and !other.blocked and google_gemini_models.isNonChat(model))
-                try alloc.print("Google refused the request (HTTP {d}): {s} is not made for chat with tools. Choose a chat model.", .{ other.status, model })
+                try std.mem.concat(alloc, u8, &.{ model, " is not made for chat. Choose a chat model." })
             else
                 try formatFailedRequestMessage(alloc, status_code, body, credential_secret);
             break :blk .{

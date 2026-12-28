@@ -604,7 +604,7 @@ describe("Google provider (Gemini API key)", () => {
         const result = await ask(f);
         expect(f.requests).toHaveLength(1);
         expect(result.code).toBe(1);
-        expect(result.stdout + result.stderr).toContain(`Google refused the request (HTTP 400): ${IMAGE_MODEL} is not made for chat with tools. Choose a chat model.`);
+        expect(JSON.parse(result.stdout).output).toBe(`HTTP 400: ${IMAGE_MODEL} is not made for chat. Choose a chat model.\n`);
       }
     }, TIMEOUT);
   });

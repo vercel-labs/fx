@@ -189,7 +189,7 @@ for (const { message, code = "invalid_request", sent, shows } of [
   // other kept failures do (tests/tla/acp/AcpStopReasons.tla).
   for (const [answer, stopReason, shows] of [
     [() => onlyImage, "end_turn", /gemini-3\.1-flash-image answered with only an image or other media, which fx cannot show\. Choose a chat model\./],
-    [refusal, "refused", /gemini-3\.1-flash-image is not made for chat with tools\. Choose a chat model\./],
+    [refusal, "refused", /gemini-3\.1-flash-image is not made for chat\. Choose a chat model\./],
   ]) {
     const world = googleWorld({ answer });
     const { result, text, turnEvents } = await runTurn({ model: "gemini-3.1-flash-image", fetch: world.fetch, credentials: () => ({ apiKey: "gm-model-key" }) }, "draw a cat");
