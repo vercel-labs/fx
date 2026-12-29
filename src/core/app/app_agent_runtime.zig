@@ -207,11 +207,8 @@ pub fn Runtime(comptime App: type) type {
             rules: types.PermissionRuleSet,
         };
 
-        fn appAccessScope(app: *const App) ?workspace_access.AccessScope {
-            if (comptime @hasDecl(App, "workspaceAccessScope")) {
-                return app.workspaceAccessScope();
-            }
-            return null;
+        noinline fn appAccessScopeCopy(app: *App, alloc: Allocator) Allocator.Error!?workspace_access.AccessScope {
+            return if (comptime @hasDecl(App, "workspaceAccessScopeCopy")) try app.workspaceAccessScopeCopy(alloc) else null;
         }
 
         fn appHostWorkspaceInfo(app: *const App) ?*const js_host_workspace.Info {
@@ -227,13 +224,13 @@ pub fn Runtime(comptime App: type) type {
         };
 
         /// A host workspace owns the root that tools, turns, and project
-        /// context use; otherwise the app's local workspace does.
-        fn turnWorkspace(app: *const App) TurnWorkspace {
+        /// context use; otherwise `alloc` owns the copied local `access_scope`.
+        noinline fn turnWorkspace(app: *App, alloc: Allocator) Allocator.Error!TurnWorkspace {
             if (appHostWorkspaceInfo(app)) |info| return .{
                 .root = info.root(),
                 .access_scope = workspace_access.AccessScope.primaryOnly(info.root()),
             };
-            return .{ .root = app.workspace_root, .access_scope = appAccessScope(app) };
+            return .{ .root = app.workspace_root, .access_scope = try appAccessScopeCopy(app, alloc) };
         }
 
         fn modelVisibleProjectContext(app: *App, agent: *AppAgent) []const u8 {
@@ -245,11 +242,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `agent`'s tool context. A subagent's reads its run's admission. An
-        /// instance's reads a copy of the permission rules taken now, in
+        /// instance's reads a copy of the permission rules and access scope in
         /// `rules_arena`, which must outlive every use of the context: an
         /// `/allowlist` reload frees the live rules on the UI thread while
         /// a worker's call reads them.
-        pub fn toolContext(
+        pub noinline fn toolContext(
             app: *App,
             agent: *AppAgent,
             rules_arena: Allocator,
@@ -274,6 +271,7 @@ pub fn Runtime(comptime App: type) type {
             return toolContextWithAuthority(
                 app,
                 agent,
+                rules_arena,
                 ignored_list_entries,
                 max_list_entries,
                 max_read_file_lines,
@@ -466,6 +464,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn toolContextForSubagent(
             app: *App,
             agent: *AppAgent,
+            copy_arena: Allocator,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
             max_read_file_lines: usize,
@@ -474,11 +473,12 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
             admission: subagent_domain.AdmissionSnapshot,
-        ) tool_runtime.Context {
+        ) Allocator.Error!tool_runtime.Context {
             debug_trace.eventf("provider", "selection.snapshot", .{}, "v=1 source=admission locked=false owned=false reads=0", .{});
             return toolContextWithAuthority(
                 app,
                 agent,
+                copy_arena,
                 ignored_list_entries,
                 max_list_entries,
                 max_read_file_lines,
@@ -495,9 +495,10 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
-        fn toolContextWithAuthority(
+        noinline fn toolContextWithAuthority(
             app: *App,
             agent: *AppAgent,
+            copy_arena: Allocator,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
             max_read_file_lines: usize,
@@ -507,9 +508,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_chat_url: []const u8,
             authority: ToolAuthorityView,
             selection: model_provider.ProviderSelection,
-        ) tool_runtime.Context {
+        ) Allocator.Error!tool_runtime.Context {
             const host_workspace = appHostWorkspaceInfo(app);
-            const workspace = turnWorkspace(app);
+            const workspace = try turnWorkspace(app, copy_arena);
             const agent_settings = agent.worker.effectiveAgentTurnSettings();
             const child_capability =
                 if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -1061,13 +1062,13 @@ pub fn Runtime(comptime App: type) type {
                 if (!app.runsMonitors(agent)) return tool_admission.monitorReadmissionHold();
             }
             if (appHostWorkspaceInfo(app) != null) return tool_admission.monitorReadmissionHold();
-            const workspace = turnWorkspace(app);
 
-            // `copy` owns only policy snapshots (`rules` and `session_state`)
+            // `copy` owns only policy snapshots (`workspace`, `rules`, and `session_state`)
             // consumed as enum verdicts inside `requestPermissionOutcome`;
             // every allocated slice in `outcome` comes from the caller's `arena`.
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
+            const workspace = try turnWorkspace(app, copy.allocator());
 
             const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             const rules = try app_permission_runtime.Runtime(App).rulesCopy(app, copy.allocator());
@@ -1455,6 +1456,8 @@ pub fn Runtime(comptime App: type) type {
                 // request reaches its command's next one (`retainMcpCallGrant`).
                 ctx.session_grants = try types.dupePermissionGrantSlice(arena, try app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, ctx.session_grants));
             }
+            if (ctx.access_scope) |scope| ctx.access_scope = try scope.clone(arena);
+            debug_trace.eventf("workspace", "workspace.mcp_clone", .{}, "v=1 owned=true present={}", .{ctx.access_scope != null});
             ctx.model = try arena.dupe(u8, ctx.model);
             ctx.agent_settings = try ctx.agent_settings.clone(arena);
             ctx.cancel_flag = null;
@@ -1541,7 +1544,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             const permission_snapshot = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent);
             const host_workspace = appHostWorkspaceInfo(app);
-            const workspace = turnWorkspace(app);
+            const workspace = try turnWorkspace(app, arena);
             // The agent's own subagents, as its turn started with them.
             const subagents: ?[]const u8 = if (comptime agents.hasAgentField(App, "session_persistence"))
                 if (app_session_runtime.Runtime(App).ownSubagentHost(agent)) |team_host| try team_host.teamNote(arena, agent.worker.activeTurnId()) else null
@@ -1586,10 +1589,10 @@ pub fn Runtime(comptime App: type) type {
             agent.context_snapshot.deinit(app.alloc);
             if (!app.context_enabled) return;
 
-            const workspace = turnWorkspace(app);
             var instructions = instructionFilterState(app, agent);
             var rules_arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer rules_arena_state.deinit();
+            const workspace = try turnWorkspace(app, rules_arena_state.allocator());
             const read_rules: permissions.InstructionReadRules = .{
                 .mode = if (comptime @hasField(App, "permission_engine")) app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode else .auto,
                 .rules = if (comptime @hasField(App, "permission_engine")) try app_permission_runtime.Runtime(App).rulesCopy(app, rules_arena_state.allocator()) else .{},
@@ -1708,6 +1711,9 @@ pub fn Runtime(comptime App: type) type {
             // integration outside it are refused.
             if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
             const semantic_presentation = app_callbacks.Bindings(App).semanticPresentationSink(agent);
+            // Also owns `workspace.access_scope` through `processAgentPrompt`.
+            var toolbox_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            defer toolbox_arena_state.deinit();
             var config = buildQueuedPromptConfig(
                 app,
                 agent,
@@ -1717,9 +1723,8 @@ pub fn Runtime(comptime App: type) type {
                 gateway_retry_count,
                 &tool_projection,
                 session_child_capability,
+                try turnWorkspace(app, toolbox_arena_state.allocator()),
             );
-            var toolbox_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-            defer toolbox_arena_state.deinit();
             const menu = try toolboxMcpMenu(app, agent, toolbox_arena_state.allocator());
             config.toolbox_mcp_servers = menu.servers;
             config.toolbox_mcp_tools = menu.tools;
@@ -2131,7 +2136,9 @@ pub fn Runtime(comptime App: type) type {
             // top of the child's tree, so a launched instance's subagents use
             // its provider and approvals, not the first instance's.
             const root = rootInstanceOfChild(app, child_id);
-            const base_context = app.subagentToolContextForAdmission(root, admission);
+            var prompt_arena = std.heap.ArenaAllocator.init(alloc);
+            defer prompt_arena.deinit();
+            const base_context = try app.subagentToolContextForAdmission(root, prompt_arena.allocator(), admission);
             var credential: ?credentials.Credential = null;
             errdefer if (credential) |*value| value.deinit(alloc);
             if (admission.provider == .configured or
@@ -2161,8 +2168,6 @@ pub fn Runtime(comptime App: type) type {
                     return error.ProviderFailed;
                 }
             }
-            var prompt_arena = std.heap.ArenaAllocator.init(alloc);
-            defer prompt_arena.deinit();
             const child_prompt = try subagent_agent_adapter.childPrompt(
                 prompt_arena.allocator(),
                 subagent_agent_adapter.childProfile(resolver, child_id),
@@ -2343,9 +2348,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             tool_projection: *const tool_projection_mod.EffectiveToolProjection,
             session_child_capability: ?*session_child_store.SessionChildCapability,
+            workspace: TurnWorkspace,
         ) agent_runtime.Config {
             const prompt_policy = app.promptPolicy(agent);
-            const workspace = turnWorkspace(app);
             const child_run = childRun(agent);
             const parent_run = parentRunOf(child_run, job);
             return .{
@@ -2826,6 +2831,11 @@ const ProjectionBarrier = struct {
     }
 };
 
+const app_workspace_runtime = if (@import("builtin").is_test)
+    @import("app_workspace_runtime.zig")
+else
+    struct {};
+
 const FakeApp = struct {
     alloc: Allocator,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
@@ -2850,6 +2860,10 @@ const FakeApp = struct {
     },
     skills_dir: []const u8 = "/tmp/skills",
     permission_state: app_permission_runtime.State = .{},
+    workspace: app_workspace_runtime.State = .{},
+    file_index: struct {
+        pub fn refreshScopeEpoch(_: *@This(), _: Allocator, _: workspace_access.AccessScope, _: u64) void {}
+    } = .{},
     skills: skill_runtime.Runtime = .{},
     append_context_count: usize = 0,
     snapshot_tools_count: usize = 0,
@@ -2974,6 +2988,10 @@ const FakeApp = struct {
         return test_prompt_policy;
     }
 
+    pub fn workspaceAccessScopeCopy(self: *FakeApp, alloc: Allocator) Allocator.Error!workspace_access.AccessScope {
+        return app_workspace_runtime.Runtime(FakeApp).scopeCopy(self, alloc);
+    }
+
     pub fn agentStreamProvider(self: *const FakeApp, _: anytype) agent_stream_provider.Provider {
         return self.agent_stream_provider;
     }
@@ -2987,6 +3005,7 @@ const FakeApp = struct {
         self.permission_engine.deinit(self.alloc);
         self.agent().context_snapshot.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
+        app_workspace_runtime.Runtime(FakeApp).deinit(self);
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
         self.agent().session.deinit(self.alloc);
@@ -3024,11 +3043,13 @@ const FakeApp = struct {
     fn subagentToolContextForAdmission(
         self: *FakeApp,
         _: anytype,
+        copy_arena: Allocator,
         admission: subagent_domain.AdmissionSnapshot,
-    ) tool_runtime.Context {
+    ) Allocator.Error!tool_runtime.Context {
         return Runtime(FakeApp).toolContextForSubagent(
             self,
             self.agent(),
+            copy_arena,
             &test_ignored_list_entries,
             100,
             40,
@@ -4045,12 +4066,12 @@ test "app agent runtime turn workspace prefers the host workspace root" {
     };
     defer app.deinit();
 
-    const local = Runtime(RefreshContextApp).turnWorkspace(&app);
+    const local = try Runtime(RefreshContextApp).turnWorkspace(&app, alloc);
     try std.testing.expectEqualStrings("/", local.root);
     try std.testing.expect(local.access_scope == null);
 
     app.host_info = try js_host_workspace.Adapter(TestHostWorkspace).loadInfo(alloc);
-    const hosted = Runtime(RefreshContextApp).turnWorkspace(&app);
+    const hosted = try Runtime(RefreshContextApp).turnWorkspace(&app, alloc);
     try std.testing.expectEqualStrings("/workspace", hosted.root);
     const scope = hosted.access_scope orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("/workspace", scope.primary_directory);
@@ -5248,7 +5269,7 @@ test "subagent tool context uses immutable admission authority" {
     });
     defer admission.deinit(alloc);
 
-    const ctx = app.subagentToolContextForAdmission(app.agent(), admission);
+    const ctx = try app.subagentToolContextForAdmission(app.agent(), app.context_arena.allocator(), admission);
     try std.testing.expectEqual(PermissionMode.auto, ctx.permission_mode);
     try std.testing.expectEqual(@as(usize, 1), ctx.permission_rules.rules.len);
     try std.testing.expectEqualStrings(
@@ -5557,7 +5578,7 @@ test "app agent runtime queued prompt config builds from the captured job, not s
         .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
 
     try std.testing.expectEqualSlices([]const u8, tool_projection.advertised_names, config.advertised_tool_names);
     try std.testing.expectEqualSlices(model_tool_schema.FunctionSchema, tool_projection.advertised_functions, config.advertised_functions);
@@ -5603,7 +5624,7 @@ test "a subagent's turn its parent started trusts the run's root request, never 
         .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
 
     try std.testing.expect(config.origin == .subagent);
     try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
@@ -5647,7 +5668,7 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
         var job = try makeQueuedPrompt(alloc);
         defer worker_runtime.freeQueuedPrompt(alloc, job);
         job.author = author;
-        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
         try std.testing.expect(config.origin == .root);
         try std.testing.expectEqualStrings("", config.root_user_intent_context);
     }
@@ -5656,7 +5677,7 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
     defer worker_runtime.freeQueuedPrompt(alloc, other);
     other.author = .parent;
     other.work_id = try alloc.dupe(u8, "work-0");
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
     try std.testing.expect(config.origin == .root);
 }
 
@@ -5699,7 +5720,7 @@ test "subagent ChildRun splits and forwards subagent_context for parent and user
 
     const root_job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, root_job);
-    const root_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), root_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const root_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), root_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
     try std.testing.expectEqualStrings("", root_cfg.subagent_context);
 
     var base = try Runtime(FakeApp).prepareChildRunBase(&app, "worker-1", &resolver, "focus on tests", admission, null, null);
@@ -5722,14 +5743,14 @@ test "subagent ChildRun splits and forwards subagent_context for parent and user
     defer worker_runtime.freeQueuedPrompt(alloc, parent_job);
     parent_job.author = .parent;
     parent_job.work_id = try alloc.dupe(u8, "work-1");
-    const parent_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), parent_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const parent_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), parent_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
     try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, parent_cfg.system_prompt);
     try std.testing.expectEqualStrings(expected_ctx, parent_cfg.subagent_context);
 
     var user_job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, user_job);
     user_job.author = .user;
-    const user_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), user_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const user_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), user_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
     try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, user_cfg.system_prompt);
     try std.testing.expectEqualStrings(expected_ctx, user_cfg.subagent_context);
 }
@@ -7392,6 +7413,404 @@ test "provider selection sync: seeded concurrent updates stay valid and leak-fre
             const log = try t.finish(base, 512 * 1024);
             defer base.free(log);
             try expectSelTrace(base, log, phase.ops, phase.ops, 4, &.{ "gw/", "cx/", "ca/", "cb/" });
+        }
+    }
+}
+
+const WsAccess = workspace_access.WorkspaceAccess;
+const WsRt = app_workspace_runtime.Runtime(FakeApp);
+const ws_testing_event = if (@import("builtin").is_test)
+    @import("../shared/testing_event.zig")
+else
+    struct {};
+
+const WsLockAllocator = struct {
+    mutex: *std.Io.Mutex,
+    live: *const []workspace_access.Entry,
+    allocs: usize = 0,
+    frees: usize = 0,
+    alloc_while_unlocked: usize = 0,
+    freed_while_locked: usize = 0,
+    freed_while_live: usize = 0,
+
+    fn allocator(self: *WsLockAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = rawAlloc,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = rawFree,
+        } };
+    }
+
+    fn isLocked(self: *WsLockAllocator) bool {
+        if (!self.mutex.tryLock()) return true;
+        self.mutex.unlock(io_mod.getIo());
+        return false;
+    }
+
+    fn rawAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *WsLockAllocator = @ptrCast(@alignCast(ctx));
+        self.allocs += 1;
+        if (!self.isLocked()) self.alloc_while_unlocked += 1;
+        return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn rawFree(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *WsLockAllocator = @ptrCast(@alignCast(ctx));
+        self.frees += 1;
+        if (self.isLocked()) self.freed_while_locked += 1;
+        const cur = self.live.*;
+        if (mem.len > 0 and cur.len > 0) {
+            const entries_ptr: [*]const u8 = @ptrCast(cur.ptr);
+            for (cur) |entry| {
+                if (mem.ptr == entries_ptr or (entry.path.len > 0 and mem.ptr == entry.path.ptr)) {
+                    self.freed_while_live += 1;
+                }
+            }
+        }
+        std.testing.allocator.rawFree(mem, alignment, ret_addr);
+    }
+};
+
+fn expectWsMutexBlocks(mutex: *std.Io.Mutex, comptime run_fn: anytype, args: anytype) !void {
+    const testing_threads = @import("../shared/testing_threads.zig");
+    const io = io_mod.getIo();
+    const Runner = struct {
+        fn run(started: *std.Io.Event, done: *std.Io.Event, a: @TypeOf(args)) void {
+            started.set(io_mod.getIo());
+            const R = @TypeOf(@call(.auto, run_fn, a));
+            if (comptime @typeInfo(R) == .error_union) {
+                if (comptime @typeInfo(R).error_union.payload == void) {
+                    @call(.auto, run_fn, a) catch {};
+                } else {
+                    _ = @call(.auto, run_fn, a) catch {};
+                }
+            } else if (comptime R == void) {
+                @call(.auto, run_fn, a);
+            } else {
+                _ = @call(.auto, run_fn, a);
+            }
+            done.set(io_mod.getIo());
+        }
+    };
+    var started: std.Io.Event = .unset;
+    var done: std.Io.Event = .unset;
+    var unlocked = false;
+    var starter: testing_threads.Starter = .{};
+    mutex.lockUncancelable(io);
+    const t = starter.spawn(Runner.run, .{ &started, &done, args }) catch |err| {
+        mutex.unlock(io);
+        return err;
+    };
+    defer t.join();
+    defer if (!unlocked) mutex.unlock(io);
+    try std.testing.expect(ws_testing_event.setInTime(&started));
+    try std.testing.expect(!ws_testing_event.setWithin(&done, 40));
+    unlocked = true;
+    mutex.unlock(io);
+    try std.testing.expect(ws_testing_event.setInTime(&done));
+}
+
+fn wsSetup(tmp: *std.testing.TmpDir, app: *FakeApp, comptime names: []const []const u8) ![names.len][]u8 {
+    const arena = app.context_arena.allocator();
+    var out: [names.len][]u8 = undefined;
+    inline for (names, 0..) |name, i| {
+        try tmp.dir.createDir(std.testing.io, name, .default_dir);
+        out[i] = try io_mod.dirRealpathAlloc(arena, tmp.dir, name);
+    }
+    app.workspace_root = out[0];
+    debug_trace.resetForTest();
+    const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const path = try std.Io.Dir.path.join(arena, &.{ dir, "trace.log" });
+    try debug_trace.configureForTestWithScopes(arena, path, "workspace");
+    return out;
+}
+
+const WsTraceCounts = struct {
+    swaps: usize = 0,
+    unchanged: usize = 0,
+    frees: usize = 0,
+    snapshots: usize = 0,
+    mcp_present: usize = 0,
+    mcp_absent: usize = 0,
+};
+
+fn parseWsTrace(
+    alloc: Allocator,
+    arena: Allocator,
+    tmp: *std.testing.TmpDir,
+    cap: usize,
+    forbid: []const []const u8,
+) !WsTraceCounts {
+    debug_trace.resetForTest();
+    const text = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(cap));
+    for (forbid) |path| {
+        if (path.len > 0 and std.mem.find(u8, text, path) != null) return error.TestUnexpectedResult;
+    }
+    var seen = std.AutoHashMap(u64, void).init(alloc);
+    defer seen.deinit();
+    var counts: WsTraceCounts = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    const prefix = "[workspace] event=workspace.";
+    while (lines.next()) |line| {
+        const pos = std.mem.find(u8, line, prefix) orelse continue;
+        if (pos <= 1 or line[pos - 1] != ' ') return error.TestUnexpectedResult;
+        if (std.mem.findNone(u8, line[0 .. pos - 1], "0123456789") != null) return error.TestUnexpectedResult;
+        const body = line[pos + prefix.len ..];
+        const is_swap = std.mem.startsWith(u8, body, "swap v=1 gen=");
+        if (is_swap or std.mem.startsWith(u8, body, "free v=1 gen=")) {
+            const rest = body["swap v=1 gen=".len..];
+            const sp = std.mem.findScalar(u8, rest, ' ') orelse return error.TestUnexpectedResult;
+            const gen = std.fmt.parseUnsigned(u64, rest[0..sp], 10) catch return error.TestUnexpectedResult;
+            const tail = rest[sp..];
+            if (is_swap) {
+                const is_true = std.mem.eql(u8, tail, " synced=true changed=true");
+                const is_false = std.mem.eql(u8, tail, " synced=true changed=false");
+                if ((!is_true and !is_false) or try seen.fetchPut(gen, {}) != null) {
+                    return error.TestUnexpectedResult;
+                }
+                counts.swaps += 1;
+                if (is_false) counts.unchanged += 1;
+            } else if (std.mem.eql(u8, tail, " after_swap=true") and seen.remove(gen)) {
+                counts.frees += 1;
+            } else {
+                return error.TestUnexpectedResult;
+            }
+        } else if (std.mem.eql(u8, body, "snapshot v=1 locked=true owned=true")) {
+            counts.snapshots += 1;
+        } else if (std.mem.eql(u8, body, "mcp_clone v=1 owned=true present=true")) {
+            counts.mcp_present += 1;
+        } else if (std.mem.eql(u8, body, "mcp_clone v=1 owned=true present=false")) {
+            counts.mcp_absent += 1;
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+    return counts;
+}
+
+fn expectDistinctScope(copy: workspace_access.AccessScope, live: workspace_access.AccessScope) !void {
+    try std.testing.expect(copy.primary_directory.ptr != live.primary_directory.ptr);
+    try std.testing.expect(copy.additional_directories.ptr != live.additional_directories.ptr);
+    try std.testing.expectEqual(live.additional_directories.len, copy.additional_directories.len);
+    for (live.additional_directories, copy.additional_directories) |src, dst| {
+        try std.testing.expect(dst.path.ptr != src.path.ptr);
+    }
+}
+
+test "workspace access sync: clone, runtime swap, and MCP context own scopes under lock" {
+    const alloc = std.testing.allocator;
+    const expect = std.testing.expect;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    defer debug_trace.resetForTest();
+    const a = app.context_arena.allocator();
+    const d = try wsSetup(&tmp, &app, &.{ "p", "a", "b" });
+
+    // AccessScope.clone deep-copy, empty primaryOnly, and OOM cleanup.
+    const pmut = try a.dupe(u8, d[0]);
+    var src_acc = try WsAccess.init(alloc, pmut, &.{d[1]}, &.{d[2]}, false);
+    defer src_acc.deinit(alloc);
+    const cloned = try src_acc.scope(pmut).clone(a);
+    try expectDistinctScope(cloned, src_acc.scope(pmut));
+    src_acc.deinit(alloc);
+    @memset(pmut, 'x');
+    try std.testing.expectEqualStrings(d[0], cloned.primary_directory);
+    try expect(cloned.additional_directories[0].saved);
+    try expect(cloned.additional_directories[1].command_line);
+    try expect(cloned.contains(d[1]) and cloned.contains(d[2]) and !cloned.contains("/outside-path"));
+
+    const empty_solo = try workspace_access.AccessScope.primaryOnly("").clone(a);
+    try expect(empty_solo.primary_directory.len == 0 and empty_solo.additional_directories.len == 0);
+
+    const CloneProbe = struct {
+        fn run(ma: Allocator, scope: workspace_access.AccessScope) !void {
+            const copy = try scope.clone(ma);
+            ma.free(copy.primary_directory);
+            for (copy.additional_directories) |entry| ma.free(entry.path);
+            ma.free(copy.additional_directories);
+        }
+    };
+    try testing_allocator.expectEachAllocationFailureReturned(CloneProbe.run, .{cloned});
+
+    // Runtime adopt, install (unchanged + changed), scopeCopy lock/OOM, and held-mutex probes.
+    var app_alloc: WsLockAllocator = .{
+        .mutex = &app.workspace.mutex,
+        .live = &app.workspace.access.entries,
+    };
+    var scope_alloc = app_alloc;
+    app.alloc = app_alloc.allocator();
+    defer app.alloc = alloc;
+
+    WsRt.adopt(&app, try WsAccess.init(app.alloc, d[0], &.{d[1]}, &.{}, false));
+    var snap_arena = std.heap.ArenaAllocator.init(scope_alloc.allocator());
+    defer snap_arena.deinit();
+    const snap = try WsRt.scopeCopy(&app, snap_arena.allocator());
+    try expectDistinctScope(snap, WsRt.access(&app).scope(d[0]));
+    try expect(scope_alloc.allocs >= 1 and scope_alloc.alloc_while_unlocked == 0);
+
+    var same = try WsRt.access(&app).clone(app.alloc);
+    defer same.deinit(app.alloc);
+    try expect(!WsRt.install(&app, &same));
+    var added = try WsRt.access(&app).stageAddSaved(app.alloc, d[0], d[2]);
+    defer added.deinit(app.alloc);
+    try expect(WsRt.install(&app, &added));
+    try std.testing.expectEqual(@as(usize, 1), snap.additional_directories.len);
+    try std.testing.expectEqualStrings(d[1], snap.additional_directories[0].path);
+
+    var oom = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, WsRt.scopeCopy(&app, oom.allocator()));
+    try expect(!app_alloc.isLocked());
+
+    var probe_arena = std.heap.ArenaAllocator.init(alloc);
+    defer probe_arena.deinit();
+    try expectWsMutexBlocks(&app.workspace.mutex, WsRt.scopeCopy, .{ &app, probe_arena.allocator() });
+    try expectWsMutexBlocks(&app.workspace.mutex, WsRt.adopt, .{ &app, WsAccess{} });
+    var probe_inst = try WsAccess.init(app.alloc, d[0], &.{d[2]}, &.{}, false);
+    defer probe_inst.deinit(app.alloc);
+    try expectWsMutexBlocks(&app.workspace.mutex, WsRt.install, .{ &app, &probe_inst });
+    try expectWsMutexBlocks(&app.workspace.mutex, testToolContext, .{&app});
+
+    // Agent runtime: toolContext and ownMcpCallContext ownership.
+    var tc = try testToolContext(&app);
+    try expectDistinctScope(tc.access_scope.?, WsRt.access(&app).scope(d[0]));
+    var cleared = WsRt.access(&app).stageClear();
+    _ = WsRt.install(&app, &cleared);
+    try expect(tc.access_scope.?.contains(d[2]));
+    try expect(app_alloc.frees >= 4);
+    try std.testing.expectEqual(@as(usize, 0), app_alloc.freed_while_live);
+    try std.testing.expectEqual(@as(usize, 0), app_alloc.freed_while_locked);
+
+    @memcpy(pmut, d[0]);
+    var borrowed = try WsAccess.init(alloc, pmut, &.{d[1]}, &.{}, false);
+    defer borrowed.deinit(alloc);
+    tc.access_scope = borrowed.scope(pmut);
+    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), a, tc);
+    const built_scope = built.bridge.ctx.access_scope.?;
+    try expectDistinctScope(built_scope, borrowed.scope(pmut));
+    borrowed.deinit(alloc);
+    @memset(pmut, 'x');
+    try std.testing.expectEqualStrings(d[0], built_scope.primary_directory);
+    try expect(built_scope.contains(d[1]));
+
+    tc.access_scope = null;
+    const built_null = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), a, tc);
+    try expect(built_null.bridge.ctx.access_scope == null);
+
+    const got = try parseWsTrace(alloc, a, &tmp, 64 * 1024, &d);
+    try std.testing.expectEqual(WsTraceCounts{
+        .swaps = 6,
+        .unchanged = 1,
+        .frees = 4,
+        .snapshots = 4,
+        .mcp_present = 1,
+        .mcp_absent = 1,
+    }, got);
+}
+
+test "workspace access sync: seeded concurrent installs and scopeCopy stay coherent" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    defer debug_trace.resetForTest();
+    const a = app.context_arena.allocator();
+    const d = try wsSetup(&tmp, &app, &.{ "p", "a", "b", "c" });
+    try tmp.dir.deleteTree(std.testing.io, "c");
+
+    var templates = [4]WsAccess{
+        .{},
+        try WsAccess.init(a, d[0], &.{d[1]}, &.{}, false),
+        try WsAccess.init(a, d[0], &.{d[1]}, &.{d[2]}, false),
+        try WsAccess.init(a, d[0], &.{d[3]}, &.{}, false),
+    };
+    try expectWsMutexBlocks(&app.workspace.mutex, WsRt.scopeCopy, .{ &app, a });
+    try expectWsMutexBlocks(&app.workspace.mutex, WsRt.install, .{ &app, &templates[0] });
+
+    const Ctx = struct {
+        app: *FakeApp,
+        valid: *const [4]WsAccess,
+        max_reads: ?usize = null,
+        stop: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+        reads: std.atomic.Value(usize) = .init(0),
+
+        fn run(ctx: *@This(), ready: *std.Io.Event) void {
+            var ra = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer ra.deinit();
+            ready.set(io_mod.getIo());
+            var local_reads: usize = 0;
+            while (!ctx.stop.load(.acquire) and (ctx.max_reads == null or local_reads < ctx.max_reads.?)) : (local_reads += 1) {
+                _ = ra.reset(.retain_capacity);
+                const snap = WsRt.scopeCopy(ctx.app, ra.allocator()) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                var matched = false;
+                if (std.mem.eql(u8, snap.primary_directory, ctx.app.workspace_root)) {
+                    for (ctx.valid) |*tmpl| {
+                        if (tmpl.eql(&.{ .entries = @constCast(snap.additional_directories) })) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                _ = ctx.reads.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5753_5359_4e43_0001);
+    const phases = [_]struct { traced: bool, ops: usize }{
+        .{ .traced = true, .ops = 64 },
+        .{ .traced = false, .ops = 2000 },
+    };
+    for (phases) |phase| {
+        var ctx: Ctx = .{
+            .app = &app,
+            .valid = &templates,
+            .max_reads = if (phase.traced) 256 else null,
+        };
+        var ready = [2]std.Io.Event{ .unset, .unset };
+        var had_old = false;
+        var expected_frees: usize = 0;
+        {
+            var threads = [2]?std.Thread{ null, null };
+            defer for (threads) |mt| {
+                if (mt) |t| t.join();
+            };
+            defer ctx.stop.store(true, .release);
+            for (&threads, &ready) |*slot, *r| {
+                slot.* = try std.Thread.spawn(.{}, Ctx.run, .{ &ctx, r });
+            }
+            for (&ready) |*r| try std.testing.expect(ws_testing_event.setInTime(r));
+            for (0..phase.ops) |step| {
+                const idx: usize = if (phase.traced and step < 2)
+                    1
+                else
+                    prng.random().uintLessThan(usize, templates.len);
+                var next = try templates[idx].clone(alloc);
+                if (had_old) expected_frees += 1;
+                _ = WsRt.install(&app, &next);
+                had_old = idx != 0;
+            }
+        }
+        try std.testing.expect(!ctx.failed.load(.acquire));
+        try std.testing.expect(ctx.reads.load(.monotonic) >= 1);
+        if (phase.traced) {
+            const counts = try parseWsTrace(alloc, a, &tmp, 1 << 20, &d);
+            try std.testing.expectEqual(phase.ops + 1, counts.swaps);
+            try std.testing.expectEqual(expected_frees, counts.frees);
+            try std.testing.expect(counts.unchanged >= 1);
+            try std.testing.expect(counts.snapshots >= 2);
+            try std.testing.expectEqual(1 + ctx.reads.load(.monotonic), counts.snapshots);
         }
     }
 }
