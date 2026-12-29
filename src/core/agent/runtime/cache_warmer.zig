@@ -321,7 +321,7 @@ pub const Warmer = struct {
         const body_bytes = body.len;
         const alloc = std.heap.c_allocator;
         const snapshot = Snapshot.create(alloc, input, &body) catch |err| {
-            debug_trace.logf("cache_warming", "event=not_armed model={s} err={s}", .{ input.model, @errorName(err) });
+            debug_trace.logf("cache_warming", "event=not_armed model={s} err={t}", .{ input.model, err });
             self.disarmIfEpoch("not_armed", input.epoch);
             return;
         };
@@ -356,7 +356,7 @@ pub const Warmer = struct {
         });
         if (self.task == null and self.state.armed) {
             self.task = std.Io.concurrent(io, taskMain, .{self}) catch |err| spawn: {
-                debug_trace.logf("cache_warming", "event=task_unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("cache_warming", "event=task_unavailable err={t}", .{err});
                 drop_b = self.apply(.{ .disarmed = .{ .now_ms = now_ms } });
                 break :spawn null;
             };
@@ -774,7 +774,7 @@ fn adoptStoredCredential(snapshot: *Snapshot) bool {
         return false;
     };
     var stored = (auth_runtime.storedReplacement(alloc, sign_in, snapshot.api_key) catch |err| {
-        debug_trace.logf("cache_warming", "event=credential_not_renewed reason={s}", .{@errorName(err)});
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason={t}", .{err});
         return false;
     }) orelse {
         debug_trace.logf("cache_warming", "event=credential_not_renewed reason=no_stored_replacement", .{});

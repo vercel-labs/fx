@@ -1575,7 +1575,7 @@ pub const SessionRuntime = struct {
         defer self.cache_warmer_mutex.unlock(io);
         if (self.cache_warmer == null) {
             self.cache_warmer = cache_warmer.Warmer.createWithEpoch(self.warming_epoch.load(.monotonic)) catch |err| {
-                debug_trace.logf("cache_warming", "event=unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("cache_warming", "event=unavailable err={t}", .{err});
                 return null;
             };
         }

@@ -436,12 +436,12 @@ pub fn loadApprovals(alloc: Allocator, home: []const u8, session_id: []const u8)
     const path = approvalsPath(alloc, home, session_id) catch return .{};
     defer alloc.free(path);
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| {
-        if (err != error.FileNotFound) debug_trace.logf("monitor", "event=approvals_unreadable err={s}", .{@errorName(err)});
+        if (err != error.FileNotFound) debug_trace.logf("monitor", "event=approvals_unreadable err={t}", .{err});
         return .{};
     };
     defer file.close(io_mod.getIo());
     const bytes = io_mod.readFileToEnd(alloc, &file, max_approvals_bytes + 1) catch |err| {
-        debug_trace.logf("monitor", "event=approvals_unreadable err={s}", .{@errorName(err)});
+        debug_trace.logf("monitor", "event=approvals_unreadable err={t}", .{err});
         return .{};
     };
     defer alloc.free(bytes);
@@ -488,12 +488,12 @@ pub fn loadStatus(alloc: Allocator, home: []const u8, session_id: []const u8) Lo
     // existing regular file opens.
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| {
         if (err == error.FileNotFound) return .missing;
-        debug_trace.logf("monitor", "event=record_unreadable err={s}", .{@errorName(err)});
+        debug_trace.logf("monitor", "event=record_unreadable err={t}", .{err});
         return .{ .unreadable = err };
     };
     defer file.close(io_mod.getIo());
     const bytes = io_mod.readFileToEnd(alloc, &file, max_file_bytes + 1) catch |err| {
-        debug_trace.logf("monitor", "event=record_unreadable err={s}", .{@errorName(err)});
+        debug_trace.logf("monitor", "event=record_unreadable err={t}", .{err});
         return .{ .unreadable = err };
     };
     defer alloc.free(bytes);

@@ -788,10 +788,17 @@ test "runtime initInto preserves defaults without copying file picker scratch bu
     var expected: Runtime = .{};
     @memset(expected.picker.draft.file_completion.raw_query[0..], 0xa5);
     @memset(expected.picker.draft.file_completion.lookup_query[0..], 0xa5);
-    // The effort menu's options are undefined past `option_count`, so both
-    // get the same defined value instead of comparing undefined bytes.
+    // `file_completion.initInto` leaves `held` untouched; zero both after
+    // checking so `expectEqualDeep` never reads invalid `CandidateKind` bytes.
+    try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&actual.picker.draft.file_completion.held), 0xa5));
+    @memset(std.mem.asBytes(&expected.picker.draft.file_completion.held), 0);
+    @memset(std.mem.asBytes(&actual.picker.draft.file_completion.held), 0);
+    // The effort menu's options and shown entries are undefined past their
+    // counts, so both get the same defined value instead of comparing undefined bytes.
     @memset(expected.effort_menu.options[expected.effort_menu.option_count..], .auto);
     @memset(actual.effort_menu.options[actual.effort_menu.option_count..], .auto);
+    @memset(expected.effort_menu.shown[expected.effort_menu.shown_count..], .auto);
+    @memset(actual.effort_menu.shown[actual.effort_menu.shown_count..], .auto);
 
     try std.testing.expectEqualDeep(expected, actual);
 }

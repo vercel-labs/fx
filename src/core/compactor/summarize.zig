@@ -486,9 +486,9 @@ fn foldWithoutNotes(alloc: Allocator, arena: Allocator, compacted: Compacted, re
 /// covers, like `L2 earlier compaction, through turn M9 and tool call T31`.
 fn ledgerTitle(arena: Allocator, number: usize, previous: Compacted) Allocator.Error![]const u8 {
     var title: std.ArrayList(u8) = .empty;
-    try title.print(arena, "L{d} earlier compaction", .{number});
-    if (previous.turn_count > 0) try title.print(arena, ", through turn M{d}", .{previous.turn_count});
-    if (previous.tool_count > 0) try title.print(arena, "{s} tool call T{d}", .{ if (previous.turn_count > 0) " and" else ", through", previous.tool_count });
+    try fmt_rt.appendPrint(&title, arena, "L{d} earlier compaction", .{number});
+    if (previous.turn_count > 0) try fmt_rt.appendPrint(&title, arena, ", through turn M{d}", .{previous.turn_count});
+    if (previous.tool_count > 0) try fmt_rt.appendPrint(&title, arena, "{s} tool call T{d}", .{ if (previous.turn_count > 0) " and" else ", through", previous.tool_count });
     try title.append(arena, '\n');
     return title.items;
 }
@@ -1014,7 +1014,7 @@ fn codeLine(alloc: Allocator, tool: PendingTool) Allocator.Error![]const u8 {
         const index = try indexLine(alloc, call.arguments);
         if (index.len > 0) {
             const cut = text_utils.utf8BackwardBoundary(index, @min(index.len, max_line_argument_bytes));
-            try line.print(alloc, " {s}{s}", .{ index[0..cut], if (cut < index.len) "…" else "" });
+            try fmt_rt.appendPrint(&line, alloc, " {s}{s}", .{ index[0..cut], if (cut < index.len) "…" else "" });
         }
     }
     const result = tool.result orelse {
@@ -1023,12 +1023,12 @@ fn codeLine(alloc: Allocator, tool: PendingTool) Allocator.Error![]const u8 {
     };
     try line.appendSlice(alloc, " (");
     if (result.failed) try line.appendSlice(alloc, "failed, ");
-    if (exitCode(result.output)) |code| try line.print(alloc, "exit {d}, ", .{code});
+    if (exitCode(result.output)) |code| try fmt_rt.appendPrint(&line, alloc, "exit {d}, ", .{code});
     const lines = std.mem.count(u8, result.output, "\n") + @intFromBool(result.output.len > 0 and result.output[result.output.len - 1] != '\n');
     if (lines > 1) {
-        try line.print(alloc, "{d} lines)", .{lines});
+        try fmt_rt.appendPrint(&line, alloc, "{d} lines)", .{lines});
     } else {
-        try line.print(alloc, "{d} bytes)", .{result.output.len});
+        try fmt_rt.appendPrint(&line, alloc, "{d} bytes)", .{result.output.len});
     }
     return line.items;
 }
@@ -1124,17 +1124,17 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
     // An older payload holds the text so far; a newer one, its parts.
     if (continued) |earlier| if (earlier.last_part == 0) try text.appendSlice(arena, earlier.text);
     for (turn.items, numbers, 0..) |item, number, index| switch (item) {
-        .user => |message| try text.print(arena, "User, added while the assistant worked:\n{s}\n\n", .{message}),
+        .user => |message| try fmt_rt.appendPrint(&text, arena, "User, added while the assistant worked:\n{s}\n\n", .{message}),
         .assistant => |message| if (message.len > 0) {
-            try text.print(arena, "{s}:\n{s}\n\n", .{ if (index == final_index) "Assistant, final reply" else "Assistant", message });
+            try fmt_rt.appendPrint(&text, arena, "{s}:\n{s}\n\n", .{ if (index == final_index) "Assistant, final reply" else "Assistant", message });
         },
-        .note => |message| try text.print(arena, "From fx, not the user:\n{s}\n\n", .{message}),
+        .note => |message| try fmt_rt.appendPrint(&text, arena, "From fx, not the user:\n{s}\n\n", .{message}),
         .tool_call => |call| {
             const index_line = try indexLine(arena, call.arguments);
-            try text.print(arena, "[T{d} {s}{s}{s}]\n\n", .{ number, call.name, if (index_line.len > 0) ": " else "", index_line });
+            try fmt_rt.appendPrint(&text, arena, "[T{d} {s}{s}{s}]\n\n", .{ number, call.name, if (index_line.len > 0) ": " else "", index_line });
         },
         .tool_result => |result| if (!hasCall(tools.items, number)) {
-            try text.print(arena, "[T{d} {s}, result only]\n\n", .{ number, result.name });
+            try fmt_rt.appendPrint(&text, arena, "[T{d} {s}, result only]\n\n", .{ number, result.name });
         },
     };
 
@@ -1408,20 +1408,20 @@ fn shortLine(alloc: Allocator, text: []const u8, max: usize) Allocator.Error![]c
 /// result, unchanged. `alloc` should be an arena; parsing scratch is not freed.
 fn toolFile(alloc: Allocator, tool: PendingTool) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
-    try text.print(alloc, "T{d} {s}", .{ tool.number, tool.name });
+    try fmt_rt.appendPrint(&text, alloc, "T{d} {s}", .{ tool.number, tool.name });
     if (tool.call) |call| {
         const index = try indexLine(alloc, call.arguments);
-        if (index.len > 0) try text.print(alloc, ": {s}", .{index});
+        if (index.len > 0) try fmt_rt.appendPrint(&text, alloc, ": {s}", .{index});
     }
     try text.append(alloc, '\n');
     if (tool.call) |call| {
-        try text.print(alloc, "Call ID: {s}\n\nArguments:\n{s}\n", .{ call.id, call.arguments });
+        try fmt_rt.appendPrint(&text, alloc, "Call ID: {s}\n\nArguments:\n{s}\n", .{ call.id, call.arguments });
     } else {
-        try text.print(alloc, "Call ID: {s}\n\nArguments: (not recorded)\n", .{tool.result.?.call_id});
+        try fmt_rt.appendPrint(&text, alloc, "Call ID: {s}\n\nArguments: (not recorded)\n", .{tool.result.?.call_id});
     }
     if (tool.result) |result| {
-        try text.print(alloc, "\nResult:\n{s}\n", .{result.output});
-        if (result.saved_output.len > 0) try text.print(alloc, "\n{s}\n", .{try savedOutputNote(alloc, result.saved_output)});
+        try fmt_rt.appendPrint(&text, alloc, "\nResult:\n{s}\n", .{result.output});
+        if (result.saved_output.len > 0) try fmt_rt.appendPrint(&text, alloc, "\n{s}\n", .{try savedOutputNote(alloc, result.saved_output)});
     } else {
         try text.appendSlice(alloc, "\nResult: (not recorded)\n");
     }
@@ -1488,13 +1488,13 @@ test "a saved tool call reads back from the head of its record" {
 /// user message, then the whole turn word for word, tool calls by ID.
 fn turnFile(alloc: Allocator, turn: Prepared) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
-    try text.print(alloc, "M{d} turn", .{turn.number});
+    try fmt_rt.appendPrint(&text, alloc, "M{d} turn", .{turn.number});
     var index: std.ArrayList(u8) = .empty;
     try appendFlat(alloc, &index, turn.source.user);
     const line = std.mem.trim(u8, index.items[0..text_utils.utf8BackwardBoundary(index.items, max_index_bytes)], " ");
-    if (line.len > 0) try text.print(alloc, ": {s}", .{line});
+    if (line.len > 0) try fmt_rt.appendPrint(&text, alloc, ": {s}", .{line});
     const opener = if (turn.from_agent) checkpoint.agentOpener(turn.source.user) orelse "Another agent's message" else "User";
-    try text.print(alloc, "\n{s} {d}{s}:\n{s}\n\n{s}", .{ opener, turn.number, if (turn.from_agent) ", not the user's words" else "", turn.source.user, turn.text });
+    try fmt_rt.appendPrint(&text, alloc, "\n{s} {d}{s}:\n{s}\n\n{s}", .{ opener, turn.number, if (turn.from_agent) ", not the user's words" else "", turn.source.user, turn.text });
     return text.toOwnedSlice(alloc);
 }
 
@@ -1848,11 +1848,11 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
     const earlier = plan.earlier;
     if (view.shownFold(plan)) |folded| {
         // It holds the entries so far and the summary before it.
-        try text.print(alloc, "[The earlier compacted conversation, to summarize; it is saved whole as L{d}]\n{s}\n\n", .{ folded.ledger, try clipped(alloc, folded.text, earlier_clip, "") });
+        try fmt_rt.appendPrint(&text, alloc, "[The earlier compacted conversation, to summarize; it is saved whole as L{d}]\n{s}\n\n", .{ folded.ledger, try clipped(alloc, folded.text, earlier_clip, "") });
         try writeEntries(alloc, &text, "[Rules, facts, decisions and status your notes added]\n", &.{view.added}, earlier_clip);
     } else {
         try writeEntries(alloc, &text, "[Rules, facts, decisions and status so far]\n", &.{ earlier.entries, view.added }, earlier_clip);
-        if (earlier.earlier.len > 0) try text.print(alloc, "[Earlier summary]\n{s}\n\n", .{try clipped(alloc, earlier.earlier, earlier_clip, "")});
+        if (earlier.earlier.len > 0) try fmt_rt.appendPrint(&text, alloc, "[Earlier summary]\n{s}\n\n", .{try clipped(alloc, earlier.earlier, earlier_clip, "")});
     }
     var left_out: usize = 0;
     for (plan.turns, 0..) |turn, index| {
@@ -1867,34 +1867,34 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
         if (shown == .context) {
             const began = try clipped(alloc, turn.source.user, @min(clip, follow_up_context_bytes), turn_id);
             if (turn.number > 0) {
-                try text.print(alloc, "[Turn {d}, only how it began]\n[User]\n{s}\n\n", .{ turn.number, began });
+                try fmt_rt.appendPrint(&text, alloc, "[Turn {d}, only how it began]\n[User]\n{s}\n\n", .{ turn.number, began });
             } else {
-                try text.print(alloc, "[Turn in progress, only how it began]\n[User]\n{s}\n\n", .{began});
+                try fmt_rt.appendPrint(&text, alloc, "[Turn in progress, only how it began]\n[User]\n{s}\n\n", .{began});
             }
             continue;
         }
         const first_user = try clipped(alloc, turn.source.user, clip, turn_id);
         const opener = if (turn.from_agent) "Another agent's report or message, not the user's words" else "User";
         if (turn.number > 0) {
-            try text.print(alloc, "[Turn {d}]\n[{s}]\n{s}\n\n", .{ turn.number, opener, first_user });
+            try fmt_rt.appendPrint(&text, alloc, "[Turn {d}]\n[{s}]\n{s}\n\n", .{ turn.number, opener, first_user });
         } else {
-            try text.print(alloc, "[Turn in progress]\n[{s}, this message stays in the conversation after the summary]\n{s}\n\n", .{ opener, first_user });
+            try fmt_rt.appendPrint(&text, alloc, "[Turn in progress]\n[{s}, this message stays in the conversation after the summary]\n{s}\n\n", .{ opener, first_user });
         }
         if (turn.continued) |part| {
-            if (part.work.len > 0) try text.print(alloc, "[Earlier part of this turn, summarized]\n{s}\n\n", .{try clipped(alloc, part.work, earlier_clip, "")});
-            for (part.users) |user| try text.print(alloc, "[User, added while the assistant worked]\n{s}\n\n", .{try clipped(alloc, user, earlier_clip, turn_id)});
-            if (part.first_tool > 0) try text.print(alloc, "[Its tools so far: T{d} to T{d}]\n\n", .{ part.first_tool, part.last_tool });
+            if (part.work.len > 0) try fmt_rt.appendPrint(&text, alloc, "[Earlier part of this turn, summarized]\n{s}\n\n", .{try clipped(alloc, part.work, earlier_clip, "")});
+            for (part.users) |user| try fmt_rt.appendPrint(&text, alloc, "[User, added while the assistant worked]\n{s}\n\n", .{try clipped(alloc, user, earlier_clip, turn_id)});
+            if (part.first_tool > 0) try fmt_rt.appendPrint(&text, alloc, "[Its tools so far: T{d} to T{d}]\n\n", .{ part.first_tool, part.last_tool });
         }
         for (turn.source.items, turn.tool_numbers) |item, number| {
             const tool_id = if (plan.saved and number > 0) try fmt_rt.allocPrint(alloc, "T{d}", .{number}) else "";
             switch (item) {
-                .user => |added| try text.print(alloc, "[User, added while the assistant worked]\n{s}\n\n", .{try clipped(alloc, added, clip, turn_id)}),
-                .assistant => |assistant| if (assistant.len > 0) try text.print(alloc, "[Assistant]\n{s}\n\n", .{try clipped(alloc, assistant, clip, turn_id)}),
-                .note => |note| try text.print(alloc, "[From fx, not the user]\n{s}\n\n", .{try clipped(alloc, note, clip, turn_id)}),
-                .tool_call => |call| try text.print(alloc, "[Tool call T{d}: {s}]\n{s}\n\n", .{ number, call.name, try clipped(alloc, call.arguments, clip, tool_id) }),
+                .user => |added| try fmt_rt.appendPrint(&text, alloc, "[User, added while the assistant worked]\n{s}\n\n", .{try clipped(alloc, added, clip, turn_id)}),
+                .assistant => |assistant| if (assistant.len > 0) try fmt_rt.appendPrint(&text, alloc, "[Assistant]\n{s}\n\n", .{try clipped(alloc, assistant, clip, turn_id)}),
+                .note => |note| try fmt_rt.appendPrint(&text, alloc, "[From fx, not the user]\n{s}\n\n", .{try clipped(alloc, note, clip, turn_id)}),
+                .tool_call => |call| try fmt_rt.appendPrint(&text, alloc, "[Tool call T{d}: {s}]\n{s}\n\n", .{ number, call.name, try clipped(alloc, call.arguments, clip, tool_id) }),
                 .tool_result => |result| {
-                    try text.print(alloc, "[Tool result T{d}: {s}]\n{s}\n", .{ number, result.name, try clipped(alloc, result.output, clip, tool_id) });
-                    if (result.saved_output.len > 0) try text.print(alloc, "{s}\n", .{try savedOutputNote(alloc, result.saved_output)});
+                    try fmt_rt.appendPrint(&text, alloc, "[Tool result T{d}: {s}]\n{s}\n", .{ number, result.name, try clipped(alloc, result.output, clip, tool_id) });
+                    if (result.saved_output.len > 0) try fmt_rt.appendPrint(&text, alloc, "{s}\n", .{try savedOutputNote(alloc, result.saved_output)});
                     try text.append(alloc, '\n');
                 },
             }
@@ -1915,7 +1915,7 @@ fn writeEntries(alloc: Allocator, text: *std.ArrayList(u8), title: []const u8, l
     for (lists) |entries| count += entries.len;
     if (count == 0) return;
     try text.appendSlice(alloc, title);
-    for (lists) |entries| for (entries) |entry| try text.print(alloc, "{s}\n", .{try clipped(alloc, entry.text, earlier_clip, "")});
+    for (lists) |entries| for (entries) |entry| try fmt_rt.appendPrint(text, alloc, "{s}\n", .{try clipped(alloc, entry.text, earlier_clip, "")});
     try text.append(alloc, '\n');
 }
 
@@ -1924,7 +1924,7 @@ fn writeEntries(alloc: Allocator, text: *std.ArrayList(u8), title: []const u8, l
 fn writeLeftOut(alloc: Allocator, text: *std.ArrayList(u8), count: usize) Allocator.Error!void {
     if (count == 0) return;
     if (count == 1) return text.appendSlice(alloc, "[1 turn is left out here]\n\n");
-    try text.print(alloc, "[{d} turns are left out here]\n\n", .{count});
+    try fmt_rt.appendPrint(text, alloc, "[{d} turns are left out here]\n\n", .{count});
 }
 
 /// The one request: notes for the new turns, and new entries. After the

@@ -58,8 +58,8 @@ pub fn reportUserSettingsCommit(
     var detailed = loadDetailedSettingsForNotice(app) catch |err| {
         debug_trace.logf(
             "config",
-            "{s} post-commit source resolution failed err={s}",
-            .{ label, @errorName(err) },
+            "{s} post-commit source resolution failed err={t}",
+            .{ label, err },
         );
         try writeUserSettingsCommitUnknownSource(
             app,
@@ -74,8 +74,8 @@ pub fn reportUserSettingsCommit(
     if (postCommitResolutionError(detailed)) |err| {
         debug_trace.logf(
             "config",
-            "{s} post-commit source resolution diagnostic err={s}",
-            .{ label, @errorName(err) },
+            "{s} post-commit source resolution diagnostic err={t}",
+            .{ label, err },
         );
         try writeUserSettingsCommitUnknownSource(
             app,
@@ -711,8 +711,8 @@ pub fn Commands(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_rule_write_fail }, true);
                 debug_trace.logf(
                     "config",
-                    "allowlist add failed scope={s} err={s}",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                    "allowlist add failed scope={s} err={t}",
+                    .{ allowlistScopeWord(permission_scope), err },
                 );
                 return;
             };
@@ -759,8 +759,8 @@ pub fn Commands(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice }, true);
                 debug_trace.logf(
                     "config",
-                    "allowlist remove failed scope={s} err={s}",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                    "allowlist remove failed scope={s} err={t}",
+                    .{ allowlistScopeWord(permission_scope), err },
                 );
                 return;
             };
@@ -804,8 +804,8 @@ pub fn Commands(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_reset_fail }, true);
                 debug_trace.logf(
                     "config",
-                    "allowlist reset failed scope={s} err={s}",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                    "allowlist reset failed scope={s} err={t}",
+                    .{ allowlistScopeWord(permission_scope), err },
                 );
                 return;
             };
@@ -1721,8 +1721,8 @@ pub fn Commands(comptime App: type) type {
             if (result.settings_error) |err| {
                 debug_trace.logf(
                     "session",
-                    "{s} settings persistence failed err={s}",
-                    .{ label, @errorName(err) },
+                    "{s} settings persistence failed err={t}",
+                    .{ label, err },
                 );
                 try reportUserSettingsFailure(
                     app,
@@ -1744,8 +1744,8 @@ pub fn Commands(comptime App: type) type {
             if (result.session_error) |err| {
                 debug_trace.logf(
                     "session",
-                    "{s} session persistence failed err={s}",
-                    .{ label, @errorName(err) },
+                    "{s} session persistence failed err={t}",
+                    .{ label, err },
                 );
                 if (result.settings_outcome == null) {
                     try app.writeDomainNotice(.{
@@ -1780,7 +1780,7 @@ pub fn Commands(comptime App: type) type {
                 switch (err) {
                     error.HookGateBusy => app_permission_runtime.Runtime(App).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
                     else => {
-                        debug_trace.logf("hooks", "refused the model change: its hook check could not start: {s}", .{@errorName(err)});
+                        debug_trace.logf("hooks", "refused the model change: its hook check could not start: {t}", .{err});
                         app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was refused: its hook check could not start.");
                     },
                 }

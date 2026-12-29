@@ -565,7 +565,7 @@ fn startV2Session(
     defer if (sink_owned) sink.close();
     if (start.client_system_prompt.*) |text| {
         sink.clientSystemPrompt(text) catch |err| {
-            debug_trace.logf("acp", "failed to persist client system prompt err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "failed to persist client system prompt err={t}", .{err});
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.internal_error,
                 .message = "Failed to save the client system prompt",
@@ -1143,7 +1143,7 @@ fn appendMcpConfigs(
     defer loaded.deinit(alloc);
     var profile = builtin_mcp.readProfile(alloc, config_path, &loaded.diagnostics) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("mcp", "ACP profile MCP servers unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "ACP profile MCP servers unavailable err={t}", .{err});
         try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
         return;
     };
@@ -1181,13 +1181,13 @@ fn loadProjectMcpConfigs(
     var choices = if (state.cfg.home_override) |home|
         config_runtime.loadProjectMcpChoicesFromHome(alloc, home, workspace_root) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={t}", .{err});
             return .{};
         }
     else
         config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={t}", .{err});
             return .{};
         };
     defer choices.deinit(alloc);
@@ -1274,7 +1274,7 @@ fn reloadActiveSession(
     if (in_place) {
         debug_trace.logf("acp", "event=reload_mcp_in_place session={s} reason=subagents_working", .{session_id});
         mcp_servers.reloadHost(alloc, previous_host.?, mcp_configs) catch |err| {
-            debug_trace.logf("acp", "event=reload_mcp_in_place_failed session={s} err={s}", .{ session_id, @errorName(err) });
+            debug_trace.logf("acp", "event=reload_mcp_in_place_failed session={s} err={t}", .{ session_id, err });
             const message = try alloc.print("MCP servers could not be reloaded: {s}", .{@errorName(err)});
             defer alloc.free(message);
             return state.writer.writeError(alloc, msg.id, .{
@@ -1366,11 +1366,11 @@ fn sendGoneCwdNotice(state: *server.ServerState, alloc: Allocator, session_id: [
     var line: std.Io.Writer.Allocating = .init(alloc);
     defer line.deinit();
     resume_folder.writeGone(&line.writer, cwd, state.launch_workspace_root) catch |err| {
-        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={t}", .{err});
         return;
     };
     sendAgentHistoryChunk(state, alloc, session_id, line.written()) catch |err| {
-        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={t}", .{err});
     };
 }
 
@@ -1549,8 +1549,8 @@ fn restoredClientSystemPrompt(
         else => {
             debug_trace.logf(
                 "acp",
-                "client system prompt unreadable session={s} err={s}",
-                .{ sink.id() orelse "", @errorName(err) },
+                "client system prompt unreadable session={s} err={t}",
+                .{ sink.id() orelse "", err },
             );
             return error.ClientSystemPromptUnreadable;
         },
@@ -1644,8 +1644,8 @@ fn handleLoadFailure(
 ) !void {
     debug_trace.logf(
         "acp",
-        "session operation=load outcome=failed error={s}",
-        .{@errorName(err)},
+        "session operation=load outcome=failed error={t}",
+        .{err},
     );
     // v2 names a storage fault (D29); v1 keeps its messages below.
     if (state.sessions_v2 != null) {
@@ -1780,14 +1780,14 @@ fn listV2Sessions(
     // Matched as v1 matches it: exactly, after trailing slashes.
     const cwd = if (params.cwd) |value| session_store_paths.normalizeWorkspaceRoot(value) else null;
     var v1_roots = takeV1Roots(state, v2_store, params.continuation) catch |err| {
-        debug_trace.logf("acp", "session operation=list outcome=failed backend=v2 error={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "session operation=list outcome=failed backend=v2 error={t}", .{err});
         try state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
         return;
     };
     var kept = false;
     defer if (!kept) v1_roots.deinit(state.alloc);
     var page = session_adapter.listPageWithV1Roots(v2_store, alloc, &v1_roots, cwd, params.continuation, session_store.session_list_default_limit) catch |err| {
-        debug_trace.logf("acp", "session operation=list outcome=failed backend=v2 error={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "session operation=list outcome=failed backend=v2 error={t}", .{err});
         try state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
         return;
     };
@@ -2021,8 +2021,8 @@ fn sendUserHistoryTurn(
             if (err == error.OutOfMemory) return err;
             debug_trace.logf(
                 "acp",
-                "image history replay omitted id={d} err={s}",
-                .{ attachment.id, @errorName(err) },
+                "image history replay omitted id={d} err={t}",
+                .{ attachment.id, err },
             );
             var unavailable: [96]u8 = undefined;
             const notice = try std.mem.print(
@@ -2469,11 +2469,11 @@ fn notifyPendingAcceptedInputs(
     var pending = reader.read(alloc, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("session", "event=pending_accepted_inputs_read_failed surface=acp err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=pending_accepted_inputs_read_failed surface=acp err={t}", .{err});
             const notice = try session_adapter.formatPendingRestoreFailedNotice(alloc, err);
             defer alloc.free(notice);
             sendAgentHistoryChunk(state, alloc, session_id, notice) catch |send_err| {
-                debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(send_err)});
+                debug_trace.logf("session", "event=restore_notice_failed surface=acp err={t}", .{send_err});
             };
             return;
         },
@@ -2485,10 +2485,10 @@ fn notifyPendingAcceptedInputs(
         if (formatPendingInputsNotice(alloc, pending.texts)) |notice| {
             defer alloc.free(notice);
             sendAgentHistoryChunk(state, alloc, session_id, notice) catch |err| {
-                debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=restore_notice_failed surface=acp err={t}", .{err});
             };
         } else |err| {
-            debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=restore_notice_failed surface=acp err={t}", .{err});
         }
     }
 
@@ -2496,12 +2496,12 @@ fn notifyPendingAcceptedInputs(
     defer active.session_write_mutex.unlock(io_mod.getIo());
     if (pending.ids.len > 0) {
         active.sink.inputsWithdrawn(pending.ids) catch |err| {
-            debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ pending.ids.len, @errorName(err) });
+            debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={t}", .{ pending.ids.len, err });
         };
     }
     if (pending.unreadable_ids.len > 0) {
         active.sink.inputsWithdrawn(pending.unreadable_ids) catch |err| {
-            debug_trace.logf("session", "event=input_withdrawn_unreadable_failed surface=acp count={d} err={s}", .{ pending.unreadable_ids.len, @errorName(err) });
+            debug_trace.logf("session", "event=input_withdrawn_unreadable_failed surface=acp count={d} err={t}", .{ pending.unreadable_ids.len, err });
         };
     }
 }

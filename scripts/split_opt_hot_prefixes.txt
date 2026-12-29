@@ -7,7 +7,9 @@
 #   !<prefix>      prefix exclude
 # Precedence (highest first): !exact: > exact: > !<prefix> > <prefix>.
 # Matching functions (not already tagged `cold`) receive the `nooutline` attribute
-# and optimize at -O3; all non-neutral, non-skipped others are tagged for size.
+# and optimize at -O3; std-neutral helpers (not already `cold`) also receive
+# `nooutline` so hot callers still inline them without outlining out-of-line copies;
+# all other non-skipped functions are tagged for size.
 
 # Entry / startup (startup-only; excludes cold main.App.* handlers)
 exact:main.main
@@ -20,10 +22,10 @@ main.cliArgsFromRaw
 # CLI surface startup / fast dispatch
 exact:core.cli.cli_surface.parse
 exact:core.cli.cli_surface.parseGlobalLaunchArgs
-core.cli.cli_surface.parseLaunchFlags
+!core.cli.cli_surface.parseLaunchFlags
 core.cli.cli_surface.runIfRequested
 core.cli.cli_surface.runNoConfigIfRequested
-core.cli.cli_surface.runNonInteractive
+!core.cli.cli_surface.runNonInteractive
 core.cli.cli_surface.runSessionList
 core.cli.cli_surface.runLiveSessionList
 core.cli.cli_surface.writeSessionList
@@ -37,24 +39,53 @@ core.cli.cli_surface.writeStatusJsonLine
 core.config.
 !core.config.settings_catalog.
 !core.config.settings_keys.
+!core.config.settings_store.
 !core.config.model_capabilities.
 !core.config.configured_provider.
-core.app.app_entry_runtime.
+# Tier A: cold schema/entries and config runtime error messages
+!core.config.settings_schema.
+!core.config.settings_entries.
+!core.config.config_runtime.commandAuthFailureMessage
+!core.config.config_runtime.headerVariableMessage
+# Tier B: cold settings/permission parsing
+!core.config.config_runtime.loadMergedSettingsDetailedFor
+!core.config.config_runtime.parseProfileOnlyFields
+!core.config.config_runtime.parsePermissionConfig
+# Tier A: only runBeforeInteractive stays hot under app_entry_runtime
+!core.app.app_entry_runtime.
+exact:core.app.app_entry_runtime.runBeforeInteractive
 core.session.session_catalog_cache.
 core.session.session_catalog
 
 # Session storage, replay, and resume hot paths
 catalog.
+!catalog.encodeRecord
 recent.
+!recent.write
 api.
+!api.Manager.openFork
+!api.Manager.openResume
+!api.Manager.open
+!api.Manager.stateAt
+!api.Session.
 log.
 schema.
-session.
+# Tier A: only read/fold/lock hot helpers stay hot under session
+!session.
+exact:session.loadFolded
+exact:session.readLines
+exact:session.readSummary
+exact:session.recountBeforeSnapshot
+exact:session.lockStatus
 storage.
 fold.
+!fold.encodeState
 
 # Indexing & workspace search hot loops
 core.indexer.
+!core.indexer.git_config.
+# Tier B: cold repository rule scan
+!core.indexer.scan.repositoryRulesWithLimit
 core.workspace.grep_search.
 core.workspace.file_index.
 core.workspace.glob_pattern.
@@ -62,29 +93,93 @@ core.workspace.tool_files.
 
 # UI rendering, terminal, approval, and diff hot loops
 ui.render_engine.
+# Tier A: cold observer, frame tracing, interruptible/notice transcript blocks, and question resolution
+!ui.render_engine.ui_observer.
+!ui.render_engine.frame_builder.observeCommittedFrame
+!ui.render_engine.frame_builder.traceRetainedTranscriptChanges
+!ui.render_engine.transcript_blocks.reflowDiffBlockInterruptible
+!ui.render_engine.transcript_blocks.wrapFullToolStatusInterruptible
+!ui.render_engine.transcript_blocks.noticeLinksAsText
+!ui.render_engine.question_resolution.
+# Tier B: cold transcript table layout/rendering
+!ui.render_engine.transcript_blocks.renderTableForTranscriptInterruptible
+!ui.render_engine.transcript_blocks.wrapTableCell
+!ui.render_engine.transcript_blocks.appendTable
+!ui.render_engine.table_layout.
 ui.render.
 ui.render_request.
 ui.event_loop.
 ui.approval_screen.
+ui.footer.approval_ui.
 ui.footer.interaction_state.
 ui.footer.resume_menu
+# Keep remaining ui.render_engine.transcript_blocks. and core projection entrypoints hot.
 ui.transcript.
+# Tier A: cold full-transcript worker, resume projection, runtime maintenance, and replay/resize painter
+!ui.transcript.full_transcript_worker.
+!ui.transcript.resume_projection.
+!ui.transcript.runtime.TranscriptRuntime.snapshotEntryRange
+!ui.transcript.runtime.TranscriptRuntime.deinit
+!ui.transcript.runtime.TranscriptRuntime.attachHistoricalToolDetailResolved
+!ui.transcript.runtime.TranscriptRuntime.presentActiveToolCancellation
+!ui.transcript.runtime.TranscriptRuntime.ensureFullTranscriptPageLoad
+!ui.transcript.runtime.TranscriptRuntime.swapSlot
+!ui.transcript.runtime.TranscriptRuntime.prepareFullTranscriptSurfacePaintInterruptible
+!ui.transcript.painter.prepareResetReplayDocumentWithSkip
+!ui.transcript.painter.resolveResizeHistoryTarget
+# Tier B: keep only core tool_group_projection entrypoints hot; cool store snapshot/rebase and lifecycle
+!ui.transcript.tool_group_projection.
+exact:ui.transcript.tool_group_projection.fillProjection
+exact:ui.transcript.tool_group_projection.incrementalRebuildStart
+exact:ui.transcript.tool_group_projection.buildProjection
+!ui.transcript.store.cloneToolDetailForSnapshot
+!ui.transcript.store.rebaseTranscriptRewriteFor
+!ui.transcript.runtime.TranscriptRuntime.applyTerminalLifecycle
 ui.terminal.
 !ui.terminal.theme_monitor.
 !ui.terminal.clipboard_protocol.
 !ui.terminal.cursor_probe.
+# Tier A: cold terminal resume/status/progress/theme/typeahead/cursor helpers
+!ui.terminal.program_resume.
+!ui.terminal.program_status.
+!ui.terminal.terminal_progress.
+!ui.terminal.theme_protocol.
+!ui.terminal.cooked_typeahead.
+!ui.terminal.launch_cursor.
 core.terminal.engine.
+# Tier A: cold grid checkpoint/snapshot helpers
+!core.terminal.engine.Grid.checkpointPayload
+!core.terminal.engine.Grid.restoreCheckpoint
+!core.terminal.engine.Grid.validateCheckpointState
+!core.terminal.engine.Grid.renderSnapshot
 core.output.diff.
 core.permissions.approval_prompt.
 core.shared.link_rows.
+core.shared.theme.
 core.agent.presentation.inline_render.
 
 # Shared text / matching / compression / streaming / crypto hot loops
 # (asymmetric/cert/handshake subtrees stay cold; bulk cipher/hash/TLS record stay hot)
 core.shared.display_width.
 core.shared.text_utils.
+# Tier A: cold secret-masking/redaction/sanitization helpers (unused by approval_review / ui_activity)
+!core.shared.text_utils.mask
+!core.shared.text_utils.matchesPassword
+!core.shared.text_utils.coverSecrets
+!core.shared.text_utils.SecretSpans.
+!core.shared.text_utils.SecretValues.
+!core.shared.text_utils.CutShortWriter.
+!core.shared.text_utils.markSecretSpans
+!core.shared.text_utils.findKnownSecretSpan
+!core.shared.text_utils.secretValue
+!core.shared.text_utils.secretEndsLine
+!core.shared.text_utils.secretSafe
+!core.shared.text_utils.writeTailMask
+!core.shared.text_utils.sanitize
+!core.shared.text_utils.credentialUrlScheme
 core.shared.fuzzy_match.
-core.shared.zstd_decompress.
+# Tier B: cold zstd decompression
+!core.shared.zstd_decompress.
 hash.wyhash.
 fmt.parseInt
 exact:fmt.charToDigit
@@ -100,4 +195,19 @@ crypto.
 !crypto.ecdsa.
 !crypto.ml_kem.
 !crypto.ff.
-!crypto.25519.Ed25519.KeyPair
+# Tier A: cold 25519, Sha2x64, TLS cert/keyshare/kdf/decoder, and keccak/sha3/hkdf/hmac
+!crypto.25519.
+!crypto.sha2.Sha2x64
+!crypto.tls.Client.CertificatePublicKey.
+!crypto.tls.Client.KeyShare.
+!crypto.tls.hmac
+!crypto.tls.hkdf
+!crypto.tls.Decoder.
+!crypto.keccak_p.
+!crypto.sha3.
+!crypto.hkdf.
+!crypto.hmac.
+!exact:crypto.tls.Client.init
+
+# Benchmark harness only (0 B in fx; keeps approval_review edge harness hot)
+approval_review.

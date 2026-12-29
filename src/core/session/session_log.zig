@@ -320,7 +320,7 @@ fn load_conversation_state_at_boundary(
             // A cache-sourced replay failure is a cache problem, not a log
             // problem: retry once from the raw log so the cache can never fail
             // a load.
-            debug_trace.logf("session", "history cache replay rejected id={s} err={s}; reading log", .{ expected_session_id, @errorName(err) });
+            debug_trace.logf("session", "history cache replay rejected id={s} err={t}; reading log", .{ expected_session_id, err });
             conversation_seq = 0;
             open_work_id = null;
             frames.verified_cleanup(alloc);
@@ -778,7 +778,7 @@ const HistoryFrameSource = struct {
     ) !HistoryFrameSource {
         var source = HistoryFrameSource{ .log_file = log_file, .log_length = log_length };
         if (history_snapshot.openAndVerify(alloc, dir, session_id, log_file, log_length) catch |err| blk: {
-            debug_trace.logf("session", "history cache verify failed id={s} err={s}", .{ session_id, @errorName(err) });
+            debug_trace.logf("session", "history cache verify failed id={s} err={t}", .{ session_id, err });
             break :blk null;
         }) |verified| {
             source.verified = verified;
@@ -835,7 +835,7 @@ const HistoryFrameSource = struct {
         if (self.verified != null) self.cursor.reset();
         self.reader = null;
         self.refresh() catch |err| {
-            debug_trace.logf("session", "history source refresh failed err={s}; keeping stale length", .{@errorName(err)});
+            debug_trace.logf("session", "history source refresh failed err={t}; keeping stale length", .{err});
         };
         self.log_next = self.coveredLogBytes();
     }
@@ -1067,7 +1067,7 @@ pub fn loadConversationArchive(
     if (readConversationMetadata(alloc, dir) catch null) |metadata| {
         defer metadata.deinit();
         const opened: ?HistoryFrameSource = HistoryFrameSource.open(alloc, dir, metadata.value.id, file, length) catch |err| blk: {
-            debug_trace.logf("session", "history cache archive open failed err={s}; reading log", .{@errorName(err)});
+            debug_trace.logf("session", "history cache archive open failed err={t}; reading log", .{err});
             break :blk null;
         };
         if (opened) |with_cache| {
@@ -1082,7 +1082,7 @@ pub fn loadConversationArchive(
     defer source.deinit(alloc);
     return load_conversation_archive_from_source(alloc, &source, false) catch |err| {
         if (err == error.OutOfMemory or source.verified == null) return err;
-        debug_trace.logf("session", "history cache archive rejected err={s}; reading log", .{@errorName(err)});
+        debug_trace.logf("session", "history cache archive rejected err={t}; reading log", .{err});
         source.verified_cleanup(alloc);
         source.reset();
         return load_conversation_archive_from_source(alloc, &source, false);
@@ -2356,7 +2356,7 @@ fn restoreExecutionResultBodies(
             break :blk result_store.readForReplayManaged(alloc, &capability.*.?, handle, result.stored_output_bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    debug_trace.logf("session", "event=context_result_unavailable handle={s} err={s}; marking content unavailable", .{ handle, @errorName(err) });
+                    debug_trace.logf("session", "event=context_result_unavailable handle={s} err={t}; marking content unavailable", .{ handle, err });
                     const unavailable = try alloc.dupe(u8, "Saved tool-result content is unavailable. The complete output could not be restored.");
                     result.truncated = true;
                     break :blk unavailable;

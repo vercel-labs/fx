@@ -829,8 +829,8 @@ fn flushProvisionalRelativeFrame(
             }
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows=0 cleanup={s} err={s} reset=none",
-                .{ wire_frame_bytes.len, sink_accepted, @tagName(CleanupState.none), @errorName(partial.err) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows=0 cleanup={s} err={t} reset=none",
+                .{ wire_frame_bytes.len, sink_accepted, @tagName(CleanupState.none), partial.err },
             );
             return retry_result(
                 .terminal_partial_write,
@@ -1112,8 +1112,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         .partial => |partial| {
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err={s} reset={s}",
-                .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none), @errorName(partial.err), @tagName(movement.reset) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err={t} reset={s}",
+                .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none), partial.err, @tagName(movement.reset) },
             );
             return recoverPartialFrame(
                 input,
@@ -1705,8 +1705,8 @@ fn recoverPartialFrame(
             }
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} cleanup_accepted={d} err={s}",
-                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), cleanup_accepted, @errorName(partial.err) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} cleanup_accepted={d} err={t}",
+                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), cleanup_accepted, partial.err },
             );
             // The window is gone, so nothing can repair the frame: fx closes
             // as a hang-up does.
@@ -1760,8 +1760,8 @@ fn recoverPartialFrame(
         // ends as a cut redraw does.
         debug_trace.logf(
             "frame_commit",
-            "cut shadow feed failed err={s} accepted_bytes={d} bytes={d}: fx stops",
-            .{ @errorName(err), accepted_write.accepted_bytes, wire_frame.len },
+            "cut shadow feed failed err={t} accepted_bytes={d} bytes={d}: fx stops",
+            .{ err, accepted_write.accepted_bytes, wire_frame.len },
         );
         return error.TerminalCutShadowLost;
     };
@@ -2346,8 +2346,8 @@ fn shadowFeedFailedWithRepair(
 ) !FrameCommitResult {
     debug_trace.logf(
         "frame_commit",
-        "shadow_feed_failed bytes={d} changed_cells={d} full_repaint={s} err={s}",
-        .{ bytes_written, changed_cells, if (full_repaint) "true" else "false", @errorName(err) },
+        "shadow_feed_failed bytes={d} changed_cells={d} full_repaint={s} err={t}",
+        .{ bytes_written, changed_cells, if (full_repaint) "true" else "false", err },
     );
     try repairAcceptedScroll(
         input.surface.alloc,

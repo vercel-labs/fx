@@ -1179,11 +1179,11 @@ pub fn Runtime(comptime App: type) type {
                 // later tick tries again at the poll's pace, until main's
                 // screen can take it (RULES.md H3).
                 if (!AgentsRt.mainReachable(app)) {
-                    debug_trace.logf("control", "init_failed err={s} notice_deferred reason={s}", .{ @errorName(err), mainUnreachableReason(app) });
+                    debug_trace.logf("control", "init_failed err={t} notice_deferred reason={s}", .{ err, mainUnreachableReason(app) });
                     app.control.next_poll_ms = now + poll_interval_ms;
                     return false;
                 }
-                debug_trace.logf("control", "init_failed err={s} control=off", .{@errorName(err)});
+                debug_trace.logf("control", "init_failed err={t} control=off", .{err});
                 noteSetupFailed(app, root_dir, err);
                 // Off for the rest of the process, so no tick tries again.
                 app.alloc.free(root_dir);
@@ -1208,7 +1208,7 @@ pub fn Runtime(comptime App: type) type {
             var buffer: [512]u8 = undefined;
             const body = std.mem.print(&buffer, "fx could not use the control dir {f} ({s}), so control through files is off for this session.", .{ text_utils.terminalSafe(root_dir), @errorName(err) }) catch "fx could not use the control dir, so control through files is off for this session.";
             AgentsRt.writeNoticeForAgent(app, &app.main_agent, .{ .topic = "control", .tone = .@"error", .body = body }, true) catch |write_err|
-                debug_trace.logf("control", "init_failed_notice_failed err={s}", .{@errorName(write_err)});
+                debug_trace.logf("control", "init_failed_notice_failed err={t}", .{write_err});
         }
 
         /// Why `mainReachable` is false, for the trace.
@@ -1278,7 +1278,7 @@ pub fn Runtime(comptime App: type) type {
         fn writeWait(app: *App, payload: []const u8, hash: u64) void {
             const dirs = app.control.dirs orelse return;
             writeSealed(app, dirs.session, "wait.json", .wait, payload) catch |err| {
-                debug_trace.logf("control", "wait_write_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("control", "wait_write_failed err={t}", .{err});
                 return;
             };
             app.control.active_wait_hash = hash;
@@ -1473,7 +1473,7 @@ pub fn Runtime(comptime App: type) type {
                 // From here the command is seen, so a later poll would take
                 // it for a replay: every failure acks it now (RULES.md D9).
                 const answered = answeredResult(app, agent, arena, open, output) catch |err| {
-                    debug_trace.logf("control", "resumed_answer_unsaved id={s} err={s}", .{ cmd.id, @errorName(err) });
+                    debug_trace.logf("control", "resumed_answer_unsaved id={s} err={t}", .{ cmd.id, err });
                     refuseResumedAnswer(app, dirs, cmd, name, "resume_failed");
                     return null;
                 };
@@ -1672,7 +1672,7 @@ pub fn Runtime(comptime App: type) type {
             const payload = encodeAckJson(app.alloc, id, op_name, status, reason) catch return;
             defer app.alloc.free(payload);
             writeSealed(app, dirs.acks, file_name, .ack, payload) catch |err| {
-                debug_trace.logf("control", "ack_write_failed id={s} err={s}", .{ id, @errorName(err) });
+                debug_trace.logf("control", "ack_write_failed id={s} err={t}", .{ id, err });
             };
         }
     };

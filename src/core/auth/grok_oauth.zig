@@ -90,7 +90,7 @@ const BrowserLoginContext = struct {
         defer callback.deinit();
         defer callback.callback.deinit(alloc);
         callback.respond(if (saved) .ok else .failed) catch |err| {
-            debug_trace.logf("auth", "Grok completion response failed err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "Grok completion response failed err={t}", .{err});
         };
     }
 
@@ -534,7 +534,7 @@ fn refreshSession(
     };
     errdefer replacement.deinit(alloc);
     mutation.save(alloc, replacement) catch |err| {
-        debug_trace.logf("auth", "Grok refresh save failed err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "Grok refresh save failed err={t}", .{err});
         const rotated = if (xai_rotated) replacement.refresh_token else null;
         const settled = try settleFailedRefresh(alloc, mutation, session.*, .save_failed, rotated);
         // The kept login holds the rotated token, so a later refresh can use it.

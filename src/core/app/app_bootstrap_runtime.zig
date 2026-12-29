@@ -407,7 +407,7 @@ pub fn Runtime(comptime App: type) type {
                 var statuses_arena: std.heap.ArenaAllocator = .init(app.alloc);
                 defer statuses_arena.deinit();
                 const statuses = app.mcpHostStatusesNow(statuses_arena.allocator()) catch |err| blk: {
-                    debug_trace.logf("bootstrap", "session assembly mcp statuses failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("bootstrap", "session assembly mcp statuses failed err={t}", .{err});
                     break :blk null;
                 };
                 if (statuses) |list| for (list) |status| {
@@ -536,11 +536,11 @@ pub fn Runtime(comptime App: type) type {
             if (!credential_deferred and !inventory_deferred) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "refreshSourceInventory")) {
                     app.auth.refreshSourceInventory(app.alloc) catch |err| {
-                        debug_trace.logf("auth", "startup source inventory refresh failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("auth", "startup source inventory refresh failed err={t}", .{err});
                     };
                 } else if (comptime @hasDecl(@TypeOf(app.auth), "refreshChatGptSourceInventory")) {
                     app.auth.refreshChatGptSourceInventory(app.alloc) catch |err| {
-                        debug_trace.logf("auth", "startup source inventory refresh failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("auth", "startup source inventory refresh failed err={t}", .{err});
                     };
                 }
                 const startup_auth_view = app.auth.view();
@@ -578,10 +578,10 @@ pub fn Runtime(comptime App: type) type {
                         app.terminal_input_runtime.terminal_theme_monitor.holdSchemeRequest();
                     } else {
                         app.terminal.enableThemeNotifications() catch |err| {
-                            debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                            debug_trace.logf("theme", "theme_notification_enable_failed err={t}", .{err});
                         };
                         app.terminal.requestThemeColorScheme() catch |err| {
-                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={t}", .{err});
                         };
                     }
                 }
@@ -741,7 +741,7 @@ pub fn Runtime(comptime App: type) type {
                     .home = shared_io.homeDir(),
                     .workspace_root = app.workspace_root,
                 }) catch |err| blk: {
-                    debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "could not start hooks: {t}", .{err});
                     break :blk null;
                 };
             }
@@ -879,8 +879,8 @@ pub fn Runtime(comptime App: type) type {
                         app.prompt_history.writes_available = false;
                         debug_trace.logf(
                             "prompt_history",
-                            "startup load failed err={s}",
-                            .{@errorName(err)},
+                            "startup load failed err={t}",
+                            .{err},
                         );
                         const history_body = try app.alloc.print(
                             "failed to load durable prompt history ({s})",

@@ -237,7 +237,7 @@ pub fn Runtime(comptime App: type) type {
                 if (app.terminal_input_runtime.hasPendingTerminalInput()) return true;
             }
             const state = app.terminal.peekInput() catch |err| {
-                debug_trace.logf("upgrade", "event=restart_input_poll_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=restart_input_poll_failed err={t}", .{err});
                 return false;
             };
             // A hung-up terminal waits too: the input loop then sees the
@@ -347,7 +347,7 @@ pub fn Runtime(comptime App: type) type {
             const agent = agents.screenAgentOf(app);
             app.prepareResumeHandoffForUpgrade(agent) catch |err| {
                 app.upgrader.cancelRestart();
-                debug_trace.logf("upgrade", "event=restart_cancelled reason=handoff_unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=restart_cancelled reason=handoff_unavailable err={t}", .{err});
                 const notice = app.alloc.print(
                     "restart for the update cancelled because this conversation is not safely resumable: {s}; press Ctrl+G to try again",
                     .{@errorName(err)},
@@ -355,7 +355,7 @@ pub fn Runtime(comptime App: type) type {
                 defer app.alloc.free(notice);
                 // The notice only explains the cancel; the restart is already off.
                 writeUpgradeNotice(app, .@"error", notice) catch |notice_err| {
-                    debug_trace.logf("upgrade", "event=notice_unavailable err={s}", .{@errorName(notice_err)});
+                    debug_trace.logf("upgrade", "event=notice_unavailable err={t}", .{notice_err});
                 };
                 return false;
             };
@@ -766,7 +766,7 @@ pub fn Runtime(comptime App: type) type {
         ) bool {
             if (!isIdleForAutoRestart(app, agent, now_ms, quiet_ms)) return false;
             const outcome = applyReadyUpgradeWithDeps(app, agent, deps) catch |err| {
-                debug_trace.logf("upgrade", "event=idle_auto_restart_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=idle_auto_restart_failed err={t}", .{err});
                 var msg_buf: [192]u8 = undefined;
                 const msg = std.mem.print(
                     &msg_buf,

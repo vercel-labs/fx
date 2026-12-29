@@ -4578,7 +4578,7 @@ fn resolveLiveToolAuthority(
         advertised_dynamic_tool_names,
     ) catch |err| {
         const failure = (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
-        debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
+        debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={t}", .{ call.id, call.name, err });
         return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
     } else null;
     const target = target_override orelse resolved_target.?;
@@ -4967,7 +4967,7 @@ fn toolboxRunSubject(
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
         else => {
-            debug_trace.logf("toolbox", "run lookup failed call={s} tool={s} err={s}", .{ call.id, run.name, @errorName(err) });
+            debug_trace.logf("toolbox", "run lookup failed call={s} tool={s} err={t}", .{ call.id, run.name, err });
             return null;
         },
     };
@@ -5458,8 +5458,8 @@ fn settleFailedContextGate(
         ) catch |settlement_error| {
             debug_trace.logf(
                 "tool",
-                "context gate provisional settlement failed call_id={s} original_err={s} settlement_err={s}",
-                .{ call.id, @errorName(original_error), @errorName(settlement_error) },
+                "context gate provisional settlement failed call_id={s} original_err={t} settlement_err={t}",
+                .{ call.id, original_error, settlement_error },
             );
         };
     }
@@ -6668,8 +6668,8 @@ const ParallelSubagentCompletionPublisher = struct {
                         "subagent",
                         "parallel_completion_preview_failed",
                         self.step_ctx,
-                        "call_id={s} error={s}",
-                        .{ call.id, @errorName(err) },
+                        "call_id={s} error={t}",
+                        .{ call.id, err },
                     );
                 };
             },
@@ -7453,7 +7453,7 @@ fn syncBefore(deps: *const AgentRuntimeDeps, step_ctx: TraceContext, comptime wh
     const sync = deps.sync_session_log orelse return;
     const sync_started_ns = io_mod.nanoTimestamp();
     sync(deps.ctx) catch |err| {
-        debug_trace.eventf("session", "sync_before_" ++ @tagName(what) ++ "_failed", step_ctx, "err={s}", .{@errorName(err)});
+        debug_trace.eventf("session", "sync_before_" ++ @tagName(what) ++ "_failed", step_ctx, "err={t}", .{err});
         return err;
     };
     debug_trace.eventf("session", "synced_before_" ++ @tagName(what), step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
@@ -7473,7 +7473,7 @@ fn persistPromptAtStart(
 ) void {
     persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err| {
         finalization.prompt_unsaved = true;
-        debug_trace.logf("session", "event=prompt_at_start_unsaved err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=prompt_at_start_unsaved err={t}", .{err});
     };
 }
 
@@ -7581,7 +7581,7 @@ fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
     // A ping is not yet tied to a request, so it counts in the session's
     // totals only.
     record(deps.ctx, .{ .usage = usage }) catch |err| {
-        debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
+        debug_trace.logf("cache_warming", "event=usage_not_saved err={t}", .{err});
     };
 }
 
@@ -7873,7 +7873,7 @@ fn yieldTurn(
         if (mark(deps.ctx)) {
             marked = true;
         } else |err| {
-            debug_trace.logf("agent", "event=turn_yield_unmarked err={s} reason=marker_write_failed", .{@errorName(err)});
+            debug_trace.logf("agent", "event=turn_yield_unmarked err={t} reason=marker_write_failed", .{err});
         }
     }
     debug_trace.eventf("agent", "turn_yielded", trace_ctx, "record_saved=true marked={}", .{marked});
@@ -8172,7 +8172,7 @@ fn noteSettledCall(
     }
     if (held.*) |earlier| publishHeldModelCall(deps, earlier);
     held.* = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
-        debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
+        debug_trace.logf("agent", "model call record dropped err={t} dropped=live_call_record", .{err});
         held.* = null;
         return;
     };
@@ -8226,7 +8226,7 @@ const CallRows = struct {
 
     fn hold(self: *CallRows, record: types.ModelCallRecord) void {
         self.waiting = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
-            debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
+            debug_trace.logf("agent", "model call record dropped err={t} dropped=live_call_record", .{err});
             return;
         };
     }
@@ -8260,7 +8260,7 @@ const CallRows = struct {
         record.next_try = resend.try_number;
         const cause = resend.recordCause() orelse return;
         record.retry_cause = std.heap.c_allocator.dupe(u8, cause) catch |err| {
-            debug_trace.logf("agent", "model call retry cause dropped err={s} dropped=retry_cause", .{@errorName(err)});
+            debug_trace.logf("agent", "model call retry cause dropped err={t} dropped=retry_cause", .{err});
             return;
         };
     }
@@ -8282,12 +8282,12 @@ const CallRows = struct {
             return publishModelCall(self.deps, record);
         }
         const owned = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
-            debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
+            debug_trace.logf("agent", "model call record dropped err={t} dropped=live_call_record", .{err});
             return;
         };
         self.later.append(std.heap.c_allocator, owned) catch |err| {
             types.freeModelCallRecordStrings(std.heap.c_allocator, owned);
-            debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
+            debug_trace.logf("agent", "model call record dropped err={t} dropped=live_call_record", .{err});
         };
     }
 
@@ -8369,12 +8369,12 @@ fn noteServedModel(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord)
     const served = record.served_model orelse return;
     const push = deps.push_session_notice orelse return;
     const text = served_model.notice(std.heap.c_allocator, record.model, served) catch |err| {
-        debug_trace.logf("agent", "served model notice dropped err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "served model notice dropped err={t}", .{err});
         return;
     };
     defer std.heap.c_allocator.free(text);
     push(deps.ctx, served_model.notice_topic, text) catch |err| {
-        debug_trace.logf("agent", "served model notice dropped err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "served model notice dropped err={t}", .{err});
     };
 }
 
@@ -8388,13 +8388,13 @@ fn noteTokenPassUsedUp(deps: *const AgentRuntimeDeps) void {
     debug_trace.logf("token_pass", "reply paid by AI Gateway credit reason=token_pass_used_up", .{});
     const text = if (deps.push_interactive_notice != null) token_pass.used_up_notice else token_pass.plain_used_up_notice;
     push(deps.ctx, "", text) catch |err| {
-        debug_trace.logf("agent", "Token Pass used up notice dropped err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "Token Pass used up notice dropped err={t}", .{err});
     };
 }
 
 fn publishModelCall(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord) void {
     const owned = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
-        debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
+        debug_trace.logf("agent", "model call record dropped err={t} dropped=live_call_record", .{err});
         return;
     };
     publishHeldModelCall(deps, owned);
@@ -8405,12 +8405,12 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
     noteServedModel(deps, owned);
     const boxed = worker_runtime.box(std.heap.c_allocator, owned) catch |err| {
         types.freeModelCallRecordStrings(std.heap.c_allocator, owned);
-        debug_trace.logf("agent", "model call record publication failed err={s} dropped=live_call_record", .{@errorName(err)});
+        debug_trace.logf("agent", "model call record publication failed err={t} dropped=live_call_record", .{err});
         return;
     };
     // push_event takes the event, so it frees the record when it fails.
     deps.push_event(deps.ctx, .{ .model_call = boxed }) catch |err| {
-        debug_trace.logf("agent", "model call record publication failed err={s} dropped=live_call_record", .{@errorName(err)});
+        debug_trace.logf("agent", "model call record publication failed err={t} dropped=live_call_record", .{err});
     };
 }
 
@@ -8457,11 +8457,11 @@ fn settledCallRecord(
 /// record only these words.
 fn savedFailureDetail(arena: Allocator, result: runtime_gateway_step.StreamResult, credential: ?[]const u8) ?[]const u8 {
     const words = runtime_gateway_step.providerFailureWords(arena, result, credential) catch |err| {
-        debug_trace.logf("agent", "model call words dropped err={s} dropped=failure_detail", .{@errorName(err)});
+        debug_trace.logf("agent", "model call words dropped err={t} dropped=failure_detail", .{err});
         return null;
     } orelse return null;
     return model_call_record.failureDetail(arena, words) catch |err| {
-        debug_trace.logf("agent", "model call words dropped err={s} dropped=failure_detail", .{@errorName(err)});
+        debug_trace.logf("agent", "model call words dropped err={t} dropped=failure_detail", .{err});
         return null;
     };
 }
@@ -8598,7 +8598,7 @@ fn streamCompletion(result: runtime_gateway_step.StreamResult) types.ModelComple
 fn recordReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, receipt: *const session_usage.Receipt) void {
     const record = deps.record_usage orelse return;
     record(deps.ctx, receipt.reply(job.provider.label(), types.billingOf(job.credential_source))) catch |err| {
-        debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "event=usage_not_saved err={t}", .{err});
     };
 }
 
@@ -8773,7 +8773,7 @@ fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: [
     debug_trace.logf("context_compaction", "turn stopped before its first request: a PreCompact hook blocked the summary that kept turns need model={f}", .{text_utils.terminalSafe(model)});
     const reason = try blockedRefoldReason(arena, model, stopped_by_changed_hook);
     deps.pushTurnFailureWarning(reason) catch |err| {
-        debug_trace.logf("hooks", "blocked summary notice dropped: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "blocked summary notice dropped: {t}", .{err});
     };
 }
 
@@ -10413,8 +10413,8 @@ noinline fn settle_deferred_tool_starts(
     settlement catch |err| {
         debug_trace.logf(
             "agent",
-            "failed to settle interrupted tool starts err={s}",
-            .{@errorName(err)},
+            "failed to settle interrupted tool starts err={t}",
+            .{err},
         );
     };
 }
@@ -10553,7 +10553,7 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     defer mem_utils.deinit_arena(scratch);
     const arena = scratch.allocator();
     const prepared = runtime_execution_memory.prepareToolExecutionOutput(arena, ctx.config.*, ctx.max_tool_result_bytes, call, execution, null) catch |err| {
-        debug_trace.logf("tool", "streamed provider result kept for the reply's end call_id={s} reason={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("tool", "streamed provider result kept for the reply's end call_id={s} reason={t}", .{ call.id, err });
         return;
     };
     // A crash can precede the reply's finish. The running record is only
@@ -10565,7 +10565,7 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
             const text = stream.raw_text.items;
             const prefix = if (text.len > ctx.saved_search_text_len) text else null;
             var prepared_search = ctx.finalization.prepareRecordedSearch(saved, prefix) catch |err| {
-                debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
+                debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={t}", .{ call.id, err });
                 break :record;
             };
             defer if (prepared_search) |*entry| entry.deinit(ctx.finalization.lease_allocator);
@@ -10577,7 +10577,7 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
                     ctx.saved_running_search = true;
                 }
             } else |err| {
-                debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
+                debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={t}", .{ call.id, err });
             }
         }
     }
@@ -10597,7 +10597,7 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
         null,
         ctx.advertised_dynamic_tool_names,
     ) catch |err| {
-        debug_trace.logf("tool", "streamed provider result kept for the reply's end call_id={s} reason={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("tool", "streamed provider result kept for the reply's end call_id={s} reason={t}", .{ call.id, err });
     };
 }
 
@@ -10779,7 +10779,7 @@ const StoredSignInWatch = struct {
     fn renewed(raw: *anyopaque) bool {
         const self: *StoredSignInWatch = @ptrCast(@alignCast(raw));
         const stored = credential_renewal.load(self.deps, std.heap.c_allocator, self.sign_in, .stored, self.rejected, self.trace_ctx) catch |err| {
-            debug_trace.eventf("gateway", "stored_sign_in_check_failed", self.trace_ctx, "err={s}", .{@errorName(err)});
+            debug_trace.eventf("gateway", "stored_sign_in_check_failed", self.trace_ctx, "err={t}", .{err});
             return false;
         };
         const credential = stored orelse return false;
@@ -11154,7 +11154,7 @@ const PromptReturn = struct {
         if (!givesPromptBack(job, self.origin)) return false;
         const give_back = self.deps.give_back_prompt orelse return false;
         give_back(self.deps.ctx, job.prompt, job.input_id) catch |err| {
-            debug_trace.logf("agent", "prompt kept in the turn turn_id={d} prompt_bytes={d} reason=give_back_failed err={s}", .{ self.finalization.turn_id, job.prompt.len, @errorName(err) });
+            debug_trace.logf("agent", "prompt kept in the turn turn_id={d} prompt_bytes={d} reason=give_back_failed err={t}", .{ self.finalization.turn_id, job.prompt.len, err });
             return false;
         };
         self.finalization.given_back = true;
@@ -11176,7 +11176,7 @@ const PromptReturn = struct {
         if (std.mem.trim(u8, text, " \t\r\n").len == 0) return false;
         const why: worker_runtime.PromptCopy = if (copy == .cancel) .after_cancel else .after_failure;
         copy_prompt_back(self.deps.ctx, text, why, if (copy == .cancel) null else job.input_id) catch |err| {
-            debug_trace.logf("agent", "prompt copy not given back turn_id={d} prompt_bytes={d} err={s}", .{ self.finalization.turn_id, text.len, @errorName(err) });
+            debug_trace.logf("agent", "prompt copy not given back turn_id={d} prompt_bytes={d} err={t}", .{ self.finalization.turn_id, text.len, err });
             return false;
         };
         self.finalization.prompt_copied = true;
@@ -11256,7 +11256,7 @@ fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_clo
 /// before.
 fn errorAfterFailedFinish(deps: *const AgentRuntimeDeps, ctx: TraceContext, err: anyerror, finish_err: anyerror) anyerror {
     if (err == error.SessionPersistenceUncertain) {
-        debug_trace.eventf("agent", "failed_turn_left_open", ctx, "err={s} persist_err={s}", .{ @errorName(err), @errorName(finish_err) });
+        debug_trace.eventf("agent", "failed_turn_left_open", ctx, "err={t} persist_err={t}", .{ err, finish_err });
         return err;
     }
     if (deps.compaction_failure) |out| out.* = null;
@@ -11330,8 +11330,8 @@ fn persistCancelledTurn(
         if (terminal_materializing.*) clearRecoveryCheckpoint(deps, "cancel");
         debug_trace.logf(
             "agent",
-            "cancel could not save the interrupted turn err={s} saving_started={s}",
-            .{ @errorName(err), if (terminal_materializing.*) "true" else "false" },
+            "cancel could not save the interrupted turn err={t} saving_started={s}",
+            .{ err, if (terminal_materializing.*) "true" else "false" },
         );
         return err;
     };
@@ -13255,7 +13255,7 @@ fn processQueuedPromptInner(
             if (applied.blocked_notice) |notice| {
                 debug_trace.logf("hooks", "a UserPromptSubmit hook blocked the prompt; no model call and no saved turn", .{});
                 deps.pushHookNotice(.warning, notice) catch |err| {
-                    debug_trace.logf("hooks", "blocked prompt notice not shown: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "blocked prompt notice not shown: {t}", .{err});
                 };
                 try finalization.finish(.failed, null, null);
                 finish_trace.finish("prompt_blocked");
@@ -13317,7 +13317,7 @@ fn processQueuedPromptInner(
                     try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                     return;
                 }
-                debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={s}", .{ attachment.id, @errorName(err) });
+                debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={t}", .{ attachment.id, err });
                 return if (err == error.FileNotFound) error.MissingImageSnapshot else err;
             };
             verified.deinit(std.heap.c_allocator);
@@ -13684,7 +13684,7 @@ fn processQueuedPromptInner(
                     within_turn_suffix.items,
                     &stop_state.terminal_materializing,
                 ) catch |persist_err| {
-                    debug_trace.eventf("agent", "failed_turn_left_open", finish_trace.ctx, "err={s} persist_err={s}", .{ @errorName(err), @errorName(persist_err) });
+                    debug_trace.eventf("agent", "failed_turn_left_open", finish_trace.ctx, "err={t} persist_err={t}", .{ err, persist_err });
                 };
             }
         }
@@ -14565,7 +14565,7 @@ const CompactionProgress = struct {
         const self: *CompactionProgress = @ptrCast(@alignCast(context));
         const notice = ownSummaryNotice(reason) orelse return;
         self.deps.pushWarningNotice(notice) catch |err| {
-            debug_trace.logf("compaction", "own summary notice dropped: {s}", .{@errorName(err)});
+            debug_trace.logf("compaction", "own summary notice dropped: {t}", .{err});
         };
     }
 
@@ -15278,7 +15278,7 @@ const StepExitScope = struct {
                 self.finalization.request_closed = rr.isClosed();
                 if (self.cancel_flag.load(.seq_cst)) {
                     rr.cancel() catch |err| {
-                        debug_trace.logf("recovery", "cancelled request status unsaved err={s}", .{@errorName(err)});
+                        debug_trace.logf("recovery", "cancelled request status unsaved err={t}", .{err});
                     };
                 } else rr.endWithError();
             }
@@ -16347,7 +16347,7 @@ fn processQueuedPromptLoop(
 
         var pending_root_model_wait_gen: u64 = 0;
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
-        defer mem_utils.deinit_arena(attempt_arena_state);
+        defer mem_utils.deinit_arena_ref(&attempt_arena_state);
         attempt: while (true) {
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
@@ -16862,7 +16862,7 @@ fn processQueuedPromptLoop(
                         var usable_buf: [20]u8 = undefined;
                         compactor.traceLog(true, "turn stopped: automatic compactions made no progress no_progress={d} estimated_tokens={d} usable_tokens={s}", .{ compaction_headway.no_progress, measured_request_cost.estimated_input_tokens, compactor.traceOptUsize(&usable_buf, usable_tokens) });
                         deps.pushTurnFailureWarning(no_progress_stop_notice) catch |err| {
-                            debug_trace.logf("context_compaction", "no-progress stop notice dropped: {s}", .{@errorName(err)});
+                            debug_trace.logf("context_compaction", "no-progress stop notice dropped: {t}", .{err});
                         };
                         return error.ContextCapacityExceeded;
                     },
@@ -16972,7 +16972,7 @@ fn processQueuedPromptLoop(
                     const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
                     if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
                         deps.pushHookNotice(.warning, notice) catch |err| {
-                            debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
+                            debug_trace.logf("hooks", "compaction block notice dropped: {t}", .{err});
                         };
                         if (refold_kept) |model| {
                             try reportBlockedRefold(deps, arena, model, pre_compact.stopped_by_changed_hook);
@@ -17229,7 +17229,7 @@ fn processQueuedPromptLoop(
             }
             summary_accumulator.prepareTokenRequest();
             runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, .changed) catch |progress_err| {
-                debug_trace.logf("agent", "token progress publication failed source=gateway_prepare err={s}", .{@errorName(progress_err)});
+                debug_trace.logf("agent", "token progress publication failed source=gateway_prepare err={t}", .{progress_err});
             };
             if (job.provider == .gateway) {
                 try persistRecoveryCheckpoint(
@@ -17427,7 +17427,7 @@ fn processQueuedPromptLoop(
                 if (!is_stream_guard_err) runtime_assistant_stream.finishStreamContent(&stream_ctx);
                 stream_result = streamed catch |err| {
                     runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(gateway_delivery.load() == .possibly_sent)) catch |progress_err| {
-                        debug_trace.logf("agent", "token progress publication failed source=gateway_error err={s}", .{@errorName(progress_err)});
+                        debug_trace.logf("agent", "token progress publication failed source=gateway_error err={t}", .{progress_err});
                     };
                     const cancel_requested = config.cancel_flag.load(.seq_cst);
                     if (cancel_requested) recordStoppedReply(deps, &job, &gateway_attempt_evidence);
@@ -17438,11 +17438,11 @@ fn processQueuedPromptLoop(
                         @as(usize, @intFromBool(gateway_attempt_evidence.provider_admitted));
                     const network_failure = if (gateway_attempt_evidence.network_failure) |evidence| blk: {
                         if (evidence.cause == .unreadable_reply and request_recovery.unreadableReplyEndsRequest()) {
-                            debug_trace.logf("recovery", "unreadable reply limit reached, ending the turn err={s}", .{@errorName(err)});
+                            debug_trace.logf("recovery", "unreadable reply limit reached, ending the turn err={t}", .{err});
                             break :blk null;
                         }
                         if (evidence.cause == .unnamed_os_error and request_recovery.unnamedOsErrorEndsRequest()) {
-                            debug_trace.logf("recovery", "unnamed OS error limit reached, ending the turn err={s}", .{@errorName(err)});
+                            debug_trace.logf("recovery", "unnamed OS error limit reached, ending the turn err={t}", .{err});
                             break :blk null;
                         }
                         break :blk evidence;
@@ -17557,9 +17557,9 @@ fn processQueuedPromptLoop(
                         "gateway",
                         "stream_error",
                         step_ctx,
-                        "err={s} cancel_requested={s} attempt={d} saw_content={s} saw_tool_start={s} saw_provider_tool_start={s} recovery={s} replay_safe={s} retry={s}",
+                        "err={t} cancel_requested={s} attempt={d} saw_content={s} saw_tool_start={s} saw_provider_tool_start={s} recovery={s} replay_safe={s} retry={s}",
                         .{
-                            @errorName(err),
+                            err,
                             if (cancel_requested) "true" else "false",
                             request_recovery.attempt(),
                             if (stream_ctx.saw_visible_text) "true" else "false",
@@ -17858,7 +17858,7 @@ fn processQueuedPromptLoop(
                 if (completion.resolved_provider) |provider| {
                     if (std.heap.c_allocator.dupe(u8, provider)) |owned| {
                         deps.push_event(deps.ctx, .{ .provider_resolved = owned }) catch |err| {
-                            debug_trace.logf("agent", "provider_resolved event dropped err={s}", .{@errorName(err)});
+                            debug_trace.logf("agent", "provider_resolved event dropped err={t}", .{err});
                         };
                     } else |_| {
                         debug_trace.logf("agent", "provider_resolved event dropped err=OutOfMemory", .{});
@@ -18059,7 +18059,7 @@ fn processQueuedPromptLoop(
                 );
             }
             runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.reconcileTokenRequest(response_completion.usage, response_completion.delivery_ambiguous)) catch |progress_err| {
-                debug_trace.logf("agent", "token progress publication failed source=gateway_usage err={s}", .{@errorName(progress_err)});
+                debug_trace.logf("agent", "token progress publication failed source=gateway_usage err={t}", .{progress_err});
             };
             const gateway_wait_finished_ms = io_mod.milliTimestamp();
             summary_accumulator.addThinkingWait(gateway_wait_started_ms, stream_ctx.first_model_output_at_ms orelse gateway_wait_finished_ms);
@@ -18897,7 +18897,7 @@ fn processQueuedPromptLoop(
                 else |err|
                     err;
                 if (record_err) |err| {
-                    debug_trace.eventf("images", "accepted_images_not_recorded", step_ctx, "err={s}", .{@errorName(err)});
+                    debug_trace.eventf("images", "accepted_images_not_recorded", step_ctx, "err={t}", .{err});
                 }
                 if (request_cost_for_attempt) |taken| {
                     const refused_here: ?usize = if (unknown_window_refusal) |refusal|
@@ -19024,7 +19024,7 @@ fn processQueuedPromptLoop(
                 if (httpFailureDetail(arena, failure, job, request_capabilities, false)) |failure_detail| {
                     user_hooks.stopFailure(arena, @backingInt(failureStatus(failure)), failure_detail);
                 } else |err| {
-                    debug_trace.logf("hooks", "dropped StopFailure hooks: the error text failed ({s})", .{@errorName(err)});
+                    debug_trace.logf("hooks", "dropped StopFailure hooks: the error text failed ({t})", .{err});
                 }
             }
             if (stop_state.retained_candidate != null) {
@@ -20379,7 +20379,7 @@ fn processQueuedPromptLoop(
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
             var tool_call_arena_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-            defer mem_utils.deinit_arena(tool_call_arena_state);
+            defer mem_utils.deinit_arena_ref(&tool_call_arena_state);
             const tool_call_arena = tool_call_arena_state.allocator();
             // What the model called, which an interrupted turn saves; the
             // call that runs is what a toolbox run carries, when it is one.
@@ -22495,8 +22495,8 @@ fn processQueuedPromptLoop(
             }
 
             if (execution_error) |err| {
-                debug_trace.eventf("tool", "after_tool_execution", step_ctx, "call_id={s} name={s} result_kind={s} err={s} model_output_bytes={d}", .{ tool_call.id, tool_call.name, runtime_telemetry.toolExecutionResultKind(execution), @errorName(err), safe_tool_output.len });
-                debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind={s} err={s} model_output_bytes={d}", .{ tool_call.id, tool_call.name, runtime_telemetry.toolExecutionResultKind(execution), @errorName(err), safe_tool_output.len });
+                debug_trace.eventf("tool", "after_tool_execution", step_ctx, "call_id={s} name={s} result_kind={s} err={t} model_output_bytes={d}", .{ tool_call.id, tool_call.name, runtime_telemetry.toolExecutionResultKind(execution), err, safe_tool_output.len });
+                debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind={s} err={t} model_output_bytes={d}", .{ tool_call.id, tool_call.name, runtime_telemetry.toolExecutionResultKind(execution), err, safe_tool_output.len });
             } else {
                 debug_trace.eventf("tool", "after_tool_execution", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ tool_call.id, tool_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
                 debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ tool_call.id, tool_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
@@ -22600,7 +22600,7 @@ fn processQueuedPromptLoop(
         );
         if (step_batch.stop_reason) |hook_reason| {
             const hook_notice = try runtime_user_hooks.stopNoticeText(arena, hook_reason);
-            deps.pushHookNotice(.warning, hook_notice) catch |err| debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+            deps.pushHookNotice(.warning, hook_notice) catch |err| debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
             const assistant_text: runtime_finalization.TerminalText = .{ .history = "", .presentation = if (stop_state.retained_candidate != null)
                 try hooks.prompt.joinVisibleSegments(
                     arena,
@@ -22890,7 +22890,7 @@ const PendingReplyNotices = struct {
     /// used up for now.
     token_pass_used_up: bool = false,
 
-    fn traceDropped(self: PendingReplyNotices) void {
+    noinline fn traceDropped(self: *const PendingReplyNotices) void {
         if (self.ultrafast_unconfirmed) debug_trace.logf("agent", "dropped the unconfirmed Ultrafast notice: its reply never showed", .{});
         if (self.token_pass_used_up) debug_trace.logf("agent", "dropped the Token Pass used up notice: its reply never showed", .{});
     }

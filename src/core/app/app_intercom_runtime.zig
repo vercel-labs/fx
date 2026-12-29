@@ -207,7 +207,7 @@ pub fn Runtime(comptime App: type) type {
             }
             state.folder = .failed;
             const dir = openFolder(app.alloc) catch |err| {
-                debug_trace.logf("intercom", "event=folder_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("intercom", "event=folder_failed err={t}", .{err});
                 return null;
             };
             state.host_len = intercom.hostName(&state.host_buf).len;
@@ -234,7 +234,7 @@ fn openFolder(alloc: Allocator) !std.Io.Dir {
 
 fn fail(state: *State, now: i64, id: []const u8, err: anyerror) void {
     state.retry_at_ms = now + retry_after_ms;
-    debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ id, @errorName(err) });
+    debug_trace.logf("intercom", "event=offer_failed session={s} err={t}", .{ id, err });
 }
 
 fn changed(offered: *const Offered, chat: Chat) bool {

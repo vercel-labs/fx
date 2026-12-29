@@ -493,7 +493,7 @@ fn prepareResizeObservation(
         try probe.begin(protocol, deadline_ms);
         terminal.requestResizeCursorPosition(protocol) catch |err| {
             probe.cancel();
-            debug_trace.logf("resize", "cursor_measure_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("resize", "cursor_measure_failed err={t}", .{err});
             shell.pending_resize_observation = .{
                 .layout = next_layout,
                 .apply_after_ms = shell.render_requests.resize_apply_after_ms,
@@ -694,8 +694,8 @@ fn handleInvalidResize(shell: *TranscriptRuntime, err: anyerror) !void {
     shell.footer_viewport.invalidateAfterExternalClear();
     debug_trace.logf(
         "resize",
-        "invalid_dimensions err={s} prior_layout={d}x{d} owned_top={d} pending_invalidations={d}",
-        .{ @errorName(err), shell.layout.cols, shell.layout.rows, shell.owned_top_row, shell.render_requests.pendingInvalidations().len },
+        "invalid_dimensions err={t} prior_layout={d}x{d} owned_top={d} pending_invalidations={d}",
+        .{ err, shell.layout.cols, shell.layout.rows, shell.owned_top_row, shell.render_requests.pendingInvalidations().len },
     );
 }
 

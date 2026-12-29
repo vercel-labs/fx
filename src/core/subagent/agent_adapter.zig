@@ -557,7 +557,7 @@ pub fn run(
             else => error.ProviderFailed,
         };
         turn.setFailureDiagnostic("agent_turn_failed", @errorName(err));
-        debug_trace.eventf("subagent", "child_execution_failed", trace_context, "child_id={s} err={s}", .{ turn.child_id orelse "unknown", @errorName(err) });
+        debug_trace.eventf("subagent", "child_execution_failed", trace_context, "child_id={s} err={t}", .{ turn.child_id orelse "unknown", err });
         return mapped;
     };
     return finalRunOutcome(context.turn_outcome);

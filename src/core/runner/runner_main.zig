@@ -628,7 +628,7 @@ fn runIsolated(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.
         var never_cancelled = std.atomic.Value(bool).init(false);
         var cleanup = context;
         cleanup.cancel = &never_cancelled;
-        vercel.deleteSandboxNamed(&cleanup, cleanup.name) catch |err| debug_trace.logf("remote run", "event=cleanup_failed what=isolated_sandbox reason={s}", .{@errorName(err)});
+        vercel.deleteSandboxNamed(&cleanup, cleanup.name) catch |err| debug_trace.logf("remote run", "event=cleanup_failed what=isolated_sandbox reason={t}", .{err});
     }
     var session: vercel.SandboxSession = .{ .state = created, .generation = .reset, .size_note = .none };
     vercel.prepareIsolatedRoot(&context, &session) catch |err| return sandboxFailedUnlessStopped(arena, stderr, &context, err);
@@ -652,7 +652,7 @@ fn runIsolated(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.
         .grace_ms = command.grace_ms,
     };
     const outcome = vercel.runExec(&context, &pushed.session, request, .{ .stdout = stdout, .stderr = stderr }, .{});
-    stdout.flush() catch |err| debug_trace.logf("remote run", "event=output_flush_failed reason={s}", .{@errorName(err)});
+    stdout.flush() catch |err| debug_trace.logf("remote run", "event=output_flush_failed reason={t}", .{err});
     if (std.meta.activeTag(outcome) == .exited) bringBackIsolated(arena, &context, &state_dir, pushed.session.state.session_id, run_id, command, stderr);
     return exitFor(arena, stderr, outcome);
 }
@@ -788,7 +788,7 @@ fn runRemote(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.Io
     const started_ms = io_mod.milliTimestamp();
     const run_id = try newRunId(arena);
     const baseline: []const vercel.BringBackFile = vercel.bringBackBaseline(&context, command.bring_back) catch |err| blk: {
-        debug_trace.logf("remote run", "event=bring_back_baseline_dropped reason={s}", .{@errorName(err)});
+        debug_trace.logf("remote run", "event=bring_back_baseline_dropped reason={t}", .{err});
         break :blk @as([]const vercel.BringBackFile, &.{});
     };
     const push_outcome = vercel.pushRoot(&context, .{ .run_id = run_id, .include = command.include, .bring_back = command.bring_back });
@@ -817,7 +817,7 @@ fn runRemote(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.Io
         .grace_ms = command.grace_ms,
     };
     const outcome = vercel.runExec(&context, &pushed.session, request, .{ .stdout = stdout, .stderr = stderr }, .{});
-    stdout.flush() catch |err| debug_trace.logf("remote run", "event=output_flush_failed reason={s}", .{@errorName(err)});
+    stdout.flush() catch |err| debug_trace.logf("remote run", "event=output_flush_failed reason={t}", .{err});
     const brought_failed = std.meta.activeTag(outcome) == .exited and bringBack(arena, &context, pushed.session.state.session_id, run_id, baseline, command, stderr);
     vercel.notePending(&context, run_id, started_ms, baseline, outcome, brought_failed) catch |err| notePendingFailure(arena, stderr, &context, err);
     return exitFor(arena, stderr, outcome);

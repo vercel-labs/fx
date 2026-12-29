@@ -272,8 +272,8 @@ fn mapTransportError(
     };
     debug_trace.logf(
         "permission",
-        "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",
-        .{ @tagName(failure.kind), @errorName(err) },
+        "event=auto_review_transport result=failed kind={s} reason=transport_error error={t}",
+        .{ @tagName(failure.kind), err },
     );
     return .{ .failed = failure };
 }

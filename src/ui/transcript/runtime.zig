@@ -1622,8 +1622,8 @@ fn traceLifecycleFailure(
 ) void {
     debug_trace.logf(
         "ui_activity",
-        "lifecycle transaction failed kind={s} turn_id={d} err={s}",
-        .{ event_kind, turn_id, @errorName(err) },
+        "lifecycle transaction failed kind={s} turn_id={d} err={t}",
+        .{ event_kind, turn_id, err },
     );
 }
 
@@ -7834,8 +7834,8 @@ pub const TranscriptRuntime = struct {
             assistant_presentation.freeEventSlice(alloc, events);
             debug_trace.logf(
                 "transcript",
-                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=append_failed err={s} tail_id={d}",
-                .{ events_len, @errorName(err), id },
+                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=append_failed err={t} tail_id={d}",
+                .{ events_len, err, id },
             );
             return id;
         };
@@ -7909,8 +7909,8 @@ pub const TranscriptRuntime = struct {
         const entries = transcript_store.tailEntriesFromEvents(alloc, events) catch |err| {
             debug_trace.logf(
                 "transcript",
-                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=apply_failed err={s}",
-                .{ events.len, @errorName(err) },
+                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=apply_failed err={t}",
+                .{ events.len, err },
             );
             transcript_store.clearAssistantTail(self, alloc);
             return;
@@ -9419,7 +9419,7 @@ pub const TranscriptRuntime = struct {
                         if (@import("builtin").is_test and @as(anyerror, err) == error.TestOtherBlockOutOfSync) {
                             std.debug.panic("trim of command block {d} found another block out of sync", .{block_index});
                         }
-                        debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
+                        debug_trace.logf("command_output", "trim skipped err={t}", .{err});
                     };
                 }
             }
@@ -9681,8 +9681,8 @@ pub const TranscriptRuntime = struct {
                 defer alloc.free(row.display);
                 self.setToolCommandMetadata(alloc, started.id, row.display, row.action_label) catch |err| debug_trace.logf(
                     "ui_activity",
-                    "command metadata unavailable turn_id={d} err={s}",
-                    .{ started.id.turn_id, @errorName(err) },
+                    "command metadata unavailable turn_id={d} err={t}",
+                    .{ started.id.turn_id, err },
                 );
             },
         }
@@ -11411,7 +11411,7 @@ pub const TranscriptRuntime = struct {
             return;
         }
         self.trimTranscriptArchiveToNewestPage() catch |err| {
-            debug_trace.logf("full_transcript_cache", "archive_dropped back=1 reason=trim_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("full_transcript_cache", "archive_dropped back=1 reason=trim_failed err={t}", .{err});
             self.discardTranscriptArchive();
             // Reading it again would trim it the same way: until the cycle
             // changes, Ctrl+O reads it when it opens, as it did before.
@@ -11723,7 +11723,7 @@ pub const TranscriptRuntime = struct {
                 .top = target_row,
                 .bottom = self.layout.rows,
             }) catch |err| {
-                debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={s}", .{ target_row, self.layout.rows, @errorName(err) });
+                debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={t}", .{ target_row, self.layout.rows, err });
             };
             return true;
         }
@@ -11772,7 +11772,7 @@ pub const TranscriptRuntime = struct {
             .top = exact_top,
             .bottom = self.layout.rows,
         }) catch |err| {
-            debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={s}", .{ exact_top, self.layout.rows, @errorName(err) });
+            debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={t}", .{ exact_top, self.layout.rows, err });
         };
         self.render_requests.request(.transcript);
         self.render_requests.request(.footer);
@@ -11803,7 +11803,7 @@ pub const TranscriptRuntime = struct {
             .top = top,
             .bottom = self.layout.rows,
         }) catch |err| {
-            debug_trace.logf("frame_plan", "launch_theme_invalidation_drop top={d} bottom={d} err={s}", .{ top, self.layout.rows, @errorName(err) });
+            debug_trace.logf("frame_plan", "launch_theme_invalidation_drop top={d} bottom={d} err={t}", .{ top, self.layout.rows, err });
         };
         self.render_requests.request(.transcript);
         self.render_requests.request(.footer);
@@ -15715,9 +15715,9 @@ pub const TranscriptRuntime = struct {
             };
             debug_trace.logf(
                 "scroll",
-                "transcript_target_resolution_failed err={s} source_compatible={s} geometry_rebase={s} recovery_rebase={s} normal_buffer_recovery_pending={s} target_visual_offset={d}",
+                "transcript_target_resolution_failed err={t} source_compatible={s} geometry_rebase={s} recovery_rebase={s} normal_buffer_recovery_pending={s} target_visual_offset={d}",
                 .{
-                    @errorName(err),
+                    err,
                     if (scroll_facts.source_compatible) "true" else "false",
                     if (scroll_facts.geometry_rebase) "true" else "false",
                     if (scroll_facts.recovery_rebase) "true" else "false",
@@ -17317,7 +17317,7 @@ pub const TranscriptRuntime = struct {
         // Without it fx cannot tell which rows the terminal holds, and a
         // restart replays the rows the frame's view shows (`firstRowTerminalLacks`).
         const held = render_engine.terminal_diff.heldScreen(alloc, before, cols, rows, wire, taken) catch |err| {
-            debug_trace.logf("terminal", "held screen not kept err={s}", .{@errorName(err)});
+            debug_trace.logf("terminal", "held screen not kept err={t}", .{err});
             return;
         };
         self.terminal_owed.holdScreen(held);
@@ -17618,8 +17618,8 @@ pub const TranscriptRuntime = struct {
         source.ensureLineIndex(alloc) catch |err| {
             debug_trace.logf(
                 "render",
-                "committed transcript source dropped before reuse err={s}",
-                .{@errorName(err)},
+                "committed transcript source dropped before reuse err={t}",
+                .{err},
             );
             source.deinit(alloc);
             return;
@@ -17699,12 +17699,12 @@ pub const TranscriptRuntime = struct {
                 if (failure != error.InputPending) {
                     debug_trace.logf(
                         "full_transcript_cache",
-                        "window_build_failed revision={d} cols={d} offset={d} err={s}",
+                        "window_build_failed revision={d} cols={d} offset={d} err={t}",
                         .{
                             window_task.request.page_request.content_revision,
                             window_task.request.page_request.cols,
                             window_task.request.target_offset,
-                            @errorName(failure),
+                            failure,
                         },
                     );
                 }
@@ -17741,8 +17741,8 @@ pub const TranscriptRuntime = struct {
             if (failure != error.InputPending) {
                 debug_trace.logf(
                     "full_transcript_cache",
-                    "page_build_failed revision={d} cols={d} err={s}",
-                    .{ request.content_revision, request.cols, @errorName(failure) },
+                    "page_build_failed revision={d} cols={d} err={t}",
+                    .{ request.content_revision, request.cols, failure },
                 );
             }
         } else if (!task.cancel_requested.load(.acquire) and
@@ -18057,8 +18057,8 @@ pub const TranscriptRuntime = struct {
                 self.full_transcript_failure_pending = true;
                 debug_trace.logf(
                     "full_transcript_cache",
-                    "page_snapshot_rejected revision={d} cols={d} err={s}",
-                    .{ request.content_revision, request.cols, @errorName(err) },
+                    "page_snapshot_rejected revision={d} cols={d} err={t}",
+                    .{ request.content_revision, request.cols, err },
                 );
                 return;
             },

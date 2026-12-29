@@ -371,7 +371,7 @@ pub fn Runtime(comptime App: type) type {
                 // The read learns that a secret entry opened only after it began.
                 app.clipboard_read.noteKeyEntriesOpened(provider_picker_runtime.Runtime(App).keyEntriesOpened(app));
                 const started = app.clipboard_read.startText(app.alloc, agent, target, app.clipboard(), secretGuard(app)) catch |err| {
-                    debug_trace.logf("input", "ctrl+v clipboard read could not start err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "ctrl+v clipboard read could not start err={t}", .{err});
                     _ = try landClipboardText(app, agent, max_input_len, miss, .{ .failed = err }, null);
                     return;
                 };
@@ -446,7 +446,7 @@ pub fn Runtime(comptime App: type) type {
             switch (result) {
                 .failed => |err| {
                     if (read) |id| _ = app.input_runtime.edit_state.takePasteAnchor(id);
-                    debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "ctrl+v clipboard read failed err={t}", .{err});
                     try status_note.showOn(app, .{
                         .topic = "images",
                         .tone = .@"error",
@@ -1966,7 +1966,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn showComposerCopyNotStarted(app: *App, kind: composer_clipboard.Kind, err: anyerror) !void {
-            debug_trace.logf("input", "composer selection {t} not started err={s}", .{ kind, @errorName(err) });
+            debug_trace.logf("input", "composer selection {t} not started err={t}", .{ kind, err });
             try status_note.showOn(app, .{
                 .topic = "clipboard",
                 .tone = if (err == error.JobBusy) .neutral else .@"error",
@@ -2146,7 +2146,7 @@ pub fn Runtime(comptime App: type) type {
         fn continueWithClipboardText(app: *App, requester: *const anyopaque, finished: *clipboard_read.Finished) !void {
             if (comptime @hasDecl(App, "clipboard")) {
                 const started = app.clipboard_read.continueWithText(app.alloc, requester, app.clipboard(), secretGuard(app)) catch |err| {
-                    debug_trace.logf("input", "ctrl+v clipboard text read could not start err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "ctrl+v clipboard text read could not start err={t}", .{err});
                     _ = app.input_runtime.edit_state.takePasteAnchor(finished.read);
                     try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = clipboardReadFailureBody(err) });
                     return;
@@ -3811,8 +3811,8 @@ pub fn Runtime(comptime App: type) type {
             _ = app.resumeSelectedSession(agent) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "picker resume failed err={s} picker_active={s}",
-                    .{ @errorName(err), if (picker.active) "true" else "false" },
+                    "picker resume failed err={t} picker_active={s}",
+                    .{ err, if (picker.active) "true" else "false" },
                 );
                 if (picker.active) {
                     picker.selection_failure = classifyResumeFailure(err);
@@ -4032,7 +4032,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasDecl(App, "submitForkMenu")) return false;
             if (!forkMenuActive(agent)) return false;
             const forked = app.submitForkMenu(agent, bring) catch |err| {
-                debug_trace.logf("session", "fork failed err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "fork failed err={t}", .{err});
                 try app.writeDomainNotice(.{
                     .topic = "session",
                     .tone = .@"error",
@@ -4163,7 +4163,7 @@ pub fn Runtime(comptime App: type) type {
             switch (byte) {
                 'f', 'F' => {
                     app_session_runtime.Runtime(App).forkSelectedSession(app, agent) catch |err| {
-                        debug_trace.logf("session", "event=picker_fork_failed stage=start err={s}", .{@errorName(err)});
+                        debug_trace.logf("session", "event=picker_fork_failed stage=start err={t}", .{err});
                         agent.session_persistence.session_picker.selection_failure = classifyResumeFailure(err);
                     };
                     app.shell.render_requests.request(.footer);
@@ -5175,7 +5175,7 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             };
             app.applyAuthPickerChoice(agent, choice) catch |err| {
-                debug_trace.logf("auth", "picker choice failed choice={s} err={s}", .{ @tagName(choice), @errorName(err) });
+                debug_trace.logf("auth", "picker choice failed choice={s} err={t}", .{ @tagName(choice), err });
                 app.auth.closePicker(app.alloc);
                 try app.writeDomainNotice(.{
                     .topic = "auth",
@@ -5561,8 +5561,8 @@ pub fn Runtime(comptime App: type) type {
             app_session_runtime.Runtime(App).searchSessionPicker(app, agent) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "session picker search dropped the listed sessions err={s}",
-                    .{@errorName(err)},
+                    "session picker search dropped the listed sessions err={t}",
+                    .{err},
                 );
             };
         }

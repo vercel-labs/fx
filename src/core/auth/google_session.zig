@@ -472,7 +472,7 @@ pub fn load(alloc: Allocator) !?Record {
 fn loadProfileFile(alloc: Allocator) !?Record {
     const home = io_mod.homeDir() orelse return null;
     var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-        debug_trace.logf("auth", "Google session load failed step=open_home err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "Google session load failed step=open_home err={t}", .{err});
         if (err == error.FileNotFound) return null;
         return session_presence.storageError(auth_file_name, err);
     };
@@ -483,7 +483,7 @@ fn loadProfileFile(alloc: Allocator) !?Record {
         .follow_symlinks = false,
     }) catch |err| {
         if (err != error.FileNotFound) {
-            debug_trace.logf("auth", "Google session load failed step=open_profile err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "Google session load failed step=open_profile err={t}", .{err});
         }
         if (err == error.FileNotFound) return null;
         return session_presence.storageError(auth_file_name, err);

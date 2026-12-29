@@ -44,11 +44,11 @@ pub const Watch = struct {
         if (comptime builtin.single_threaded) return;
         if (reader.fd == null) return;
         self.stop_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |err| {
-            debug_trace.logf("acp", "input watch not started err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "input watch not started err={t}", .{err});
             return;
         };
         self.task = std.Io.concurrent(io_mod.getIo(), run, .{self}) catch |err| {
-            debug_trace.logf("acp", "input watch not started err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "input watch not started err={t}", .{err});
             self.closeStopPipe();
             return;
         };
@@ -85,7 +85,7 @@ pub const Watch = struct {
                 .{ .fd = self.stop_pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
             };
             _ = std.posix.poll(&fds, -1) catch |err| {
-                debug_trace.logf("acp", "input watch stopped err={s}", .{@errorName(err)});
+                debug_trace.logf("acp", "input watch stopped err={t}", .{err});
                 return;
             };
             // macOS does not poll some devices. A read there could block
@@ -134,7 +134,7 @@ pub const Watch = struct {
             if (self.checkLines(reader, checked)) return;
             var input = [_]std.posix.pollfd{.{ .fd = reader.fd.?, .events = std.posix.POLL.IN, .revents = 0 }};
             const ready = std.posix.poll(&input, 0) catch |err| {
-                debug_trace.logf("acp", "input watch stopped err={s}", .{@errorName(err)});
+                debug_trace.logf("acp", "input watch stopped err={t}", .{err});
                 return;
             };
             if (ready == 0 or input[0].revents & std.posix.POLL.NVAL != 0) return;
