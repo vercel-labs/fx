@@ -9,6 +9,7 @@ const mcp_access = @import("../mcp/access_policy.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const elicitation = @import("../mcp/elicitation.zig");
 const workspace_config = @import("../mcp/workspace_config.zig");
+const project_config = @import("../mcp/project_config.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_reload_job = @import("app_mcp_reload_job.zig");
 const mcp_sign_in_job = @import("app_mcp_sign_in_job.zig");
@@ -156,18 +157,11 @@ pub const State = struct {
     process_exiting: std.atomic.Value(bool) = .init(false),
     /// Whether the startup notice for held project MCP servers has been checked.
     trust_line_checked: bool = false,
+    changed_seen_digest: u64 = 0,
 
     /// Loads the host at startup with `load`, which reloads use too. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
-    pub fn loadHost(
-        self: *State,
-        load: mcp_host.LoadFn,
-        alloc: Allocator,
-        home: ?[]const u8,
-        workspace_root: []const u8,
-        registry: tool_dispatch.Registry,
-        questions: elicitation.Capabilities,
-    ) !void {
+    pub fn loadHost(self: *State, load: mcp_host.LoadFn, alloc: Allocator, home: ?[]const u8, workspace_root: []const u8, registry: tool_dispatch.Registry, questions: elicitation.Capabilities) !void {
         self.host_load = load;
         self.host_questions = questions;
         if (self.host_sink == null) {
@@ -183,7 +177,9 @@ pub const State = struct {
         defer if (read) |stamp| {
             self.host_config_stamp = stamp;
         };
-        self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read }));
+        const next = try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read });
+        self.replaceHost(next);
+        self.pushChangedServers(next);
     }
 
     const RefreshCheck = enum {
@@ -355,6 +351,7 @@ pub const State = struct {
                 // A host reloaded in place checks its new config itself (`Runtime.checkCommands`); a new one starts
                 // unchecked.
                 if (servers == .start_servers and next != current and self.commands_checked) self.checkHostCommands();
+                if (servers == .start_servers) self.pushChangedServers(next);
                 // Before the first use it starts them (`noteFirstUse`).
                 if (servers == .start_servers and self.used) self.startUnlistedServers();
             },
@@ -364,6 +361,29 @@ pub const State = struct {
             },
             .cancelled => {},
         }
+    }
+
+    noinline fn pushChangedServers(self: *State, host: ?*mcp_host.Host) void {
+        const servers = if (host) |h| h.runtime.servers() else &.{};
+        var hasher: std.hash.Wyhash = .init(0);
+        var any = false;
+        for (servers) |*s| if (s.approval_changed) {
+            any = true;
+            wy(&hasher, s.name);
+            wy(&hasher, &.{0});
+            if (s.fingerprint) |*fp| wy(&hasher, fp);
+        };
+        const digest = if (any) (hasher.final() | 1) else 0;
+        if (digest == self.changed_seen_digest) return;
+        const sink = self.host_sink orelse return;
+        self.changed_seen_digest = digest;
+        for (servers) |*s| if (s.approval_changed) {
+            const line = mcp_verbs.formatChangedServer(std.heap.c_allocator, s.name) catch continue;
+            sink.push(line, true);
+        };
+    }
+    noinline fn wy(h: *std.hash.Wyhash, s: []const u8) void {
+        h.update(s);
     }
 
     fn pushReloadFailure(self: *State, err: anyerror) void {
@@ -1027,7 +1047,7 @@ pub const State = struct {
             },
             .menu => |item| {
                 const server = try a.dupe(u8, item.server);
-                job.input = .{ .menu = .{ .choice = item.choice, .server = server, .source = item.source } };
+                job.input = .{ .menu = .{ .choice = item.choice, .server = server, .source = item.source, .confirm_fingerprint = item.confirm_fingerprint } };
             },
         }
         job.home = try a.dupe(u8, home);
@@ -1602,26 +1622,19 @@ pub const startup_trust_notice = "This repo contains .mcp.json – it's ignored 
 
 const TrustRefusal = enum { special_folder, no_servers };
 
-/// Whether the .mcp.json on disk now has servers for `/trust` to trust, read from that file as it is now. The host
-/// loads the change in the background, as for /mcp; nothing waits for that reload.
-pub fn hasProjectServers(app: anytype) bool {
+pub const ServerHash = project_config.ServerHash;
+pub const freeHashes = project_config.freeHashes;
+/// Snapshots the project servers' hashes in `.mcp.json` as it is now; returns null when absent, invalid, or empty.
+pub fn snapshotProjectHashes(app: anytype) ?[]ServerHash {
     _ = app.refreshMcpHostFromFiles(app.screenAgent());
-    return projectFileHasServers(app.alloc, app.workspace_root);
-}
-
-fn projectFileHasServers(alloc: Allocator, workspace_root: []const u8) bool {
-    var workspace = workspace_config.load(alloc, workspace_root, .workspace, .{}) catch |err| {
+    const snap = workspace_config.snapshotHashes(app.alloc, app.workspace_root) catch |err| {
         debug_trace.logf("mcp", "project MCP config not read for /trust err={s}", .{@errorName(err)});
-        return false;
+        return null;
     };
-    defer workspace.deinit(alloc);
-    return workspace.configs.items.len > 0;
+    return if (snap == .valid and snap.valid.len > 0) snap.valid else null;
 }
-
 pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
-    for (servers) |s| {
-        if (s.source == .workspace and s.held == .waiting_for_approval) return true;
-    }
+    for (servers) |*s| if (s.source == .workspace and s.held == .waiting_for_approval and !s.approval_changed) return true;
     return false;
 }
 
@@ -1631,16 +1644,17 @@ pub fn trustFolder(app: anytype) !void {
         try writeTrustRefusal(app, .special_folder);
         return;
     }
-    if (!hasProjectServers(app)) {
+    const hashes = snapshotProjectHashes(app) orelse {
         try writeTrustRefusal(app, .no_servers);
         return;
-    }
-    try trustProjectServers(app);
+    };
+    defer freeHashes(app.alloc, hashes);
+    try trustProjectServers(app, hashes);
 }
 
-/// Trusts every server in the folder's .mcp.json, and says so.
-pub fn trustProjectServers(app: anytype) !void {
-    try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .approve_all));
+/// Trusts every server in the folder's .mcp.json using the snapshotted hashes, and says so.
+pub fn trustProjectServers(app: anytype, hashes: []const ServerHash) !void {
+    try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .{ .approve_all = hashes }));
 }
 
 pub fn writeTrustRefusal(app: anytype, refusal: TrustRefusal) !void {
@@ -1660,10 +1674,7 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
     switch (attempt) {
         .failure => |f| {
             debug_trace.logf("mcp", "MCP trust folder failed reason={s}", .{@errorName(f.err)});
-            const message = try app.alloc.print(
-                "Couldn't trust this folder: {s}. Check that {s} is writable, then run /trust again.",
-                .{ mcp_verbs.describe(f.err), profile_paths.displayText("~/.fx/settings.json") },
-            );
+            const message = try app.alloc.print("Couldn't trust this folder: {s}. Check that {s} is writable, then run /trust again.", .{ mcp_verbs.describe(f.err), profile_paths.displayText("~/.fx/settings.json") });
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "mcp", .tone = .warning, .body = message }, true);
             return;
@@ -1673,14 +1684,8 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
     // The person just trusted these servers to run: a use of MCP, as a first prompt is, so the reload starts them.
     app.mcp.noteFirstUse();
     app.mcp.host_reload_requested.store(true, .release);
-    if (comptime @hasDecl(@TypeOf(app.*), "applyMcpHostReload")) {
-        app.applyMcpHostReload(app.screenAgent());
-    }
-    try app.writeDomainNotice(.{
-        .topic = "mcp",
-        .tone = .neutral,
-        .body = "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
-    }, true);
+    if (comptime @hasDecl(@TypeOf(app.*), "applyMcpHostReload")) app.applyMcpHostReload(app.screenAgent());
+    try app.writeDomainNotice(.{ .topic = "mcp", .tone = .neutral, .body = "Trusted this folder. fx starts the servers in its .mcp.json now; servers added or changed later still need approval." }, true);
 }
 
 const fake_server = @import("../mcp_host/fake_server.zig");

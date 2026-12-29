@@ -297,6 +297,7 @@ pub const State = struct {
     /// view in these lines, as the panel draws them.
     window: usize = server_window,
     confirm: ?Choice = null,
+    confirm_fingerprint: ?[64]u8 = null,
     /// On a question asked on its row: "no" is chosen instead of "yes".
     answer_no: bool = false,
     /// The list's filter, kept while a server's screen filters its tools.
@@ -342,6 +343,7 @@ pub const Run = struct {
     choice: Choice,
     server: []const u8,
     source: @FieldType(runtime.Status, "source"),
+    confirm_fingerprint: ?[64]u8 = null,
 };
 
 pub const Effect = union(enum) {
@@ -438,6 +440,7 @@ pub fn settle(s: *State, view: View) Effect {
     if (view.open == null) {
         s.screen = .list;
         s.confirm = null;
+        s.confirm_fingerprint = null;
         s.selection = .{};
         s.top = 0;
         return .back;
@@ -491,6 +494,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                     if (!chosen.asks()) return .{ .run = .{ .choice = chosen, .server = r.status.name, .source = r.status.source } };
                     s.screen = .confirm;
                     s.confirm = chosen;
+                    s.confirm_fingerprint = if (chosen == .approve) r.status.fingerprint else null;
                     s.answer_no = false;
                     return .none;
                 },
@@ -519,20 +523,24 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                 .enter => if (c.asksOnRow() and s.answer_no) {
                     s.screen = .server;
                     s.confirm = null;
+                    s.confirm_fingerprint = null;
                     s.answer_no = false;
                 } else {
+                    const fp = s.confirm_fingerprint;
                     // A removed server has no screen to come back to.
                     s.screen = if (c == .remove) .list else .server;
                     s.confirm = null;
+                    s.confirm_fingerprint = null;
                     if (c == .remove) {
                         s.selection = .{};
                         s.top = 0;
                     }
-                    return .{ .run = .{ .choice = c, .server = r.status.name, .source = r.status.source } };
+                    return .{ .run = .{ .choice = c, .server = r.status.name, .source = r.status.source, .confirm_fingerprint = fp } };
                 },
                 .escape => {
                     s.screen = .server;
                     s.confirm = null;
+                    s.confirm_fingerprint = null;
                     s.answer_no = false;
                 },
                 .up, .down => {},
@@ -1286,4 +1294,27 @@ test "a server that goes away takes its screen back to the list" {
     s = .{ .active = true, .screen = .server, .selection = .{ .index = 3 } };
     _ = settle(&s, .{ .rows = &.{}, .open = r, .layout = serverLayout(r, .loading, "", 9) });
     try testing.expectEqual(Selection{}, s.selection);
+}
+
+test "approve confirm freezes fingerprint across settle and clears on cancel or vanish" {
+    const h1: [64]u8 = @splat('1');
+    const h2: [64]u8 = @splat('2');
+    var r = testRow("docs", .waiting_for_approval, .{ .source = .workspace, .transport = .stdio });
+    r.status.fingerprint = h1;
+    var s: State = .{};
+    open(&s);
+    _ = press(&s, .{ .rows = &.{r} }, .enter);
+    _ = press(&s, .{ .rows = &.{r}, .open = r, .layout = serverLayout(r, .loading, "", 9) }, .enter);
+    try testing.expectEqual(@as(?[64]u8, h1), s.confirm_fingerprint);
+    r.status.fingerprint = h2;
+    _ = settle(&s, .{ .rows = &.{r}, .open = r, .layout = serverLayout(r, .loading, "", 9) });
+    try testing.expectEqual(@as(?[64]u8, h1), s.confirm_fingerprint);
+    try testing.expectEqual(Effect{ .run = .{ .choice = .approve, .server = "docs", .source = .workspace, .confirm_fingerprint = h1 } }, press(&s, .{ .rows = &.{r}, .open = r, .layout = serverLayout(r, .loading, "", 9) }, .enter));
+    try testing.expect(s.confirm_fingerprint == null);
+    _ = press(&s, .{ .rows = &.{r}, .open = r, .layout = serverLayout(r, .loading, "", 9) }, .enter);
+    _ = press(&s, .{ .rows = &.{r}, .open = r, .layout = serverLayout(r, .loading, "", 9) }, .escape);
+    try testing.expect(s.confirm_fingerprint == null);
+    _ = press(&s, .{ .rows = &.{r}, .open = r, .layout = serverLayout(r, .loading, "", 9) }, .enter);
+    try testing.expectEqual(Effect.back, settle(&s, .{ .rows = &.{} }));
+    try testing.expect(s.confirm_fingerprint == null);
 }

@@ -68,6 +68,8 @@ pub const Server = struct {
     /// Which file keeps the names of its tools from the last list fx got
     /// (`saved_tool_names.zig`): null for a server held back.
     list_key: ?saved_tool_names.Key = null,
+    approval_changed: bool = false,
+    fingerprint: ?[64]u8 = null,
 
     /// What an HTTP server's login is saved under.
     pub fn credentialKey(s: Server) credentials.Key {
@@ -168,6 +170,8 @@ pub fn resolve(
             .callback_port = if (c.auth) |a| a.callback_port else null,
             .always_loaded = c.always_loaded,
             .workspace = if (c.source == .workspace) try arena.dupe(u8, workspace_root) else null,
+            .approval_changed = c.approval_changed,
+            .fingerprint = c.fingerprint,
         };
         s.held = heldFor(c);
         is_shared.* = isShared(c, s.held);

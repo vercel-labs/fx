@@ -79,6 +79,7 @@ pub const McpAuthConfig = struct {
     client_secret_env: ?[]u8 = null,
     client_metadata_url: ?[]u8 = null,
     scopes: [][]u8 = &.{},
+    scopes_configured: bool = false,
     callback_port: ?u16 = null,
 
     pub fn deinit(self: *McpAuthConfig, alloc: Allocator) void {
@@ -183,6 +184,8 @@ pub const McpServerConfig = struct {
     /// copy per session, as before (`tests/tla/mcp_host/SharedServers.tla`).
     shared: bool = true,
     workspace_admission: ?WorkspaceAdmission = null,
+    approval_changed: bool = false,
+    fingerprint: ?[64]u8 = null,
     startup_timeout_ms: u32 = default_startup_timeout_ms,
     operation_timeout_ms: u32 = default_operation_timeout_ms,
     restart_limit: u8 = default_restart_limit,

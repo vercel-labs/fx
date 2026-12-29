@@ -1747,6 +1747,12 @@
       "iterations": 400000
     },
     {
+      "name": "project_mcp_choices",
+      "module": "fx",
+      "test": "project_mcp_choices: parseChoices decodes or refuses fuzzed workspace JSON without crashing",
+      "iterations": 120000
+    },
+    {
       "name": "input_escape_parser",
       "module": "fx",
       "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes",

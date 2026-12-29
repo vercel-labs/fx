@@ -93,6 +93,7 @@ test {
     _ = @import("core/indexer/wildmatch.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/features/tools.zig");
+    _ = @import("core/mcp/project_config.zig");
     _ = @import("core/tool_repair/tool_repair.zig");
     _ = @import("core/tooling/toolbox.zig");
     _ = @import("core/tooling/tool_admission.zig");

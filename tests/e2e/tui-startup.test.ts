@@ -2252,7 +2252,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
     );
   }
 
-  function startTrustSession(repo: string, home: string, stderrPath: string): Promise<TmuxSession> {
+  function startTrustSession(repo: string, home: string, stderrPath: string, extraEnv?: Record<string, string | undefined>): Promise<TmuxSession> {
     return TmuxSession.create({
       cwd: repo,
       env: {
@@ -2262,6 +2262,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
         FX_AUTO_UPGRADE: "0",
         FX_DISABLE_KEYCHAIN: "1",
         FX_TEST_SKIP_ONBOARDING: "1",
+        FX_SOUND: "0",
+        ...extraEnv,
       },
       stderrPath,
       width: 120,
@@ -2339,6 +2341,28 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
     },
     TIMEOUT,
   );
+
+  test("an edited .mcp.json shows a changed notice after /trust and reloads on external approve", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-hash-"))), home = realpathSync(createIsolatedTestHome());
+    const repo = join(root, "repo"), err = join(root, "stderr.log"), tr = join(root, "trace.log"), pid = join(repo, "project-mcp.pid"), wire = join(repo, "project-mcp-wire.jsonl"), sf = join(home, ".fx", "settings.json");
+    mkdirSync(join(home, ".fx"), { recursive: true }); writeTrustRepo(repo, pid, wire); const key = realpathSync(repo);
+    const hash = () => (existsSync(sf) ? JSON.parse(readFileSync(sf, "utf8")).workspaces?.[key]?.enabledMcpjsonServerHashes?.project : undefined) as string | undefined;
+    try {
+      session = await startTrustSession(repo, home, err, { AI_AGENT: undefined }); await session.waitForComposer(15_000); await session.sendText("/trust");
+      await session.waitForPane((p) => p.replace(/\s+/g, " ").includes("Trusted this folder. fx starts the servers in its .mcp.json now; servers added or changed later still need approval."), 15_000);
+      await session.waitForPane(() => /^[0-9a-f]{64}$/.test(hash() ?? "") && projectServerStarted(pid, wire), 15_000); const h1 = hash();
+      await session.kill(); session = null; rmSync(pid, { force: true }); rmSync(wire, { force: true });
+      const proj = JSON.parse(readFileSync(join(repo, ".mcp.json"), "utf8")); proj.mcpServers.project.env.FX_MCP_RESULT_TEXT = "UPDATED"; writeFileSync(join(repo, ".mcp.json"), JSON.stringify(proj));
+      session = await startTrustSession(repo, home, err, { AI_AGENT: undefined, FX_TRACE_LOG: tr, FX_TRACE_SCOPES: "mcp,config" }); await session.waitForComposer(15_000);
+      await session.waitForText('The MCP server "project" has changed since you approved it.', 15_000);
+      const grid = await session.capturePaneGrid();
+      expect(grid.filter((l) => l.includes('The MCP server "project" has changed since you approved it.'))).toHaveLength(1);
+      expect(grid.join("\n")).not.toContain(TRUST_LINE); expect([existsSync(pid), existsSync(wire)]).toEqual([false, false]);
+      expect(readFileSync(tr, "utf8")).toContain("workspace MCP config skipped cause=server_changed server=project field=none variable=none");
+      expect((await runFx(["mcp", "approve", "project"], { cwd: repo, env: { HOME: home, AI_AGENT: undefined, FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } })).code).toBe(0);
+      expect(hash()).not.toBe(h1); await session.sendText("/mcp show project"); await session.waitForPane(() => projectServerStarted(pid, wire), 15_000);
+    } finally { if (session) { await session.kill(); session = null; } rmSync(root, { recursive: true, force: true }); cleanupIsolatedTestHome(home); }
+  }, TIMEOUT);
 
   test(
     "/trust in a folder without .mcp.json servers saves nothing",

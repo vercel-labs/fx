@@ -873,6 +873,26 @@ describe("modern MCP stdio compatibility", () => {
     await expectFixtureProcessesExited(readWire(root.wireLogPath));
   }, 35_000);
 
+  test("fx ask blocks an approved workspace MCP server after its config changes until re-approved", async () => {
+    const root = createRoot("workspace-hash-change", MODERN_FIXTURE), pp = join(root.workspace, ".mcp.json"), alt = join(root.root, "alt-fixture.mjs");
+    moveProfileFixtureToWorkspace(root); writeFileSync(alt, `await import(${JSON.stringify(`file://${MODERN_FIXTURE}`)});\n`);
+    gateway = startFakeGateway([fakeGatewayToolCall("c1", "toolbox", { open: TOOL_NAME }), fakeGatewayToolCall("c2", "toolbox", { run: TOOL_NAME, arguments: { text: "v1" } }), fakeGatewayFinalText("WORKSPACE_MCP_READY"), fakeGatewayFinalText("WORKSPACE_MCP_SKIPPED"), fakeGatewayToolCall("c3", "toolbox", { open: TOOL_NAME }), fakeGatewayToolCall("c4", "toolbox", { run: TOOL_NAME, arguments: { text: "v2" } }), fakeGatewayFinalText("WORKSPACE_MCP_READY_V2")], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const env = { ...fixtureEnv(root, gateway), AI_AGENT: undefined, FX_SOUND: "0", FX_TRACE_SCOPES: "mcp,config" };
+    expect((await runFx(["mcp", "approve", "fixture"], { cwd: root.workspace, env })).code).toBe(0);
+    expect((await runFx(["ask", "--json", "--auto", "--no-save", "Use MCP."], { cwd: root.workspace, env, timeoutMs: 20_000 })).stdout).toContain("WORKSPACE_MCP_READY");
+    expect(existsSync(root.wireLogPath)).toBe(true); await expectFixtureProcessesExited(readWire(root.wireLogPath));
+    rmSync(root.wireLogPath, { force: true }); writeFileSync(root.traceLogPath, "");
+    const proj = JSON.parse(readFileSync(pp, "utf8")); proj.mcpServers.fixture.args = [alt]; writeFileSync(pp, JSON.stringify(proj));
+    const blocked = await runFx(["ask", "--json", "--auto", "--no-save", "Use MCP."], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(blocked.stdout).toContain("WORKSPACE_MCP_SKIPPED");
+    expect(blocked.stderr).toContain('The MCP server "fixture" has changed since you approved it.');
+    expect(existsSync(root.wireLogPath)).toBe(false);
+    expect(readFileSync(root.traceLogPath, "utf8")).toContain("workspace MCP config skipped cause=server_changed server=fixture field=none variable=none");
+    expect((await runFx(["mcp", "approve", "fixture"], { cwd: root.workspace, env })).code).toBe(0);
+    expect((await runFx(["ask", "--json", "--auto", "--no-save", "Use MCP."], { cwd: root.workspace, env, timeoutMs: 20_000 })).stdout).toContain("WORKSPACE_MCP_READY_V2");
+    await expectFixtureProcessesExited(readWire(root.wireLogPath));
+  }, 45_000);
+
   test("fx ask reports rejected workspace MCP entries on stderr", async () => {
     const root = createRoot("workspace-invalid-entry", MODERN_FIXTURE);
     moveProfileFixtureToWorkspace(root);

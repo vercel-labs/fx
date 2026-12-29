@@ -14584,6 +14584,25 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  test("ACP backfills legacy project MCP hash and blocks server after edit", async () => {
+    const root = createIsolatedRoot("fx-acp-mcp-hash-"), sf = join(root.home, ".fx", "settings.json"), pid = join(root.external, "project-server.pid"), tr = join(root.root, "trace.log");
+    const cfg = { mcpServers: { project: { command: process.execPath, args: [MCP_STDIO_FIXTURE], env: { FX_MCP_PID_PATH: "project-server.pid", FX_MCP_RESULT_TEXT: "V1" } } } };
+    writeFileSync(sf, JSON.stringify({ workspaces: { [root.external]: { enabledMcpjsonServers: ["project"] } } })); writeFileSync(join(root.external, ".mcp.json"), JSON.stringify(cfg));
+    const gw = startFakeGateway([fakeGatewayToolCall("s1", "toolbox", { open: "mcp_project_echo" }), fakeGatewayToolCall("c1", "toolbox", { run: "mcp_project_echo", arguments: { text: "acp" } }), finalText("done1"), finalText("done2")]);
+    const open = async () => {
+      client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gw), AI_AGENT: undefined, FX_SOUND: "0", FX_TRACE_LOG: tr, FX_TRACE_SCOPES: "mcp,config" } });
+      await client.request("initialize", { protocolVersion: 1 }, 1); await client.request("session/new", { cwd: root.external, mcpServers: [] }, 2); await client.readLine();
+    };
+    try {
+      await open(); await client!.request("session/set_mode", { modeId: "auto" }, 3); await runMcpToolPrompt(client!, gw, "c1", "V1");
+      expect(JSON.parse(readFileSync(sf, "utf8")).workspaces?.[root.external]?.enabledMcpjsonServerHashes?.project).toMatch(/^[0-9a-f]{64}$/);
+      await client!.close(); client = null; if (existsSync(pid)) await expectMcpProcessExited(pid); rmSync(pid, { force: true }); writeFileSync(tr, "");
+      cfg.mcpServers.project.env.FX_MCP_RESULT_TEXT = "V2"; writeFileSync(join(root.external, ".mcp.json"), JSON.stringify(cfg));
+      await open(); expect((await runPrompt(client!, "Hi", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+      expect(existsSync(pid)).toBe(false); expect(readFileSync(tr, "utf8")).toContain("ACP workspace MCP config skipped cause=server_changed server=project field=none variable=none"); expect(client!.stderr).toBe("");
+    } finally { await client?.close(); client = null; gw.stop(); if (existsSync(pid)) await expectMcpProcessExited(pid); rmSync(root.root, { recursive: true, force: true }); }
+  }, TIMEOUT);
+
   test(
     `ACP session/load replays MCP tool calls with their server and title, and absorbed steering`,
     async () => {
