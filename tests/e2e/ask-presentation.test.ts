@@ -6430,3 +6430,454 @@ test("single_url_rule: outside seeded fuzz sends random URLs to real fx", async 
   expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_");
   expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
 }, TIMEOUT * 3);
+
+const ALLOWED_ASK_FAILURE_ERRORS = new Set([
+  "ModelError",
+  "UncertainToolReview",
+  "OutputLimitExceeded",
+  "StepLimitExceeded",
+  "RepeatedShellExecutionFailure",
+  "RepeatedMalformedToolArguments",
+  "TerminalValidationRetry",
+  "MalformedToolCall",
+  "EmptyReply",
+  "PromptBlockedByHook",
+  "TurnFailed",
+]);
+
+type AskFailureNotice = { topic: string; tone: string; text: string };
+type AskFailureJson = {
+  type?: string;
+  output: string;
+  exit_code: number;
+  error?: string;
+  partial?: boolean;
+  auth_failure?: { source: string; reason: string; http_status: number };
+  notices: AskFailureNotice[];
+};
+
+function makeAskFailureRoot() {
+  const root = createRoot();
+  mkdirSync(join(root.home, ".fx"), { recursive: true });
+  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+  return root;
+}
+
+function askFailureEnv(
+  root: { home: string },
+  gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway>,
+  tracePath: string,
+  extra: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  return {
+    ...gatewayEnv(root.home, gateway as ReturnType<typeof startFakeGateway>),
+    FX_HOME: join(root.home, ".fx"),
+    FX_SOUND: "0",
+    FX_AUTO_UPGRADE: "0",
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "cli_ask,agent",
+    ...extra,
+  };
+}
+
+function fakeTextAndShellStep(prefix: string, id: string, command: string) {
+  return fakeGatewaySse([
+    { type: "text-delta", id: `${id}_text`, delta: prefix },
+    {
+      type: "tool-call",
+      toolCallId: id,
+      toolName: "shell",
+      input: { request: { yield_time_ms: 30_000, action: "run", command } },
+    },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+function parseAskOutput(stdout: string, streamEvents: boolean, label: string): AskFailureJson {
+  if (!streamEvents) return JSON.parse(stdout) as AskFailureJson;
+  const lines = stdout.split("\n").filter((line) => line.length > 0);
+  expect(lines.length, `${label}: empty NDJSON stdout`).toBeGreaterThan(0);
+  const parsed = lines.map((line) => JSON.parse(line) as AskFailureJson);
+  const last = parsed[parsed.length - 1]!;
+  expect(last.type, `${label}: final NDJSON line must be result`).toBe("result");
+  return last;
+}
+
+function expectHttpTraceOrder(trace: string, status: number, tracePath: string, separated?: boolean) {
+  const httpIdx = trace.indexOf("event=ask_http_error");
+  const failedIdx = trace.indexOf("event=ask_turn_failed");
+  const finishIdx = trace.indexOf("event=prompt_finish");
+  expect(httpIdx, `trace: ${tracePath}`).toBeGreaterThanOrEqual(0);
+  expect(failedIdx, `trace: ${tracePath}`).toBeGreaterThan(httpIdx);
+  expect(finishIdx, `trace: ${tracePath}`).toBeGreaterThan(failedIdx);
+  const httpLine = trace.slice(httpIdx, trace.indexOf("\n", httpIdx));
+  expect(httpLine, `trace: ${tracePath}`).toContain(`status=${status}`);
+  expect(httpLine, `trace: ${tracePath}`).toContain("error=ModelError");
+  if (separated !== undefined) {
+    expect(httpLine, `trace: ${tracePath}`).toContain(`separated=${separated}`);
+  }
+  const finishLine = trace.slice(finishIdx, trace.indexOf("\n", finishIdx));
+  expect(finishLine, `trace: ${tracePath}`).toContain("outcome_kind=http_error");
+}
+
+function httpErrorPrefixFor(status: number): string {
+  if (status === 401) return "AI_GATEWAY_API_KEY authentication failed · HTTP 401";
+  if (status === 403) return "API access denied · HTTP 403";
+  return `API request failed · HTTP ${status}`;
+}
+
+test(
+  "JSON and stream-events populate error, notices, and separate HTTP error output",
+  async () => {
+    const quota402 = () =>
+      Response.json(
+        { error: { code: "quota_for_entity_exceeded", message: "Quota exceeded for team." } },
+        { status: 402 },
+      );
+
+    // (a) Glued HTTP 402 after streamed text and a tool call in --json.
+    {
+      const root = makeAskFailureRoot();
+      const tracePath = join(root.root, "trace-a.log");
+      const gateway = startFakeGateway([
+        fakeTextAndShellStep("Checking the file.", "sh_a", "echo ok"),
+        quota402,
+      ]);
+      gateways.push(gateway);
+      const res = await runFx(["ask", "--yolo", "--json", "--no-save", "Check the file."], {
+        cwd: root.workspace,
+        env: askFailureEnv(root, gateway, tracePath, { FX_PERMISSION_MODE: "yolo" }),
+        timeoutMs: TIMEOUT,
+      });
+      const json = parseAskOutput(res.stdout, false, `(a) trace: ${tracePath}`);
+      expect(res.code, `trace: ${tracePath}`).toBe(1);
+      expect(json.exit_code).toBe(1);
+      expect(json.error, `trace: ${tracePath}`).toBe("ModelError");
+      expect(json.partial, `trace: ${tracePath}`).toBe(true);
+      expect(json.output, `trace: ${tracePath}`).toContain("Checking the file.\nAPI request failed · HTTP 402");
+      expect(json.output, `trace: ${tracePath}`).not.toContain("Checking the file.API request failed");
+      const notice = json.notices.find(
+        (n) => n.topic === "system" && n.tone === "error" && n.text.includes("API request failed · HTTP 402"),
+      );
+      expect(notice, `notices: ${JSON.stringify(json.notices)} trace: ${tracePath}`).toBeDefined();
+      expect(notice!.text.endsWith("\n")).toBe(false);
+      expectHttpTraceOrder(readFileSync(tracePath, "utf8"), 402, tracePath, true);
+    }
+
+    // (b) Immediate HTTP 402 on step 1 in --json.
+    {
+      const root = makeAskFailureRoot();
+      const tracePath = join(root.root, "trace-b.log");
+      const gateway = startFakeGateway([quota402]);
+      gateways.push(gateway);
+      const res = await runFx(["ask", "--json", "--no-save", "Check immediately."], {
+        cwd: root.workspace,
+        env: askFailureEnv(root, gateway, tracePath),
+        timeoutMs: TIMEOUT,
+      });
+      const json = parseAskOutput(res.stdout, false, `(b) trace: ${tracePath}`);
+      expect(res.code, `trace: ${tracePath}`).toBe(1);
+      expect(json.exit_code).toBe(1);
+      expect(json.error, `trace: ${tracePath}`).toBe("ModelError");
+      expect(json.output.startsWith("API request failed"), `output: ${JSON.stringify(json.output)}`).toBe(true);
+      expect(json.partial).toBeUndefined();
+      expect(json.notices.length, `trace: ${tracePath}`).toBeGreaterThanOrEqual(1);
+      expect(
+        json.notices.some(
+          (n) => n.topic === "system" && n.tone === "error" && n.text.includes("API request failed · HTTP 402"),
+        ),
+        `notices: ${JSON.stringify(json.notices)}`,
+      ).toBe(true);
+      expectHttpTraceOrder(readFileSync(tracePath, "utf8"), 402, tracePath, false);
+    }
+
+    // (c) Immediate and glued HTTP 402 in --stream-events.
+    for (const glued of [false, true]) {
+      const root = makeAskFailureRoot();
+      const tracePath = join(root.root, `trace-c-${glued ? "glued" : "immediate"}.log`);
+      const gateway = startFakeGateway(
+        glued ? [fakeTextAndShellStep("Checking the file.", "sh_c", "echo ok"), quota402] : [quota402],
+      );
+      gateways.push(gateway);
+      const args = glued
+        ? ["ask", "--yolo", "--stream-events", "--no-save", "Stream glued."]
+        : ["ask", "--stream-events", "--no-save", "Stream immediate."];
+      const res = await runFx(args, {
+        cwd: root.workspace,
+        env: askFailureEnv(root, gateway, tracePath, glued ? { FX_PERMISSION_MODE: "yolo" } : {}),
+        timeoutMs: TIMEOUT,
+      });
+      const json = parseAskOutput(res.stdout, true, `(c) glued=${glued} trace: ${tracePath}`);
+      expect(res.code, `trace: ${tracePath}`).toBe(1);
+      expect(json.exit_code).toBe(1);
+      expect(json.error, `trace: ${tracePath}`).toBe("ModelError");
+      if (glued) {
+        expect(json.partial).toBe(true);
+        expect(json.output).toContain("Checking the file.\nAPI request failed · HTTP 402");
+        expect(json.output).not.toContain("Checking the file.API request failed");
+      } else {
+        expect(json.partial).toBeUndefined();
+        expect(json.output.startsWith("API request failed")).toBe(true);
+      }
+      expect(json.notices.length).toBeGreaterThanOrEqual(1);
+      expectHttpTraceOrder(readFileSync(tracePath, "utf8"), 402, tracePath, glued);
+    }
+
+    // (d) HTTP 401 with sentinel secret in body emits auth notice without leaking detail or secret.
+    {
+      const secret = "vck_fxsentinel0d7e2e0gatewaykey01";
+      const rawDetail = "upstream-auth-detail-do-not-echo";
+      const root = makeAskFailureRoot();
+      const tracePath = join(root.root, "trace-d.log");
+      const gateway = startFakeGateway([
+        () =>
+          Response.json(
+            { error: { code: "invalid_api_key", message: `${rawDetail} ${secret}` } },
+            { status: 401 },
+          ),
+      ]);
+      gateways.push(gateway);
+      const res = await runFx(["ask", "--json", "--no-save", "Auth check."], {
+        cwd: root.workspace,
+        env: askFailureEnv(root, gateway, tracePath),
+        timeoutMs: TIMEOUT,
+      });
+      const trace = readFileSync(tracePath, "utf8");
+      const json = parseAskOutput(res.stdout, false, `(d) trace: ${tracePath}`);
+      expect(res.code, `trace: ${tracePath}`).toBe(1);
+      expect(json.error, `trace: ${tracePath}`).toBe("ModelError");
+      expect(json.auth_failure).toMatchObject({
+        source: "AI_GATEWAY_API_KEY",
+        reason: "http_unauthorized",
+        http_status: 401,
+      });
+      const authNotice = json.notices.find(
+        (n) =>
+          n.topic === "auth" &&
+          n.tone === "error" &&
+          n.text === "AI_GATEWAY_API_KEY authentication failed · HTTP 401",
+      );
+      expect(authNotice, `notices: ${JSON.stringify(json.notices)} trace: ${tracePath}`).toBeDefined();
+      const combined = res.stdout + res.stderr + trace;
+      expect(combined).not.toContain(secret);
+      expect(combined).not.toContain(rawDetail);
+      expectHttpTraceOrder(trace, 401, tracePath, false);
+    }
+
+    // (e) Step limit emits StepLimitExceeded and trimmed system error notice.
+    {
+      const root = makeAskFailureRoot();
+      const tracePath = join(root.root, "trace-e.log");
+      const gateway = startFakeGateway([
+        fakeShellRun("sh_e", "echo step-one"),
+        fakeGatewayFinalText("UNEXPECTED_STEP_TWO"),
+      ]);
+      gateways.push(gateway);
+      const res = await runFx(["ask", "--yolo", "--json", "--no-save", "Run a step."], {
+        cwd: root.workspace,
+        env: askFailureEnv(root, gateway, tracePath, {
+          FX_PERMISSION_MODE: "yolo",
+          FX_MAX_AGENT_STEPS: "1",
+        }),
+        timeoutMs: TIMEOUT,
+      });
+      const trace = readFileSync(tracePath, "utf8");
+      const json = parseAskOutput(res.stdout, false, `(e) trace: ${tracePath}`);
+      expect(res.code, `trace: ${tracePath}`).toBe(1);
+      expect(json.exit_code).toBe(1);
+      expect(json.error, `trace: ${tracePath}`).toBe("StepLimitExceeded");
+      const notice = json.notices.find(
+        (n) => n.topic === "system" && n.tone === "error" && n.text.includes("Agent step limit reached"),
+      );
+      expect(notice, `notices: ${JSON.stringify(json.notices)} trace: ${tracePath}`).toBeDefined();
+      expect(notice!.text.endsWith("\n")).toBe(false);
+      expect(notice!.text.endsWith("\r")).toBe(false);
+      expect(trace, `trace: ${tracePath}`).toMatch(/event=ask_turn_failed\b[^\n]*error=StepLimitExceeded\b/);
+    }
+
+    // (f) Repeated identical shell failure emits RepeatedShellExecutionFailure and trimmed notice.
+    {
+      const root = makeAskFailureRoot();
+      const tracePath = join(root.root, "trace-f.log");
+      const failingCmd = "sh -c 'printf \"SAME_ERR\\n\" >&2; exit 7'";
+      const gateway = startFakeGateway([
+        fakeShellRun("sh_f1", failingCmd),
+        fakeShellRun("sh_f2", failingCmd),
+        fakeShellRun("sh_f3", failingCmd),
+        fakeGatewayFinalText("UNEXPECTED_FOURTH_STEP"),
+      ]);
+      gateways.push(gateway);
+      const res = await runFx(["ask", "--yolo", "--json", "--no-save", "Run failing shell."], {
+        cwd: root.workspace,
+        env: askFailureEnv(root, gateway, tracePath, { FX_PERMISSION_MODE: "yolo" }),
+        timeoutMs: TIMEOUT,
+      });
+      const trace = readFileSync(tracePath, "utf8");
+      const json = parseAskOutput(res.stdout, false, `(f) trace: ${tracePath}`);
+      expect(res.code, `trace: ${tracePath}`).toBe(1);
+      expect(json.exit_code).toBe(1);
+      expect(json.error, `trace: ${tracePath}`).toBe("RepeatedShellExecutionFailure");
+      const notice = json.notices.find(
+        (n) =>
+          n.topic === "system" &&
+          n.tone === "error" &&
+          n.text.includes("Repeated identical shell failures stopped the tool loop."),
+      );
+      expect(notice, `notices: ${JSON.stringify(json.notices)} trace: ${tracePath}`).toBeDefined();
+      expect(notice!.text.endsWith("\n")).toBe(false);
+      expect(notice!.text.endsWith("\r")).toBe(false);
+      expect(trace, `trace: ${tracePath}`).toMatch(
+        /event=ask_turn_failed\b[^\n]*error=RepeatedShellExecutionFailure\b/,
+      );
+    }
+
+    // (g) Plain piped fx ask on 402 leaves stdout empty and stderr formatted as before.
+    {
+      const root = makeAskFailureRoot();
+      const tracePath = join(root.root, "trace-g.log");
+      const gateway = startFakeGateway([quota402]);
+      gateways.push(gateway);
+      const res = await runFx(["ask", "--no-save", "Plain piped 402."], {
+        cwd: root.workspace,
+        env: askFailureEnv(root, gateway, tracePath),
+        timeoutMs: TIMEOUT,
+      });
+      expect(res.code, `trace: ${tracePath}`).toBe(1);
+      expect(res.stdout).toBe("");
+      expect(res.stderr).toContain(
+        "fx ask: API request failed · HTTP 402 · quota_for_entity_exceeded: Quota exceeded for team.\n",
+      );
+    }
+  },
+  TIMEOUT * 4,
+);
+
+test(
+  "seeded fuzz keeps ask failure JSON error, notices, and separation intact",
+  async () => {
+    let state = 0x3c6ef372 >>> 0;
+    const nextU32 = () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return state >>> 0;
+    };
+
+    const sentinel = "vck_fxsentinel0d7e2e0gatewaykey01";
+    const prefixes = ["", "hi", "hi\n", "hi\r\n", "héllo"];
+    const statuses = [400, 401, 402, 403, 404, 413, 422, 500];
+    const failingCmd = "sh -c 'printf \"FUZZ_ERR\\n\" >&2; exit 7'";
+
+    const root = makeAskFailureRoot();
+    let activeHandler: (stepIndex: number) => Response = () => fakeGatewayFinalText("UNSET");
+    let stepIndex = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      const current = stepIndex;
+      stepIndex += 1;
+      return activeHandler(current);
+    });
+    gateways.push(gateway);
+
+    for (let trial = 0; trial < 20; trial += 1) {
+      stepIndex = 0;
+      const streamEvents = trial % 2 === 1;
+      const tracePath = join(root.root, `fuzz-trace-${trial}.log`);
+      const roll = nextU32() % 10;
+      const kind: "http" | "step_limit" | "repeated_shell" =
+        trial === 4
+          ? "step_limit"
+          : trial === 9
+            ? "repeated_shell"
+            : roll === 0
+              ? "step_limit"
+              : roll === 1
+                ? "repeated_shell"
+                : "http";
+
+      const modeFlag = streamEvents ? "--stream-events" : "--json";
+      let prefix = "";
+      let status = 0;
+      const extraEnv: Record<string, string | undefined> = { FX_PERMISSION_MODE: "yolo" };
+
+      if (kind === "step_limit") {
+        extraEnv.FX_MAX_AGENT_STEPS = "1";
+        activeHandler = (step) =>
+          step === 0 ? fakeShellRun(`s_${trial}`, "echo ok") : fakeGatewayFinalText("UNEXPECTED");
+      } else if (kind === "repeated_shell") {
+        activeHandler = (step) =>
+          step < 3 ? fakeShellRun(`r_${trial}_${step}`, failingCmd) : fakeGatewayFinalText("UNEXPECTED");
+      } else {
+        prefix = prefixes[nextU32() % prefixes.length]!;
+        status = statuses[nextU32() % statuses.length]!;
+        if (status === 500) extraEnv.FX_TEST_RECOVERY_RETRY_BUDGET_MS = "100";
+        activeHandler = (step) => {
+          if (prefix.length > 0 && step === 0) {
+            return fakeTextAndShellStep(prefix, `h_${trial}`, "echo ok");
+          }
+          return Response.json(
+            { error: { code: "fuzz_err", message: `trial ${trial} failure ${sentinel}` } },
+            { status },
+          );
+        };
+      }
+
+      const label = `trial=${trial} kind=${kind} status=${status} prefix=${JSON.stringify(prefix)} mode=${modeFlag} trace=${tracePath}`;
+      const res = await runFx(["ask", "--yolo", modeFlag, "--no-save", `Trial ${trial}`], {
+        cwd: root.workspace,
+        env: askFailureEnv(root, gateway, tracePath, extraEnv),
+        timeoutMs: TIMEOUT,
+      });
+      const trace = readFileSync(tracePath, "utf8");
+      const json = parseAskOutput(res.stdout, streamEvents, label);
+
+      expect(res.code, label).toBe(1);
+      expect(json.exit_code, label).toBe(1);
+      expect(typeof json.error, label).toBe("string");
+      expect(ALLOWED_ASK_FAILURE_ERRORS.has(json.error!), `${label} error=${json.error}`).toBe(true);
+      expect(Array.isArray(json.notices), label).toBe(true);
+      expect(json.notices.length, label).toBeGreaterThanOrEqual(1);
+      for (const notice of json.notices) {
+        expect(notice.text.endsWith("\n"), `${label} notice=${JSON.stringify(notice)}`).toBe(false);
+        expect(notice.text.endsWith("\r"), `${label} notice=${JSON.stringify(notice)}`).toBe(false);
+      }
+      expect(res.stdout + res.stderr + trace, label).not.toContain(sentinel);
+
+      if (kind === "http") {
+        expect(json.error, label).toBe("ModelError");
+        const expectedPrefix = httpErrorPrefixFor(status);
+        if (prefix.length === 0) {
+          expect(json.output.startsWith(expectedPrefix), `${label} output=${JSON.stringify(json.output)}`).toBe(true);
+        } else if (prefix.endsWith("\n")) {
+          expect(json.output, `${label} output=${JSON.stringify(json.output)}`).toContain(
+            `${prefix}${expectedPrefix}`,
+          );
+        } else {
+          expect(json.output, `${label} output=${JSON.stringify(json.output)}`).toContain(
+            `${prefix}\n${expectedPrefix}`,
+          );
+          expect(json.output, `${label} output=${JSON.stringify(json.output)}`).not.toContain(
+            `${prefix}${expectedPrefix}`,
+          );
+        }
+        expectHttpTraceOrder(trace, status, tracePath, prefix.length > 0 && !prefix.endsWith("\n"));
+      } else if (kind === "step_limit") {
+        expect(json.error, label).toBe("StepLimitExceeded");
+        expect(
+          json.notices.some((n) => n.tone === "error" && n.text.includes("Agent step limit reached")),
+          `${label} notices=${JSON.stringify(json.notices)}`,
+        ).toBe(true);
+        expect(trace, label).toMatch(/event=ask_turn_failed\b[^\n]*error=StepLimitExceeded\b/);
+      } else {
+        expect(json.error, label).toBe("RepeatedShellExecutionFailure");
+        expect(
+          json.notices.some(
+            (n) => n.tone === "error" && n.text.includes("Repeated identical shell failures stopped the tool loop."),
+          ),
+          `${label} notices=${JSON.stringify(json.notices)}`,
+        ).toBe(true);
+        expect(trace, label).toMatch(/event=ask_turn_failed\b[^\n]*error=RepeatedShellExecutionFailure\b/);
+      }
+    }
+  },
+  TIMEOUT * 6,
+);
