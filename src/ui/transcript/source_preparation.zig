@@ -2392,6 +2392,10 @@ fn queuedCalls(self: anytype) ?derived.Queued {
 }
 
 fn projectionStyle(self: anytype) tool_group_projection.SummaryStyle {
+    return projectionStyleWithStyles(self, ui_render.currentStyles());
+}
+
+fn projectionStyleWithStyles(self: anytype, active_styles: ui_render.ActiveStyles) tool_group_projection.SummaryStyle {
     const Shell = @TypeOf(self.*);
     return .{
         .live_rows = liveToolRows(self),
@@ -2400,9 +2404,9 @@ fn projectionStyle(self: anytype) tool_group_projection.SummaryStyle {
         else
             .none,
         .marker_style = user_message_card.promptMarkerStyle(),
-        .text_style = ui_render.statusline_style,
+        .text_style = active_styles.statusline_style,
         .reset_style = "\x1b[0m",
-        .failure_style = ui_render.failure_style,
+        .failure_style = active_styles.failure_style,
     };
 }
 
@@ -2412,11 +2416,12 @@ fn projectionKey(self: anytype) derived.Key {
     var hasher = std.hash.Wyhash.init(0);
     std.hash.autoHashStrat(&hasher, self.command_output_render.styles, .Deep);
     std.hash.autoHashStrat(&hasher, shared_theme.current(), .Deep);
-    var key_style = projectionStyle(self);
+    const active_styles = ui_render.currentStyles();
+    var key_style = projectionStyleWithStyles(self, active_styles);
     key_style.live_rows = null;
     std.hash.autoHashStrat(&hasher, key_style, .Deep);
     std.hash.autoHash(&hasher, user_message_card.stylesGeneration());
-    for ([_][]const u8{ ui_render.reset_style, ui_render.diff_added_marker_style, ui_render.diff_removed_marker_style }) |style| {
+    for ([_][]const u8{ ui_render.reset_style, active_styles.diff_added_marker_style, active_styles.diff_removed_marker_style }) |style| {
         hasher.update(style);
         hasher.update(&.{0});
     }
