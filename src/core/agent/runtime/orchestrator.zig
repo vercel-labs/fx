@@ -7633,10 +7633,6 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
 }
 
 /// The turn's own model request. Its PreModelRequest and PostModelRequest hooks only observe it.
-fn refusedSignedOutGoogleRequest() error{GoogleNoActiveAccount}!runtime_gateway_step.StreamResult {
-    return error.GoogleNoActiveAccount;
-}
-
 fn streamMainCompletion(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -16344,6 +16340,7 @@ fn processQueuedPromptLoop(
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
         defer mem_utils.deinit_arena(attempt_arena_state);
         attempt: while (true) {
+            preflight_refusal = .none;
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
             // Every attempt of the request starts here: the first, each
@@ -16478,6 +16475,12 @@ fn processQueuedPromptLoop(
                     else => return err,
                 };
                 credential_reload_pending = false;
+            }
+            switch (preflight_refusal) {
+                .none => {},
+                .google_no_active_account => return error.GoogleNoActiveAccount,
+                .credential_unavailable => return error.CredentialRefreshUnavailable,
+                .authority_changed => return error.CredentialAuthorityChanged,
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
                 attempt_arena,
@@ -17390,13 +17393,7 @@ fn processQueuedPromptLoop(
                 const recovery_steps = request_recovery.backoffSteps();
                 model_request.trace_ctx.backoff_step = recovery_steps.backoff;
                 model_request.trace_ctx.offline_step = recovery_steps.offline;
-                // The step's credential check found that the Google account this
-                // turn holds signed out and no account is active: nothing goes out
-                // with its token, and the turn ends with that error.
-                const streamed = if (preflight_refusal == .google_no_active_account)
-                    refusedSignedOutGoogleRequest()
-                else
-                    streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
+                const streamed = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
                 request_recovery.endSend();
                 // Skip flushing bytes held by `own_reply` when discarding the
                 // attempt for repetition or aggregate size (`discardRepetitiveAttempt`).

@@ -86,7 +86,8 @@ pub fn loadBeforeRequest(
             .authority_changed => "refused_authority",
             .none => if (saw_error) "error_ignored" else "allowed",
         };
-        debug_trace.eventf("gateway", "auth.preflight.v1", trace_ctx, "source={t} outcome={s}", .{ source, outcome });
+        const source_name: []const u8 = @typeInfo(types.CredentialSource).@"enum".field_names[@backingInt(source)];
+        debug_trace.eventf("gateway", "auth.preflight.v1", trace_ctx, "source={s} outcome={s}", .{ source_name, outcome });
     }
     return loaded;
 }
@@ -139,7 +140,7 @@ pub fn load(
     return loadCheckingSignIn(deps, alloc, sign_in, mode, rejected_token, trace_ctx, &unused, null, null);
 }
 
-fn loadCheckingSignIn(
+noinline fn loadCheckingSignIn(
     deps: *const AgentRuntimeDeps,
     alloc: Allocator,
     sign_in: SignIn,
@@ -160,9 +161,22 @@ fn loadCheckingSignIn(
         if (err == error.GoogleSignInRequired) sign_in_detail.* = credentials.google_sign_in_required_message;
         if (err == error.GoogleNoActiveAccount) {
             sign_in_detail.* = credentials.no_active_google_account_message;
-            if (refusal) |out| out.* = .google_no_active_account;
         }
         if (err == error.OldFxLoginChanged) sign_in_detail.* = credentials.older_fx_changed_login_message;
+        if (refusal) |out| switch (err) {
+            error.GoogleNoActiveAccount => out.* = .google_no_active_account,
+            error.CredentialRefreshUnavailable,
+            error.CredentialRefreshRejected,
+            error.GoogleSessionDamaged,
+            => out.* = .credential_unavailable,
+            error.CredentialAuthorityChanged,
+            error.ChatGptAccountChanged,
+            error.GrokAccountChanged,
+            error.GoogleAccountChanged,
+            error.SessionChanged,
+            => out.* = .authority_changed,
+            else => {},
+        };
         if (err == error.Cancelled) {
             debug_trace.eventf(
                 "gateway",
@@ -270,4 +284,48 @@ test "a cancelled sign-in refresh traces credential_refresh_cancelled, not crede
     try std.testing.expectEqual(true, std.mem.find(u8, trace, "source=fx_login mode=stored") != null);
     try std.testing.expectEqual(false, std.mem.find(u8, trace, "credential_refresh_failed") != null);
     try std.testing.expectEqual(false, std.mem.find(u8, trace, "err=Cancelled") != null);
+}
+
+test "loadBeforeRequest classifies preflight refusal outcomes and emits auth.preflight.v1" {
+    const t = std.testing;
+    const R = RefreshedGatewayCredential;
+    const CS = types.CredentialSource;
+    const M = CredentialRefreshMode;
+    const S = struct {
+        err: anyerror,
+        fn rf(raw: *anyopaque, _: Allocator, _: CS, _: M, _: ?[]const u8, _: ?[]const u8) !?R {
+            return @as(*const @This(), @ptrCast(@alignCast(raw))).err;
+        }
+    };
+    const cases = [_]struct { e: anyerror, r: PreflightRefusal, o: []const u8 }{
+        .{ .e = error.GoogleNoActiveAccount, .r = .google_no_active_account, .o = "refused_no_google_account" },
+        .{ .e = error.CredentialRefreshUnavailable, .r = .credential_unavailable, .o = "refused_unavailable" },
+        .{ .e = error.CredentialRefreshRejected, .r = .credential_unavailable, .o = "refused_unavailable" },
+        .{ .e = error.CredentialAuthorityChanged, .r = .authority_changed, .o = "refused_authority" },
+        .{ .e = error.ChatGptAccountChanged, .r = .authority_changed, .o = "refused_authority" },
+        .{ .e = error.GrokAccountChanged, .r = .authority_changed, .o = "refused_authority" },
+        .{ .e = error.GoogleAccountChanged, .r = .authority_changed, .o = "refused_authority" },
+        .{ .e = error.SessionChanged, .r = .authority_changed, .o = "refused_authority" },
+        .{ .e = error.OAuthRequestFailed, .r = .none, .o = "error_ignored" },
+        .{ .e = error.Cancelled, .r = .none, .o = "allowed" },
+    };
+    var st: S = .{ .err = error.Cancelled };
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &st;
+    deps.refresh_gateway_credential = S.rf;
+    var tr = try debug_trace.TestTraceFile.start(t.allocator, "cr.log", "gateway");
+    defer tr.deinit(t.allocator);
+    var cur: usize = 0;
+    for (cases) |c| {
+        st.err = c.e;
+        var ref: PreflightRefusal = .none;
+        var old = false;
+        const si: SignIn = .{ .source = .chatgpt_subscription };
+        try t.expect(try loadBeforeRequest(&deps, t.allocator, si, .if_needed, .{}, &ref, &old) == null);
+        const bytes = try tr.read(t.allocator, 65536);
+        defer t.allocator.free(bytes);
+        if (c.r != .none) try t.expect(std.mem.find(u8, bytes[cur..], "outcome=error_ignored") == null);
+        try t.expect(std.mem.find(u8, bytes[cur..], c.o) != null and ref == c.r);
+        cur = bytes.len;
+    }
 }

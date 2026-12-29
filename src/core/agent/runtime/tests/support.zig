@@ -929,6 +929,7 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The rejected token each refresh carried, in the order of the modes.
     credential_refresh_rejected: std.ArrayList(?[]u8) = .empty,
     credential_refresh_error: ?anyerror = null,
+    credential_refresh_error_mode: ?runtime_deps.CredentialRefreshMode = null,
     /// A forced refresh finds nothing, as when the refresh token is rejected.
     credential_refresh_fail_force: bool = false,
     /// The login a `.stored` read finds, as another fx process saves one;
@@ -1467,7 +1468,9 @@ pub const FakeAgentRuntimeDeps = struct {
             try self.alloc.dupe(u8, account_id)
         else
             null;
-        if (self.credential_refresh_error) |err| return err;
+        if (self.credential_refresh_error) |err| {
+            if ((self.credential_refresh_error_mode orelse mode) == mode) return err;
+        }
         if (self.credential_refresh_fail_force and mode == .force) return null;
         if (mode == .force) if (self.credential_refresh_force_successes) |limit| {
             if (self.credential_refresh_force_count >= limit) return null;

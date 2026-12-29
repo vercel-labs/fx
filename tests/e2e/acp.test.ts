@@ -18,6 +18,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -85,6 +86,8 @@ import {
   startLegacyStreamableHttpFixture,
 } from "./fixtures/mcp-legacy-remote";
 import { spawnFx } from "./fx-spawn";
+import { seededRandom } from "./shared-login-fakes";
+import { parseTrace, traceTail } from "./deferred-shell-helpers";
 
 // fx's line after a repository's rules (`src/builtins/context.zig` `repository_rules_note`).
 const REPOSITORY_RULES_NOTE =
@@ -451,19 +454,35 @@ function acpChatGptAccessToken(
   return `header.${payload}.${signature}`;
 }
 
-function writeSeededAcpChatGptLogin(home: string, accessToken: string): void {
-  const fxDir = join(home, ".fx");
-  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
-  chmodSync(fxDir, 0o700);
-  const authPath = join(fxDir, "chatgpt-auth.json");
-  writeFileSync(authPath, JSON.stringify({
-    version: 1,
-    access_token: accessToken,
-    refresh_token: "chatgpt-refresh",
-    expires_at_ms: Date.now() + 60 * 60 * 1000,
-    account_id: "acct_acp_e2e",
-  }) + "\n", { mode: 0o600 });
-  chmodSync(authPath, 0o600);
+function writeAtomicFxJson(home: string, name: string, data: unknown): void {
+  const dir = join(home, ".fx");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const p = join(dir, name);
+  const tmp = `${p}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data) + "\n", { mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, p);
+}
+
+function writeSeededAcpGoogleLogin(
+  home: string, accessToken: string, subject = "10769150350006150715113082367", expiresAtS = 4_102_444_800,
+): void {
+  const d = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }).d!;
+  writeAtomicFxJson(home, "google-auth.json", {
+    schema_version: 1, active_account_sub: subject, accounts: { [subject]: {
+      subject, email: "user@example.com", client_id: "test-client-id", refresh_token: "1//expired-refresh",
+      refresh_token_expires_at_s: expiresAtS, access_token: accessToken, access_token_expires_at_s: expiresAtS,
+      dpop_private_key: d, granted_scopes: ["https://www.googleapis.com/auth/generative-language.peruserquota"],
+    } },
+  });
+}
+
+function writeSeededAcpChatGptLogin(home: string, accessToken: string, accountId = "acct_acp_e2e"): void {
+  writeAtomicFxJson(home, "chatgpt-auth.json", {
+    version: 1, access_token: accessToken, refresh_token: "chatgpt-refresh",
+    expires_at_ms: Date.now() + 3_600_000, account_id: accountId,
+  });
 }
 
 function codexFinalText(text: string): string {
@@ -553,6 +572,7 @@ function startAcpFakeCodex(options: {
           ...extraModels.map((slug) => ({ slug, visibility: "list", supported_in_api: true })),
         ] });
       }
+      if (path === "/revoke") return Response.json({});
       if (path === "/token") {
         tokenRequests.push(recorded);
         return Response.json({
@@ -587,24 +607,17 @@ function startAcpFakeCodex(options: {
     responsesUrl: `http://127.0.0.1:${server.port}/responses`,
     modelsUrl: `http://127.0.0.1:${server.port}/models`,
     tokenUrl: `http://127.0.0.1:${server.port}/token`,
+    revokeUrl: `http://127.0.0.1:${server.port}/revoke`,
     addModel(slug: string) { extraModels.push(slug); },
     stop() { server.stop(true); },
   };
 }
 
-function writeSeededAcpGrokLogin(home: string, accessToken: string): void {
-  const fxDir = join(home, ".fx");
-  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
-  chmodSync(fxDir, 0o700);
-  const authPath = join(fxDir, "grok-auth.json");
-  writeFileSync(authPath, JSON.stringify({
-    version: 1,
-    access_token: accessToken,
-    refresh_token: "grok-refresh",
-    expires_at_ms: Date.now() + 60 * 60 * 1000,
-    account_id: "acct_grok_acp",
-  }) + "\n", { mode: 0o600 });
-  chmodSync(authPath, 0o600);
+function writeSeededAcpGrokLogin(home: string, accessToken: string, accountId = "acct_grok_acp"): void {
+  writeAtomicFxJson(home, "grok-auth.json", {
+    version: 1, access_token: accessToken, refresh_token: "grok-refresh",
+    expires_at_ms: Date.now() + 3_600_000, account_id: accountId,
+  });
 }
 
 function acpGrokSubscriptionModel(id: string, contextWindow: number) {
@@ -674,6 +687,7 @@ function startAcpFakeGrok(options: {
         modelRequests.push({ path, authorization });
         return Response.json({ models: [acpGrokModalityModel("grok-4.20")] });
       }
+      if (path === "/revoke") return Response.json({});
       if (path === "/token") {
         const body = await request.text();
         tokenRequests.push({ path, authorization, body });
@@ -738,6 +752,7 @@ function startAcpFakeGrok(options: {
     modalitiesUrl: `${base}/modalities`,
     tokenUrl: `${base}/token`,
     userinfoUrl: `${base}/userinfo`,
+    revokeUrl: `${base}/revoke`,
     stop() { server.stop(true); },
   };
 }
@@ -32697,7 +32712,9 @@ test(
 function startAcpFakeGoogle(options: { modelList?: object; refuseModelList?: boolean } = {}) {
   const apiKey = "AIza-fake-acp-gemini-key";
   const modelRequests: Array<{ path: string; apiKey: string | null }> = [];
-  const requests: Array<{ path: string; apiKey: string | null; model: string; thinkingLevel: string | null }> = [];
+  const requests: Array<{
+    path: string; apiKey: string | null; authorization: string | null; model: string; thinkingLevel: string | null;
+  }> = [];
   let titleCount = 0;
 
   const server = Bun.serve({
@@ -32712,7 +32729,10 @@ function startAcpFakeGoogle(options: { modelList?: object; refuseModelList?: boo
         }
         return Response.json(options.modelList ?? { models: [] });
       }
-      if (request.method === "POST" && url.pathname === "/v1beta/interactions") {
+      if (url.pathname === "/revoke") return Response.json({});
+      if (request.method === "POST" && (
+        url.pathname === "/v1beta/interactions" || url.pathname === "/v1beta/interactions:createPerUserQuota"
+      )) {
         const body = await request.json() as any;
         const model = String(body?.model ?? "");
         if (
@@ -32726,6 +32746,7 @@ function startAcpFakeGoogle(options: { modelList?: object; refuseModelList?: boo
         requests.push({
           path: url.pathname,
           apiKey: request.headers.get("x-goog-api-key"),
+          authorization: request.headers.get("authorization"),
           model,
           thinkingLevel: typeof body?.generation_config?.thinking_level === "string"
             ? body.generation_config.thinking_level
@@ -32740,6 +32761,7 @@ function startAcpFakeGoogle(options: { modelList?: object; refuseModelList?: boo
   return {
     apiKey,
     baseUrl: `http://127.0.0.1:${server.port}`,
+    revokeUrl: `http://127.0.0.1:${server.port}/revoke`,
     modelRequests,
     requests,
     stop() {
@@ -33162,5 +33184,146 @@ describe("imitated turns", () => {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
+  }, TIMEOUT);
+});
+
+describe("ACP auth revalidation across logout and account swap", () => {
+  type P = "codex" | "grok" | "google";
+  const CHANGED = "The credential account or team changed. Review authentication before retrying.";
+  const MISSING: Record<P, string> = {
+    codex: "fx needs a Codex subscription login for this model. Run fx login codex.",
+    grok: "fx needs a Grok subscription login for this model. Run fx login grok.",
+    google: "fx needs a Google login or Gemini API key for this model. " +
+      "Run fx login google, fx login google --api-key, or set GEMINI_API_KEY.",
+  };
+  const FORBID = ["outcome=skipped_verified", "outcome=reused_live", "outcome=missing_ignored", "verified_recently"];
+  const files: Record<P, string> = { codex: "chatgpt-auth.json", grok: "grok-auth.json", google: "google-auth.json" };
+  const chk = (path: string, cur: number, forbid: string[], need: string[], ctx: string): number => {
+    const ev = parseTrace(path);
+    const text = ev.slice(cur).map((e) => e.raw).join("\n");
+    for (const f of forbid) expect(text, `${ctx} forbid=${f}\n${traceTail(path)}`).not.toContain(f);
+    for (const n of need) expect(text, `${ctx} need=${n}\n${traceTail(path)}`).toContain(n);
+    return ev.length;
+  };
+  const refused = (s: any, cur: number, r: any, n: number, need: string[], msg: string, tag: string): number => {
+    const ctx = `${tag} resp=${JSON.stringify(r)}`;
+    const next = chk(s.trace, cur, FORBID, need, ctx);
+    expect(r.error, ctx).toEqual({ code: -32000, message: msg });
+    expect(s.requests, ctx).toHaveLength(n);
+    return next;
+  };
+  async function withAuth(p: P, fn: (s: any) => Promise<void>, route?: (b: string) => string) {
+    const root = createIsolatedRoot(`fx-acp-reval-${p}-`);
+    const trace = join(root.root, "acp-trace.log");
+    const secrets = new Set(["chatgpt-refresh", "grok-refresh", "1//expired-refresh"]);
+    const f: any = p === "codex" ? startAcpFakeCodex({ route })
+      : p === "grok" ? startAcpFakeGrok() : startAcpFakeGoogle();
+    const env: Record<string, string | undefined> = {
+      HOME: root.home, FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_E2E_DISABLE_DOTENV: "1",
+      AI_GATEWAY_API_KEY: "", VERCEL_OIDC_TOKEN: "", GEMINI_API_KEY: "", FX_TRACE_SCOPES: "auth,gateway",
+      FX_MODEL: p === "codex" ? "gpt-5.6-sol" : p === "grok" ? "grok-4.20" : "gemini-4-hydrogen",
+      FX_TEST_OPENAI_CODEX_RESPONSES_URL: f.responsesUrl, FX_TEST_OPENAI_CODEX_MODELS_URL: f.modelsUrl,
+      FX_TEST_CHATGPT_TOKEN_URL: f.tokenUrl, FX_TEST_CHATGPT_REVOKE_URL: f.revokeUrl,
+      FX_TEST_XAI_GROK_RESPONSES_URL: f.responsesUrl, FX_TEST_XAI_GROK_MODELS_URL: f.modelsUrl,
+      FX_TEST_XAI_GROK_MODALITIES_URL: f.modalitiesUrl, FX_TEST_GROK_TOKEN_URL: f.tokenUrl,
+      FX_TEST_GROK_USERINFO_URL: f.userinfoUrl, FX_TEST_GROK_REVOKE_URL: f.revokeUrl,
+      FX_TEST_GEMINI_BASE_URL: f.baseUrl, FX_TEST_GOOGLE_REVOKE_URL: f.revokeUrl,
+      FX_TEST_GOOGLE_TOKEN_URL: f.baseUrl && `${f.baseUrl}/token`,
+      FX_TEST_GOOGLE_CLIENT_ID: "test-client-id", FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+    };
+    const write = (isB: boolean, tag: string) => {
+      const acct = isB ? "acct_acp_b" : "acct_acp_a";
+      const tok = p === "codex" ? acpChatGptAccessToken(acct, tag) : p === "grok" ? `grok-${tag}` : `ya29.${tag}`;
+      secrets.add(tok);
+      (p === "codex" ? writeSeededAcpChatGptLogin : p === "grok" ? writeSeededAcpGrokLogin
+        : writeSeededAcpGoogleLogin)(root.home, tok, acct);
+      return tok;
+    };
+    const tok0 = write(false, "a1");
+    const c = await AcpClient.create({ cwd: root.workspace, args: ["acp", "--provider", p],
+      env: { ...env, FX_TRACE_LOG: trace } });
+    let id = 10;
+    const send = (t: string) => (sendPrompt(c, ++id, t), id);
+    const logout = async () => {
+      const out = await runFx(["logout", p], { cwd: root.workspace, env: { ...env, FX_TRACE_LOG: `${trace}.lo` } });
+      expect(out.code, `${p} logout: ${out.stderr}`).toBe(0);
+      expect(existsSync(join(root.home, ".fx", files[p]))).toBe(false);
+    };
+    try {
+      expect(((await c.request("initialize", { protocolVersion: 1 }, 1)) as any).error).toBeFalsy();
+      expect(((await c.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any).error).toBeFalsy();
+      await fn({ client: c, requests: f.requests, trace, tok0, write, logout, send,
+        ask: (t: string) => readResponse(c, send(t), TIMEOUT) });
+      const raw = existsSync(trace) ? readFileSync(trace, "utf8") : "";
+      for (const s of secrets) expect(raw, `${p} leaked secret`).not.toContain(s);
+    } finally { await c.close(); f.stop(); rmSync(root.root, { recursive: true, force: true }); }
+  }
+
+  for (const p of ["codex", "grok", "google"] as const) {
+    test(`ACP auth revalidation rejects warm logout and account swap: ${p}`, () => withAuth(p, async (s) => {
+      const r1 = await s.ask("hello");
+      expect(r1.result?.stopReason, JSON.stringify(r1)).toBe("end_turn");
+      expect(s.requests[0]!.authorization).toBe(`Bearer ${s.tok0}`);
+      let cur = parseTrace(s.trace).length;
+      await s.logout();
+      const miss = ["event=auth.admit.v1", "outcome=missing", "outcome=cleared"];
+      cur = refused(s, cur, await s.ask("out"), 1, miss, MISSING[p], `${p} logout`);
+      if (p === "google") return;
+      const tokA2 = s.write(false, "a2");
+      expect((await s.ask("in")).result?.stopReason).toBe("end_turn");
+      expect(s.requests[1]!.authorization).toBe(`Bearer ${tokA2}`);
+      cur = parseTrace(s.trace).length;
+      s.write(true, "b1");
+      const chg = ["event=auth.admit.v1", "outcome=authority_changed"];
+      cur = refused(s, cur, await s.ask("s1"), 2, chg, CHANGED, `${p} swap1`);
+      refused(s, cur, await s.ask("s2"), 2, chg, CHANGED, `${p} swap2`);
+    }), TIMEOUT);
+  }
+
+  test("ACP auth revalidation stops mid-turn tool continuation after codex logout", () => {
+    let calls = 0;
+    return withAuth("codex", async ({ client: c, ...s }) => {
+      await c.request("session/set_mode", { modeId: "ask" }, 3);
+      c.setHoldPermissionRequests(true);
+      const rid = s.send("run echo");
+      let perm: any;
+      while ((perm = await c.readLine(TIMEOUT)).method !== "session/request_permission") {}
+      const cur = parseTrace(s.trace).length;
+      await s.logout();
+      c.send({ jsonrpc: "2.0", id: perm.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+      const need = ["event=auth.refresh.v1", "outcome=unavailable", "event=auth.preflight.v1",
+        "outcome=refused_unavailable"];
+      refused(s, cur, await readResponse(c, rid, TIMEOUT), 1, need, MISSING.codex, "mid-turn");
+    }, () => (++calls === 1
+      ? codexToolCall("c1", "shell", { action: "run", command: "echo hi" }) : codexFinalText("MUST_NOT_RUN")));
+  }, TIMEOUT);
+
+  test("ACP auth revalidation fixed-seed fuzz across codex and grok", async () => {
+    const SEED = 0x2026_ac91;
+    const rng = seededRandom(SEED);
+    for (const p of ["codex", "grok"] as const) await withAuth(p, async (s) => {
+      let m: "a" | "b" | "out" = "a";
+      let tok = s.tok0;
+      const bad = new Set<string>();
+      for (let i = 0, g = 1; i < 12; i += 1) {
+        const op = Math.floor(rng() * 4);
+        if (op === 1 && m !== "out") { bad.add(tok); await s.logout(); m = "out"; continue; }
+        if (op === 2) { bad.add(tok); tok = s.write(true, `b${++g}`); bad.add(tok); m = "b"; continue; }
+        if (op === 3) { tok = s.write(false, `a${++g}`); m = "a"; continue; }
+        const [n, cur, r] = [s.requests.length, parseTrace(s.trace).length, await s.ask(`p-${i}`)];
+        const ctx = `seed=0x${SEED.toString(16)} ${p}#${i} m=${m}`;
+        expect(s.client.isRunning(), ctx).toBe(true);
+        if (m === "a") {
+          chk(s.trace, cur, ["outcome=skipped_verified", "outcome=missing_ignored"], [], ctx);
+          expect(r.result?.stopReason, ctx).toBe("end_turn");
+          expect(s.requests.at(-1)!.authorization, ctx).toBe(`Bearer ${tok}`);
+        } else {
+          const need = ["event=auth.admit.v1", m === "out" ? "outcome=missing" : "outcome=authority_changed"];
+          refused(s, cur, r, n, need, m === "out" ? MISSING[p] : CHANGED, ctx);
+        }
+        for (const q of s.requests.slice(n))
+          expect(bad.has((q.authorization ?? "").replace(/^Bearer /, "")), ctx).toBe(false);
+      }
+    });
   }, TIMEOUT);
 });

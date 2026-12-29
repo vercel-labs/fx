@@ -2679,10 +2679,9 @@ fn runNonInteractiveWithDeps(
             // Preserve the original `fx logout` behavior for scripts and users.
             const login_provider = logout_args.provider orelse .gateway;
             if (login_provider == .codex) {
+                defer auth_runtime.invalidateRequestPathCredentialVerification(.chatgpt_subscription);
                 const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex };
-                const outcome_res = chatgpt_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice());
-                auth_runtime.invalidateRequestPathCredentialVerification(.chatgpt_subscription);
-                const outcome = outcome_res catch {
+                const outcome = chatgpt_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch {
                     try writeStderr(deps, "fx logout: failed to durably remove saved Codex login\n");
                     return .handled_failure;
                 };
@@ -2711,10 +2710,9 @@ fn runNonInteractiveWithDeps(
                 };
             }
             if (login_provider == .grok) {
+                defer auth_runtime.invalidateRequestPathCredentialVerification(.grok_subscription);
                 const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.grok };
-                const outcome_res = grok_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice());
-                auth_runtime.invalidateRequestPathCredentialVerification(.grok_subscription);
-                const outcome = outcome_res catch {
+                const outcome = grok_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch {
                     try writeStderr(deps, "fx logout: failed to durably remove saved Grok login\n");
                     return .handled_failure;
                 };
@@ -2743,10 +2741,9 @@ fn runNonInteractiveWithDeps(
                 };
             }
             if (login_provider == .google) return runGoogleLogout(alloc, cfg, deps, &hangup_watch, &revocation_transport, logout_args.disconnect);
+            defer auth_runtime.invalidateRequestPathCredentialVerification(.fx_login);
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login };
-            const result_res = login_flow.logout(alloc, revocation_transport.provider(), wait_line.notice());
-            auth_runtime.invalidateRequestPathCredentialVerification(.fx_login);
-            const result = result_res catch |err| switch (err) {
+            const result = login_flow.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch |err| switch (err) {
                 error.SessionDeleteFailed => {
                     try writeStderr(deps, "fx logout: failed to durably remove saved fx login\n");
                     return .handled_failure;
@@ -4148,10 +4145,9 @@ fn runGoogleLogout(
     revocation_transport: *oauth_transport.Cancellable,
     disconnect: bool,
 ) !RunResult {
+    defer auth_runtime.invalidateRequestPathCredentialVerification(.google_subscription);
     if (disconnect) {
-        const disconnect_entry = google_oauth.disconnectAccount(alloc, revocation_transport.provider(), null);
-        auth_runtime.invalidateRequestPathCredentialVerification(.google_subscription);
-        const disconnect_res = disconnect_entry catch {
+        const disconnect_res = google_oauth.disconnectAccount(alloc, revocation_transport.provider(), null) catch {
             try writeStderr(deps, "fx logout: failed to durably remove saved Google session\n");
             return .handled_failure;
         };
@@ -4184,9 +4180,7 @@ fn runGoogleLogout(
         return .handled_success;
     }
 
-    const sign_out_res = google_oauth.signOutOnDevice(alloc, null);
-    auth_runtime.invalidateRequestPathCredentialVerification(.google_subscription);
-    const plan_deleted = sign_out_res catch {
+    const plan_deleted = google_oauth.signOutOnDevice(alloc, null) catch {
         try writeStderr(deps, "fx logout: failed to durably remove saved Google session\n");
         return .handled_failure;
     };

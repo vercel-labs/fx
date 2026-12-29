@@ -3607,7 +3607,11 @@ fn refreshGatewayCredential(
     )) orelse return null;
     defer refreshed.deinit(ctx.alloc);
     // A team change is refused above, so the request keeps its team.
-    return .{ .token = try adoptRefreshedAskCredential(ctx, alloc, &refreshed) };
+    const token = adoptRefreshedAskCredential(ctx, alloc, &refreshed) catch |err| {
+        if (err == error.CredentialAuthorityChanged) auth_runtime.invalidateRequestPathCredentialVerification(source);
+        return err;
+    };
+    return .{ .token = token };
 }
 
 fn adoptRefreshedAskCredential(

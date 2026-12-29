@@ -694,7 +694,10 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            return try finishWorkerCredentialRefresh(app, agent, alloc, source, expected_account_id, &refreshed, &owns_refreshed);
+            return finishWorkerCredentialRefresh(app, agent, alloc, source, expected_account_id, &refreshed, &owns_refreshed) catch |err| {
+                if (err == error.CredentialAuthorityChanged) auth_runtime.invalidateRequestPathCredentialVerification(source);
+                return err;
+            };
         }
 
         fn finishWorkerCredentialRefresh(
