@@ -529,6 +529,29 @@ describe("[dev-experiment:hooks] the hook file", () => {
     }, HOOK_TIMEOUT);
   }
 
+  test("[C21] a tool pattern that can never fit gives a message, and the other hooks of the file still run", async () => {
+    const world = makeWorld();
+    const guard = world.script("guard");
+    const wrong = ["sh*ll", "shell|read_file", "shell**"];
+    world.writeOwn({
+      hooks: {
+        PreToolUse: [
+          ...wrong.map((tool, index) => ({ id: `wrong-${index}`, tool, command: guard })),
+          { id: "other-agent", tool: "Bash*", command: guard },
+          { id: "right", tool: "sh*", command: world.script("right") },
+        ],
+      },
+    });
+    await world.trust();
+    const turn = await world.ask("Make the file.", toolTurn(world.toolRan));
+    for (const [index, tool] of wrong.entries()) {
+      expectMessageOnce(turn, `~/.fx/hooks.json: hook "wrong-${index}" has the tool "${tool}", but a tool is one name, with a "*" only at its end. This hook does not run.`, "C21");
+    }
+    expectMessageOnce(turn, '~/.fx/hooks.json: hook "other-agent" has the tool "Bash*", but fx calls it "shell". This hook does not run.', "C21");
+    expectHookRan(world, "right");
+    expect(world.runsOf("guard").length).toBe(0);
+  }, HOOK_TIMEOUT);
+
   test("[C11] \"./guard.sh\" in the own file starts from ~/.fx/ in two different project folders", async () => {
     const world = makeWorld();
     world.script("guard", "", join(world.home, ".fx"));

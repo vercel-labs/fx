@@ -7,6 +7,8 @@ const fmt_rt = @import("../../shared/fmt_rt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const host_hooks = @import("../../hooks_host/hooks.zig");
 const hooks_lib = @import("libfx_hooks");
+const mcp_tool_names = @import("../../mcp/tool_names.zig");
+const permissions = @import("../../permissions/permissions.zig");
 const types = @import("../../shared/types.zig");
 const runtime_deps = @import("deps.zig");
 const runtime_lifecycle = @import("lifecycle.zig");
@@ -47,14 +49,16 @@ pub fn notifyAttention(
 
 /// The hook scope for a lifecycle context: the main session's ID, the folder,
 /// and the agent that does the step.
-const HookTool = struct { name: []const u8, permission_name: ?[]const u8 = null };
+const HookTool = struct { name: []const u8, permission_name: ?[]const u8 = null, mcp: bool = false };
+
+const mcp_name_rules: hooks_lib.McpNameRules = .{ .older_name = mcp_tool_names.olderFxAliasOf, .allow_stands = permissions.mcpAllowStands };
 
 fn hookToolOf(call: types.ToolCall) HookTool {
     if (call.toolbox_lookup) |lookup| {
         if (std.mem.eql(u8, lookup.permission, "skill")) return .{ .name = "skill", .permission_name = call.name };
     }
     const mcp_name = if (types.isMcpToolName(call.name)) if (call.mcp_permission) |mcp_permission| mcp_permission.name else null else null;
-    return .{ .name = call.name, .permission_name = mcp_name };
+    return .{ .name = call.name, .permission_name = mcp_name, .mcp = mcp_name != null };
 }
 
 pub fn scopeForLifecycle(lifecycle: runtime_lifecycle.LifecycleContext) host_hooks.Scope {
@@ -206,6 +210,7 @@ pub const TurnEvents = struct {
             .tool_name = hook_tool.name,
             .tool_input = input,
             .tool_permission_name = hook_tool.permission_name,
+            .mcp_name_rules = if (hook_tool.mcp) mcp_name_rules else null,
         }, self.scope, self.cancel);
         if (self.cancel.requested()) return error.Cancelled;
         self.pushMessages(outcome.messages);
@@ -230,6 +235,7 @@ pub const TurnEvents = struct {
             .tool_input = input,
             .tool_result = result,
             .tool_permission_name = hook_tool.permission_name,
+            .mcp_name_rules = if (hook_tool.mcp) mcp_name_rules else null,
         }, self.scope, self.cancel) catch |err| switch (err) {
             error.Cancelled => return null,
             error.OutOfMemory => return error.OutOfMemory,

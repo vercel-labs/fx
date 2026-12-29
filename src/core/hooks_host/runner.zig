@@ -480,13 +480,10 @@ fn callIdOf(comptime tag: Tag, event: hooks_lib.Payload(tag)) ?[]const u8 {
     };
 }
 
-fn fitsEvent(hook: hooks_lib.Hook, comptime tag: Tag, event: hooks_lib.Payload(tag)) bool {
+fn fitOf(hook: hooks_lib.Hook, comptime tag: Tag, event: hooks_lib.Payload(tag)) hooks_lib.Fit {
     return switch (tag) {
-        .pre_tool_use => hooks_lib.fits(hook, tag, event.tool_name) or
-            (event.tool_permission_name != null and hooks_lib.fits(hook, tag, event.tool_permission_name)),
-        .post_tool_use => hooks_lib.fits(hook, tag, event.tool_name) or
-            (event.tool_permission_name != null and hooks_lib.fits(hook, tag, event.tool_permission_name)),
-        else => hooks_lib.fits(hook, tag, null),
+        .pre_tool_use, .post_tool_use => hooks_lib.fitsTool(hook, tag, event.tool_name, event.tool_permission_name, event.mcp_name_rules),
+        else => if (hooks_lib.fits(hook, tag, null)) .yes else .no,
     };
 }
 
@@ -659,6 +656,7 @@ fn maskEvent(arena: Allocator, comptime tag: Tag, event: hooks_lib.Payload(tag))
             .tool_name = try maskString(arena, event.tool_name),
             .tool_input = try maskToolInput(arena, event.tool_input),
             .tool_permission_name = if (event.tool_permission_name) |name| try maskString(arena, name) else null,
+            .mcp_name_rules = event.mcp_name_rules,
         },
         .post_tool_use => .{
             .tool_use_id = try maskString(arena, event.tool_use_id),
@@ -666,6 +664,7 @@ fn maskEvent(arena: Allocator, comptime tag: Tag, event: hooks_lib.Payload(tag))
             .tool_input = try maskToolInput(arena, event.tool_input),
             .tool_result = try maskString(arena, event.tool_result),
             .tool_permission_name = if (event.tool_permission_name) |name| try maskString(arena, name) else null,
+            .mcp_name_rules = event.mcp_name_rules,
         },
         .user_prompt_submit => .{ .prompt = try maskString(arena, event.prompt) },
         .stop => event,
@@ -827,6 +826,7 @@ fn runCommand(
     comptime tag: Tag,
     file_path: []const u8,
     hook: hooks_lib.Hook,
+    allow_stands: bool,
     stdin: []const u8,
     at: Scope,
     environment: *const std.process.Environ.Map,
@@ -855,7 +855,11 @@ fn runCommand(
         writeRunLog(log_target, tag.fileName(), hook.id, "stopped", started_wall_ms, duration_ms);
         return .{ .duration_ms = duration_ms, .stopped = true };
     }
-    const answer = try hooks_lib.readAnswer(arena, tag, finished.exit, finished.output);
+    var answer = try hooks_lib.readAnswer(arena, tag, finished.exit, finished.output);
+    if (answer == .allow and !allow_stands) {
+        debug_trace.logf("hooks", "hook {s} matched a name that several MCP tools can have, so its allow is no decision", .{hook.id});
+        answer = .none;
+    }
     if (trace) |run| steps.answer(run.agent, run.run_id, run.name, answerValue(answer));
     writeRunLog(log_target, tag.fileName(), hook.id, answerLogDecision(answer), started_wall_ms, duration_ms);
     return .{ .answer = answer, .duration_ms = duration_ms, .stopped = false };
@@ -911,6 +915,7 @@ fn TaskSlot(comptime tag: Tag) type {
                         tag,
                         self.entry.file_path,
                         hook,
+                        self.entry.allow_stands,
                         self.shared.stdin,
                         self.shared.at,
                         self.shared.environment,
@@ -961,6 +966,7 @@ pub fn runSingle(
         tag,
         file_path,
         hook,
+        true,
         stdin,
         at,
         &environment,
@@ -1003,8 +1009,11 @@ fn runWithSnapshot(
     defer matched.deinit(arena);
     for (snapshot.entries) |entry| {
         if (entry.hook.event != tag or entry.trust_state == .disabled) continue;
-        if (!fitsEvent(entry.hook, tag, event)) continue;
-        try matched.append(arena, entry);
+        const fit = fitOf(entry.hook, tag, event);
+        if (fit == .no) continue;
+        var fitting = entry;
+        fitting.allow_stands = fit == .yes;
+        try matched.append(arena, fitting);
     }
     const run_id = try fireAndMatch(hooks, arena, agent, tag, event, matched.items);
     return runMatched(hooks, arena, snapshot, tag, event, at, cancel, run_id, matched.items);

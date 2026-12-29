@@ -22,11 +22,46 @@ pub fn fits(hook: types.Hook, tag: types.Tag, tool_name: ?[]const u8) bool {
     }
 }
 
+/// How a hook fits a tool call. A hook that fits with `.no_allow` runs and can deny, but its allow is no decision.
+pub const Fit = enum { no, no_allow, yes };
+
+/// `fits` for a tool that can have a second name. A hook fits by either name. For an MCP tool, an allow stands only
+/// as `rules` says, because its second name can be several tools' name. A pattern that spells out a name an older fx
+/// gave the tool still fits, so an update never takes away a hook that denies.
+pub fn fitsTool(hook: types.Hook, tag: types.Tag, tool_name: []const u8, second_name: ?[]const u8, rules: ?types.McpNameRules) Fit {
+    if (hook.event != tag) return .no;
+    const patterns = hook.tool orelse return .yes;
+    var best: Fit = .no;
+    for (patterns) |pattern| {
+        const on_name = nameFits(pattern, tool_name);
+        const on_second = nameFits(pattern, second_name orelse tool_name);
+        const mcp = rules orelse {
+            if (on_name or on_second) return .yes;
+            continue;
+        };
+        const exact = !std.mem.endsWith(u8, pattern, "*");
+        if (on_name or on_second) {
+            if (mcp.allow_stands(on_name, on_second, exact)) return .yes;
+            best = .no_allow;
+        } else if (exact and mcp.older_name(pattern, second_name orelse tool_name)) {
+            best = .no_allow;
+        }
+    }
+    return best;
+}
+
 fn nameFits(pattern: []const u8, tool_name: []const u8) bool {
     if (pattern.len > 0 and pattern[pattern.len - 1] == '*') {
         return std.mem.startsWith(u8, tool_name, pattern[0 .. pattern.len - 1]);
     }
     return std.mem.eql(u8, pattern, tool_name);
+}
+
+/// Whether a pattern can fit a tool as it is written: one name, with at most one `*`, at its end. No tool has a
+/// `*` or a `|` in its name, so another pattern would never fit, and its hook would guard nothing.
+pub fn validPattern(pattern: []const u8) bool {
+    const stem = if (std.mem.endsWith(u8, pattern, "*")) pattern[0 .. pattern.len - 1] else pattern;
+    return std.mem.findAny(u8, stem, "*| \t\r\n") == null;
 }
 
 /// Names another agent uses for a tool fx has, and the fx tool name for each.
@@ -170,4 +205,57 @@ fn expectedNameFits(pattern: []const u8, tool_name: []const u8) bool {
         return std.mem.startsWith(u8, tool_name, pattern[0 .. pattern.len - 1]);
     }
     return std.mem.eql(u8, pattern, tool_name);
+}
+
+test "an MCP hook fits by either name, and its allow stands only for the tool the pattern names" {
+    const rules: types.McpNameRules = .{
+        // `permissions.mcpAllowStands` and a stand-in for `tool_names.olderFxAliasOf`: this module imports only std.
+        .older_name = struct {
+            fn call(written: []const u8, permission_name: []const u8) bool {
+                return written.len == permission_name.len + 2 and std.mem.startsWith(u8, written, permission_name) and std.mem.endsWith(u8, written, "_2");
+            }
+        }.call,
+        .allow_stands = struct {
+            fn call(on_alias: bool, on_permission: bool, exact: bool) bool {
+                return on_alias and (exact or on_permission);
+            }
+        }.call,
+    };
+    const hashed = "mcp_files_read_page_1ab767d02ee36b6a";
+    const plain = "mcp_files_read_page";
+    const cut_alias = "mcp_long-server_039eb2aa06e6c0cf";
+    const cut_permission = "mcp_long-server-two_send";
+    const Case = struct { patterns: ?[]const []const u8, alias: []const u8, permission: ?[]const u8, rules: ?types.McpNameRules = rules, want: Fit };
+    for ([_]Case{
+        .{ .patterns = null, .alias = hashed, .permission = plain, .want = .yes },
+        .{ .patterns = &.{plain}, .alias = plain, .permission = plain, .want = .yes },
+        .{ .patterns = &.{plain}, .alias = plain, .permission = null, .want = .yes },
+        .{ .patterns = &.{hashed}, .alias = hashed, .permission = plain, .want = .yes },
+        // The permission name can be another tool's name too.
+        .{ .patterns = &.{plain}, .alias = hashed, .permission = plain, .want = .no_allow },
+        .{ .patterns = &.{"mcp_files_*"}, .alias = hashed, .permission = plain, .want = .yes },
+        // A cut alias can start like another server's tools.
+        .{ .patterns = &.{"mcp_long-server_*"}, .alias = cut_alias, .permission = cut_permission, .want = .no_allow },
+        .{ .patterns = &.{ plain, hashed }, .alias = hashed, .permission = plain, .want = .yes },
+        .{ .patterns = &.{plain ++ "_2"}, .alias = hashed, .permission = plain, .want = .no_allow },
+        .{ .patterns = &.{plain ++ "_2"}, .alias = plain, .permission = null, .want = .no_allow },
+        .{ .patterns = &.{plain ++ "_2*"}, .alias = hashed, .permission = plain, .want = .no },
+        .{ .patterns = &.{"mcp_other_*"}, .alias = hashed, .permission = plain, .want = .no },
+        // The second name of any other tool counts in full.
+        .{ .patterns = &.{"toolbox"}, .alias = "skill", .permission = "toolbox", .rules = null, .want = .yes },
+        .{ .patterns = &.{"shell"}, .alias = "skill", .permission = "toolbox", .rules = null, .want = .no },
+    }, 0..) |case, index| {
+        const hook: types.Hook = .{ .id = "h", .event = .pre_tool_use, .command = "c", .tool = case.patterns };
+        errdefer std.debug.print("case {d}\n", .{index});
+        try std.testing.expectEqual(case.want, fitsTool(hook, .pre_tool_use, case.alias, case.permission, case.rules));
+        try std.testing.expectEqual(Fit.no, fitsTool(hook, .post_tool_use, case.alias, case.permission, case.rules));
+    }
+}
+
+test "a pattern is one name with at most one star, at its end" {
+    for ([_][]const u8{ "*", "shell", "shell*", "mcp_github_*", "mcp_my-server_a.b" }) |pattern| try std.testing.expect(validPattern(pattern));
+    for ([_][]const u8{ "sh*ll", "*shell", "shell**", "shell|read_file", "mcp_x_*_y", "shell ", "shell, read_file" }) |pattern| {
+        errdefer std.debug.print("pattern: {s}\n", .{pattern});
+        try std.testing.expect(!validPattern(pattern));
+    }
 }

@@ -116,6 +116,8 @@ pub const Entry = struct {
     trust_state: trust.State,
     /// The name in the trace: the id, or `project:<id>` when the own file has a hook with the same id.
     trace_name: []const u8,
+    /// Set for one tool call: false when the hook matched only by a name that several MCP tools can have.
+    allow_stands: bool = true,
 };
 
 /// An id that both files have. The two hooks stay separate: each has its own trust, and each can block. A rule that

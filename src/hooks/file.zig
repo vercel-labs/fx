@@ -28,6 +28,7 @@ pub const Problem = struct {
         duplicate_id: []const u8,
         event_not_list,
         tool_name: struct { tool: []const u8, right: []const u8 },
+        bad_tool_pattern: []const u8,
         old_matcher_not_supported: []const u8,
     };
 };
@@ -297,7 +298,9 @@ fn parseHook(arena: Allocator, tag: types.Tag, event_name: []const u8, index: us
     if (obj.get("tool")) |value| {
         tool = (try toolList(arena, value)) orelse return hookFailure(place, .{ .invalid_value = "tool" });
         for (tool.?) |name| {
-            if (match.fxNameFor(name)) |right| return hookFailure(place, .{ .tool_name = .{ .tool = name, .right = right } });
+            const stem = std.mem.trimEnd(u8, name, "*");
+            if (match.fxNameFor(stem)) |right| return hookFailure(place, .{ .tool_name = .{ .tool = name, .right = right } });
+            if (!match.validPattern(name)) return hookFailure(place, .{ .bad_tool_pattern = name });
         }
     }
     var timeout: u32 = limits.default_timeout_seconds;
@@ -1131,8 +1134,9 @@ test "C18: a tool name another agent uses is a problem that names the fx tool" {
         .hooks => |value| value,
         else => return error.TestUnexpectedResult,
     };
-    try std.testing.expectEqual(@as(usize, 1), wildcard_loaded.hooks.len);
-    try std.testing.expectEqual(@as(usize, 0), wildcard_loaded.problems.len);
+    try std.testing.expectEqual(@as(usize, 0), wildcard_loaded.hooks.len);
+    try std.testing.expectEqual(@as(usize, 1), wildcard_loaded.problems.len);
+    try std.testing.expectEqualStrings("shell", wildcard_loaded.problems[0].wrong.tool_name.right);
 
     const own = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}");
     switch (own) {

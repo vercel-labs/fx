@@ -17,6 +17,7 @@ pub const Payload = types.Payload;
 pub const Event = types.Event;
 pub const IfBroken = types.IfBroken;
 pub const Hook = types.Hook;
+pub const McpNameRules = types.McpNameRules;
 pub const Source = types.Source;
 
 pub const ParsedFile = file.ParsedFile;
@@ -27,6 +28,8 @@ pub const Refusal = file.Refusal;
 pub const parseFile = file.parseFile;
 
 pub const fits = match_mod.fits;
+pub const fitsTool = match_mod.fitsTool;
+pub const Fit = match_mod.Fit;
 pub const hashInput = identity_mod.hashInput;
 pub const encodeInput = input_mod.encodeInput;
 

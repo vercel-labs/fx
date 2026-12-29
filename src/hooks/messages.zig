@@ -222,6 +222,7 @@ fn writeWrong(writer: *Writer, wrong: file.Problem.Wrong) Writer.Error!void {
         .invalid_value => |key| try words.say(writer, "has invalid \"{s}\"", .{key}),
         .duplicate_id => |id| try words.say(writer, "has the same id \"{s}\" twice", .{id}),
         .event_not_list => try writer.writeAll("must be a list"),
+        .bad_tool_pattern => |pattern| try words.say(writer, "has the tool \"{s}\", but a tool is one name, with a \"*\" only at its end", .{pattern}),
         .tool_name => |names| try words.say(writer, "has the tool \"{s}\", but fx calls it \"{s}\"", .{ names.tool, names.right }),
         .old_matcher_not_supported => |matcher| try words.say(
             writer,

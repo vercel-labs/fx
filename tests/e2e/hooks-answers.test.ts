@@ -2,6 +2,7 @@
 // Each test proves one row of area A of the hooks behavior list, with its ID in the name.
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
@@ -258,6 +259,88 @@ describe("[dev-experiment:hooks] what a hook answers", () => {
     expect(existsSync(world.toolRan)).toBe(true);
     expect(turn.code, turn.stderr).toBe(0);
   }, HOOK_TIMEOUT);
+
+  // MCP tools have two names: the alias that the model calls, which names one tool, and the permission name, which
+  // several tools can have. An fx before hashed aliases cut a long name at 64 bytes and gave a clashing one `_2`.
+  function serveMcp(w: HookWorld, servers: Record<string, string[]>): (server: string) => string[] {
+    const calls = (server: string) => join(w.top, `calls-${server}.jsonl`);
+    const mcp: Record<string, unknown> = {};
+    for (const [server, tools] of Object.entries(servers)) {
+      const listed = join(w.top, `tools-${server}.json`);
+      writeFileSync(listed, JSON.stringify(tools));
+      mcp[server] = { type: "local", command: [process.execPath, MCP_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: listed, FX_MCP_CALL_LOG: calls(server) } };
+    }
+    writeFileSync(join(w.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+    return (server) => existsSync(calls(server)) ? readFileSync(calls(server), "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+  }
+
+  function hashedAlias(server: string, tool: string): string {
+    const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
+    const hash = createHash("sha256").update(`${Buffer.byteLength(server)}:${server}${tool}`).digest("hex").slice(0, 16);
+    return `${`mcp_${spell(server)}_${spell(tool)}`.slice(0, 47)}_${hash}`;
+  }
+
+  const runMcp = (alias: string) => [fakeGatewayToolCall("call_1", "toolbox", { run: alias, arguments: { text: "a" } }), fakeGatewayFinalText("done")];
+  const SHORT_SERVER = "t".repeat(20) + "-long-server-name-for-t";
+  const LONG_SERVER = SHORT_SERVER + "he-gate-check-xyz";
+
+  for (const [name, tool, servers, server, called, run, allowed] of [
+    ["its exact name", "mcp_files_read_page", { files: ["read_page", "read.page"] }, "files", "read_page", "mcp_files_read_page", true],
+    ["another tool with the same permission name", "mcp_files_read_page", { files: ["read_page", "read.page"] }, "files", "read.page", hashedAlias("files", "read.page"), false],
+    ["its hashed name", hashedAlias("files", "read.page"), { files: ["read_page", "read.page"] }, "files", "read.page", hashedAlias("files", "read.page"), true],
+    ["a pattern for its server", `mcp_${SHORT_SERVER}_*`, { [SHORT_SERVER]: ["x"], [LONG_SERVER]: ["send_message"] }, SHORT_SERVER, "x", `mcp_${SHORT_SERVER}_x`, true],
+    ["a pattern for a server whose name starts the same", `mcp_${SHORT_SERVER}_*`, { [SHORT_SERVER]: ["x"], [LONG_SERVER]: ["send_message"] }, LONG_SERVER, "send_message", hashedAlias(LONG_SERVER, "send_message"), false],
+  ] as Array<[string, string, Record<string, string[]>, string, string, string, boolean]>) {
+    test(`[A43] an allow for ${name} ${allowed ? "runs" : "does not run"} the MCP tool without a question`, async () => {
+      world = fresh();
+      const calls = serveMcp(world, servers);
+      world.writeOwn({ hooks: { PreToolUse: [{ id: "allow-one", tool, command: world.answers("allow-one", { decision: "allow" }) }] } });
+      await world.trust();
+      const turn = await world.ask("Run the tool.", runMcp(run), { flags: ["--no-save"], env: { FX_PERMISSION_MODE: "ask" } });
+      expectHookRan(world, "allow-one");
+      expect(calls(server)).toEqual(allowed ? [called] : []);
+      expect(turn.code, turn.stderr).toBe(allowed ? 0 : 1);
+      if (!allowed) expect(turn.json?.error).toBe("NonInteractivePermissionRequired");
+    }, HOOK_TIMEOUT);
+  }
+
+  const CUT_SERVER = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
+  for (const [name, tool, server, tools, called] of [
+    ["cut", `mcp_${CUT_SERVER}_send_message`.slice(0, 64), CUT_SERVER, ["send_message"], "send_message"],
+    ["numbered", "mcp_fixture_get_item_2", "fixture", ["get_item", "get.item"], "get.item"],
+    ["cut and numbered", `${`mcp_${CUT_SERVER}_send_message`.slice(0, 62)}_2`, CUT_SERVER, ["send_message"], "send_message"],
+  ] as Array<[string, string, string, string[], string]>) {
+    test(`[A44] a deny written with a name an older fx ${name} still stops the MCP tool, and an allow does not count`, async () => {
+      world = fresh({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      const calls = serveMcp(world, { [server]: tools });
+      const run = () => runMcp(hashedAlias(server, called));
+      const post = world.script("after");
+      world.writeOwn({
+        hooks: {
+          PreToolUse: [{ id: "older", tool, command: world.answers("older", { decision: "deny", reason: "older name" }) }],
+          PostToolUse: [{ id: "after", tool, command: post }],
+        },
+      });
+      await world.trust();
+      await world.ask("Run the tool.", run(), { flags: ["--auto", "--no-save"] });
+      expectHookRan(world, "older");
+      expect(calls(server)).toEqual([]);
+
+      world.writeOwn({ hooks: { PostToolUse: [{ id: "after", tool, command: post }] } });
+      const allowed = await world.ask("Run the tool.", run(), { flags: ["--auto", "--no-save"] });
+      expect(allowed.code, allowed.stderr).toBe(0);
+      expect(calls(server)).toEqual([called]);
+      expectHookRan(world, "after");
+
+      writeFileSync(join(world.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      world.writeOwn({ hooks: { PreToolUse: [{ id: "allow-older", tool, command: world.answers("allow-older", { decision: "allow" }) }] } });
+      await world.trust();
+      const asked = await world.ask("Run the tool.", run(), { flags: ["--no-save"], env: { FX_PERMISSION_MODE: "ask" } });
+      expectHookRan(world, "allow-older");
+      expect(asked.json?.error).toBe("NonInteractivePermissionRequired");
+      expect(calls(server)).toEqual([called]);
+    }, HOOK_TIMEOUT);
+  }
 
   test("[A11] a tool pattern for an MCP server runs for that server's tools only", async () => {
     world = fresh({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });

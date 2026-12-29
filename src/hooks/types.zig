@@ -37,6 +37,15 @@ pub const Tag = enum {
 /// The kind of attention a Notification hook is told about.
 pub const NotificationKind = enum { permission_prompt, question };
 
+/// fx's own rules for the names of an MCP tool. A tool's name in a call is its alias, which names one tool. Its
+/// permission name is what permission rules spell, and several tools can have the same one.
+pub const McpNameRules = struct {
+    /// Whether an older fx could have given the tool with `permission_name` the name `written`.
+    older_name: *const fn (written: []const u8, permission_name: []const u8) bool,
+    /// Whether an allow stands for a pattern that matched these names. `exact` is false for a pattern with a `*`.
+    allow_stands: *const fn (on_alias: bool, on_permission: bool, exact: bool) bool,
+};
+
 const PreToolUse = struct {
     tool_use_id: []const u8,
     tool_name: []const u8,
@@ -45,6 +54,8 @@ const PreToolUse = struct {
     /// For an MCP tool, the name permission rules use beside the tool name.
     /// Hook matching tests both names; stdin still carries only `tool_name`.
     tool_permission_name: ?[]const u8 = null,
+    /// Set for an MCP tool.
+    mcp_name_rules: ?McpNameRules = null,
 };
 
 const PostToolUse = struct {
@@ -55,6 +66,8 @@ const PostToolUse = struct {
     tool_result: []const u8,
     /// For an MCP tool, the name permission rules use beside the tool name.
     tool_permission_name: ?[]const u8 = null,
+    /// Set for an MCP tool.
+    mcp_name_rules: ?McpNameRules = null,
 };
 
 const UserPromptSubmit = struct { prompt: []const u8 };
