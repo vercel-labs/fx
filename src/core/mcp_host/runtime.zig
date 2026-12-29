@@ -3353,7 +3353,16 @@ pub const Runtime = struct {
     /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
     /// says is already in the report.
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
-        if (signInEvent(notice)) |event| sign_in_events.record(event.server, event.kind, reason);
+        if (signInEvent(notice)) |event| {
+            sign_in_events.record(event.server, event.kind, reason);
+            debug_trace.eventf(
+                "mcp",
+                "mcp_sign_in_ended",
+                .{},
+                "v=1 server={s} kind={s} reason={s}",
+                .{ event.server, @tagName(event.kind), reason.name() },
+            );
+        }
         r.notify(notice);
     }
 
