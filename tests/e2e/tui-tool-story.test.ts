@@ -6491,11 +6491,14 @@ type FuzzCall = {
 
 type FuzzResult = { raw: string; json?: Record<string, unknown> };
 
-const FUZZ_FIXED_SEEDS = [0x5eed1224, 0x5eed1225, 0x5eed1226] as const;
+const FUZZ_FIRST_SEED = 0x5eed1224;
+/** Fixed seeds for the subagent message fuzz test. */
+const FUZZ_MESSAGE_RUNS = 16;
 
-function fuzzSeeds(): number[] {
+/** `count` fixed seeds, or only `FX_ROWS_FUZZ_SEED` to replay a failed run. */
+function fuzzSeeds(count: number): number[] {
   const raw = process.env.FX_ROWS_FUZZ_SEED;
-  if (raw === undefined || raw.trim() === "") return [...FUZZ_FIXED_SEEDS];
+  if (raw === undefined || raw.trim() === "") return Array.from({ length: count }, (_, i) => FUZZ_FIRST_SEED + i);
   const value = Number(raw);
   if (!Number.isInteger(value)) throw new Error(`FX_ROWS_FUZZ_SEED must be an integer, got ${raw}`);
   return [value >>> 0];
@@ -6886,7 +6889,7 @@ function fuzzCheckGroup(screen: string, group: number, calls: readonly FuzzCall[
 test.skipIf(!tmuxAvailable())(
   "subagent message rows: fuzz random and broken subagent messages show causes without message text",
   async () => {
-    for (const seed of fuzzSeeds()) {
+    for (const seed of fuzzSeeds(FUZZ_MESSAGE_RUNS)) {
     const groups = fuzzBuildGroups(seed);
     const allMarkers = new Map<string, string>();
     for (const group of groups) for (const call of group) if (call.marker) allMarkers.set(call.marker, `${call.kind} ${call.id}`);
@@ -6994,7 +6997,7 @@ test.skipIf(!tmuxAvailable())(
       const afterResume = await resumed.waitForReplyAndTurnEnd("FUZZ_AFTER_RESUME_OK", TIMEOUT);
       expect(afterResume.toLowerCase(), `seed ${seed}: panic or internal error after resume prompt`).not.toMatch(/\bpanic\b|internal error/);
     } catch (err) {
-      console.error(`ROWS_FUZZ_FAIL seed=${seed} call=${currentCall}`);
+      console.error(`ROWS_FUZZ_FAIL seed=${seed} call=${currentCall} replay: FX_ROWS_FUZZ_SEED=${seed}`);
       throw err;
     }
     }
@@ -7096,7 +7099,7 @@ for (const screen of FULL_SCREENS) {
 test.skipIf(!tmuxAvailable())(
   "a full screen never shows more than one blank row above the status line, for seeded calls and resizes",
   async () => {
-    for (const seed of fuzzSeeds()) {
+    for (const seed of fuzzSeeds(3)) {
       const rng = fuzzRng(seed);
       const pick = (count: number) => rng.int(count);
       const randomCall = (id: string): ScreenCall => {
