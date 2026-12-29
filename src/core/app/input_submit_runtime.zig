@@ -1374,7 +1374,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
             var prompt_snapshot: ?app_hooks_runtime.PromptSnapshot = if (app_hooks_runtime.Runtime(App).enabled(app))
                 app_hooks_runtime.Runtime(App).capturePrompt(app, agents.screenAgentOf(app), visual_text.text) catch |err| blk: {
-                    debug_trace.logf("hooks", "dropped prompt snapshot reason=capture_failed bytes={d} images={d} err={s}", .{ visual_text.text.len, agents.screenAgentOf(app).pending_images.items.len, @errorName(err) });
+                    debug_trace.logf("hooks", "dropped prompt snapshot reason=capture_failed bytes={d} images={d} err={t}", .{ visual_text.text.len, agents.screenAgentOf(app).pending_images.items.len, err });
                     break :blk null;
                 }
             else

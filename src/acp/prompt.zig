@@ -2958,7 +2958,7 @@ fn pushPromptHookMessage(state: *server.ServerState, arena: Allocator, session_i
         .session_id = session_id,
     };
     pushHookNotice(@ptrCast(&ctx), tone, message) catch |err| {
-        debug_trace.logf("hooks", "dropped a prompt hook notice: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "dropped a prompt hook notice: {t}", .{err});
     };
 }
 
@@ -3003,7 +3003,7 @@ fn checkPromptHooks(state: *server.ServerState, alloc: Allocator, session: *serv
     // session log, and ends as cancelled.
     if (flag.load(.acquire)) return null;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     var watch: PromptCheckWatch = .{};
     var select_buffer: [2]PromptCheckEvent = undefined;
@@ -6664,17 +6664,17 @@ pub fn deliverHookNotification(raw: *anyopaque, session_id: []const u8, text: []
         return;
     }
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     const plain = stripAnsiAlloc(arena, text) catch return;
     var notice: std.Io.Writer.Allocating = .init(arena);
-    defer notice.deinit();
+    defer mem_utils.deinit_writer_allocating(&notice);
     acp_types.writeNotice(&notice.writer, "warning", plain) catch return;
     var update: std.Io.Writer.Allocating = .init(arena);
-    defer update.deinit();
+    defer mem_utils.deinit_writer_allocating(&update);
     acp_types.writeSessionUpdate(&update.writer, session_id, notice.writer.buffered()) catch return;
     state.writer.writeNotification(arena, "session/update", update.writer.buffered()) catch |err| {
-        debug_trace.logf("hooks", "dropped notification hook notice: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("hooks", "dropped notification hook notice: bytes={d}: {t}", .{ text.len, err });
     };
 }
 

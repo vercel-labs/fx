@@ -5,6 +5,8 @@
 //! long the hook took: never a prompt, command, or answer text.
 
 const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
 const io_mod = @import("../shared/io.zig");
@@ -42,15 +44,15 @@ pub fn oldPath(alloc: Allocator, home: []const u8) Allocator.Error![]u8 {
 /// One compact JSON line ending in a newline. The caller frees the result.
 pub fn line(alloc: Allocator, entry: Entry) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     const writer = &out.writer;
-    writer.print("{{\"time_ms\":{d},\"event\":", .{entry.time_ms}) catch return error.OutOfMemory;
+    fmt_rt.print(writer, "{{\"time_ms\":{d},\"event\":", .{entry.time_ms}) catch return error.OutOfMemory;
     std.json.Stringify.encodeJsonString(entry.event, .{}, writer) catch return error.OutOfMemory;
     writer.writeAll(",\"hook\":") catch return error.OutOfMemory;
     std.json.Stringify.encodeJsonString(entry.hook, .{}, writer) catch return error.OutOfMemory;
     writer.writeAll(",\"decision\":") catch return error.OutOfMemory;
     std.json.Stringify.encodeJsonString(entry.decision, .{}, writer) catch return error.OutOfMemory;
-    writer.print(",\"duration_ms\":{d}}}\n", .{entry.duration_ms}) catch return error.OutOfMemory;
+    fmt_rt.print(writer, ",\"duration_ms\":{d}}}\n", .{entry.duration_ms}) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
@@ -58,12 +60,12 @@ pub fn line(alloc: Allocator, entry: Entry) Allocator.Error![]u8 {
 /// one trace line instead; it never fails the hook run.
 pub fn append(alloc: Allocator, home: []const u8, entry: Entry) void {
     const text = line(alloc, entry) catch |err| {
-        debug_trace.logf("hooks", "dropped hook log line: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "dropped hook log line: {t}", .{err});
         return;
     };
     defer alloc.free(text);
     appendText(alloc, home, text) catch |err| {
-        debug_trace.logf("hooks", "dropped hook log line: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "dropped hook log line: {t}", .{err});
     };
 }
 

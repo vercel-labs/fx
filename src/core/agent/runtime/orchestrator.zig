@@ -11224,7 +11224,7 @@ fn giveBackBlockedPrompt(
     if (std.mem.trim(u8, job.prompt, " \t\r\n").len == 0 and job.images.len == 0) return;
     const give_back = deps.give_back_prompt orelse return;
     give_back(deps.ctx, job.prompt, job.input_id) catch |err| {
-        debug_trace.logf("agent", "blocked prompt kept out of composer turn_id={d} prompt_bytes={d} err={s}", .{ finalization.turn_id, job.prompt.len, @errorName(err) });
+        debug_trace.logf("agent", "blocked prompt kept out of composer turn_id={d} prompt_bytes={d} err={t}", .{ finalization.turn_id, job.prompt.len, err });
         return;
     };
     finalization.given_back = true;

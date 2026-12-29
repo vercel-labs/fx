@@ -2,6 +2,8 @@
 //! trust file, runs one hook for `fx hook test`, and reads the run log.
 
 const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const hooks_lib = @import("libfx_hooks");
 const runner = @import("runner.zig");
 const loader = @import("loader.zig");
@@ -144,14 +146,14 @@ pub const TrustReview = struct {
     }
 
     pub fn deinit(self: *TrustReview) void {
-        self.arena.deinit();
+        mem_utils.deinit_arena_ref(&self.arena);
         self.* = undefined;
     }
 };
 
 pub fn reviewTrust(alloc: Allocator, home: []const u8, workspace_root: []const u8) Allocator.Error!TrustReview {
     var result: TrustReview = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
-    errdefer result.arena.deinit();
+    errdefer mem_utils.deinit_arena_ref(&result.arena);
     const arena = result.arena.allocator();
     const ws = try realWorkspace(arena, workspace_root);
     result.workspace = ws;
@@ -237,7 +239,7 @@ pub fn approveListed(
     listed: []const trust.ReviewedHook,
 ) trust.Error!bool {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     const ws = try realWorkspace(arena, workspace_root);
     const change = try trust.approve(arena, home, ws, listed, .trust);
@@ -405,7 +407,7 @@ fn writeTempAndVerify(arena: Allocator, path: []const u8, display: []const u8, e
         else => return try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) }),
     }
     const permissions = existing_permissions orelse std.Io.File.Permissions.fromMode(0o600);
-    const temp_path = try arena.print("{s}.tmp", .{path});
+    const temp_path = try fmt_rt.allocPrint(arena, "{s}.tmp", .{path});
     std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
     var cleanup = true;
     defer if (cleanup) std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};

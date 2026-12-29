@@ -3,6 +3,7 @@
 //! Hook trust keeps its approval rule on top.
 
 const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
 const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
@@ -443,7 +444,7 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) (std.mem.Allocator.Err
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TrustFileInvalid,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
 
     if (parsed.value != .object) return error.TrustFileInvalid;
     const root = parsed.value.object;
@@ -487,7 +488,7 @@ fn isKnownKey(key: []const u8) bool {
 
 fn valueText(alloc: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
     json.write(value) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
@@ -708,7 +709,7 @@ pub fn save(alloc: std.mem.Allocator, file_path: []const u8, store: *const Store
 /// The store as the JSON text `save` writes. The caller owns the result.
 pub fn render(alloc: std.mem.Allocator, store: *const Store) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
     writeStore(&json, store) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
@@ -868,7 +869,7 @@ pub const Review = struct {
     check: ?Check = null,
 
     pub fn deinit(self: *Review) void {
-        self.arena.deinit();
+        mem_utils.deinit_arena_ref(&self.arena);
         self.* = undefined;
     }
 
@@ -888,7 +889,7 @@ pub const Facts = struct {
 /// folder needs trust. The hook layer adds the files that wait for trust and sets `check`.
 pub fn review(gpa: std.mem.Allocator, workspace_root: []const u8, facts: Facts) std.mem.Allocator.Error!Review {
     var result: Review = .{ .arena = .init(gpa), .workspace_root = &.{} };
-    errdefer result.arena.deinit();
+    errdefer mem_utils.deinit_arena_ref(&result.arena);
     const arena = result.arena.allocator();
     result.workspace_root = try arena.dupe(u8, workspace_root);
     result.trust_refused = facts.trust_refused;

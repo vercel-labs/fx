@@ -2,6 +2,8 @@
 //! hook scope, turns hook outcomes into messages and context, and writes the
 //! trace steps the hook runner does not write itself.
 const std = @import("std");
+const mem_utils = @import("../../shared/mem_utils.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const host_hooks = @import("../../hooks_host/hooks.zig");
 const hooks_lib = @import("libfx_hooks");
@@ -31,9 +33,9 @@ pub fn notifyAttention(
         .route_recovery => unreachable,
     };
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const text = if (nonEmpty(detail)) |value|
-        arena_state.allocator().print("{s}: {s}", .{ prefix, value }) catch {
+        fmt_rt.allocPrint(arena_state.allocator(), "{s}: {s}", .{ prefix, value }) catch {
             debug_trace.logf("hooks", "dropped notification hook run: out of memory", .{});
             return;
         }
@@ -124,13 +126,13 @@ pub const TurnEvents = struct {
 
     fn pushMessages(self: *const TurnEvents, messages: []const []const u8) void {
         for (messages) |message| self.deps.pushHookNotice(.warning, message) catch |err| {
-            debug_trace.logf("hooks", "dropped a hook notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped a hook notice: {t}", .{err});
         };
     }
 
     fn frameContext(arena: Allocator, event: []const u8, tool: ?[]const u8, text: []const u8) Allocator.Error![]u8 {
-        if (tool) |name| return arena.print("<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
-        return arena.print("<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
+        if (tool) |name| return fmt_rt.allocPrint(arena, "<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
+        return fmt_rt.allocPrint(arena, "<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
     }
 
     pub fn check(self: *TurnEvents, arena: Allocator) error{ OutOfMemory, Cancelled }!bool {
@@ -138,11 +140,11 @@ pub const TurnEvents = struct {
         const hooks = self.hooks.?;
         const report = try hooks.check(arena, self.scope, self.cancel);
         for (report.messages) |message| self.deps.pushHookNotice(.neutral, message) catch |err| {
-            debug_trace.logf("hooks", "dropped a hook notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped a hook notice: {t}", .{err});
         };
         if (report.stop) |stop_text| {
             self.deps.pushHookNotice(.warning, stop_text) catch |err| {
-                debug_trace.logf("hooks", "dropped a hook notice: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped a hook notice: {t}", .{err});
             };
             return false;
         }

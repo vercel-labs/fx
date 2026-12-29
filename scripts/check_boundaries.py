@@ -686,7 +686,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "src/core/folder_trust",
             "The folder trust module may import only std, its own files, shared basics, the workspace path helpers, the file identity type, and the fuzz helpers:",
             names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
-            paths=tuple(f"src/core/shared/{name}.zig" for name in ("fmt_rt", "collections", "io", "profile_paths", "debug_trace", "text_utils", "testing_fifo", "testing_tmpfs"))
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("fmt_rt", "mem_utils", "collections", "io", "profile_paths", "debug_trace", "text_utils", "testing_fifo", "testing_tmpfs"))
             + ("src/core/workspace/pathing.zig", "src/core/tooling/file_mutation_contract.zig"),
         ),
     ),
@@ -716,8 +716,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 "src/core/shared/debug_trace.zig",
                 "src/core/shared/dataless_policy_probe.zig",
                 "src/core/shared/error_words.zig",
+                "src/core/shared/fmt_rt.zig",
                 "src/core/shared/input_loop_guard.zig",
                 "src/core/shared/json_depth.zig",
+                "src/core/shared/mem_utils.zig",
                 "src/core/shared/net_connect.zig",
                 "src/core/shared/poll_once.zig",
                 "src/core/shared/process_group.zig",

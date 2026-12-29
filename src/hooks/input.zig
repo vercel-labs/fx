@@ -23,7 +23,6 @@ pub fn encodeInput(
     cwd: []const u8,
 ) Allocator.Error![]u8 {
     var out: Writer.Allocating = .init(arena);
-    defer out.deinit();
     writeInput(&out.writer, tag, payload, session_id, cwd) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }

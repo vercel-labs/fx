@@ -139,7 +139,7 @@ pub fn Runtime(comptime App: type) type {
                     true;
                 if (main_open and chatMatches(&app.main_agent, session_id)) {
                     app.main_agent.worker.pushEvent(c_alloc, .{ .semantic_notice = &notice }) catch |err| {
-                        debug_trace.logf("hooks", "dropped a notification hook notice session={s}: {s}", .{ session_id, @errorName(err) });
+                        debug_trace.logf("hooks", "dropped a notification hook notice session={s}: {t}", .{ session_id, err });
                     };
                     return;
                 }
@@ -148,7 +148,7 @@ pub fn Runtime(comptime App: type) type {
                 for (app.child_agents.items) |child| {
                     if (!chatMatches(&child.agent, session_id)) continue;
                     child.agent.worker.pushEvent(c_alloc, .{ .semantic_notice = &notice }) catch |err| {
-                        debug_trace.logf("hooks", "dropped a notification hook notice session={s}: {s}", .{ session_id, @errorName(err) });
+                        debug_trace.logf("hooks", "dropped a notification hook notice session={s}: {t}", .{ session_id, err });
                     };
                     return;
                 }

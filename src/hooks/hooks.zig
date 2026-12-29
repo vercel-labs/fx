@@ -54,4 +54,5 @@ test {
     _ = @import("merge.zig");
     _ = @import("messages.zig");
     _ = @import("limits.zig");
+    _ = @import("words.zig");
 }

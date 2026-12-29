@@ -3,6 +3,8 @@
 //! per-hook problems into the messages and stop text of behaviors.md.
 
 const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const hooks_lib = @import("libfx_hooks");
 const trust = @import("trust.zig");
 const steps = @import("steps.zig");
@@ -138,7 +140,7 @@ pub const Snapshot = struct {
 
     pub fn deinit(self: *Snapshot) void {
         const alloc = self.alloc;
-        self.arena.deinit();
+        mem_utils.deinit_arena_ref(&self.arena);
         alloc.destroy(self);
     }
 };
@@ -164,7 +166,7 @@ pub fn load(
 ) (Allocator.Error || error{Cancelled})!*Snapshot {
     if (cancel.requested()) return error.Cancelled;
     var temp_state = std.heap.ArenaAllocator.init(alloc);
-    defer temp_state.deinit();
+    defer mem_utils.deinit_arena_ref(&temp_state);
     const temp = temp_state.allocator();
 
     input_loop_guard.noteBlockingWork(.file_read);
@@ -279,7 +281,7 @@ pub fn load(
                 .file_display = project_display,
                 .source = .project,
                 .trust_state = stateOf(view, workspace_root, snapshot.project.path, .project, hook),
-                .trace_name = if (shared) try arena.print("project:{s}", .{hook.id}) else hook.id,
+                .trace_name = if (shared) try fmt_rt.allocPrint(arena, "project:{s}", .{hook.id}) else hook.id,
             });
         }
     }
@@ -456,7 +458,7 @@ fn loadFile(
 
 pub fn written(arena: Allocator, comptime func: anytype, args: anytype) Allocator.Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     @call(.auto, func, .{&out.writer} ++ args) catch return error.OutOfMemory;
     return arena.dupe(u8, out.written());
 }
@@ -480,7 +482,7 @@ pub fn duplicateText(arena: Allocator, duplicate: Duplicate) Allocator.Error![]c
 
 pub fn oldFormatText(arena: Allocator, file_name: []const u8, old: hooks_lib.OldFormat) Allocator.Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     hooks_lib.messages.writeOldFormat(&out.writer, file_name, old.new_text, old.removed_events) catch return error.OutOfMemory;
     for (old.skipped) |problem| {
         out.writer.writeAll("\n") catch return error.OutOfMemory;
@@ -524,7 +526,7 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         stop = try stopWithHint(arena, first);
     } else if (snapshot.trust_failed != null and (snapshot.own.exists or snapshot.project.exists)) {
         var raw: Writer.Allocating = .init(arena);
-        defer raw.deinit();
+        defer mem_utils.deinit_writer_allocating(&raw);
         hooks_lib.messages.writeTrustRefused(&raw.writer, trustDisplay(), trustFailureReason(snapshot.trust_failed.?)) catch return error.OutOfMemory;
         stop = try stopWithHint(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
     }
@@ -573,7 +575,7 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
     const hint: []const u8 = if (place == .terminal) "Run /trust." else "Run fx hook trust.";
     if (own_new.items.len > 0) {
         var raw: Writer.Allocating = .init(arena);
-        defer raw.deinit();
+        defer mem_utils.deinit_writer_allocating(&raw);
         hooks_lib.messages.writeNewOwnHooks(&raw.writer, ownDisplay(), own_new.items, hint) catch return error.OutOfMemory;
         try messages.append(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
     }
@@ -581,15 +583,15 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         const suffix = if (place == .terminal)
             ". Run /trust."
         else
-            try arena.print(": run fx hook trust in {s}.", .{snapshot.workspace_root});
+            try fmt_rt.allocPrint(arena, ": run fx hook trust in {s}.", .{snapshot.workspace_root});
         var raw: Writer.Allocating = .init(arena);
-        defer raw.deinit();
+        defer mem_utils.deinit_writer_allocating(&raw);
         hooks_lib.messages.writeNewProjectHooks(&raw.writer, project_new, project_display, suffix) catch return error.OutOfMemory;
         try messages.append(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
     }
     for (snapshot.gone) |gone| {
         var raw: Writer.Allocating = .init(arena);
-        defer raw.deinit();
+        defer mem_utils.deinit_writer_allocating(&raw);
         hooks_lib.messages.writeGoneHook(&raw.writer, gone.id, gone.file_display) catch return error.OutOfMemory;
         try messages.append(arena, try text_utils.dupeTerminalSafeText(arena, raw.written()));
     }

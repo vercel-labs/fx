@@ -234,7 +234,6 @@ fn brokenBlockedMessage(arena: Allocator, comptime tag: types.Tag, id: []const u
 
 fn formatMessage(arena: Allocator, comptime write: anytype, args: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    errdefer out.deinit();
     @call(.auto, write, .{&out.writer} ++ args) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }

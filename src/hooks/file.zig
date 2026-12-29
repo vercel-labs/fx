@@ -4,6 +4,7 @@ const std = @import("std");
 const limits = @import("limits.zig");
 const match = @import("match.zig");
 const types = @import("types.zig");
+const words = @import("words.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const max_json_depth: usize = 256;
@@ -430,7 +431,8 @@ const OldIdState = struct {
     arena: Allocator,
     fn generate(self: *OldIdState) Allocator.Error![]const u8 {
         while (true) {
-            const candidate = try self.arena.print("hook-{d}", .{self.next_new});
+            var digits: [words.max_digits]u8 = undefined;
+            const candidate = try std.mem.concat(self.arena, u8, &.{ "hook-", words.decimal(&digits, self.next_new) });
             self.next_new += 1;
             if (self.reserved.contains(candidate) or self.claimed.contains(candidate)) continue;
             try self.claimed.put(candidate, {});
@@ -541,7 +543,8 @@ fn convertOldHandler(
         } else {
             const text = timeout_value.number_string;
             const timeout = oldTimeout(text) orelse return hookFailure(place, .{ .bad_timeout = text });
-            try new_obj.put(arena, "timeout", .{ .number_string = try arena.print("{d}", .{timeout}) });
+            var digits: [words.max_digits]u8 = undefined;
+            try new_obj.put(arena, "timeout", .{ .number_string = try arena.dupe(u8, words.decimal(&digits, timeout)) });
         }
     }
     var decided: ?types.IfBroken = null;
@@ -635,7 +638,6 @@ fn convertOld(arena: Allocator, hooks_obj: std.json.ObjectMap) Allocator.Error!O
 /// allocated in `arena`; `parseFile` reads it back to the same hooks.
 pub fn writeNewFile(arena: Allocator, hooks: []const types.Hook) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    defer out.deinit();
     writeHooks(&out.writer, hooks) catch return error.OutOfMemory;
     return arena.dupe(u8, out.written());
 }

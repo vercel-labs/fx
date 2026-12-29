@@ -2,6 +2,7 @@
 //! text or JSON each prints. `fx hook` and the TUI's `/hook` both call `run`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -395,7 +396,7 @@ fn runChecked(ctx: Context, args: []const [:0]const u8) !u8 {
     };
     if (ctx.agent_is_fx) {
         if (agentRefusedWord(opts.command)) |word| {
-            const message = try alloc.print("fx hook {s} needs a person, so it does not run inside fx's own agent.", .{word});
+            const message = try fmt_rt.allocPrint(alloc, "fx hook {s} needs a person, so it does not run inside fx's own agent.", .{word});
             defer alloc.free(message);
             return writeHookFailure(alloc, ctx, opts.json, hookOutputKind(args), "TrustNeedsPerson", message);
         }
@@ -542,7 +543,7 @@ fn runTest(alloc: Allocator, ctx: Context, arena: Allocator, args: TestArgs, jso
                     try writeStdout(ctx, ", ");
                     try ctx.out.print("{f}", .{text_utils.terminalSafeTextLine(reason)});
                 }
-                try ctx.out.print(" ({d} ms)\n", .{result.duration_ms});
+                try fmt_rt.print(ctx.out, " ({d} ms)\n", .{result.duration_ms});
             }
             return exit_ok;
         },
@@ -723,10 +724,10 @@ fn runShow(alloc: Allocator, ctx: Context, arena: Allocator, id: []const u8, jso
                 }
                 try writeStdout(ctx, "\n");
             }
-            try ctx.out.print("timeout: {d}\n", .{row.hook.timeout});
+            try fmt_rt.print(ctx.out, "timeout: {d}\n", .{row.hook.timeout});
             try ctx.out.print("if_broken: {f}\n", .{text_utils.terminalSafeTextLine(@tagName(row.hook.if_broken))});
-            try ctx.out.print("event: {s}\n", .{row.hook.event.fileName()});
-            try ctx.out.print("state: {s}\n", .{hookStateText(row.state)});
+            try fmt_rt.print(ctx.out, "event: {s}\n", .{row.hook.event.fileName()});
+            try fmt_rt.print(ctx.out, "state: {s}\n", .{hookStateText(row.state)});
             try writeStdout(ctx, "file: ");
             try ctx.out.print("{f}\n", .{text_utils.terminalSafeTextLine(row.file)});
             return exit_ok;
@@ -797,7 +798,7 @@ pub fn statusHooks(arena: Allocator, enabled: bool, home: ?[]const u8, workspace
         return .unavailable;
     };
     const summary = loadSummary(arena, enabled, home_path, workspace_root) catch |err| {
-        debug_trace.logf("hooks", "status did not read the hooks: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "status did not read the hooks: {t}", .{err});
         return .unavailable;
     };
     return .{ .summary = summary };

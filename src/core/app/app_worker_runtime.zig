@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
@@ -2679,20 +2680,20 @@ pub fn Runtime(comptime App: type) type {
         fn noteImagesMissing(app: *App, images: usize) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             var buf: [192]u8 = undefined;
-            const body = std.mem.print(
+            const body = fmt_rt.bufPrint(
                 &buf,
                 "The returned prompt's {d} image{s} did not come back.",
                 .{ images, if (images == 1) "" else "s" },
             ) catch "The returned prompt's images did not come back.";
             app.writeDomainNotice(.{ .topic = "prompt", .tone = .warning, .body = body }, true) catch |err| {
-                debug_trace.logf("input", "dropped images_missing notice err={s}", .{@errorName(err)});
+                debug_trace.logf("input", "dropped images_missing notice err={t}", .{err});
             };
         }
 
         fn noteImagesKeptOut(app: *App, images: usize) !void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             var buf: [192]u8 = undefined;
-            const body = std.mem.print(
+            const body = fmt_rt.bufPrint(
                 &buf,
                 "The returned prompt came back after your draft, but its {d} image{s} could not go back into the draft.",
                 .{ images, if (images == 1) "" else "s" },

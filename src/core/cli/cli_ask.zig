@@ -2513,13 +2513,13 @@ fn checkAskHooks(ctx: *AskContext, alloc: Allocator) !?PromptRunResult {
     const hooks = if (ctx.hooks) |*value| value else return null;
     try ctx.checkCancellation();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const scope = askHookScope(ctx);
     const report = try hooks.check(arena_state.allocator(), scope, .{ .flag = ctx.cancelFlag() });
     try ctx.checkCancellation();
     for (report.messages) |message| {
         pushHookNotice(@ptrCast(ctx), .neutral, message) catch |err| {
-            debug_trace.logf("hooks", "dropped a hook notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped a hook notice: {t}", .{err});
         };
     }
     const stop = report.stop orelse return null;
@@ -2540,7 +2540,7 @@ fn checkAskHooks(ctx: *AskContext, alloc: Allocator) !?PromptRunResult {
 
 fn deliverAskHookNotice(raw: *anyopaque, _: []const u8, text: []const u8) void {
     pushHookNotice(raw, .warning, text) catch |err| {
-        debug_trace.logf("hooks", "dropped notification hook notice: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "dropped notification hook notice: {t}", .{err});
     };
 }
 

@@ -4,6 +4,7 @@
 //! order, writes the trace and the hook log, and owns the Notification task.
 
 const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
 const hooks_lib = @import("libfx_hooks");
 const child_env = @import("../child_env/child_env.zig");
 const experiment_build = @import("../config/experiment_build.zig");
@@ -88,11 +89,11 @@ const NoticeTask = struct {
         defer policy.restore();
         const arena = self.arena.allocator();
         const snapshot = self.snapshot orelse self.hooks.loadSnapshot(self.scope, Cancel.none) catch |err| {
-            debug_trace.logf("hooks", "notification hook run ended with {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "notification hook run ended with {t}", .{err});
             return;
         };
         const stop = self.hooks.stopTextFor(arena, snapshot) catch |err| {
-            debug_trace.logf("hooks", "notification hook run ended with {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "notification hook run ended with {t}", .{err});
             return;
         };
         if (stop) |text| {
@@ -104,7 +105,7 @@ const NoticeTask = struct {
         else
             runWithSnapshot(self.hooks, arena, snapshot, .notification, self.event, self.scope, Cancel.none);
         const result = outcome catch |err| {
-            debug_trace.logf("hooks", "notification hook run ended with {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "notification hook run ended with {t}", .{err});
             return;
         };
         if (self.hooks.notice_sink) |sink| {
@@ -163,7 +164,7 @@ pub const Hooks = struct {
         self.tasks_mutex.lockUncancelable(io);
         self.notify_group.await(io) catch {};
         for (self.tasks.items) |task| {
-            task.arena.deinit();
+            mem_utils.deinit_arena_ref(&task.arena);
             self.alloc.destroy(task);
         }
         self.tasks.clearRetainingCapacity();
@@ -334,7 +335,7 @@ pub const Hooks = struct {
             if (!stopCondition(found) and !hasNotificationListener(found)) return false;
         }
         return self.startNotice(event, at, snapshot) catch |err| {
-            debug_trace.logf("hooks", "dropped notification hook run: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped notification hook run: {t}", .{err});
             return false;
         };
     }
@@ -377,7 +378,7 @@ pub const Hooks = struct {
     }
 
     fn destroyNoticeTask(self: *Hooks, task: *NoticeTask) void {
-        task.arena.deinit();
+        mem_utils.deinit_arena_ref(&task.arena);
         self.alloc.destroy(task);
     }
 
@@ -707,7 +708,7 @@ fn resolveCommand(arena: Allocator, command: []const u8, file_path: []const u8) 
 fn joinHookNames(arena: Allocator, hooks: []const loader.Entry) Allocator.Error![]const u8 {
     if (hooks.len == 0) return "-";
     var out: std.Io.Writer.Allocating = .init(arena);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     for (hooks, 0..) |entry, index| {
         if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
         out.writer.writeAll(entry.trace_name) catch return error.OutOfMemory;
@@ -747,7 +748,7 @@ fn buildNoticeTask(hooks: *Hooks, event: hooks_lib.Payload(.notification), at: S
         .snapshot = snapshot,
         .caller_policy = io_mod.dataless_policy.threadValue(),
     };
-    errdefer task.arena.deinit();
+    errdefer mem_utils.deinit_arena_ref(&task.arena);
     const arena = task.arena.allocator();
     const message = try arena.dupe(u8, event.message);
     task.event = .{ .kind = event.kind, .message = message };
@@ -1055,7 +1056,7 @@ fn runMatched(
             .arena = std.heap.ArenaAllocator.init(hooks.alloc),
         };
     }
-    defer for (tasks) |*task| task.arena.deinit();
+    defer for (tasks) |*task| mem_utils.deinit_arena_ref(&task.arena);
     var group: std.Io.Group = .init;
     for (tasks) |*task| {
         group.concurrent(io, Task.threadMain, .{task}) catch {

@@ -490,11 +490,11 @@ pub fn processCommittedFileResult(
     // already written, so nothing before the append below may return an error.
     if (batch.turn_events) |events| {
         const context = events.postToolUse(history_allocator, tool_call, model_output) catch |err| blk: {
-            debug_trace.logf("hooks", "dropped PostToolUse for {s} after committed file: {s}", .{ tool_call.name, @errorName(err) });
+            debug_trace.logf("hooks", "dropped PostToolUse for {s} after committed file: {t}", .{ tool_call.name, err });
             break :blk null;
         };
         if (context) |text| appendToolNotice(history_allocator, batch, text) catch |err| {
-            debug_trace.logf("hooks", "dropped PostToolUse notice for {s} after committed file: {s}", .{ tool_call.name, @errorName(err) });
+            debug_trace.logf("hooks", "dropped PostToolUse notice for {s} after committed file: {t}", .{ tool_call.name, err });
         };
     }
     within_turn_suffix.appendAssumeCapacity(.{
