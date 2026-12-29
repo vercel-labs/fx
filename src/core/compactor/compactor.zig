@@ -319,10 +319,8 @@ pub noinline fn planBackground(arena: Allocator, request: *const Request, route:
     return .{ .cut = chosen.cut, .after_user = after_user };
 }
 
-pub fn withKeptTurns(alloc: Allocator, summary: []const u8, kept_turns: usize) ![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    var payload = (try checkpoint.parse(arena_state.allocator(), summary)) orelse return error.InvalidCheckpoint;
+pub fn withKeptTurns(alloc: Allocator, scratch: Allocator, summary: []const u8, kept_turns: usize) ![]u8 {
+    var payload = (try checkpoint.parse(scratch, summary)) orelse return error.InvalidCheckpoint;
     if (payload.provider) |*pb| pb.kept_turns = kept_turns;
     return try checkpoint.encode(alloc, payload);
 }

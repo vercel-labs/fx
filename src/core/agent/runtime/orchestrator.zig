@@ -8746,7 +8746,7 @@ noinline fn spliceBgReady(c: *const BgCtx, s: *const BgSink, vkey: ?u64, ekey: u
     var too_large = false;
     const prep_res: anyerror!void = prep: {
         if (is_pb) {
-            cp.summary = compactor.withKeptTurns(source.arena, cp.summary, retained.len) catch |err| break :prep err;
+            cp.summary = compactor.withKeptTurns(source.arena, c.attempt_arena, cp.summary, retained.len) catch |err| break :prep err;
             if (c.size.usable_tokens) |usable| {
                 const mi = m.interface();
                 const rebuilt = mi.measure_fn(mi.context, c.attempt_arena, cp.summary, retained, res.cut, false) catch |err| break :prep err;
