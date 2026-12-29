@@ -522,6 +522,7 @@ pub const PromptRunResult = struct {
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     recovery: ?types.RouteRecoveryStatus = null,
+    refusal_fallback: types.OpusFallback = .{},
     usage: types.Usage = .{},
     /// Owned. What each subagent that did work in the run used, in the order
     /// each first ran; empty when none did. Not part of `usage`, which is
@@ -1083,6 +1084,7 @@ const AskContext = struct {
     image_snapshot_temp_dir: ?[]u8 = null,
     prompt_snapshot_committed: bool = false,
     last_recovery_status: ?types.RouteRecoveryStatus = null,
+    refusal_fallback: types.OpusFallback = .{},
     /// The recovery status kind and attempt last printed as a notice. fx
     /// ask cannot redraw a line, so it prints a module status only when its
     /// kind or attempt changes, not on every one-second refresh.
@@ -3445,6 +3447,7 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
         .error_code = ctx.typed_error_code,
         .auth_failure = ctx.auth_failure,
         .recovery = ctx.last_recovery_status,
+        .refusal_fallback = ctx.refusal_fallback,
         .usage = ctx.usage_total,
         .subagents = subagents,
     };
@@ -3862,6 +3865,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
+    if (finished.outcome == .completed or finished.refusal_fallback.active) ctx.refusal_fallback = finished.refusal_fallback;
     if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
 
@@ -5776,7 +5780,7 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
         .content_filter,
         => !ctx.output_mode.capturesJson() and ctx.output_mode != .quiet,
     };
-    if (!notice) return;
+    if (!notice or (status.kind == .retrying and recovery_policy.isRefusalFallbackStatus(status.text.slice()))) return;
     var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try pushSystemNotice(raw_ctx, status.label(&label_buf));
 }
@@ -6880,6 +6884,11 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
             try writer.writeByte('}');
         }
         try writer.writeByte(']');
+    }
+    var fb_buf: [64]u8 = undefined;
+    if (recovery_policy.refusalFallbackNotice(&fb_buf, result.refusal_fallback)) |fb_text| {
+        try writer.writeAll(",\"model_fallback\":");
+        try text_utils.writeJsonCompact(fb_text, writer);
     }
     if (result.error_code) |error_code| {
         try writer.writeAll(",\"error\":");

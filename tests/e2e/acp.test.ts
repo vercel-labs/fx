@@ -20733,18 +20733,24 @@ describe("acp: model-independent", () => {
     );
   }
 
-  test(
-    "content filter that blocks every resend ends the prompt as refused and leaves the server usable",
-    async () => {
+  test.each([
+    ["no explanation", undefined, false],
+    ["provider explanation", "The provider declined this example request.", false],
+    ["earlier error only", undefined, true],
+  ] as const)(
+    "content filter that blocks every resend ends the prompt as refused and leaves the server usable (%s)",
+    async (_name, explanation, earlierError) => {
       const root = createIsolatedRoot("fx-acp-content-filter-refused-");
       // fx resends a blocked reply three times; the fourth block ends the
       // prompt as refused and asks the user to change the request.
       const gateway = startFakeGateway(
         Array.from({ length: 4 }, () =>
           fakeGatewaySse([
+            ...(earlierError ? [{ type: "error", error: "Earlier fixture error." }] : []),
             {
               type: "finish",
-              finishReason: { unified: "content-filter", raw: "content_filter" },
+              finishReason: { unified: "content-filter", raw: explanation ? "refusal" : "content_filter" },
+              ...(explanation && { providerMetadata: { anthropic: { stopDetails: { type: "refusal", explanation } } } }),
             },
           ])
         ),
@@ -20776,7 +20782,8 @@ describe("acp: model-independent", () => {
             message.params?.update?.sessionUpdate === "agent_message_chunk"
           )
           .map((message) => message.params.update.content.text);
-        expect(texts).toContain("Blocked by the content filter. Change your request and send it again.");
+        if (explanation) expect(texts.join("\n")).toContain(explanation);
+        else expect(texts).toContain("Blocked by the content filter. Change your request and send it again.");
         expect(gateway.requests).toHaveLength(4);
 
         client.send({ jsonrpc: "2.0", id: 98, method: "session/list", params: {} });
@@ -20786,6 +20793,74 @@ describe("acp: model-independent", () => {
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.each([true, false] as const)(
+    "Opus refusal cascade ends on Opus 4.8 or refuses cleanly (succeeds=%s)",
+    async (succeeds) => {
+      const root = createIsolatedRoot("fx-acp-opus-cascade-");
+      const tracePath = join(root.root, "trace.log");
+      const chain = [
+        "anthropic/claude-opus-5.6",
+        "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-4.8",
+      ];
+      const ref = (explanation?: string) => () =>
+        fakeGatewaySse([{
+          type: "finish",
+          finishReason: { unified: "content-filter", raw: "refusal" },
+          providerMetadata: { anthropic: { stopDetails: { type: "refusal", category: "cyber", ...(explanation ? { explanation } : {}) } } },
+        }]);
+      const gateway = startFakeGateway(
+        [ref(), ref(), ref(), ref(), succeeds ? finalText("ACP_48_OK") : ref("All Opus models declined.")],
+        { models: chain.map((id) => ({ id, type: "language", tags: ["tool-use"] })) },
+      );
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_MODEL: chain[0],
+            FX_SOUND: "0",
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "agent,recovery,gateway,stream",
+          },
+        });
+        await startAutoSession(client);
+        const { promptResult, messages } = await runPrompt(client, "Trigger Opus cascade.", TIMEOUT);
+        expect(promptResult.error).toBeUndefined();
+        expect(gateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([chain[0], chain[0], chain[1], chain[2], chain[3]]);
+        const text = messages
+          .filter((m) => m.method === "session/update" && (m.params?.update?.sessionUpdate === "agent_message_chunk" || m.params?.update?.sessionUpdate === "notice"))
+          .map((m) => m.params.update.content?.text ?? m.params.update.title ?? "")
+          .join("\n");
+        const notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn.";
+        if (succeeds) {
+          expect(promptResult.result.stopReason).toBe("end_turn");
+          expect(text).toContain("ACP_48_OK");
+          expect(text).toContain(notice);
+        } else {
+          expect(promptResult.result.stopReason).toBe("refusal");
+          expect(text).toContain("All Opus models declined.");
+          expect(text).not.toContain("refused this. fx uses Opus");
+          client.send({ jsonrpc: "2.0", id: 99, method: "session/list", params: {} });
+          const listed = await readResponse(client, 99);
+          expect(listed.error).toBeUndefined();
+        }
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace.split("event=refusal_fallback ").length - 1).toBe(3);
+        expect(trace.split("event=content_filter_resend ").length - 1).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }

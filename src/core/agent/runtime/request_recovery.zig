@@ -157,6 +157,7 @@ pub const RequestRecovery = struct {
     /// `registry_mutex`, not `mutex`.
     registry_node: std.DoublyLinkedList.Node = .{},
     registered: bool = false,
+    fallback_switches: u8 = 0,
     /// Set by the host when it asks this turn to yield for a restart (Ctrl+G).
     yield_flag: ?*const std.atomic.Value(bool) = null,
     /// Whether this request may yield while waiting between retries.
@@ -290,6 +291,7 @@ pub const RequestRecovery = struct {
         const from = resumed orelse Resume{};
         return self.event(.{ .start = .{
             .fast = fast,
+            .fallback_switches = self.fallback_switches,
             .resume_from = from.record,
             .crashes = from.crashes,
             .continues = from.continues,
@@ -812,6 +814,11 @@ pub const RequestRecovery = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         return self.auto_retried;
+    }
+    pub fn needsRefusalFallback(self: *RequestRecovery) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return recovery.needsRefusalFallback(&self.state);
     }
 
     /// Esc or quitting: ends the request and clears its status.

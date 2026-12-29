@@ -10967,6 +10967,7 @@ fn pushTerminalProviderFailureStatus(
             .kind = .content_filter,
             .attempt = request.attempt(),
             .diagnostic = diagnostic,
+            .has_refusal_explanation = completion.has_refusal_explanation,
         });
         return;
     }
@@ -15702,10 +15703,52 @@ const ToolCallScope = struct {
     }
 };
 
+const FallbackState = struct { start: ?u2 = null, pos: u2 = 0, switches: u8 = 0, pending_notice: bool = false };
+const NextFallback = struct { idx: u2 = 0, switches: u2 = 0, caps: ?*const model_capabilities.Capabilities = null };
+fn initFallback(provider: model_provider.ProviderId, model: []const u8) FallbackState {
+    const i = if (provider == .gateway) recovery_rules.opusChainIndex(model) else null;
+    return .{ .start = i, .pos = i orelse 0 };
+}
+noinline fn failContentFilter(arena: *const Allocator, rr: *runtime_request_recovery.RequestRecovery, job: *const QueuedPrompt, completion: *const types.ModelCompletion, fb: FallbackState, next_out: *NextFallback) !?recovery_rules.Send {
+    var mode: runtime_request_recovery.Failure.Refusal = if (!std.mem.eql(u8, completion.finish_reason_raw.slice(), "refusal")) .none else if (completion.refusal_fallback == .stop) .stop else if (fb.start == null or job.provider != .gateway) .none else .retry_only;
+    var next_idx: u2 = fb.pos;
+    var fetched: ?*const model_capabilities.Capabilities = null;
+    if (mode == .retry_only and completion.refusal_fallback != .no_fallback and rr.needsRefusalFallback()) for (recovery_rules.opus_chain[@as(usize, fb.pos) + 1 ..], @as(usize, fb.pos) + 1..) |entry, cand| {
+        if (rr.cancel_flag.load(.seq_cst)) return null;
+        const c = rr.deps.resolve_model_capabilities(rr.deps.ctx, arena.*, entry.id) catch |err| if (err == error.Cancelled) break else return err;
+        if (c.catalog_listed) {
+            fetched = &(try arena.dupe(model_capabilities.Capabilities, &.{c}))[0];
+            next_idx = @intCast(cand);
+            mode = .fallback;
+            break;
+        }
+    };
+    if (rr.cancel_flag.load(.seq_cst)) return null;
+    const planned = try rr.failed(.{ .kind = .content_filter, .refusal = mode, .refusal_from = fb.pos, .refusal_to = next_idx });
+    if (planned != null and mode == .fallback and planned.?.fallback_switches > fb.switches) next_out.* = .{ .idx = next_idx, .switches = planned.?.fallback_switches, .caps = fetched };
+    return planned;
+}
+noinline fn advanceFallback(job: *QueuedPrompt, caps: *model_capabilities.Capabilities, img: *image_route.State, cut_limit: *?u32, fb: *FallbackState, next: *const NextFallback, rr: *runtime_request_recovery.RequestRecovery) bool {
+    const prev_id = job.model;
+    fb.* = .{ .start = fb.start, .pos = next.idx, .switches = next.switches, .pending_notice = true };
+    job.model = @constCast(recovery_rules.opus_chain[next.idx].id);
+    caps.* = next.caps.?.*;
+    modelChangedForImages(img, caps.*);
+    cut_limit.* = null;
+    debug_trace.eventf("agent", "refusal_fallback", rr.trace_ctx, "attempt={d} from={s} to={s}", .{ rr.attempt(), prev_id, job.model });
+    return caps.supports_fast_mode;
+}
+noinline fn noteFallbackAnswered(fin: *TurnFinalizationGuard, fb: *FallbackState) void {
+    if (!fb.pending_notice) return;
+    fb.pending_notice = false;
+    fin.refusal_fallback = .{ .from = fb.start.?, .to = fb.pos, .active = true };
+    var buf: [64]u8 = undefined;
+    if (recovery_rules.refusalFallbackNotice(&buf, fin.refusal_fallback)) |text| fin.deps.push_system_notice(fin.deps.ctx, text) catch |err| debug_trace.logf("agent", "refusal fallback notice not shown err={t}", .{err});
+}
+
 noinline fn freeToolCallRef(alloc: Allocator, call: *const types.ToolCall) void {
     types.freeToolCall(alloc, call.*);
 }
-
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
@@ -15735,6 +15778,7 @@ fn processQueuedPromptLoop(
     // A refresh can move the job to another Vercel team (see
     // `refreshGatewayCredentialForJobPinned`), so the loop keeps its own copy.
     var job = initial_job.*;
+    var fallback = initFallback(job.provider, job.model);
     var request_capabilities = initial_request_capabilities;
     // The image route core's turn state. This loop is its shell: it runs each
     // effect `image_route.step` returns and feeds the result back, and tells
@@ -16316,6 +16360,7 @@ fn processQueuedPromptLoop(
         request_recovery.exit_flag = config.exit_flag;
         request_recovery.resend_wait_flag = config.resend_wait_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
+        request_recovery.fallback_switches = fallback.switches;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         step_scope.request_recovery = &request_recovery;
@@ -16410,13 +16455,17 @@ fn processQueuedPromptLoop(
             var picked_settings: ?runtime_deps.PickedSettings = null;
             if (picked_model) {
                 if (config.origin != .root) {
-                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities, &picked_settings)) modelChangedForImages(&image_route_state, request_capabilities);
+                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities, &picked_settings)) {
+                        modelChangedForImages(&image_route_state, request_capabilities);
+                        fallback = initFallback(job.provider, job.model);
+                    } else fallback.switches = 0;
                 } else {
                     if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen, &picked_settings)) {
                         debug_trace.eventf("recovery", "root_model_pick_aborted", step_ctx, "reason=selection_unavailable_or_stale gen={d}", .{root_wait_gen});
                         return error.ModelError;
                     }
                     modelChangedForImages(&image_route_state, request_capabilities);
+                    fallback = initFallback(job.provider, job.model);
                     root_model_pick_retry = true;
                 }
             }
@@ -18732,7 +18781,13 @@ fn processQueuedPromptLoop(
                         types.RouteRecoveryStatus.causeDisplayName(cause)
                     else
                         null;
-                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text }) != null;
+                    var next_fallback: NextFallback = .{};
+                    const planned_send = try if (content_filtered) failContentFilter(&attempt_arena, &request_recovery, &job, &attempt_completion, fallback, &next_fallback) else request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text });
+                    if (content_filtered and config.cancel_flag.load(.seq_cst)) {
+                        reset_stream_for_next_attempt = true;
+                        continue :attempt;
+                    }
+                    const resend_now = planned_send != null;
                     if (content_filtered) traceRouteFailure(
                         arena,
                         step_ctx,
@@ -18745,7 +18800,7 @@ fn processQueuedPromptLoop(
                         resend_now,
                     );
                     if (resend_now) {
-                        debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
+                        if (planned_send.?.fallback_switches > fallback.switches and next_fallback.caps != null) route_fast_mode = advanceFallback(&job, &request_capabilities, &image_route_state, &cut_reply_output_tokens, &fallback, &next_fallback, &request_recovery) and selected_fast_mode else debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
                             request_recovery.attempt(),
                             gateway_model,
                         });
@@ -18754,7 +18809,14 @@ fn processQueuedPromptLoop(
                     // that can ask waits for them below; on one that cannot,
                     // the turn ends on the content-filter error further
                     // down, as it did before the resends.
-                    if (content_filtered and !resend_now and !request_recovery.canAskUser()) break :retry;
+                    if (content_filtered and !resend_now) {
+                        if (!request_recovery.canAskUser()) break :retry;
+                        if (attempt_completion.has_refusal_explanation) {
+                            deps.pushWarningNotice(diagnostic.view()) catch |err| {
+                                debug_trace.logf("agent", "refusal explanation not shown err={t}", .{err});
+                            };
+                        }
+                    }
                     // The text the failed attempt wrote, until steering that
                     // joins the wait takes it into the turn.
                     var unjoined_partial = partial_assistant;
@@ -19548,6 +19610,7 @@ fn processQueuedPromptLoop(
             provider_replay;
 
         if (output_limit_action == .end_turn) {
+            noteFallbackAnswered(finalization, &fallback);
             const calls = cut_reply.?;
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
@@ -19743,6 +19806,7 @@ fn processQueuedPromptLoop(
                 return;
             }
 
+            noteFallbackAnswered(finalization, &fallback);
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
                 if (!has_content) {
                     try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
@@ -19900,6 +19964,7 @@ fn processQueuedPromptLoop(
         // The step works on its tool calls from here, also ones the model
         // sent whole, with no streamed arguments to publish this phase, so a
         // steer waits for the step's tools (`tests/tla/sdk/DurableSteer.tla`).
+        noteFallbackAnswered(finalization, &fallback);
         stream_ctx.saw_blocking_tool_start = true;
         runtime_assistant_stream.publishTurnPhase(&stream_ctx, .running);
 
