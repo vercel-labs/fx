@@ -6265,8 +6265,11 @@ test("jwt_mask: real fx masks bare and cut-short JWTs in error output, JSON, and
 
   const tool = await runFx(["ask", "--json", "--no-save", "--no-color", "run"], { cwd: workspace, env, timeoutMs: TIMEOUT });
   expect(tool.code, `trace: ${tracePath}`).toBe(0);
-  expect(tool.stderr, `trace: ${tracePath}`).not.toContain("tok_test_sig_1234567890");
-  expect(tool.stderr, `trace: ${tracePath}`).not.toContain("tok_test_cut2");
+  for (const leak of [jwt, cutSeg2, "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJ0b2tfdGVzdF8xMjM0In0", "tok_test_sig_1234567890", "tok_test_cut2"]) {
+    expect(tool.stdout, `trace: ${tracePath}`).not.toContain(leak);
+    expect(tool.stderr, `trace: ${tracePath}`).not.toContain(leak);
+  }
+  expect(tool.stdout, `trace: ${tracePath}`).toContain("[redacted]");
 
   const trace = readFileSync(tracePath, "utf8");
   for (const leak of ["eyJzdWIiOiJ0b2tfdGVzdF8xMjM0In0", "tok_test_sig_1234567890", "tok_test_cut2", "tok_test_cut3", "tok_test_ellip"]) {

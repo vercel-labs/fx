@@ -3688,13 +3688,12 @@ fn cutShortSecretStart(text: []const u8, orig: ?[]const u8, orig_map: *OrigMap, 
     var orig_base_resolved = false;
     var orig_base: ?usize = null;
     var earliest: ?usize = null;
-    for (token_prefixes ++ [_][]const u8{"eyJ"}) |prefix| {
+    for (0..token_prefixes.len + 1) |idx| {
+        const prefix: []const u8 = if (idx < token_prefixes.len) token_prefixes[idx] else "eyJ";
         var search = run_start;
         while (std.mem.find(u8, text[search..end], prefix)) |relative| {
             const at = search + relative;
-            const is_start = if (prefix[0] == 'e' and jwtEnd(text[0..end], at, true) == null)
-                false
-            else if (at == run_start or !isTokenChar(text[at - 1]))
+            const is_start = if (at == run_start or !isTokenChar(text[at - 1]))
                 true
             else if (orig) |orig_text| blk: {
                 if (!orig_base_resolved) {
@@ -3705,7 +3704,7 @@ fn cutShortSecretStart(text: []const u8, orig: ?[]const u8, orig_map: *OrigMap, 
                 const orig_at = base +| (at - run_start);
                 break :blk if (orig_at <= orig_text.len) startsToken(orig_text, orig_at) else startsToken(text, at);
             } else startsToken(text, at);
-            if (is_start) {
+            if (is_start and (idx < token_prefixes.len or jwtEnd(text[0..end], at, true) != null)) {
                 if (earliest == null or at < earliest.?) earliest = at;
                 break;
             }
@@ -4587,7 +4586,7 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
         }
     }
     if (is_github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
-    if (is_jwt) if (matchesJwt(text, start)) |span| return throughAssignment(text, span);
+    if (is_jwt) if (jwtEnd(text, start, false)) |end| return throughAssignment(text, .{ .prefix_end = start, .value_len = end - start, .kind = "jwt" });
     return null;
 }
 
@@ -4624,10 +4623,6 @@ fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
     while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
     if (end - (start + 4) < 36) return null;
     return .{ .prefix_end = start, .value_len = end - start, .kind = "github_token" };
-}
-
-noinline fn matchesJwt(text: []const u8, start: usize) ?SecretSpan {
-    return if (jwtEnd(text, start, false)) |end| .{ .prefix_end = start, .value_len = end - start, .kind = "jwt" } else null;
 }
 
 /// End of a compact 3-part JWT starting at `start` (`eyJ` header and payload
