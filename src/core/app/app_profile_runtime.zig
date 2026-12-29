@@ -20,7 +20,6 @@ const row_text = @import("../../ui/footer/row_text.zig");
 /// Decides tool membership for `tool_set.narrow` from a profile.
 const ProfileTools = struct {
     profile: *const profiles.Profile,
-    role: profiles.Role,
     /// The built-in tools the run offers through toolbox.
     behind: []const []const u8,
 
@@ -106,7 +105,7 @@ pub const LaunchCompletion = struct {
         var next: std.heap.ArenaAllocator = .init(alloc);
         const entries = build(alloc, next.allocator(), home, workspace_root, defaults) catch |err| {
             next.deinit();
-            debug_trace.logf("profile", "launch listing failed err={s}", .{@errorName(err)});
+            debug_trace.logf("profile", "launch listing failed err={t}", .{err});
             return false;
         };
         if (self.arena) |*old| old.deinit();
@@ -335,7 +334,6 @@ pub fn Runtime(comptime App: type) type {
             const held = &agent.profile;
             agent.profile_tools = try tool_set.narrow(held.arena.?.allocator(), base_tools, ProfileTools{
                 .profile = &held.profile,
-                .role = .main,
                 .behind = if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
             });
         }

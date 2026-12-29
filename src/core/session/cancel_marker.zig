@@ -56,9 +56,9 @@ const retry_ms: i64 = 5;
 const retry_wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(retry_ms), .clock = .awake } };
 
 /// A count that each event raises, for a wait that ends once it moves.
-/// Raising it is one atomic add and one futex wake, which `std.Io.Threaded`
-/// makes one system call that takes no lock on Linux and macOS, so a signal
-/// handler may raise it.
+/// Raising it is one atomic add and one direct futex wake (`futex` on Linux,
+/// `__ulock_wake` on Darwin), taking no lock and bypassing `io_mod.getIo()`,
+/// so a signal handler may raise it.
 const Signal = struct {
     count: std.atomic.Value(u32) = .init(0),
 
@@ -68,7 +68,41 @@ const Signal = struct {
 
     fn raise(signal: *Signal) void {
         _ = signal.count.fetchAdd(1, .seq_cst);
-        io_mod.getIo().futexWake(u32, &signal.count.raw, std.math.maxInt(u32));
+        wakeAll(&signal.count.raw);
+    }
+
+    /// Wakes every waiter on `ptr` with the same OS futex primitive that
+    /// `std.Io.Threaded.Thread.futexWait` sleeps on, avoiding `io_mod.getIo()`
+    /// and its `fallbackIo()` path on Linux and Darwin.
+    fn wakeAll(ptr: *const u32) void {
+        if (comptime !supported) return;
+        switch (comptime builtin.target.os.tag) {
+            .linux => {
+                _ = std.os.linux.futex_3arg(
+                    ptr,
+                    .{ .cmd = .WAKE, .private = true },
+                    std.math.maxInt(i32),
+                );
+            },
+            .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
+                const c = std.c;
+                const flags: c.UL = .{
+                    .op = .COMPARE_AND_WAIT,
+                    .NO_ERRNO = true,
+                    .WAKE_ALL = true,
+                };
+                while (true) {
+                    const status = c.__ulock_wake(flags, ptr, 0);
+                    if (status >= 0) return;
+                    if (status == -@as(c_int, @backingInt(c.E.INTR)) or
+                        status == -@as(c_int, @backingInt(c.E.CANCELED))) continue;
+                    return;
+                }
+            },
+            else => if (comptime !builtin.target.cpu.arch.isWasm()) {
+                io_mod.getIo().futexWake(u32, ptr, std.math.maxInt(u32));
+            },
+        }
     }
 
     /// Returns once the count is no longer `last`, or once `timeout` passed.
@@ -105,11 +139,8 @@ var generation: std.atomic.Value(u32) = .init(0);
 /// started after it.
 var running: std.atomic.Value(bool) = .init(false);
 var stops: std.atomic.Value(u32) = .init(0);
-/// Scans begun and finished, and the missing marks the newest finished
-/// scan left.
+/// Scans begun.
 var scans_started: std.atomic.Value(u64) = .init(0);
-var scans_done: std.atomic.Value(u64) = .init(0);
-var missing: std.atomic.Value(usize) = .init(0);
 /// One past the start number of the newest-started scan that found no mark
 /// missing. A close's wait is done once it passes the scan count at its call:
 /// a scan that began after the call found every mark. A stopped task's scan
@@ -139,7 +170,7 @@ pub fn start(scan: Scan) bool {
     // The task scans for each wake after this count, even one that comes
     // before it begins.
     tasks.concurrent(io, markerMain, .{ scan, wakes.seen(), mine }) catch |err| {
-        debug_trace.logf("session", "event=cancel_marker_unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=cancel_marker_unavailable err={t}", .{err});
         return false;
     };
     marker_runs = true;
@@ -263,8 +294,7 @@ fn markerMain(scan: Scan, taken_at_start: u32, mine: u32) void {
         const number = scans_started.fetchAdd(1, .seq_cst);
         left = scan();
         if (left == 0) _ = clean_through.fetchMax(number + 1, .seq_cst);
-        missing.store(left, .seq_cst);
-        _ = scans_done.fetchAdd(1, .seq_cst);
+        if (builtin.is_test) _ = scans_done.fetchAdd(1, .seq_cst);
         scanned.raise();
     }
 }
@@ -286,6 +316,8 @@ pub fn resetForTest() void {
 
 /// Test-only: the marker tasks running now.
 var markers_running: std.atomic.Value(u32) = .init(0);
+/// Test-only: scans finished.
+var scans_done: std.atomic.Value(u64) = .init(0);
 /// Test-only: raised each time a host's end begins to await the marker tasks.
 var awaits_begun: Signal = .{};
 
@@ -324,18 +356,6 @@ pub fn letGoOnceAwaitedForTest(awaits_seen: u32) bool {
 /// Test-only: how long a held scan waits at most for its test to let it go,
 /// so a test that fails does not hang.
 const held_cap_ms: i64 = 10_000;
-
-/// Test-only: the scans the marker finished.
-fn scansDoneForTest() u64 {
-    if (comptime !builtin.is_test) @compileError("scansDoneForTest is test-only");
-    return scans_done.load(.seq_cst);
-}
-
-/// Test-only: the marks the newest finished scan left missing.
-fn missingForTest() usize {
-    if (comptime !builtin.is_test) @compileError("missingForTest is test-only");
-    return missing.load(.seq_cst);
-}
 
 /// Test-only: whether a marker runs.
 pub fn runningForTest() bool {

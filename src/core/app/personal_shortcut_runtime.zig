@@ -18,7 +18,7 @@ pub const State = struct {
 /// Applies one turn-end read. Only a real absence clears the map; an invalid
 /// profile keeps the last good map and records the stamp, so the same broken
 /// bytes are not parsed again until the profile changes.
-pub fn reconcile(state: *State, stamp: ?profile_shortcuts.Stamp, load: profile_shortcuts.Load) void {
+fn reconcile(state: *State, stamp: ?profile_shortcuts.Stamp, load: profile_shortcuts.Load) void {
     switch (load) {
         .absent => state.map.clear(),
         .loaded, .invalid => {},
@@ -151,12 +151,12 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "personal_shortcuts")) return;
             const home_dir = io_mod.homeDir() orelse return;
             const stamp = profile_shortcuts.stampOf(app.alloc, home_dir) catch |err| {
-                debug_trace.logf("shortcuts", "reload kept last map stage=stat err={s}", .{@errorName(err)});
+                debug_trace.logf("shortcuts", "reload kept last map stage=stat err={t}", .{err});
                 return;
             };
             if (std.meta.eql(stamp, app.personal_shortcuts.stamp)) return;
             const load = profile_shortcuts.readInto(app.alloc, home_dir, &app.personal_shortcuts.map) catch |err| {
-                debug_trace.logf("shortcuts", "reload kept last map stage=read err={s}", .{@errorName(err)});
+                debug_trace.logf("shortcuts", "reload kept last map stage=read err={t}", .{err});
                 return;
             };
             // A changed profile is read once, so an invalid edit is announced once.
@@ -164,7 +164,7 @@ pub fn Runtime(comptime App: type) type {
                 .invalid => |invalid| {
                     debug_trace.logf("shortcuts", "reload kept last map reason=invalid_profile", .{});
                     writeInvalidNotice(app, invalid) catch |err| {
-                        debug_trace.logf("shortcuts", "invalid notice dropped err={s}", .{@errorName(err)});
+                        debug_trace.logf("shortcuts", "invalid notice dropped err={t}", .{err});
                     };
                 },
                 .absent, .loaded => {},

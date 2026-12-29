@@ -186,7 +186,7 @@ pub const State = struct {
         self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read }));
     }
 
-    pub const RefreshCheck = enum {
+    const RefreshCheck = enum {
         /// Only a change a `/mcp` command made, or the one more reload a
         /// change during the last one asked for.
         requested,
@@ -273,7 +273,7 @@ pub const State = struct {
             .changes = changes,
         }) catch |err| {
             if (lease) |l| l.deinit();
-            debug_trace.logf("mcp", "MCP reload not started err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP reload not started err={t}", .{err});
             self.pushReloadFailure(err);
             return self.noteReloadLanded();
         };
@@ -359,7 +359,7 @@ pub const State = struct {
                 if (servers == .start_servers and self.used) self.startUnlistedServers();
             },
             .failed => |err| {
-                debug_trace.logf("mcp", "MCP reload failed err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "MCP reload failed err={t}", .{err});
                 self.pushReloadFailure(err);
             },
             .cancelled => {},
@@ -503,7 +503,7 @@ pub const State = struct {
         defer lease.deinit();
         self.host_started_ms = io_mod.milliTimestamp();
         lease.host.runtime.prepareUnlisted() catch |err| {
-            debug_trace.logf("mcp", "MCP servers not started in the background err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP servers not started in the background err={t}", .{err});
         };
     }
 
@@ -517,11 +517,11 @@ pub const State = struct {
         const lease = self.leaseHost() orelse return;
         defer lease.deinit();
         lease.host.runtime.checkCommands() catch |err| {
-            debug_trace.logf("mcp", "MCP commands not checked err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP commands not checked err={t}", .{err});
         };
     }
 
-    pub const HostLease = struct {
+    const HostLease = struct {
         state: *State,
         host: *mcp_host.Host,
 
@@ -655,7 +655,7 @@ pub const State = struct {
 
     /// What the host and `/mcp` threads have to say, until the UI thread
     /// takes it. Everything in it is from `std.heap.c_allocator`.
-    pub const HostSink = struct {
+    const HostSink = struct {
         mutex: std.Io.Mutex = .init,
         notices: std.ArrayList(HostNotice) = .empty,
         /// Servers whose sign-in was typed as `/mcp login NAME`: its outcome
@@ -809,7 +809,7 @@ pub const State = struct {
 
         /// The sign-in after `/mcp add` did not start: the transcript says so, and its outcome is no longer typed.
         fn signInNotStarted(sink: *HostSink, name: []const u8, err: anyerror) void {
-            debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
+            debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={t}", .{ name, err });
             sink.mutex.lockUncancelable(io_mod.getIo());
             _ = sink.untype(name);
             sink.mutex.unlock(io_mod.getIo());
@@ -1211,7 +1211,7 @@ pub const State = struct {
         }
         result catch |err| {
             if (stale) {
-                debug_trace.logf("mcp", "MCP sign-in after add dropped server={s} err={s} reason=the MCP config changed since", .{ job.name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP sign-in after add dropped server={s} err={t} reason=the MCP config changed since", .{ job.name, err });
                 sink.mutex.lockUncancelable(io_mod.getIo());
                 _ = sink.untype(job.name);
                 sink.mutex.unlock(io_mod.getIo());
@@ -1346,7 +1346,7 @@ pub const State = struct {
                 self.host_menu_rows = rows;
             } else |err| {
                 next.deinit();
-                debug_trace.logf("mcp", "MCP menu kept its old rows err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "MCP menu kept its old rows err={t}", .{err});
             }
         }
         if (self.takeMenuTools()) changed = true;
@@ -1364,7 +1364,7 @@ pub const State = struct {
         if (open.status.needs_login or (open.status.state != .ready and open.status.state != .idle)) return changed;
         if (self.host_menu_loaded) |was| if (std.meta.eql(was, MenuLoadedAs.of(open))) return changed;
         self.startMenuTools(open.status.name) catch |err|
-            debug_trace.logf("mcp", "MCP menu tools reload failed err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP menu tools reload failed err={t}", .{err});
         return true;
     }
 
@@ -1381,7 +1381,7 @@ pub const State = struct {
         return rows;
     }
 
-    pub const MenuTools = struct { load: usize, arena: std.heap.ArenaAllocator, tools: mcp_menu.Tools };
+    const MenuTools = struct { load: usize, arena: std.heap.ArenaAllocator, tools: mcp_menu.Tools };
 
     const MenuLoadedAs = struct {
         state: @import("../mcp_host/runtime.zig").State,
@@ -1600,27 +1600,7 @@ pub const State = struct {
 
 pub const startup_trust_notice = "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
 
-pub const TrustRefusal = enum { special_folder, no_servers };
-
-/// Why `/trust` does nothing for the MCP servers of `workspace_root`: fx does not trust the folder as a whole (the
-/// rule `fx hook trust` keeps too), or its .mcp.json has no servers.
-pub fn trustRefusal(
-    workspace_root: []const u8,
-    home: ?[]const u8,
-    profile_root: ?[]const u8,
-    servers: []const mcp_config.Server,
-) ?TrustRefusal {
-    if (hooks_trust.folderRefusal(workspace_root, home, profile_root) != null) return .special_folder;
-    if (hasWorkspaceServer(servers)) return null;
-    return .no_servers;
-}
-
-fn hasWorkspaceServer(servers: []const mcp_config.Server) bool {
-    for (servers) |s| {
-        if (s.source == .workspace) return true;
-    }
-    return false;
-}
+const TrustRefusal = enum { special_folder, no_servers };
 
 /// Whether the .mcp.json on disk now has servers for `/trust` to trust, read from that file as it is now. The host
 /// loads the change in the background, as for /mcp; nothing waits for that reload.
@@ -1631,7 +1611,7 @@ pub fn hasProjectServers(app: anytype) bool {
 
 fn projectFileHasServers(alloc: Allocator, workspace_root: []const u8) bool {
     var workspace = workspace_config.load(alloc, workspace_root, .workspace, .{}) catch |err| {
-        debug_trace.logf("mcp", "project MCP config not read for /trust err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "project MCP config not read for /trust err={t}", .{err});
         return false;
     };
     defer workspace.deinit(alloc);
@@ -1679,7 +1659,7 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
     defer attempt.deinit(app.alloc);
     switch (attempt) {
         .failure => |f| {
-            debug_trace.logf("mcp", "MCP trust folder failed reason={s}", .{@errorName(f.err)});
+            debug_trace.logf("mcp", "MCP trust folder failed reason={t}", .{f.err});
             const message = try app.alloc.print(
                 "Couldn't trust this folder: {s}. Check that {s} is writable, then run /trust again.",
                 .{ mcp_verbs.describe(f.err), profile_paths.displayText("~/.fx/settings.json") },

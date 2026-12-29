@@ -12,13 +12,13 @@ const shared_theme = @import("../shared/theme.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 
-pub const LoadError = error{ InvalidName, ThemeNotFound, InvalidTheme, OutOfMemory };
+pub const LoadError = error{ InvalidTheme, OutOfMemory };
 
 /// Returns the sibling variant name for the common `-dark` / `-light`
 /// (or `_dark` / `_light`) file naming convention, so a pinned theme can
 /// follow the terminal's detected mode: github-dark -> github-light.
 /// Returns null when the name carries no recognizable variant suffix.
-pub fn siblingName(alloc: std.mem.Allocator, name: []const u8, want_light: bool) !?[]const u8 {
+fn siblingName(alloc: std.mem.Allocator, name: []const u8, want_light: bool) !?[]const u8 {
     const suffixes = [_][]const u8{ "-dark", "-light", "_dark", "_light" };
     for (suffixes) |suffix| {
         if (name.len <= suffix.len) continue;
@@ -303,7 +303,7 @@ pub const PinnedSource = if (build_options.libfx) struct {
 fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8) !bool {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch |err| {
         if (err != error.FileNotFound and err != error.NotDir) {
-            debug_trace.logf("theme", "theme_dir_open_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_dir_open_failed err={t}", .{err});
         }
         return false;
     };

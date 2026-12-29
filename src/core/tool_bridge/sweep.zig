@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const io_mod = @import("../shared/io.zig");
 const wire = @import("wire.zig");
 
 /// The start of each bridge folder's name; the rest is 16 hex digits.
@@ -32,7 +33,7 @@ const hex_len = 16;
 /// the start.
 pub fn sweep(io: std.Io, base: []const u8) usize {
     var base_dir = std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch |err| {
-        debug_trace.logf("mcp-call", "socket sweep skipped: base not opened err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-call", "socket sweep skipped: base not opened err={t}", .{err});
         return 0;
     };
     defer base_dir.close(io);
@@ -40,7 +41,7 @@ pub fn sweep(io: std.Io, base: []const u8) usize {
     var entries = base_dir.iterate();
     while (true) {
         const entry = (entries.next(io) catch |err| {
-            debug_trace.logf("mcp-call", "socket sweep stopped: base not read err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-call", "socket sweep stopped: base not read err={t}", .{err});
             break;
         }) orelse break;
         if (!isFolderName(entry.name)) continue;
@@ -74,11 +75,11 @@ fn isFolderName(name: []const u8) bool {
 /// Removes the folder `name` in `base_dir` when it is stale, and says whether it did.
 fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
     var folder = base_dir.openDir(io, name, .{ .follow_symlinks = false }) catch |err| {
-        debug_trace.logf("mcp-call", "socket sweep left name={s}: not opened err={s}", .{ name, @errorName(err) });
+        debug_trace.logf("mcp-call", "socket sweep left name={s}: not opened err={t}", .{ name, err });
         return false;
     };
     defer folder.close(io);
-    if (!ownPrivateFolder(folder)) {
+    if (!io_mod.ownPrivateFolder(folder)) {
         debug_trace.logf("mcp-call", "socket sweep left name={s}: not this user's private folder", .{name});
         return false;
     }
@@ -91,12 +92,12 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
         return false;
     }
     const live = wire.openLiveFile(io, folder, wire.live_file) catch |err| {
-        debug_trace.logf("mcp-call", "socket sweep left name={s}: live file not opened err={s}", .{ name, @errorName(err) });
+        debug_trace.logf("mcp-call", "socket sweep left name={s}: live file not opened err={t}", .{ name, err });
         return false;
     };
     defer live.close(io);
     const free = live.tryLock(io, .exclusive) catch |err| {
-        debug_trace.logf("mcp-call", "socket sweep left name={s}: lock not tried err={s}", .{ name, @errorName(err) });
+        debug_trace.logf("mcp-call", "socket sweep left name={s}: lock not tried err={t}", .{ name, err });
         return false;
     };
     if (!free) return false;
@@ -109,22 +110,8 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
 }
 
 fn leftAfter(name: []const u8, what: []const u8, err: anyerror) bool {
-    debug_trace.logf("mcp-call", "socket sweep left name={s}: {s} not removed err={s}", .{ name, what, @errorName(err) });
+    debug_trace.logf("mcp-call", "socket sweep left name={s}: {s} not removed err={t}", .{ name, what, err });
     return false;
-}
-
-/// Whether the open folder belongs to this user and only this user can use it.
-fn ownPrivateFolder(folder: std.Io.Dir) bool {
-    if (comptime builtin.target.os.tag == .linux) {
-        const linux = std.os.linux;
-        var buf = std.mem.zeroes(linux.Statx);
-        if (linux.errno(linux.statx(folder.handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
-        return buf.uid == linux.geteuid() and buf.mode & 0o077 == 0;
-    } else {
-        var buf = std.mem.zeroes(std.c.Stat);
-        if (std.c.fstat(folder.handle, &buf) != 0) return false;
-        return buf.uid == std.c.geteuid() and buf.mode & 0o077 == 0;
-    }
 }
 
 const testing = std.testing;
@@ -146,7 +133,7 @@ const Base = struct {
 
     fn cleanup(self: *Base, io: std.Io) void {
         self.dir.close(io);
-        std.Io.Dir.cwd().deleteTree(io, self.path) catch |err| debug_trace.logf("mcp-call", "socket sweep test folder not removed err={s}", .{@errorName(err)});
+        std.Io.Dir.cwd().deleteTree(io, self.path) catch |err| debug_trace.logf("mcp-call", "socket sweep test folder not removed err={t}", .{err});
     }
 };
 

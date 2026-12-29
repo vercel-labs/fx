@@ -114,7 +114,7 @@ pub fn resolveLiveToolActionFor(
 test "a hosted run's turn context leaves saving to the child's own agent" {
     var turn = TurnContext.initHosted(std.testing.allocator, 8);
     defer turn.deinit();
-    try std.testing.expect(turn.isHosted());
+    try std.testing.expect(turn.child == null);
     try turn.beginTurn();
     try std.testing.expectError(error.ChildCapabilityUnavailable, turn.childCapability());
     const saved: types.HistoryTurn = .{ .assistant = .{
@@ -387,8 +387,6 @@ pub const TurnContext = struct {
     /// This work's turn id in `turn_marks`: each work of the slot takes the
     /// next (`Owner.markNext`).
     host_turn: u64 = 0,
-    /// This child's event queue, which only the main loop drains.
-    /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
     /// True when this turn completed after at least one automatic retry.
     recovered_from_retry: bool = false,
@@ -413,32 +411,40 @@ pub const TurnContext = struct {
     ) !TurnContext {
         var restored = try child.restore(alloc);
         defer restored.deinit(alloc);
-        var runtime = session.SessionRuntime{ .max_history_turns = max_history_turns };
-        errdefer runtime.deinit(alloc);
-        try runtime.restoreWithPermissionState(
+        var self: TurnContext = .{
+            .alloc = alloc,
+            .runtime = undefined,
+            .worker = undefined,
+            .managed_executions = undefined,
+            .child = child,
+        };
+        self.runtime.initInto(max_history_turns);
+        errdefer self.runtime.deinit(alloc);
+        try self.runtime.restoreWithPermissionState(
             alloc,
             restored.language,
             restored.history,
             restored.permission_state orelse .{},
         );
-        return .{
-            .alloc = alloc,
-            .runtime = runtime,
-            .managed_executions = managed_execution.Runtime.init(alloc),
-            .child = child,
-        };
+        self.worker.initInto();
+        self.managed_executions = managed_execution.Runtime.init(alloc);
+        return self;
     }
 
     /// A run whose child's own agent holds the session: the host keeps
     /// the run's admission, approvals, phases, and result, and the agent saves
     /// its turns itself, so nothing here touches the session.
     pub fn initHosted(alloc: Allocator, max_history_turns: usize) TurnContext {
-        return .{
+        var self: TurnContext = .{
             .alloc = alloc,
-            .runtime = .{ .max_history_turns = max_history_turns },
+            .runtime = undefined,
+            .worker = undefined,
             .managed_executions = managed_execution.Runtime.init(alloc),
             .child = null,
         };
+        self.runtime.initInto(max_history_turns);
+        self.worker.initInto();
+        return self;
     }
 
     fn workspaceCaptureContext(self: *TurnContext) ?turn_capture.Context {
@@ -469,11 +475,6 @@ pub const TurnContext = struct {
         if (comptime !turn_capture.supported) return;
         const context = self.workspaceCaptureContext() orelse return;
         self.turn_capture.reach(context, dir, tool_name, &self.capture_lock);
-    }
-
-    /// True when the child's own agent holds the session.
-    pub fn isHosted(self: *const TurnContext) bool {
-        return self.child == null;
     }
 
     /// Whether a hosted turn may begin now (`begin_fn`). True when nothing asks.
@@ -540,14 +541,7 @@ pub const TurnContext = struct {
         return self.hosted_worker orelse &self.worker;
     }
 
-    pub fn appendLiveText(_: *TurnContext, _: []const u8) void {}
-
-    pub fn appendLiveEvent(
-        _: *TurnContext,
-        _: worker_runtime.WorkerEvent,
-    ) void {}
-
-    pub fn resolveLiveAuthority(
+    fn resolveLiveAuthority(
         self: *TurnContext,
         alloc: Allocator,
     ) authority_mod.Error!authority_mod.Snapshot {
@@ -569,10 +563,6 @@ pub const TurnContext = struct {
         const self: *TurnContext = @ptrCast(@alignCast(raw));
         const resolver = self.live_authority orelse return error.HostAuthorityUnavailable;
         return livePermissionModeFor(resolver, self.child_id orelse return error.ChildNotAttached, null, alloc);
-    }
-
-    pub fn toolActivityRecorder(self: *TurnContext) runtime_deps.ToolActivityRecorder {
-        return .{ .context = self, .record_fn = recordToolActivity };
     }
 
     /// The parent answers, and its approval only runs the exact call through
@@ -701,13 +691,6 @@ pub const TurnContext = struct {
         );
     }
 
-    fn recordToolActivity(
-        _: *anyopaque,
-        _: []const u8,
-        _: []const u8,
-        _: runtime_deps.ToolActivityPhase,
-    ) !void {}
-
     pub fn registerApproval(
         self: *TurnContext,
         alloc: Allocator,
@@ -827,7 +810,7 @@ pub const TurnContext = struct {
 /// A v2 child's turn that did not reach its log is dropped; the trace names
 /// the cause the commit error hides.
 fn commitFailed(child: *session_adapter.Session, work_id: []const u8, stage: []const u8, err: anyerror) CommitError {
-    debug_trace.logf("subagent", "child turn dropped child_id={s} work_id={s} stage={s} err={s}", .{ child.id(), work_id, stage, @errorName(err) });
+    debug_trace.logf("subagent", "child turn dropped child_id={s} work_id={s} stage={s} err={t}", .{ child.id(), work_id, stage, err });
     return if (err == error.OutOfMemory) error.OutOfMemory else error.SessionCommitFailed;
 }
 

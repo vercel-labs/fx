@@ -37,6 +37,7 @@ const token_estimate = @import("../shared/token_estimate.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -485,9 +486,9 @@ fn foldWithoutNotes(alloc: Allocator, arena: Allocator, compacted: Compacted, re
 /// covers, like `L2 earlier compaction, through turn M9 and tool call T31`.
 fn ledgerTitle(arena: Allocator, number: usize, previous: Compacted) Allocator.Error![]const u8 {
     var title: std.ArrayList(u8) = .empty;
-    try title.print(arena, "L{d} earlier compaction", .{number});
-    if (previous.turn_count > 0) try title.print(arena, ", through turn M{d}", .{previous.turn_count});
-    if (previous.tool_count > 0) try title.print(arena, "{s} tool call T{d}", .{ if (previous.turn_count > 0) " and" else ", through", previous.tool_count });
+    try fmt_rt.appendPrint(&title, arena, "L{d} earlier compaction", .{number});
+    if (previous.turn_count > 0) try fmt_rt.appendPrint(&title, arena, ", through turn M{d}", .{previous.turn_count});
+    if (previous.tool_count > 0) try fmt_rt.appendPrint(&title, arena, "{s} tool call T{d}", .{ if (previous.turn_count > 0) " and" else ", through", previous.tool_count });
     try title.append(arena, '\n');
     return title.items;
 }
@@ -624,6 +625,7 @@ fn earlierTokens(earlier: Compacted) usize {
 /// Its lists of turns and entries are allocated with `lists`. The result
 /// borrows the exact texts of the turns from `request` and `request.earlier`.
 fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Request, users: []const []const u8, model: Model, store: ?compacted_records.Store, fold: ?Fold, carried: *Carried) Error!Compacted {
+    @branchHint(.cold);
     const earlier: Compacted = request.earlier orelse .{};
 
     var scratch_state: std.heap.ArenaAllocator = .init(alloc);
@@ -671,7 +673,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
             else => return error.StoreFailed,
         }).parts + 1;
-        const content = try scratch.print("P{d} part of the turn in progress; follows P{d}\n{s}", .{ open_part, before, turns[index].text });
+        const content = try fmt_rt.allocPrint(scratch, "P{d} part of the turn in progress; follows P{d}\n{s}", .{ open_part, before, turns[index].text });
         try saveRecord(scratch, saved, .{ .kind = .part, .number = open_part }, content);
     };
 
@@ -749,7 +751,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             for (missing_turns, asked_turns) |*number, turn| number.* = turn.number;
             const prompt: Prompt = .{ .model = request.model, .system = system_text, .user = follow_up };
             if (askNotes(scratch, model, prompt, .{ .turns = missing_turns, .tools = known.tools }, so_far, highest_so_far)) |more| {
-                trace.log(false, "compaction notes follow-up: missing_turns={d} summary_missing={} noted={d} request_tokens={d} reply_bytes={d}", .{ asked_turns.len, summary_missing, more.written.noted.len, tokens(&.{ system_text, follow_up }), more.bytes });
+                trace.log(false, "compaction notes follow-up: missing_turns={d} summary_missing={s} noted={d} request_tokens={d} reply_bytes={d}", .{ asked_turns.len, if (summary_missing) "true" else "false", more.written.noted.len, tokens(&.{ system_text, follow_up }), more.bytes });
                 read = try merged(scratch, read, more.written);
             } else |err| switch (err) {
                 error.OutOfMemory => |fatal| return fatal,
@@ -778,7 +780,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             trace.log(true, "no summary of L{d} was written, so its status and open entries stay in view count={d}", .{ folded.ledger, folded.pending.len });
             written.entries = try std.mem.concat(scratch, checkpoint.Entry, &.{ written.entries, folded.pending });
         };
-        trace.log(false, "compaction notes: turns_noted={d}/{d} tool_notes={d} tools={d} entries={d} earlier_bytes={d} reply_bytes={d} after_conversation={}", .{ written.works.len, known.turns.len + @intFromBool(known.open), written.tools.len, known.tools.len, written.entries.len, written.earlier.len, first.asked.bytes, first.after_conversation });
+        trace.log(false, "compaction notes: turns_noted={d}/{d} tool_notes={d} tools={d} entries={d} earlier_bytes={d} reply_bytes={d} after_conversation={s}", .{ written.works.len, known.turns.len + @intFromBool(known.open), written.tools.len, known.tools.len, written.entries.len, written.earlier.len, first.asked.bytes, if (first.after_conversation) "true" else "false" });
         if (read.unknown > 0 or read.repeated > 0 or counts.marked > 0) {
             trace.log(false, "compaction notes checked: unknown_notes={d} repeated_entries={d} marked={d} no_source={d} missing_ids={d} unfound_values={d} bad_replaces={d} unquoted_rules={d} failed_as_success={d}", .{
                 read.unknown,          read.repeated,       counts.marked,   counts.no_source,         counts.missing_ids,
@@ -791,7 +793,6 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     // entries follow it.
     const shown = try lists.alloc(checkpoint.Turn, earlier.turns.len + complete_end);
     @memcpy(shown[0..earlier.turns.len], earlier.turns);
-    // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     for (shown[earlier.turns.len..], turns[0..complete_end]) |*slot, turn| slot.* = .{
         .number = turn.number,
         .users = try shownUsers(kept, turn, plan.saved),
@@ -1013,7 +1014,7 @@ fn codeLine(alloc: Allocator, tool: PendingTool) Allocator.Error![]const u8 {
         const index = try indexLine(alloc, call.arguments);
         if (index.len > 0) {
             const cut = text_utils.utf8BackwardBoundary(index, @min(index.len, max_line_argument_bytes));
-            try line.print(alloc, " {s}{s}", .{ index[0..cut], if (cut < index.len) "…" else "" });
+            try fmt_rt.appendPrint(&line, alloc, " {s}{s}", .{ index[0..cut], if (cut < index.len) "…" else "" });
         }
     }
     const result = tool.result orelse {
@@ -1022,12 +1023,12 @@ fn codeLine(alloc: Allocator, tool: PendingTool) Allocator.Error![]const u8 {
     };
     try line.appendSlice(alloc, " (");
     if (result.failed) try line.appendSlice(alloc, "failed, ");
-    if (exitCode(result.output)) |code| try line.print(alloc, "exit {d}, ", .{code});
+    if (exitCode(result.output)) |code| try fmt_rt.appendPrint(&line, alloc, "exit {d}, ", .{code});
     const lines = std.mem.count(u8, result.output, "\n") + @intFromBool(result.output.len > 0 and result.output[result.output.len - 1] != '\n');
     if (lines > 1) {
-        try line.print(alloc, "{d} lines)", .{lines});
+        try fmt_rt.appendPrint(&line, alloc, "{d} lines)", .{lines});
     } else {
-        try line.print(alloc, "{d} bytes)", .{result.output.len});
+        try fmt_rt.appendPrint(&line, alloc, "{d} bytes)", .{result.output.len});
     }
     return line.items;
 }
@@ -1056,7 +1057,6 @@ const Prepared = struct {
     users: []const []const u8,
     /// The exact final reply, or empty.
     final: []const u8,
-    final_index: ?usize,
     /// There is something to summarize besides the exact messages and reply.
     has_work: bool,
     /// The turn's first message is another agent's (`fromAgent`): not the
@@ -1124,17 +1124,17 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
     // An older payload holds the text so far; a newer one, its parts.
     if (continued) |earlier| if (earlier.last_part == 0) try text.appendSlice(arena, earlier.text);
     for (turn.items, numbers, 0..) |item, number, index| switch (item) {
-        .user => |message| try text.print(arena, "User, added while the assistant worked:\n{s}\n\n", .{message}),
+        .user => |message| try fmt_rt.appendPrint(&text, arena, "User, added while the assistant worked:\n{s}\n\n", .{message}),
         .assistant => |message| if (message.len > 0) {
-            try text.print(arena, "{s}:\n{s}\n\n", .{ if (index == final_index) "Assistant, final reply" else "Assistant", message });
+            try fmt_rt.appendPrint(&text, arena, "{s}:\n{s}\n\n", .{ if (index == final_index) "Assistant, final reply" else "Assistant", message });
         },
-        .note => |message| try text.print(arena, "From fx, not the user:\n{s}\n\n", .{message}),
+        .note => |message| try fmt_rt.appendPrint(&text, arena, "From fx, not the user:\n{s}\n\n", .{message}),
         .tool_call => |call| {
             const index_line = try indexLine(arena, call.arguments);
-            try text.print(arena, "[T{d} {s}{s}{s}]\n\n", .{ number, call.name, if (index_line.len > 0) ": " else "", index_line });
+            try fmt_rt.appendPrint(&text, arena, "[T{d} {s}{s}{s}]\n\n", .{ number, call.name, if (index_line.len > 0) ": " else "", index_line });
         },
         .tool_result => |result| if (!hasCall(tools.items, number)) {
-            try text.print(arena, "[T{d} {s}, result only]\n\n", .{ number, result.name });
+            try fmt_rt.appendPrint(&text, arena, "[T{d} {s}, result only]\n\n", .{ number, result.name });
         },
     };
 
@@ -1149,7 +1149,6 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
         .last_tool = if (last_own > 0) last_own else if (continued) |earlier| earlier.last_tool else 0,
         .users = users.items,
         .final = if (final_index) |index| turn.items[index].assistant else "",
-        .final_index = final_index,
         .has_work = has_work,
         .from_agent = from_agent,
         .continued = continued,
@@ -1164,7 +1163,7 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
 fn shownUsers(alloc: Allocator, turn: Prepared, saved: bool) Allocator.Error![]const []const u8 {
     const users = try alloc.dupe([]const u8, turn.users);
     if (turn.from_agent and saved and users.len > 0) {
-        users[0] = try alloc.dupe(u8, try clipped(alloc, users[0], max_agent_opener_bytes, try alloc.print("M{d}", .{turn.number})));
+        users[0] = try alloc.dupe(u8, try clipped(alloc, users[0], max_agent_opener_bytes, try fmt_rt.allocPrint(alloc, "M{d}", .{turn.number})));
     }
     return users;
 }
@@ -1385,7 +1384,7 @@ fn heading(alloc: Allocator, turn: Prepared, findable: bool) Allocator.Error!led
     const lines = try alloc.alloc([]const u8, turn.tools.len);
     for (lines, turn.tools) |*line, tool| {
         const index = if (tool.call) |call| try indexLine(alloc, call.arguments) else "";
-        line.* = try alloc.print("T{d} {s}: {s}", .{ tool.number, tool.name, try shortLine(alloc, index, max_findable_tool_bytes) });
+        line.* = try fmt_rt.allocPrint(alloc, "T{d} {s}: {s}", .{ tool.number, tool.name, try shortLine(alloc, index, max_findable_tool_bytes) });
     }
     result.tools = lines;
     return result;
@@ -1402,27 +1401,27 @@ fn shortLine(alloc: Allocator, text: []const u8, max: usize) Allocator.Error![]c
     try appendFlat(alloc, &line, text);
     const flat = std.mem.trim(u8, line.items, " ");
     if (flat.len <= max) return flat;
-    return alloc.print("{s}\u{2026}", .{std.mem.trimEnd(u8, flat[0..text_utils.utf8BackwardBoundary(flat, max)], " ")});
+    return fmt_rt.allocPrint(alloc, "{s}\u{2026}", .{std.mem.trimEnd(u8, flat[0..text_utils.utf8BackwardBoundary(flat, max)], " ")});
 }
 
 /// The saved file for one tool call: an index line, then its arguments and
 /// result, unchanged. `alloc` should be an arena; parsing scratch is not freed.
 fn toolFile(alloc: Allocator, tool: PendingTool) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
-    try text.print(alloc, "T{d} {s}", .{ tool.number, tool.name });
+    try fmt_rt.appendPrint(&text, alloc, "T{d} {s}", .{ tool.number, tool.name });
     if (tool.call) |call| {
         const index = try indexLine(alloc, call.arguments);
-        if (index.len > 0) try text.print(alloc, ": {s}", .{index});
+        if (index.len > 0) try fmt_rt.appendPrint(&text, alloc, ": {s}", .{index});
     }
     try text.append(alloc, '\n');
     if (tool.call) |call| {
-        try text.print(alloc, "Call ID: {s}\n\nArguments:\n{s}\n", .{ call.id, call.arguments });
+        try fmt_rt.appendPrint(&text, alloc, "Call ID: {s}\n\nArguments:\n{s}\n", .{ call.id, call.arguments });
     } else {
-        try text.print(alloc, "Call ID: {s}\n\nArguments: (not recorded)\n", .{tool.result.?.call_id});
+        try fmt_rt.appendPrint(&text, alloc, "Call ID: {s}\n\nArguments: (not recorded)\n", .{tool.result.?.call_id});
     }
     if (tool.result) |result| {
-        try text.print(alloc, "\nResult:\n{s}\n", .{result.output});
-        if (result.saved_output.len > 0) try text.print(alloc, "\n{s}\n", .{try savedOutputNote(alloc, result.saved_output)});
+        try fmt_rt.appendPrint(&text, alloc, "\nResult:\n{s}\n", .{result.output});
+        if (result.saved_output.len > 0) try fmt_rt.appendPrint(&text, alloc, "\n{s}\n", .{try savedOutputNote(alloc, result.saved_output)});
     } else {
         try text.appendSlice(alloc, "\nResult: (not recorded)\n");
     }
@@ -1431,7 +1430,7 @@ fn toolFile(alloc: Allocator, tool: PendingTool) Allocator.Error![]u8 {
 
 /// A tool call as its saved record holds it. Both slices point into the
 /// record's text.
-pub const RecordedToolCall = struct {
+const RecordedToolCall = struct {
     tool: []const u8,
     /// The arguments as the call sent them.
     arguments: []const u8,
@@ -1489,13 +1488,13 @@ test "a saved tool call reads back from the head of its record" {
 /// user message, then the whole turn word for word, tool calls by ID.
 fn turnFile(alloc: Allocator, turn: Prepared) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
-    try text.print(alloc, "M{d} turn", .{turn.number});
+    try fmt_rt.appendPrint(&text, alloc, "M{d} turn", .{turn.number});
     var index: std.ArrayList(u8) = .empty;
     try appendFlat(alloc, &index, turn.source.user);
     const line = std.mem.trim(u8, index.items[0..text_utils.utf8BackwardBoundary(index.items, max_index_bytes)], " ");
-    if (line.len > 0) try text.print(alloc, ": {s}", .{line});
+    if (line.len > 0) try fmt_rt.appendPrint(&text, alloc, ": {s}", .{line});
     const opener = if (turn.from_agent) checkpoint.agentOpener(turn.source.user) orelse "Another agent's message" else "User";
-    try text.print(alloc, "\n{s} {d}{s}:\n{s}\n\n{s}", .{ opener, turn.number, if (turn.from_agent) ", not the user's words" else "", turn.source.user, turn.text });
+    try fmt_rt.appendPrint(&text, alloc, "\n{s} {d}{s}:\n{s}\n\n{s}", .{ opener, turn.number, if (turn.from_agent) ", not the user's words" else "", turn.source.user, turn.text });
     return text.toOwnedSlice(alloc);
 }
 
@@ -1539,7 +1538,7 @@ fn appendFlat(alloc: Allocator, line: *std.ArrayList(u8), text: []const u8) Allo
 }
 
 fn savedOutputNote(alloc: Allocator, handle: []const u8) Allocator.Error![]const u8 {
-    return alloc.print("The whole result is saved as {s}; open it with read_tool_result.", .{handle});
+    return fmt_rt.allocPrint(alloc, "The whole result is saved as {s}; open it with read_tool_result.", .{handle});
 }
 
 /// Texts are clipped no shorter than this, or else only their note stays.
@@ -1699,9 +1698,9 @@ fn clipped(alloc: Allocator, text: []const u8, limit: usize, saved_in: []const u
     const head = text_utils.utf8BackwardBoundary(text, limit / 2);
     const tail = text_utils.utf8ForwardBoundary(text, text.len - limit / 2);
     const note = if (saved_in.len == 0)
-        try alloc.print("[{d} bytes left out here]", .{tail - head})
+        try fmt_rt.allocPrint(alloc, "[{d} bytes left out here]", .{tail - head})
     else
-        try alloc.print("[{d} bytes left out here; the whole text is saved in {s}]", .{ tail - head, saved_in });
+        try fmt_rt.allocPrint(alloc, "[{d} bytes left out here; the whole text is saved in {s}]", .{ tail - head, saved_in });
     if (note.len + 2 >= tail - head) return text;
     return std.mem.concat(alloc, u8, &.{ text[0..head], "\n", note, "\n", text[tail..] });
 }
@@ -1831,7 +1830,7 @@ fn clippedTurns(alloc: Allocator, compacted: Compacted, clip: usize) Allocator.E
 /// `turn` with its texts longer than `clip` bytes clipped, each note naming
 /// the saved turn when the session is `saved`.
 fn clippedTurn(alloc: Allocator, saved: bool, turn: checkpoint.Turn, clip: usize) Allocator.Error!checkpoint.Turn {
-    const saved_in = if (saved and turn.number > 0) try alloc.print("M{d}", .{turn.number}) else "";
+    const saved_in = if (saved and turn.number > 0) try fmt_rt.allocPrint(alloc, "M{d}", .{turn.number}) else "";
     const users = try alloc.alloc([]const u8, turn.users.len);
     for (users, turn.users) |*user, text| user.* = try clipped(alloc, text, clip, saved_in);
     var shown = turn;
@@ -1849,11 +1848,11 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
     const earlier = plan.earlier;
     if (view.shownFold(plan)) |folded| {
         // It holds the entries so far and the summary before it.
-        try text.print(alloc, "[The earlier compacted conversation, to summarize; it is saved whole as L{d}]\n{s}\n\n", .{ folded.ledger, try clipped(alloc, folded.text, earlier_clip, "") });
+        try fmt_rt.appendPrint(&text, alloc, "[The earlier compacted conversation, to summarize; it is saved whole as L{d}]\n{s}\n\n", .{ folded.ledger, try clipped(alloc, folded.text, earlier_clip, "") });
         try writeEntries(alloc, &text, "[Rules, facts, decisions and status your notes added]\n", &.{view.added}, earlier_clip);
     } else {
         try writeEntries(alloc, &text, "[Rules, facts, decisions and status so far]\n", &.{ earlier.entries, view.added }, earlier_clip);
-        if (earlier.earlier.len > 0) try text.print(alloc, "[Earlier summary]\n{s}\n\n", .{try clipped(alloc, earlier.earlier, earlier_clip, "")});
+        if (earlier.earlier.len > 0) try fmt_rt.appendPrint(&text, alloc, "[Earlier summary]\n{s}\n\n", .{try clipped(alloc, earlier.earlier, earlier_clip, "")});
     }
     var left_out: usize = 0;
     for (plan.turns, 0..) |turn, index| {
@@ -1864,38 +1863,38 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
         }
         try writeLeftOut(alloc, &text, left_out);
         left_out = 0;
-        const turn_id = if (plan.saved and turn.number > 0) try alloc.print("M{d}", .{turn.number}) else "";
+        const turn_id = if (plan.saved and turn.number > 0) try fmt_rt.allocPrint(alloc, "M{d}", .{turn.number}) else "";
         if (shown == .context) {
             const began = try clipped(alloc, turn.source.user, @min(clip, follow_up_context_bytes), turn_id);
             if (turn.number > 0) {
-                try text.print(alloc, "[Turn {d}, only how it began]\n[User]\n{s}\n\n", .{ turn.number, began });
+                try fmt_rt.appendPrint(&text, alloc, "[Turn {d}, only how it began]\n[User]\n{s}\n\n", .{ turn.number, began });
             } else {
-                try text.print(alloc, "[Turn in progress, only how it began]\n[User]\n{s}\n\n", .{began});
+                try fmt_rt.appendPrint(&text, alloc, "[Turn in progress, only how it began]\n[User]\n{s}\n\n", .{began});
             }
             continue;
         }
         const first_user = try clipped(alloc, turn.source.user, clip, turn_id);
         const opener = if (turn.from_agent) "Another agent's report or message, not the user's words" else "User";
         if (turn.number > 0) {
-            try text.print(alloc, "[Turn {d}]\n[{s}]\n{s}\n\n", .{ turn.number, opener, first_user });
+            try fmt_rt.appendPrint(&text, alloc, "[Turn {d}]\n[{s}]\n{s}\n\n", .{ turn.number, opener, first_user });
         } else {
-            try text.print(alloc, "[Turn in progress]\n[{s}, this message stays in the conversation after the summary]\n{s}\n\n", .{ opener, first_user });
+            try fmt_rt.appendPrint(&text, alloc, "[Turn in progress]\n[{s}, this message stays in the conversation after the summary]\n{s}\n\n", .{ opener, first_user });
         }
         if (turn.continued) |part| {
-            if (part.work.len > 0) try text.print(alloc, "[Earlier part of this turn, summarized]\n{s}\n\n", .{try clipped(alloc, part.work, earlier_clip, "")});
-            for (part.users) |user| try text.print(alloc, "[User, added while the assistant worked]\n{s}\n\n", .{try clipped(alloc, user, earlier_clip, turn_id)});
-            if (part.first_tool > 0) try text.print(alloc, "[Its tools so far: T{d} to T{d}]\n\n", .{ part.first_tool, part.last_tool });
+            if (part.work.len > 0) try fmt_rt.appendPrint(&text, alloc, "[Earlier part of this turn, summarized]\n{s}\n\n", .{try clipped(alloc, part.work, earlier_clip, "")});
+            for (part.users) |user| try fmt_rt.appendPrint(&text, alloc, "[User, added while the assistant worked]\n{s}\n\n", .{try clipped(alloc, user, earlier_clip, turn_id)});
+            if (part.first_tool > 0) try fmt_rt.appendPrint(&text, alloc, "[Its tools so far: T{d} to T{d}]\n\n", .{ part.first_tool, part.last_tool });
         }
         for (turn.source.items, turn.tool_numbers) |item, number| {
-            const tool_id = if (plan.saved and number > 0) try alloc.print("T{d}", .{number}) else "";
+            const tool_id = if (plan.saved and number > 0) try fmt_rt.allocPrint(alloc, "T{d}", .{number}) else "";
             switch (item) {
-                .user => |added| try text.print(alloc, "[User, added while the assistant worked]\n{s}\n\n", .{try clipped(alloc, added, clip, turn_id)}),
-                .assistant => |assistant| if (assistant.len > 0) try text.print(alloc, "[Assistant]\n{s}\n\n", .{try clipped(alloc, assistant, clip, turn_id)}),
-                .note => |note| try text.print(alloc, "[From fx, not the user]\n{s}\n\n", .{try clipped(alloc, note, clip, turn_id)}),
-                .tool_call => |call| try text.print(alloc, "[Tool call T{d}: {s}]\n{s}\n\n", .{ number, call.name, try clipped(alloc, call.arguments, clip, tool_id) }),
+                .user => |added| try fmt_rt.appendPrint(&text, alloc, "[User, added while the assistant worked]\n{s}\n\n", .{try clipped(alloc, added, clip, turn_id)}),
+                .assistant => |assistant| if (assistant.len > 0) try fmt_rt.appendPrint(&text, alloc, "[Assistant]\n{s}\n\n", .{try clipped(alloc, assistant, clip, turn_id)}),
+                .note => |note| try fmt_rt.appendPrint(&text, alloc, "[From fx, not the user]\n{s}\n\n", .{try clipped(alloc, note, clip, turn_id)}),
+                .tool_call => |call| try fmt_rt.appendPrint(&text, alloc, "[Tool call T{d}: {s}]\n{s}\n\n", .{ number, call.name, try clipped(alloc, call.arguments, clip, tool_id) }),
                 .tool_result => |result| {
-                    try text.print(alloc, "[Tool result T{d}: {s}]\n{s}\n", .{ number, result.name, try clipped(alloc, result.output, clip, tool_id) });
-                    if (result.saved_output.len > 0) try text.print(alloc, "{s}\n", .{try savedOutputNote(alloc, result.saved_output)});
+                    try fmt_rt.appendPrint(&text, alloc, "[Tool result T{d}: {s}]\n{s}\n", .{ number, result.name, try clipped(alloc, result.output, clip, tool_id) });
+                    if (result.saved_output.len > 0) try fmt_rt.appendPrint(&text, alloc, "{s}\n", .{try savedOutputNote(alloc, result.saved_output)});
                     try text.append(alloc, '\n');
                 },
             }
@@ -1916,7 +1915,7 @@ fn writeEntries(alloc: Allocator, text: *std.ArrayList(u8), title: []const u8, l
     for (lists) |entries| count += entries.len;
     if (count == 0) return;
     try text.appendSlice(alloc, title);
-    for (lists) |entries| for (entries) |entry| try text.print(alloc, "{s}\n", .{try clipped(alloc, entry.text, earlier_clip, "")});
+    for (lists) |entries| for (entries) |entry| try fmt_rt.appendPrint(text, alloc, "{s}\n", .{try clipped(alloc, entry.text, earlier_clip, "")});
     try text.append(alloc, '\n');
 }
 
@@ -1925,7 +1924,7 @@ fn writeEntries(alloc: Allocator, text: *std.ArrayList(u8), title: []const u8, l
 fn writeLeftOut(alloc: Allocator, text: *std.ArrayList(u8), count: usize) Allocator.Error!void {
     if (count == 0) return;
     if (count == 1) return text.appendSlice(alloc, "[1 turn is left out here]\n\n");
-    try text.print(alloc, "[{d} turns are left out here]\n\n", .{count});
+    try fmt_rt.appendPrint(text, alloc, "[{d} turns are left out here]\n\n", .{count});
 }
 
 /// The one request: notes for the new turns, and new entries. After the
@@ -3343,7 +3342,7 @@ test "the request overhead estimate covers the longest request" {
         .{ .id = "S99999", .text = "" }, .{ .id = "O99999", .text = "" },
     } };
     const tools = [_]PendingTool{ .{ .number = 99990, .name = "shell" }, .{ .number = 99999, .name = "shell" } };
-    const turn: Prepared = .{ .source = .{ .user = "" }, .tool_numbers = &.{}, .tools = &tools, .first_tool = 0, .last_tool = 0, .users = &.{}, .final = "", .final_index = null, .has_work = true, .continued = null, .text = "" };
+    const turn: Prepared = .{ .source = .{ .user = "" }, .tool_numbers = &.{}, .tools = &tools, .first_tool = 0, .last_tool = 0, .users = &.{}, .final = "", .has_work = true, .continued = null, .text = "" };
     var first = turn;
     first.number = 99998;
     var last = turn;

@@ -134,18 +134,28 @@ pub const SettingsOwned = struct {
 
 pub const ParseError = error{ InvalidResponse, OutOfMemory };
 
+fn parseOwned(
+    comptime T: type,
+    comptime parseIn: fn (Allocator, []const u8) ParseError!T,
+    gpa: Allocator,
+    body: []const u8,
+) ParseError!struct { arena: std.heap.ArenaAllocator, value: T } {
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const parsed = try parseIn(scratch.allocator(), body);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const kept = try parsed.clone(arena.allocator());
+    return .{ .arena = arena, .value = kept };
+}
+
 /// Parses a `/billing?format=credits` body: the credits shape, or the older
 /// monthly shape it replaced. `config: null` is a plan without billing data.
 /// Caller owns the result; it copies every string.
 pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
-    var wiping: secret.Wiping = .init(gpa);
-    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
-    defer scratch.deinit();
-    const usage = try billingIn(scratch.allocator(), body);
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const kept = try usage.clone(arena.allocator());
-    return .{ .arena = arena, .usage = kept };
+    const owned = try parseOwned(Usage, billingIn, gpa, body);
+    return .{ .arena = owned.arena, .usage = owned.value };
 }
 
 /// The usage in a `/billing?format=credits` body. Every string points into
@@ -220,14 +230,8 @@ fn billingIn(alloc: Allocator, body: []const u8) ParseError!Usage {
 /// Parses `/settings`, keeping only the plan's name, pay-as-you-go and a
 /// team's usage page. Caller owns the result.
 pub fn parseSettings(gpa: Allocator, body: []const u8) ParseError!SettingsOwned {
-    var wiping: secret.Wiping = .init(gpa);
-    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
-    defer scratch.deinit();
-    const settings = try settingsIn(scratch.allocator(), body);
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const kept = try settings.clone(arena.allocator());
-    return .{ .arena = arena, .settings = kept };
+    const owned = try parseOwned(Settings, settingsIn, gpa, body);
+    return .{ .arena = owned.arena, .settings = owned.value };
 }
 
 /// The settings in a `/settings` body, with their strings in `alloc`, a

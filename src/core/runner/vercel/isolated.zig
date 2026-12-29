@@ -34,7 +34,7 @@ pub const runs_dir = "runs";
 const max_name_bytes: usize = 256;
 
 /// The network policy of an isolated sandbox (I2).
-pub const Network = union(enum) {
+const Network = union(enum) {
     deny_all,
     allow_all,
     custom: []const []const u8,
@@ -210,7 +210,7 @@ pub fn sweep(arena: Allocator, ctx: *sandbox.Context, prefix: []const u8, now_ms
     var seen: usize = 0;
     while (seen < sweep_list_limit) {
         const response = sandbox.listIsolatedPage(ctx, prefix, cursor) catch |err| {
-            debug_trace.logf("remote run", "event=sweep_skipped what=isolated reason=list_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("remote run", "event=sweep_skipped what=isolated reason=list_failed err={t}", .{err});
             return;
         };
         defer response.deinit(ctx.alloc);
@@ -219,14 +219,14 @@ pub fn sweep(arena: Allocator, ctx: *sandbox.Context, prefix: []const u8, now_ms
             return;
         }
         const page = parseListPage(arena, response.body) catch |err| {
-            debug_trace.logf("remote run", "event=sweep_skipped what=isolated reason=list_unreadable err={s}", .{@errorName(err)});
+            debug_trace.logf("remote run", "event=sweep_skipped what=isolated reason=list_unreadable err={t}", .{err});
             return;
         };
         if (page.items.len == 0) return;
         for (page.items) |item| {
             if (seen >= sweep_list_limit) return;
             seen += 1;
-            if (shouldDelete(item, prefix, now_ms)) sandbox.deleteSandboxNamed(ctx, item.name) catch |err| debug_trace.logf("remote run", "event=sweep_failed what=isolated_sandbox reason={s}", .{@errorName(err)});
+            if (shouldDelete(item, prefix, now_ms)) sandbox.deleteSandboxNamed(ctx, item.name) catch |err| debug_trace.logf("remote run", "event=sweep_failed what=isolated_sandbox reason={t}", .{err});
         }
         cursor = page.next orelse return;
     }

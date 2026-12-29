@@ -49,21 +49,6 @@ pub const Config = struct {
     scratch_allocator: Allocator = std.heap.c_allocator,
 };
 
-pub fn execute(
-    alloc: Allocator,
-    args_json: []const u8,
-    authorized_catalog: []const types.ImageAttachment,
-    config: Config,
-) !tool_contracts.ToolExecutionResult {
-    const request = vision_contracts.parse_vision_request(alloc, args_json) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return failedArguments(alloc, err),
-    };
-    defer request.deinit(alloc);
-
-    return executeRequest(alloc, request, authorized_catalog, config);
-}
-
 pub fn executeRequest(
     alloc: Allocator,
     request: vision_contracts.VisionRequest,
@@ -132,8 +117,8 @@ pub fn executeRequest(
                         "tool",
                         "vision_image_unavailable",
                         config.trace_ctx,
-                        "image_id={d} reason={s}",
-                        .{ image_id, @errorName(err) },
+                        "image_id={d} reason={t}",
+                        .{ image_id, err },
                     );
                     try appendBatchFailures(
                         alloc,
@@ -166,11 +151,22 @@ pub fn executeRequest(
             healthy_ids.items.len,
         );
         defer alloc.free(response_schema);
+        var parsed_schema = std.json.parseFromSlice(
+            std.json.Value,
+            alloc,
+            response_schema,
+            .{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidStructuredResponseSchema,
+        };
+        defer parsed_schema.deinit();
+        if (parsed_schema.value != .object) return error.InvalidStructuredResponseSchema;
 
         var attempt = try runBatchAttempt(
             alloc,
             user_prompt,
-            response_schema,
+            parsed_schema.value,
             verified_images.items,
             healthy_ids.items,
             cancel_flag,
@@ -188,7 +184,7 @@ pub fn executeRequest(
             attempt = try runBatchAttempt(
                 alloc,
                 user_prompt,
-                response_schema,
+                parsed_schema.value,
                 verified_images.items,
                 healthy_ids.items,
                 cancel_flag,
@@ -270,11 +266,12 @@ const BatchAttempt = union(enum) {
 };
 
 /// Sends one batch of already-verified snapshots and classifies the response. Reuses the
-/// caller's verified bytes, so a retry never reopens a source path or re-authorizes.
+/// caller's verified bytes and parsed `.object` schema, so a retry never reopens a source
+/// path, re-authorizes, or re-parses the schema.
 fn runBatchAttempt(
     alloc: Allocator,
     user_prompt: []const u8,
-    response_schema: []const u8,
+    response_schema: std.json.Value,
     verified_images: []const image_attachments.VerifiedSnapshot,
     healthy_ids: []const usize,
     cancel_flag: *std.atomic.Value(bool),
@@ -282,17 +279,6 @@ fn runBatchAttempt(
     config: Config,
 ) !BatchAttempt {
     const output_limit_bytes = config.output_limit.effectiveBytes();
-    var parsed_schema = std.json.parseFromSlice(
-        std.json.Value,
-        alloc,
-        response_schema,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidStructuredResponseSchema,
-    };
-    defer parsed_schema.deinit();
-    if (parsed_schema.value != .object) return error.InvalidStructuredResponseSchema;
     var provider_result = image_provider.inspect(
         alloc,
         system_prompt,
@@ -319,7 +305,7 @@ fn runBatchAttempt(
             .response_format = .{
                 .name = vision_contracts.provider_response_format_name,
                 .description = vision_contracts.provider_response_format_description,
-                .schema = parsed_schema.value,
+                .schema = response_schema,
             },
         },
     ) catch |err| switch (err) {
@@ -330,8 +316,8 @@ fn runBatchAttempt(
                 "tool",
                 "vision_provider_response_invalid",
                 config.trace_ctx,
-                "reason={s} batch_ids={any}",
-                .{ @errorName(err), healthy_ids },
+                "reason={t} batch_ids={any}",
+                .{ err, healthy_ids },
             );
             return .invalid_response;
         },
@@ -340,8 +326,8 @@ fn runBatchAttempt(
                 "tool",
                 "vision_provider_unavailable",
                 config.trace_ctx,
-                "reason={s} batch_ids={any}",
-                .{ @errorName(err), healthy_ids },
+                "reason={t} batch_ids={any}",
+                .{ err, healthy_ids },
             );
             return .unavailable;
         },
@@ -379,8 +365,8 @@ fn runBatchAttempt(
                 "tool",
                 "vision_provider_response_invalid",
                 config.trace_ctx,
-                "reason={s} batch_ids={any}",
-                .{ @errorName(err), healthy_ids },
+                "reason={t} batch_ids={any}",
+                .{ err, healthy_ids },
             );
             return .invalid_response;
         },
@@ -513,7 +499,8 @@ fn totalFailureStatusDetail(records: []const vision_contracts.VisionImageResult)
 }
 
 fn parseBatchAttemptForTest(json: []const u8) !BatchAttempt {
-    const parsed = vision_contracts.parse_vision_provider_result(
+    const parsed = vision_contracts.parse_vision_provider_result_with_scratch(
+        std.testing.allocator,
         std.testing.allocator,
         json,
         json.len,
@@ -551,7 +538,7 @@ test "provider JSON parse tree stays out of the turn arena" {
     const attempt = try runBatchAttempt(
         turn.allocator(),
         "describe the image",
-        "{}",
+        .{ .object = .empty },
         &.{},
         &.{1},
         &cancel,
@@ -590,7 +577,7 @@ test "an image's description request sends the session's provider list only unde
         var fake: Fake = .{};
         var cancel: std.atomic.Value(bool) = .init(false);
         var usage: types.ToolUsage = .{};
-        _ = try runBatchAttempt(std.testing.allocator, "describe the image", "{}", &.{}, &.{1}, &cancel, &usage, .{
+        _ = try runBatchAttempt(std.testing.allocator, "describe the image", .{ .object = .empty }, &.{}, &.{1}, &cancel, &usage, .{
             .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
             .api_key = "test-key",
             .gateway_team = null,

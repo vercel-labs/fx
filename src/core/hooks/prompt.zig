@@ -1,13 +1,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const definitions = @import("definitions.zig");
 
 const continuation_prefix = "Continue the turn. fx hook context:\n";
-
-pub const StopInput = definitions.StopInput;
-pub const StopAction = definitions.StopAction;
-pub const StopOutcome = definitions.StopOutcome;
-pub const StopHandler = definitions.StopHandler;
 
 pub fn buildContinuationMessage(
     alloc: std.mem.Allocator,

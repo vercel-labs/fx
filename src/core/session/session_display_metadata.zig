@@ -30,7 +30,7 @@ pub const DisplayMetadata = struct {
     }
 };
 
-pub const TitleError = error{
+const TitleError = error{
     EmptyTitle,
     TitleTooLong,
     InvalidTitle,
@@ -216,30 +216,6 @@ fn validUtf8PrefixLen(text: []const u8, max_bytes: usize) usize {
     return end;
 }
 
-fn encodeSidecar(alloc: Allocator, metadata: DisplayMetadata) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-
-    try out.writer.writeAll("{\"schema_version\":1,\"title\":");
-    try text_utils.writeJsonCompact(metadata.title, &out.writer);
-    try out.writer.writeAll(",\"preview\":");
-    if (metadata.preview) |preview| {
-        try text_utils.writeJsonCompact(preview, &out.writer);
-    } else {
-        try out.writer.writeAll("null");
-    }
-    try out.writer.writeAll(",\"origin_workspace_root\":");
-    if (metadata.origin_workspace_root) |root| {
-        try text_utils.writeJsonCompact(root, &out.writer);
-    } else {
-        try out.writer.writeAll("null");
-    }
-    try out.writer.writeByte('}');
-
-    if (out.written().len > max_sidecar_bytes) return error.DisplayMetadataTooLarge;
-    return try out.toOwnedSlice();
-}
-
 fn decodeSidecar(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
     if (bytes.len == 0 or bytes.len > max_sidecar_bytes) return error.InvalidDisplayMetadata;
     var parse_scratch: [2048]u8 = undefined;
@@ -276,7 +252,7 @@ fn decodeSidecarOrFallback(alloc: Allocator, bytes: []const u8) !DisplayMetadata
     return decodeSidecar(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("session", "event=display_sidecar_invalid err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=display_sidecar_invalid err={t}", .{err});
             return missingFallback(alloc);
         },
     };
@@ -296,7 +272,7 @@ pub fn readSidecarOrFallback(
     const bytes = io_mod.readOpenedRegularFileToEnd(alloc, &opened.file, opened.stat.size, max_sidecar_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("session", "event=display_sidecar_unreadable err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=display_sidecar_unreadable err={t}", .{err});
             return missingFallback(alloc);
         },
     };
@@ -439,15 +415,7 @@ test "display metadata treats canonical image placeholders as image-only syntax"
 
 test "display metadata sidecar round trips and invalid sidecar falls back" {
     const alloc = std.testing.allocator;
-    const source = DisplayMetadata{
-        .present = true,
-        .title = @constCast("Plan release notes"),
-        .preview = @constCast("Plan release notes\nship checklist"),
-        .origin_workspace_root = @constCast("/tmp/origin"),
-    };
-
-    const bytes = try encodeSidecar(alloc, source);
-    defer alloc.free(bytes);
+    const bytes = "{\"schema_version\":1,\"title\":\"Plan release notes\",\"preview\":\"Plan release notes\\nship checklist\",\"origin_workspace_root\":\"/tmp/origin\"}";
 
     var decoded = try decodeSidecar(alloc, bytes);
     defer decoded.deinit(alloc);
@@ -469,16 +437,14 @@ test "a display sidecar of exactly max_sidecar_bytes, the most fx writes, reads 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var session_dir: io_mod.VerifiedDir = .{ .dir = tmp.dir };
-    const root = try alloc.alloc(u8, max_sidecar_bytes);
+    const prefix = "{\"schema_version\":1,\"title\":\"Full\",\"preview\":null,\"origin_workspace_root\":\"";
+    const suffix = "\"}";
+    const root_len = max_sidecar_bytes - prefix.len - suffix.len;
+    const root = try alloc.alloc(u8, root_len);
     defer alloc.free(root);
     @memset(root, 'r');
     root[0] = '/';
-    var metadata: DisplayMetadata = .{ .present = true, .title = @constCast("Full"), .origin_workspace_root = root[0..1] };
-    const short = try encodeSidecar(alloc, metadata);
-    const root_len = 1 + max_sidecar_bytes - short.len;
-    alloc.free(short);
-    metadata.origin_workspace_root = root[0..root_len];
-    const full = try encodeSidecar(alloc, metadata);
+    const full = try alloc.print("{s}{s}{s}", .{ prefix, root, suffix });
     defer alloc.free(full);
     try std.testing.expectEqual(max_sidecar_bytes, full.len);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = sidecar_file, .data = full });
@@ -488,9 +454,6 @@ test "a display sidecar of exactly max_sidecar_bytes, the most fx writes, reads 
     try std.testing.expect(read.present);
     try std.testing.expectEqualStrings("Full", read.title);
     try std.testing.expectEqual(root_len, read.origin_workspace_root.?.len);
-
-    metadata.origin_workspace_root = root[0 .. root_len + 1];
-    try std.testing.expectError(error.DisplayMetadataTooLarge, encodeSidecar(alloc, metadata));
 }
 
 fn makeAssistantTurn(text: []const u8) session.HistoryTurn {

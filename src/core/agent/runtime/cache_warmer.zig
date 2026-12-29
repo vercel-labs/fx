@@ -36,7 +36,7 @@ pub const OwnedBody = struct {
     pub fn bytes(self: OwnedBody) []const u8 {
         return self.buf[0..self.len];
     }
-    pub fn deinit(self: *OwnedBody) void {
+    pub noinline fn deinit(self: *OwnedBody) void {
         if (self.alloc) |alloc| alloc.free(self.buf);
         self.* = .{};
     }
@@ -47,7 +47,7 @@ const large_body_threshold_bytes: usize = 16 * 1024;
 fn bodyAllocatorFor(comptime os_tag: std.Target.Os.Tag) Allocator {
     return switch (os_tag) {
         .macos, .linux => large_page_allocator,
-        else => std.heap.c_allocator,
+        else => @compileError("cache_warmer.bodyAllocator is only supported on macOS and Linux"),
     };
 }
 
@@ -321,7 +321,7 @@ pub const Warmer = struct {
         const body_bytes = body.len;
         const alloc = std.heap.c_allocator;
         const snapshot = Snapshot.create(alloc, input, &body) catch |err| {
-            debug_trace.logf("cache_warming", "event=not_armed model={s} err={s}", .{ input.model, @errorName(err) });
+            debug_trace.logf("cache_warming", "event=not_armed model={s} err={t}", .{ input.model, err });
             self.disarmIfEpoch("not_armed", input.epoch);
             return;
         };
@@ -356,7 +356,7 @@ pub const Warmer = struct {
         });
         if (self.task == null and self.state.armed) {
             self.task = std.Io.concurrent(io, taskMain, .{self}) catch |err| spawn: {
-                debug_trace.logf("cache_warming", "event=task_unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("cache_warming", "event=task_unavailable err={t}", .{err});
                 drop_b = self.apply(.{ .disarmed = .{ .now_ms = now_ms } });
                 break :spawn null;
             };
@@ -774,7 +774,7 @@ fn adoptStoredCredential(snapshot: *Snapshot) bool {
         return false;
     };
     var stored = (auth_runtime.storedReplacement(alloc, sign_in, snapshot.api_key) catch |err| {
-        debug_trace.logf("cache_warming", "event=credential_not_renewed reason={s}", .{@errorName(err)});
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason={t}", .{err});
         return false;
     }) orelse {
         debug_trace.logf("cache_warming", "event=credential_not_renewed reason=no_stored_replacement", .{});
@@ -805,10 +805,15 @@ fn outcomeOf(usage: types.Usage) cache_warming.Outcome {
 /// or inserts the field when absent, once per snapshot on its first due ping.
 /// Only the single ping task calls this while `snapshot` is in `sending`.
 fn preparePingBody(snapshot: *Snapshot) error{ OutOfMemory, NoReplyLimit }!void {
-    const bytes = snapshot.body.bytes();
-    var scanner = std.json.Scanner.initCompleteInput(std.heap.c_allocator, bytes);
+    try rewritePingBody(std.heap.c_allocator, &snapshot.body);
+    snapshot.ping_ready = true;
+}
+
+fn rewritePingBody(scanner_alloc: Allocator, body: *OwnedBody) error{ OutOfMemory, NoReplyLimit }!void {
+    const bytes = body.bytes();
+    var scanner = std.json.Scanner.initCompleteInput(scanner_alloc, bytes);
     defer scanner.deinit();
-    const limit = (findReplyLimit(std.heap.c_allocator, &scanner) catch |err| switch (err) {
+    const limit = (findReplyLimit(scanner_alloc, &scanner) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NoReplyLimit,
     }) orelse return error.NoReplyLimit;
@@ -817,51 +822,40 @@ fn preparePingBody(snapshot: *Snapshot) error{ OutOfMemory, NoReplyLimit }!void 
             const start = @intFromPtr(value.ptr) - @intFromPtr(bytes.ptr);
             const value_len = value.len;
             if (value_len == 0) return error.NoReplyLimit;
-            snapshot.body.buf[start] = '1';
+            body.buf[start] = '1';
             if (value_len > 1) {
-                const tail = snapshot.body.buf[start + value_len .. snapshot.body.len];
-                @memmove(snapshot.body.buf[start + 1 .. start + 1 + tail.len], tail);
-                snapshot.body.len = snapshot.body.len - (value_len - 1);
+                const tail = body.buf[start + value_len .. body.len];
+                @memmove(body.buf[start + 1 .. start + 1 + tail.len], tail);
+                body.len = body.len - (value_len - 1);
             }
         },
         .absent => |absent| {
             const field = if (absent.members) ",\"maxOutputTokens\":1" else "\"maxOutputTokens\":1";
-            const old_len = snapshot.body.len;
+            const old_len = body.len;
             const new_len = std.math.add(usize, old_len, field.len) catch return error.OutOfMemory;
-            if (new_len > snapshot.body.buf.len) {
-                const alloc = snapshot.body.alloc orelse return error.OutOfMemory;
-                snapshot.body.buf = try alloc.realloc(snapshot.body.buf, new_len);
+            if (new_len > body.buf.len) {
+                const alloc = body.alloc orelse return error.OutOfMemory;
+                body.buf = try alloc.realloc(body.buf, new_len);
             }
-            @memmove(snapshot.body.buf[absent.close + field.len .. new_len], snapshot.body.buf[absent.close..old_len]);
-            @memcpy(snapshot.body.buf[absent.close .. absent.close + field.len], field);
-            snapshot.body.len = new_len;
+            @memmove(body.buf[absent.close + field.len .. new_len], body.buf[absent.close..old_len]);
+            @memcpy(body.buf[absent.close .. absent.close + field.len], field);
+            body.len = new_len;
         },
     }
-    snapshot.ping_ready = true;
 }
 
-/// `body` with its top-level `maxOutputTokens` set to 1, or added when the
-/// body has none, and every other byte unchanged: the reply limit is not
-/// part of the provider's cache key, so the ping matches the cached prefix
-/// exactly. Null when the body is not one JSON object with at most one
-/// numeric top-level `maxOutputTokens`. Caller owns the result.
-pub fn pingBody(alloc: Allocator, body: []const u8) !?[]u8 {
-    var scanner = std.json.Scanner.initCompleteInput(alloc, body);
-    defer scanner.deinit();
-    const limit = findReplyLimit(alloc, &scanner) catch |err| switch (err) {
+/// Test-only helper that returns `body` rewritten via `rewritePingBody`, or
+/// null when `body` is not one JSON object with at most one numeric top-level
+/// `maxOutputTokens`. Caller owns the result.
+pub fn preparePingBodyForTest(alloc: Allocator, body: []const u8) !?[]u8 {
+    if (comptime !builtin.is_test) @compileError("preparePingBodyForTest is test-only");
+    var owned = try OwnedBody.dupe(alloc, body);
+    defer owned.deinit();
+    rewritePingBody(alloc, &owned) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    } orelse return null;
-    switch (limit) {
-        .value => |value| {
-            const start = @intFromPtr(value.ptr) - @intFromPtr(body.ptr);
-            return try std.mem.concat(alloc, u8, &.{ body[0..start], "1", body[start + value.len ..] });
-        },
-        .absent => |absent| {
-            const field = if (absent.members) ",\"maxOutputTokens\":1" else "\"maxOutputTokens\":1";
-            return try std.mem.concat(alloc, u8, &.{ body[0..absent.close], field, body[absent.close..] });
-        },
-    }
+        error.NoReplyLimit => return null,
+    };
+    return try alloc.dupe(u8, owned.bytes());
 }
 
 const ReplyLimit = union(enum) {
@@ -919,7 +913,7 @@ test "a ping changes only the top-level reply limit" {
     const body =
         \\{"prompt":[{"role":"user","content":[{"type":"text","text":"say \"maxOutputTokens\":9"}]}],"tools":[{"name":"t","inputSchema":{"properties":{"maxOutputTokens":{"type":"number"}}}}],"maxOutputTokens":128000,"providerOptions":{"gateway":{"caching":"auto"}}}
     ;
-    const ping_body = (try pingBody(testing.allocator, body)).?;
+    const ping_body = (try preparePingBodyForTest(testing.allocator, body)).?;
     defer testing.allocator.free(ping_body);
     try testing.expectEqualStrings(
         \\{"prompt":[{"role":"user","content":[{"type":"text","text":"say \"maxOutputTokens\":9"}]}],"tools":[{"name":"t","inputSchema":{"properties":{"maxOutputTokens":{"type":"number"}}}}],"maxOutputTokens":1,"providerOptions":{"gateway":{"caching":"auto"}}}
@@ -933,7 +927,7 @@ test "a body without a reply limit gets one, and nothing else changes" {
         .{ "{\"a\":{\"maxOutputTokens\":3}} \n", "{\"a\":{\"maxOutputTokens\":3},\"maxOutputTokens\":1} \n" },
     };
     for (cases) |case| {
-        const ping_body = (try pingBody(testing.allocator, case[0])).?;
+        const ping_body = (try preparePingBodyForTest(testing.allocator, case[0])).?;
         defer testing.allocator.free(ping_body);
         try testing.expectEqualStrings(case[1], ping_body);
     }
@@ -952,27 +946,27 @@ test "a body that is not one object with a single numeric reply limit is not pin
         \\{"maxOutputTokens":10} trailing
         ,
     };
-    for (cases) |body| try testing.expectEqual(@as(?[]u8, null), try pingBody(testing.allocator, body));
+    for (cases) |body| try testing.expectEqual(@as(?[]u8, null), try preparePingBodyForTest(testing.allocator, body));
 }
 
 test "a reply limit after an escaped key is still found" {
     const body =
         \\{"k\u0065y":{"maxOutputTokens":5},"maxOutputTokens":64}
     ;
-    const ping_body = (try pingBody(testing.allocator, body)).?;
+    const ping_body = (try preparePingBodyForTest(testing.allocator, body)).?;
     defer testing.allocator.free(ping_body);
     try testing.expectEqualStrings(
         \\{"k\u0065y":{"maxOutputTokens":5},"maxOutputTokens":1}
     , ping_body);
 }
 
-test "pingBody frees everything on allocation failure" {
+test "preparePingBodyForTest frees everything on allocation failure" {
     const body =
         \\{"k\u0065y":1,"maxOutputTokens":64}
     ;
     try testing.checkAllAllocationFailures(@import("../../shared/testing_allocator.zig").no_resize, struct {
         fn run(alloc: Allocator, input: []const u8) !void {
-            const out = (try pingBody(alloc, input)).?;
+            const out = (try preparePingBodyForTest(alloc, input)).?;
             alloc.free(out);
         }
     }.run, .{body});
@@ -1693,8 +1687,6 @@ fn waitForFailedStop(warmer: *Warmer) !void {
 test "bodyAllocator routes large bodies to page_allocator and guards boundaries and overflow" {
     try testing.expectEqual(large_page_allocator.vtable, bodyAllocatorFor(.macos).vtable);
     try testing.expectEqual(large_page_allocator.vtable, bodyAllocatorFor(.linux).vtable);
-    try testing.expectEqual(std.heap.c_allocator.vtable, bodyAllocatorFor(.windows).vtable);
-    try testing.expectEqual(std.heap.c_allocator.vtable, bodyAllocatorFor(.freestanding).vtable);
 
     const ba = large_page_allocator;
     for ([_]struct { init: usize, same: usize }{
@@ -1746,7 +1738,7 @@ test "bodyAllocator routes large bodies to page_allocator and guards boundaries 
         @memcpy(src[0..pre.len], pre);
         @memset(src[pre.len .. pre.len + pad_len], 'k');
         @memcpy(src[pre.len + pad_len ..], suf);
-        const expected = (try pingBody(testing.allocator, src)).?;
+        const expected = try std.mem.concat(testing.allocator, u8, &.{ src[0 .. src.len - 1], ",\"maxOutputTokens\":1}" });
         defer testing.allocator.free(expected);
         try testing.expect(expected.len > large_body_threshold_bytes);
         {
@@ -1818,12 +1810,16 @@ test "cache warming zero-copy arm, lazy preparePingBody, cancellation, and leave
     }
     try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
 
-    // Due ping .absent matches pingBody byte-for-byte and frees on destroy.
-    for ([_][]const u8{ "{\"prompt\":[]}", "{}", "{\"a\":{\"maxOutputTokens\":3}} \n" }) |src| {
+    // Due ping .absent inserts maxOutputTokens:1 byte-for-byte and frees on destroy.
+    for ([_][2][]const u8{
+        .{ "{\"prompt\":[]}", "{\"prompt\":[],\"maxOutputTokens\":1}" },
+        .{ "{}", "{\"maxOutputTokens\":1}" },
+        .{ "{\"a\":{\"maxOutputTokens\":3}} \n", "{\"a\":{\"maxOutputTokens\":3},\"maxOutputTokens\":1} \n" },
+    }) |case| {
+        const src = case[0];
+        const expected = case[1];
         var fake: FakeProvider = .{};
         defer fake.deinit();
-        const expected = (try pingBody(testing.allocator, src)).?;
-        defer testing.allocator.free(expected);
         const warmer = try Warmer.create();
         defer warmer.destroy();
         warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };

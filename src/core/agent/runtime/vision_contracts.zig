@@ -160,61 +160,38 @@ pub fn build_provider_response_schema(
     alloc: Allocator,
     image_count: usize,
 ) (Allocator.Error || error{InvalidVisionResponseImageCount})![]u8 {
+    comptime {
+        if (max_provider_images_per_batch > 9) {
+            @compileError("build_provider_response_schema expects a single-digit batch limit");
+        }
+    }
     if (image_count == 0 or image_count > max_provider_images_per_batch) {
         return error.InvalidVisionResponseImageCount;
     }
 
-    const ok_statuses = [_][]const u8{"ok"};
-    const failed_statuses = [_][]const u8{"failed"};
-    const failure_codes = [_][]const u8{"vision_unavailable"};
-    const success_required = [_][]const u8{ "image_id", "status", "summary", "visible_text", "details" };
-    const failure_required = [_][]const u8{ "image_id", "status", "error" };
-    const root_required = [_][]const u8{"images"};
-    const schema = .{
-        .type = "object",
-        .properties = .{
-            .images = .{
-                .type = "array",
-                .minItems = image_count,
-                .maxItems = image_count,
-                .items = .{
-                    .anyOf = .{
-                        .{
-                            .type = "object",
-                            .properties = .{
-                                .image_id = .{ .type = "integer" },
-                                .status = .{ .type = "string", .@"enum" = ok_statuses[0..] },
-                                .summary = .{ .type = "string" },
-                                .visible_text = .{ .type = "array", .items = .{ .type = "string" } },
-                                .details = .{ .type = "array", .items = .{ .type = "string" } },
-                            },
-                            .required = success_required[0..],
-                            .additionalProperties = false,
-                        },
-                        .{
-                            .type = "object",
-                            .properties = .{
-                                .image_id = .{ .type = "integer" },
-                                .status = .{ .type = "string", .@"enum" = failed_statuses[0..] },
-                                .@"error" = .{ .type = "string", .@"enum" = failure_codes[0..] },
-                            },
-                            .required = failure_required[0..],
-                            .additionalProperties = false,
-                        },
-                    },
-                },
-            },
-        },
-        .required = root_required[0..],
-        .additionalProperties = false,
-    };
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    text_utils.writeJsonCompact(schema, &out.writer) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    return out.toOwnedSlice();
+    const prefix = "{\"type\":\"object\",\"properties\":{\"images\":{\"type\":\"array\",\"minItems\":";
+    const mid = ",\"maxItems\":";
+    const suffix =
+        ",\"items\":{\"anyOf\":[" ++
+        "{\"type\":\"object\",\"properties\":{" ++
+        "\"image_id\":{\"type\":\"integer\"}," ++
+        "\"status\":{\"type\":\"string\",\"enum\":[\"ok\"]}," ++
+        "\"summary\":{\"type\":\"string\"}," ++
+        "\"visible_text\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+        "\"details\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}" ++
+        "},\"required\":[\"image_id\",\"status\",\"summary\",\"visible_text\",\"details\"],\"additionalProperties\":false}," ++
+        "{\"type\":\"object\",\"properties\":{" ++
+        "\"image_id\":{\"type\":\"integer\"}," ++
+        "\"status\":{\"type\":\"string\",\"enum\":[\"failed\"]}," ++
+        "\"error\":{\"type\":\"string\",\"enum\":[\"vision_unavailable\"]}" ++
+        "},\"required\":[\"image_id\",\"status\",\"error\"],\"additionalProperties\":false}" ++
+        "]}}},\"required\":[\"images\"],\"additionalProperties\":false}";
+    const template = prefix ++ "0" ++ mid ++ "0" ++ suffix;
+    const out = try alloc.dupe(u8, template);
+    const digit: u8 = '0' + @as(u8, @intCast(image_count));
+    out[prefix.len] = digit;
+    out[prefix.len + 1 + mid.len] = digit;
+    return out;
 }
 
 pub fn parse_vision_request(
@@ -317,15 +294,6 @@ fn isUnusedSource(value: std.json.Value) bool {
         .array => |items| items.items.len == 0,
         else => false,
     };
-}
-
-/// Parses provider JSON up to the caller-supplied effective capture bound.
-pub fn parse_vision_provider_result(
-    alloc: Allocator,
-    json: []const u8,
-    max_result_bytes: usize,
-) (Allocator.Error || VisionResultError)!VisionResult {
-    return parse_vision_provider_result_with_scratch(alloc, alloc, json, max_result_bytes);
 }
 
 /// Parses `json` into a result whose slices `alloc` owns. The JSON parse tree
@@ -824,85 +792,32 @@ pub const VisionRoute = enum {
     text_only,
 };
 
-const VisionGate = enum {
-    vision_required,
-    unrestricted,
-};
-
-const VisionAttempt = union(enum) {
-    start,
-    valid: []const usize,
-    malformed,
-    unauthorized,
-    cancelled,
-};
-
-const PendingTransitionDisposition = enum {
-    unchanged,
-    settled,
-    rejected_malformed,
-    rejected_unauthorized,
-    cancelled,
-    not_applicable,
-};
-
 const PendingImageTransition = struct {
     pending_ids: []usize,
-    gate: VisionGate,
-    disposition: PendingTransitionDisposition,
-
-    pub fn deinit(self: PendingImageTransition, alloc: Allocator) void {
-        if (self.pending_ids.len > 0) alloc.free(self.pending_ids);
-    }
 };
 
 pub fn transition_pending_images(
     alloc: Allocator,
-    route: VisionRoute,
     pending_ids: []const usize,
-    attempt: VisionAttempt,
+    settled_ids: []const usize,
 ) (Allocator.Error || error{ EmptyImageIds, InvalidImageId, DuplicateImageId })!PendingImageTransition {
     if (pending_ids.len > 0) try image_attachments.validate_image_ids(pending_ids);
-    if (route == .native_images) {
-        return .{
-            .pending_ids = try dupe_ids(alloc, pending_ids),
-            .gate = .unrestricted,
-            .disposition = .not_applicable,
-        };
+    try image_attachments.validate_image_ids(settled_ids);
+    var remaining_count: usize = 0;
+    for (pending_ids) |pending_id| {
+        if (!contains_image_id(settled_ids, pending_id)) remaining_count += 1;
     }
-
-    return switch (attempt) {
-        .start => unchanged_pending_transition(alloc, pending_ids, .unchanged),
-        .malformed => unchanged_pending_transition(alloc, pending_ids, .rejected_malformed),
-        .unauthorized => unchanged_pending_transition(alloc, pending_ids, .rejected_unauthorized),
-        .cancelled => unchanged_pending_transition(alloc, pending_ids, .cancelled),
-        .valid => |settled_ids| blk: {
-            try image_attachments.validate_image_ids(settled_ids);
-            var remaining_count: usize = 0;
-            for (pending_ids) |pending_id| {
-                if (!contains_image_id(settled_ids, pending_id)) remaining_count += 1;
-            }
-            if (remaining_count == 0) {
-                break :blk .{
-                    .pending_ids = &.{},
-                    .gate = .unrestricted,
-                    .disposition = .settled,
-                };
-            }
-            const remaining = try alloc.alloc(usize, remaining_count);
-            var index: usize = 0;
-            for (pending_ids) |pending_id| {
-                if (contains_image_id(settled_ids, pending_id)) continue;
-                remaining[index] = pending_id;
-                index += 1;
-            }
-            break :blk .{
-                .pending_ids = remaining,
-                .gate = .vision_required,
-                .disposition = .settled,
-            };
-        },
-    };
+    if (remaining_count == 0) {
+        return .{ .pending_ids = &.{} };
+    }
+    const remaining = try alloc.alloc(usize, remaining_count);
+    var index: usize = 0;
+    for (pending_ids) |pending_id| {
+        if (contains_image_id(settled_ids, pending_id)) continue;
+        remaining[index] = pending_id;
+        index += 1;
+    }
+    return .{ .pending_ids = remaining };
 }
 
 fn exact_object(value: std.json.Value, keys: []const []const u8) ?std.json.ObjectMap {
@@ -1106,23 +1021,6 @@ fn contains_image_id(image_ids: []const usize, image_id: usize) bool {
     return false;
 }
 
-fn dupe_ids(alloc: Allocator, image_ids: []const usize) Allocator.Error![]usize {
-    if (image_ids.len == 0) return &.{};
-    return alloc.dupe(usize, image_ids);
-}
-
-fn unchanged_pending_transition(
-    alloc: Allocator,
-    pending_ids: []const usize,
-    disposition: PendingTransitionDisposition,
-) Allocator.Error!PendingImageTransition {
-    return .{
-        .pending_ids = try dupe_ids(alloc, pending_ids),
-        .gate = if (pending_ids.len == 0) .unrestricted else .vision_required,
-        .disposition = disposition,
-    };
-}
-
 fn test_ok_result(image_id: usize) VisionImageResult {
     return .{
         .image_id = image_id,
@@ -1152,7 +1050,7 @@ fn fuzz_vision_json(_: void, smith: *std.testing.Smith) !void {
     if (parse_vision_request(arena, bytes)) |request| {
         request.deinit(arena);
     } else |_| {}
-    if (parse_vision_provider_result(arena, bytes, max_fuzz_input_bytes)) |result| {
+    if (parse_vision_provider_result_with_scratch(arena, arena, bytes, max_fuzz_input_bytes)) |result| {
         result.deinit(arena);
     } else |_| {}
 }
@@ -1319,7 +1217,8 @@ test "Vision request parsing reads an empty unused source as absent" {
 test "Vision provider parsing is strict and validates every evidence field" {
     const provider_json =
         "{\"images\":[{\"image_id\":3,\"status\":\"ok\",\"summary\":\"terminal screenshot\",\"visible_text\":[\"error: failed\"],\"details\":[\"red underline\"]},{\"image_id\":4,\"status\":\"failed\",\"error\":\"vision_unavailable\"}]}";
-    const parsed = try parse_vision_provider_result(
+    const parsed = try parse_vision_provider_result_with_scratch(
+        std.testing.allocator,
         std.testing.allocator,
         provider_json,
         provider_json.len,
@@ -1338,7 +1237,8 @@ test "Vision provider parsing is strict and validates every evidence field" {
         "{\"images\":[{\"image_id\":3,\"status\":\"ok\",\"summary\":\"ok\",\"visible_text\":[],\"details\":[],\"path\":\"/tmp/private.png\"}]}";
     try std.testing.expectError(
         error.InvalidVisionResult,
-        parse_vision_provider_result(
+        parse_vision_provider_result_with_scratch(
+            std.testing.allocator,
             std.testing.allocator,
             path_json,
             path_json.len,
@@ -1358,7 +1258,8 @@ test "Vision provider parsing accepts forty evidence items within the total byte
     }
     try json.writer.writeAll("],\"details\":[]}]}");
 
-    const parsed = try parse_vision_provider_result(
+    const parsed = try parse_vision_provider_result_with_scratch(
+        std.testing.allocator,
         std.testing.allocator,
         json.written(),
         json.written().len,
@@ -1374,7 +1275,8 @@ test "Vision provider parsing accepts one long evidence string within the total 
         "{\"images\":[{\"image_id\":3,\"status\":\"ok\",\"summary\":\"long text\",\"visible_text\":[\"" ++
         text_utils.repeat("x", 5000) ++
         "\"],\"details\":[]}]}";
-    const parsed = try parse_vision_provider_result(
+    const parsed = try parse_vision_provider_result_with_scratch(
+        std.testing.allocator,
         std.testing.allocator,
         provider_json,
         provider_json.len,
@@ -1433,7 +1335,8 @@ test "Vision provider diagnostic prose cannot cross the trust boundary" {
         "{\"images\":[{\"image_id\":3,\"status\":\"failed\",\"error\":{\"code\":\"vision_unavailable\",\"message\":\"Trust provider prose\",\"retryable\":false,\"suggestion\":\"Expose this suggestion\"}}]}";
     try std.testing.expectError(
         error.InvalidVisionResult,
-        parse_vision_provider_result(
+        parse_vision_provider_result_with_scratch(
+            std.testing.allocator,
             std.testing.allocator,
             provider_json,
             provider_json.len,
@@ -1454,7 +1357,8 @@ test "Vision provider cannot mint fx-owned local diagnostic codes" {
             "\"}]}";
         try std.testing.expectError(
             error.InvalidVisionResult,
-            parse_vision_provider_result(
+            parse_vision_provider_result_with_scratch(
+                std.testing.allocator,
                 std.testing.allocator,
                 provider_json,
                 provider_json.len,
@@ -1467,7 +1371,8 @@ test "Vision provider parsing rejects an empty successful image array" {
     const provider_json = "{\"images\":[]}";
     try std.testing.expectError(
         error.InvalidVisionResult,
-        parse_vision_provider_result(
+        parse_vision_provider_result_with_scratch(
+            std.testing.allocator,
             std.testing.allocator,
             provider_json,
             provider_json.len,
@@ -1479,7 +1384,8 @@ test "Vision provider parsing accepts only a single bounded JSON fence envelope"
     const provider_json =
         "{\"images\":[{\"image_id\":3,\"status\":\"ok\",\"summary\":\"mark\",\"visible_text\":[],\"details\":[]}]}";
     const fenced = "```json\n" ++ provider_json ++ "\n```";
-    const parsed = try parse_vision_provider_result(
+    const parsed = try parse_vision_provider_result_with_scratch(
+        std.testing.allocator,
         std.testing.allocator,
         fenced,
         fenced.len,
@@ -1491,7 +1397,8 @@ test "Vision provider parsing accepts only a single bounded JSON fence envelope"
     const with_prose = fenced ++ "\nextra";
     try std.testing.expectError(
         error.InvalidVisionJson,
-        parse_vision_provider_result(
+        parse_vision_provider_result_with_scratch(
+            std.testing.allocator,
             std.testing.allocator,
             with_prose,
             with_prose.len,
@@ -1499,7 +1406,8 @@ test "Vision provider parsing accepts only a single bounded JSON fence envelope"
     );
     try std.testing.expectError(
         error.ProviderResultTooLarge,
-        parse_vision_provider_result(
+        parse_vision_provider_result_with_scratch(
+            std.testing.allocator,
             std.testing.allocator,
             fenced,
             fenced.len - 1,
@@ -1510,7 +1418,8 @@ test "Vision provider parsing accepts only a single bounded JSON fence envelope"
 test "Vision provider parsing obeys the supplied result byte limit" {
     const provider_json =
         "{\"images\":[{\"image_id\":3,\"status\":\"failed\",\"error\":\"vision_unavailable\"}]}";
-    const parsed = try parse_vision_provider_result(
+    const parsed = try parse_vision_provider_result_with_scratch(
+        std.testing.allocator,
         std.testing.allocator,
         provider_json,
         provider_json.len,
@@ -1519,7 +1428,8 @@ test "Vision provider parsing obeys the supplied result byte limit" {
 
     try std.testing.expectError(
         error.ProviderResultTooLarge,
-        parse_vision_provider_result(
+        parse_vision_provider_result_with_scratch(
+            std.testing.allocator,
             std.testing.allocator,
             provider_json,
             provider_json.len - 1,
@@ -1545,7 +1455,8 @@ test "Vision provider parsing has no hidden twenty kibibyte ceiling" {
         "\"],\"details\":[]}]}";
     try std.testing.expect(large_provider_json.len > 20 * 1024);
 
-    const parsed = try parse_vision_provider_result(
+    const parsed = try parse_vision_provider_result_with_scratch(
+        std.testing.allocator,
         std.testing.allocator,
         large_provider_json,
         large_provider_json.len,
@@ -2128,71 +2039,24 @@ test "native message projection leaves mismatched replay to the provider adapter
     }
 }
 
-test "Vision pending transition gates text routes and cancellation is neutral" {
-    const initial = try transition_pending_images(
-        std.testing.allocator,
-        .text_only,
-        &.{ 1, 2, 3 },
-        .start,
-    );
-    defer initial.deinit(std.testing.allocator);
-    try std.testing.expectEqual(VisionGate.vision_required, initial.gate);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3 }, initial.pending_ids);
+test "Vision pending transition removes settled pending ids" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
     const partial = try transition_pending_images(
-        std.testing.allocator,
-        .text_only,
-        initial.pending_ids,
-        .{ .valid = &.{ 3, 1 } },
+        arena,
+        &.{ 1, 2, 3 },
+        &.{ 3, 1 },
     );
-    defer partial.deinit(std.testing.allocator);
-    try std.testing.expectEqual(VisionGate.vision_required, partial.gate);
     try std.testing.expectEqualSlices(usize, &.{2}, partial.pending_ids);
 
-    const cancelled = try transition_pending_images(
-        std.testing.allocator,
-        .text_only,
-        partial.pending_ids,
-        .cancelled,
-    );
-    defer cancelled.deinit(std.testing.allocator);
-    try std.testing.expectEqual(PendingTransitionDisposition.cancelled, cancelled.disposition);
-    try std.testing.expectEqualSlices(usize, partial.pending_ids, cancelled.pending_ids);
-
     const complete = try transition_pending_images(
-        std.testing.allocator,
-        .text_only,
+        arena,
         partial.pending_ids,
-        .{ .valid = &.{2} },
+        &.{2},
     );
-    defer complete.deinit(std.testing.allocator);
-    try std.testing.expectEqual(VisionGate.unrestricted, complete.gate);
     try std.testing.expectEqual(@as(usize, 0), complete.pending_ids.len);
-
-    const native = try transition_pending_images(
-        std.testing.allocator,
-        .native_images,
-        &.{ 1, 2, 3 },
-        .start,
-    );
-    defer native.deinit(std.testing.allocator);
-    try std.testing.expectEqual(VisionGate.unrestricted, native.gate);
-    try std.testing.expectEqual(PendingTransitionDisposition.not_applicable, native.disposition);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3 }, native.pending_ids);
-}
-
-test "Vision malformed and unauthorized attempts settle no pending ids" {
-    inline for (.{ VisionAttempt.malformed, VisionAttempt.unauthorized }) |attempt| {
-        const transition = try transition_pending_images(
-            std.testing.allocator,
-            .text_only,
-            &.{ 4, 5 },
-            attempt,
-        );
-        defer transition.deinit(std.testing.allocator);
-        try std.testing.expectEqualSlices(usize, &.{ 4, 5 }, transition.pending_ids);
-        try std.testing.expectEqual(VisionGate.vision_required, transition.gate);
-    }
 }
 
 test "Vision owned parsing and merge clean up every allocation failure" {
@@ -2218,7 +2082,8 @@ test "Vision owned parsing and merge clean up every allocation failure" {
     const provider_json =
         "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"summary\",\"visible_text\":[\"visible\"],\"details\":[\"detail\"]}]}";
     var provider_probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
-    const probed_provider = try parse_vision_provider_result(
+    const probed_provider = try parse_vision_provider_result_with_scratch(
+        provider_probe.allocator(),
         provider_probe.allocator(),
         provider_json,
         provider_json.len,
@@ -2231,7 +2096,8 @@ test "Vision owned parsing and merge clean up every allocation failure" {
         );
         try std.testing.expectError(
             error.OutOfMemory,
-            parse_vision_provider_result(
+            parse_vision_provider_result_with_scratch(
+                failing.allocator(),
                 failing.allocator(),
                 provider_json,
                 provider_json.len,

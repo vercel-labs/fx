@@ -42,7 +42,7 @@ pub const ConsumeFn = *const fn (alloc: Allocator, reader: *std.Io.Reader, reque
 /// The connection's extra headers with their values read from the
 /// environment (and any helper headers), plus the header its protocol needs.
 /// Free with `deinit`, which wipes the values.
-pub const Headers = struct {
+const Headers = struct {
     list: []std.http.Header = &.{},
     /// How many entries of `list` own a value. Settings headers come first
     /// (`0..settings_owned`), followed by helper headers (`settings_owned..owned`).
@@ -277,7 +277,7 @@ fn postAndClassify(
         if (request.deadline) |deadline| if (expired(deadline)) return error.Timeout;
         request.attempt_evidence.network_failure = client_mod.networkFailureEvidence(err, request.delivery.load());
         if (err == error.Timeout or err == error.StreamStalled) {
-            debug_trace.logf("gateway", "event=configured_wait_ran_out connection={s} setting={s} err={s}", .{ definition.id, wait.setting(), @errorName(err) });
+            debug_trace.logf("gateway", "event=configured_wait_ran_out connection={s} setting={s} err={t}", .{ definition.id, wait.setting(), err });
         }
         if (err == error.Timeout and wait == .awaiting_head) {
             request.attempt_evidence.expired_wait = .{ .wait = wait, .connection = definition.id, .bound_ms = firstResponseMs(definition) };

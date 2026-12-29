@@ -86,7 +86,7 @@ test "a notice never names no turn" {
 /// NoticeKept). They are at most as many turns as the turn marks' ring
 /// holds, the ring that tells the screen a turn is final; `park` refuses one
 /// more, which then keeps saying "Cancelling…".
-pub const ClosingCancelNotices = struct {
+const ClosingCancelNotices = struct {
     items: [turn_marks.capacity]CancelNotice = undefined,
     len: usize = 0,
 
@@ -253,6 +253,26 @@ pub const Agent = struct {
     /// What this instance's session held when this process resumed it, or
     /// null for a session that started here. Main loop only.
     trace_restored: ?TraceRestored = null,
+
+    /// Initializes every field to its declared default in place so callers do
+    /// not materialize a full `Agent` aggregate or its large nested runtimes.
+    pub fn initInto(self: *Agent) void {
+        @setEvalBranchQuota(10_000);
+        const agent_info = @typeInfo(Agent).@"struct";
+        inline for (agent_info.field_names, agent_info.field_types, agent_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "session") or
+                std.mem.eql(u8, field_name, "session_persistence") or
+                std.mem.eql(u8, field_name, "worker")) continue;
+            if (comptime field_type == void) {
+                @field(self.*, field_name) = {};
+                continue;
+            }
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.session.initInto(max_history_turns);
+        self.session_persistence.initInto();
+        self.worker.initInto();
+    }
 
     /// This instance's chat number, opened on its first use.
     pub fn traceChat(self: *Agent) u64 {

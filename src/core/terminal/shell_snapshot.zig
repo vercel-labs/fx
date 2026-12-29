@@ -79,7 +79,7 @@ const Stamp = struct {
 
 /// Metadata of the startup files a login shell reads. A difference means the
 /// files changed since the snapshot was captured.
-pub const Fingerprint = struct {
+const Fingerprint = struct {
     stamps: [max_stamps]Stamp = @splat(.{}),
     len: usize = 0,
 
@@ -211,7 +211,7 @@ pub const Generation = struct {
     }
 
     /// Reports whether the snapshot defines an alias or function `name`.
-    pub fn defines(self: *const Generation, name: []const u8) bool {
+    fn defines(self: *const Generation, name: []const u8) bool {
         return self.names.contains(name);
     }
 };
@@ -595,7 +595,7 @@ pub const Owner = struct {
         command: []const u8,
     ) NameCheck {
         const acquired = self.acquire(shell_path, cwd, control) catch |err| {
-            debug_trace.logf("core", "shell snapshot name check gave up err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "shell snapshot name check gave up err={t}", .{err});
             return .unknown;
         };
         const lease = switch (acquired) {
@@ -634,22 +634,6 @@ pub const Owner = struct {
         return text;
     }
 
-    /// Joins the capture thread and frees every generation. Only for owners
-    /// that are no longer shared, such as test owners.
-    pub fn deinit(self: *Owner) void {
-        if (self.capture_thread) |thread| thread.join();
-        self.capture_thread = null;
-        if (self.active) |generation| {
-            std.debug.assert(generation.leases == 0);
-            generation.destroy();
-        }
-        self.active = null;
-        while (self.retired) |generation| {
-            self.retired = generation.next_retired;
-            generation.destroy();
-        }
-    }
-
     fn decideLocked(self: *Owner, shell_path: []const u8, cwd: []const u8) Decision {
         self.noteChangesLocked(shell_path);
         switch (self.state) {
@@ -663,7 +647,7 @@ pub const Owner = struct {
             .empty => {},
         }
         self.startCaptureLocked(shell_path, cwd) catch |err| {
-            debug_trace.logf("core", "shell snapshot capture could not start err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "shell snapshot capture could not start err={t}", .{err});
             const fingerprint = currentFingerprint(shell_path, null);
             self.recordFailureLocked(shell_path, &fingerprint, .spawn_failed);
             return .full_startup;
@@ -847,18 +831,18 @@ pub fn processOwner() *Owner {
 /// Test-only: drops the process owner's state and installs `capture_fn`.
 pub fn resetProcessOwnerForTest(capture_fn: CaptureFn) void {
     if (comptime !builtin.is_test) @compileError("resetProcessOwnerForTest is test-only");
-    process_owner.deinit();
+    deinitOwnerForTest(&process_owner);
     process_owner = .{ .capture_fn = capture_fn };
 }
 
 /// Test-only: the real capture function, for restoring the process owner.
 pub const real_capture_fn: CaptureFn = captureWithShell;
 
-pub const ParseError = error{ MissingSection, InvalidEntry } || Allocator.Error;
+const ParseError = error{ MissingSection, InvalidEntry } || Allocator.Error;
 
 /// Parses a capture payload into `generation`. Output before the first
 /// marker, such as text printed by startup files, is ignored.
-pub fn parsePayload(generation: *Generation, payload: []const u8, nonce: []const u8) ParseError!void {
+fn parsePayload(generation: *Generation, payload: []const u8, nonce: []const u8) ParseError!void {
     const alloc = generation.arena.allocator();
     const env_marker = try markerText(alloc, nonce, "ENV", "", "\x00");
     const names_marker = try markerText(alloc, nonce, "NAMES", "", "");
@@ -963,7 +947,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
         request.cwd,
         &environment,
     ) catch |err| {
-        debug_trace.logf("core", "shell snapshot capture spawn failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "shell snapshot capture spawn failed err={t}", .{err});
         return .{ .failed = .spawn_failed };
     };
     const child = &session.child;
@@ -973,7 +957,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     defer if (command_runner.finishDetachedSession(&session)) |term| {
         traceSupervisorExit(supervisor_pid, term);
     } else |err| {
-        debug_trace.logf("core", "shell snapshot capture wait failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "shell snapshot capture wait failed err={t}", .{err});
     };
 
     var payload: std.ArrayList(u8) = .empty;
@@ -995,7 +979,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     parsePayload(generation, payload.items, &nonce) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.MissingSection, error.InvalidEntry => {
-            debug_trace.logf("core", "shell snapshot capture payload rejected err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "shell snapshot capture payload rejected err={t}", .{err});
             generation.destroy();
             return .{ .failed = .incomplete };
         },
@@ -1055,7 +1039,7 @@ fn readPayload(
         if (now >= deadline) return .timed_out;
         const wait_ms: i32 = @intCast(@min(deadline - now, read_poll_ms));
         const outcome = poll_once.pollOnce(&fds, wait_ms) catch |err| {
-            debug_trace.logf("core", "shell snapshot capture poll failed err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "shell snapshot capture poll failed err={t}", .{err});
             return .incomplete;
         };
         if (outcome != .ready) continue;
@@ -1073,8 +1057,8 @@ fn readPayload(
         }
         if (fds[0].revents == 0) continue;
         const read_len = std.posix.read(fd, &chunk) catch |err| {
-            debug_trace.logf("core", "shell snapshot capture stdout read failed err={s} payload_bytes={d}", .{
-                @errorName(err),
+            debug_trace.logf("core", "shell snapshot capture stdout read failed err={t} payload_bytes={d}", .{
+                err,
                 payload.items.len,
             });
             return .incomplete;
@@ -1221,10 +1205,27 @@ const FakeCapture = struct {
     }
 };
 
+/// Test-only: joins the capture thread and frees every generation of an
+/// unshared `Owner`.
+fn deinitOwnerForTest(owner: *Owner) void {
+    if (comptime !builtin.is_test) @compileError("deinitOwnerForTest is test-only");
+    if (owner.capture_thread) |thread| thread.join();
+    owner.capture_thread = null;
+    if (owner.active) |generation| {
+        std.debug.assert(generation.leases == 0);
+        generation.destroy();
+    }
+    owner.active = null;
+    while (owner.retired) |generation| {
+        owner.retired = generation.next_retired;
+        generation.destroy();
+    }
+}
+
 test "snapshot owner captures once for concurrent first commands" {
     FakeCapture.reset(true, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     const Worker = struct {
         fn run(target: *Owner, result: *?u64) void {
@@ -1260,7 +1261,7 @@ test "snapshot owner captures once for concurrent first commands" {
 test "snapshot owner keeps a leased generation alive across a refresh" {
     FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     const first = (try owner.acquire("/bin/zsh", "/tmp", .{})).snapshot;
     const epoch_before = owner.approvalEpoch();
@@ -1284,7 +1285,7 @@ test "snapshot owner keeps a leased generation alive across a refresh" {
 test "snapshot owner moves the approval epoch on refresh, once per pending refresh" {
     FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     try testing.expectEqual(@as(u64, 0), owner.approvalEpoch());
     owner.markDirty(.user_reload);
@@ -1296,7 +1297,7 @@ test "snapshot owner moves the approval epoch on refresh, once per pending refre
 test "a name check waits for the first capture, so the first command sees the startup files' names" {
     FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     // Nothing is captured yet: the check starts the capture and waits for it.
     try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, "ll -a") == .redefined);
@@ -1313,7 +1314,7 @@ test "a name check waits for the first capture, so the first command sees the st
 test "a name check reads a word as the shell does, with its quotes and backslashes removed" {
     FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     // Quoting stops an alias but never a function, so each of these runs `ll`.
     for ([_][]const u8{ "l\"\"l -a", "l''l", "'ll'", "\"ll\"", "\\ll", "l\\l", "git status && 'l'l" }) |command| {
@@ -1331,12 +1332,12 @@ test "a name check reads a word as the shell does, with its quotes and backslash
 test "a name check cannot tell after a failed capture or a cancelled wait" {
     FakeCapture.reset(false, true);
     var failed: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer failed.deinit();
+    defer deinitOwnerForTest(&failed);
     try testing.expect(failed.checkNames("/bin/zsh", "/tmp", .{}, "ls -l") == .unknown);
 
     FakeCapture.reset(true, false);
     var slow: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer slow.deinit();
+    defer deinitOwnerForTest(&slow);
     defer FakeCapture.unblock();
     var cancel: std.atomic.Value(bool) = .init(true);
     try testing.expect(slow.checkNames("/bin/zsh", "/tmp", .{ .cancel_flag = &cancel }, "ls -l") == .unknown);
@@ -1345,7 +1346,7 @@ test "a name check cannot tell after a failed capture or a cancelled wait" {
 test "a name check after a refresh checks the new snapshot's names under its new epoch" {
     FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "ls -l"));
     owner.markDirty(.user_reload);
@@ -1373,7 +1374,7 @@ const TraceCapture = struct {
 
 test "snapshot trace view names redefined common commands and what their aliases run" {
     var owner: Owner = .{ .capture_fn = TraceCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     const before = owner.traceView();
     try testing.expectEqualStrings("empty", before.state);
@@ -1418,7 +1419,7 @@ const SecretAliasCapture = struct {
 
 test "the trace view keeps no part of a secret its alias target cut splits" {
     var owner: Owner = .{ .capture_fn = SecretAliasCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     const lease = (try owner.acquire("/bin/zsh", "/tmp", .{})).snapshot;
     lease.release();
@@ -1444,7 +1445,7 @@ test "the trace view keeps no part of a secret its alias target cut splits" {
 test "snapshot trace view says why the capture failed" {
     FakeCapture.reset(false, true);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     try testing.expect((try owner.acquire("/bin/zsh", "/tmp", .{})) == .full_startup);
     const view = owner.traceView();
@@ -1568,7 +1569,7 @@ fn fuzzNameWords(_: void, smith: *std.testing.Smith) !void {
 test "snapshot owner falls back with one notice and recovers after reload" {
     FakeCapture.reset(false, true);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     try testing.expect((try owner.acquire("/bin/zsh", "/tmp", .{})) == .full_startup);
     try testing.expect((try owner.acquire("/bin/zsh", "/tmp", .{})) == .full_startup);
@@ -1593,7 +1594,7 @@ test "snapshot owner falls back with one notice and recovers after reload" {
 test "snapshot owner waiters stop on cancellation without cancelling the capture" {
     FakeCapture.reset(true, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
     defer FakeCapture.unblock();
 
     var cancel = std.atomic.Value(bool).init(true);
@@ -1611,7 +1612,7 @@ test "snapshot owner waiters stop on cancellation without cancelling the capture
 test "snapshot owner fails the active generation after a replay failure" {
     FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
-    defer owner.deinit();
+    defer deinitOwnerForTest(&owner);
 
     const lease = (try owner.acquire("/bin/zsh", "/tmp", .{})).snapshot;
     owner.markReplayFailed(lease.generation);

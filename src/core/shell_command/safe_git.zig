@@ -318,19 +318,13 @@ const inherited_env_keys_src = [_][]const u8{
 };
 const inherited_env_keys = packed_words.pack(inherited_env_keys_src);
 
-const trusted_executables_src = switch (builtin.target.os.tag) {
-    .windows => [_][]const u8{
-        "C:\\Program Files\\Git\\cmd\\git.exe",
-        "C:\\Program Files\\Git\\bin\\git.exe",
-    },
-    else => [_][]const u8{
-        "/usr/bin/git",
-        "/bin/git",
-        "/usr/local/bin/git",
-        "/opt/homebrew/bin/git",
-        "/opt/local/bin/git",
-        "/run/current-system/sw/bin/git",
-    },
+const trusted_executables_src = [_][]const u8{
+    "/usr/bin/git",
+    "/bin/git",
+    "/usr/local/bin/git",
+    "/opt/homebrew/bin/git",
+    "/opt/local/bin/git",
+    "/run/current-system/sw/bin/git",
 };
 const trusted_executables = packed_words.pack(trusted_executables_src);
 
@@ -679,7 +673,7 @@ const IncludeFileStatus = union(enum) {
 };
 
 fn isPathSep(c: u8) bool {
-    return c == '/' or (builtin.target.os.tag == .windows and c == '\\');
+    return c == '/';
 }
 
 fn trimTrailingSep(path: []const u8) []const u8 {
@@ -817,7 +811,7 @@ const OriginChecker = struct {
             rel_slice = raw;
         }
 
-        const seps = if (builtin.target.os.tag == .windows) "/\\" else "/";
+        const seps = "/";
         var components: std.ArrayList([]const u8) = .empty;
         var last_non_empty: []const u8 = "";
         var iter = std.mem.splitAny(u8, rel_slice, seps);
@@ -1359,20 +1353,14 @@ pub const StoreCommand = union(enum) {
     delete_ref: struct { ref: []const u8, old: []const u8 },
     /// Packs every object the refs reach into one pack, the ones the store
     /// reads through its alternates included, drops every other pack, and
-    /// prunes every unreachable loose object at once: `repack -a -d` and then
-    /// `prune --expire=now`. Not `git gc`, whose repack always passes `-l`
-    /// and so drops the copies of objects the alternates also hold, which
-    /// captures keep so they never depend on the user's objects. Capture
-    /// commits link only to earlier captures, so no user history comes in.
-    /// Only for a caller that holds every capture lock of the store, so no
-    /// capture has written objects it has not yet named. Prefer `gc_locked`:
-    /// a prune that outlives its caller, such as one a killed fx left, can
-    /// still be running when the next capture writes objects.
-    gc,
-    /// `gc`, but the prune keeps every loose object modified at or after
-    /// `locked_unix`, the second the caller took every capture lock of the
-    /// store: `prune --expire=@<locked_unix - 1>`. Objects a capture writes
-    /// after that, even while a prune its killed caller left is still
+    /// prunes unreachable loose objects modified before `locked_unix`, the
+    /// second the caller took every capture lock of the store: `repack -a -d`
+    /// and then `prune --expire=@<locked_unix - 1>`. Not `git gc`, whose
+    /// repack always passes `-l` and so drops the copies of objects the
+    /// alternates also hold, which captures keep so they never depend on the
+    /// user's objects. Capture commits link only to earlier captures, so no
+    /// user history comes in. Objects a capture writes at or after
+    /// `locked_unix`, even while a prune its killed caller left is still
     /// running, are never deleted. Unreachable objects from before go at once.
     gc_locked: struct { locked_unix: i64 },
     /// Packs every object of the store into one new pack, reachable or not,
@@ -1640,7 +1628,7 @@ fn runStoreWith(
         },
         // No `-l`; `-n` skips the server info a bare store never serves, and
         // no bitmap is written. The prune follows below.
-        .gc, .gc_locked => try argv.appendSlice(arena, &.{ "repack", "-a", "-d", "-q", "-n", "--no-write-bitmap-index" }),
+        .gc_locked => try argv.appendSlice(arena, &.{ "repack", "-a", "-d", "-q", "-n", "--no-write-bitmap-index" }),
         // `-k` packs unreachable objects too, loose ones included.
         .repack => try argv.appendSlice(arena, &.{ "repack", "-a", "-d", "-k", "-q", "-n", "--no-write-bitmap-index" }),
     }
@@ -1669,7 +1657,6 @@ fn runStoreWith(
     // `repack -a -d` keeps unreachable loose objects; the prune deletes them,
     // and the temporary files of a pack a killed git left, up to its expiry.
     const prune_expire: ?[]const u8 = switch (command) {
-        .gc => "--expire=now",
         // git prunes an object whose modification second is at or before
         // the expiry, so the second before the locks keeps every later one.
         .gc_locked => |gc| try fmt_rt.allocPrint(arena, "--expire=@{d}", .{gc.locked_unix - 1}),
@@ -2215,7 +2202,7 @@ fn terminateGroup(child: *std.process.Child) void {
         for ([_]std.posix.SIG{ .TERM, .CONT }) |signal| {
             std.posix.kill(-pid, signal) catch |err| switch (err) {
                 error.ProcessNotFound => return,
-                else => debug_trace.logf("core", "capture git group signal failed sig={t} err={s}", .{ signal, @errorName(err) }),
+                else => debug_trace.logf("core", "capture git group signal failed sig={t} err={t}", .{ signal, err }),
             };
         }
     }
@@ -3376,9 +3363,13 @@ test "safe git capture store gc keeps every ref's chain and prunes the rest" {
     _ = try fixture.ok(.{ .add_remove = &.{"c.txt"} });
     const orphan_tree = try fixture.ok(.write_tree);
     const orphan = try fixture.ok(.{ .commit_tree = .{ .tree = orphan_tree, .parent = null, .message = "orphan\n", .unix_seconds = 3 } });
+    const locked_unix = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const long_ago: std.Io.Timestamp = .{ .nanoseconds = @as(i96, locked_unix - 3600) * std.time.ns_per_s };
+    const orphan_path = try repo.arena.print("{s}/objects/{s}/{s}", .{ fixture.store.git_dir, orphan[0..2], orphan[2..] });
+    try std.Io.Dir.cwd().setTimestamps(std.testing.io, orphan_path, .{ .access_timestamp = .{ .new = long_ago }, .modify_timestamp = .{ .new = long_ago } });
     _ = try repo.runs();
 
-    _ = try fixture.ok(.gc);
+    _ = try fixture.ok(.{ .gc_locked = .{ .locked_unix = locked_unix } });
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
     // The ref's whole chain survives, down to the first commit's content.
     try std.testing.expectEqualStrings(second, try fixture.storeOutput(&.{ "rev-parse", "refs/fx/sessions/s1/w" }));

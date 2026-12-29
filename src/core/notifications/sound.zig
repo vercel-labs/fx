@@ -16,8 +16,7 @@ pub const default_enabled: bool = builtin.target.os.tag == .macos;
 
 // One-shot notifications still construct Player directly. Keep these aliases
 // until that path moves behind its own provider boundary.
-pub const Cue = notification_contract.Cue;
-pub const Kind = notification_contract.Kind;
+const Cue = notification_contract.Cue;
 
 // Chimes derived from cuelume's MIT-licensed recipes by Daniel Belyi, rendered
 // at 48kHz, encoded as AAC, and muxed into minimal CAF containers without
@@ -54,8 +53,8 @@ fn ensureCueSoundPath(cue: Cue) ?[]const u8 {
     if (!reusable) writeCueFile(path, chime) catch |err| {
         debug_trace.logf(
             "notifications",
-            "sound materialize failed cue={s} err={s}; using terminal bell",
-            .{ @tagName(cue), @errorName(err) },
+            "sound materialize failed cue={s} err={t}; using terminal bell",
+            .{ @tagName(cue), err },
         );
         return null;
     };
@@ -188,15 +187,15 @@ pub const Player = struct {
             if (bell_on_failure) {
                 debug_trace.logf(
                     "notifications",
-                    "sound spawn failed err={s}; using terminal bell",
-                    .{@errorName(err)},
+                    "sound spawn failed err={t}; using terminal bell",
+                    .{err},
                 );
                 self.emitBell();
             } else {
                 debug_trace.logf(
                     "notifications",
-                    "sound spawn failed err={s}; terminal bell already emitted",
-                    .{@errorName(err)},
+                    "sound spawn failed err={t}; terminal bell already emitted",
+                    .{err},
                 );
             }
             return;
@@ -204,8 +203,8 @@ pub const Player = struct {
         self.dependencies.start_waiter(self.dependencies.ctx, process) catch |err| {
             debug_trace.logf(
                 "notifications",
-                "sound waiter start failed err={s}; reaping synchronously",
-                .{@errorName(err)},
+                "sound waiter start failed err={t}; reaping synchronously",
+                .{err},
             );
             process.reap();
         };
@@ -229,8 +228,8 @@ const ChildWaiter = struct {
         const term = waited catch |err| {
             debug_trace.logf(
                 "notifications",
-                "sound child wait failed err={s}",
-                .{@errorName(err)},
+                "sound child wait failed err={t}",
+                .{err},
             );
             std.heap.c_allocator.destroy(self);
             return;

@@ -10,10 +10,11 @@ const elicitation = @import("../core/mcp/elicitation.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const profile_paths = @import("../core/shared/profile_paths.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const types = @import("../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const ParseError = Allocator.Error || error{
+const ParseError = Allocator.Error || error{
     MissingParams,
     InvalidParams,
     InvalidMcpServers,
@@ -59,20 +60,6 @@ pub const OwnedServerConfigs = struct {
         self.notes = notes;
     }
 };
-
-fn copyNotes(alloc: Allocator, notes: []const []const u8) Allocator.Error![]const []const u8 {
-    const copy = try alloc.alloc([]const u8, notes.len);
-    var made: usize = 0;
-    errdefer {
-        for (copy[0..made]) |note| alloc.free(note);
-        alloc.free(copy);
-    }
-    for (notes, copy) |note, *out| {
-        out.* = try alloc.dupe(u8, note);
-        made += 1;
-    }
-    return copy;
-}
 
 pub const Preparation = union(enum) {
     /// The session supplied no servers.
@@ -168,7 +155,7 @@ pub fn prepare(
     // Servers shared with other fx sessions live under the profile's folder;
     // when it can't be named, each server stays in this process.
     const fx_home: ?[]u8 = profile_paths.rootDir(alloc, home) catch |err| blk: {
-        debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={t}", .{err});
         if (err == error.OutOfMemory) return error.OutOfMemory;
         break :blk null;
     };
@@ -188,7 +175,7 @@ pub fn prepare(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failed = try alloc.print("MCP servers could not start: {s}", .{@errorName(err)}) },
     };
-    h.notes = copyNotes(alloc, configs.notes) catch |err| {
+    h.notes = types.dupeStrings(alloc, configs.notes) catch |err| {
         h.destroy();
         return err;
     };
@@ -206,7 +193,7 @@ pub fn reloadHost(alloc: Allocator, host: *mcp_host.Host, configs: *const OwnedS
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
     // The host owns these from here, also when the reload fails.
-    try host.reload(configs.items.items, &inherited, try copyNotes(alloc, configs.notes));
+    try host.reload(configs.items.items, &inherited, try types.dupeStrings(alloc, configs.notes));
 }
 
 pub fn parseErrorMessage(err: ParseError) []const u8 {
@@ -476,7 +463,8 @@ test "ACP MCP parser owns official stdio request fields" {
     try std.testing.expectEqual(@as(usize, 1), configs.items.items.len);
     const config = configs.items.items[0];
     try std.testing.expectEqualStrings("fixture", config.name);
-    try std.testing.expectEqualStrings("/usr/bin/node", try config.stdioCommand());
+    try std.testing.expectEqual(mcp_contract.McpTransport.stdio, config.transport);
+    try std.testing.expectEqualStrings("/usr/bin/node", config.command.?);
     try std.testing.expectEqual(@as(usize, 2), config.args.len);
     try std.testing.expectEqualStrings("server.mjs", config.args[0]);
     try std.testing.expectEqualStrings("--flag", config.args[1]);
@@ -580,7 +568,7 @@ test "ACP MCP parser owns official HTTP request fields" {
     const config = configs.items.items[0];
     try std.testing.expectEqual(mcp_contract.McpTransport.http, config.transport);
     try std.testing.expectEqualStrings("remote", config.name);
-    try std.testing.expectEqualStrings("https://example.test/mcp", try config.remoteUrl());
+    try std.testing.expectEqualStrings("https://example.test/mcp", config.url.?);
     try std.testing.expectEqualStrings("Authorization", config.headers[0].name);
     try std.testing.expectEqualStrings("Bearer secret", config.headers[0].value);
 }
@@ -596,7 +584,7 @@ test "ACP MCP parser accepts deprecated SSE without losing identity" {
     try std.testing.expectEqual(@as(usize, 1), configs.items.items.len);
     const config = configs.items.items[0];
     try std.testing.expectEqual(mcp_contract.McpTransport.sse, config.transport);
-    try std.testing.expectEqualStrings("https://example.test/sse", try config.remoteUrl());
+    try std.testing.expectEqualStrings("https://example.test/sse", config.url.?);
     try std.testing.expectEqualStrings("X-Workspace", config.headers[0].name);
 }
 
@@ -675,7 +663,8 @@ test "ACP MCP parser takes the same addresses as before: every one the endpoint 
         defer alloc.free(json);
         var configs = try parse(alloc, json);
         defer configs.deinit(alloc);
-        try std.testing.expectEqualStrings(url, try configs.items.items[0].remoteUrl());
+        try std.testing.expectEqual(mcp_contract.McpTransport.http, configs.items.items[0].transport);
+        try std.testing.expectEqualStrings(url, configs.items.items[0].url.?);
     }
 }
 

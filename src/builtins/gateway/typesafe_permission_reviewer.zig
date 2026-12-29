@@ -56,7 +56,6 @@ const caution_criterion =
 const Config = struct {
     api_key: []const u8,
     endpoint: []const u8,
-    cancel_flag: ?*std.atomic.Value(bool) = null,
     /// True when the request goes to the gateway evaluation-model endpoint
     /// with gateway credentials and protocol headers instead of TypeSafe direct.
     via_gateway: bool = false,
@@ -153,7 +152,6 @@ pub fn review(
     var config = Config{
         .api_key = route.api_key,
         .endpoint = route.endpoint,
-        .cancel_flag = input.cancel_flag,
         .via_gateway = route.via_gateway,
         .gateway_team = input.tenant,
     };
@@ -478,10 +476,10 @@ fn sendReview(
         if (err == error.WriteFailed and out.end == answer_buffer.len) return answerTooLarge();
         if (err == error.HttpBodyCutOff) return answerCutOff();
         const outcome = fetchErrorOutcome(err, delivery.load(), cancel_flag.load(.seq_cst));
-        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
+        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={t}", .{
             @tagName(outcome),
             if (outcome == .failed) @tagName(outcome.failed.kind) else "none",
-            @errorName(err),
+            err,
         });
         return outcome;
     };
@@ -965,7 +963,6 @@ const FakeJevServer = struct {
     mode: Mode,
     padded_len: usize = 0,
     framing: Framing = .content_length,
-    path: []const u8 = "/v1/systemone",
     serving: testing_listener.ServerThread = .{},
     failure: ?anyerror = null,
     captured_head: [4096]u8 = undefined,
@@ -988,7 +985,6 @@ const FakeJevServer = struct {
             .server = undefined,
             .url = undefined,
             .mode = mode,
-            .path = path,
         };
         const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
         self.server = try address.listen(self.io_backend.io(), .{ .reuse_address = true });

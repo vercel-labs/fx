@@ -78,8 +78,6 @@ pub const Config = struct {
     workspace_capture: ?turn_capture.Target = null,
     /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
     user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
-    /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
-    hooks_trust_required: bool = true,
     /// The surface's rule for the credential of a child's route, the one its
     /// main agent uses. Without one, a child whose parent's credential does
     /// not authorize its route reads that route's own sign-in.
@@ -127,8 +125,6 @@ const Context = struct {
     admission: domain.AdmissionSnapshot,
     cancel: *std.atomic.Value(bool),
     subagent_id: u64,
-    input_tokens: u64 = 0,
-    output_tokens: u64 = 0,
     turn_outcome: ?types.TurnPresentationOutcome = null,
     refreshed_credential: ?credentials.Credential = null,
     /// Guards the sign-in in `config.tool_context`, which a refresh on the
@@ -175,7 +171,6 @@ const Context = struct {
         result.model_capability_resolver = childModelCapabilityResolver(
             result.model_capability_resolver,
         );
-        result.lifecycle_view = self.config.lifecycle_view;
         result.lifecycle_scope = .{
             .kind = .subagent,
             .workspace_root = result.workspace_root,
@@ -285,6 +280,7 @@ pub fn run(
     admission: domain.AdmissionSnapshot,
     cancel: *std.atomic.Value(bool),
 ) execution.ServiceError!execution.RunOutcome {
+    @branchHint(.cold);
     var arena_state = std.heap.ArenaAllocator.init(turn.alloc);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
@@ -439,7 +435,6 @@ pub fn run(
             null,
         .permission_mode = admission.permission_mode,
         .history = history,
-        .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
         .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
         .agent_settings = child_settings,
     };
@@ -511,7 +506,7 @@ pub fn run(
             },
             .outcome_allocator = turn.alloc,
             .user_hooks = config.user_hooks,
-            .trust_required = config.hooks_trust_required,
+            .trust_required = true,
             .parent_session_id = admission.parent_id,
             // The same chat and name as the child's programs get (`Context.toolContext`).
             .program_identity = .{
@@ -535,7 +530,6 @@ pub fn run(
                 admission.rules,
             ),
             .gateway_retry_count = config.tool_context.gateway_retry_count,
-            .gateway_chat_url = config.tool_context.gateway_chat_url,
             .advertised_tool_names = child_tool_names,
             .advertised_functions = child_functions,
             .provider_capabilities = config.provider_set.select(admission.provider).capabilities,
@@ -563,7 +557,7 @@ pub fn run(
             else => error.ProviderFailed,
         };
         turn.setFailureDiagnostic("agent_turn_failed", @errorName(err));
-        debug_trace.eventf("subagent", "child_execution_failed", trace_context, "child_id={s} err={s}", .{ turn.child_id orelse "unknown", @errorName(err) });
+        debug_trace.eventf("subagent", "child_execution_failed", trace_context, "child_id={s} err={t}", .{ turn.child_id orelse "unknown", err });
         return mapped;
     };
     return finalRunOutcome(context.turn_outcome);
@@ -729,7 +723,6 @@ fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.T
         .confirm_model_request = confirmChildModelRequest,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
-        .tool_activity_recorder = context.turn.toolActivityRecorder(),
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call_texts = validateToolCallTexts,
@@ -756,15 +749,12 @@ fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.T
         .push_event = pushLiveEvent,
         .push_text = pushLiveText,
         .push_tool_lifecycle = pushLiveToolLifecycle,
-        .push_diff_block = pushLiveDiff,
         .push_system_notice = pushLiveNotice,
-        .push_route_recovery_status = pushLiveRouteRecoveryStatus,
         .save_route_recovery_status = saveRouteRecoveryStatus,
         .push_command_output_complete = pushLiveCommandOutputComplete,
         .push_http_error = captureHttpError,
         .refresh_gateway_credential = refreshGatewayCredential,
         .format_tool_execution_error = formatToolExecutionError,
-        .report_usage = reportUsage,
         .record_usage = recordUsage,
         .sync_session_log = if (context.turn.child != null) syncSessionLog else null,
         .turn_cancel = turn_cancel,
@@ -884,7 +874,6 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
                 .permission_rules = .{},
                 .worker = turn.workerRuntime(),
                 .session = turn.sessionRuntime(),
-                .context_registry = registry,
                 .output_chunk_ctx = &fixture,
                 .on_output_chunk = Fixture.output,
                 .cancel_flag = &parent_cancel,
@@ -1187,7 +1176,6 @@ test "appendRuntimeContext forwards questions_answerable while keeping interacti
             .permission_rules = .{},
             .worker = turn.workerRuntime(),
             .session = turn.sessionRuntime(),
-            .context_registry = registry,
             .tool_registry = builtin_tools.registry,
             .output_chunk_ctx = undefined,
             .on_output_chunk = Hooks.output,
@@ -1499,7 +1487,6 @@ fn executeToolCall(raw: *anyopaque, request: agent_runtime.ToolExecutionRequest)
     const context: *Context = @ptrCast(@alignCast(raw));
     var tool_ctx = context.toolContext();
     tool_ctx.root_user_intent_context = request.root_user_intent_context;
-    tool_ctx.root_user_messages = request.root_user_messages;
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
     return tool_runtime.executeToolCallAuthorized(tool_ctx, request);
 }
@@ -1517,15 +1504,6 @@ fn commitContextCompaction(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     try context.turn.commitContextCompaction(summary, active_prefix, retained_from);
-}
-
-fn reportUsage(raw: *anyopaque, usage: types.Usage) void {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    if (usage.input_tokens) |value| context.input_tokens = value;
-    if (usage.output_tokens) |value| context.output_tokens = value;
-    if (context.turn.live_metrics) |metrics| {
-        metrics.input_tokens.store(context.input_tokens, .monotonic);
-    }
 }
 
 /// Saves each reply's usage in the child's own log, as the root saves its
@@ -1563,20 +1541,8 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
 }
 
 fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
-fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    switch (emission) {
-        .assistant_started => {},
-        .assistant_source, .answer_break => {},
-        .assistant_rendered => |text| context.turn.appendLiveText(text),
-        .assistant_restarted => |text| context.turn.appendLiveText(text),
-        .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
-    }
-}
-fn pushLiveNotice(raw: *anyopaque, text: []const u8) !void {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveText(text);
-}
+fn pushLiveText(_: *anyopaque, _: agent_runtime.TextEmission) !void {}
+fn pushLiveNotice(_: *anyopaque, _: []const u8) !void {}
 
 fn pushLiveToolLifecycle(
     raw: *anyopaque,
@@ -1584,7 +1550,6 @@ fn pushLiveToolLifecycle(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     noteCallActivity(context, event);
-    context.turn.appendLiveEvent(.{ .tool_lifecycle = &event });
 }
 
 /// Keeps the turn's current call, with the label its own rows use, for the
@@ -1619,32 +1584,10 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
     }
 }
 
-fn pushLiveDiff(
-    raw: *anyopaque,
-    payload: agent_runtime.DiffEntryPayload,
-) !void {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    context.turn.appendLiveEvent(.{ .diff_block = &payload });
-}
-
 fn pushLiveCommandOutputComplete(
-    raw: *anyopaque,
-    lifecycle_id: ?types.ToolLifecycleId,
-) !void {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{
-        .command_output_complete = lifecycle_id,
-    });
-}
-
-fn pushLiveRouteRecoveryStatus(
-    raw: *anyopaque,
-    status: types.RouteRecoveryStatus,
-) !void {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
-}
+    _: *anyopaque,
+    _: ?types.ToolLifecycleId,
+) !void {}
 
 fn captureHttpError(
     raw: *anyopaque,
@@ -1669,23 +1612,15 @@ fn pushLiveEvent(raw: *anyopaque, event: worker_runtime.WorkerEvent) !void {
     if (event == .turn_phase_update) if (context.turn.live_metrics) |metrics| {
         metrics.notePhase(event.turn_phase_update.step_id, event.turn_phase_update.phase, io_mod.awakeMilliTimestamp());
     };
-    context.turn.appendLiveEvent(event);
     worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
 }
 
 fn pushLiveOutputChunk(
-    raw: *anyopaque,
-    lifecycle_id: ?types.ToolLifecycleId,
-    stream: command_output_content.Stream,
-    text: []const u8,
-) anyerror!void {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .command_output = worker_runtime.CommandOutputChunk.init(
-        lifecycle_id,
-        stream,
-        @constCast(text),
-    ) });
-}
+    _: *anyopaque,
+    _: ?types.ToolLifecycleId,
+    _: command_output_content.Stream,
+    _: []const u8,
+) anyerror!void {}
 
 test "childPrompt names a child and who started it in subagent_context, then wraps the run's overlay" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1875,7 +1810,6 @@ test "a yielded command that prints after its subagent's run returns never reach
             .permission_rules = .{},
             .worker = turn.workerRuntime(),
             .session = turn.sessionRuntime(),
-            .context_registry = registry,
             .tool_registry = builtin_tools.registry,
             .managed_executions = &managed,
             .output_chunk_ctx = undefined,
@@ -1991,7 +1925,6 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
             .permission_rules = .{},
             .worker = turn.workerRuntime(),
             .session = turn.sessionRuntime(),
-            .context_registry = registry,
             .tool_registry = builtin_tools.registry,
             .output_chunk_ctx = undefined,
             .on_output_chunk = Hooks.output,
@@ -2089,7 +2022,6 @@ test "a cancel during a mid-turn Codex login refresh ends the refresh as a cance
             .permission_rules = .{},
             .worker = turn.workerRuntime(),
             .session = turn.sessionRuntime(),
-            .context_registry = registry,
             .tool_registry = builtin_tools.registry,
             .output_chunk_ctx = undefined,
             .on_output_chunk = Hooks.output,
@@ -2422,7 +2354,6 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
             .permission_rules = .{},
             .worker = turn.workerRuntime(),
             .session = turn.sessionRuntime(),
-            .context_registry = registry,
             .output_chunk_ctx = undefined,
             .on_output_chunk = RoutedChildForTest.output,
             .cancel_flag = &parent_cancel,
@@ -2705,7 +2636,6 @@ test "noteCallActivity records live call start time on the awake clock" {
                 .permission_rules = .{},
                 .worker = turn.workerRuntime(),
                 .session = turn.sessionRuntime(),
-                .context_registry = registry,
                 .tool_registry = builtin_tools.registry,
                 .managed_executions = &managed,
                 .output_chunk_ctx = undefined,
@@ -2735,7 +2665,7 @@ test "noteCallActivity records live call start time on the awake clock" {
     } });
     NowClock.real_ms.store(1_700_000_060_000, .seq_cst);
     NowClock.awake_ms.store(5_000, .seq_cst);
-    const current = metrics.currentCall() orelse return error.TestExpectedEqual;
+    const current = (metrics.currentStatus() orelse return error.TestExpectedEqual).call orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(i64, 0), current.started_ms);
     try std.testing.expectEqual(@as(u64, 5_000), current.runningMs(io_mod.awakeMilliTimestamp()));
 
@@ -2798,7 +2728,6 @@ const CancelMarkTest = struct {
                 .permission_rules = .{},
                 .worker = turn.workerRuntime(),
                 .session = turn.sessionRuntime(),
-                .context_registry = registry,
                 .output_chunk_ctx = undefined,
                 .on_output_chunk = output,
                 .cancel_flag = parent_cancel,

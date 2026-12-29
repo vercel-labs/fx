@@ -327,7 +327,7 @@ fn sendKill(shared: *Shared, id: []const u8, signal: u8, total_ms: i64) void {
         signal,
         .{ .total_ms = total_ms },
     ) catch |err| {
-        debug_trace.logf("remote run", "event=kill_failed signal={d} reason={s}", .{ signal, @errorName(err) });
+        debug_trace.logf("remote run", "event=kill_failed signal={d} reason={t}", .{ signal, err });
         return;
     };
     if (status < 200 or status > 299) {
@@ -410,7 +410,7 @@ fn refusedBy(ctx: *const sandbox.Context, err: anyerror) Outcome {
 
 /// Runs the exec once (V6). `ctx.cancel` is the stop flag (V10). A failed start is an unknown start,
 /// and a lost stream is reattached by reading (RULES D5). `runRecovering` adds the one resend V3 allows.
-pub fn run(ctx: *sandbox.Context, session_id: []const u8, request: Request, sinks: Sinks, limits: Limits) Outcome {
+fn run(ctx: *sandbox.Context, session_id: []const u8, request: Request, sinks: Sinks, limits: Limits) Outcome {
     if (ctx.cancel.load(.seq_cst)) return .stopped_unsent;
     const body = encodeBody(ctx.alloc, request) catch return .{ .not_sent = "out of memory" };
     const path = sandbox.commandPath(ctx, session_id) catch |err| return .{ .not_sent = api.pathErrorText(err) };
@@ -543,8 +543,8 @@ fn emit(sinks: Sinks, seen: *Seen, remaining: *Written, chunk: Chunk) void {
     const data = chunk.data[skipped..];
     if (data.len == 0) return;
     const writer = if (is_stdout) sinks.stdout else sinks.stderr;
-    writer.writeAll(data) catch |err| debug_trace.logf("remote run", "event=output_dropped bytes={d} reason={s}", .{ data.len, @errorName(err) });
-    writer.flush() catch |err| debug_trace.logf("remote run", "event=output_flush_failed reason={s}", .{@errorName(err)});
+    writer.writeAll(data) catch |err| debug_trace.logf("remote run", "event=output_dropped bytes={d} reason={t}", .{ data.len, err });
+    writer.flush() catch |err| debug_trace.logf("remote run", "event=output_flush_failed reason={t}", .{err});
     if (is_stdout) seen.written.stdout += data.len else seen.written.stderr += data.len;
 }
 

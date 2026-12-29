@@ -21,7 +21,7 @@ const shell_impl = @import("../shell/shell.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Action = enum { start, list, stop };
+const Action = enum { start, list, stop };
 
 /// The longest label, in bytes. A label defaults to the start of the command.
 const max_label_bytes: usize = 48;
@@ -32,7 +32,7 @@ const max_label_bytes: usize = 48;
 /// instead of a "started" that its first event then contradicts.
 const first_look_ms: u32 = 2000;
 
-pub const Input = struct {
+const Input = struct {
     action: Action,
     command: []u8 = &.{},
     label: []u8 = &.{},
@@ -396,7 +396,7 @@ fn formatStartPersistenceNote(alloc: Allocator, registry: *monitor.Registry, res
         .read_only => alloc.dupe(u8, " Warning: monitor snapshot is read-only; this monitor is temporary for this session only and will not recover after restart."),
         .skipped => alloc.dupe(u8, " Warning: monitor snapshot was not written; this monitor is temporary for this session only and will not recover after restart."),
         .failed => |err| blk: {
-            debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("monitor", "event=record_save_failed err={t}", .{err});
             _ = registry.noteSaveFailed();
             break :blk fmt_rt.allocPrint(
                 alloc,
@@ -422,7 +422,7 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
         },
         else => {
             // No look at it: treat it as running, and the loop reports its end.
-            debug_trace.logf("monitor", "event=first_look_skipped id={s} reason={s}", .{ monitor.traceId(id), @errorName(err) });
+            debug_trace.logf("monitor", "event=first_look_skipped id={s} reason={t}", .{ monitor.traceId(id), err });
             return null;
         },
     };
@@ -430,11 +430,11 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
     const snapshot = prepared.snapshot;
     if (snapshot.state == .running) {
         runtime.cancelDelivery(id, prepared.reservation_id) catch |err|
-            debug_trace.logf("monitor", "event=first_look_cancel_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
+            debug_trace.logf("monitor", "event=first_look_cancel_failed id={s} err={t}", .{ monitor.traceId(id), err });
         return null;
     }
     runtime.commitDelivery(id, prepared.reservation_id) catch |err|
-        debug_trace.logf("monitor", "event=first_look_commit_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
+        debug_trace.logf("monitor", "event=first_look_commit_failed id={s} err={t}", .{ monitor.traceId(id), err });
     debug_trace.logf("monitor", "event=not_started id={s} reason=ended_at_once output_bytes={d}", .{ monitor.traceId(id), snapshot.output_delta.len });
     return try endedText(ctx.allocator, snapshot.output_delta, monitor.endedOf(snapshot.state));
 }
@@ -548,7 +548,7 @@ fn finishToolStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registr
             ) };
         },
         .failed => |err| {
-            debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("monitor", "event=record_save_failed err={t}", .{err});
             debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop_unsaved", .{monitor.traceId(id)});
             return .{ .failure = try fmt_rt.allocPrint(
                 ctx.allocator,
@@ -575,7 +575,7 @@ fn stopQuietly(ctx: tool_dispatch.DispatchContext, id: []const u8) void {
     var stop_commit: ?result_commit.Token = null;
     stop_ctx.result_commit_sink = &stop_commit;
     defer if (stop_commit) |token| token.commit() catch |err|
-        debug_trace.logf("monitor", "event=stop_commit_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
+        debug_trace.logf("monitor", "event=stop_commit_failed id={s} err={t}", .{ monitor.traceId(id), err });
     const result = runShell(stop_ctx, shell_args) catch return;
     result.deinit(ctx.allocator);
 }
@@ -627,10 +627,6 @@ pub fn isProcessLocal(_: tool_dispatch.ToolInput) bool {
 
 pub fn readsOnly(erased: tool_dispatch.ToolInput) bool {
     return erased.as(Input).action == .list;
-}
-
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
 }
 
 pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
@@ -819,7 +815,7 @@ test "list and stop work on the registry, and stop of an unknown id fails" {
     const alloc = std.testing.allocator;
     var registry: monitor.Registry = .{ .alloc = alloc };
     defer registry.deinit();
-    const id = try registry.add(alloc, "shell-7", "ci", "gh pr checks 1 --watch", "merged");
+    const id = try registry.start(alloc, .{ .label = "ci", .command = "gh pr checks 1 --watch", .until = "merged" }, .{ .stream = "shell-7" }, 0);
     defer alloc.free(id);
     try std.testing.expectEqualStrings("mon-1", id);
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .monitors = &registry };

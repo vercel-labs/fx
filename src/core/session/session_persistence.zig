@@ -922,7 +922,7 @@ pub const SessionPickerLoad = struct {
             page.limit,
             task.request.active_id,
         ) catch |err| {
-            debug_trace.logf("core", "session picker first page not read err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "session picker first page not read err={t}", .{err});
             return;
         } orelse {
             debug_trace.logf("core", "session picker first page unknown", .{});
@@ -951,12 +951,12 @@ pub const SessionPickerLoad = struct {
                 var part: session_catalog_cache.ActionableSessionCatalog = .{};
                 part.summaries.ensureTotalCapacity(alloc, listed.len) catch |err| {
                     // The rows then show with the whole listing.
-                    debug_trace.logf("core", "session picker first part dropped err={s}", .{@errorName(err)});
+                    debug_trace.logf("core", "session picker first part dropped err={t}", .{err});
                     return;
                 };
                 for (listed) |summary| {
                     part.summaries.appendAssumeCapacity(session_summary_codec.cloneSessionSummary(alloc, summary) catch |err| {
-                        debug_trace.logf("core", "session picker first part dropped err={s}", .{@errorName(err)});
+                        debug_trace.logf("core", "session picker first part dropped err={t}", .{err});
                         part.deinit(alloc);
                         return;
                     });
@@ -974,7 +974,7 @@ pub const SessionPickerLoad = struct {
             &task.cancel_requested,
             FirstPart{ .task = task },
         ) catch |err| {
-            debug_trace.logf("core", "session picker catalog stopped err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "session picker catalog stopped err={t}", .{err});
             task.failure = err;
             return;
         };
@@ -1160,7 +1160,7 @@ pub const SessionPickerOpen = struct {
 
         /// The session the read opens: the fork a `fork` request made, or
         /// the one the picker chose. Only the worker calls it before `done`.
-        pub fn openId(self: *const Task) []const u8 {
+        fn openId(self: *const Task) []const u8 {
             return self.forked_id orelse self.request.session_id;
         }
 
@@ -1218,7 +1218,7 @@ pub const SessionPickerOpen = struct {
                 error.OutOfMemory => return err,
                 else => {
                     // The open reports a session it cannot read.
-                    debug_trace.logf("session", "event=picker_open_folder_unread err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=picker_open_folder_unread err={t}", .{err});
                     return false;
                 },
             };
@@ -1961,6 +1961,14 @@ pub fn resumePageLimitForRows(rows: u16) usize {
     return @max(@as(usize, rows -| 7), session_store.default_resume_page_limit);
 }
 
+inline fn failLoaded(err: anytype) @TypeOf(err)!?js_host_session_store.Loaded {
+    return @errorCast(failLoadedDynamic(err));
+}
+
+noinline fn failLoadedDynamic(err: anyerror) anyerror!?js_host_session_store.Loaded {
+    return err;
+}
+
 pub const JsHostSessionStore = struct {
     ctx: ?*anyopaque = null,
     // A store made with its defaults reaches no host on any target: the
@@ -1988,7 +1996,7 @@ pub const JsHostSessionStore = struct {
     }
 
     fn loadUnavailable(_: ?*anyopaque, _: Allocator, _: []const u8) !?js_host_session_store.Loaded {
-        return error.SessionStoreUnavailable;
+        return failLoaded(error.SessionStoreUnavailable);
     }
 
     fn commitUnavailable(
@@ -2077,7 +2085,7 @@ pub const PendingCancelledCommand = struct {
 
 /// The boundaries of the older compaction cycles, found walking back from
 /// the held one as Ctrl+O reads older, so each cycle is found once.
-pub const TranscriptArchiveBoundaries = struct {
+const TranscriptArchiveBoundaries = struct {
     /// The newest compaction, and whether the transcript window held the
     /// cycle before it, when the walk started: a change starts it over.
     key: ?struct { newest: session_adapter.LogCursor, holds_previous: bool } = null,
@@ -2311,7 +2319,7 @@ pub const TranscriptArchiveRead = struct {
     /// are dropped, the log keeps them, and the task goes on `retired_head`
     /// until it ended. Nothing reads its result: `completed` sees only the
     /// newer read.
-    pub fn cancel(self: *TranscriptArchiveRead) void {
+    fn cancel(self: *TranscriptArchiveRead) void {
         const task = self.task orelse return;
         self.task = null;
         task.cancel_requested.store(true, .release);
@@ -2327,7 +2335,7 @@ pub const TranscriptArchiveRead = struct {
     }
 
     /// Frees each retired read that ended. The await finds its task done.
-    pub fn reapRetired(self: *TranscriptArchiveRead) void {
+    fn reapRetired(self: *TranscriptArchiveRead) void {
         var prev: ?*Task = null;
         var curr = self.retired_head;
         while (curr) |task| {
@@ -2651,11 +2659,6 @@ pub const PendingInputRestore = struct {
 
     const alloc = std.heap.c_allocator;
 
-    pub fn isActive(self: *const PendingInputRestore) bool {
-        if (comptime !runtime_profile.host.durable_sessions) return false;
-        return self.state != .idle;
-    }
-
     pub fn needsFastPoll(self: *const PendingInputRestore) bool {
         if (comptime !runtime_profile.host.durable_sessions) return false;
         return switch (self.state) {
@@ -2723,7 +2726,7 @@ pub const PendingInputRestore = struct {
         }
     }
 
-    pub fn abandonActive(self: *PendingInputRestore, reason: []const u8) void {
+    fn abandonActive(self: *PendingInputRestore, reason: []const u8) void {
         if (comptime !runtime_profile.host.durable_sessions) return;
         switch (self.state) {
             .idle => return,
@@ -3136,7 +3139,7 @@ pub const Persistence = struct {
         self.fork_copies.shrinkRetainingCapacity(kept);
         const task = turn_capture.ForkCopy.start(home, source_id, fork, copies) orelse return;
         self.fork_copies.append(alloc, task) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={t}", .{err});
             task.leave();
         };
     }
@@ -5114,7 +5117,7 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
         try std.testing.expectEqualStrings("stale from closed", kept.text);
 
         // Even before reapHandedOffTasks, the resumed window saves new work without overwrite.
-        resumed.flushForExit("new window draft", &.{}, &.{}, 64 * 1024, 4_000);
+        resumed.flushForExitBefore("new window draft", &.{}, &.{}, 64 * 1024, 4_000, null);
         awaitHandedOffTasks(null);
         try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 
@@ -5188,7 +5191,7 @@ test "resuming a saved session right after /close before reap restores the draft
     reapHandedOffTasks();
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 
-    resumed.flushForExit("new work in window 2", &.{}, &.{}, 64 * 1024, 4_000);
+    resumed.flushForExitBefore("new work in window 2", &.{}, &.{}, 64 * 1024, 4_000, null);
     resumed.deinit();
 
     var verify: draft_saver.DraftSaver = .{ .alloc = alloc };

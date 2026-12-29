@@ -27,7 +27,7 @@ const State = struct {
 const default_log_max_bytes: u64 = 2 * 1024 * 1024;
 const max_trace_line_bytes: usize = 64 * 1024;
 
-pub const Options = struct {
+const Options = struct {
     file_path: ?[]const u8 = null,
     stderr_enabled: bool = false,
     scope_filter: ?[]const u8 = null,
@@ -116,11 +116,12 @@ const op_hex: u8 = 0x04;
 const op_bool: u8 = 0x05;
 const op_scope_sep: u8 = 0x06;
 const op_event_sep: u8 = 0x07;
-// `scope_inline_marker` only appears at `tmpl[0]`; `op_err` only appears in the
-// format body after the scope (and optional event) header, where `0x7f` is never
-// a literal (`0x20..0x7e`) or a phrase code (`0x08..0x1f`, `0x80..0xff`).
+// `scope_inline_marker` only appears at `tmpl[0]`, leaving `1..0xfe` (254) for
+// table scope IDs. `op_err` only appears in the format body after the scope
+// (and optional event) header, where `0x7f` is never a literal (`0x20..0x7e`)
+// or a phrase code (`0x08..0x1f`, `0x80..0xff`).
 const op_err: u8 = 0x7f;
-const scope_inline_marker: u8 = 0x7f;
+const scope_inline_marker: u8 = 0xff;
 
 const scope_blob: []const u8 =
     "session\x00auth\x00mcp\x00input\x00core\x00hooks\x00" ++
@@ -143,12 +144,14 @@ const scope_blob: []const u8 =
     "shortcut\x00approval\x00trace\x00cli\x00process_tree\x00review_record\x00" ++
     "wiring\x00process\x00network\x00tools\x00undo\x00prompt\x00" ++
     "event_loop\x00frame_owner_violation\x00question\x00transcript.block_gap\x00transcript.sgr_drop_partial_tail\x00paint.rows\x00" ++
-    "transcript_retention\x00transcript.visual_epoch_reset\x00transcript.raw_class\x00transcript.stream_new_turn\x00";
+    "transcript_retention\x00transcript.visual_epoch_reset\x00transcript.raw_class\x00transcript.stream_new_turn\x00" ++
+    "draft\x00control\x00decision\x00intercom\x00input_loop\x00store\x00effort\x00talker\x00";
 
-const scope_count: usize = 123;
+const scope_count: usize = 131;
 
 const scope_offsets: [scope_count + 1]u16 = blk: {
     @setEvalBranchQuota(20_000);
+    if (scope_count >= scope_inline_marker) @compileError("scope_count collides with scope_inline_marker");
     var offsets: [scope_count + 1]u16 = undefined;
     var count: usize = 0;
     var i: usize = 0;
@@ -391,6 +394,23 @@ fn matchPhraseAt(comptime raw: []const u8, pos: usize) ?struct { code: u8, len: 
     return null;
 }
 
+fn writeCompressedPhrases(out: []u8, comptime raw: []const u8) usize {
+    var out_len: usize = 0;
+    var pos: usize = 0;
+    while (pos < raw.len) {
+        if (matchPhraseAt(raw, pos)) |m| {
+            out[out_len] = m.code;
+            out_len += 1;
+            pos += m.len;
+        } else {
+            out[out_len] = raw[pos];
+            out_len += 1;
+            pos += 1;
+        }
+    }
+    return out_len;
+}
+
 fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8, comptime fmt: []const u8, comptime Args: type) ?CompiledTemplate {
     @setEvalBranchQuota(500_000);
     const info = @typeInfo(Args).@"struct";
@@ -409,24 +429,11 @@ fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8
     var out: [scope_hdr_len + ev_hdr_len + parsed.raw_len]u8 = undefined;
     var out_len: usize = writeScopeHeader(&out, scope, scope_id);
     if (event) |ev| {
-        @memcpy(out[out_len .. out_len + ev.len], ev);
-        out_len += ev.len;
+        out_len += writeCompressedPhrases(out[out_len..], ev);
         out[out_len] = op_event_sep;
         out_len += 1;
     }
-
-    var pos: usize = 0;
-    while (pos < parsed.raw_len) {
-        if (matchPhraseAt(raw_slice, pos)) |m| {
-            out[out_len] = m.code;
-            out_len += 1;
-            pos += m.len;
-        } else {
-            out[out_len] = raw_slice[pos];
-            out_len += 1;
-            pos += 1;
-        }
-    }
+    out_len += writeCompressedPhrases(out[out_len..], raw_slice);
 
     const final_len = out_len;
     const final_const: [final_len:0]u8 = blk: {
@@ -476,33 +483,35 @@ fn verifyPackedTemplate(
         var sep: usize = offset;
         while (sep < tmpl.len and tmpl[sep] != op_event_sep) : (sep += 1) {}
         if (sep >= tmpl.len) @compileError("debug_trace: missing event separator");
-        if (!std.mem.eql(u8, tmpl[offset..sep], ev)) {
-            @compileError("debug_trace: event round-trip mismatch");
-        }
+        verifyCompressedSlice(tmpl[offset..sep], ev);
         offset = sep + 1;
     }
 
+    verifyCompressedSlice(tmpl[offset..], expected_raw);
+}
+
+fn verifyCompressedSlice(comptime encoded: []const u8, comptime expected: []const u8) void {
     var raw_pos: usize = 0;
-    for (tmpl[offset..]) |c| {
+    for (encoded) |c| {
         if (phraseIdxForCode(c)) |idx| {
             const phrase = phrase_blob[phrase_offsets[idx]..phrase_offsets[idx + 1]];
-            if (raw_pos + phrase.len > expected_raw.len) {
+            if (raw_pos + phrase.len > expected.len) {
                 @compileError("debug_trace: compressed phrase round-trip mismatch");
             }
             for (phrase, 0..) |pb, k| {
-                if (expected_raw[raw_pos + k] != pb) {
+                if (expected[raw_pos + k] != pb) {
                     @compileError("debug_trace: compressed phrase round-trip mismatch");
                 }
             }
             raw_pos += phrase.len;
         } else {
-            if (raw_pos >= expected_raw.len or expected_raw[raw_pos] != c) {
+            if (raw_pos >= expected.len or expected[raw_pos] != c) {
                 @compileError("debug_trace: literal/opcode round-trip mismatch");
             }
             raw_pos += 1;
         }
     }
-    if (raw_pos != expected_raw.len) {
+    if (raw_pos != expected.len) {
         @compileError("debug_trace: decoded template length mismatch");
     }
 }
@@ -659,7 +668,7 @@ noinline fn emitPackedLogWords(tmpl: [*:0]const u8, words: [*]const u64) void {
     var line: TraceLine = undefined;
     if (!line.begin(decoded.scope)) return;
     if (!line.failed) {
-        writePackedTemplate(&line.out.writer, decoded.rest, words) catch {
+        writePackedTemplate(&line.out.writer, std.mem.span(decoded.rest), words) catch {
             line.failed = true;
         };
     }
@@ -715,15 +724,13 @@ noinline fn emitPackedEventN(ctx: *const TraceContext, tmpl: [*:0]const u8, word
 
 noinline fn emitPackedEventWords(ctx: TraceContext, tmpl: [*:0]const u8, words: [*]const u64) void {
     const decoded = decodeScope(tmpl);
-    var sep: usize = 0;
-    while (decoded.rest[sep] != 0 and decoded.rest[sep] != op_event_sep) : (sep += 1) {}
-    const event = decoded.rest[0..sep];
-    const fmt_tmpl = if (decoded.rest[sep] == op_event_sep) decoded.rest + sep + 1 else decoded.rest + sep;
-    const has_message = fmt_tmpl[0] != 0;
     var line: TraceLine = undefined;
-    if (!line.beginEvent(decoded.scope, event, ctx, has_message)) return;
-    if (has_message and !line.failed) {
-        writePackedTemplate(&line.out.writer, fmt_tmpl, words) catch {
+    if (!line.begin(decoded.scope)) return;
+    if (!line.failed) {
+        var sep: usize = 0;
+        while (decoded.rest[sep] != 0 and decoded.rest[sep] != op_event_sep) : (sep += 1) {}
+        const fmt_tmpl = if (decoded.rest[sep] == op_event_sep) decoded.rest + sep + 1 else decoded.rest + sep;
+        line.appendPackedEvent(decoded.rest[0..sep], ctx, fmt_tmpl, words) catch {
             line.failed = true;
         };
     }
@@ -780,11 +787,9 @@ fn writeTemplateAtom(writer: *std.Io.Writer, c: u8, words: [*]const u64, wi: *us
     }
 }
 
-fn writePackedTemplate(writer: *std.Io.Writer, tmpl: [*:0]const u8, words: [*]const u64) !void {
+fn writePackedTemplate(writer: *std.Io.Writer, tmpl: []const u8, words: [*]const u64) !void {
     var wi: usize = 0;
-    var i: usize = 0;
-    while (tmpl[i] != 0) : (i += 1) {
-        const c = tmpl[i];
+    for (tmpl) |c| {
         if (phraseIdxForCode(c)) |idx| {
             const phrase = phrase_blob[phrase_offsets[idx]..phrase_offsets[idx + 1]];
             for (phrase) |p| try writeTemplateAtom(writer, p, words, &wi);
@@ -819,7 +824,20 @@ const TraceLine = struct {
     }
 
     fn appendEventHead(line: *TraceLine, event: []const u8, ctx: TraceContext, has_message: bool) !void {
-        try line.out.writer.print("event={s}", .{event});
+        try line.out.writer.writeAll("event=");
+        try line.out.writer.writeAll(event);
+        try line.appendEventTail(ctx, has_message);
+    }
+
+    fn appendPackedEvent(line: *TraceLine, event: []const u8, ctx: TraceContext, fmt_tmpl: [*:0]const u8, words: [*]const u64) !void {
+        try line.out.writer.writeAll("event=");
+        try writePackedTemplate(&line.out.writer, event, words);
+        const has_message = fmt_tmpl[0] != 0;
+        try line.appendEventTail(ctx, has_message);
+        if (has_message) try writePackedTemplate(&line.out.writer, std.mem.span(fmt_tmpl), words);
+    }
+
+    fn appendEventTail(line: *TraceLine, ctx: TraceContext, has_message: bool) !void {
         if (ctx.turn_id != 0) try line.out.writer.print(" turn_id={d}", .{ctx.turn_id});
         if (ctx.step_id != 0) try line.out.writer.print(" step_id={d}", .{ctx.step_id});
         if (ctx.subagent_id != 0) try line.out.writer.print(" subagent_id={d}", .{ctx.subagent_id});
@@ -998,6 +1016,50 @@ pub fn configureForTestWithScopes(alloc: Allocator, path: []const u8, scope_filt
     try configure(.{ .file_path = owned, .scope_filter = scope_filter });
 }
 
+/// A test's own trace file in a temporary directory. `start` resets and
+/// configures `debug_trace` for `scope`; `deinit` resets it, frees `path`, and
+/// removes the temporary directory.
+pub const TestTraceFile = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    pub fn start(alloc: Allocator, file_name: []const u8, scope: []const u8) !TestTraceFile {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmpRoot(alloc, tmp);
+        defer alloc.free(root);
+        const path = try tmpPath(alloc, root, file_name);
+        errdefer alloc.free(path);
+        resetForTest();
+        try configureForTestWithScopes(alloc, path, scope);
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    /// Reads up to `max_bytes` written so far. Caller owns the returned slice.
+    pub fn read(self: *const TestTraceFile, alloc: Allocator, max_bytes: usize) ![]u8 {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        const zio = io_mod.getIo();
+        var file = try std.Io.Dir.openFileAbsolute(zio, self.path, .{});
+        defer file.close(zio);
+        return io_mod.readFileToEnd(alloc, &file, max_bytes);
+    }
+
+    /// Stops the trace and reads up to `max_bytes`. Caller owns the returned slice.
+    pub fn finish(self: *const TestTraceFile, alloc: Allocator, max_bytes: usize) ![]u8 {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        shutdown();
+        return self.read(alloc, max_bytes);
+    }
+
+    pub fn deinit(self: *TestTraceFile, alloc: Allocator) void {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        resetForTest();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
 pub fn configure(options: Options) !void {
     if (comptime !trace_compiled_in) return;
     const zio = io_mod.getIo();
@@ -1047,11 +1109,6 @@ fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
     if (stat.size <= max_bytes) return;
     // A failed truncate keeps the old contents; logging goes on.
     file.setLength(zio, 0) catch {};
-}
-
-fn isEnabled() bool {
-    if (comptime !trace_compiled_in) return false;
-    return enabled_atomic.load(.acquire);
 }
 
 pub fn isScopeEnabled(scope: []const u8) bool {
@@ -1467,18 +1524,18 @@ test "configure enables stderr-only tracing" {
     resetForTest();
     defer resetForTest();
     try configure(.{ .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
 }
 
 test "shutdown clears state and allows reconfigure" {
     resetForTest();
     defer resetForTest();
     try configure(.{ .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
     shutdown();
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
     try configure(.{ .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
 }
 
 test "configureFromEnv leaves tracing disabled without env" {
@@ -1488,7 +1545,7 @@ test "configureFromEnv leaves tracing disabled without env" {
     try std.testing.expect(io_mod.getenv("FX_TRACE") == null);
     try std.testing.expect(io_mod.getenv("FX_TRACE_STDERR") == null);
     configureFromEnv(std.testing.allocator, "/tmp/workspace");
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
 }
 
 fn mkfifoForTest(alloc: Allocator, path: []const u8) !void {
@@ -1514,7 +1571,7 @@ test "trace log refuses a FIFO at startup without blocking" {
     resetForTest();
     defer resetForTest();
     try configureForTest(alloc, fifo);
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
     try std.testing.expect(activeLogPath() == null);
 }
 
@@ -1534,7 +1591,7 @@ test "trace log refuses a symlink to a FIFO without blocking" {
     resetForTest();
     defer resetForTest();
     try configureForTest(alloc, link);
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
     try std.testing.expect(activeLogPath() == null);
 }
 
@@ -1556,7 +1613,7 @@ test "trace log refuses a FIFO that has a reader open" {
     resetForTest();
     defer resetForTest();
     try configureForTest(alloc, fifo);
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
 }
 
 test "refused trace file still starts the stderr sink" {
@@ -1572,7 +1629,7 @@ test "refused trace file still starts the stderr sink" {
     resetForTest();
     defer resetForTest();
     try configure(.{ .file_path = fifo, .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
     try std.testing.expect(activeLogPath() == null);
 }
 
@@ -1617,7 +1674,7 @@ test "trace append refuses a FIFO that replaces the log after startup" {
 
     // Returns at once; a blocking open here would stall every thread that logs.
     logf("test", "lost", .{});
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
 }
 
 /// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes
@@ -1873,9 +1930,10 @@ test "packed trace templates match std.Io.Writer.print across every supported sp
     const Tagged = union(enum) { alpha: u8, beta: []const u8 };
     const NarrowErr = error{ Boom, Denied };
 
-    // Known first/last scopes and unknown inline scope (0x7f marker).
+    // Known first, 0x7f (former inline marker), last scopes, and unknown inline scope (0xff marker).
     try expectLogMatchesStdPrint(alloc, path, true, "session", "zero args steady state", .{});
-    try expectLogMatchesStdPrint(alloc, path, true, "transcript.stream_new_turn", "last table scope", .{});
+    try expectLogMatchesStdPrint(alloc, path, true, "intercom", "scope id 0x7f", .{});
+    try expectLogMatchesStdPrint(alloc, path, true, "talker", "last table scope", .{});
     try expectLogMatchesStdPrint(alloc, path, true, "custom_inline_scope", "inline scope header", .{});
 
     // {s}: slice, mutable slice, sentinel slice, array pointer, empty slice, control bytes.
@@ -1941,7 +1999,9 @@ test "packed trace templates match std.Io.Writer.print across every supported sp
     try expectLogMatchesStdPrint(alloc, path, true, "session", "session={s} bytes={d} dropped reason={s} failed err={s}", .{
         @as([]const u8, "s-1"), @as(usize, 512), @as([]const u8, "cap"), @errorName(any_err),
     });
+    try expectEventMatchesStdPrint(alloc, path, true, "tool", "", .{}, "", .{});
     try expectEventMatchesStdPrint(alloc, path, true, "tool", "empty_body", .{}, "", .{});
+    try expectEventMatchesStdPrint(alloc, path, true, "draft", "approval_answer_dropped", ctx, "reason={s}", .{@as([]const u8, "stale")});
     try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev0", ctx, "static message", .{});
     try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev1", ctx, "n={d}", .{@as(u64, 1)});
     try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev2", ctx, "s={s}", .{@as([]const u8, "v")});

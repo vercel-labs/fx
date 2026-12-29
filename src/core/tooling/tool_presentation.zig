@@ -590,7 +590,7 @@ test "a row's line leaves only itself in the caller's arena, not the parse of th
             .plain_action => try formatPlainAction(turn.allocator(), .{ .tool_registry = registry, .call = read }),
             .short_target => try formatShortSafeTarget(turn.allocator(), .{ .tool_registry = registry, .call = read }),
             .source_label => (try savedOutputSourceLabel(turn.allocator(), registry, "", read)).?,
-            .permission_label => try formatPermissionLabel(turn.allocator(), registry, read),
+            .permission_label => (try formatPermissionLabelWithRiskNote(turn.allocator(), registry, read)).text,
         };
         try std.testing.expect(std.mem.find(u8, line, "notes.txt") != null);
         try std.testing.expect(turn.requested_bytes < 4096);
@@ -1890,7 +1890,7 @@ pub fn startedCommandRow(
     call: ToolCall,
 ) StartedCommandRow {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| {
-        debug_trace.logf("ui_activity", "command metadata parse failed call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command metadata parse failed call={s} err={t}", .{ call.id, err });
         return .unnamed;
     };
     defer parsed.deinit();
@@ -1898,7 +1898,7 @@ pub fn startedCommandRow(
     if (isCapturedCommandCall(registry, call, parsed.value.object))
         return capturedCommandRow(alloc, registry, workspace_root, call, parsed.value.object);
     const session_label = terminalSessionCompletedActionLabel(registry, call) catch |err| {
-        debug_trace.logf("ui_activity", "session command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "session command action label unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     } orelse return .none;
     const live = sessions orelse return .{ .session = session_label };
@@ -1919,11 +1919,11 @@ fn capturedCommandRow(
         return .unnamed;
     };
     const matched = tool_dispatch.matchRunCommandCompatibility(registry, command) catch |err| {
-        debug_trace.logf("ui_activity", "command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command action label unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     };
     const display = formatRunCommandDetailBounded(alloc, command, workspace_root, max_run_command_reflow_bytes) catch |err| {
-        debug_trace.logf("ui_activity", "command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command display unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     } orelse {
         debug_trace.logf("ui_activity", "command display withheld call={s}", .{call.id});
@@ -1953,7 +1953,7 @@ fn sessionCommandRow(
         call,
         max_run_command_reflow_bytes,
     ) catch |err| {
-        debug_trace.logf("ui_activity", "session command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "session command display unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     } orelse {
         debug_trace.logf("ui_activity", "session command display withheld call={s}", .{call.id});
@@ -2016,31 +2016,6 @@ pub fn formatRunCommandDetailBounded(
     const projected = projectRunCommandActivitySource(command, workspace_root, projected_storage);
     const encoded = try text_utils.encodeTerminalSafe(alloc, projected, effective_max);
     return encoded.bytes;
-}
-
-/// The caller owns the returned allocation and must free it with `alloc`.
-fn resolveTerminalDisplayTargetFromRows(
-    alloc: Allocator,
-    registry: tool_dispatch.Registry,
-    workspace_root: []const u8,
-    call: ToolCall,
-    rows: []const terminal_ui_projection.Row,
-    max_encoded_bytes: usize,
-) !?[]const u8 {
-    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
-    const session_id = terminalDisplayTargetSessionId(
-        scratch_state.allocator(),
-        registry,
-        call,
-    ) orelse return null;
-    return @as(?[]const u8, try resolveTerminalSessionTargetFromRows(
-        alloc,
-        workspace_root,
-        session_id,
-        rows,
-        max_encoded_bytes,
-    ));
 }
 
 fn terminalDisplayTargetSessionId(
@@ -2559,13 +2534,6 @@ fn encodeSourceLabel(alloc: Allocator, raw: []const u8) ![]const u8 {
     return encoded.bytes;
 }
 
-/// The caller owns the returned allocation and must free it with `alloc`.
-fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
-    const label = try formatPermissionLabelWithRiskNote(alloc, registry, call);
-    if (label.risk_note) |note| alloc.free(note);
-    return label.text;
-}
-
 /// A permission label and fx's risk note that it ends with, if any
 /// (`permission_request.PermissionRequest.risk_note`).
 pub const PermissionLabel = struct {
@@ -2573,7 +2541,7 @@ pub const PermissionLabel = struct {
     risk_note: ?[]const u8 = null,
 };
 
-/// `formatPermissionLabel` with the risk note the label ends with, so a
+/// Formats a permission label together with the risk note it ends with, so a
 /// renderer never reads the note out of label text. The returned `text` is
 /// always terminal-safe (RULES S8) with URL secrets redacted via
 /// `shownLabelValue` (RULES S3). The caller owns both allocations and must
@@ -2947,15 +2915,17 @@ test "an MCP tool's approval names it in words" {
     const alloc = std.testing.allocator;
     const registry = test_builtin_tools.advertisement_set.registry;
     const call: ToolCall = .{ .id = "direct", .name = "mcp_fixture_echo", .arguments_json = "{\"text\":\"hello\"}", .mcp_tool = .{ .server = "fixture", .tool = "echo" } };
-    const label = try formatPermissionLabel(alloc, registry, call);
-    defer alloc.free(label);
-    try std.testing.expectEqualStrings("Fixture to echo", label);
+    const label = try formatPermissionLabelWithRiskNote(alloc, registry, call);
+    defer alloc.free(label.text);
+    defer if (label.risk_note) |note| alloc.free(note);
+    try std.testing.expectEqualStrings("Fixture to echo", label.text);
     var guessed = call;
     guessed.mcp_tool = null;
     guessed.name = "mcp_my_srv_echo";
-    const unsure = try formatPermissionLabel(alloc, registry, guessed);
-    defer alloc.free(unsure);
-    try std.testing.expectEqualStrings("an MCP tool", unsure);
+    const unsure = try formatPermissionLabelWithRiskNote(alloc, registry, guessed);
+    defer alloc.free(unsure.text);
+    defer if (unsure.risk_note) |note| alloc.free(note);
+    try std.testing.expectEqualStrings("an MCP tool", unsure.text);
 }
 
 test "an MCP call's line says what happened to it" {
@@ -3060,9 +3030,10 @@ test "run command presentation resolves registered compatibility" {
     defer alloc.free(action);
     try std.testing.expectEqualStrings("Installing skill npx skills add vercel-labs/agent-skills -g -y", action);
 
-    const permission = try formatPermissionLabel(alloc, test_tool_registry, call);
-    defer alloc.free(permission);
-    try std.testing.expectEqualStrings("install_skill npx skills add vercel-labs/agent-skills -g -y", permission);
+    const permission = try formatPermissionLabelWithRiskNote(alloc, test_tool_registry, call);
+    defer alloc.free(permission.text);
+    defer if (permission.risk_note) |note| alloc.free(note);
+    try std.testing.expectEqualStrings("install_skill npx skills add vercel-labs/agent-skills -g -y", permission.text);
 }
 
 test "run command activity projects line boundaries without changing other bytes" {
@@ -3217,15 +3188,16 @@ test "run command activity abbreviates only active workspace paths" {
         try std.testing.expectEqualStrings(case.expected, activity.detail);
     }
 
-    const permission = try formatPermissionLabel(alloc, test_tool_registry, .{
+    const permission = try formatPermissionLabelWithRiskNote(alloc, test_tool_registry, .{
         .id = "raw_workspace_command",
         .name = "run_command",
         .arguments_json = "{\"command\":\"cd /Users/example/workspace/packages/cli && pwd\"}",
     });
-    defer alloc.free(permission);
+    defer alloc.free(permission.text);
+    defer if (permission.risk_note) |note| alloc.free(note);
     try std.testing.expectEqualStrings(
         "shell.run cd /Users/example/workspace/packages/cli && pwd",
-        permission,
+        permission.text,
     );
 }
 
@@ -3260,13 +3232,14 @@ test "run command activity hides only a leading no-op current directory prefix" 
         try std.testing.expectEqualStrings(case.expected, activity.detail);
     }
 
-    const permission = try formatPermissionLabel(alloc, test_tool_registry, .{
+    const permission = try formatPermissionLabelWithRiskNote(alloc, test_tool_registry, .{
         .id = "raw_current_directory_command",
         .name = "run_command",
         .arguments_json = "{\"command\":\"cd . && zig build\"}",
     });
-    defer alloc.free(permission);
-    try std.testing.expectEqualStrings("shell.run cd . && zig build", permission);
+    defer alloc.free(permission.text);
+    defer if (permission.risk_note) |note| alloc.free(note);
+    try std.testing.expectEqualStrings("shell.run cd . && zig build", permission.text);
 }
 
 test "tool presentation formats bounded web search action detail" {
@@ -3314,10 +3287,11 @@ test "a monitor call that runs no command never names a command in its permissio
         .{ .arguments_json = "{\"command\":\"rm -rf /tmp/x\"}", .label = "monitor" },
     };
     for (cases) |case| {
-        const label = try formatPermissionLabel(alloc, registry, .{ .id = "m", .name = "monitor", .arguments_json = case.arguments_json });
-        defer alloc.free(label);
-        errdefer std.debug.print("{s} => {s}\n", .{ case.arguments_json, label });
-        try std.testing.expectEqualStrings(case.label, label);
+        const label = try formatPermissionLabelWithRiskNote(alloc, registry, .{ .id = "m", .name = "monitor", .arguments_json = case.arguments_json });
+        defer alloc.free(label.text);
+        defer if (label.risk_note) |note| alloc.free(note);
+        errdefer std.debug.print("{s} => {s}\n", .{ case.arguments_json, label.text });
+        try std.testing.expectEqualStrings(case.label, label.text);
     }
 }
 
@@ -3332,39 +3306,43 @@ test "tool presentation formats permission labels" {
         tool.captured_command_action = null;
         break :blk tool;
     };
-    const null_cwd = try formatPermissionLabel(alloc, .{ .tools = &.{command_labeled} }, .{
+    const null_cwd = try formatPermissionLabelWithRiskNote(alloc, .{ .tools = &.{command_labeled} }, .{
         .id = "null-cwd",
         .name = "command_labeled",
         .arguments_json = "{\"command\":\"ls\",\"cwd\":\"null\"}",
     });
-    defer alloc.free(null_cwd);
-    try std.testing.expectEqualStrings("command_labeled ls", null_cwd);
-    const cwd = try formatPermissionLabel(alloc, test_tool_registry, .{
+    defer alloc.free(null_cwd.text);
+    defer if (null_cwd.risk_note) |note| alloc.free(note);
+    try std.testing.expectEqualStrings("command_labeled ls", null_cwd.text);
+    const cwd = try formatPermissionLabelWithRiskNote(alloc, test_tool_registry, .{
         .id = "command",
         .name = "run_command",
         .arguments_json = "{\"command\":\"npm test\",\"cwd\":\"/tmp/fx\"}",
     });
-    defer alloc.free(cwd);
-    try std.testing.expectEqualStrings("shell.run npm test", cwd);
+    defer alloc.free(cwd.text);
+    defer if (cwd.risk_note) |note| alloc.free(note);
+    try std.testing.expectEqualStrings("shell.run npm test", cwd.text);
 
-    const risk = try formatPermissionLabel(alloc, test_tool_registry, .{
+    const risk = try formatPermissionLabelWithRiskNote(alloc, test_tool_registry, .{
         .id = "risk",
         .name = "run_command",
         .arguments_json = "{\"command\":\"git reset --hard\"}",
     });
-    defer alloc.free(risk);
-    try expectContains(risk, "risk: command may discard version-control state");
-    try expectContains(risk, "safer: inspect git status first");
+    defer alloc.free(risk.text);
+    defer if (risk.risk_note) |note| alloc.free(note);
+    try expectContains(risk.text, "risk: command may discard version-control state");
+    try expectContains(risk.text, "safer: inspect git status first");
 
     // A quoted assignment value does not hide the command behind it.
-    const assigned = try formatPermissionLabel(alloc, test_tool_registry, .{
+    const assigned = try formatPermissionLabelWithRiskNote(alloc, test_tool_registry, .{
         .id = "assigned",
         .name = "run_command",
         .arguments_json = "{\"command\":\"CI='x ls' rm -rf /tmp/x\"}",
     });
-    defer alloc.free(assigned);
-    try expectContains(assigned, "risk: command may remove files forcefully");
-    try expectContains(assigned, "safer: inspect targets first");
+    defer alloc.free(assigned.text);
+    defer if (assigned.risk_note) |note| alloc.free(note);
+    try expectContains(assigned.text, "risk: command may remove files forcefully");
+    try expectContains(assigned.text, "safer: inspect targets first");
 
     // Nor does a comment with a `)` inside a substitution in the value.
     const commented = try formatRunCommandPermissionLabel(alloc, "CI=$(echo a\n# 1) step\necho b) rm -rf /tmp/x");
@@ -3436,15 +3414,7 @@ test "a command's approval label carries fx's risk note as its exact suffix" {
     defer alloc.free(risky.text);
     defer if (risky.risk_note) |note| alloc.free(note);
     const note = risky.risk_note orelse return error.TestExpectedRiskNote;
-    // The label text is the same as before, for `fx ask`, ACP, and control
-    // clients, and the note is exactly what it ends with.
-    const plain = try formatPermissionLabel(alloc, registry, .{
-        .id = "risky",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"git reset --hard\"}",
-    });
-    defer alloc.free(plain);
-    try std.testing.expectEqualStrings(plain, risky.text);
+    // The note is exactly what the label text ends with.
     try std.testing.expectEqualStrings("shell.run git reset --hard", permission_request.labelWithoutRiskNote(risky.text, note));
 
     // A command fx has no note for carries none, whatever its text holds.
@@ -3479,9 +3449,10 @@ test "a toolbox open or search reads as what it does, and its approval asks in t
         const label = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
         defer alloc.free(label);
         try std.testing.expectEqualStrings(case.expected, label);
-        const permission = try formatPermissionLabel(alloc, registry, call);
-        defer alloc.free(permission);
-        try std.testing.expectEqualStrings(case.expected, permission);
+        const permission = try formatPermissionLabelWithRiskNote(alloc, registry, call);
+        defer alloc.free(permission.text);
+        defer if (permission.risk_note) |note| alloc.free(note);
+        try std.testing.expectEqualStrings(case.expected, permission.text);
     }
 }
 
@@ -3660,9 +3631,9 @@ test "terminal display target is call-local across a cold inspect projection upd
         .output_cursor = .{ .segment = 1, .offset = 0 },
         .screen_recovery = .{ .unavailable = .missing },
     };
-    var projection: terminal_ui_projection.Store = .{};
-    defer projection.deinit(alloc);
-    try projection.observe(
+    var terminal_client: terminal_client_runtime.Runtime = .{};
+    defer terminal_client.projection.deinit(alloc);
+    try terminal_client.projection.observe(
         alloc,
         .{ .list = .{} },
         .{ .success = .{ .list = .{ .sessions = &.{facts} } } },
@@ -3673,20 +3644,19 @@ test "terminal display target is call-local across a cold inspect projection upd
         .name = "shell",
         .arguments_json = "{\"action\":\"interact\",\"session_id\":\"terminal-cold-session\"}",
     };
-    var cold_snapshot = try projection.snapshot(alloc);
-    const current_target = try resolveTerminalDisplayTargetFromRows(
+    const current_target = try resolveTerminalDisplayTargetBounded(
         alloc,
         test_tool_registry,
         "/tmp/workspace",
+        &terminal_client,
+        null,
         inspect_call,
-        cold_snapshot.rows,
         max_run_command_activity_bytes,
     ) orelse return error.TestExpectedEqual;
-    cold_snapshot.deinit();
     defer alloc.free(current_target);
     try std.testing.expectEqualStrings("session terminal-cold-session", current_target);
 
-    try projection.observe(
+    try terminal_client.projection.observe(
         alloc,
         .{ .inspect = .{ .session_id = session_id } },
         .{ .success = .{ .inspect = .{
@@ -3698,18 +3668,17 @@ test "terminal display target is call-local across a cold inspect projection upd
     );
     try std.testing.expectEqualStrings("session terminal-cold-session", current_target);
 
-    var learned_snapshot = try projection.snapshot(alloc);
-    defer learned_snapshot.deinit();
-    const next_target = try resolveTerminalDisplayTargetFromRows(
+    const next_target = try resolveTerminalDisplayTargetBounded(
         alloc,
         test_tool_registry,
         "/tmp/workspace",
+        &terminal_client,
+        null,
         .{
             .id = "interact-next",
             .name = "shell",
             .arguments_json = "{\"action\":\"interact\",\"session_id\":\"terminal-cold-session\"}",
         },
-        learned_snapshot.rows,
         max_run_command_activity_bytes,
     ) orelse return error.TestExpectedEqual;
     defer alloc.free(next_target);
@@ -3842,13 +3811,14 @@ test "tool presentation frees all formatted output with a normal allocator" {
     defer alloc.free(provider_search);
     try std.testing.expectEqualStrings("Searching web", provider_search);
 
-    const command = try formatPermissionLabel(alloc, test_tool_registry, .{
+    const command = try formatPermissionLabelWithRiskNote(alloc, test_tool_registry, .{
         .id = "command",
         .name = "run_command",
         .arguments_json = "{\"command\":\"git reset --hard\"}",
     });
-    defer alloc.free(command);
-    try expectContains(command, "risk: command may discard version-control state");
+    defer alloc.free(command.text);
+    defer if (command.risk_note) |note| alloc.free(note);
+    try expectContains(command.text, "risk: command may discard version-control state");
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
     defer parsed.deinit();
@@ -4318,14 +4288,15 @@ test "ask-safe-labels: formatPermissionLabel redacts URL credentials and query s
     for (cases) |case| {
         const args = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
         defer alloc.free(args);
-        const label = try formatPermissionLabel(alloc, registry, .{
+        const label = try formatPermissionLabelWithRiskNote(alloc, registry, .{
             .id = "fetch",
             .name = "web_fetch",
             .arguments_json = args,
         });
-        defer alloc.free(label);
-        try std.testing.expect(std.mem.find(u8, label, case.forbidden) == null);
-        try std.testing.expectEqualStrings(case.expected, label);
+        defer alloc.free(label.text);
+        defer if (label.risk_note) |note| alloc.free(note);
+        try std.testing.expect(std.mem.find(u8, label.text, case.forbidden) == null);
+        try std.testing.expectEqualStrings(case.expected, label.text);
     }
 }
 
@@ -4414,13 +4385,14 @@ test "ask-safe-labels: formatPermissionLabel seeded fuzz leaves no unsafe contro
             4 => toolbox.tool_name,
             else => buf_a.items,
         };
-        const label = try formatPermissionLabel(alloc, active_registry, .{
+        const label = try formatPermissionLabelWithRiskNote(alloc, active_registry, .{
             .id = "fuzz",
             .name = tool_name,
             .arguments_json = args,
         });
-        defer alloc.free(label);
-        if (!Checker.isSafe(label)) {
+        defer alloc.free(label.text);
+        defer if (label.risk_note) |note| alloc.free(note);
+        if (!Checker.isSafe(label.text)) {
             std.debug.print("trial={d} kind={d} produced unsafe label bytes\n", .{ trial, kind });
             return error.UnsafeTerminalLabel;
         }

@@ -28,6 +28,28 @@ pub noinline fn deinit_arena(arena: std.heap.ArenaAllocator) void {
     arena.deinit();
 }
 
+/// Drop-in replacement for `arena.deinit()` that takes a pointer to avoid
+/// copying `ArenaAllocator` by value at every cleanup exit.
+pub noinline fn deinit_arena_ref(arena: *const std.heap.ArenaAllocator) void {
+    arena.*.deinit();
+}
+
+/// Drop-in replacement for `parsed.deinit()` on `std.json.Parsed(T)`.
+pub inline fn deinitParsed(parsed: anytype) void {
+    deinit_arena_ptr(parsed.arena);
+}
+
+/// Drop-in replacement for `writer.deinit()` on `std.Io.Writer.Allocating`.
+pub noinline fn deinit_writer_allocating(w: *std.Io.Writer.Allocating) void {
+    w.deinit();
+}
+
+noinline fn deinit_arena_ptr(arena: *std.heap.ArenaAllocator) void {
+    const alloc = arena.child_allocator;
+    arena.deinit();
+    alloc.destroy(arena);
+}
+
 noinline fn freeErased(
     alloc: std.mem.Allocator,
     ptr: [*]u8,
@@ -71,4 +93,21 @@ test "deinit_arena releases arena allocations" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     _ = try arena.allocator().alloc(u8, 16);
     deinit_arena(arena);
+}
+
+test "deinit_arena_ref releases arena allocations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    _ = try arena.allocator().alloc(u8, 16);
+    deinit_arena_ref(&arena);
+}
+
+test "deinitParsed releases parsed JSON allocations" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"a\":[1,\"x\"]}", .{});
+    deinitParsed(parsed);
+}
+
+test "deinit_writer_allocating releases writer buffer" {
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    try writer.writer.writeAll("hello");
+    deinit_writer_allocating(&writer);
 }

@@ -216,7 +216,7 @@ pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
 /// Parses a cache file for `identity`. Anything malformed, from another
 /// schema, or for another identity reads as absent. The result copies every
 /// string, so `bytes` may be freed right after.
-pub fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
+fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
     var arena = std.heap.ArenaAllocator.init(gpa);
     // `encode` writes every text, from a provider's JSON or a hex digest, as
     // a JSON string, so one saved as an array of numbers is not fx's.

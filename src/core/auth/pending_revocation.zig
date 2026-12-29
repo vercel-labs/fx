@@ -169,14 +169,13 @@ fn sendBudgetMs(source: Source) i64 {
 }
 
 fn processId() i64 {
-    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return 0;
+    if (comptime host_target.is_wasm) return 0;
     return std.c.getpid();
 }
 
 /// A zombie, an fx that exited before its parent reaped it, counts as gone.
 /// A check that fails counts as alive, so the lease still ends at its time.
 fn processAlive(alloc: Allocator, pid: i64) bool {
-    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return false;
     if (pid <= 0 or pid > std.math.maxInt(std.posix.pid_t)) return false;
     return process_tree.processIsAlive(alloc, @intCast(pid)) catch true;
 }
@@ -552,14 +551,6 @@ pub const Place = struct {
     /// by tests.
     parent: ?std.Io.Dir = null,
 
-    pub fn selectUsesKeychain(source: Source, os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-        return switch (source) {
-            .fx_login => oauth_session.selectStoresInKeychain(os_tag, disable_switch),
-            .google => google_session.selectStoresInKeychain(os_tag, disable_switch),
-            .codex, .grok, .mcp => false,
-        };
-    }
-
     fn keychainBackendFor(source: Source) ?KeychainBackend {
         return switch (source) {
             .fx_login => native_keychain_backend,
@@ -571,7 +562,7 @@ pub const Place = struct {
 
     /// Resolves a source's store location from whether its login's store uses
     /// the Keychain.
-    pub fn ofWithLoginInKeychain(source: Source, login_in_keychain: bool) Place {
+    fn ofWithLoginInKeychain(source: Source, login_in_keychain: bool) Place {
         if (!login_in_keychain) return .{ .source = source };
         return .{ .source = source, .keychain = keychainBackendFor(source) };
     }
@@ -761,7 +752,7 @@ const Mutation = struct {
     }
 
     fn dropUnreadable(self: *Mutation, err: anyerror) List {
-        debug_trace.logf("auth", "kept sign-outs dropped reason=unreadable source={t} err={s}", .{ self.place.source, @errorName(err) });
+        debug_trace.logf("auth", "kept sign-outs dropped reason=unreadable source={t} err={t}", .{ self.place.source, err });
         self.dropped_unreadable = true;
         return .{ .dropped = 1 };
     }
@@ -827,7 +818,7 @@ const Mutation = struct {
         };
         const durable: io_mod.DurableOps = .{};
         durable.sync_dir(durable.ctx, self.fx_dir.dir) catch |err| {
-            debug_trace.logf("auth", "kept sign-outs removal not durable source={t} err={s}", .{ self.place.source, @errorName(err) });
+            debug_trace.logf("auth", "kept sign-outs removal not durable source={t} err={t}", .{ self.place.source, err });
         };
     }
 };
@@ -846,7 +837,7 @@ pub fn mcpPlace(home: []const u8, keychain: bool) Place {
 pub fn mcpMayHaveKept(home: []const u8) bool {
     for ([_]bool{ false, true }) |keychain| {
         const exists = mcpPlace(home, keychain).recordExists() catch |err| blk: {
-            debug_trace.logf("auth", "kept sign-outs not looked for source=mcp err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "kept sign-outs not looked for source=mcp err={t}", .{err});
             break :blk false;
         };
         if (exists) return true;
@@ -869,7 +860,7 @@ pub fn keep(alloc: Allocator, source: Source, tokens: Tokens) ?Lease {
 pub fn keepUnleased(alloc: Allocator, source: Source, tokens: Tokens) bool {
     const place: Place = .of(source);
     keepAt(alloc, place, tokens, io_mod.milliTimestamp(), null) catch |err| {
-        debug_trace.logf("auth", "sign-out not kept source={t} err={s}", .{ place.source, @errorName(err) });
+        debug_trace.logf("auth", "sign-out not kept source={t} err={t}", .{ place.source, err });
         return false;
     };
     return true;
@@ -880,7 +871,7 @@ pub fn keepIn(alloc: Allocator, place: Place, tokens: Tokens) ?Lease {
     const now_ms = io_mod.milliTimestamp();
     const lease: Lease = .mine(place.source, now_ms);
     keepAt(alloc, place, tokens, now_ms, lease) catch |err| {
-        debug_trace.logf("auth", "sign-out not kept source={t} err={s}", .{ place.source, @errorName(err) });
+        debug_trace.logf("auth", "sign-out not kept source={t} err={t}", .{ place.source, err });
         return null;
     };
     return lease;
@@ -922,7 +913,7 @@ pub fn forget(alloc: Allocator, source: Source, refresh_token: []const u8) void 
 /// `forget`, at `place`.
 pub fn forgetIn(alloc: Allocator, place: Place, refresh_token: []const u8) void {
     forgetAt(alloc, place, refresh_token) catch |err| {
-        debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={s}", .{ place.source, @errorName(err) });
+        debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={t}", .{ place.source, err });
     };
 }
 
@@ -945,7 +936,7 @@ pub fn endDroppedIn(alloc: Allocator, place: Place, outcome: RetryOutcome, end: 
     endDroppedAt(alloc, place, lease, end) catch |err| {
         // The hold stays until this fx exits or its lease ends; then the
         // next retry tells the count, once more if it was told.
-        debug_trace.logf("auth", "dropped kept sign-outs hold not ended source={t} count={d} end={t} err={s}", .{ place.source, outcome.dropped, end, @errorName(err) });
+        debug_trace.logf("auth", "dropped kept sign-outs hold not ended source={t} count={d} end={t} err={t}", .{ place.source, outcome.dropped, end, err });
     };
 }
 
@@ -1043,7 +1034,7 @@ pub fn retry(alloc: Allocator, source: Source, revoker: Revoker, before: ?oauth.
 /// `retry`, at `place`.
 pub fn retryIn(alloc: Allocator, place: Place, revoker: Revoker, before: ?oauth.BeforeRevocation) RetryOutcome {
     return retryAt(alloc, place, io_mod.milliTimestamp(), revoker, before) catch |err| {
-        debug_trace.logf("auth", "kept sign-outs not retried source={t} err={s}", .{ place.source, @errorName(err) });
+        debug_trace.logf("auth", "kept sign-outs not retried source={t} err={t}", .{ place.source, err });
         return .{ .failed = true };
     };
 }
@@ -1093,18 +1084,18 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
         if (skipped) continue;
         revoker.run(revoker.context, alloc, entry.asTokens()) catch |err| switch (retryable(err)) {
             false => {
-                debug_trace.logf("auth", "kept sign-out dropped reason=unusable source={t} err={s}", .{ place.source, @errorName(err) });
+                debug_trace.logf("auth", "kept sign-out dropped reason=unusable source={t} err={t}", .{ place.source, err });
                 forgetAt(alloc, place, entry.refresh_token) catch |forget_err| {
-                    debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={s}", .{ place.source, @errorName(forget_err) });
+                    debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={t}", .{ place.source, forget_err });
                 };
                 continue;
             },
             true => {
-                debug_trace.logf("auth", "kept sign-out retry failed source={t} err={s}; it and its server's later ones stay kept", .{ place.source, @errorName(err) });
+                debug_trace.logf("auth", "kept sign-out retry failed source={t} err={t}; it and its server's later ones stay kept", .{ place.source, err });
                 outcome.failed = true;
                 releaseLease(alloc, place, lease, .{ .server_url = entry.server_url });
                 failed_servers.append(alloc, entry.server_url) catch |append_err| {
-                    debug_trace.logf("auth", "kept sign-outs retry stopped source={t} err={s}; the rest stay kept", .{ place.source, @errorName(append_err) });
+                    debug_trace.logf("auth", "kept sign-outs retry stopped source={t} err={t}; the rest stay kept", .{ place.source, append_err });
                     return outcome;
                 };
                 continue;
@@ -1112,7 +1103,7 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
         };
         outcome.revoked += 1;
         forgetAt(alloc, place, entry.refresh_token) catch |err| {
-            debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={s}", .{ place.source, @errorName(err) });
+            debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={t}", .{ place.source, err });
         };
     }
     return outcome;
@@ -1138,7 +1129,7 @@ const Released = union(enum) {
 /// fx too, sends them again. A lease another sender took meanwhile stays.
 fn releaseLease(alloc: Allocator, place: Place, lease: Lease, released: Released) void {
     releaseLeaseAt(alloc, place, lease, released) catch |err| {
-        debug_trace.logf("auth", "kept sign-out lease not given back source={t} err={s}; it ends at its time", .{ place.source, @errorName(err) });
+        debug_trace.logf("auth", "kept sign-out lease not given back source={t} err={t}; it ends at its time", .{ place.source, err });
     };
 }
 
@@ -1884,13 +1875,6 @@ test "an MCP Keychain record has its own marker, apart from the fx login's" {
 }
 
 test "pending revocation backend selection uses profile file when FX_DISABLE_KEYCHAIN is on" {
-    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, null));
-    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, "0"));
-    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "1"));
-    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "true"));
-    try testing.expect(!Place.selectUsesKeychain(.fx_login, .linux, null));
-    try testing.expect(!Place.selectUsesKeychain(.codex, .macos, null));
-
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     try env.put("FX_DISABLE_KEYCHAIN", "1");
@@ -1900,11 +1884,6 @@ test "pending revocation backend selection uses profile file when FX_DISABLE_KEY
 }
 
 test "google kept sign-outs select Keychain on macOS with switch off and profile file with switch on" {
-    try testing.expect(Place.selectUsesKeychain(.google, .macos, null));
-    try testing.expect(Place.selectUsesKeychain(.google, .macos, "0"));
-    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "1"));
-    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "true"));
-    try testing.expect(!Place.selectUsesKeychain(.google, .linux, null));
     try testing.expectEqualStrings("google-revocations.keychain", Source.google.files().keychain_marker);
 
     const kc = Place.ofWithLoginInKeychain(.google, true);

@@ -184,7 +184,7 @@ fn launchCursorOf(app: anytype) ?*shell_runtime.launch_cursor.LaunchCursor {
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
-        pub const LaunchOverrides = struct {
+        const LaunchOverrides = struct {
             provider: ?model_provider.ProviderId = null,
             model: ?[]const u8 = null,
             effort: ?types.ReasoningEffort = null,
@@ -407,7 +407,7 @@ pub fn Runtime(comptime App: type) type {
                 var statuses_arena: std.heap.ArenaAllocator = .init(app.alloc);
                 defer statuses_arena.deinit();
                 const statuses = app.mcpHostStatusesNow(statuses_arena.allocator()) catch |err| blk: {
-                    debug_trace.logf("bootstrap", "session assembly mcp statuses failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("bootstrap", "session assembly mcp statuses failed err={t}", .{err});
                     break :blk null;
                 };
                 if (statuses) |list| for (list) |status| {
@@ -536,11 +536,11 @@ pub fn Runtime(comptime App: type) type {
             if (!credential_deferred and !inventory_deferred) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "refreshSourceInventory")) {
                     app.auth.refreshSourceInventory(app.alloc) catch |err| {
-                        debug_trace.logf("auth", "startup source inventory refresh failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("auth", "startup source inventory refresh failed err={t}", .{err});
                     };
                 } else if (comptime @hasDecl(@TypeOf(app.auth), "refreshChatGptSourceInventory")) {
                     app.auth.refreshChatGptSourceInventory(app.alloc) catch |err| {
-                        debug_trace.logf("auth", "startup source inventory refresh failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("auth", "startup source inventory refresh failed err={t}", .{err});
                     };
                 }
                 const startup_auth_view = app.auth.view();
@@ -551,14 +551,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
-                if (startup.theme_background_probe_write_uncertain or
-                    app.terminal_input_runtime.terminal_launch_cursor.startup_da1_write_uncertain)
-                {
+                if (startup.theme_background_probe_write_uncertain) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 } else if (startup.theme_background_probe_asked) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, shared_io.milliTimestamp());
-                } else if (app.terminal_input_runtime.terminal_launch_cursor.startup_da1_outstanding) {
-                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
                 }
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.
@@ -582,10 +578,10 @@ pub fn Runtime(comptime App: type) type {
                         app.terminal_input_runtime.terminal_theme_monitor.holdSchemeRequest();
                     } else {
                         app.terminal.enableThemeNotifications() catch |err| {
-                            debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                            debug_trace.logf("theme", "theme_notification_enable_failed err={t}", .{err});
                         };
                         app.terminal.requestThemeColorScheme() catch |err| {
-                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={t}", .{err});
                         };
                     }
                 }
@@ -745,7 +741,7 @@ pub fn Runtime(comptime App: type) type {
                     .home = shared_io.homeDir(),
                     .workspace_root = app.workspace_root,
                 }) catch |err| blk: {
-                    debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "could not start hooks: {t}", .{err});
                     break :blk null;
                 };
             }
@@ -883,8 +879,8 @@ pub fn Runtime(comptime App: type) type {
                         app.prompt_history.writes_available = false;
                         debug_trace.logf(
                             "prompt_history",
-                            "startup load failed err={s}",
-                            .{@errorName(err)},
+                            "startup load failed err={t}",
+                            .{err},
                         );
                         const history_body = try app.alloc.print(
                             "failed to load durable prompt history ({s})",
@@ -1163,8 +1159,6 @@ fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !startup_s
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     };
     if (capture.bootstrap_error) |err| {
         if (capture.bootstrap_init_backing_before_error) {

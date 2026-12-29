@@ -110,10 +110,6 @@ pub const FrameReset = enum {
     ris,
     ris_without_paste_events,
 
-    pub fn fromPlan(reset_terminal: bool, history_reset_uses_ris: bool) FrameReset {
-        return fromPlanWithPasteEvents(reset_terminal, history_reset_uses_ris, true);
-    }
-
     pub fn fromPlanWithPasteEvents(
         reset_terminal: bool,
         history_reset_uses_ris: bool,
@@ -348,7 +344,7 @@ pub const PreparedTerminalMovement = struct {
         self.* = undefined;
     }
 
-    pub fn hasDocumentAppend(self: PreparedTerminalMovement) bool {
+    fn hasDocumentAppend(self: PreparedTerminalMovement) bool {
         return self.segments.document_append.hasBytes();
     }
 
@@ -516,10 +512,6 @@ const FrameMovementSegments = struct {
     movement_end: usize = 0,
     document_append: TerminalMovementSegment = .{},
     alignment_scroll: TerminalMovementSegment = .{},
-
-    fn none() FrameMovementSegments {
-        return .{};
-    }
 
     fn fromPreparedMovement(prefix_len: usize, movement: PreparedTerminalMovement) FrameMovementSegments {
         return .{
@@ -837,8 +829,8 @@ fn flushProvisionalRelativeFrame(
             }
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows=0 cleanup={s} err={s} reset=none",
-                .{ wire_frame_bytes.len, sink_accepted, @tagName(CleanupState.none), @errorName(partial.err) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows=0 cleanup={s} err={t} reset=none",
+                .{ wire_frame_bytes.len, sink_accepted, @tagName(CleanupState.none), partial.err },
             );
             return retry_result(
                 .terminal_partial_write,
@@ -1120,8 +1112,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         .partial => |partial| {
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err={s} reset={s}",
-                .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none), @errorName(partial.err), @tagName(movement.reset) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err={t} reset={s}",
+                .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none), partial.err, @tagName(movement.reset) },
             );
             return recoverPartialFrame(
                 input,
@@ -1713,8 +1705,8 @@ fn recoverPartialFrame(
             }
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} cleanup_accepted={d} err={s}",
-                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), cleanup_accepted, @errorName(partial.err) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} cleanup_accepted={d} err={t}",
+                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), cleanup_accepted, partial.err },
             );
             // The window is gone, so nothing can repair the frame: fx closes
             // as a hang-up does.
@@ -1768,8 +1760,8 @@ fn recoverPartialFrame(
         // ends as a cut redraw does.
         debug_trace.logf(
             "frame_commit",
-            "cut shadow feed failed err={s} accepted_bytes={d} bytes={d}: fx stops",
-            .{ @errorName(err), accepted_write.accepted_bytes, wire_frame.len },
+            "cut shadow feed failed err={t} accepted_bytes={d} bytes={d}: fx stops",
+            .{ err, accepted_write.accepted_bytes, wire_frame.len },
         );
         return error.TerminalCutShadowLost;
     };
@@ -2075,26 +2067,6 @@ fn validateFrameScrollAttribution(
     return attribution;
 }
 
-fn countAcceptedTerminalScrollRows(
-    alloc: Allocator,
-    authoritative: *const vt_emulator.Grid,
-    target_cols: u16,
-    target_rows: u16,
-    wire_frame: []const u8,
-    accepted_bytes: usize,
-) !u16 {
-    const attribution = try attributeAcceptedTerminalScrollRows(
-        alloc,
-        authoritative,
-        target_cols,
-        target_rows,
-        wire_frame,
-        accepted_bytes,
-        FrameMovementSegments.none(),
-    );
-    return attribution.totalScrollRows();
-}
-
 fn attributeAcceptedTerminalScrollRows(
     alloc: Allocator,
     authoritative: *const vt_emulator.Grid,
@@ -2374,8 +2346,8 @@ fn shadowFeedFailedWithRepair(
 ) !FrameCommitResult {
     debug_trace.logf(
         "frame_commit",
-        "shadow_feed_failed bytes={d} changed_cells={d} full_repaint={s} err={s}",
-        .{ bytes_written, changed_cells, if (full_repaint) "true" else "false", @errorName(err) },
+        "shadow_feed_failed bytes={d} changed_cells={d} full_repaint={s} err={t}",
+        .{ bytes_written, changed_cells, if (full_repaint) "true" else "false", err },
     );
     try repairAcceptedScroll(
         input.surface.alloc,
@@ -2415,9 +2387,7 @@ fn invalidationRequiresFullRepaint(set: paint_plan.FrameInvalidationSet) bool {
             .resize,
             .viewport_reanchor,
             .external_clear,
-            .toggle_command_output,
             .shadow_feed_failure,
-            .diagnostic_wipe,
             => return true,
         }
     }
@@ -2467,29 +2437,6 @@ fn writeDocumentAppendClear(
     try out.print(
         "\x1b[{d};1H\x1b[0J\x1b[{d};{d}H",
         .{ start_row + 1, start_row, start_col },
-    );
-}
-
-pub fn prepareTerminalMovement(
-    alloc: Allocator,
-    authoritative: *const vt_emulator.Grid,
-    document_append: frame_scroll_plan.FrameDocumentAppend,
-    planned_scroll_rows: u16,
-    target_cols: u16,
-    target_rows: u16,
-) !PreparedTerminalMovement {
-    return prepareTerminalMovementForFrame(
-        alloc,
-        authoritative,
-        document_append,
-        planned_scroll_rows,
-        planned_scroll_rows,
-        target_cols,
-        target_rows,
-        0,
-        .none,
-        if (document_append.reset_replay) .clear else .none,
-        .styled,
     );
 }
 
@@ -2960,8 +2907,6 @@ fn testPlan() paint_plan.PaintPlan {
             .content_bottom = 2,
             .divider_top_row = 3,
             .input_row = 3,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
         .viewport = .{
             .top_row = 2,
@@ -2992,8 +2937,6 @@ fn testPlan() paint_plan.PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 3, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -3147,16 +3090,15 @@ fn flush_test_frame(
 
 test "append pending wrap real sink preserves occupied last cell in history" {
     const alloc = std.testing.allocator;
-    const painter = @import("../transcript/painter.zig");
     const raw = "A\nB\nC\n12345678X\nY\nZ\nW\n";
     const seed = "A\r\nB\r\nC\r\n12345678";
     var previous = try vt_emulator.Grid.init(alloc, 8, 4);
     defer previous.deinit();
     try previous.feed(seed);
-    var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, 14, raw.len, true);
+    var prepared = try prepareTranscriptDocumentAppendForTest(alloc, raw, 8, 14, raw.len, true);
     defer prepared.deinit(alloc);
     const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = 8, .start_pending_wrap = prepared.start_pending_wrap };
-    var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+    var movement = try prepareTerminalMovementForFrame(alloc, &previous, append, 5, 5, 8, 4, 0, .none, .none, .styled);
     defer movement.deinit(alloc);
     var sink = TestSink{};
     defer sink.deinit(alloc);
@@ -3173,17 +3115,16 @@ test "an append after a full row writes no link close while no link is open" {
     // Restoring the occupied last cell before the append closes no link
     // while none is open, after any number of appends after a full row.
     const alloc = std.testing.allocator;
-    const painter = @import("../transcript/painter.zig");
     const raw = "A\nB\nC\n12345678X\nY\nZ\nW\n";
     const seed = "A\r\nB\r\nC\r\n12345678";
     var previous = try vt_emulator.Grid.init(alloc, 8, 4);
     defer previous.deinit();
     try previous.feed(seed);
-    var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, 14, raw.len, true);
+    var prepared = try prepareTranscriptDocumentAppendForTest(alloc, raw, 8, 14, raw.len, true);
     defer prepared.deinit(alloc);
     try std.testing.expect(prepared.start_pending_wrap);
     const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = 8, .start_pending_wrap = prepared.start_pending_wrap };
-    var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+    var movement = try prepareTerminalMovementForFrame(alloc, &previous, append, 5, 5, 8, 4, 0, .none, .none, .styled);
     defer movement.deinit(alloc);
     var sink = TestSink{};
     defer sink.deinit(alloc);
@@ -3244,7 +3185,6 @@ test "a full repaint closes a link the terminal holds once, before its first row
     // held before the frame, so no row after it closes the link again with
     // no link open.
     const alloc = std.testing.allocator;
-    const painter = @import("../transcript/painter.zig");
     const open = "\x1b]8;;https://example.com\x1b\\";
     for ([_][]const u8{ "X", "\x1b[32mX\x1b[0m" }) |suffix| {
         errdefer std.debug.print("suffix {any}\n", .{suffix});
@@ -3257,11 +3197,11 @@ test "a full repaint closes a link the terminal holds once, before its first row
         var previous = try vt_emulator.Grid.init(alloc, 8, 4);
         defer previous.deinit();
         try previous.feed(seed);
-        var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, prefix.len, raw.len, true);
+        var prepared = try prepareTranscriptDocumentAppendForTest(alloc, raw, 8, prefix.len, raw.len, true);
         defer prepared.deinit(alloc);
         try std.testing.expect(!prepared.start_pending_wrap);
         const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = previous.cursor_col, .start_pending_wrap = prepared.start_pending_wrap };
-        var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+        var movement = try prepareTerminalMovementForFrame(alloc, &previous, append, 5, 5, 8, 4, 0, .none, .none, .styled);
         defer movement.deinit(alloc);
         var plan = testPlan();
         try plan.invalidation.append(.{ .reason = .external_clear, .top = 2, .bottom = 4 });
@@ -3386,7 +3326,6 @@ test "a diff frame of two bands keeps a held style on its later band while it cl
 
 test "append pending wrap sink boundary controls and accepted prefixes" {
     const alloc = std.testing.allocator;
-    const painter = @import("../transcript/painter.zig");
     const open = "\x1b]8;id=margin;https://example.com\x1b\\";
     const cases = [_]struct { cols: u16 = 8, old: []const u8, suffix: []const u8, history: []const u8, scroll: u16 = 5 }{
         .{ .old = "123456", .suffix = "X", .history = "123456X", .scroll = 4 },
@@ -3418,7 +3357,7 @@ test "append pending wrap sink boundary controls and accepted prefixes" {
         var original = try vt_emulator.Grid.init(alloc, case.cols, 4);
         defer original.deinit();
         try original.feed(seed);
-        var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, case.cols, prefix.len, raw.len, true);
+        var prepared = try prepareTranscriptDocumentAppendForTest(alloc, raw, case.cols, prefix.len, raw.len, true);
         defer prepared.deinit(alloc);
         const append: frame_scroll_plan.FrameDocumentAppend = .{
             .bytes = prepared.bytes,
@@ -3426,7 +3365,7 @@ test "append pending wrap sink boundary controls and accepted prefixes" {
             .start_col = original.cursor_col,
             .start_pending_wrap = prepared.start_pending_wrap,
         };
-        var movement = try prepareTerminalMovement(alloc, &original, append, case.scroll, case.cols, 4);
+        var movement = try prepareTerminalMovementForFrame(alloc, &original, append, case.scroll, case.scroll, case.cols, 4, 0, .none, .none, .styled);
         defer movement.deinit(alloc);
         if (case.cols == 1) {
             var narrow = try @import("../resize_tests.zig").PhysicalHistoryProbe.init(1, 4);
@@ -3520,16 +3459,15 @@ test "a cleanup a busy terminal does not take is owed to it, not fatal" {
 
 test "append pending wrap committed receipt prevents duplicate publication on retry" {
     const alloc = std.testing.allocator;
-    const painter = @import("../transcript/painter.zig");
     const seed = "A\r\nB\r\nC\r\n12345678";
     const raw = "A\nB\nC\n12345678X\nY\nZ\nW\n";
     var previous = try vt_emulator.Grid.init(alloc, 8, 4);
     defer previous.deinit();
     try previous.feed(seed);
-    var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, 14, raw.len, true);
+    var prepared = try prepareTranscriptDocumentAppendForTest(alloc, raw, 8, 14, raw.len, true);
     defer prepared.deinit(alloc);
     const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = 8, .start_pending_wrap = prepared.start_pending_wrap };
-    var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+    var movement = try prepareTerminalMovementForFrame(alloc, &previous, append, 5, 5, 8, 4, 0, .none, .none, .styled);
     defer movement.deinit(alloc);
     var sink = TestSink{ .fail_after_prefix = "\x1b[?2026h\x1b[?25l".len + movement.document_append_end };
     defer sink.deinit(alloc);
@@ -3935,8 +3873,6 @@ fn recovery_scenario_plan(scenario: RecoveryScenario) !paint_plan.PaintPlan {
             plan.layout.content_bottom = 3;
             plan.layout.divider_top_row = 4;
             plan.layout.input_row = 4;
-            plan.layout.divider_bottom_row = 4;
-            plan.layout.hint_row = 5;
             plan.viewport.bottom_row = 3;
             plan.viewport.last_visible_row = 3;
             plan.transcript_band.bottom = 3;
@@ -4178,13 +4114,18 @@ test "flushFrame writes nonempty zero-scroll document append even when target al
         .start_row = 3,
         .start_col = 1,
     };
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         append,
         0,
+        0,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
     try std.testing.expect(movement.bytes.len > 0);
@@ -4238,13 +4179,18 @@ test "terminal movement clears only bounded history rows before alignment" {
         .start_col = 1,
         .clear = .{ .rows = 1 },
     };
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         append,
         1,
+        1,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -4407,7 +4353,7 @@ test "a reset frame that a busy terminal owes or cuts says in its trace that it 
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
 
-    const reset_field = "reset=" ++ comptime @tagName(FrameReset.fromPlan(true, false));
+    const reset_field = "reset=" ++ comptime @tagName(FrameReset.fromPlanWithPasteEvents(true, false, true));
     // Owed after part of it, owed before any of it, and cut with no way to
     // owe it.
     const cases = [_]struct { take: usize, owes: bool, line: []const u8 }{
@@ -4550,13 +4496,18 @@ test "flushFrame attributes movement scroll and keeps repaint tail scroll neutra
         .start_row = 4,
         .start_col = 1,
     };
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         append,
         scroll_plan.terminal_scroll_rows,
+        scroll_plan.terminal_scroll_rows,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 1), movement.scroll_rows.materialized_scroll_rows);
@@ -4926,7 +4877,7 @@ test "flushFrame retries a cut resize or external clear to uninterrupted state, 
             plan.layout.rows,
             0,
             .none,
-            FrameReset.fromPlan(plan.reset_terminal, false),
+            FrameReset.fromPlanWithPasteEvents(plan.reset_terminal, false, true),
             .styled,
         );
         defer uninterrupted_movement.deinit(std.testing.allocator);
@@ -4961,7 +4912,7 @@ test "flushFrame retries a cut resize or external clear to uninterrupted state, 
             plan.layout.rows,
             0,
             .none,
-            FrameReset.fromPlan(plan.reset_terminal, false),
+            FrameReset.fromPlanWithPasteEvents(plan.reset_terminal, false, true),
             .styled,
         );
         defer movement.deinit(std.testing.allocator);
@@ -5007,7 +4958,7 @@ test "flushFrame retries a cut resize or external clear to uninterrupted state, 
             retry_plan.layout.rows,
             0,
             .none,
-            FrameReset.fromPlan(retry_plan.reset_terminal, false),
+            FrameReset.fromPlanWithPasteEvents(retry_plan.reset_terminal, false, true),
             .styled,
         );
         defer retry_movement.deinit(std.testing.allocator);
@@ -5204,9 +5155,9 @@ test "accepted scroll counting simulates the accepted wire prefix" {
     const wire = "\x1b[4;1H\n\nbody";
     const move_len = "\x1b[4;1H".len;
 
-    try std.testing.expectEqual(@as(u16, 0), try countAcceptedTerminalScrollRows(std.testing.allocator, &previous, 8, 4, wire, move_len));
-    try std.testing.expectEqual(@as(u16, 1), try countAcceptedTerminalScrollRows(std.testing.allocator, &previous, 8, 4, wire, move_len + 1));
-    try std.testing.expectEqual(@as(u16, 2), try countAcceptedTerminalScrollRows(std.testing.allocator, &previous, 8, 4, wire, wire.len));
+    try std.testing.expectEqual(@as(u16, 0), (try attributeAcceptedTerminalScrollRows(std.testing.allocator, &previous, 8, 4, wire, move_len, .{})).totalScrollRows());
+    try std.testing.expectEqual(@as(u16, 1), (try attributeAcceptedTerminalScrollRows(std.testing.allocator, &previous, 8, 4, wire, move_len + 1, .{})).totalScrollRows());
+    try std.testing.expectEqual(@as(u16, 2), (try attributeAcceptedTerminalScrollRows(std.testing.allocator, &previous, 8, 4, wire, wire.len, .{})).totalScrollRows());
 }
 
 test "frame scroll attribution rejects repaint tail scroll rows" {
@@ -5221,7 +5172,7 @@ test "frame scroll attribution rejects repaint tail scroll rows" {
             8,
             4,
             "\x1b[4;1H\n",
-            FrameMovementSegments.none(),
+            .{},
             .{
                 .planned_scroll_rows = 0,
                 .materialized_scroll_rows = 0,
@@ -5237,13 +5188,18 @@ test "terminal movement materializes appended document rows before alignment scr
     defer previous.deinit();
     try previous.feed("\x1b[?7l\x1b[2;3H");
 
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         .{ .bytes = "new1\r\nnew2\r\nnew3\r\n", .start_row = 3, .start_col = 1 },
         3,
+        3,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5263,13 +5219,18 @@ test "terminal movement records document append range relative to frame prefix" 
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
 
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         .{ .bytes = "next\r\n", .start_row = 4, .start_col = 1 },
         1,
+        1,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5290,13 +5251,18 @@ test "terminal movement rejects bare LF document bytes" {
 
     try std.testing.expectError(
         error.InvalidFrameScrollPlan,
-        prepareTerminalMovement(
+        prepareTerminalMovementForFrame(
             std.testing.allocator,
             &previous,
             .{ .bytes = "bad\n", .start_row = 4, .start_col = 1 },
             1,
+            1,
             8,
             4,
+            0,
+            .none,
+            .none,
+            .styled,
         ),
     );
 }
@@ -5305,7 +5271,7 @@ test "terminal movement plans decomposed text by display width" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 4, 4);
     defer previous.deinit();
 
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         .{
@@ -5314,8 +5280,13 @@ test "terminal movement plans decomposed text by display width" {
             .start_col = 1,
         },
         1,
+        1,
         4,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5328,7 +5299,7 @@ test "terminal movement brackets document append with temporary autowrap restora
     defer previous.deinit();
     previous.autowrap = false;
 
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         .{
@@ -5337,8 +5308,13 @@ test "terminal movement brackets document append with temporary autowrap restora
             .start_col = 1,
         },
         1,
+        1,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5357,13 +5333,18 @@ test "terminal movement clears stale rows after the exact append cursor" {
     defer previous.deinit();
     try previous.feed("\x1b[3;1Hprefix--\x1b[4;1Hfooter--");
 
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         .{ .bytes = "\r\nnext\r\n", .start_row = 3, .start_col = 7 },
         1,
+        1,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5381,13 +5362,18 @@ test "terminal movement preserves an occupied exact-width append endpoint" {
     defer previous.deinit();
     try previous.feed("\x1b[3;1H12345678\x1b[4;1Hfooter--");
 
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         .{ .bytes = "\r\nnext\r\n", .start_row = 3, .start_col = 8 },
         1,
+        1,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5406,7 +5392,7 @@ test "terminal movement rejects materialized rows beyond plan" {
 
     try std.testing.expectError(
         error.InvalidFrameScrollPlan,
-        prepareTerminalMovement(
+        prepareTerminalMovementForFrame(
             std.testing.allocator,
             &previous,
             .{
@@ -5415,8 +5401,13 @@ test "terminal movement rejects materialized rows beyond plan" {
                 .start_col = 1,
             },
             1,
+            1,
             8,
             4,
+            0,
+            .none,
+            .none,
+            .styled,
         ),
     );
 }
@@ -5424,13 +5415,18 @@ test "terminal movement rejects materialized rows beyond plan" {
 test "flushFrame rejects stale prepared movement metadata" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         .{},
         0,
+        0,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5453,13 +5449,18 @@ test "flushFrame rejects stale prepared movement metadata" {
 test "flushFrame rejects complete write with wrong applied rows" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         .{},
         1,
+        1,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5484,13 +5485,18 @@ test "reset replay uses materialized append rows as the complete write expectati
         .start_col = 1,
         .reset_replay = true,
     };
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         document_append,
         0,
+        0,
         8,
         4,
+        0,
+        .none,
+        .clear,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5535,13 +5541,18 @@ test "reset replay permits an empty document append" {
     defer previous.deinit();
     try previous.feed("\x1b[3;1HSTALE");
 
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         .{ .reset_replay = true },
         0,
+        0,
         8,
         4,
+        0,
+        .none,
+        .clear,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -5684,7 +5695,7 @@ test "with colors off, a color sequence that a document skip cuts in two still l
             .reset_replay = true,
             .skip = .{ .len = skip_len, .rows = 1, .rows_after = 1, .cols = 8, .resume_bytes = "" },
         };
-        var movement = try prepareTerminalMovement(alloc, &previous, append, 0, 8, 4);
+        var movement = try prepareTerminalMovementForFrame(alloc, &previous, append, 0, 0, 8, 4, 0, .none, .clear, .styled);
         defer movement.deinit(alloc);
         const written = movement.bytes[movement.segments.document_append.document_start..movement.document_append_end];
         try std.testing.expect(std.mem.find(u8, written, "196") == null);
@@ -5710,9 +5721,9 @@ fn expectCutsCommitAsFullFeed(alloc: Allocator) !void {
     defer seed.deinit();
     try seed.feed("old\r\nrows");
 
-    var whole_movement = try prepareTerminalMovement(alloc, &seed, replay.append(1, false), 0, 8, 4);
+    var whole_movement = try prepareTerminalMovementForFrame(alloc, &seed, replay.append(1, false), 0, 0, 8, 4, 0, .none, .clear, .styled);
     defer whole_movement.deinit(alloc);
-    var skipping_movement = try prepareTerminalMovement(alloc, &seed, replay.append(1, true), 0, 8, 4);
+    var skipping_movement = try prepareTerminalMovementForFrame(alloc, &seed, replay.append(1, true), 0, 0, 8, 4, 0, .none, .clear, .styled);
     defer skipping_movement.deinit(alloc);
     try std.testing.expect(skipping_movement.segments.document_append.skip != null);
 
@@ -5782,13 +5793,18 @@ test "terminal movement rejects append outside target geometry" {
 
     try std.testing.expectError(
         error.InvalidFrameScrollPlan,
-        prepareTerminalMovement(
+        prepareTerminalMovementForFrame(
             std.testing.allocator,
             &previous,
             .{ .bytes = "row\r\n", .start_row = 5, .start_col = 1 },
             0,
+            0,
             8,
             4,
+            0,
+            .none,
+            .none,
+            .styled,
         ),
     );
 }
@@ -5813,13 +5829,18 @@ test "prepared movement keeps scrolled-out and visible append links before paint
         .start_col = 1,
     };
     const scroll_plan = frame_scroll_plan.merge(4, 1, 0, 5);
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         append,
         scroll_plan.terminal_scroll_rows,
+        scroll_plan.terminal_scroll_rows,
         16,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 5), movement.scroll_rows.materialized_scroll_rows);
@@ -5913,13 +5934,18 @@ test "flushFrame acknowledges complete document append before later repaint fail
         .start_row = 4,
         .start_col = 1,
     };
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         append,
         1,
+        1,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
     var sink = TestSink{
@@ -5957,13 +5983,18 @@ test "flushFrame retry acknowledges document append and scroll exactly once" {
     defer uninterrupted.deinit();
     var uninterrupted_physical = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer uninterrupted_physical.deinit();
-    var uninterrupted_movement = try prepareTerminalMovement(
+    var uninterrupted_movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &uninterrupted,
         append,
         scroll_plan.terminal_scroll_rows,
+        scroll_plan.terminal_scroll_rows,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer uninterrupted_movement.deinit(std.testing.allocator);
     var uninterrupted_sink = TestSink{};
@@ -5986,13 +6017,18 @@ test "flushFrame retry acknowledges document append and scroll exactly once" {
     defer authoritative.deinit();
     var physical = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer physical.deinit();
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &authoritative,
         append,
         scroll_plan.terminal_scroll_rows,
+        scroll_plan.terminal_scroll_rows,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
     const frame_prefix_len = "\x1b[?2026h".len + "\x1b[?25l".len;
@@ -6018,13 +6054,18 @@ test "flushFrame retry acknowledges document append and scroll exactly once" {
     var retry_plan = testPlan();
     try retry_plan.invalidation.append(failed.retry_invalidation().?);
     retry_plan.footer_clean_allowed = false;
-    var retry_movement = try prepareTerminalMovement(
+    var retry_movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &authoritative,
         .{},
         0,
+        0,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer retry_movement.deinit(std.testing.allocator);
     var retry_sink = TestSink{};
@@ -6078,7 +6119,7 @@ test "accepted frame write derives scroll and append state from accepted prefix"
             .err = error.TestFrameWriteFailure,
         } },
         append_range,
-        FrameMovementSegments.none(),
+        .{},
         null,
     );
     try std.testing.expectEqual(prefix.len, before_append.accepted_bytes);
@@ -6097,7 +6138,7 @@ test "accepted frame write derives scroll and append state from accepted prefix"
             .err = error.TestFrameWriteFailure,
         } },
         append_range,
-        FrameMovementSegments.none(),
+        .{},
         null,
     );
     try std.testing.expectEqual(@as(u16, 1), during_append.applied_scroll_rows);
@@ -6112,7 +6153,7 @@ test "accepted frame write derives scroll and append state from accepted prefix"
         wire,
         .complete,
         append_range,
-        FrameMovementSegments.none(),
+        .{},
         null,
     );
     try std.testing.expectEqual(wire.len, complete.accepted_bytes);
@@ -6130,13 +6171,18 @@ test "accepted frame write attributes partial scroll to the accepted movement se
         .start_row = 4,
         .start_col = 1,
     };
-    var movement = try prepareTerminalMovement(
+    var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
         &previous,
         append,
         2,
+        2,
         8,
         4,
+        0,
+        .none,
+        .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 1), movement.scroll_rows.materialized_scroll_rows);
@@ -6554,8 +6600,6 @@ fn cutTestPlan(cols: u16, rows: u16, cursor_visible: bool) paint_plan.PaintPlan 
             .content_bottom = rows - 2,
             .divider_top_row = rows - 1,
             .input_row = rows - 1,
-            .divider_bottom_row = rows - 1,
-            .hint_row = rows,
         },
         .viewport = .{
             .top_row = 1,
@@ -6586,8 +6630,6 @@ fn cutTestPlan(cols: u16, rows: u16, cursor_visible: bool) paint_plan.PaintPlan 
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = rows - 1, .col = 1, .visible = cursor_visible },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -6638,7 +6680,7 @@ fn expectSameFrameStart(grid: vt_emulator.Grid, copy: vt_emulator.Grid) !void {
 fn expectGridsMatch(terminal: vt_emulator.Grid, shadow: vt_emulator.Grid) !void {
     var row: u16 = 1;
     while (row <= terminal.rows) : (row += 1) {
-        if (!vt_emulator.Grid.rowsMatch(terminal, shadow, row)) {
+        if (!vt_emulator.Grid.rowsMatchAt(terminal, row, shadow, row)) {
             var want: std.ArrayList(u8) = .empty;
             defer want.deinit(std.testing.allocator);
             var got: std.ArrayList(u8) = .empty;
@@ -6794,8 +6836,6 @@ fn scrollDiffTestPlan(cols: u16, rows: u16, transcript_bottom: u16) paint_plan.P
             .content_bottom = transcript_bottom,
             .divider_top_row = footer_top,
             .input_row = footer_top,
-            .divider_bottom_row = rows,
-            .hint_row = rows,
         },
         .viewport = .{
             .top_row = 1,
@@ -6826,8 +6866,6 @@ fn scrollDiffTestPlan(cols: u16, rows: u16, transcript_bottom: u16) paint_plan.P
         .footer_clean_allowed = false,
         .synchronized_update = true,
         .cursor_target = .{ .row = footer_top, .col = 3, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -7249,8 +7287,8 @@ test "scroll diff: OSC 8 links crossing scroll and multi-band held bold SGR matc
         try std.testing.expect(!result.full_repaint);
         try physical.feed(sink.bytes.items);
         try expectGridsMatch(physical, previous);
-        try std.testing.expect(vt_emulator.Grid.rowsMatch(physical, target, 1));
-        try std.testing.expect(vt_emulator.Grid.rowsMatch(physical, target, 5));
+        try std.testing.expect(vt_emulator.Grid.rowsMatchAt(physical, 1, target, 1));
+        try std.testing.expect(vt_emulator.Grid.rowsMatchAt(physical, 5, target, 5));
         try std.testing.expect(physical.cellAt(5, 1).?.style.flags.bold);
     }
 }
@@ -7569,7 +7607,7 @@ test "scroll diff: mid-row document append on an uncertain-width row rewrites fr
         .start_row = 4,
         .start_col = 11,
     };
-    var movement = try prepareTerminalMovement(alloc, &previous, append, 1, cols, rows);
+    var movement = try prepareTerminalMovementForFrame(alloc, &previous, append, 1, 1, cols, rows, 0, .none, .none, .styled);
     defer movement.deinit(alloc);
 
     // Must erase and rewrite row 4 from col 1 instead of jumping to col 11 past the ZWJ emoji.
@@ -7593,7 +7631,7 @@ test "scroll diff: mid-row document append on an uncertain-width row rewrites fr
         .start_row = 4,
         .start_col = 14,
     };
-    var plain_movement = try prepareTerminalMovement(alloc, &plain_prev, plain_append, 1, cols, rows);
+    var plain_movement = try prepareTerminalMovementForFrame(alloc, &plain_prev, plain_append, 1, 1, cols, rows, 0, .none, .none, .styled);
     defer plain_movement.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, plain_movement.bytes, "\x1b[4;14H") != null);
 
@@ -7607,7 +7645,7 @@ test "scroll diff: mid-row document append on an uncertain-width row rewrites fr
         .start_row = 1,
         .start_col = 11,
     };
-    var row1_movement = try prepareTerminalMovement(alloc, &row1_prev, row1_append, 1, cols, rows);
+    var row1_movement = try prepareTerminalMovementForFrame(alloc, &row1_prev, row1_append, 1, 1, cols, rows, 0, .none, .none, .styled);
     defer row1_movement.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, row1_movement.bytes, "\x1b[1;1H\x1b[0m\x1b[0J") == null);
     try std.testing.expect(std.mem.find(u8, row1_movement.bytes, "\x1b[1;1H\x1b[0m\x1b[K\x1b[2;1H\x1b[0J\x1b[1;1H") != null);
@@ -7992,4 +8030,31 @@ test "long reply burst: document append clear at (1, 1) avoids tmux (1, 1) ED 0"
     try std.testing.expectEqual(@as(u16, 1), grid.cursor_col);
     try std.testing.expectEqual(@as(u21, ' '), grid.cellAt(1, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), grid.cellAt(2, 1).?.codepoint);
+}
+
+fn prepareTranscriptDocumentAppendForTest(
+    alloc: std.mem.Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_start: usize,
+    raw_end: usize,
+    close_endpoint: bool,
+) !@import("../transcript/painter.zig").PreparedResumeDocumentAppend {
+    const painter = @import("../transcript/painter.zig");
+    var start = try painter.controlBoundaryAt(alloc, bytes, cols, raw_start, null);
+    defer start.deinit(alloc);
+    return painter.prepareResumeDocumentAppend(
+        alloc,
+        bytes,
+        cols,
+        raw_start,
+        raw_end,
+        close_endpoint,
+        .{
+            .resume_bytes = start.resume_bytes,
+            .cursor_col = start.cursor_col,
+            .pending_wrap = start.pending_wrap,
+        },
+        true,
+    );
 }

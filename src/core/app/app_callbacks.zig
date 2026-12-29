@@ -552,7 +552,6 @@ pub fn Bindings(comptime App: type) type {
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .early_tool_request_notices = true,
                 .pending_tool_headers = true,
-                .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
                 .push_turn_failure_notice = agentPushTurnFailureNotice,
                 .turn_failure_told = if (comptime agents.hasAgentField(App, "turn_failure_told")) &agent.turn_failure_told else null,
@@ -606,8 +605,8 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .model_catalog_failure = agentModelCatalogFailure,
                 .format_tool_execution_error = agentFormatToolExecutionError,
-                .record_tool_call_rejected = agentRecordToolCallRejected,
-                .record_tool_call_failed = agentRecordToolCallFailed,
+                .record_tool_call_rejected = agentRecordToolCallFn(.rejected),
+                .record_tool_call_failed = agentRecordToolCallFn(.tool_failed),
                 .note_steering_replaced_request = agentNoteSteeringReplacedRequest,
                 .report_usage = agentReportUsage,
                 .report_inner_tool_usage = agentReportInnerToolUsage,
@@ -952,7 +951,7 @@ pub fn Bindings(comptime App: type) type {
                 .id = lifecycle_id,
                 .text = label,
             } }) catch |err| {
-                debug_trace.logf("mcp", "failed to publish MCP tool progress err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "failed to publish MCP tool progress err={t}", .{err});
                 return;
             };
             debug_trace.logf("mcp", "queued MCP tool progress turn_id={d}", .{lifecycle_id.turn_id});
@@ -967,7 +966,7 @@ pub fn Bindings(comptime App: type) type {
                 .id = lifecycle_id,
                 .text = text,
             } }) catch |err| {
-                debug_trace.logf("mcp-call", "command status not queued err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+                debug_trace.logf("mcp-call", "command status not queued err={t} dropped=status bytes={d}", .{ err, text.len });
             };
         }
 
@@ -978,7 +977,7 @@ pub fn Bindings(comptime App: type) type {
                 .id = lifecycle_id,
                 .text = text,
             } }) catch |err| {
-                debug_trace.logf("subagent", "failed to publish subagent progress err={s}", .{@errorName(err)});
+                debug_trace.logf("subagent", "failed to publish subagent progress err={t}", .{err});
             };
         }
 
@@ -1221,7 +1220,7 @@ pub fn Bindings(comptime App: type) type {
             app.ensureModelCache();
             // A host abort can settle the fetch before queued input reaches the worker.
             app.cooperativeTransportPulse(agent) catch |err| {
-                debug_trace.logf("gateway", "model catalog transport pulse failed err={s}", .{@errorName(err)});
+                debug_trace.logf("gateway", "model catalog transport pulse failed err={t}", .{err});
                 return error.Cancelled;
             };
             if (agent.worker.isCancelRequested()) return error.Cancelled;
@@ -1233,7 +1232,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             agent.worker.settleLaunchEffort(settled.effort);
             app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = &settled }) catch |err|
-                debug_trace.logf("effort", "launch effort settle event dropped effort={s} refused={} err={s}", .{ settled.effort.label(), settled.refused, @errorName(err) });
+                debug_trace.logf("effort", "launch effort settle event dropped effort={s} refused={} err={t}", .{ settled.effort.label(), settled.refused, err });
         }
 
         fn agentResolveModelCapabilities(ctx: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
@@ -1405,54 +1404,43 @@ pub fn Bindings(comptime App: type) type {
             return app.executeToolCallWithAdvertised(agent, request);
         }
 
-        fn agentRecordToolCallRejected(
-            ctx: *anyopaque,
-            _: Allocator,
-            call: ToolCall,
-            model_output: []const u8,
-            _: ?[]const u8,
-            _: ?[]const u8,
-            trace: debug_trace.TraceContext,
-        ) !void {
-            diagnostics.recordToolCallResult(.{
-                .name = call.name,
-                .arguments_json = call.arguments_json,
-                .model_output = model_output,
-                .outcome = .rejected,
-                .started_at_ms = io_mod.milliTimestamp(),
-                .subagent_id = trace.subagent_id,
-                .turn_id = trace.turn_id,
-                .step_id = trace.step_id,
-                .chat = traceChatOfContext(ctx),
-                .call_id = call.id,
-            });
+        fn agentRecordToolCallFn(comptime outcome: diagnostics.ToolCallOutcome) *const fn (
+            *anyopaque,
+            Allocator,
+            ToolCall,
+            []const u8,
+            ?[]const u8,
+            ?[]const u8,
+            debug_trace.TraceContext,
+        ) anyerror!void {
+            return &struct {
+                fn call(
+                    ctx: *anyopaque,
+                    _: Allocator,
+                    call_info: ToolCall,
+                    model_output: []const u8,
+                    _: ?[]const u8,
+                    _: ?[]const u8,
+                    trace: debug_trace.TraceContext,
+                ) anyerror!void {
+                    diagnostics.recordToolCallResult(.{
+                        .name = call_info.name,
+                        .arguments_json = call_info.arguments_json,
+                        .model_output = model_output,
+                        .outcome = outcome,
+                        .started_at_ms = io_mod.milliTimestamp(),
+                        .subagent_id = trace.subagent_id,
+                        .turn_id = trace.turn_id,
+                        .step_id = trace.step_id,
+                        .chat = traceChatOfContext(ctx),
+                        .call_id = call_info.id,
+                    });
+                }
+            }.call;
         }
 
         fn agentNoteSteeringReplacedRequest(_: *anyopaque, turn_id: u64, step_id: u64, subagent_id: u64) void {
             diagnostics.markNetworkCallReplacedBySteering(turn_id, step_id, subagent_id);
-        }
-
-        fn agentRecordToolCallFailed(
-            ctx: *anyopaque,
-            _: Allocator,
-            call: ToolCall,
-            model_output: []const u8,
-            _: ?[]const u8,
-            _: ?[]const u8,
-            trace: debug_trace.TraceContext,
-        ) !void {
-            diagnostics.recordToolCallResult(.{
-                .name = call.name,
-                .arguments_json = call.arguments_json,
-                .model_output = model_output,
-                .outcome = .tool_failed,
-                .started_at_ms = io_mod.milliTimestamp(),
-                .subagent_id = trace.subagent_id,
-                .turn_id = trace.turn_id,
-                .step_id = trace.step_id,
-                .chat = traceChatOfContext(ctx),
-                .call_id = call.id,
-            });
         }
 
         /// The chat of the agent behind `ctx`, for a tool call's trace record.
@@ -1485,8 +1473,8 @@ pub fn Bindings(comptime App: type) type {
             ) catch |err| {
                 debug_trace.logf(
                     "tool",
-                    "committed file diff projection failed err={s}",
-                    .{@errorName(err)},
+                    "committed file diff projection failed err={t}",
+                    .{err},
                 );
                 return .failed;
             };
@@ -1494,8 +1482,8 @@ pub fn Bindings(comptime App: type) type {
                 diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
                 debug_trace.logf(
                     "tool",
-                    "committed file diff publication failed err={s}",
-                    .{@errorName(err)},
+                    "committed file diff publication failed err={t}",
+                    .{err},
                 );
                 return .failed;
             };
@@ -1512,8 +1500,8 @@ pub fn Bindings(comptime App: type) type {
             const path = app.alloc.dupe(u8, handoff.tracker.raw_path) catch |err| {
                 debug_trace.logf(
                     "tool",
-                    "committed file tracker path clone failed err={s}",
-                    .{@errorName(err)},
+                    "committed file tracker path clone failed err={t}",
+                    .{err},
                 );
                 return .failed;
             };
@@ -1522,8 +1510,8 @@ pub fn Bindings(comptime App: type) type {
                     app.alloc.free(path);
                     debug_trace.logf(
                         "tool",
-                        "committed file tracker preimage clone failed err={s}",
-                        .{@errorName(err)},
+                        "committed file tracker preimage clone failed err={t}",
+                        .{err},
                     );
                     return .failed;
                 }
@@ -1536,14 +1524,13 @@ pub fn Bindings(comptime App: type) type {
                 },
                 .path = path,
                 .previous_content = previous_content,
-                .timestamp_ms = handoff.tracker.committed_at_ms,
             }) catch |err| {
                 app.alloc.free(path);
                 if (previous_content) |content| app.alloc.free(content);
                 debug_trace.logf(
                     "tool",
-                    "committed file tracker publication failed err={s}",
-                    .{@errorName(err)},
+                    "committed file tracker publication failed err={t}",
+                    .{err},
                 );
                 return .failed;
             };
@@ -1553,7 +1540,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentPropagateHistoryTurn(ctx: *anyopaque, turn: HistoryTurn) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            try app_worker_runtime.Runtime(App).propagateHistoryTurn(app, agent, turn, agent.session.max_history_turns);
+            try app_worker_runtime.Runtime(App).propagateHistoryTurn(app, agent, turn);
         }
 
         fn beginCompactionActivity(ctx: *anyopaque, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId {
@@ -1621,7 +1608,6 @@ pub fn Bindings(comptime App: type) type {
                     .summary = summary,
                     .active_prefix = active_prefix,
                     .retained_from = retained_from,
-                    .max_history_turns = agent.session.max_history_turns,
                 }, @ptrCast(agent), workerBridgeContextCompaction);
                 return;
             }
@@ -1630,7 +1616,6 @@ pub fn Bindings(comptime App: type) type {
                 summary,
                 active_prefix,
                 retained_from,
-                agent.session.max_history_turns,
             );
         }
 
@@ -1782,13 +1767,6 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             try app_worker_runtime.Runtime(App).pushToolLifecycle(app, agent, event);
-        }
-
-        fn agentPushDiffBlock(ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            errdefer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-            try app_worker_runtime.Runtime(App).pushDiffBlock(app, agent, payload);
         }
 
         fn agentPushSystemNotice(ctx: *anyopaque, text: []const u8) !void {
@@ -2038,13 +2016,13 @@ pub fn Bindings(comptime App: type) type {
         fn workerBridgeWriteUserPromptWithSkillBindings(
             ctx: *anyopaque,
             prompt: types.UserTurn,
-            skill_bindings: []const worker_runtime.SkillBinding,
+            _: []const worker_runtime.SkillBinding,
             skill_display_spans: []const worker_runtime.SkillDisplaySpan,
         ) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime @hasDecl(App, "writeUserPromptCardWithSkillBindings")) {
-                try app.writeUserPromptCardWithSkillBindings(agent, prompt, skill_bindings, skill_display_spans);
+                try app.writeUserPromptCardWithSkillBindings(agent, prompt, skill_display_spans);
             } else {
                 try app.writeUserPromptCard(agent, prompt);
             }
@@ -2067,15 +2045,15 @@ pub fn Bindings(comptime App: type) type {
             try app.pacer.enqueue(app.alloc, text);
         }
 
-        fn workerBridgeAppendTable(ctx: *anyopaque, table: assistant_presentation.TablePayload) !void {
+        fn workerBridgeAppendBlock(comptime method_name: []const u8, ctx: *anyopaque, payload: anytype) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             app.pacer.dropTail();
-            var owned = table;
+            var owned = payload;
             var handed_off = false;
             errdefer if (!handed_off) owned.deinit(app.alloc);
-            if (comptime @hasDecl(App, "appendAssistantTable")) {
-                try app.appendAssistantTable(owned);
+            if (comptime @hasDecl(App, method_name)) {
+                try @field(App, method_name)(app, owned);
                 handed_off = true;
                 return;
             }
@@ -2083,20 +2061,12 @@ pub fn Bindings(comptime App: type) type {
             handed_off = true;
         }
 
+        fn workerBridgeAppendTable(ctx: *anyopaque, table: assistant_presentation.TablePayload) !void {
+            return workerBridgeAppendBlock("appendAssistantTable", ctx, table);
+        }
+
         fn workerBridgeAppendCodeBlock(ctx: *anyopaque, block: assistant_presentation.CodeBlockPayload) !void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            app.pacer.dropTail();
-            var owned = block;
-            var handed_off = false;
-            errdefer if (!handed_off) owned.deinit(app.alloc);
-            if (comptime @hasDecl(App, "appendAssistantCodeBlock")) {
-                try app.appendAssistantCodeBlock(owned);
-                handed_off = true;
-                return;
-            }
-            owned.deinit(app.alloc);
-            handed_off = true;
+            return workerBridgeAppendBlock("appendAssistantCodeBlock", ctx, block);
         }
 
         fn workerBridgeAppendThematicRule(ctx: *anyopaque) !void {
@@ -2122,7 +2092,7 @@ pub fn Bindings(comptime App: type) type {
             const id = app.shell.stageAssistantTailUpdate(
                 std.heap.c_allocator,
                 update.mode,
-                update.prefix_delta,
+                &.{},
                 update.events,
             );
             try app.pacer.setTail(app.alloc, id);
@@ -2318,8 +2288,8 @@ pub fn Bindings(comptime App: type) type {
                     .committed => app.pacer.noteImmediateFinish(presentation),
                     .presentation_failed => |err| debug_trace.logf(
                         "worker",
-                        "immediate finish presentation failed kind=turn_summary size=1 reason={s}",
-                        .{@errorName(err)},
+                        "immediate finish presentation failed kind=turn_summary size=1 reason={t}",
+                        .{err},
                     ),
                 }
             }
@@ -2435,10 +2405,9 @@ const FakeWorker = struct {
         try self.events.append(alloc, .{ .tool_lifecycle = lifecycle });
     }
 
-    pub fn propagateHistoryTurn(self: *FakeWorker, alloc: std.mem.Allocator, turn: HistoryTurn, max_history_turns: usize) !void {
+    pub fn propagateHistoryTurn(self: *FakeWorker, alloc: std.mem.Allocator, turn: HistoryTurn) !void {
         _ = alloc;
         _ = turn;
-        _ = max_history_turns;
         self.propagated_history_turns += 1;
     }
 
@@ -2561,11 +2530,6 @@ const FakeShell = struct {
     render_requests: render_request.RenderRequestState = .{},
     lifecycle: transcript_runtime.TranscriptRuntime = .{},
     preserved_anchor_apply_count: usize = 0,
-
-    fn stageAssistantTail(_: *FakeShell, alloc: std.mem.Allocator, events: []assistant_presentation.Event) u64 {
-        assistant_presentation.freeEventSlice(alloc, events);
-        return 0;
-    }
 
     fn stageAssistantTailUpdate(
         _: *FakeShell,
@@ -3572,22 +3536,6 @@ test "inner search tokens do not replace outer context counters" {
     try std.testing.expectEqual(@as(u64, 4), app.agent().total_web_search_requests);
 }
 
-test "agent diff block callback enqueues worker event without direct transcript mutation" {
-    const c_alloc = std.heap.c_allocator;
-    var app = FakeApp.init(std.testing.allocator);
-    defer app.deinit();
-
-    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
-    try deps.push_diff_block(deps.ctx, .{
-        .preview = try c_alloc.dupe(u8, "diff preview"),
-    });
-
-    try std.testing.expectEqual(@as(usize, 0), app.diff_register_count);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
-    try std.testing.expect(app.agent().worker.events.items[0] == .diff_block);
-    try std.testing.expectEqualStrings("diff preview", app.agent().worker.events.items[0].diff_block.preview);
-}
-
 const committed_preview_lines = [_]diff_mod.PreviewLine{
     .{
         .op = .deletion,
@@ -4169,7 +4117,7 @@ test "worker bridge history append fallback updates runtime history" {
     defer app.deinit();
 
     const deps = Bindings(NoOverridePersistentApp).workerEventHandlers((&app).agent());
-    const turn = try session_runtime.makeAssistantTurn(alloc, "persist me", "saved");
+    const turn = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("persist me") }, .assistant = @constCast("saved") } });
     defer session_runtime.freeHistoryTurn(alloc, turn);
 
     _ = try deps.append_history_turn(deps.ctx, .{ .turn = turn });
@@ -4349,7 +4297,7 @@ test "eb03: a given-back prompt moves from the turn's input to one unsent input 
     const with_session = Bindings(CallbackSessionApp).agentRuntimeDeps(&app, app.agent());
     // The turn took the prompt from its accepted input and reached the disk.
     const taken = try v2.recordInputAccepted(" restored prompt\n");
-    try v2.appendProgress(.{ .text = @constCast(" restored prompt\n"), .input_id = taken }, .{}, .{});
+    try v2.appendProgressWithRecord(.{ .text = @constCast(" restored prompt\n"), .input_id = taken }, .{}, null, .{}, .keep);
     try with_session.give_back_prompt.?(with_session.ctx, " restored prompt\n", taken);
 
     var pending = try v2.pendingAcceptedInputs(alloc);
@@ -4625,7 +4573,7 @@ test "finish drained while text is pending commits to session and clears gate im
 
     // Draining the pacer reveals the text and then appends the summary row.
     var now_ns: i128 = 0;
-    while (app.pacer.hasPending()) : (now_ns += assistant_pacer.reveal_frame_ns) {
+    while (app.pacer.hasPending()) : (now_ns += 16 * std.time.ns_per_ms) {
         try app.pacer.tick(alloc, now_ns, app.pacerCallbacks());
     }
     try std.testing.expectEqual(@as(usize, 1), app.summary_presentations);
@@ -4659,7 +4607,7 @@ test "clearPacer after a committed deferred finish drops only presentation and t
     try std.testing.expect(app.pacer.deferred_presentation != null);
     try std.testing.expectEqual(@as(usize, 1), agent.session.historyLen());
 
-    app_worker_runtime.Runtime(CommitSplitTestApp).clearPacer(&app, agent, "cancel");
+    app_worker_runtime.Runtime(CommitSplitTestApp).clearPacer(&app, "cancel");
 
     try std.testing.expect(!app.pacer.hasPending());
     try std.testing.expect(app.pacer.deferred_presentation == null);
@@ -4989,7 +4937,7 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
     try std.testing.expectEqual(@as(usize, 0), app.notice_count);
     try std.testing.expect(app.pacer.deferred_presentation != null);
 
-    app_worker_runtime.Runtime(CommitSplitTestApp).clearPacer(&app, agent, "cancel");
+    app_worker_runtime.Runtime(CommitSplitTestApp).clearPacer(&app, "cancel");
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expect(app.pacer.deferred_presentation == null);
     try app.pacer.tick(alloc, 30 * std.time.ns_per_ms, app.pacerCallbacks());

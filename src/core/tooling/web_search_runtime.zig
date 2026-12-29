@@ -23,7 +23,7 @@ const ClockFn = *const fn (*anyopaque) i64;
 
 var default_clock_context: u8 = 0;
 
-pub const Clock = struct {
+const Clock = struct {
     ctx: *anyopaque = @ptrCast(&default_clock_context),
     now_fn: ClockFn = defaultNow,
 
@@ -32,7 +32,7 @@ pub const Clock = struct {
     }
 };
 
-pub const Config = struct {
+const Config = struct {
     provider: ?web_search_provider.Provider = null,
     clock: Clock = .{},
     policy: ?web_search_policy.WebSearchPolicy = null,
@@ -65,7 +65,7 @@ const max_worker_model_bytes = Caps.worker_model;
 const max_gateway_chat_url_bytes = Caps.gateway_chat_url;
 
 /// The configured value a `configure` refused because it is over its cap.
-pub const Rejected = enum {
+const Rejected = enum {
     api_key,
     gateway_team,
     worker_model,
@@ -82,32 +82,38 @@ pub const Rejected = enum {
 /// of what it is configured with").
 fn OwnedText(comptime capacity: usize) type {
     return struct {
-        bytes: [capacity]u8 = @splat(0),
+        const Self = @This();
+
+        bytes: [capacity]u8 = undefined,
         len: usize = 0,
 
-        fn slice(self: *const @This()) []const u8 {
+        fn initInto(self: *Self) void {
+            self.len = 0;
+        }
+
+        fn slice(self: *const Self) []const u8 {
             return self.bytes[0..self.len];
         }
 
-        /// Copies `value`, or clears the buffer and returns which value was
-        /// refused when it does not fit, so the runtime can fail the next
-        /// search with a message instead of sending none. Zeroes the whole
-        /// buffer either way, so no earlier secret stays behind a shorter
-        /// value.
-        fn set(self: *@This(), value: []const u8, which: Rejected) ?Rejected {
+        /// Copies `value`, or clears the active prefix and returns which value
+        /// was refused when it does not fit, so the runtime can fail the next
+        /// search with a message instead of sending none. Zeroes the previous
+        /// `0..len` slice with `secureZero` before overwriting `len`, so no
+        /// earlier secret stays behind a shorter value and trailing bytes
+        /// remain untouched.
+        fn set(self: *Self, value: []const u8, which: Rejected) ?Rejected {
+            self.clear();
             if (value.len > capacity) {
-                self.clear();
                 debug_trace.logf("web_search", "configured {s} too long bytes={d} cleared", .{ which.name(), value.len });
                 return which;
             }
-            std.crypto.secureZero(u8, &self.bytes);
-            @memcpy(self.bytes[0..value.len], value);
+            if (value.len > 0) @memcpy(self.bytes[0..value.len], value);
             self.len = value.len;
             return null;
         }
 
-        fn clear(self: *@This()) void {
-            std.crypto.secureZero(u8, &self.bytes);
+        fn clear(self: *Self) void {
+            if (self.len > 0) std.crypto.secureZero(u8, self.bytes[0..self.len]);
             self.len = 0;
         }
     };
@@ -122,7 +128,6 @@ const OwnedInputs = struct {
     worker_model: []u8,
     gateway_retry_count: usize,
     gateway_chat_url: []u8,
-    // The usage pointer and allocator borrow the parent session's lifetime.
 
     pub fn deinit(self: *OwnedInputs, alloc: Allocator) void {
         alloc.free(self.api_key);
@@ -144,7 +149,7 @@ const OwnedInputs = struct {
     }
 };
 
-pub const ExecutionOutput = web_search_contract.ExecutionOutput;
+const ExecutionOutput = web_search_contract.ExecutionOutput;
 
 pub const Runtime = struct {
     provider: ?web_search_provider.Provider,
@@ -163,23 +168,39 @@ pub const Runtime = struct {
     rejected: ?Rejected = null,
 
     pub fn init(config: Config) Runtime {
-        var runtime = Runtime{
-            .provider = config.provider,
-            .clock = config.clock,
-            .policy = config.policy orelse if (config.provider) |provider| provider.policy else .{},
-            .credential_source = config.credential_source,
-            .gateway_retry_count = config.gateway_retry_count,
-        };
-        // No lock: nothing else can see the runtime before `init` returns.
-        var rejected: ?Rejected = null;
-        if (runtime.api_key_text.set(config.api_key, .api_key)) |which| rejected = which;
-        if (config.gateway_team) |team| {
-            if (runtime.gateway_team_text.set(team, .gateway_team)) |which| rejected = which;
+        var self: Runtime = undefined;
+        self.initInto(config);
+        return self;
+    }
+
+    /// Initializes uninitialized storage in place, avoiding materializing the
+    /// fixed-size `OwnedText` buffers in a static template.
+    pub fn initInto(self: *Runtime, config: Config) void {
+        comptime {
+            if (@typeInfo(Runtime).@"struct".field_names.len != 12) {
+                @compileError("update Runtime.initInto for the changed field set");
+            }
         }
-        if (runtime.worker_model_text.set(config.worker_model, .worker_model)) |which| rejected = which;
-        if (runtime.gateway_chat_url_text.set(config.gateway_chat_url, .gateway_chat_url)) |which| rejected = which;
-        runtime.rejected = rejected;
-        return runtime;
+        self.provider = config.provider;
+        self.clock = config.clock;
+        self.policy = config.policy orelse if (config.provider) |provider| provider.policy else .{};
+        self.credential_source = config.credential_source;
+        self.gateway_retry_count = config.gateway_retry_count;
+        self.config_mutex = .init;
+        self.fallback_cancel_flag = std.atomic.Value(bool).init(false);
+        self.api_key_text.initInto();
+        self.gateway_team_text.initInto();
+        self.worker_model_text.initInto();
+        self.gateway_chat_url_text.initInto();
+        // No lock: nothing else can see the runtime before `initInto` returns.
+        var rejected: ?Rejected = null;
+        if (self.api_key_text.set(config.api_key, .api_key)) |which| rejected = which;
+        if (config.gateway_team) |team| {
+            if (self.gateway_team_text.set(team, .gateway_team)) |which| rejected = which;
+        }
+        if (self.worker_model_text.set(config.worker_model, .worker_model)) |which| rejected = which;
+        if (self.gateway_chat_url_text.set(config.gateway_chat_url, .gateway_chat_url)) |which| rejected = which;
+        self.rejected = rejected;
     }
 
     /// Zeroes what it sent. Called when no other thread uses the runtime.
@@ -211,16 +232,7 @@ pub const Runtime = struct {
         return .{ .ctx = @ptrCast(self), .execute_fn = executeForDispatch };
     }
 
-    pub fn execute(
-        self: *Runtime,
-        alloc: Allocator,
-        request: web_search_contract.Request,
-        cancel_flag: *std.atomic.Value(bool),
-    ) !ExecutionOutput {
-        return self.executeWithProgress(alloc, request, cancel_flag, .{}, null, null, 0);
-    }
-
-    pub fn executeWithProgress(
+    fn executeWithProgress(
         self: *Runtime,
         alloc: Allocator,
         input: web_search_contract.Request,
@@ -516,7 +528,7 @@ const FakeProvider = struct {
             },
             .incomplete => .{
                 .content = try alloc.dupe(web_search_contract.ResultItem, &.{
-                    .{ .commentary = try alloc.dupe(u8, "partial") },
+                    .{ .error_text = try alloc.dupe(u8, "partial") },
                     .{ .terminal_incomplete = .{
                         .stop_reason = try alloc.dupe(u8, "max_tokens"),
                         .message = try alloc.dupe(u8, "incomplete"),
@@ -527,7 +539,6 @@ const FakeProvider = struct {
             },
             .interleaved_incomplete => .{
                 .content = try alloc.dupe(web_search_contract.ResultItem, &.{
-                    .{ .commentary = try alloc.dupe(u8, "commentary A") },
                     .{ .search = .{
                         .tool_use_id = try alloc.dupe(u8, "search_1"),
                         .content = try alloc.dupe(web_search_contract.Source, &.{
@@ -538,7 +549,6 @@ const FakeProvider = struct {
                         }),
                     } },
                     .{ .error_text = try alloc.dupe(u8, "too_many_requests") },
-                    .{ .commentary = try alloc.dupe(u8, "commentary B") },
                     .{ .search = .{
                         .tool_use_id = try alloc.dupe(u8, "search_2"),
                         .content = try alloc.dupe(web_search_contract.Source, &.{
@@ -619,7 +629,7 @@ test "runtime routes configured inputs and backend selection through provider" {
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    var output = try runtime.execute(alloc, input, &cancel_flag);
+    var output = try runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0);
     defer output.deinit(alloc);
 
     try std.testing.expect(fake.configured_inputs_seen);
@@ -642,7 +652,7 @@ test "empty preferred backend override disables search without falling back or c
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    try std.testing.expectError(error.UnsupportedWebSearchFeatures, runtime.execute(alloc, input, &cancel_flag));
+    try std.testing.expectError(error.UnsupportedWebSearchFeatures, runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
@@ -663,7 +673,7 @@ test "a refused configured value fails the search before the provider runs" {
         .gateway_retry_count = 3,
         .gateway_chat_url = "https://gateway.test/chat",
     });
-    try std.testing.expectError(error.WebSearchSignInTooLong, runtime.execute(alloc, request, &cancel_flag));
+    try std.testing.expectError(error.WebSearchSignInTooLong, runtime.executeWithProgress(alloc, request, &cancel_flag, .{}, null, null, 0));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
     // A valid value of the refused one clears the mark.
@@ -673,7 +683,7 @@ test "a refused configured value fails the search before the provider runs" {
         .gateway_retry_count = 3,
         .gateway_chat_url = "https://gateway.test/chat",
     });
-    var output = try runtime.execute(alloc, request, &cancel_flag);
+    var output = try runtime.executeWithProgress(alloc, request, &cancel_flag, .{}, null, null, 0);
     defer output.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
@@ -685,7 +695,7 @@ test "runtime invokes primary backend after allow" {
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    var output = try runtime.execute(alloc, input, &cancel_flag);
+    var output = try runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0);
     defer output.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
@@ -700,7 +710,7 @@ test "runtime invokes secondary backend after allow" {
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    var output = try runtime.execute(alloc, input, &cancel_flag);
+    var output = try runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0);
     defer output.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
@@ -725,7 +735,7 @@ test "runtime falls back before request when first backend cannot satisfy strict
         .allowed_domains = &allowed_domains,
     };
 
-    var output = try runtime.execute(alloc, input, &cancel_flag);
+    var output = try runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0);
     defer output.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
@@ -747,7 +757,7 @@ test "unsupported strict filters perform zero backend search requests" {
         .allowed_domains = &allowed_domains,
     };
 
-    try std.testing.expectError(error.UnsupportedWebSearchFeatures, runtime.execute(alloc, input, &cancel_flag));
+    try std.testing.expectError(error.UnsupportedWebSearchFeatures, runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
@@ -759,7 +769,7 @@ test "oversized worker request performs zero backend search requests" {
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    try std.testing.expectError(error.WebSearchRequestTooLarge, runtime.execute(alloc, input, &cancel_flag));
+    try std.testing.expectError(error.WebSearchRequestTooLarge, runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
@@ -770,7 +780,7 @@ test "cancelled runtime performs zero backend search requests" {
     var cancel_flag = std.atomic.Value(bool).init(true);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    try std.testing.expectError(error.Cancelled, runtime.execute(alloc, input, &cancel_flag));
+    try std.testing.expectError(error.Cancelled, runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
@@ -782,7 +792,7 @@ test "missing provider records no network request" {
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    try std.testing.expectError(error.MissingWebSearchProvider, runtime.execute(alloc, input, &cancel_flag));
+    try std.testing.expectError(error.MissingWebSearchProvider, runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0));
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     try std.testing.expectEqual(@as(usize, 0), diagnostics.snapshotNetworkCalls(&calls));
 }
@@ -794,14 +804,14 @@ test "runtime normalizes source usage and terminal incomplete state" {
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    var source = try source_runtime.execute(alloc, input, &cancel_flag);
+    var source = try source_runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0);
     defer source.deinit(alloc);
     try std.testing.expectEqualStrings("Zig release", source.output.results[0].search.content[0].title);
     try std.testing.expectEqual(@as(u32, 1), source.inner_usage.?.web_search_requests);
 
     var incomplete_fake = FakeProvider{ .response_kind = .incomplete };
     var incomplete_runtime = fakeRuntime(&incomplete_fake);
-    var incomplete = try incomplete_runtime.execute(alloc, input, &cancel_flag);
+    var incomplete = try incomplete_runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0);
     defer incomplete.deinit(alloc);
     try std.testing.expect(incomplete.output.incomplete);
     try std.testing.expectEqualStrings("max_tokens", incomplete.output.results[1].terminal_incomplete.stop_reason);
@@ -816,12 +826,12 @@ test "a web search reply without token counts leaves them out of its trace call"
 
     var unreported_fake = FakeProvider{ .response_kind = .incomplete };
     var unreported_runtime = fakeRuntime(&unreported_fake);
-    var unreported = try unreported_runtime.execute(alloc, input, &cancel_flag);
+    var unreported = try unreported_runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0);
     defer unreported.deinit(alloc);
 
     var reported_fake = FakeProvider{ .response_kind = .source };
     var reported_runtime = fakeRuntime(&reported_fake);
-    var reported = try reported_runtime.execute(alloc, input, &cancel_flag);
+    var reported = try reported_runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0);
     defer reported.deinit(alloc);
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
@@ -837,23 +847,21 @@ test "a web search reply without token counts leaves them out of its trace call"
     try std.testing.expectEqual(@as(u32, 1), unreported.inner_usage.?.web_search_requests);
 }
 
-test "runtime preserves ordered commentary search errors sources and terminal incomplete state" {
+test "runtime preserves ordered search errors sources and terminal incomplete state" {
     const alloc = std.testing.allocator;
     var fake = FakeProvider{ .response_kind = .interleaved_incomplete };
     var runtime = fakeRuntime(&fake);
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    var output = try runtime.execute(alloc, input, &cancel_flag);
+    var output = try runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0);
     defer output.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 6), output.output.results.len);
-    try std.testing.expectEqualStrings("commentary A", output.output.results[0].commentary);
-    try std.testing.expectEqualStrings("search_1", output.output.results[1].search.tool_use_id);
-    try std.testing.expectEqualStrings("too_many_requests", output.output.results[2].error_text);
-    try std.testing.expectEqualStrings("commentary B", output.output.results[3].commentary);
-    try std.testing.expectEqualStrings("search_2", output.output.results[4].search.tool_use_id);
-    try std.testing.expectEqualStrings("max_tokens", output.output.results[5].terminal_incomplete.stop_reason);
+    try std.testing.expectEqual(@as(usize, 4), output.output.results.len);
+    try std.testing.expectEqualStrings("search_1", output.output.results[0].search.tool_use_id);
+    try std.testing.expectEqualStrings("too_many_requests", output.output.results[1].error_text);
+    try std.testing.expectEqualStrings("search_2", output.output.results[2].search.tool_use_id);
+    try std.testing.expectEqualStrings("max_tokens", output.output.results[3].terminal_incomplete.stop_reason);
     try std.testing.expect(output.output.incomplete);
 }
 
@@ -864,43 +872,8 @@ test "runtime reports bounded backend timeout" {
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
-    try std.testing.expectError(error.TimeoutExpired, runtime.execute(alloc, input, &cancel_flag));
+    try std.testing.expectError(error.TimeoutExpired, runtime.executeWithProgress(alloc, input, &cancel_flag, .{}, null, null, 0));
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
-}
-
-var permission_decider_calls: usize = 0;
-
-fn denyPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../permissions/permission_gate.zig").Decision {
-    permission_decider_calls += 1;
-    return .{ .action = .deny, .reason = "test deny" };
-}
-
-fn allowPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../permissions/permission_gate.zig").Decision {
-    permission_decider_calls += 1;
-    return .{ .action = .allow, .reason = "test allow" };
-}
-
-test "denied web_search performs zero backend search requests" {
-    const alloc = std.testing.allocator;
-    var fake = FakeProvider{};
-    var runtime = fakeRuntime(&fake);
-    const registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.web_search} };
-
-    permission_decider_calls = 0;
-    var result = try tool_dispatch.dispatchToolCall(.{
-        .allocator = alloc,
-        .permission_decider = denyPermission,
-        .tool_capabilities = .{ .web_search_runtime_ready = true },
-        .web_search_backend = runtime.dispatchBackend(),
-    }, registry, .{
-        .id = "search",
-        .name = "web_search",
-        .arguments_json = "{\"query\":\"latest Zig release\"}",
-    });
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(@as(usize, 1), permission_decider_calls);
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
 test "invalid web_search performs zero backend search requests" {
@@ -909,10 +882,8 @@ test "invalid web_search performs zero backend search requests" {
     var runtime = fakeRuntime(&fake);
     const registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.web_search} };
 
-    permission_decider_calls = 0;
-    var result = try tool_dispatch.dispatchToolCall(.{
+    var result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
-        .permission_decider = allowPermission,
         .tool_capabilities = .{ .web_search_runtime_ready = true },
         .web_search_backend = runtime.dispatchBackend(),
     }, registry, .{
@@ -922,26 +893,7 @@ test "invalid web_search performs zero backend search requests" {
     });
     defer result.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 0), permission_decider_calls);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
-}
-
-test "missing runtime web_search performs zero backend search requests" {
-    const alloc = std.testing.allocator;
-    const registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.web_search} };
-
-    permission_decider_calls = 0;
-    var result = try tool_dispatch.dispatchToolCall(.{
-        .allocator = alloc,
-        .permission_decider = allowPermission,
-    }, registry, .{
-        .id = "search",
-        .name = "web_search",
-        .arguments_json = "{\"query\":\"latest Zig release\"}",
-    });
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(@as(usize, 0), permission_decider_calls);
 }
 
 test "allowed web_search invokes selected backend exactly once" {
@@ -949,13 +901,15 @@ test "allowed web_search invokes selected backend exactly once" {
     var fake = FakeProvider{ .response_kind = .source };
     var runtime = fakeRuntime(&fake);
     const registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.web_search} };
+    var inner_usage: ?types.ToolUsage = null;
+    var web_search_completion: ?types.WebSearchCompletion = null;
 
-    permission_decider_calls = 0;
-    var result = try tool_dispatch.dispatchToolCall(.{
+    var result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
-        .permission_decider = allowPermission,
         .tool_capabilities = .{ .web_search_runtime_ready = true },
         .web_search_backend = runtime.dispatchBackend(),
+        .inner_usage_sink = &inner_usage,
+        .web_search_completion_sink = &web_search_completion,
     }, registry, .{
         .id = "search",
         .name = "web_search",
@@ -963,12 +917,11 @@ test "allowed web_search invokes selected backend exactly once" {
     });
     defer result.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 1), permission_decider_calls);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expectEqual(.success, result.status);
     try std.testing.expect(std.mem.find(u8, result.body, "Zig release") != null);
-    try std.testing.expectEqual(@as(u32, 1), result.inner_usage.?.web_search_requests);
-    try std.testing.expectEqual(@as(u32, 1), result.web_search_completion.?.searches);
+    try std.testing.expectEqual(@as(u32, 1), inner_usage.?.web_search_requests);
+    try std.testing.expectEqual(@as(u32, 1), web_search_completion.?.searches);
 }
 
 test "cancelled registered web_search performs zero backend requests" {
@@ -978,11 +931,9 @@ test "cancelled registered web_search performs zero backend requests" {
     const registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.web_search} };
     var cancel_flag = std.atomic.Value(bool).init(true);
 
-    permission_decider_calls = 0;
-    var result = try tool_dispatch.dispatchToolCall(.{
+    var result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
         .cancel_flag = &cancel_flag,
-        .permission_decider = allowPermission,
         .tool_capabilities = .{ .web_search_runtime_ready = true },
         .web_search_backend = runtime.dispatchBackend(),
     }, registry, .{
@@ -992,7 +943,6 @@ test "cancelled registered web_search performs zero backend requests" {
     });
     defer result.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 1), permission_decider_calls);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     try std.testing.expectEqual(.failure, result.status);
     try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(result.body));

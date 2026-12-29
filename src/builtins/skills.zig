@@ -39,7 +39,7 @@ pub fn loadVisibleSkillsForTool(
     workspace_root: []const u8,
     skills_dir: []const u8,
 ) !skill_runtime.SkillDiscovery {
-    const home = io_mod.homeDir() orelse homeFromSkillsDir(skills_dir);
+    const home = io_mod.homeDir() orelse skill_runtime.homeFromSkillsDir(skills_dir);
     return skill_runtime.loadVisibleSkills(
         alloc,
         workspace_root,
@@ -49,13 +49,7 @@ pub fn loadVisibleSkillsForTool(
     );
 }
 
-fn homeFromSkillsDir(skills_dir: []const u8) ?[]const u8 {
-    const suffix = "/.fx/skills";
-    if (!std.mem.endsWith(u8, skills_dir, suffix)) return null;
-    return skills_dir[0 .. skills_dir.len - suffix.len];
-}
-
-pub const InstallResult = skill_commands.InstallResult;
+const InstallResult = skill_commands.InstallResult;
 
 const InstallSourceKind = enum { local, remote };
 
@@ -77,9 +71,6 @@ const ParsedSource = struct {
     filter: ?[]const u8 = null,
 };
 
-const clone_output_capture_limit: usize = 64 * 1024;
-
-const SkillInfo = skill_commands.SkillInfo;
 const CommandRequest = skill_commands.CommandRequest;
 const InstallCommand = skill_commands.InstallCommand;
 const Command = skill_commands.Command;
@@ -517,7 +508,6 @@ fn parseNpxInstallSource(input: []const u8) ?ParsedSource {
             filter = token[8..];
             continue;
         }
-        if (std.mem.eql(u8, token, "--yes")) continue;
         if (std.mem.startsWith(u8, token, "-")) continue;
         if (source == null) {
             source = token;
@@ -579,7 +569,6 @@ fn parseRepoSkillSource(input: []const u8) ?ParsedSource {
 
 fn isLikelyRepoSkillSource(input: []const u8) bool {
     if (std.mem.startsWith(u8, input, "http://") or std.mem.startsWith(u8, input, "https://") or std.mem.startsWith(u8, input, "git@")) return false;
-    if (isExplicitLocalPath(input)) return false;
 
     const at = std.mem.findScalarLast(u8, input, '@') orelse return false;
     const slash = std.mem.findScalarLast(u8, input[0..at], '/') orelse return false;
@@ -651,11 +640,6 @@ fn runClone(alloc: Allocator, argv: []const []const u8, stop: InstallStop) !std.
 /// `stop`, it looks at them between reads and returns error.Canceled or
 /// error.SkillInstallTimedOut, and its caller stops the clone.
 fn drainCloneOutput(alloc: Allocator, child: *std.process.Child, stop: InstallStop) !void {
-    var stdout_capture: std.ArrayList(u8) = .empty;
-    defer stdout_capture.deinit(alloc);
-    var stderr_capture: std.ArrayList(u8) = .empty;
-    defer stderr_capture.deinit(alloc);
-
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     var multi_reader: std.Io.File.MultiReader = undefined;
     multi_reader.init(alloc, io_mod.getIo(), multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
@@ -678,26 +662,14 @@ fn drainCloneOutput(alloc: Allocator, child: *std.process.Child, stop: InstallSt
             else => |e| return e,
         };
 
-        try appendCappedOutput(alloc, &stdout_capture, stdout_reader);
-        try appendCappedOutput(alloc, &stderr_capture, stderr_reader);
+        stdout_reader.tossBuffered();
+        stderr_reader.tossBuffered();
 
         if (!keep_reading) break;
         try checkStop(stop);
     }
 
     try multi_reader.checkAnyError();
-}
-
-fn appendCappedOutput(alloc: Allocator, capture: *std.ArrayList(u8), reader: *std.Io.Reader) !void {
-    const buffered = reader.buffered();
-    if (buffered.len == 0) return;
-
-    if (capture.items.len < clone_output_capture_limit) {
-        const remaining = clone_output_capture_limit - capture.items.len;
-        try capture.appendSlice(alloc, buffered[0..@min(remaining, buffered.len)]);
-    }
-
-    reader.tossBuffered();
 }
 
 fn extractRepoName(url: []const u8) []const u8 {
@@ -834,7 +806,7 @@ fn copySkillDirWithOptions(
     var preserve_transaction = false;
     defer if (!preserve_transaction) {
         std.Io.Dir.cwd().deleteTree(io_mod.getIo(), transaction.root) catch |err| {
-            debug_trace.logf("skills", "install transaction cleanup failed path={s} err={s}", .{ transaction.root, @errorName(err) });
+            debug_trace.logf("skills", "install transaction cleanup failed path={s} err={t}", .{ transaction.root, err });
         };
     };
 
@@ -854,8 +826,8 @@ fn copySkillDirWithOptions(
                 preserve_transaction = true;
                 debug_trace.logf(
                     "skills",
-                    "install rollback failed destination={s} transaction={s} backup={s} commit_err={s} rollback_err={s}",
-                    .{ dest_dir, transaction.root, transaction.backup, @errorName(commit_err), @errorName(rollback_err) },
+                    "install rollback failed destination={s} transaction={s} backup={s} commit_err={t} rollback_err={t}",
+                    .{ dest_dir, transaction.root, transaction.backup, commit_err, rollback_err },
                 );
                 return error.SkillInstallRollbackFailed;
             };
@@ -1643,7 +1615,6 @@ test "installFromSource skips a symlinked root skill and installs a valid nested
 
     try writeTempFile(&tmp, "outside/SKILL.md", "---\nname: outside\ndescription: outside root\n---\n\nbody\n");
     try writeTempFile(&tmp, "pack/valid/SKILL.md", "---\nname: valid\ndescription: valid nested skill\n---\n\nbody\n");
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     tmp.dir.symLink(std.testing.io, "../outside/SKILL.md", "pack/SKILL.md", .{ .is_directory = false }) catch |err| {
         if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
         return err;
@@ -2587,14 +2558,14 @@ test "copySkillDir rejects invalid managed destination names" {
 
 const StaticSkill = struct {
     name: []const u8,
-    info: SkillInfo,
+    info: skill_commands.SkillInfo,
 };
 
 const StaticSkillCtx = struct {
     skills: []const StaticSkill,
 };
 
-fn findStaticSkill(ctx: *anyopaque, name: []const u8) ?SkillInfo {
+fn findStaticSkill(ctx: *anyopaque, name: []const u8) ?skill_commands.SkillInfo {
     const static_ctx: *StaticSkillCtx = @ptrCast(@alignCast(ctx));
     for (static_ctx.skills) |skill| {
         if (std.mem.eql(u8, skill.name, name)) return skill.info;

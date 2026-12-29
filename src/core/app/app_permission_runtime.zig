@@ -415,7 +415,7 @@ pub fn Runtime(comptime App: type) type {
             return types.dupePermissionRuleSet(alloc, permissions.mcpRules(mode, app.permission_engine.rules));
         }
 
-        pub fn selectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
+        fn selectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
             _ = try trySelectMode(app, agent, mode, .shortcut);
         }
 
@@ -455,13 +455,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `/permissions reset` on `agent`'s screen: its permission owner goes
-        /// back to ask with no session approvals.
-        pub fn reset(app: *App, agent: *AppAgent) !void {
-            _ = try tryReset(app, agent, .shortcut);
-        }
-
-        /// Resets as `reset` does. The mode change the reset makes (to ask) waits for a ConfigChange hook as
-        /// `trySelectMode` does. `refused` means nothing changed.
+        /// back to ask with no session approvals. The mode change the reset makes
+        /// (to ask) waits for a ConfigChange hook as `trySelectMode` does.
+        /// `refused` means nothing changed.
         pub fn tryReset(app: *App, agent: *AppAgent, origin: ChangeOrigin) !ModeChange {
             const current = modeOf(app, agent);
             if (current != .ask) {
@@ -487,7 +483,7 @@ pub fn Runtime(comptime App: type) type {
                 switch (err) {
                     error.HookGateBusy => writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
                     else => {
-                        debug_trace.logf("hooks", "refused the permission mode change: its hook check could not start: {s}", .{@errorName(err)});
+                        debug_trace.logf("hooks", "refused the permission mode change: its hook check could not start: {t}", .{err});
                         writeChangeNotice(app, "The permission mode change was refused: its hook check could not start.");
                     },
                 }
@@ -552,7 +548,7 @@ pub fn Runtime(comptime App: type) type {
         /// that cannot be shown is traced.
         pub fn writeChangeNotice(app: *App, body: []const u8) void {
             app.writeDomainNotice(.{ .topic = "settings", .tone = .warning, .body = body }, true) catch |err| {
-                debug_trace.logf("hooks", "dropped a permission mode notice: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped a permission mode notice: {t}", .{err});
             };
         }
 
@@ -625,8 +621,8 @@ pub fn Runtime(comptime App: type) type {
                 .failure => |failure| {
                     debug_trace.logf(
                         "permission",
-                        "interactive_yolo_acknowledgment_persist_failed err={s}",
-                        .{@errorName(failure.err)},
+                        "interactive_yolo_acknowledgment_persist_failed err={t}",
+                        .{failure.err},
                     );
                     session_commands.reportUserSettingsFailure(
                         app,
@@ -637,8 +633,8 @@ pub fn Runtime(comptime App: type) type {
                     ) catch |err| {
                         debug_trace.logf(
                             "permission",
-                            "interactive_yolo_acknowledgment_failure_notice_failed err={s}",
-                            .{@errorName(err)},
+                            "interactive_yolo_acknowledgment_failure_notice_failed err={t}",
+                            .{err},
                         );
                     };
                 },
@@ -678,8 +674,8 @@ pub fn Runtime(comptime App: type) type {
                 .failure => |failure| {
                     debug_trace.logf(
                         "permission",
-                        "interactive_permission_mode_persist_failed mode={s} err={s}",
-                        .{ permissions.permissionModeLabel(mode), @errorName(failure.err) },
+                        "interactive_permission_mode_persist_failed mode={s} err={t}",
+                        .{ permissions.permissionModeLabel(mode), failure.err },
                     );
                     try session_commands.reportUserSettingsFailure(
                         app,
@@ -916,7 +912,7 @@ test "app_permission_runtime reset clears grants before syncing permission state
     app.permission_engine.mode = .auto;
     try app.permission_engine.allow(std.testing.allocator, "run_command", "/tmp/workspace::git status", 0);
 
-    try Runtime(TestApp).reset(&app, (&app).agent());
+    _ = try Runtime(TestApp).tryReset(&app, (&app).agent(), .shortcut);
 
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
     try std.testing.expectEqual(@as(usize, 0), app.permission_engine.grants.items.len);

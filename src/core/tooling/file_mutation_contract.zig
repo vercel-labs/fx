@@ -119,23 +119,8 @@ pub const ResolvedFileMutationTargets = struct {
         return self.canonical_target_path[span.start..span.end];
     }
 
-    pub fn permissionPath(self: ResolvedFileMutationTargets, item: ResolvedPermissionTarget) []const u8 {
-        return self.canonical_target_path[0..item.path_end];
-    }
-
     pub fn proofValid(self: ResolvedFileMutationTargets) bool {
-        const canonical = self.canonical_target_path;
-        const components = self.anchor.relative_components;
-        const items = self.items;
-        if (!targetPathShapeValid(self, canonical, components)) return false;
-        if (!permissionTargetsValid(self, components, items)) return false;
-        const charge = proofCharge(
-            canonical.len,
-            components.len,
-            self.traversal_directories.len,
-            items.len,
-        ) orelse return false;
-        return charge <= max_file_target_proof_bytes;
+        return targetsProofValid(self);
     }
 };
 
@@ -202,20 +187,24 @@ pub const PolicyEvaluatedFileTargets = struct {
     }
 
     pub fn proofValid(self: PolicyEvaluatedFileTargets) bool {
-        const canonical = self.canonical_target_path;
-        const components = self.anchor.relative_components;
-        const items = self.items;
-        if (!targetPathShapeValid(self, canonical, components)) return false;
-        if (!permissionTargetsValid(self, components, items)) return false;
-        const charge = proofCharge(
-            canonical.len,
-            components.len,
-            self.traversal_directories.len,
-            items.len,
-        ) orelse return false;
-        return charge <= max_file_target_proof_bytes;
+        return targetsProofValid(self);
     }
 };
+
+fn targetsProofValid(targets: anytype) bool {
+    const canonical = targets.canonical_target_path;
+    const components = targets.anchor.relative_components;
+    const items = targets.items;
+    if (!targetPathShapeValid(targets, canonical, components)) return false;
+    if (!permissionTargetsValid(targets, components, items)) return false;
+    const charge = proofCharge(
+        canonical.len,
+        components.len,
+        targets.traversal_directories.len,
+        items.len,
+    ) orelse return false;
+    return charge <= max_file_target_proof_bytes;
+}
 
 pub fn proofCharge(
     canonical_path_len: usize,

@@ -311,7 +311,7 @@ fn stillBound(alloc: Allocator, provider: model_provider.ProviderId) Allocator.E
     }
     var registry = config_runtime.loadConfiguredProviders(alloc) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("talker", "event=settings_unreadable err={s}", .{@errorName(err)});
+        debug_trace.logf("talker", "event=settings_unreadable err={t}", .{err});
         return false;
     };
     defer registry.deinit(alloc);

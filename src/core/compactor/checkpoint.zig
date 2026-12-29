@@ -22,6 +22,7 @@ const json_decode = @import("../shared/json_decode.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -223,7 +224,7 @@ pub fn toolboxMenu(arena: Allocator, summary: []const u8) Allocator.Error!?Toolb
 /// A compaction block a provider wrote over the turns a checkpoint replaces
 /// (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction and
 /// WholeCompaction).
-pub const ProviderBlock = struct {
+const ProviderBlock = struct {
     /// The provider authority that holds it, as `model_provider.ProviderId`
     /// names it.
     provider: []const u8,
@@ -337,7 +338,7 @@ pub fn withImageNotes(arena: Allocator, summary: []const u8, notes: ImageNotes) 
         if (index > 0) try out.append(arena, '\n');
         try out.appendSlice(arena, line);
     }
-    if (notes.older > 0) try out.print(arena, "{s}{d}" ++ older_image_notes, .{ if (notes.lines.len > 0) "\n" else "", notes.older });
+    if (notes.older > 0) try fmt_rt.appendPrint(&out, arena, "{s}{d}" ++ older_image_notes, .{ if (notes.lines.len > 0) "\n" else "", notes.older });
     return out.items;
 }
 
@@ -530,16 +531,16 @@ fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool, toolbox_name
         try text.appendSlice(alloc, "Earlier compactions are saved whole as ");
         try appendRange(alloc, &text, 'L', 1, payload.ledger_count);
         try text.appendSlice(alloc, ", with their exact messages, notes and entries; open one with read_tool_result when the work needs it.");
-        if (payload.earlier.len > 0) try text.print(alloc, " In short:\n{s}", .{payload.earlier});
+        if (payload.earlier.len > 0) try fmt_rt.appendPrint(&text, alloc, " In short:\n{s}", .{payload.earlier});
         try text.appendSlice(alloc, "\n\n");
     } else if (payload.earlier.len > 0) {
-        try text.print(alloc, "Earlier summary:\n{s}\n\n", .{payload.earlier});
+        try fmt_rt.appendPrint(&text, alloc, "Earlier summary:\n{s}\n\n", .{payload.earlier});
     }
     if (with_turns) for (payload.turns) |turn| try renderTurn(alloc, &text, turn);
     if (payload.open) |open| {
         try text.appendSlice(alloc, "Turn in progress, whose first user message follows this:\n");
-        for (open.users) |user| try text.print(alloc, "User, added while the assistant worked:\n{s}\n\n", .{user});
-        if (open.work.len > 0) try text.print(alloc, "Assistant, in between so far:\n{s}\n\n", .{open.work});
+        for (open.users) |user| try fmt_rt.appendPrint(&text, alloc, "User, added while the assistant worked:\n{s}\n\n", .{user});
+        if (open.work.len > 0) try fmt_rt.appendPrint(&text, alloc, "Assistant, in between so far:\n{s}\n\n", .{open.work});
         try appendTools(alloc, &text, "Its tools so far", open.tools, open.first_tool, open.last_tool);
     }
     try appendEntries(alloc, &text, payload.entries);
@@ -552,27 +553,27 @@ fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool, toolbox_name
 
 /// Appends what `render` writes for `turn`, which ends at a line break.
 pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
-    if (turn.number > 0) try text.print(alloc, "Turn {d}\n", .{turn.number});
+    if (turn.number > 0) try fmt_rt.appendPrint(text, alloc, "Turn {d}\n", .{turn.number});
     for (turn.users, 0..) |user, index| {
         // Another agent's message that opened the turn is never shown as
         // the user's, in payloads saved before this too (RULES H2).
         if (index == 0) if (agentOpener(user)) |kind| {
             try appendLabel(alloc, text, kind, turn.number);
-            try text.print(alloc, ", not the user's words:\n{s}\n\n", .{user});
+            try fmt_rt.appendPrint(text, alloc, ", not the user's words:\n{s}\n\n", .{user});
             continue;
         };
         try appendLabel(alloc, text, "User", turn.number);
         if (index > 0) try text.appendSlice(alloc, ", added while the assistant worked");
-        try text.print(alloc, ":\n{s}\n\n", .{user});
+        try fmt_rt.appendPrint(text, alloc, ":\n{s}\n\n", .{user});
     }
     if (turn.work.len > 0) {
         try appendLabel(alloc, text, "Assistant", turn.number);
-        try text.print(alloc, ", in between:\n{s}\n\n", .{turn.work});
+        try fmt_rt.appendPrint(text, alloc, ", in between:\n{s}\n\n", .{turn.work});
     }
     try appendTools(alloc, text, "Tools", turn.tools, turn.first_tool, turn.last_tool);
     if (turn.final.len > 0) {
         try appendLabel(alloc, text, "Assistant", turn.number);
-        try text.print(alloc, ", final reply:\n{s}\n\n", .{turn.final});
+        try fmt_rt.appendPrint(text, alloc, ", final reply:\n{s}\n\n", .{turn.final});
     }
 }
 
@@ -580,15 +581,15 @@ pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Alloca
 /// before the lines.
 fn appendTools(alloc: Allocator, text: *std.ArrayList(u8), heading: []const u8, tools: []const Tool, first: usize, last: usize) Allocator.Error!void {
     if (tools.len > 0) {
-        try text.print(alloc, "{s}:\n", .{heading});
+        try fmt_rt.appendPrint(text, alloc, "{s}:\n", .{heading});
         for (tools) |tool| {
-            try text.print(alloc, "  T{d} {s}", .{ tool.number, tool.line });
-            if (tool.why.len > 0) try text.print(alloc, ": {s}", .{tool.why});
+            try fmt_rt.appendPrint(text, alloc, "  T{d} {s}", .{ tool.number, tool.line });
+            if (tool.why.len > 0) try fmt_rt.appendPrint(text, alloc, ": {s}", .{tool.why});
             try text.append(alloc, '\n');
         }
         try text.append(alloc, '\n');
     } else if (first > 0) {
-        try text.print(alloc, "{s}: ", .{heading});
+        try fmt_rt.appendPrint(text, alloc, "{s}: ", .{heading});
         try appendRange(alloc, text, 'T', first, last);
         try text.appendSlice(alloc, "\n\n");
     }
@@ -618,9 +619,9 @@ fn appendEntries(alloc: Allocator, text: *std.ArrayList(u8), entries: []const En
         var written: usize = 0;
         for (entries, replaced_by) |entry, replacer| {
             if (entry.id.len == 0 or std.mem.findScalar(u8, section.kinds, entry.id[0]) == null) continue;
-            if (written == 0) try text.print(alloc, "{s}\n", .{section.heading});
+            if (written == 0) try fmt_rt.appendPrint(text, alloc, "{s}\n", .{section.heading});
             try text.appendSlice(alloc, entry.text);
-            if (replacer) |id| try text.print(alloc, replaced_mark ++ "{s})", .{id});
+            if (replacer) |id| try fmt_rt.appendPrint(text, alloc, replaced_mark ++ "{s})", .{id});
             try text.append(alloc, '\n');
             written += 1;
         }
@@ -667,13 +668,13 @@ pub fn agentOpener(text: []const u8) ?[]const u8 {
 
 fn appendLabel(alloc: Allocator, text: *std.ArrayList(u8), who: []const u8, number: usize) Allocator.Error!void {
     try text.appendSlice(alloc, who);
-    if (number > 0) try text.print(alloc, " {d}", .{number});
+    if (number > 0) try fmt_rt.appendPrint(text, alloc, " {d}", .{number});
 }
 
 /// `T3` or `T3–T9`.
 fn appendRange(alloc: Allocator, text: *std.ArrayList(u8), prefix: u8, first: usize, last: usize) Allocator.Error!void {
-    try text.print(alloc, "{c}{d}", .{ prefix, first });
-    if (last > first) try text.print(alloc, "–{c}{d}", .{ prefix, last });
+    try fmt_rt.appendPrint(text, alloc, "{c}{d}", .{ prefix, first });
+    if (last > first) try fmt_rt.appendPrint(text, alloc, "–{c}{d}", .{ prefix, last });
 }
 
 /// The skills and MCP tools the work used, each with its calls, and what
@@ -688,17 +689,17 @@ fn appendUsed(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload, tool
             .skill => "skill",
             .mcp => if (types.isMcpToolName(entry.name)) "MCP tool" else "MCP server",
         };
-        try text.print(alloc, "- {s} {s}: ", .{ label, entry.name });
+        try fmt_rt.appendPrint(text, alloc, "- {s} {s}: ", .{ label, entry.name });
         if (entry.calls == 1) {
-            try text.print(alloc, "1 call, T{d}\n", .{entry.first_tool});
+            try fmt_rt.appendPrint(text, alloc, "1 call, T{d}\n", .{entry.first_tool});
         } else {
-            try text.print(alloc, "{d} calls, first T{d}, last T{d}\n", .{ entry.calls, entry.first_tool, entry.last_tool });
+            try fmt_rt.appendPrint(text, alloc, "{d} calls, first T{d}, last T{d}\n", .{ entry.calls, entry.first_tool, entry.last_tool });
         }
     }
     try text.appendSlice(alloc, "Skill text and tool schemas opened before this compaction are no longer in context.");
     const readable = payload.saved and payload.tool_count > 0;
     if (toolbox_name) |name| {
-        try text.print(alloc, " Open one again with {s} open before you rely on it", .{name});
+        try fmt_rt.appendPrint(text, alloc, " Open one again with {s} open before you rely on it", .{name});
         if (readable) try text.appendSlice(alloc, ", or read its call back by its T ID with read_tool_result");
         try text.appendSlice(alloc, ".");
     } else if (readable) {
@@ -730,7 +731,7 @@ fn appendSavedLine(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload)
     index = 0;
     for (parts) |part| if (part.count > 0) {
         if (index > 0) try text.appendSlice(alloc, if (index + 1 == shown) " or " else ", ");
-        try text.print(alloc, "{c}{d}", .{ part.letter, part.count });
+        try fmt_rt.appendPrint(text, alloc, "{c}{d}", .{ part.letter, part.count });
         index += 1;
     };
     try text.appendSlice(alloc, "), with read_tool_result.\n");

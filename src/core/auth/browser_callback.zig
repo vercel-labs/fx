@@ -73,19 +73,16 @@ pub fn await_form(
     listener: *std.Io.net.Server,
     parser_context: ?*anyopaque,
     cancel_flag: ?*const std.atomic.Value(bool),
-    lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
     origin: []const u8,
 ) !?Accepted(Callback) {
-    return await_request(Callback, parse, alloc, listener, parser_context, .{ .caller = cancel_flag, .runtime = lifecycle_cancel_flag }, null, origin);
+    return await_request(Callback, parse, alloc, listener, parser_context, .{ .caller = cancel_flag }, null, origin);
 }
 
 const Cancellation = struct {
     caller: ?*const std.atomic.Value(bool) = null,
-    runtime: ?*const std.atomic.Value(bool) = null,
 
     fn cancelled(self: Cancellation) bool {
-        return (if (self.caller) |flag| flag.load(.acquire) else false) or
-            (if (self.runtime) |flag| flag.load(.acquire) else false);
+        return if (self.caller) |flag| flag.load(.acquire) else false;
     }
 };
 
@@ -395,7 +392,7 @@ fn writeCallbackPageBody(
     try w.writeAll(rest);
 }
 
-pub fn writeResponse(stream: std.Io.net.Stream, outcome: Response, cors_origin: ?[]const u8) !void {
+fn writeResponse(stream: std.Io.net.Stream, outcome: Response, cors_origin: ?[]const u8) !void {
     const status: []const u8 = switch (outcome) {
         .ok => "200 OK",
         .failed => "400 Bad Request",
@@ -455,7 +452,7 @@ fn setSocketTimeouts(socket: std.posix.socket_t) void {
     );
     if (receive_rc != 0) {
         const err = std.posix.errno(receive_rc);
-        debug_trace.logf("auth", "OAuth callback receive timeout setup failed errno={s}", .{@tagName(err)});
+        debug_trace.logf("auth", "OAuth callback receive timeout setup failed errno={s}", .{std.enums.tagName(std.posix.E, err) orelse "UNKNOWN"});
     }
     const send_rc = std.c.setsockopt(
         socket,
@@ -466,7 +463,7 @@ fn setSocketTimeouts(socket: std.posix.socket_t) void {
     );
     if (send_rc != 0) {
         const err = std.posix.errno(send_rc);
-        debug_trace.logf("auth", "OAuth callback send timeout setup failed errno={s}", .{@tagName(err)});
+        debug_trace.logf("auth", "OAuth callback send timeout setup failed errno={s}", .{std.enums.tagName(std.posix.E, err) orelse "UNKNOWN"});
     }
 }
 
@@ -960,7 +957,7 @@ test "a form callback gives back no block that still holds the authorization cod
         .max_value_bytes = 256,
     };
     {
-        var accepted = (try await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, null, null, origin)) orelse
+        var accepted = (try await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, null, origin)) orelse
             return error.CallbackNeverArrived;
         defer accepted.deinit();
         defer accepted.callback.deinit(alloc);

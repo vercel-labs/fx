@@ -100,7 +100,7 @@ pub const NoticeScreens = struct {
     items: [capacity]NoticeScreen = undefined,
     len: u8 = 0,
 
-    pub fn only(screen: NoticeScreen) NoticeScreens {
+    fn only(screen: NoticeScreen) NoticeScreens {
         var screens: NoticeScreens = .{};
         screens.add(screen);
         return screens;
@@ -247,7 +247,6 @@ test "a sign-in failure names a network reason and nothing for a denial or an un
 }
 
 pub const FailureReason = enum {
-    credential_refresh_failed,
     http_unauthorized,
 };
 
@@ -273,22 +272,12 @@ pub const FailureSnapshot = struct {
         try out.writer.print("{s} {s}", .{
             credentials.sourceLabel(self.source),
             switch (self.reason) {
-                .credential_refresh_failed => "credential refresh failed",
                 .http_unauthorized => "authentication failed",
             },
         });
         if (self.http_status) |status| {
             try out.writer.print(" · HTTP {d}", .{@backingInt(status)});
         }
-        return try out.toOwnedSlice();
-    }
-
-    /// Returns owned JSON containing only the shared auth-failure facts.
-    pub fn renderJson(self: FailureSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-
-        try self.writeJson(&out.writer);
         return try out.toOwnedSlice();
     }
 
@@ -336,11 +325,6 @@ pub fn requestPathCredentialVerifiedRecently(source: credentials.Source) bool {
     return stampNowMs() -% verified_ms < request_path_verified_window_ms;
 }
 
-fn resetRequestPathCredentialVerification() void {
-    request_path_verified_ms.store(0, .seq_cst);
-    request_path_verified_source.store(source_none, .seq_cst);
-}
-
 /// Returns one complete owned credential after a provider-specific refresh.
 /// The caller owns every field and must call `Credential.deinit`.
 /// `rejected_token` is the access token the provider just answered 401 for.
@@ -366,8 +350,8 @@ pub fn refreshCredentialForAccount(
         if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf(
             "auth",
-            "credential refresh provider failed source={t} mode={t} err={s}",
-            .{ source, mode, @errorName(err) },
+            "credential refresh provider failed source={t} mode={t} err={t}",
+            .{ source, mode, err },
         );
         return err;
     }) orelse return null;
@@ -437,7 +421,7 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
 pub fn readStoredCredential(alloc: Allocator, sign_in: SharedSignIn) Allocator.Error!?credentials.Credential {
     var stored = (credentials.loadStoredSource(alloc, sign_in.source) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("auth", "stored credential read failed source={t} err={s}", .{ sign_in.source, @errorName(err) });
+        debug_trace.logf("auth", "stored credential read failed source={t} err={t}", .{ sign_in.source, err });
         return null;
     }) orelse return null;
     if (!sign_in.accepts(stored)) {
@@ -561,16 +545,16 @@ pub fn prepareCredentialRead(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Cancelled) return error.Cancelled;
         if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) {
-            debug_trace.logf("auth", "credential preparation stopped provider={t} err={s}: the session's connection changed or was removed in settings", .{ provider, @errorName(err) });
+            debug_trace.logf("auth", "credential preparation stopped provider={t} err={t}: the session's connection changed or was removed in settings", .{ provider, err });
             return if (err == error.ConfiguredProviderChanged) error.ConfiguredProviderChanged else error.ConfiguredProviderRemoved;
         }
         debug_trace.logf(
             "auth",
-            "credential preparation failed provider={t} source={s} err={s}",
+            "credential preparation failed provider={t} source={s} err={t}",
             .{
                 provider,
                 if (requestedSource(provider, preferred)) |source| @tagName(source) else "automatic",
-                @errorName(err),
+                err,
             },
         );
         break :failure credentials.Resolution{ .failure = .{
@@ -1049,7 +1033,7 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
                 .unavailable => |cause| return .{ .gateway_unavailable = cause },
             }
             deps.store(deps.ctx, alloc, key) catch |err| {
-                debug_trace.logf("auth", "api key save failed step=store err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "api key save failed step=store err={t}", .{err});
                 if (err == error.StoredKeyUnsupportedForKeychain) return .store_unsupported_for_keychain;
                 return .store_failed;
             };
@@ -1058,7 +1042,7 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
             // setting is removed and nothing is read back.
             if (gateway_endpoint.isSet()) return .saved_while_endpoint_set;
             const loaded = deps.loader(deps.ctx, alloc, .stored_key) catch |err| {
-                debug_trace.logf("auth", "api key save failed step=reload err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "api key save failed step=reload err={t}", .{err});
                 return .reload_failed;
             };
             const credential = loaded orelse return .reload_failed;
@@ -1071,12 +1055,12 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
         },
         .google => {
             deps.store_gemini(deps.ctx, alloc, key) catch |err| {
-                debug_trace.logf("auth", "gemini api key save failed step=store err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "gemini api key save failed step=store err={t}", .{err});
                 if (err == error.StoredKeyUnsupportedForKeychain) return .gemini_store_unsupported_for_keychain;
                 return .gemini_store_failed;
             };
             const loaded = deps.loader(deps.ctx, alloc, .gemini_api_key) catch |err| {
-                debug_trace.logf("auth", "gemini api key save failed step=reload err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "gemini api key save failed step=reload err={t}", .{err});
                 return .gemini_reload_failed;
             };
             const credential = loaded orelse return .gemini_reload_failed;
@@ -1142,7 +1126,7 @@ const ApiKeySaveRuntime = struct {
 
     /// Returns the finished outcome once, joining the worker first. Ownership of a
     /// loaded credential passes to the caller.
-    fn take(self: *Self, alloc: Allocator) ?ApiKeySaveOutcome {
+    fn take(self: *Self) ?ApiKeySaveOutcome {
         self.mutex.lockUncancelable(io_mod.getIo());
         if (self.running) {
             self.mutex.unlock(io_mod.getIo());
@@ -1155,7 +1139,6 @@ const ApiKeySaveRuntime = struct {
         self.mutex.unlock(io_mod.getIo());
 
         if (thread) |handle| handle.join();
-        _ = alloc;
         return outcome;
     }
 
@@ -1554,7 +1537,7 @@ const RemoteRevocationTask = struct {
             .google => |token| google_oauth.revokeToken(alloc, transport.provider(), token),
         };
         revoked catch |err| {
-            debug_trace.logf("auth", "remote revocation failed source={t} err={s} kept={}", .{ self.target.source(), @errorName(err), self.kept != null });
+            debug_trace.logf("auth", "remote revocation failed source={t} err={t} kept={}", .{ self.target.source(), err, self.kept != null });
             self.failed = true;
             if (self.kept) |lease| self.keepFailed(alloc, err, lease);
         };
@@ -2575,7 +2558,7 @@ const TeamListTask = struct {
         const check = if (self.check) |*value| value else return;
         const selection = if (self.selection) |*value| value else |_| return;
         login_flow.checkTeams(self.alloc, selection, check.checker(), &self.cancel) catch |err| {
-            debug_trace.logf("auth", "team checks stopped err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "team checks stopped err={t}", .{err});
         };
     }
 
@@ -3276,7 +3259,6 @@ pub fn googleSavedWithoutActive(alloc: Allocator, provider: model_provider.Provi
 
 pub const View = struct {
     active_source: ?credentials.Source,
-    available_inactive_sources: SourceSet,
     selected_team: ?[]const u8,
     refreshable: bool,
     stored_key_status: credentials.StoredKeyReadStatus,
@@ -3423,7 +3405,7 @@ pub const Runtime = struct {
         return initWithMode(validator, transport, secret_store, .local);
     }
 
-    pub fn initWithMode(
+    fn initWithMode(
         validator: api_key_validator.Provider,
         transport: oauth_transport.Provider,
         secret_store: host.SecretStore,
@@ -3439,15 +3421,6 @@ pub const Runtime = struct {
 
     /// Fieldwise initialization avoids retaining inactive credential and
     /// worker payloads in a static release-binary template.
-    pub fn initInto(
-        storage: *Self,
-        validator: api_key_validator.Provider,
-        transport: oauth_transport.Provider,
-        secret_store: host.SecretStore,
-    ) void {
-        initIntoWithMode(storage, validator, transport, secret_store, .local);
-    }
-
     pub fn initIntoWithMode(
         storage: *Self,
         validator: api_key_validator.Provider,
@@ -3457,7 +3430,7 @@ pub const Runtime = struct {
     ) void {
         comptime {
             if (@typeInfo(Self).@"struct".field_names.len != 52) {
-                @compileError("update Runtime.initInto for the changed field set");
+                @compileError("update Runtime.initIntoWithMode for the changed field set");
             }
         }
         storage.* = undefined;
@@ -3760,12 +3733,9 @@ pub const Runtime = struct {
 
     pub fn view(self: *const Self) View {
         const active_source = self.credentialSource();
-        var available_inactive_sources = self.source_inventory;
-        if (active_source) |source| available_inactive_sources.remove(source);
 
         return .{
             .active_source = active_source,
-            .available_inactive_sources = available_inactive_sources,
             .selected_team = if (self.selected_credential) |credential| credential.gatewayTeam() else null,
             .refreshable = if (active_source) |source| credentials.sourceRefreshable(source) else false,
             .stored_key_status = self.stored_key_status,
@@ -4655,7 +4625,7 @@ pub const Runtime = struct {
     /// keeps `selected_credential` off the worker. `now` is the caller's
     /// context now: a save whose ticket names another only stores its key.
     pub fn takeApiKeySaveResult(self: *Self, alloc: Allocator, now: ?KeySaveContext) ?ApiKeySaveResult {
-        var outcome = self.api_key_save.take(alloc) orelse return null;
+        var outcome = self.api_key_save.take() orelse return null;
         const ticket = self.api_key_save_ticket;
         self.api_key_save_ticket = null;
         const staleness = ticketStaleness(ticket, now);
@@ -5068,7 +5038,7 @@ pub const Runtime = struct {
         return .adopted;
     }
 
-    pub fn preparedCredentialChange(
+    fn preparedCredentialChange(
         self: *const Self,
         credential: credentials.Credential,
     ) auth_transition.CredentialChange {
@@ -5184,7 +5154,7 @@ pub const Runtime = struct {
             credential.accountId(),
             self.prompt_refresh_wake,
         ) catch |err| {
-            debug_trace.logf("auth", "prompt credential refresh task unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "prompt credential refresh task unavailable err={t}", .{err});
             return .failed;
         };
         return .started;
@@ -5300,7 +5270,7 @@ pub const Runtime = struct {
             return false;
         };
         const task = RemoteRevocationTask.start(self.oauth_transport, owned, kept, quiet) catch |err| {
-            debug_trace.logf("auth", "remote revocation task unavailable source={t} err={s}", .{ owned.source(), @errorName(err) });
+            debug_trace.logf("auth", "remote revocation task unavailable source={t} err={t}", .{ owned.source(), err });
             owned.abandon(kept);
             return false;
         };
@@ -5315,7 +5285,7 @@ pub const Runtime = struct {
         if (comptime builtin.single_threaded) return;
         if (self.kept_sign_out_retry_task != null or self.authMode() == .host_managed) return;
         self.kept_sign_out_retry_task = KeptSignOutRetryTask.start(self.oauth_transport) catch |err| blk: {
-            debug_trace.logf("auth", "kept sign-out retry unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "kept sign-out retry unavailable err={t}", .{err});
             break :blk null;
         };
     }
@@ -5346,7 +5316,7 @@ pub const Runtime = struct {
         if (comptime builtin.single_threaded) return false;
         std.debug.assert(self.startup_credential_task == null);
         self.startup_credential_task = StartupCredentialTask.start(self.secret_store, request) catch |err| {
-            debug_trace.logf("auth", "startup credential worker unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "startup credential worker unavailable err={t}", .{err});
             return false;
         };
         return true;
@@ -5567,11 +5537,12 @@ pub const Runtime = struct {
 
 test "auth in-place initialization preserves empty runtime state" {
     var runtime: Runtime = undefined;
-    Runtime.initInto(
+    Runtime.initIntoWithMode(
         &runtime,
         api_key_validator.unavailable_provider,
         oauth_transport.unavailable_provider,
         host.unavailable_secret_store,
+        .local,
     );
     defer runtime.deinit(std.testing.allocator);
 
@@ -5645,7 +5616,7 @@ fn loadRuntimeCredentialSource(raw: ?*anyopaque, alloc: Allocator, source: crede
     return credentials.loadSource(alloc, self.oauth_transport, self.secret_store, source) catch |err| switch (err) {
         error.OutOfMemory => err,
         else => {
-            debug_trace.logf("auth", "credential load failed source={t} err={s}", .{ source, @errorName(err) });
+            debug_trace.logf("auth", "credential load failed source={t} err={t}", .{ source, err });
             return null;
         },
     };
@@ -6079,8 +6050,12 @@ test "a background request reads the stored sign-in without a refresh or a reque
     defer home.deinit();
     // Expired long ago, as a login no fx process has refreshed.
     try home.store("stored-token", "team-id", 1);
-    resetRequestPathCredentialVerification();
-    defer resetRequestPathCredentialVerification();
+    request_path_verified_ms.store(0, .seq_cst);
+    request_path_verified_source.store(source_none, .seq_cst);
+    defer {
+        request_path_verified_ms.store(0, .seq_cst);
+        request_path_verified_source.store(source_none, .seq_cst);
+    }
 
     const sign_in: SharedSignIn = .{ .source = .fx_login, .team = "team-id" };
     // Expired, and no transport exists here: the token comes back as saved.
@@ -6107,8 +6082,12 @@ test "a stored read for a request waiting for a sign-in finds only a login other
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    resetRequestPathCredentialVerification();
-    defer resetRequestPathCredentialVerification();
+    request_path_verified_ms.store(0, .seq_cst);
+    request_path_verified_source.store(source_none, .seq_cst);
+    defer {
+        request_path_verified_ms.store(0, .seq_cst);
+        request_path_verified_source.store(source_none, .seq_cst);
+    }
     // No transport exists here, so a refresh would fail.
     const transport = oauth_transport.unavailable_provider;
 
@@ -6163,7 +6142,8 @@ test "auth runtime refuses google_subscription refresh when active Google accoun
     defer secret.zeroAndFree(alloc, dpop_key);
 
     {
-        var mutation = try google_session.beginMutation(alloc);
+        const never_cancel: std.atomic.Value(bool) = .init(false);
+        var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
         defer mutation.deinit(alloc);
         var record = google_session.Record{};
         defer record.deinit(alloc);
@@ -6265,7 +6245,8 @@ test "a Google refresh for one account never redeems another account another fx 
     // Every mode a caller with an expected account refreshes in.
     for ([_]CredentialRefreshMode{ .force, .reload, .if_needed }) |mode| {
         {
-            var mutation = try google_session.beginMutation(alloc);
+            const never_cancel: std.atomic.Value(bool) = .init(false);
+            var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
             defer mutation.deinit(alloc);
             var record = google_session.Record{};
             defer record.deinit(alloc);
@@ -6361,8 +6342,10 @@ test "auth failure snapshot names every selected source without exposing styling
         try std.testing.expect(std.mem.find(u8, message, "HTTP 401") != null);
         try std.testing.expect(std.mem.find(u8, message, "\x1b") == null);
 
-        const json = try snapshot.renderJson(std.testing.allocator);
-        defer std.testing.allocator.free(json);
+        var json_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer json_out.deinit();
+        try snapshot.writeJson(&json_out.writer);
+        const json = json_out.written();
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings(credentials.sourceLabel(source), parsed.value.object.get("source").?.string);
@@ -6370,26 +6353,6 @@ test "auth failure snapshot names every selected source without exposing styling
         try std.testing.expectEqual(@as(i64, 401), parsed.value.object.get("http_status").?.integer);
         try std.testing.expect(std.mem.find(u8, json, "\x1b") == null);
     }
-}
-
-test "auth failure snapshot keeps refresh failures distinct from HTTP rejection" {
-    const snapshot = FailureSnapshot{
-        .source = .fx_login,
-        .reason = .credential_refresh_failed,
-    };
-
-    const message = try snapshot.renderText(std.testing.allocator);
-    defer std.testing.allocator.free(message);
-    try std.testing.expectEqualStrings("fx login credential refresh failed", message);
-
-    const json = try snapshot.renderJson(std.testing.allocator);
-    defer std.testing.allocator.free(json);
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("fx login", parsed.value.object.get("source").?.string);
-    try std.testing.expectEqualStrings("credential_refresh_failed", parsed.value.object.get("reason").?.string);
-    try std.testing.expect(parsed.value.object.get("http_status") == null);
-
     try std.testing.expect(FailureSnapshot.fromHttp(.forbidden, .fx_login) == null);
     try std.testing.expect(FailureSnapshot.fromHttp(.unauthorized, null) == null);
 }
@@ -6766,7 +6729,6 @@ test "auth runtime view preserves missing and loaded states" {
     try std.testing.expectEqual(credentials.FxLoginReadStatus.unavailable, missing.fx_login_status);
     try std.testing.expect(missing.onboarding_skipped);
     try std.testing.expectEqual(GatewayTeamStatus.unknown, missing.gatewayTeamStatus());
-    try std.testing.expectEqual(@as(usize, 0), missing.available_inactive_sources.count());
 
     runtime.source_inventory.insert(.fx_login);
     var credential = try makeTestCredential(alloc, "token", .fx_login, "team_123", null);
@@ -6777,7 +6739,6 @@ test "auth runtime view preserves missing and loaded states" {
     try std.testing.expectEqualStrings("team_123", loaded.selected_team.?);
     try std.testing.expect(loaded.refreshable);
     try std.testing.expectEqual(GatewayTeamStatus.set, loaded.gatewayTeamStatus());
-    try std.testing.expect(!loaded.available_inactive_sources.contains(.fx_login));
 }
 
 test "provider status snapshot retains required sources without selecting a credential" {
@@ -7141,12 +7102,6 @@ test "auth status snapshot reports an expired session without claiming it is unr
     try std.testing.expect(stale.missingHelp(.cli) == null);
 }
 
-test "auth runtime view lists only detected credential sources" {
-    var runtime: Runtime = .{};
-
-    try std.testing.expectEqual(@as(usize, 0), runtime.view().available_inactive_sources.count());
-}
-
 test "auth runtime detects only credential sources that exist" {
     const Probe = struct {
         existing: SourceSet,
@@ -7162,7 +7117,7 @@ test "auth runtime detects only credential sources that exist" {
 
     try runtime.refreshSourceInventoryWithProbe(std.testing.allocator, &probe, Probe.exists);
 
-    const inventory = runtime.view().available_inactive_sources;
+    const inventory = runtime.source_inventory;
     try std.testing.expectEqual(@as(usize, 2), inventory.count());
     try std.testing.expect(inventory.contains(.ai_gateway_api_key));
     try std.testing.expect(inventory.contains(.fx_login));
@@ -8826,8 +8781,12 @@ test "manual code visibility cannot toggle without provider capability" {
 }
 
 test "request-path credential verification stamp gates only within the window" {
-    resetRequestPathCredentialVerification();
-    defer resetRequestPathCredentialVerification();
+    request_path_verified_ms.store(0, .seq_cst);
+    request_path_verified_source.store(source_none, .seq_cst);
+    defer {
+        request_path_verified_ms.store(0, .seq_cst);
+        request_path_verified_source.store(source_none, .seq_cst);
+    }
 
     try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login));
 

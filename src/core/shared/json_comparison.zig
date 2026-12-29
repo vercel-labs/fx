@@ -1,18 +1,19 @@
 const std = @import("std");
+const mem_utils = @import("mem_utils.zig");
 const testing_allocator = @import("testing_allocator.zig");
 
 pub fn serializedEqual(alloc: std.mem.Allocator, lhs: []const u8, rhs: []const u8) std.mem.Allocator.Error!bool {
     if (std.mem.eql(u8, lhs, rhs)) return true;
-    var left = std.json.parseFromSlice(std.json.Value, alloc, lhs, .{}) catch |err| switch (err) {
+    const left = std.json.parseFromSlice(std.json.Value, alloc, lhs, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
-    defer left.deinit();
-    var right = std.json.parseFromSlice(std.json.Value, alloc, rhs, .{}) catch |err| switch (err) {
+    defer mem_utils.deinitParsed(left);
+    const right = std.json.parseFromSlice(std.json.Value, alloc, rhs, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
-    defer right.deinit();
+    defer mem_utils.deinitParsed(right);
 
     const Frame = struct { left: std.json.Value, right: std.json.Value, index: usize = 0 };
     var pending: std.ArrayList(Frame) = .empty;

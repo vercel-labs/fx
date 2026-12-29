@@ -87,7 +87,7 @@ pub const SearchResult = struct {
 
 pub const SearchError = error{ NoSpaceLeft, InvalidIndexData };
 
-pub const State = enum(u8) {
+const State = enum(u8) {
     idle = 0,
     loading = 1,
     ready = 2,
@@ -401,10 +401,6 @@ pub const FileIndex = struct {
     }
 
     /// Kick off one background generation from an immutable access scope.
-    pub fn ensureScope(self: *FileIndex, alloc: Allocator, scope: workspace_access.AccessScope) void {
-        self.ensureScopeEpoch(alloc, scope, 0);
-    }
-
     pub fn ensureScopeEpoch(self: *FileIndex, alloc: Allocator, scope: workspace_access.AccessScope, epoch: u64) void {
         if (self.currentState() != .idle) return;
         if (scope.primary_directory.len == 0) return;
@@ -432,7 +428,7 @@ pub const FileIndex = struct {
         const generation_id = self.generation + 1;
         const loading = Generation.create(alloc, generation_id) catch |err| {
             if (self.active_generation == null) self.initial_failed = true;
-            debug_trace.logf("core", "file index generation allocation failed generation={d} err={s}", .{ generation_id, @errorName(err) });
+            debug_trace.logf("core", "file index generation allocation failed generation={d} err={t}", .{ generation_id, err });
             return false;
         };
         loading.scope_epoch = self.scope_epoch;
@@ -449,7 +445,7 @@ pub const FileIndex = struct {
             self.loading_generation = null;
             loading.destroy(alloc);
             if (self.active_generation == null) self.initial_failed = true;
-            debug_trace.logf("core", "file index generation spawn failed generation={d} err={s}", .{ generation_id, @errorName(err) });
+            debug_trace.logf("core", "file index generation spawn failed generation={d} err={t}", .{ generation_id, err });
             return false;
         };
         debug_trace.logf("core", "file index generation started generation={d} caller_thread={d} from_cache={}", .{ generation_id, std.Thread.getCurrentId(), allow_cache });
@@ -512,26 +508,11 @@ pub const FileIndex = struct {
         return visible_changed;
     }
 
-    /// Requests one replacement generation. A current loader retains its
-    /// immutable scope and coalesces only the latest owned replacement scope.
-    pub fn refresh(self: *FileIndex, alloc: Allocator) void {
-        const epoch = if (self.pending_scope) |pending| pending.epoch else self.scope_epoch;
-        const roots = cloneRoots(alloc, if (self.pending_scope) |pending| pending.roots else self.roots) catch |err| {
-            debug_trace.logf("core", "file index refresh snapshot failed generation={d} err={s}", .{ self.generation, @errorName(err) });
-            return;
-        };
-        self.refreshOwnedRoots(alloc, roots, epoch);
-    }
-
     /// Refreshes from the latest active scope. A loading generation keeps its
     /// immutable roots and receives one owned, coalesced replacement snapshot.
-    pub fn refreshScope(self: *FileIndex, alloc: Allocator, scope: workspace_access.AccessScope) void {
-        self.refreshScopeEpoch(alloc, scope, 0);
-    }
-
     pub fn refreshScopeEpoch(self: *FileIndex, alloc: Allocator, scope: workspace_access.AccessScope, epoch: u64) void {
         const roots = activeRootsAlloc(alloc, scope) catch |err| {
-            debug_trace.logf("core", "file index scope snapshot failed generation={d} err={s}", .{ self.generation, @errorName(err) });
+            debug_trace.logf("core", "file index scope snapshot failed generation={d} err={t}", .{ self.generation, err });
             return;
         };
         self.refreshOwnedRoots(alloc, roots, epoch);
@@ -592,11 +573,6 @@ pub const FileIndex = struct {
         return candidateKindMatchesStat(expected_kind, stat.kind);
     }
 
-    /// Builds a ready index synchronously from NUL- or newline-delimited paths.
-    pub fn buildFromRaw(self: *FileIndex, alloc: Allocator, raw_list: []const u8) !void {
-        try self.buildFromSource(alloc, .{ .file_raw = raw_list });
-    }
-
     /// Build synchronously from typed candidates. Candidate paths are
     /// borrowed for this call and copied into the index. Repeated path-kind
     /// identities are retained once in their first input position.
@@ -607,18 +583,6 @@ pub const FileIndex = struct {
             .candidates = candidates,
             .indices = indices,
         } });
-    }
-
-    /// Writes typed, ranked results into caller-owned output. Path bytes
-    /// borrow this index generation; result records and `matched_spans` borrow
-    /// the caller's buffers. Callers must disregard output after an error.
-    pub fn searchTyped(
-        self: *const FileIndex,
-        query: []const u8,
-        out: []SearchResult,
-        match_spans: []MatchSpan,
-    ) SearchError!usize {
-        return self.searchAtRevision(self.readableRevision(), query, &.{}, out, match_spans);
     }
 
     pub fn readableRevision(self: *const FileIndex) ReadableRevision {
@@ -634,8 +598,10 @@ pub const FileIndex = struct {
         };
     }
 
-    /// Main-thread-only search of the captured prefix. Results retain the same
-    /// borrowing contract as searchTyped; this revision is not a generation lease.
+    /// Main-thread-only search of the captured prefix. Path bytes borrow this
+    /// index generation; result records and `matched_spans` borrow the caller's
+    /// buffers, and this revision is not a generation lease. Callers must
+    /// disregard output after an error.
     /// `recent` holds index paths, newest first; only the first
     /// `max_recent_paths` that the index holds count, among the first
     /// `max_recent_candidates`. An empty query lists them first, then
@@ -703,18 +669,6 @@ pub const FileIndex = struct {
         };
     }
 
-    fn pathAt(self: *const FileIndex, i: usize) []const u8 {
-        return self.searchableGeneration().?.pathAt(i);
-    }
-
-    fn kindAt(self: *const FileIndex, i: usize) CandidateKind {
-        return self.searchableGeneration().?.kindAt(i);
-    }
-
-    fn lowerPathAt(self: *const FileIndex, i: u32) []const u8 {
-        return self.searchableGeneration().?.lowerPathAt(i);
-    }
-
     fn buildFromSource(self: *FileIndex, alloc: Allocator, source: CandidateSource) !void {
         if (self.thread != null or self.loading_generation != null) return error.LoadInProgress;
         const generation_id = self.generation + 1;
@@ -737,33 +691,15 @@ const TypedCandidateSource = struct {
 };
 
 const CandidateSource = union(enum) {
-    file_raw: []const u8,
     typed: TypedCandidateSource,
 
     fn iterator(self: CandidateSource) CandidateIterator {
         return switch (self) {
-            .file_raw => |raw_list| .{ .file_raw = .{
-                .separator = rawPathSeparator(raw_list),
-                .iterator = std.mem.splitScalar(u8, raw_list, rawPathSeparator(raw_list)),
-            } },
             .typed => |typed| .{ .typed = .{
                 .candidates = typed.candidates,
                 .indices = typed.indices,
             } },
         };
-    }
-};
-
-const RawFileCandidateIterator = struct {
-    separator: u8,
-    iterator: std.mem.SplitIterator(u8, .scalar),
-
-    fn next(self: *RawFileCandidateIterator) ?Candidate {
-        while (self.iterator.next()) |raw| {
-            const path = acceptedRawPath(self.separator, raw) orelse continue;
-            return .{ .path = path, .kind = .file };
-        }
-        return null;
     }
 };
 
@@ -787,12 +723,10 @@ const TypedCandidateIterator = struct {
 };
 
 const CandidateIterator = union(enum) {
-    file_raw: RawFileCandidateIterator,
     typed: TypedCandidateIterator,
 
     fn next(self: *CandidateIterator) ?Candidate {
         return switch (self.*) {
-            .file_raw => |*iterator| iterator.next(),
             .typed => |*iterator| iterator.next(),
         };
     }
@@ -894,7 +828,7 @@ fn loadGeneration(
     if (snapshot_path) |path| {
         if (refreshed.scans.len > 0 and refreshed.trees.len == roots.len) {
             indexer.saveSnapshot(arena, path, refreshed.trees) catch |err| {
-                debug_trace.logf("core", "file index cache not saved generation={d} err={s}", .{ generation.id, @errorName(err) });
+                debug_trace.logf("core", "file index cache not saved generation={d} err={t}", .{ generation.id, err });
             };
         }
     }
@@ -991,7 +925,7 @@ fn refreshTrees(
         }
         const result = indexer.scan(alloc, root, .{ .candidate_cap = max_indexed_files }, stop_requested) catch |err| switch (err) {
             error.RootUnavailable => {
-                debug_trace.logf("core", "file index root discovery omitted root={d} err={s}", .{ root_index, @errorName(err) });
+                debug_trace.logf("core", "file index root discovery omitted root={d} err={t}", .{ root_index, err });
                 continue;
             },
             else => |e| return e,
@@ -1088,7 +1022,7 @@ fn isPlainRelativePath(path: []const u8) bool {
 fn publishLoaderOutcomeAfterCleanup(generation: *Generation, outcome: LoaderOutcome) void {
     switch (outcome) {
         .ready => debug_trace.logf("core", "file index generation ready generation={d} count={d} worker_cleanup=complete", .{ generation.id, generation.count() }),
-        .failed => |failure| debug_trace.logf("core", "file index generation failed generation={d} stage={s} err={s} worker_cleanup=complete", .{ generation.id, @tagName(failure.stage), @errorName(failure.err) }),
+        .failed => |failure| debug_trace.logf("core", "file index generation failed generation={d} stage={s} err={t} worker_cleanup=complete", .{ generation.id, @tagName(failure.stage), failure.err }),
         .canceled => debug_trace.logf("core", "file index generation canceled generation={d} worker_cleanup=complete", .{generation.id}),
     }
     generation.finish(outcome.terminalState());
@@ -1113,16 +1047,6 @@ fn activeRootsAlloc(alloc: Allocator, scope: workspace_access.AccessScope) ![][]
         }
         if (!duplicate) try roots.append(alloc, try alloc.dupe(u8, entry.path));
     }
-    return roots.toOwnedSlice(alloc);
-}
-
-fn cloneRoots(alloc: Allocator, source: []const []const u8) ![][]u8 {
-    var roots: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (roots.items) |root| alloc.free(root);
-        roots.deinit(alloc);
-    }
-    for (source) |root| try roots.append(alloc, try alloc.dupe(u8, root));
     return roots.toOwnedSlice(alloc);
 }
 
@@ -1171,18 +1095,6 @@ const RawTotals = struct {
     /// `paths_buf` and `lower_buf` to exactly this size.
     bytes: u32,
 };
-
-fn rawPathSeparator(raw_list: []const u8) u8 {
-    return if (std.mem.findScalar(u8, raw_list, 0) != null) 0 else '\n';
-}
-
-fn acceptedRawPath(sep: u8, raw: []const u8) ?[]const u8 {
-    const path = if (sep == '\n') std.mem.trimEnd(u8, raw, "\r") else raw;
-    if (path.len == 0) return null;
-    if (path.len > max_path_len) return null;
-    if (!text_utils.isTerminalSafe(path)) return null;
-    return path;
-}
 
 fn acceptedCandidate(candidate: Candidate) ?Candidate {
     if (!text_utils.isTerminalSafe(candidate.path)) return null;
@@ -2147,16 +2059,6 @@ fn scoreOf(exact_fit: bool, placement: Placement) MatchScore {
     };
 }
 
-fn scoreAsciiMatch(
-    path: []const u8,
-    path_lower: []const u8,
-    basename_start: u32,
-    query: []const u8,
-) ?MatchScore {
-    var scratch: AlignScratch = undefined;
-    return scoreAsciiMatchWith(&scratch, path, path_lower, basename_start, query, .{});
-}
-
 fn scoreAsciiMatchWith(
     scratch: *AlignScratch,
     path: []const u8,
@@ -2305,7 +2207,7 @@ test "filename fuzzy matcher shares indexed ordering and Unicode highlight spans
         const matcher = NameQuery.init(query).?;
         var results: [names.len]SearchResult = undefined;
         var spans: [names.len * max_path_len]MatchSpan = undefined;
-        const count = try index.searchTyped(query, &results, &spans);
+        const count = try index.searchAtRevision(index.readableRevision(), query, &.{}, &results, &spans);
         var ranked: [names.len]RankedName = undefined;
         var matched: usize = 0;
         for (names) |name| {
@@ -2346,8 +2248,7 @@ fn TestSearchBuffer(comptime capacity: usize) type {
         spans: [capacity * max_path_len]MatchSpan = undefined,
 
         fn run(self: *@This(), index: *const FileIndex, query: []const u8) SearchError![]const SearchResult {
-            const count = try index.searchTyped(query, &self.results, &self.spans);
-            return self.results[0..count];
+            return self.runRecent(index, query, &.{});
         }
 
         fn runRecent(self: *@This(), index: *const FileIndex, query: []const u8, recent: []const []const u8) SearchError![]const SearchResult {
@@ -2357,11 +2258,28 @@ fn TestSearchBuffer(comptime capacity: usize) type {
     };
 }
 
+fn buildRawPathsForTest(index: *FileIndex, alloc: Allocator, raw_list: []const u8) !void {
+    if (comptime !builtin.is_test) @compileError("test-only");
+    const sep: u8 = if (std.mem.findScalar(u8, raw_list, 0) != null) 0 else '\n';
+    var candidates: std.ArrayList(Candidate) = .empty;
+    defer candidates.deinit(alloc);
+    var it = std.mem.splitScalar(u8, raw_list, sep);
+    while (it.next()) |raw| {
+        const path = if (sep == '\n') std.mem.trimEnd(u8, raw, "\r") else raw;
+        if (path.len == 0) continue;
+        try candidates.append(alloc, .{ .path = path, .kind = .file });
+    }
+    try index.buildFromSource(alloc, .{ .typed = .{
+        .candidates = candidates.items,
+        .indices = null,
+    } });
+}
+
 fn expectFirstSearchPath(raw: []const u8, query: []const u8, expected: []const u8) !void {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, raw);
+    try buildRawPathsForTest(&index, alloc, raw);
 
     var search: TestSearchBuffer(8) = .{};
     const results = try search.run(&index, query);
@@ -2391,38 +2309,31 @@ fn runGitForTest(alloc: Allocator, cwd: []const u8, argv: []const []const u8) !v
     }
 }
 
-test "buildFromRaw parses newline-separated list" {
+test "buildFromCandidates stores lowercased paths" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
 
-    try index.buildFromRaw(alloc, "src/main.zig\nsrc/core/shared/io.zig\nREADME.md\n");
-
-    try std.testing.expectEqual(@as(usize, 3), index.count());
-    try std.testing.expectEqualStrings("src/main.zig", index.pathAt(0));
-    try std.testing.expectEqualStrings("src/core/shared/io.zig", index.pathAt(1));
-    try std.testing.expectEqualStrings("README.md", index.pathAt(2));
-}
-
-test "buildFromRaw parses nul-separated list from git ls-files -z" {
-    const alloc = std.testing.allocator;
-    var index = FileIndex{};
-    defer index.deinit(alloc);
-
-    try index.buildFromRaw(alloc, "a/b.zig\x00CAMEL.md\x00");
+    try index.buildFromCandidates(alloc, &.{
+        .{ .path = "a/b.zig", .kind = .file },
+        .{ .path = "CAMEL.md", .kind = .file },
+    });
 
     try std.testing.expectEqual(@as(usize, 2), index.count());
-    try std.testing.expectEqualStrings("a/b.zig", index.pathAt(0));
-    try std.testing.expectEqualStrings("CAMEL.md", index.pathAt(1));
-    try std.testing.expectEqualStrings("camel.md", index.lowerPathAt(1));
+    try std.testing.expectEqualStrings("a/b.zig", index.searchableGeneration().?.pathAt(0));
+    try std.testing.expectEqualStrings("CAMEL.md", index.searchableGeneration().?.pathAt(1));
+    try std.testing.expectEqualStrings("camel.md", index.searchableGeneration().?.lowerPathAt(1));
 }
 
-test "buildFromRaw precomputes basename starts" {
+test "buildFromCandidates precomputes basename starts" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
 
-    try index.buildFromRaw(alloc, "a/b/c.txt\nroot.txt\n");
+    try index.buildFromCandidates(alloc, &.{
+        .{ .path = "a/b/c.txt", .kind = .file },
+        .{ .path = "root.txt", .kind = .file },
+    });
 
     const generation = index.active_generation.?;
     const first_base = generation.paths_buf[generation.basename_starts[0]..generation.offsets[1]];
@@ -2431,12 +2342,15 @@ test "buildFromRaw precomputes basename starts" {
     try std.testing.expectEqualStrings("root.txt", second_base);
 }
 
-test "buildFromRaw precomputes a-z char masks" {
+test "buildFromCandidates precomputes a-z char masks" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
 
-    try index.buildFromRaw(alloc, "src/Main.zig\nREADME.md\n");
+    try index.buildFromCandidates(alloc, &.{
+        .{ .path = "src/Main.zig", .kind = .file },
+        .{ .path = "README.md", .kind = .file },
+    });
 
     const generation = index.active_generation.?;
     try std.testing.expectEqual(alphaMask("src/main.zig"), generation.char_masks[0]);
@@ -2445,8 +2359,13 @@ test "buildFromRaw precomputes a-z char masks" {
 
 test "countAndSize applies the same filters as the fill pass" {
     const long_path = text_utils.repeat("a", max_path_len + 1);
-    const raw = "ok.zig\n" ++ long_path ++ "\n\nother.md\n";
-    const totals = countAndSize(.{ .file_raw = raw });
+    const candidates = [_]Candidate{
+        .{ .path = "ok.zig", .kind = .file },
+        .{ .path = long_path, .kind = .file },
+        .{ .path = "", .kind = .file },
+        .{ .path = "other.md", .kind = .file },
+    };
+    const totals = countAndSize(.{ .typed = .{ .candidates = &candidates, .indices = null } });
     // "ok.zig" + "" (empty) + long_path (too long) + "other.md" -> 2 kept.
     try std.testing.expectEqual(@as(u32, 2), totals.n);
     try std.testing.expectEqual(@as(u32, "ok.zig".len + "other.md".len), totals.bytes);
@@ -2467,14 +2386,14 @@ test "buildFromCandidates stores one mixed typed inventory in input order" {
     try index.buildFromCandidates(alloc, &candidates);
 
     try std.testing.expectEqual(@as(usize, 4), index.count());
-    try std.testing.expectEqualStrings("src", index.pathAt(0));
-    try std.testing.expectEqual(CandidateKind.directory, index.kindAt(0));
-    try std.testing.expectEqualStrings("src", index.pathAt(1));
-    try std.testing.expectEqual(CandidateKind.file, index.kindAt(1));
-    try std.testing.expectEqualStrings("src/main.zig", index.pathAt(2));
-    try std.testing.expectEqual(CandidateKind.file, index.kindAt(2));
-    try std.testing.expectEqualStrings("docs", index.pathAt(3));
-    try std.testing.expectEqual(CandidateKind.directory, index.kindAt(3));
+    try std.testing.expectEqualStrings("src", index.searchableGeneration().?.pathAt(0));
+    try std.testing.expectEqual(CandidateKind.directory, index.searchableGeneration().?.kindAt(0));
+    try std.testing.expectEqualStrings("src", index.searchableGeneration().?.pathAt(1));
+    try std.testing.expectEqual(CandidateKind.file, index.searchableGeneration().?.kindAt(1));
+    try std.testing.expectEqualStrings("src/main.zig", index.searchableGeneration().?.pathAt(2));
+    try std.testing.expectEqual(CandidateKind.file, index.searchableGeneration().?.kindAt(2));
+    try std.testing.expectEqualStrings("docs", index.searchableGeneration().?.pathAt(3));
+    try std.testing.expectEqual(CandidateKind.directory, index.searchableGeneration().?.kindAt(3));
 }
 
 test "buildFromCandidates handles empty and rejected typed candidates" {
@@ -2499,12 +2418,12 @@ test "buildFromCandidates handles empty and rejected typed candidates" {
     defer filtered.deinit(alloc);
     try filtered.buildFromCandidates(alloc, &candidates);
     try std.testing.expectEqual(@as(usize, 3), filtered.count());
-    try std.testing.expectEqualStrings("space \" dir", filtered.pathAt(0));
-    try std.testing.expectEqual(CandidateKind.directory, filtered.kindAt(0));
-    try std.testing.expectEqualStrings("src", filtered.pathAt(1));
-    try std.testing.expectEqual(CandidateKind.directory, filtered.kindAt(1));
-    try std.testing.expectEqualStrings("README.md", filtered.pathAt(2));
-    try std.testing.expectEqual(CandidateKind.file, filtered.kindAt(2));
+    try std.testing.expectEqualStrings("space \" dir", filtered.searchableGeneration().?.pathAt(0));
+    try std.testing.expectEqual(CandidateKind.directory, filtered.searchableGeneration().?.kindAt(0));
+    try std.testing.expectEqualStrings("src", filtered.searchableGeneration().?.pathAt(1));
+    try std.testing.expectEqual(CandidateKind.directory, filtered.searchableGeneration().?.kindAt(1));
+    try std.testing.expectEqualStrings("README.md", filtered.searchableGeneration().?.pathAt(2));
+    try std.testing.expectEqual(CandidateKind.file, filtered.searchableGeneration().?.kindAt(2));
 }
 
 test "typed candidate publication exposes matching immutable kinds" {
@@ -2525,8 +2444,8 @@ test "typed candidate publication exposes matching immutable kinds" {
     generation.state.store(@backingInt(GenerationState.loading), .release);
     generation.ready_count.store(2, .release);
     try std.testing.expectEqual(@as(usize, 2), index.count());
-    try std.testing.expectEqual(CandidateKind.directory, index.kindAt(0));
-    try std.testing.expectEqual(CandidateKind.file, index.kindAt(1));
+    try std.testing.expectEqual(CandidateKind.directory, index.searchableGeneration().?.kindAt(0));
+    try std.testing.expectEqual(CandidateKind.file, index.searchableGeneration().?.kindAt(1));
 
     var search: TestSearchBuffer(3) = .{};
     const results = try search.run(&index, "");
@@ -2535,7 +2454,7 @@ test "typed candidate publication exposes matching immutable kinds" {
     try std.testing.expectEqualStrings("src/main.zig", results[1].path);
 
     generation.ready_count.store(3, .release);
-    try std.testing.expectEqual(CandidateKind.directory, index.kindAt(2));
+    try std.testing.expectEqual(CandidateKind.directory, index.searchableGeneration().?.kindAt(2));
 }
 
 test "typed candidates keep every folder within the file cap" {
@@ -2563,8 +2482,8 @@ test "typed candidates keep every folder within the file cap" {
 
     // The folder after the last file that fits stays; the next file does not.
     try std.testing.expectEqual(2 * max_indexed_files, file_index.count());
-    try std.testing.expectEqualStrings("candidate-199999", file_index.pathAt(2 * max_indexed_files - 1));
-    try std.testing.expectEqual(CandidateKind.directory, file_index.kindAt(2 * max_indexed_files - 1));
+    try std.testing.expectEqualStrings("candidate-199999", file_index.searchableGeneration().?.pathAt(2 * max_indexed_files - 1));
+    try std.testing.expectEqual(CandidateKind.directory, file_index.searchableGeneration().?.kindAt(2 * max_indexed_files - 1));
 }
 
 fn testTree(root: []const u8, entries: []const indexer.Entry) indexer.Tree {
@@ -2717,28 +2636,32 @@ const TestScope = struct {
 test "subsequence scoring prefers basename prefix over mid-path match" {
     const path_a = "src/main.zig";
     const path_b = "src/wasm_term_main.zig";
+    var scratch: AlignScratch = undefined;
 
-    const a = scoreAsciiMatch(path_a, path_a, 4, "main").?;
-    const b = scoreAsciiMatch(path_b, path_b, 4, "main").?;
+    const a = scoreAsciiMatchWith(&scratch, path_a, path_a, 4, "main", .{}).?;
+    const b = scoreAsciiMatchWith(&scratch, path_b, path_b, 4, "main", .{}).?;
     try std.testing.expect(scoreBetter(a, b));
 }
 
 test "subsequence scoring prefers earlier match position" {
     const path = "src/main.zig";
-    const early = scoreAsciiMatch(path, path, 4, "main").?;
+    var scratch: AlignScratch = undefined;
+    const early = scoreAsciiMatchWith(&scratch, path, path, 4, "main", .{}).?;
     const late_path = "foo/bar/baz-main.zig";
-    const late = scoreAsciiMatch(late_path, late_path, 8, "main").?;
+    const late = scoreAsciiMatchWith(&scratch, late_path, late_path, 8, "main", .{}).?;
     try std.testing.expect(scoreBetter(early, late));
 }
 
 test "subsequence scoring returns no match when query is absent" {
     const path = "src/main.zig";
-    try std.testing.expect(scoreAsciiMatch(path, path, 4, "xyz") == null);
+    var scratch: AlignScratch = undefined;
+    try std.testing.expect(scoreAsciiMatchWith(&scratch, path, path, 4, "xyz", .{}) == null);
 }
 
 test "subsequence scoring accepts longer query than basename via full path" {
     const path = "src/main.zig";
-    try std.testing.expect(scoreAsciiMatch(path, path, 4, "src/main") != null);
+    var scratch: AlignScratch = undefined;
+    try std.testing.expect(scoreAsciiMatchWith(&scratch, path, path, 4, "src/main", .{}) != null);
 }
 
 test "search returns best matches first" {
@@ -2747,7 +2670,7 @@ test "search returns best matches first" {
     defer index.deinit(alloc);
 
     const raw = "src/wasm_term_main.zig\nsrc/main.zig\nREADME.md\nsrc/core/shared/io.zig\nbenchmarks/startup.sh\n";
-    try index.buildFromRaw(alloc, raw);
+    try buildRawPathsForTest(&index, alloc, raw);
 
     var search: TestSearchBuffer(8) = .{};
     const results = try search.run(&index, "main");
@@ -2769,7 +2692,7 @@ test "typed search supports abbreviated subsequences and caller-owned spans" {
 
     var results: [4]SearchResult = undefined;
     var spans: [32]MatchSpan = undefined;
-    const result_count = try index.searchTyped("FIIDX", &results, &spans);
+    const result_count = try index.searchAtRevision(index.readableRevision(), "FIIDX", &.{}, &results, &spans);
     try std.testing.expectEqual(@as(usize, 1), result_count);
     try std.testing.expectEqualStrings("src/core/workspace/file_index.zig", results[0].path);
     try std.testing.expectEqual(CandidateKind.file, results[0].kind);
@@ -2896,7 +2819,7 @@ test "a contiguous name prefix ranks above letters scattered across word breaks"
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "spikes/noisy/clusters-a.toml\nspikes/noisy/results/conn-storm-pro-activity.csv\n" ++
+    try buildRawPathsForTest(&index, alloc, "spikes/noisy/clusters-a.toml\nspikes/noisy/results/conn-storm-pro-activity.csv\n" ++
         "spikes/noisy/results/conn-storm-free-activity.csv\nSTATUS.md\ncontracts/fixtures/stats_response.json\n");
     var search: TestSearchBuffer(8) = .{};
     const results = try search.run(&index, "stat");
@@ -2931,7 +2854,7 @@ test "a match may start in the file's own folder but not further up" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "ab/x/cd.ts\nzz/x-a-b-c-d.ts\n");
+    try buildRawPathsForTest(&index, alloc, "ab/x/cd.ts\nzz/x-a-b-c-d.ts\n");
     var search: TestSearchBuffer(4) = .{};
     const results = try search.run(&index, "abcd");
     try std.testing.expectEqual(@as(usize, 2), results.len);
@@ -2944,7 +2867,7 @@ test "highlights of a folder-and-name match cover both parts" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "docs/vercel-json/clean-urls.mdx\n");
+    try buildRawPathsForTest(&index, alloc, "docs/vercel-json/clean-urls.mdx\n");
     var search: TestSearchBuffer(1) = .{};
     const results = try search.run(&index, "vercle");
     try std.testing.expectEqual(@as(usize, 1), results.len);
@@ -2960,7 +2883,7 @@ test "highlights mark the placement that was scored" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "src/test-stat.zig\nSTATUS.md\n");
+    try buildRawPathsForTest(&index, alloc, "src/test-stat.zig\nSTATUS.md\n");
     var search: TestSearchBuffer(4) = .{};
     const results = try search.run(&index, "stat");
     try std.testing.expectEqual(@as(usize, 2), results.len);
@@ -3086,7 +3009,7 @@ fn expectPrunedRankingMatchesFullScoring(raw: []const u8, query: []const u8) ![]
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, raw);
+    try buildRawPathsForTest(&index, alloc, raw);
     var search: TestSearchBuffer(max_search_results) = .{};
     const results = try search.run(&index, query);
 
@@ -3094,12 +3017,13 @@ fn expectPrunedRankingMatchesFullScoring(raw: []const u8, query: []const u8) ![]
     var scored: std.ArrayList(Scored) = .empty;
     defer scored.deinit(alloc);
     var lines = std.mem.splitScalar(u8, raw, '\n');
+    var scratch: AlignScratch = undefined;
     while (lines.next()) |path| {
         if (path.len == 0) continue;
         var lower: [max_path_len]u8 = undefined;
         for (path, lower[0..path.len]) |byte, *folded| folded.* = asciiToLower(byte);
         const basename_start: u32 = if (std.mem.findScalarLast(u8, path, '/')) |slash| @intCast(slash + 1) else 0;
-        if (scoreAsciiMatch(path, lower[0..path.len], basename_start, query)) |score| try scored.append(alloc, .{ .path = path, .score = score });
+        if (scoreAsciiMatchWith(&scratch, path, lower[0..path.len], basename_start, query, .{})) |score| try scored.append(alloc, .{ .path = path, .score = score });
     }
     std.mem.sort(Scored, scored.items, {}, struct {
         fn less(_: void, left: Scored, right: Scored) bool {
@@ -3187,7 +3111,7 @@ test "file and directory candidates have no ranking priority" {
         try index.buildFromCandidates(alloc, candidates);
         var results: [2]SearchResult = undefined;
         var spans: [8]MatchSpan = undefined;
-        try std.testing.expectEqual(@as(usize, 2), try index.searchTyped("ta", &results, &spans));
+        try std.testing.expectEqual(@as(usize, 2), try index.searchAtRevision(index.readableRevision(), "ta", &.{}, &results, &spans));
         try std.testing.expectEqualStrings("src/beta.txt", results[0].path);
         try std.testing.expectEqualStrings("src/zeta.txt", results[1].path);
     }
@@ -3205,7 +3129,7 @@ test "typed empty search preserves mixed inventory order without spans" {
     try index.buildFromCandidates(alloc, &candidates);
 
     var results: [2]SearchResult = undefined;
-    try std.testing.expectEqual(@as(usize, 2), try index.searchTyped("", &results, &.{}));
+    try std.testing.expectEqual(@as(usize, 2), try index.searchAtRevision(index.readableRevision(), "", &.{}, &results, &.{}));
     try std.testing.expectEqualStrings("src", results[0].path);
     try std.testing.expectEqual(CandidateKind.directory, results[0].kind);
     try std.testing.expectEqual(@as(usize, 0), results[0].matched_spans.len);
@@ -3217,11 +3141,11 @@ test "punctuation remains matchable under case-insensitive subsequence search" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "src/API-route.ts\nsrc/api_handler.ts\n");
+    try buildRawPathsForTest(&index, alloc, "src/API-route.ts\nsrc/api_handler.ts\n");
 
     var results: [4]SearchResult = undefined;
     var spans: [16]MatchSpan = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try index.searchTyped("api-rt", &results, &spans));
+    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(index.readableRevision(), "api-rt", &.{}, &results, &spans));
     try std.testing.expectEqualStrings("src/API-route.ts", results[0].path);
     try expectValidSearchSpans(results[0]);
 }
@@ -3232,7 +3156,7 @@ test "search is case-insensitive" {
     defer index.deinit(alloc);
 
     const raw = "README.md\nsrc/Main.zig\n";
-    try index.buildFromRaw(alloc, raw);
+    try buildRawPathsForTest(&index, alloc, raw);
 
     var readme_search: TestSearchBuffer(4) = .{};
     const readme_results = try readme_search.run(&index, "README");
@@ -3255,7 +3179,7 @@ test "search uses Unicode 17 simple folding and preserves raw spelling" {
     var index = FileIndex{};
     defer index.deinit(alloc);
 
-    try index.buildFromRaw(alloc, "docs/Ärger-file.txt\x00docs/Σigma.txt\x00docs/ςigma-final.txt\x00docs/Kelvin.txt\x00docs/kettle.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "docs/Ärger-file.txt\x00docs/Σigma.txt\x00docs/ςigma-final.txt\x00docs/Kelvin.txt\x00docs/kettle.txt\x00");
 
     var search: TestSearchBuffer(8) = .{};
     const arger_results = try search.run(&index, "ärger");
@@ -3291,7 +3215,7 @@ test "search folds the long s in a non-ASCII path to s" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "lib/\u{17F}tate.md\x00lib/caf\u{E9}/\u{17F}ort.txt\x00lib/plain.md\x00");
+    try buildRawPathsForTest(&index, alloc, "lib/\u{17F}tate.md\x00lib/caf\u{E9}/\u{17F}ort.txt\x00lib/plain.md\x00");
 
     // The long s is each path's only s, so only its fold can match `s`.
     var search: TestSearchBuffer(4) = .{};
@@ -3338,7 +3262,7 @@ test "a non-ASCII path the prefilter rejects never matches" {
     }
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, raw.items);
+    try buildRawPathsForTest(&index, alloc, raw.items);
     const generation = index.searchableGeneration().?;
 
     var align_scratch: AlignScratch = undefined;
@@ -3370,7 +3294,7 @@ test "Unicode search keeps normalization and full folding out of scope" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "Ärger.txt\x00Fuß.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "Ärger.txt\x00Fuß.txt\x00");
 
     var search: TestSearchBuffer(4) = .{};
     try std.testing.expectEqual(@as(usize, 0), (try search.run(&index, "A\u{0308}rger")).len);
@@ -3381,7 +3305,7 @@ test "Unicode search rejects invalid and truncated UTF-8 queries" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "Ärger.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "Ärger.txt\x00");
 
     var search: TestSearchBuffer(4) = .{};
     try std.testing.expectEqual(@as(usize, 0), (try search.run(&index, "\xff")).len);
@@ -3392,15 +3316,15 @@ test "typed Unicode subsequences preserve simple-fold spelling and scalar spans"
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "docs/Ärger-Kelvin.txt\x00docs/kettle.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "docs/Ärger-Kelvin.txt\x00docs/kettle.txt\x00");
 
     var results: [4]SearchResult = undefined;
     var spans: [32]MatchSpan = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try index.searchTyped("ärgk", &results, &spans));
+    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(index.readableRevision(), "ärgk", &.{}, &results, &spans));
     try std.testing.expectEqualStrings("docs/Ärger-Kelvin.txt", results[0].path);
     try expectValidSearchSpans(results[0]);
 
-    const kelvin_count = try index.searchTyped("kelvin", &results, &spans);
+    const kelvin_count = try index.searchAtRevision(index.readableRevision(), "kelvin", &.{}, &results, &spans);
     try std.testing.expect(kelvin_count >= 1);
     try std.testing.expectEqualStrings("docs/Ärger-Kelvin.txt", results[0].path);
     try std.testing.expect(std.mem.find(u8, results[0].path, "Kelvin") != null);
@@ -3410,18 +3334,18 @@ test "typed spans keep combining display sequences intact" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "docs/Cafe\u{0301}-note.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "docs/Cafe\u{0301}-note.txt\x00");
 
     var results: [2]SearchResult = undefined;
     var spans: [16]MatchSpan = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try index.searchTyped("e\u{0301}n", &results, &spans));
+    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(index.readableRevision(), "e\u{0301}n", &.{}, &results, &spans));
     try std.testing.expectEqualStrings("docs/Cafe\u{0301}-note.txt", results[0].path);
     try expectValidSearchSpans(results[0]);
     try std.testing.expect(results[0].matched_spans.len >= 1);
     const first = results[0].matched_spans[0];
     try std.testing.expectEqualStrings("e\u{0301}", results[0].path[first.byte_start..first.byte_end]);
 
-    try std.testing.expectEqual(@as(usize, 1), try index.searchTyped("\u{0301}", &results, &spans));
+    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(index.readableRevision(), "\u{0301}", &.{}, &results, &spans));
     try std.testing.expectEqual(@as(usize, 1), results[0].matched_spans.len);
     const combining = results[0].matched_spans[0];
     try std.testing.expectEqualStrings("e\u{0301}", results[0].path[combining.byte_start..combining.byte_end]);
@@ -3431,11 +3355,11 @@ test "typed search handles repeated query scalars" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "src/axaya.zig\x00src/alpha.zig\x00");
+    try buildRawPathsForTest(&index, alloc, "src/axaya.zig\x00src/alpha.zig\x00");
 
     var results: [4]SearchResult = undefined;
     var spans: [16]MatchSpan = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try index.searchTyped("aaa", &results, &spans));
+    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(index.readableRevision(), "aaa", &.{}, &results, &spans));
     try std.testing.expectEqualStrings("src/axaya.zig", results[0].path);
     try expectValidSearchSpans(results[0]);
 }
@@ -3444,20 +3368,20 @@ test "typed invalid UTF-8 and no-match queries return no results" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "docs/Ärger.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "docs/Ärger.txt\x00");
 
     var results: [4]SearchResult = undefined;
     var spans: [16]MatchSpan = undefined;
-    try std.testing.expectEqual(@as(usize, 0), try index.searchTyped("\xff", &results, &spans));
-    try std.testing.expectEqual(@as(usize, 0), try index.searchTyped("\xc3", &results, &spans));
-    try std.testing.expectEqual(@as(usize, 0), try index.searchTyped("not-present", &results, &spans));
+    try std.testing.expectEqual(@as(usize, 0), try index.searchAtRevision(index.readableRevision(), "\xff", &.{}, &results, &spans));
+    try std.testing.expectEqual(@as(usize, 0), try index.searchAtRevision(index.readableRevision(), "\xc3", &.{}, &results, &spans));
+    try std.testing.expectEqual(@as(usize, 0), try index.searchAtRevision(index.readableRevision(), "not-present", &.{}, &results, &spans));
 }
 
 test "interleaved typed searches keep generation and prior caller metadata stable" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "src/main.zig\x00docs/Ärger.txt\x00src/core/file_index.zig\x00");
+    try buildRawPathsForTest(&index, alloc, "src/main.zig\x00docs/Ärger.txt\x00src/core/file_index.zig\x00");
 
     const generation = index.active_generation.?;
     const paths_before = try alloc.dupe(u8, generation.paths_buf);
@@ -3467,14 +3391,14 @@ test "interleaved typed searches keep generation and prior caller metadata stabl
 
     var first_results: [4]SearchResult = undefined;
     var first_spans: [16]MatchSpan = undefined;
-    const first_count = try index.searchTyped("mn", &first_results, &first_spans);
+    const first_count = try index.searchAtRevision(index.readableRevision(), "mn", &.{}, &first_results, &first_spans);
     try std.testing.expect(first_count >= 1);
     const first_path = first_results[0].path;
     const first_span_count = first_results[0].matched_spans.len;
 
     var repeated_results: [4]SearchResult = undefined;
     var repeated_spans: [16]MatchSpan = undefined;
-    const repeated_count = try index.searchTyped("mn", &repeated_results, &repeated_spans);
+    const repeated_count = try index.searchAtRevision(index.readableRevision(), "mn", &.{}, &repeated_results, &repeated_spans);
     try std.testing.expectEqual(first_count, repeated_count);
     for (first_results[0..first_count], repeated_results[0..repeated_count]) |first_result, repeated_result| {
         try std.testing.expectEqualStrings(first_result.path, repeated_result.path);
@@ -3483,7 +3407,7 @@ test "interleaved typed searches keep generation and prior caller metadata stabl
 
     var second_results: [4]SearchResult = undefined;
     var second_spans: [16]MatchSpan = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try index.searchTyped("är", &second_results, &second_spans));
+    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(index.readableRevision(), "är", &.{}, &second_results, &second_spans));
     try std.testing.expectEqualStrings("docs/Ärger.txt", second_results[0].path);
 
     try std.testing.expectEqualStrings(first_path, first_results[0].path);
@@ -3497,7 +3421,8 @@ test "typed search sustains one thousand alternating ASCII and Unicode queries w
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(
+    try buildRawPathsForTest(
+        &index,
         alloc,
         "src/main.zig\x00docs/Cafe\u{0301}-note.txt\x00docs/Ärger-Kelvin.txt\x00src/core/workspace/file_index.zig\x00",
     );
@@ -3518,7 +3443,7 @@ test "typed search sustains one thousand alternating ASCII and Unicode queries w
         var results: [8]SearchResult = undefined;
         var spans: [64]MatchSpan = undefined;
         const query = queries[iteration % queries.len];
-        const count = try index.searchTyped(query, &results, &spans);
+        const count = try index.searchAtRevision(index.readableRevision(), query, &.{}, &results, &spans);
         checksum +%= count;
         for (results[0..count]) |result| {
             try expectValidSearchSpans(result);
@@ -3537,18 +3462,18 @@ test "typed search reports insufficient caller span storage" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "src/axbyc.zig\x00");
+    try buildRawPathsForTest(&index, alloc, "src/axbyc.zig\x00");
 
     var results: [1]SearchResult = undefined;
     var spans: [2]MatchSpan = undefined;
-    try std.testing.expectError(error.NoSpaceLeft, index.searchTyped("abc", &results, &spans));
+    try std.testing.expectError(error.NoSpaceLeft, index.searchAtRevision(index.readableRevision(), "abc", &.{}, &results, &spans));
 }
 
 test "Unicode search compares mixed basename and full-path scores" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "docs/Ärger.txt\x00Ärger/docs.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "docs/Ärger.txt\x00Ärger/docs.txt\x00");
 
     var search: TestSearchBuffer(4) = .{};
     const results = try search.run(&index, "ärger");
@@ -3566,7 +3491,7 @@ test "an empty query lists root agent files before the rest" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, ".gitignore\n2026-07-21-notes.md\nAGENTS.md\nCLAUDE.md\nREADME.md\ndocs/AGENTS.md\n");
+    try buildRawPathsForTest(&index, alloc, ".gitignore\n2026-07-21-notes.md\nAGENTS.md\nCLAUDE.md\nREADME.md\ndocs/AGENTS.md\n");
 
     var search: TestSearchBuffer(8) = .{};
     try expectSearchPaths(
@@ -3599,7 +3524,7 @@ test "an empty query counts only the first recent paths" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    try buildRawPathsForTest(&index, alloc, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
 
     var search: TestSearchBuffer(10) = .{};
     const recent = [_][]const u8{ "9", "8", "7", "6", "5", "4", "3", "2", "1" };
@@ -3613,7 +3538,7 @@ test "recent paths are found in the sorted prefix and after it" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "a\nb\nc\n/abs/x\nd\nb2\n");
+    try buildRawPathsForTest(&index, alloc, "a\nb\nc\n/abs/x\nd\nb2\n");
     const generation = index.active_generation.?;
     try std.testing.expectEqual(@as(u32, 2), generation.closed_runs.load(.acquire));
     try std.testing.expectEqual(@as(u32, 3), generation.sorted_run_ends[0].load(.acquire));
@@ -3635,7 +3560,7 @@ test "a generation records a sorted run for every root a workspace can have" {
     while (root > 0) : (root -= 1) try raw.print(alloc, "/root{d:0>2}/a\n/root{d:0>2}/b\n", .{ root, root });
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, raw.items);
+    try buildRawPathsForTest(&index, alloc, raw.items);
     const generation = index.active_generation.?;
     try std.testing.expectEqual(@as(u32, max_sorted_runs - 1), generation.closed_runs.load(.acquire));
     try std.testing.expectEqual(std.math.maxInt(u32), generation.unsorted_from.load(.acquire));
@@ -3652,7 +3577,7 @@ test "recent paths are found past the runs a generation records" {
     while (number > 0) : (number -= 1) try raw.print(alloc, "f{d:0>2}\n", .{number});
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, raw.items);
+    try buildRawPathsForTest(&index, alloc, raw.items);
     const generation = index.active_generation.?;
     try std.testing.expectEqual(@as(u32, max_sorted_runs - 1), generation.closed_runs.load(.acquire));
     try std.testing.expectEqual(@as(u32, max_sorted_runs), generation.unsorted_from.load(.acquire));
@@ -3665,7 +3590,7 @@ test "a recent path the index no longer holds gives its place to the next one" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
+    try buildRawPathsForTest(&index, alloc, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
 
     var search: TestSearchBuffer(10) = .{};
     const recent = [_][]const u8{ "gone1", "j", "i", "gone2", "h", "g", "f", "e", "d", "c", "b" };
@@ -3679,7 +3604,7 @@ test "a typed query keeps an exact name match above a recent path" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "main.zig\nsrc/main_window.zig\n");
+    try buildRawPathsForTest(&index, alloc, "main.zig\nsrc/main_window.zig\n");
 
     var search: TestSearchBuffer(8) = .{};
     try expectSearchPaths(&.{ "main.zig", "src/main_window.zig" }, try search.runRecent(&index, "main", &.{"src/main_window.zig"}));
@@ -3689,7 +3614,7 @@ test "a typed query ranks a recent name match above a better name match" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "src/mainly.zig\nlib/my_aim_index.zig\n");
+    try buildRawPathsForTest(&index, alloc, "src/mainly.zig\nlib/my_aim_index.zig\n");
 
     var search: TestSearchBuffer(8) = .{};
     try expectSearchPaths(&.{ "src/mainly.zig", "lib/my_aim_index.zig" }, try search.run(&index, "mai"));
@@ -3703,7 +3628,7 @@ test "a typed query does not move up a recent path that matches only in its fold
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "src/maintenance/x.zig\nmain_helpers.zig\n");
+    try buildRawPathsForTest(&index, alloc, "src/maintenance/x.zig\nmain_helpers.zig\n");
 
     var search: TestSearchBuffer(8) = .{};
     try expectSearchPaths(&.{ "main_helpers.zig", "src/maintenance/x.zig" }, try search.runRecent(&index, "main", &.{"src/maintenance/x.zig"}));
@@ -3717,7 +3642,7 @@ test "a typed query lets a recent name match in when it ranked below the kept re
     try raw.appendSlice(alloc, "zz/m_a_i_n.zig\n");
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, raw.items);
+    try buildRawPathsForTest(&index, alloc, raw.items);
 
     var search: TestSearchBuffer(8) = .{};
     const without = try search.run(&index, "main");
@@ -3734,7 +3659,7 @@ test "search with empty query returns files in index order" {
     defer index.deinit(alloc);
 
     const raw = "a.zig\nb.zig\nc.zig\n";
-    try index.buildFromRaw(alloc, raw);
+    try buildRawPathsForTest(&index, alloc, raw);
 
     var search: TestSearchBuffer(2) = .{};
     const results = try search.run(&index, "");
@@ -3749,7 +3674,7 @@ test "bitmap prefilter does not reject when query has no a-z letters" {
     defer index.deinit(alloc);
 
     const raw = "docs/123.md\nsrc/main.zig\n";
-    try index.buildFromRaw(alloc, raw);
+    try buildRawPathsForTest(&index, alloc, raw);
 
     var search: TestSearchBuffer(4) = .{};
     const results = try search.run(&index, "123");
@@ -3763,7 +3688,7 @@ test "bitmap prefilter rejects when required letter is absent" {
     defer index.deinit(alloc);
 
     const raw = "docs/readme.md\nsrc/main.zig\n";
-    try index.buildFromRaw(alloc, raw);
+    try buildRawPathsForTest(&index, alloc, raw);
 
     var search: TestSearchBuffer(4) = .{};
     try std.testing.expectEqual(@as(usize, 0), (try search.run(&index, "xyz")).len);
@@ -3792,7 +3717,7 @@ test "search returns partial results while ready_count is below total" {
     var index = FileIndex{};
     defer index.deinit(alloc);
 
-    try index.buildFromRaw(alloc, "src/wasm_term_main.zig\nsrc/main.zig\nREADME.md\nsrc/core/shared/io.zig\n");
+    try buildRawPathsForTest(&index, alloc, "src/wasm_term_main.zig\nsrc/main.zig\nREADME.md\nsrc/core/shared/io.zig\n");
     try std.testing.expectEqual(@as(usize, 4), index.count());
 
     const generation = index.active_generation.?;
@@ -3832,7 +3757,7 @@ test "search caps ranked results at 64 even with larger output" {
 
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, raw);
+    try buildRawPathsForTest(&index, alloc, raw);
 
     var search: TestSearchBuffer(80) = .{};
     const results = try search.run(&index, "match");
@@ -3863,7 +3788,7 @@ test "search rejects queries longer than max_path_len" {
 
     const path = text_utils.repeat("a", max_path_len);
     const query = text_utils.repeat("a", max_path_len) ++ "b";
-    try index.buildFromRaw(alloc, path);
+    try buildRawPathsForTest(&index, alloc, path);
 
     var search: TestSearchBuffer(1) = .{};
     try std.testing.expectEqual(@as(usize, 0), (try search.run(&index, query)).len);
@@ -3962,21 +3887,21 @@ test "persisted file index paints a stale preview and the real scan replaces it"
     try std.testing.expectEqual(.ready, second.currentState());
 }
 
-test "buildFromRaw omits unsafe controls and preserves neighboring safe paths" {
+test "buildFromCandidates omits unsafe controls and preserves neighboring safe paths" {
     const alloc = std.testing.allocator;
 
-    var newline_index = FileIndex{};
-    defer newline_index.deinit(alloc);
-    try newline_index.buildFromRaw(alloc, "safe-before\nnewline-path\r\nsafe-after\n");
-    try std.testing.expectEqual(@as(usize, 3), newline_index.count());
-    try std.testing.expectEqualStrings("newline-path", newline_index.pathAt(1));
-
-    var nul_index = FileIndex{};
-    defer nul_index.deinit(alloc);
-    try nul_index.buildFromRaw(alloc, "safe.txt\x00escape-\x1b[2J.txt\x00cr-path\r\x00invalid-\xff\x00other.txt\x00");
-    try std.testing.expectEqual(@as(usize, 2), nul_index.count());
-    try std.testing.expectEqualStrings("safe.txt", nul_index.pathAt(0));
-    try std.testing.expectEqualStrings("other.txt", nul_index.pathAt(1));
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromCandidates(alloc, &.{
+        .{ .path = "safe.txt", .kind = .file },
+        .{ .path = "escape-\x1b[2J.txt", .kind = .file },
+        .{ .path = "cr-path\r", .kind = .file },
+        .{ .path = "invalid-\xff", .kind = .file },
+        .{ .path = "other.txt", .kind = .file },
+    });
+    try std.testing.expectEqual(@as(usize, 2), index.count());
+    try std.testing.expectEqualStrings("safe.txt", index.searchableGeneration().?.pathAt(0));
+    try std.testing.expectEqualStrings("other.txt", index.searchableGeneration().?.pathAt(1));
 }
 
 test "scope discovery emits primary-relative and added-absolute paths in root order" {
@@ -4012,12 +3937,12 @@ test "scope discovery emits primary-relative and added-absolute paths in root or
     defer index.deinit(alloc);
     try index.buildFromCandidates(alloc, candidates);
     try std.testing.expectEqual(@as(usize, 3), index.count());
-    try std.testing.expectEqualStrings("main.zig", index.pathAt(0));
-    try std.testing.expectEqual(CandidateKind.file, index.kindAt(0));
-    try std.testing.expectEqualStrings(shared_directory, index.pathAt(1));
-    try std.testing.expectEqual(CandidateKind.directory, index.kindAt(1));
-    try std.testing.expectEqualStrings(shared_file, index.pathAt(2));
-    try std.testing.expectEqual(CandidateKind.file, index.kindAt(2));
+    try std.testing.expectEqualStrings("main.zig", index.searchableGeneration().?.pathAt(0));
+    try std.testing.expectEqual(CandidateKind.file, index.searchableGeneration().?.kindAt(0));
+    try std.testing.expectEqualStrings(shared_directory, index.searchableGeneration().?.pathAt(1));
+    try std.testing.expectEqual(CandidateKind.directory, index.searchableGeneration().?.kindAt(1));
+    try std.testing.expectEqualStrings(shared_file, index.searchableGeneration().?.pathAt(2));
+    try std.testing.expectEqual(CandidateKind.file, index.searchableGeneration().?.kindAt(2));
 }
 
 test "production scope admits tracked untracked hidden and direct directory candidates" {
@@ -4122,10 +4047,10 @@ test "scope discovery deduplicates overlapping roots and tolerates one failed ro
     defer index.deinit(alloc);
     try index.buildFromCandidates(alloc, candidates);
     try std.testing.expectEqual(@as(usize, 2), index.count());
-    try std.testing.expectEqualStrings("nested", index.pathAt(0));
-    try std.testing.expectEqual(CandidateKind.directory, index.kindAt(0));
-    try std.testing.expectEqualStrings("nested/item.txt", index.pathAt(1));
-    try std.testing.expectEqual(CandidateKind.file, index.kindAt(1));
+    try std.testing.expectEqualStrings("nested", index.searchableGeneration().?.pathAt(0));
+    try std.testing.expectEqual(CandidateKind.directory, index.searchableGeneration().?.kindAt(0));
+    try std.testing.expectEqualStrings("nested/item.txt", index.searchableGeneration().?.pathAt(1));
+    try std.testing.expectEqual(CandidateKind.file, index.searchableGeneration().?.kindAt(1));
 }
 
 test "typed current candidate validation rejects missing and changed kinds" {
@@ -4147,7 +4072,7 @@ test "typed current candidate validation rejects missing and changed kinds" {
 
     var index = FileIndex{};
     defer index.deinit(alloc);
-    index.roots = try cloneRoots(alloc, &.{primary});
+    index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly(primary));
 
     try std.testing.expect(index.isCurrentCandidateKind("file.txt", .file));
     try std.testing.expect(!index.isCurrentCandidateKind("file.txt", .directory));
@@ -4171,8 +4096,6 @@ test "typed current candidate validation rejects missing and changed kinds" {
 }
 
 test "typed current candidate validation keeps symlinks as file references" {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
-
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4188,7 +4111,7 @@ test "typed current candidate validation keeps symlinks as file references" {
 
     var index = FileIndex{};
     defer index.deinit(alloc);
-    index.roots = try cloneRoots(alloc, &.{primary});
+    index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly(primary));
 
     try std.testing.expect(index.isCurrentCandidateKind("file-link", .file));
     try std.testing.expect(!index.isCurrentCandidateKind("file-link", .directory));
@@ -4304,13 +4227,13 @@ fn expectReapReturnsDuringCleanup(index: *FileIndex, alloc: Allocator, gate: *Te
 fn installTestLoader(
     index: *FileIndex,
     alloc: Allocator,
-    raw_list: []const u8,
+    candidates: []const Candidate,
     gate: *TestLoaderGate,
 ) !*Generation {
     const generation_id = index.generation + 1;
     const generation = try Generation.create(alloc, generation_id);
     errdefer generation.destroy(alloc);
-    try generation.fillProgressive(alloc, .{ .file_raw = raw_list }, null);
+    try generation.fillProgressive(alloc, .{ .typed = .{ .candidates = candidates, .indices = null } }, null);
 
     index.loading_generation = generation;
     index.generation = generation_id;
@@ -4347,13 +4270,22 @@ test "current candidate uses pending scope while refresh is coalesced" {
 
     var index = FileIndex{};
     defer index.deinit(alloc);
-    index.roots = try cloneRoots(alloc, &.{ primary, shared });
+    index.roots = try activeRootsAlloc(alloc, .{
+        .primary_directory = primary,
+        .additional_directories = &.{.{
+            .path = shared,
+            .saved = true,
+            .command_line = false,
+            .available = true,
+            .active = true,
+        }},
+    });
     var gate: TestLoaderGate = .{ .outcome = .canceled };
-    _ = try installTestLoader(&index, alloc, "item.txt\x00", &gate);
+    _ = try installTestLoader(&index, alloc, &.{.{ .path = "item.txt", .kind = .file }}, &gate);
     try std.testing.expect(index.isCurrentCandidateKind(shared_file, .file));
     try std.testing.expect(index.isCurrentCandidateKind(shared_file, .file));
 
-    index.refreshScope(alloc, workspace_access.AccessScope.primaryOnly(primary));
+    index.refreshScopeEpoch(alloc, workspace_access.AccessScope.primaryOnly(primary), 0);
 
     try std.testing.expect(!index.isCurrentCandidateKind(shared_file, .file));
     index.requestStop();
@@ -4362,30 +4294,16 @@ test "current candidate uses pending scope while refresh is coalesced" {
     try std.testing.expect(!index.joinThreadIfDone(alloc));
 }
 
-test "refresh during a coalesced scope change keeps the latest roots" {
-    const alloc = std.testing.allocator;
+fn checkBuildFromSourceAllocationFailures(alloc: Allocator) !void {
     var index = FileIndex{};
     defer index.deinit(alloc);
-    index.roots = try cloneRoots(alloc, &.{"/primary"});
-    index.pending_scope = .{ .roots = try cloneRoots(alloc, &.{ "/primary", "/shared" }), .epoch = 0 };
-    var gate: TestLoaderGate = .{ .outcome = .canceled };
-    _ = try installTestLoader(&index, alloc, "item.txt\x00", &gate);
-
-    index.refresh(alloc);
-
-    const pending = (index.pending_scope orelse return error.TestExpectedEqual).roots;
-    try std.testing.expectEqual(@as(usize, 2), pending.len);
-    try std.testing.expectEqualStrings("/shared", pending[1]);
-    index.requestStop();
-    gate.release.store(true, .release);
-    try waitForGenerationState(index.loading_generation.?, .canceled);
-    try std.testing.expect(!index.joinThreadIfDone(alloc));
-}
-
-fn checkBuildFromRawAllocationFailures(alloc: Allocator) !void {
-    var index = FileIndex{};
-    defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "one.txt\x00two.txt\x00");
+    try index.buildFromSource(alloc, .{ .typed = .{
+        .candidates = &.{
+            .{ .path = "one.txt", .kind = .file },
+            .{ .path = "two.txt", .kind = .file },
+        },
+        .indices = null,
+    } });
 }
 
 fn checkBuildFromCandidatesAllocationFailures(alloc: Allocator) !void {
@@ -4402,7 +4320,7 @@ fn checkBuildFromCandidatesAllocationFailures(alloc: Allocator) !void {
 test "file-only builder frees partial buffers across allocation failures" {
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
-        checkBuildFromRawAllocationFailures,
+        checkBuildFromSourceAllocationFailures,
         .{},
     );
 }
@@ -4419,17 +4337,26 @@ test "kind buffer allocation failure retains the existing index" {
     const alloc = testing_allocator.no_resize;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "existing.txt\x00");
+    try index.buildFromSource(alloc, .{ .typed = .{
+        .candidates = &.{.{ .path = "existing.txt", .kind = .file }},
+        .indices = null,
+    } });
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 6 });
     try std.testing.expectError(
         error.OutOfMemory,
-        index.buildFromRaw(failing.allocator(), "replacement.txt\x00other.txt\x00"),
+        index.buildFromSource(failing.allocator(), .{ .typed = .{
+            .candidates = &.{
+                .{ .path = "replacement.txt", .kind = .file },
+                .{ .path = "other.txt", .kind = .file },
+            },
+            .indices = null,
+        } }),
     );
     try std.testing.expect(failing.has_induced_failure);
     try std.testing.expectEqual(@as(usize, 1), index.count());
-    try std.testing.expectEqualStrings("existing.txt", index.pathAt(0));
-    try std.testing.expectEqual(CandidateKind.file, index.kindAt(0));
+    try std.testing.expectEqualStrings("existing.txt", index.searchableGeneration().?.pathAt(0));
+    try std.testing.expectEqual(CandidateKind.file, index.searchableGeneration().?.kindAt(0));
 }
 
 test "refresh traces snapshot allocation failures and retains roots" {
@@ -4447,15 +4374,20 @@ test "refresh traces snapshot allocation failures and retains roots" {
 
     var index = FileIndex{};
     defer index.deinit(alloc);
-    index.roots = try cloneRoots(alloc, &.{ "/primary", "/shared" });
+    index.roots = try activeRootsAlloc(alloc, .{
+        .primary_directory = "/primary",
+        .additional_directories = &.{.{
+            .path = @constCast("/shared"),
+            .saved = true,
+            .command_line = false,
+            .available = true,
+            .active = true,
+        }},
+    });
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    index.refreshScope(failing.allocator(), workspace_access.AccessScope.primaryOnly("/primary"));
+    index.refreshScopeEpoch(failing.allocator(), workspace_access.AccessScope.primaryOnly("/primary"), 0);
     try std.testing.expect(failing.has_induced_failure);
-
-    var refresh_failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    index.refresh(refresh_failing.allocator());
-    try std.testing.expect(refresh_failing.has_induced_failure);
 
     try std.testing.expectEqual(@as(usize, 2), index.roots.len);
     try std.testing.expectEqualStrings("/shared", index.roots[1]);
@@ -4467,7 +4399,6 @@ test "refresh traces snapshot allocation failures and retains roots" {
     const trace = try reader.interface.allocRemaining(alloc, std.Io.Limit.limited(4096));
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "file index scope snapshot failed") != null);
-    try std.testing.expect(std.mem.find(u8, trace, "file index refresh snapshot failed") != null);
 }
 
 test "ensureScope with empty workspace root stays idle" {
@@ -4475,7 +4406,7 @@ test "ensureScope with empty workspace root stays idle" {
     var index = FileIndex{};
     defer index.deinit(alloc);
 
-    index.ensureScope(alloc, workspace_access.AccessScope.primaryOnly(""));
+    index.ensureScopeEpoch(alloc, workspace_access.AccessScope.primaryOnly(""), 0);
 
     try std.testing.expectEqual(State.idle, index.currentState());
     try std.testing.expect(index.thread == null);
@@ -4488,12 +4419,12 @@ test "terminal publication follows worker cleanup before ready and failed reap" 
     {
         var index = FileIndex{};
         defer index.deinit(alloc);
-        try index.buildFromRaw(alloc, "stable.txt\x00");
+        try buildRawPathsForTest(&index, alloc, "stable.txt\x00");
         const previous = index.active_generation.?;
 
         var gate: TestLoaderGate = .{ .outcome = .ready };
         gate.cleanup_release.store(false, .release);
-        const replacement = try installTestLoader(&index, alloc, "replacement.txt\x00", &gate);
+        const replacement = try installTestLoader(&index, alloc, &.{.{ .path = "replacement.txt", .kind = .file }}, &gate);
         gate.release.store(true, .release);
         try waitForTestFlag(&gate.cleanup_started);
 
@@ -4517,12 +4448,12 @@ test "terminal publication follows worker cleanup before ready and failed reap" 
     {
         var index = FileIndex{};
         defer index.deinit(alloc);
-        try index.buildFromRaw(alloc, "stable.txt\x00");
+        try buildRawPathsForTest(&index, alloc, "stable.txt\x00");
         const active = index.active_generation.?;
 
         var gate: TestLoaderGate = .{ .outcome = .failed };
         gate.cleanup_release.store(false, .release);
-        const replacement = try installTestLoader(&index, alloc, "discarded.txt\x00", &gate);
+        const replacement = try installTestLoader(&index, alloc, &.{.{ .path = "discarded.txt", .kind = .file }}, &gate);
         gate.release.store(true, .release);
         try waitForTestFlag(&gate.cleanup_started);
 
@@ -4548,11 +4479,11 @@ test "active generation remains exclusive while replacement loads and is adopted
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "old-one.txt\x00old-two.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "old-one.txt\x00old-two.txt\x00");
     const old_generation = index.active_generation.?;
 
     var gate: TestLoaderGate = .{ .outcome = .ready };
-    const replacement = try installTestLoader(&index, alloc, "new-one.txt\x00new-two.txt\x00", &gate);
+    const replacement = try installTestLoader(&index, alloc, &.{ .{ .path = "new-one.txt", .kind = .file }, .{ .path = "new-two.txt", .kind = .file } }, &gate);
     replacement.ready_count.store(1, .release);
 
     var search: TestSearchBuffer(4) = .{};
@@ -4586,11 +4517,11 @@ test "failed replacement retains active results count and render facts" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "stable.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "stable.txt\x00");
     const active = index.active_generation.?;
 
     var gate: TestLoaderGate = .{ .outcome = .failed };
-    const replacement = try installTestLoader(&index, alloc, "replacement.txt\x00", &gate);
+    const replacement = try installTestLoader(&index, alloc, &.{.{ .path = "replacement.txt", .kind = .file }}, &gate);
     try std.testing.expectEqual(State.ready, index.currentState());
     try std.testing.expectEqual(@as(usize, 1), index.count());
 
@@ -4610,8 +4541,8 @@ test "replacement generation allocation failure retains active results" {
     const alloc = testing_allocator.no_resize;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "stable.txt\x00");
-    index.roots = try cloneRoots(alloc, &.{"/primary"});
+    try buildRawPathsForTest(&index, alloc, "stable.txt\x00");
+    index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/primary"));
     const active = index.active_generation.?;
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
@@ -4636,7 +4567,7 @@ test "initial allocation failure reports failure and a later load retries" {
 
     var index = FileIndex{};
     defer index.deinit(alloc);
-    index.roots = try cloneRoots(alloc, &.{root});
+    index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly(root));
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expect(!index.startLoad(failing.allocator()));
@@ -4650,18 +4581,18 @@ test "initial allocation failure reports failure and a later load retries" {
     try std.testing.expect(index.joinThreadIfDone(alloc));
     try std.testing.expectEqual(State.ready, index.currentState());
     try std.testing.expectEqual(@as(usize, 1), index.count());
-    try std.testing.expectEqualStrings("retry.txt", index.pathAt(0));
+    try std.testing.expectEqualStrings("retry.txt", index.searchableGeneration().?.pathAt(0));
 }
 
 test "latest and identical refresh roots coalesce without a second loader" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
     defer index.deinit(alloc);
-    index.roots = try cloneRoots(alloc, &.{"/primary"});
+    index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/primary"));
 
     var gate: TestLoaderGate = .{ .outcome = .canceled };
-    _ = try installTestLoader(&index, alloc, "item.txt\x00", &gate);
-    index.refreshScope(alloc, .{
+    _ = try installTestLoader(&index, alloc, &.{.{ .path = "item.txt", .kind = .file }}, &gate);
+    index.refreshScopeEpoch(alloc, .{
         .primary_directory = "/primary",
         .additional_directories = &.{.{
             .path = @constCast("/shared"),
@@ -4670,9 +4601,9 @@ test "latest and identical refresh roots coalesce without a second loader" {
             .available = true,
             .active = true,
         }},
-    });
+    }, 0);
     const first_pending = index.pending_scope.?.roots;
-    index.refreshScope(alloc, .{
+    index.refreshScopeEpoch(alloc, .{
         .primary_directory = "/primary",
         .additional_directories = &.{.{
             .path = @constCast("/shared"),
@@ -4681,10 +4612,10 @@ test "latest and identical refresh roots coalesce without a second loader" {
             .available = true,
             .active = true,
         }},
-    });
+    }, 0);
     try std.testing.expect(index.pending_scope.?.roots.ptr == first_pending.ptr);
 
-    index.refreshScope(alloc, .{
+    index.refreshScopeEpoch(alloc, .{
         .primary_directory = "/primary",
         .additional_directories = &.{.{
             .path = @constCast("/latest"),
@@ -4693,7 +4624,7 @@ test "latest and identical refresh roots coalesce without a second loader" {
             .available = true,
             .active = true,
         }},
-    });
+    }, 0);
     try std.testing.expectEqualStrings("/latest", index.pending_scope.?.roots[1]);
     try std.testing.expectEqual(@as(usize, 1), index.generation);
 
@@ -4717,13 +4648,13 @@ test "failed generation starts one queued refresh after reap" {
 
     var index = FileIndex{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "stable.txt\x00");
-    index.roots = try cloneRoots(alloc, &.{root});
+    try buildRawPathsForTest(&index, alloc, "stable.txt\x00");
+    index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly(root));
 
     var gate: TestLoaderGate = .{ .outcome = .failed };
-    const failed = try installTestLoader(&index, alloc, "discarded.txt\x00", &gate);
+    const failed = try installTestLoader(&index, alloc, &.{.{ .path = "discarded.txt", .kind = .file }}, &gate);
     const previous_active = index.active_generation.?;
-    index.refresh(alloc);
+    index.refreshScopeEpoch(alloc, workspace_access.AccessScope.primaryOnly(root), 0);
     gate.release.store(true, .release);
     try waitForGenerationState(failed, .failed);
     try std.testing.expect(!index.joinThreadIfDone(alloc));
@@ -4736,7 +4667,7 @@ test "failed generation starts one queued refresh after reap" {
     try std.testing.expect(index.joinThreadIfDone(alloc));
     try std.testing.expect(index.active_generation.? != previous_active);
     try std.testing.expectEqual(@as(usize, 1), index.count());
-    try std.testing.expectEqualStrings("queued.txt", index.pathAt(0));
+    try std.testing.expectEqualStrings("queued.txt", index.searchableGeneration().?.pathAt(0));
 }
 
 test "stop before and after completion suppresses queued work" {
@@ -4745,10 +4676,10 @@ test "stop before and after completion suppresses queued work" {
     {
         var index = FileIndex{};
         defer index.deinit(alloc);
-        index.roots = try cloneRoots(alloc, &.{"/primary"});
+        index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/primary"));
         var gate: TestLoaderGate = .{ .outcome = .canceled };
-        const loading = try installTestLoader(&index, alloc, "partial.txt\x00", &gate);
-        index.refresh(alloc);
+        const loading = try installTestLoader(&index, alloc, &.{.{ .path = "partial.txt", .kind = .file }}, &gate);
+        index.refreshScopeEpoch(alloc, workspace_access.AccessScope.primaryOnly("/primary"), 0);
         index.requestStop();
         gate.release.store(true, .release);
         try waitForGenerationState(loading, .canceled);
@@ -4761,24 +4692,36 @@ test "stop before and after completion suppresses queued work" {
     {
         var index = FileIndex{};
         defer index.deinit(alloc);
-        index.roots = try cloneRoots(alloc, &.{"/primary"});
+        index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/primary"));
         var gate: TestLoaderGate = .{ .outcome = .ready };
-        const loading = try installTestLoader(&index, alloc, "finished.txt\x00", &gate);
-        index.refresh(alloc);
+        const loading = try installTestLoader(&index, alloc, &.{.{ .path = "finished.txt", .kind = .file }}, &gate);
+        index.refreshScopeEpoch(alloc, workspace_access.AccessScope.primaryOnly("/primary"), 0);
         gate.release.store(true, .release);
         try waitForGenerationState(loading, .ready);
         index.requestStop();
         try std.testing.expect(index.joinThreadIfDone(alloc));
         try std.testing.expectEqual(@as(usize, 1), index.generation);
-        try std.testing.expectEqualStrings("finished.txt", index.pathAt(0));
+        try std.testing.expectEqualStrings("finished.txt", index.searchableGeneration().?.pathAt(0));
     }
 }
 
 test "deinit cancels and joins one loader while suppressing queued refresh" {
     const alloc = std.testing.allocator;
     var index = FileIndex{};
-    index.roots = try cloneRoots(alloc, &.{"/primary"});
-    index.pending_scope = .{ .roots = try cloneRoots(alloc, &.{ "/primary", "/queued" }), .epoch = 0 };
+    index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/primary"));
+    index.pending_scope = .{
+        .roots = try activeRootsAlloc(alloc, .{
+            .primary_directory = "/primary",
+            .additional_directories = &.{.{
+                .path = @constCast("/queued"),
+                .saved = true,
+                .command_line = false,
+                .available = true,
+                .active = true,
+            }},
+        }),
+        .epoch = 0,
+    };
     const loading = try Generation.create(alloc, 1);
     index.loading_generation = loading;
     index.generation = 1;
@@ -4834,14 +4777,24 @@ fn fuzzRawListAndQuery(_: void, smith: *std.testing.Smith) !void {
     var bytes: [file_index_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&bytes));
     const split = len / 2;
+    const raw_list = bytes[0..split];
+    const sep: u8 = if (std.mem.findScalar(u8, raw_list, 0) != null) 0 else '\n';
+    var candidates: [file_index_buffer_bytes / 2 + 1]Candidate = undefined;
+    var candidate_count: usize = 0;
+    var it = std.mem.splitScalar(u8, raw_list, sep);
+    while (it.next()) |raw| {
+        const path = if (sep == '\n') std.mem.trimEnd(u8, raw, "\r") else raw;
+        candidates[candidate_count] = .{ .path = path, .kind = .file };
+        candidate_count += 1;
+    }
 
     var index = FileIndex{};
     defer index.deinit(std.testing.allocator);
-    try index.buildFromRaw(std.testing.allocator, bytes[0..split]);
+    try index.buildFromCandidates(std.testing.allocator, candidates[0..candidate_count]);
 
     var typed_results: [8]SearchResult = undefined;
     var span_storage: [8 * max_path_len]MatchSpan = undefined;
-    const typed_count = try index.searchTyped(bytes[split..len], &typed_results, &span_storage);
+    const typed_count = try index.searchAtRevision(index.readableRevision(), bytes[split..len], &.{}, &typed_results, &span_storage);
     for (typed_results[0..typed_count]) |typed| {
         try std.testing.expect(typed.path.len <= max_path_len);
         try std.testing.expect(text_utils.isTerminalSafe(typed.path));
@@ -4854,7 +4807,7 @@ test "file picker readable revision captures one prefix and survives equal count
     const alloc = std.testing.allocator;
     var index: FileIndex = .{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "a.txt\x00b.txt\x00c.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "a.txt\x00b.txt\x00c.txt\x00");
     const first = index.active_generation.?;
     first.scope_epoch = 7;
     first.ready_count.store(1, .release);
@@ -4866,7 +4819,7 @@ test "file picker readable revision captures one prefix and survives equal count
     try std.testing.expectEqualStrings("a.txt", results[0].path);
     try std.testing.expectEqual(@as(u64, 7), revision.scope_epoch);
     try std.testing.expectEqual(@as(usize, 3), index.readableRevision().count);
-    try index.buildFromRaw(alloc, "d.txt\x00e.txt\x00f.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "d.txt\x00e.txt\x00f.txt\x00");
     try std.testing.expect(index.readableRevision().generation != revision.generation);
     try std.testing.expectError(error.InvalidIndexData, index.searchAtRevision(revision, "txt", &.{}, &results, &spans));
 }
@@ -4875,18 +4828,18 @@ test "file picker pending scope coalesces epochs through A B A and failed refres
     const alloc = testing_allocator.no_resize;
     var index: FileIndex = .{};
     defer index.deinit(alloc);
-    try index.buildFromRaw(alloc, "stable.txt\x00");
+    try buildRawPathsForTest(&index, alloc, "stable.txt\x00");
     index.active_generation.?.scope_epoch = 1;
     index.scope_epoch = 1;
-    index.roots = try cloneRoots(alloc, &.{"/A"});
-    index.replacePendingRoots(alloc, try cloneRoots(alloc, &.{"/A"}), 1);
-    index.replacePendingRoots(alloc, try cloneRoots(alloc, &.{"/B"}), 2);
-    index.replacePendingRoots(alloc, try cloneRoots(alloc, &.{"/A"}), 3);
+    index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/A"));
+    index.replacePendingRoots(alloc, try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/A")), 1);
+    index.replacePendingRoots(alloc, try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/B")), 2);
+    index.replacePendingRoots(alloc, try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/A")), 3);
     try std.testing.expectEqual(@as(u64, 3), index.pending_scope.?.epoch);
-    index.replacePendingRoots(alloc, try cloneRoots(alloc, &.{"/A"}), 4);
+    index.replacePendingRoots(alloc, try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/A")), 4);
     try std.testing.expectEqual(@as(u64, 4), index.pending_scope.?.epoch);
     const pending = index.pending_scope.?.roots.ptr;
-    index.replacePendingRoots(alloc, try cloneRoots(alloc, &.{"/A"}), 4);
+    index.replacePendingRoots(alloc, try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly("/A")), 4);
     try std.testing.expectEqual(pending, index.pending_scope.?.roots.ptr);
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     index.refreshScopeEpoch(failing.allocator(), workspace_access.AccessScope.primaryOnly("/C"), 5);

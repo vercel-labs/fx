@@ -243,7 +243,7 @@ fn recordProviderResultMetric(
     const output_tokens = clampTokenCount(completion.usage.output_tokens);
     const terminal_stop_reason = if (completion.finish_reason) |reason| reason.label() else "";
     const error_message = providerFailureWords(std.heap.c_allocator, result, credential) catch |err| message: {
-        debug_trace.logf("agent", "trace error message dropped err={s} dropped=provider_failure_words", .{@errorName(err)});
+        debug_trace.logf("agent", "trace error message dropped err={t} dropped=provider_failure_words", .{err});
         break :message null;
     };
     defer if (error_message) |message| std.heap.c_allocator.free(message);
@@ -344,7 +344,7 @@ test "a model call's output starts at its first output, once" {
     var capture: Capture = .{};
     var observer: observation.Observer = .{ .sink = .{ .context = &capture, .emit_fn = Capture.emit } };
     const data: agent_stream_provider.RequestData = .{ .model = "fixture", .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
-    var call = observer.beginModel(data, .agent);
+    var call = observer.beginModelForTool(data, .agent, null);
     var upstream: u8 = 0;
     var events: ObservedEvents = .{ .upstream = .{ .context = &upstream, .emit_fn = Upstream.emit }, .observed = &call };
     ObservedEvents.emit(&events, .{ .content_delta = "" });
@@ -785,8 +785,6 @@ pub const VisionToolMode = agent_stream_provider.VisionMode;
 
 const ToolImageProjection = struct {
     messages: []const types.ChatMessage,
-    /// True when at least one stored tool image was withheld from the request.
-    stripped: bool,
 };
 
 /// Projects stored tool images into the request as `disposition` says, which
@@ -801,7 +799,7 @@ pub fn projectToolImageMessages(
     text_limit: usize,
 ) !ToolImageProjection {
     const notice: []const u8 = switch (disposition) {
-        .none, .attached => return .{ .messages = messages, .stripped = false },
+        .none, .attached => return .{ .messages = messages },
         .withheld_fallback => "[Tool images were retained but not sent: this model receives image input through the vision tool, not inline. Call vision with the image file's local path to inspect it.]\n",
         .withheld_dead_end => "[Tool images were retained but not sent: this model does not accept inline images and no vision fallback is available. Ask the user to attach the image directly or switch to a vision-capable model.]\n",
         .withheld_unknown => "[Tool images were retained but not sent: fx could not confirm image input support for this model (the model is not listed in the model catalog, or the catalog is unavailable). This can recover later in the session, so a retry may succeed; otherwise ask the user to attach the image directly.]\n",
@@ -819,11 +817,11 @@ pub fn projectToolImageMessages(
         out[index].tool_result_memory = memory;
         out[index].content = try std.mem.concat(alloc, u8, &.{ notice[0..@min(notice.len, text_limit)], content[0..keep] });
     }
-    return .{ .messages = projected orelse messages, .stripped = projected != null };
+    return .{ .messages = projected orelse messages };
 }
 
-fn freeProjection(alloc: Allocator, projection: ToolImageProjection) void {
-    if (!projection.stripped) return;
+fn freeProjection(alloc: Allocator, source: []const types.ChatMessage, projection: ToolImageProjection) void {
+    if (projection.messages.ptr == source.ptr) return;
     for (projection.messages) |message| alloc.free(message.content.?);
     alloc.free(projection.messages);
 }
@@ -836,15 +834,14 @@ const shot_messages = [_]types.ChatMessage{.{
 
 test "projectToolImageMessages passes images through when they are attached" {
     const projected = try projectToolImageMessages(std.testing.allocator, &shot_messages, .attached, 1024);
-    try std.testing.expect(!projected.stripped);
     try std.testing.expect(projected.messages.ptr == (&shot_messages).ptr);
 }
 
 test "projectToolImageMessages explains the vision fallback for non native models" {
     const alloc = std.testing.allocator;
     const projected = try projectToolImageMessages(alloc, &shot_messages, .withheld_fallback, 1024);
-    defer freeProjection(alloc, projected);
-    try std.testing.expect(projected.stripped);
+    defer freeProjection(alloc, &shot_messages, projected);
+    try std.testing.expect(projected.messages.ptr != (&shot_messages).ptr);
     const memory = projected.messages[0].tool_result_memory.?;
     try std.testing.expectEqual(@as(usize, 0), memory.tool_images.len);
     try std.testing.expect(std.mem.startsWith(u8, projected.messages[0].content.?, "[Tool images were retained but not sent: this model receives image input through the vision tool"));
@@ -854,8 +851,8 @@ test "projectToolImageMessages explains the vision fallback for non native model
 test "projectToolImageMessages tells the truth when the catalog is unavailable" {
     const alloc = std.testing.allocator;
     const projected = try projectToolImageMessages(alloc, &shot_messages, .withheld_unknown, 1024);
-    defer freeProjection(alloc, projected);
-    try std.testing.expect(projected.stripped);
+    defer freeProjection(alloc, &shot_messages, projected);
+    try std.testing.expect(projected.messages.ptr != (&shot_messages).ptr);
     const content = projected.messages[0].content.?;
     try std.testing.expect(std.mem.find(u8, content, "could not confirm image input support") != null);
     try std.testing.expect(std.mem.find(u8, content, "does not support image input") == null);
@@ -864,8 +861,8 @@ test "projectToolImageMessages tells the truth when the catalog is unavailable" 
 test "projectToolImageMessages names the dead end when no fallback exists" {
     const alloc = std.testing.allocator;
     const projected = try projectToolImageMessages(alloc, &shot_messages, .withheld_dead_end, 1024);
-    defer freeProjection(alloc, projected);
-    try std.testing.expect(projected.stripped);
+    defer freeProjection(alloc, &shot_messages, projected);
+    try std.testing.expect(projected.messages.ptr != (&shot_messages).ptr);
     try std.testing.expect(std.mem.find(u8, projected.messages[0].content.?, "no vision fallback is available") != null);
 }
 
@@ -876,7 +873,6 @@ test "projectToolImageMessages leaves image free history untouched" {
     }};
     for ([_]image_route.ToolImages{ .none, .withheld_unknown }) |disposition| {
         const projected = try projectToolImageMessages(std.testing.allocator, &messages, disposition, 1024);
-        try std.testing.expect(!projected.stripped);
         try std.testing.expect(projected.messages.ptr == (&messages).ptr);
     }
 }

@@ -641,7 +641,7 @@ test "a session with no model passes every codec check by one rule" {
     try validateState(state);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    _ = try encodeState(state, &out.writer);
+    try encodeState(state, &out.writer);
     var again_source = std.Io.Reader.fixed(out.written());
     var again = try decodeState(alloc, &again_source, .{});
     defer again.deinit(alloc);
@@ -1123,7 +1123,7 @@ test "tool call provenance survives durable codec round-trips" {
     };
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    _ = try encodeState(state, &encoded.writer);
+    try encodeState(state, &encoded.writer);
     var reader = std.Io.Reader.fixed(encoded.written());
     var decoded = try decodeState(alloc, &reader, .{});
     defer decoded.deinit(alloc);
@@ -1793,19 +1793,6 @@ pub fn decodePermissionState(
     };
 }
 
-pub fn encodeRecoveryCheckpoint(
-    alloc: Allocator,
-    checkpoint: RecoveryCheckpoint,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    try writeRecoveryCheckpoint(&out.writer, checkpoint);
-    if (out.written().len == 0 or out.written().len > max_recovery_checkpoint_bytes) {
-        return error.RecoveryCheckpointTooLarge;
-    }
-    return out.toOwnedSlice() catch return error.OutOfMemory;
-}
-
 fn validateSessionMetadata(metadata: SessionMetadata) !void {
     if (metadata.schema_version != session_metadata_schema_version) {
         return error.UnsupportedSessionSchema;
@@ -1832,24 +1819,9 @@ fn validateSessionMetadata(metadata: SessionMetadata) !void {
     }
 }
 
-const EncodeSummary = struct {
-    encoded_bytes: u64,
-    sha256: [Sha256.digest_length]u8,
-};
-
 const DecodeLimits = struct {
     max_history_turns: usize = std.math.maxInt(usize),
     max_value_bytes: usize = std.math.maxInt(usize) / 2,
-};
-
-const CountingSha256 = struct {
-    sha256: Sha256 = Sha256.init(.{}),
-    bytes: u64 = 0,
-
-    pub fn update(self: *CountingSha256, bytes: []const u8) void {
-        self.sha256.update(bytes);
-        self.bytes += bytes.len;
-    }
 };
 
 pub fn writeDurableBytes(writer: *std.Io.Writer, bytes: []const u8) !void {
@@ -1909,18 +1881,9 @@ test "durable binary decoding uses only decoded storage" {
     try std.testing.expectEqualSlices(u8, "\xff", decoded);
 }
 
-pub fn encodeState(state: DurableSessionState, writer: *std.Io.Writer) !EncodeSummary {
+pub fn encodeState(state: DurableSessionState, writer: *std.Io.Writer) !void {
     try validateState(state);
-
-    var hash_buffer: [4096]u8 = undefined;
-    var hashed = std.Io.Writer.hashed(writer, CountingSha256{}, &hash_buffer);
-    try writeState(&hashed.writer, state);
-    try hashed.writer.flush();
-
-    return .{
-        .encoded_bytes = hashed.hasher.bytes,
-        .sha256 = hashed.hasher.sha256.finalResult(),
-    };
+    try writeState(writer, state);
 }
 
 /// Reads a persisted state, old or new. Caller owns the state.
@@ -2285,7 +2248,7 @@ noinline fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn
     }
 }
 
-fn formatLegacyBackgroundAssistant(
+pub fn formatLegacyBackgroundAssistant(
     alloc: Allocator,
     assistant: ?[]const u8,
     log_path: []const u8,
@@ -2322,6 +2285,14 @@ fn parseHistoryTurnWithImageBlobs(
     return parseHistoryTurnWithImages(alloc, value, .{ .blobs = image_blobs });
 }
 
+inline fn failHistoryTurn(err: anytype) @TypeOf(err)!session.HistoryTurn {
+    return @errorCast(failHistoryTurnDynamic(err));
+}
+
+noinline fn failHistoryTurnDynamic(err: anyerror) anyerror!session.HistoryTurn {
+    return err;
+}
+
 /// Like `parseHistoryTurn`, but reads the image bytes a libfx journal or
 /// checkpoint keeps outside each image from `sources`.
 pub fn parseHistoryTurnWithImages(
@@ -2337,7 +2308,7 @@ pub fn parseHistoryTurnWithImages(
         const has_permission_feedback = raw_object.get("permission_feedback") != null;
         const has_feedback_completeness = raw_object.get("permission_feedback_complete") != null;
         if (has_permission_feedback != has_feedback_completeness) {
-            return error.InvalidSessionFormat;
+            return failHistoryTurn(error.InvalidSessionFormat);
         }
         const object = if (has_feedback_completeness)
             try exactObject(value, &.{ "kind", "summary", "removed_turn_count", "compaction_count", "root_user_messages", "root_user_messages_complete", "permission_feedback", "permission_feedback_complete" })
@@ -2349,47 +2320,40 @@ pub fn parseHistoryTurnWithImages(
             try exactObject(value, &.{ "kind", "summary", "removed_turn_count", "compaction_count" });
         const summary = try parseRequiredDurableBytes(alloc, object, "summary");
         errdefer mem_utils.free(alloc, summary);
-        const root_user_messages: [][]u8 = if (has_root_user_messages)
-            try parseDurableBytesArray(
+        if (has_root_user_messages) {
+            const root_user_messages = try parseDurableBytesArray(
                 alloc,
-                object.get("root_user_messages") orelse return error.InvalidSessionFormat,
-            )
-        else
-            &.{};
-        errdefer types.freeCompletedToolNames(alloc, root_user_messages);
+                object.get("root_user_messages") orelse return failHistoryTurn(error.InvalidSessionFormat),
+            );
+            types.freeCompletedToolNames(alloc, root_user_messages);
+        }
         const permission_feedback: [][]u8 = if (has_permission_feedback)
             try parseDurableBytesArray(
                 alloc,
-                object.get("permission_feedback") orelse return error.InvalidSessionFormat,
+                object.get("permission_feedback") orelse return failHistoryTurn(error.InvalidSessionFormat),
             )
         else
             &.{};
         errdefer types.freePermissionFeedback(alloc, permission_feedback);
         const removed_turn_count = try requireUsize(object, "removed_turn_count");
+        const compaction_count = try requireUsize(object, "compaction_count");
+        if (has_completeness) _ = try requireBool(object, "root_user_messages_complete");
+        if (has_feedback_completeness) _ = try requireBool(object, "permission_feedback_complete");
         return .{ .compacted_summary = .{
             .summary = summary,
             .removed_turn_count = removed_turn_count,
-            .compaction_count = try requireUsize(object, "compaction_count"),
-            .root_user_messages = root_user_messages,
-            .root_user_messages_complete = if (has_completeness)
-                try requireBool(object, "root_user_messages_complete")
-            else
-                has_root_user_messages or removed_turn_count == 0,
+            .compaction_count = compaction_count,
             .permission_feedback = permission_feedback,
-            .permission_feedback_complete = if (has_feedback_completeness)
-                try requireBool(object, "permission_feedback_complete")
-            else
-                removed_turn_count == 0,
         } };
     }
     if (std.mem.eql(u8, kind, "assistant")) {
         const shape = try exactVariantObject(value, &.{ "kind", "user", "assistant", "execution" }, &.{ "kind", "user", "assistant", "execution", "provider_replay" });
         const object = shape.object;
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat), sources);
         errdefer session.freeUserTurn(alloc, user);
         const assistant = try parseRequiredDurableBytes(alloc, object, "assistant");
         errdefer mem_utils.free(alloc, assistant);
-        const execution = try parseExecutionMemoryWith(alloc, object.get("execution") orelse return error.InvalidSessionFormat, sources);
+        const execution = try parseExecutionMemoryWith(alloc, object.get("execution") orelse return failHistoryTurn(error.InvalidSessionFormat), sources);
         errdefer session.freeExecutionMemory(alloc, execution);
         const replay = try parseProviderReplay(alloc, object.get("provider_replay") orelse .null);
         return .{ .assistant = .{
@@ -2406,24 +2370,24 @@ pub fn parseHistoryTurnWithImages(
             &.{ "kind", "user", "log_path", "expect_url", "url", "background_record_id", "assistant", "execution" },
         );
         const object = shape.object;
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat), sources);
         errdefer session.freeUserTurn(alloc, user);
         const legacy_assistant = if (shape.extended)
-            try parseOptionalDurableBytes(alloc, object.get("assistant") orelse return error.InvalidSessionFormat)
+            try parseOptionalDurableBytes(alloc, object.get("assistant") orelse return failHistoryTurn(error.InvalidSessionFormat))
         else
             null;
         defer if (legacy_assistant) |owned| mem_utils.free(alloc, owned);
         const execution = if (shape.extended)
-            try parseExecutionMemoryWith(alloc, object.get("execution") orelse return error.InvalidSessionFormat, sources)
+            try parseExecutionMemoryWith(alloc, object.get("execution") orelse return failHistoryTurn(error.InvalidSessionFormat), sources)
         else
             session.ExecutionMemory{};
         errdefer session.freeExecutionMemory(alloc, execution);
         const log_path = try parseRequiredDurableBytes(alloc, object, "log_path");
         defer mem_utils.free(alloc, log_path);
-        const url = try parseOptionalDurableBytes(alloc, object.get("url") orelse return error.InvalidSessionFormat);
+        const url = try parseOptionalDurableBytes(alloc, object.get("url") orelse return failHistoryTurn(error.InvalidSessionFormat));
         defer if (url) |owned| mem_utils.free(alloc, owned);
         _ = try requireBool(object, "expect_url");
-        _ = try parseOptionalIdentifier(object.get("background_record_id") orelse return error.InvalidSessionFormat);
+        _ = try parseOptionalIdentifier(object.get("background_record_id") orelse return failHistoryTurn(error.InvalidSessionFormat));
         const assistant = try formatLegacyBackgroundAssistant(
             alloc,
             legacy_assistant,
@@ -2450,15 +2414,15 @@ pub fn parseHistoryTurnWithImages(
             has_cancellation_origin,
             source.get("steering_handoff") != null,
         );
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat), sources);
         errdefer session.freeUserTurn(alloc, user);
-        const assistant = try parseOptionalDurableBytes(alloc, object.get("assistant") orelse return error.InvalidSessionFormat);
+        const assistant = try parseOptionalDurableBytes(alloc, object.get("assistant") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer if (assistant) |owned| mem_utils.free(alloc, owned);
-        const tool_call = try parseOptionalToolCall(alloc, object.get("tool_call") orelse return error.InvalidSessionFormat);
+        const tool_call = try parseOptionalToolCall(alloc, object.get("tool_call") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer if (tool_call) |call| session.freeToolCall(alloc, call);
         const completed_tool_names = try parseDurableBytesArray(
             alloc,
-            object.get("completed_tool_names") orelse return error.InvalidSessionFormat,
+            object.get("completed_tool_names") orelse return failHistoryTurn(error.InvalidSessionFormat),
         );
         errdefer session.freeCompletedToolNames(alloc, completed_tool_names);
         const terminal_reason = if (has_terminal_reason)
@@ -2466,21 +2430,21 @@ pub fn parseHistoryTurnWithImages(
         else
             types.InterruptedTerminalReason.cancelled;
         const steering_handoff = object.get("steering_handoff") != null and try requireBool(object, "steering_handoff");
-        if (steering_handoff and (terminal_reason != .cancelled or tool_call != null)) return error.InvalidSessionFormat;
+        if (steering_handoff and (terminal_reason != .cancelled or tool_call != null)) return failHistoryTurn(error.InvalidSessionFormat);
         const cancellation_origin: types.CancellationOrigin = if (has_cancellation_origin)
             std.meta.stringToEnum(types.CancellationOrigin, try requireString(object, "cancellation_origin")) orelse
-                return error.InvalidSessionFormat
+                return failHistoryTurn(error.InvalidSessionFormat)
         else
             .turn;
         const execution = if (has_execution)
-            try parseExecutionMemoryWith(alloc, object.get("execution") orelse return error.InvalidSessionFormat, sources)
+            try parseExecutionMemoryWith(alloc, object.get("execution") orelse return failHistoryTurn(error.InvalidSessionFormat), sources)
         else
             session.ExecutionMemory{};
         errdefer session.freeExecutionMemory(alloc, execution);
         const cancelled_command = if (has_presentation)
             try parseCancelledCommandPresentation(
                 alloc,
-                object.get("cancelled_command") orelse return error.InvalidSessionFormat,
+                object.get("cancelled_command") orelse return failHistoryTurn(error.InvalidSessionFormat),
             )
         else
             null;
@@ -2492,7 +2456,7 @@ pub fn parseHistoryTurnWithImages(
                 tool_call == null or
                 !try isCapturedCommandToolCall(alloc, tool_call.?)))
         {
-            return error.InvalidSessionFormat;
+            return failHistoryTurn(error.InvalidSessionFormat);
         }
         return .{ .interrupted = .{
             .user = user,
@@ -2506,7 +2470,7 @@ pub fn parseHistoryTurnWithImages(
             .steering_handoff = steering_handoff,
         } };
     }
-    return error.InvalidSessionFormat;
+    return failHistoryTurn(error.InvalidSessionFormat);
 }
 
 fn isCapturedCommandToolCall(alloc: Allocator, call: types.ToolCall) !bool {
@@ -3032,6 +2996,14 @@ pub fn parseRecoveryCheckpoint(alloc: Allocator, value: std.json.Value) !Recover
     return parseRecoveryCheckpointWithImages(alloc, value, .{});
 }
 
+inline fn failRecoveryCheckpoint(err: anytype) @TypeOf(err)!RecoveryCheckpoint {
+    return @errorCast(failRecoveryCheckpointDynamic(err));
+}
+
+noinline fn failRecoveryCheckpointDynamic(err: anyerror) anyerror!RecoveryCheckpoint {
+    return err;
+}
+
 /// Like `parseRecoveryCheckpoint`, but reads the image bytes a libfx journal
 /// keeps outside each image from `sources`.
 pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value, sources: ImageSources) !RecoveryCheckpoint {
@@ -3041,7 +3013,7 @@ pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value
     const object = if (legacy_route) legacy: {
         try validate_legacy_recovery_route(raw_object.get("route_identity").?, version);
         const delivery = try requireString(raw_object, "delivery");
-        if (!std.mem.eql(u8, delivery, "possibly_sent") and !std.mem.eql(u8, delivery, "definitely_unsent")) return error.InvalidDurableField;
+        if (!std.mem.eql(u8, delivery, "possibly_sent") and !std.mem.eql(u8, delivery, "definitely_unsent")) return failRecoveryCheckpoint(error.InvalidDurableField);
         break :legacy try exactObject(value, &.{
             "version",                    "route_identity",          "delivery",   "turn_id",     "user",                "assistant_source", "execution",
             "cause",                      "action",                  "tool_state", "route_model", "requested_fast_mode", "fast_mode",        "max_provider_attempts",
@@ -3071,35 +3043,35 @@ pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value
                 "cause",     "action",                "tool_state",                 "authority",               "requested_fast_mode",
                 "fast_mode", "max_provider_attempts", "consumed_provider_attempts", "outstanding_reservation",
             }),
-        else => return error.InvalidDurableField,
+        else => return failRecoveryCheckpoint(error.InvalidDurableField),
     };
-    const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
+    const user = try parseUserTurn(alloc, object.get("user") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat), sources);
     errdefer session.freeUserTurn(alloc, user);
-    const assistant_source = try parseDurableBytes(alloc, object.get("assistant_source") orelse return error.InvalidSessionFormat);
+    const assistant_source = try parseDurableBytes(alloc, object.get("assistant_source") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat));
     errdefer alloc.free(assistant_source);
-    const execution = try parseExecutionMemoryWith(alloc, object.get("execution") orelse return error.InvalidSessionFormat, sources);
+    const execution = try parseExecutionMemoryWith(alloc, object.get("execution") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat), sources);
     errdefer session.freeExecutionMemory(alloc, execution);
     const authority = if (legacy_route) TurnAuthority{
         .provider = .gateway,
-        .model = try parseDurableBytes(alloc, object.get("route_model") orelse return error.InvalidSessionFormat),
+        .model = try parseDurableBytes(alloc, object.get("route_model") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat)),
     } else if (version == 1) legacy: {
-        const model = try parseDurableBytes(alloc, object.get("route_model") orelse return error.InvalidSessionFormat);
+        const model = try parseDurableBytes(alloc, object.get("route_model") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat));
         break :legacy TurnAuthority{
             .provider = if (object.get("route_provider")) |provider_value| blk: {
-                if (provider_value != .string) return error.InvalidDurableField;
-                break :blk model_provider.parse(provider_value.string) orelse return error.InvalidDurableField;
+                if (provider_value != .string) return failRecoveryCheckpoint(error.InvalidDurableField);
+                break :blk model_provider.parse(provider_value.string) orelse return failRecoveryCheckpoint(error.InvalidDurableField);
             } else .gateway,
             .model = model,
         };
-    } else try parseTurnAuthority(alloc, object.get("authority") orelse return error.InvalidSessionFormat);
+    } else try parseTurnAuthority(alloc, object.get("authority") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat));
     errdefer {
         var owned_authority = authority;
         owned_authority.deinit(alloc);
     }
     const max_provider_attempts = std.math.cast(usize, try requireU64(object, "max_provider_attempts")) orelse
-        return error.InvalidDurableField;
+        return failRecoveryCheckpoint(error.InvalidDurableField);
     const consumed_provider_attempts = std.math.cast(usize, try requireU64(object, "consumed_provider_attempts")) orelse
-        return error.InvalidDurableField;
+        return failRecoveryCheckpoint(error.InvalidDurableField);
     return .{
         .version = 2,
         .disposition = if (legacy_route) .history_only else .continuable,
@@ -3108,11 +3080,11 @@ pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value
         .assistant_source = assistant_source,
         .execution = execution,
         .cause = recoveryCauseFromText(try requireString(object, "cause")) orelse
-            return error.InvalidDurableField,
+            return failRecoveryCheckpoint(error.InvalidDurableField),
         .action = std.meta.stringToEnum(types.ModelRecoveryAction, try requireString(object, "action")) orelse
-            return error.InvalidDurableField,
+            return failRecoveryCheckpoint(error.InvalidDurableField),
         .tool_state = std.meta.stringToEnum(RecoveryToolState, try requireString(object, "tool_state")) orelse
-            return error.InvalidDurableField,
+            return failRecoveryCheckpoint(error.InvalidDurableField),
         .authority = authority,
         .requested_fast_mode = try requireBool(object, "requested_fast_mode"),
         .fast_mode = try requireBool(object, "fast_mode"),
@@ -4119,19 +4091,15 @@ fn validateInlineImageBytes(bytes: []const u8, media_type: []const u8) !void {
     if (!std.mem.eql(u8, detected, media_type)) return error.InvalidSessionFormat;
 }
 
-fn parseExecutionMemory(alloc: Allocator, value: std.json.Value) !session.ExecutionMemory {
-    return parseExecutionMemoryWith(alloc, value, .{});
-}
-
-/// `parseExecutionMemory`, reading named tool images from `sources`.
+/// Parses persisted execution memory, reading named tool images from `sources`.
 fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: ImageSources) !session.ExecutionMemory {
+    @branchHint(.cold);
     const source = try requireObject(value);
     const schema_version = try requireU64(source, "schema_version");
     const object = switch (schema_version) {
         1...4 => try exactObject(value, &.{ "schema_version", "tool_steps", "files" }),
         5 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "turn_summary" }),
-        6 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "turn_summary" }),
-        7...10 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "turn_summary" }),
+        6...10 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "turn_summary" }),
         11 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "turn_summary" }),
         12 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "turn_summary" }),
         13 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_summary" }),
@@ -4620,14 +4588,6 @@ fn parseToolResults(
         parsed_count += 1;
     }
     return results;
-}
-
-fn parseToolResult(
-    alloc: Allocator,
-    value: std.json.Value,
-    schema_version: u64,
-) !session.PersistedToolResult {
-    return parseToolResultWith(alloc, value, schema_version, .{});
 }
 
 fn parseToolResultWith(
@@ -5564,7 +5524,7 @@ fn expectKey(reader: *std.json.Reader, alloc: Allocator, expected: []const u8) !
     if (!std.mem.eql(u8, actual, expected)) return error.InvalidSessionFormat;
 }
 
-fn readStringOwned(reader: *std.json.Reader, alloc: Allocator, max_len: usize) ![]u8 {
+pub fn readStringOwned(reader: *std.json.Reader, alloc: Allocator, max_len: usize) ![]u8 {
     const token = try reader.nextAllocMax(alloc, .alloc_always, max_len);
     return switch (token) {
         .allocated_string => |value| value,
@@ -5576,7 +5536,7 @@ fn readStringOwned(reader: *std.json.Reader, alloc: Allocator, max_len: usize) !
     };
 }
 
-fn readI64(reader: *std.json.Reader, alloc: Allocator) !i64 {
+pub fn readI64(reader: *std.json.Reader, alloc: Allocator) !i64 {
     const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
     defer freeToken(alloc, token);
     const raw = switch (token) {
@@ -5587,7 +5547,7 @@ fn readI64(reader: *std.json.Reader, alloc: Allocator) !i64 {
     return std.fmt.parseInt(i64, raw, 10) catch error.InvalidSessionFormat;
 }
 
-fn readU64(reader: *std.json.Reader, alloc: Allocator) !u64 {
+pub fn readU64(reader: *std.json.Reader, alloc: Allocator) !u64 {
     const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
     defer freeToken(alloc, token);
     const raw = switch (token) {
@@ -5606,7 +5566,7 @@ fn readBool(reader: *std.json.Reader) !bool {
     };
 }
 
-fn freeToken(alloc: Allocator, token: std.json.Token) void {
+pub fn freeToken(alloc: Allocator, token: std.json.Token) void {
     switch (token) {
         .allocated_number => |value| alloc.free(value),
         .allocated_string => |value| alloc.free(value),
@@ -5614,7 +5574,7 @@ fn freeToken(alloc: Allocator, token: std.json.Token) void {
     }
 }
 
-fn expectToken(actual: std.json.Token, comptime expected: std.meta.Tag(std.json.Token)) !void {
+pub fn expectToken(actual: std.json.Token, comptime expected: std.meta.Tag(std.json.Token)) !void {
     if (std.meta.activeTag(actual) != expected) return error.InvalidSessionFormat;
 }
 
@@ -5738,7 +5698,7 @@ fn exactVariantObject(
     return error.InvalidSessionFormat;
 }
 
-pub fn requireString(object: std.json.ObjectMap, key: []const u8) ![]const u8 {
+fn requireString(object: std.json.ObjectMap, key: []const u8) ![]const u8 {
     const value = object.get(key) orelse return error.InvalidSessionFormat;
     if (value != .string) return error.InvalidSessionFormat;
     return value.string;
@@ -5936,7 +5896,6 @@ test "durable state round trips live history while discarding legacy authority" 
             .summary = @constCast(invalid_b[0..]),
             .removed_turn_count = 3,
             .compaction_count = 2,
-            .root_user_messages = completed_tool_names[0..],
         } },
     };
     const state = DurableSessionState{
@@ -5961,14 +5920,13 @@ test "durable state round trips live history while discarding legacy authority" 
 
     var first: std.Io.Writer.Allocating = .init(alloc);
     defer first.deinit();
-    const first_summary = try encodeState(state, &first.writer);
-    try std.testing.expectEqual(@as(u64, first.written().len), first_summary.encoded_bytes);
+    try encodeState(state, &first.writer);
     try std.testing.expect(first.written().len > 0);
     try std.testing.expect(first.written()[first.written().len - 1] != '\n');
 
     var second: std.Io.Writer.Allocating = .init(alloc);
     defer second.deinit();
-    _ = try encodeState(state, &second.writer);
+    try encodeState(state, &second.writer);
     try std.testing.expectEqualStrings(first.written(), second.written());
 
     var source = std.Io.Reader.fixed(first.written());
@@ -6035,7 +5993,7 @@ test "durable state repairs duplicate-key execution and interrupted tool argumen
 
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    _ = try encodeState(state, &encoded.writer);
+    try encodeState(state, &encoded.writer);
 
     var source = std.Io.Reader.fixed(encoded.written());
     var decoded = try decodeState(alloc, &source, .{});
@@ -6203,7 +6161,7 @@ test "per-turn work provenance is strict and ordinary state omits it" {
 
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    _ = try encodeState(state, &encoded.writer);
+    try encodeState(state, &encoded.writer);
     try std.testing.expect(std.mem.find(u8, encoded.written(), "work_id") == null);
 
     const invalid = [_][]const u8{
@@ -6257,7 +6215,7 @@ test "durable session IDs accept safe opaque basenames" {
     };
     var encoded: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer encoded.deinit();
-    _ = try encodeState(state, &encoded.writer);
+    try encodeState(state, &encoded.writer);
 
     var source = std.Io.Reader.fixed(encoded.written());
     var decoded = try decodeState(std.testing.allocator, &source, .{});
@@ -6348,7 +6306,7 @@ test "review feedback survives durable execution memory round trip" {
         try writeExecutionMemoryJson(&encoded.writer, .{ .tool_steps = &steps }, .durable);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
         defer parsed.deinit();
-        const decoded = try parseExecutionMemory(alloc, parsed.value);
+        const decoded = try parseExecutionMemoryWith(alloc, parsed.value, .{});
         defer session.freeExecutionMemory(alloc, decoded);
         const result = decoded.tool_steps[0].tool_results[0];
         try std.testing.expectEqual(review_feedback, result.review_feedback);
@@ -6378,12 +6336,12 @@ test "review feedback durable codec rejects invalid provenance and unknown field
         parsed.value.object.getPtr("status").?.* = .{ .string = case.status };
         parsed.value.object.getPtr("provider_native").?.* = .{ .bool = case.provider_native };
         parsed.value.object.getPtr("review_feedback").?.* = case.marker;
-        try std.testing.expectError(error.InvalidSessionFormat, parseToolResult(alloc, parsed.value, 10));
+        try std.testing.expectError(error.InvalidSessionFormat, parseToolResultWith(alloc, parsed.value, 10, .{}));
     }
     parsed.value.object.getPtr("status").?.* = .{ .string = "failure" };
     parsed.value.object.getPtr("review_feedback").?.* = .{ .bool = true };
     try parsed.value.object.put(parsed.arena.allocator(), "unknown_feedback", .{ .bool = true });
-    try std.testing.expectError(error.InvalidSessionFormat, parseToolResult(alloc, parsed.value, 10));
+    try std.testing.expectError(error.InvalidSessionFormat, parseToolResultWith(alloc, parsed.value, 10, .{}));
     for ([_]bool{ false, true }) |native| {
         var invalid = result;
         invalid.status = if (native) .failure else .success;
@@ -6407,7 +6365,7 @@ test "review feedback defaults old durable results without inspecting output" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.swapRemove("review_feedback"));
     for ([_]u64{ 8, 9 }) |version| {
-        const decoded = try parseToolResult(alloc, parsed.value, version);
+        const decoded = try parseToolResultWith(alloc, parsed.value, version, .{});
         defer {
             alloc.free(decoded.tool_call_id);
             alloc.free(decoded.tool_name);
@@ -6418,7 +6376,7 @@ test "review feedback defaults old durable results without inspecting output" {
         try std.testing.expectEqualStrings("Security review held this action.", decoded.output);
     }
     try parsed.value.object.put(parsed.arena.allocator(), "review_feedback", .{ .bool = true });
-    try std.testing.expectError(error.InvalidSessionFormat, parseToolResult(alloc, parsed.value, 9));
+    try std.testing.expectError(error.InvalidSessionFormat, parseToolResultWith(alloc, parsed.value, 9, .{}));
 }
 
 test "a provider replay keeps a 300 and a 1024 byte model ID through the history codec and refuses 1025" {
@@ -6717,10 +6675,10 @@ test "execution memory codec writes context notes only for a turn that has them 
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
         defer parsed.deinit();
         if (!case.valid) {
-            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemory(alloc, parsed.value));
+            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemoryWith(alloc, parsed.value, .{}));
             continue;
         }
-        const execution = parseExecutionMemory(alloc, parsed.value) catch |err| {
+        const execution = parseExecutionMemoryWith(alloc, parsed.value, .{}) catch |err| {
             std.debug.print("case did not parse ({s}): {s}\n", .{ @errorName(err), case.json });
             return err;
         };
@@ -6786,10 +6744,10 @@ test "execution memory codec writes the runtime context only for the turn that c
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
         defer parsed.deinit();
         if (!case.valid) {
-            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemory(alloc, parsed.value));
+            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemoryWith(alloc, parsed.value, .{}));
             continue;
         }
-        const execution = try parseExecutionMemory(alloc, parsed.value);
+        const execution = try parseExecutionMemoryWith(alloc, parsed.value, .{});
         defer session.freeExecutionMemory(alloc, execution);
         try std.testing.expectEqual(@as(usize, 2), execution.runtime_context.?.len);
         try std.testing.expectEqualStrings("b", execution.runtime_context.?[1]);
@@ -6883,10 +6841,10 @@ test "execution memory codec writes the toolbox menu and noted hash only for a t
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
         defer parsed.deinit();
         if (case.rejected) |expected| {
-            try std.testing.expectError(expected, parseExecutionMemory(alloc, parsed.value));
+            try std.testing.expectError(expected, parseExecutionMemoryWith(alloc, parsed.value, .{}));
             continue;
         }
-        const execution = parseExecutionMemory(alloc, parsed.value) catch |err| {
+        const execution = parseExecutionMemoryWith(alloc, parsed.value, .{}) catch |err| {
             std.debug.print("case did not parse ({s}): {s}\n", .{ @errorName(err), case.json });
             return err;
         };
@@ -6987,10 +6945,10 @@ test "execution memory codec writes a turn's effort only when the turn saved one
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
         defer parsed.deinit();
         if (!case.valid) {
-            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemory(alloc, parsed.value));
+            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemoryWith(alloc, parsed.value, .{}));
             continue;
         }
-        const execution = try parseExecutionMemory(alloc, parsed.value);
+        const execution = try parseExecutionMemoryWith(alloc, parsed.value, .{});
         defer session.freeExecutionMemory(alloc, execution);
         if (case.effort) |label| {
             try std.testing.expectEqualStrings(label, execution.turn_effort.?.label());
@@ -7060,10 +7018,10 @@ test "a turn's sent rules round-trip at version 15, and a turn without them keep
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
         defer parsed.deinit();
         if (!case.valid) {
-            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemory(alloc, parsed.value));
+            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemoryWith(alloc, parsed.value, .{}));
             continue;
         }
-        const execution = try parseExecutionMemory(alloc, parsed.value);
+        const execution = try parseExecutionMemoryWith(alloc, parsed.value, .{});
         defer session.freeExecutionMemory(alloc, execution);
         try std.testing.expectEqualStrings("", execution.sent_rules.?.instructions);
     }
@@ -7355,7 +7313,7 @@ test "durable execution schema versions 10 through current all decode tool resul
     var version: u64 = 10;
     while (version <= current_execution_schema_version + 1) : (version += 1) {
         if (version <= current_execution_schema_version) {
-            const decoded = try parseToolResult(alloc, parsed_result.value, version);
+            const decoded = try parseToolResultWith(alloc, parsed_result.value, version, .{});
             defer types.freePersistedToolResult(alloc, decoded);
             try std.testing.expectEqualStrings("direct_1", decoded.tool_call_id);
             try std.testing.expectEqual(session.PersistedToolStatus.failure, decoded.status);
@@ -7363,7 +7321,7 @@ test "durable execution schema versions 10 through current all decode tool resul
             try std.testing.expect(decoded.review_feedback);
             try std.testing.expectEqualStrings("blob:direct", decoded.tool_image_handle.?);
         } else {
-            try std.testing.expectError(error.InvalidSessionFormat, parseToolResult(alloc, parsed_result.value, version));
+            try std.testing.expectError(error.InvalidSessionFormat, parseToolResultWith(alloc, parsed_result.value, version, .{}));
         }
     }
 }
@@ -7503,7 +7461,7 @@ test "version 12 execution memory reads its tool results (D94)" {
     ;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
-    const execution = try parseExecutionMemory(alloc, parsed.value);
+    const execution = try parseExecutionMemoryWith(alloc, parsed.value, .{});
     defer session.freeExecutionMemory(alloc, execution);
     try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
     try std.testing.expectEqual(@as(usize, 1), execution.tool_steps[0].tool_results.len);
@@ -7911,18 +7869,15 @@ test "legacy compacted authority absence remains incomplete across durable reloa
     defer legacy_parsed.deinit();
     const legacy = try parseHistoryTurn(alloc, legacy_parsed.value);
     defer session.freeHistoryTurn(alloc, legacy);
-    try std.testing.expect(!legacy.compacted_summary.root_user_messages_complete);
-    try std.testing.expect(!legacy.compacted_summary.permission_feedback_complete);
+    try std.testing.expectEqualStrings("legacy", legacy.compacted_summary.summary);
+    try std.testing.expectEqual(@as(usize, 0), legacy.compacted_summary.permission_feedback.len);
 
     var known_messages = [_][]u8{@constCast("newer exact request")};
     const incomplete: session.HistoryTurn = .{ .compacted_summary = .{
         .summary = @constCast("legacy plus newer context"),
         .removed_turn_count = 3,
         .compaction_count = 2,
-        .root_user_messages = &known_messages,
-        .root_user_messages_complete = false,
         .permission_feedback = &known_messages,
-        .permission_feedback_complete = false,
     } };
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
@@ -7936,9 +7891,8 @@ test "legacy compacted authority absence remains incomplete across durable reloa
     defer reloaded_parsed.deinit();
     const reloaded = try parseHistoryTurn(alloc, reloaded_parsed.value);
     defer session.freeHistoryTurn(alloc, reloaded);
-    try std.testing.expect(!reloaded.compacted_summary.root_user_messages_complete);
-    try std.testing.expect(!reloaded.compacted_summary.permission_feedback_complete);
-    try std.testing.expectEqual(@as(usize, 0), reloaded.compacted_summary.root_user_messages.len);
+    try std.testing.expectEqualStrings("legacy plus newer context", reloaded.compacted_summary.summary);
+    try std.testing.expectEqual(@as(usize, 0), reloaded.compacted_summary.permission_feedback.len);
 
     var first_generation_parsed = try std.json.parseFromSlice(
         std.json.Value,
@@ -7949,12 +7903,8 @@ test "legacy compacted authority absence remains incomplete across durable reloa
     defer first_generation_parsed.deinit();
     const first_generation = try parseHistoryTurn(alloc, first_generation_parsed.value);
     defer session.freeHistoryTurn(alloc, first_generation);
-    try std.testing.expect(first_generation.compacted_summary.root_user_messages_complete);
-    try std.testing.expect(!first_generation.compacted_summary.permission_feedback_complete);
-    try std.testing.expectEqualStrings(
-        "original request",
-        first_generation.compacted_summary.root_user_messages[0],
-    );
+    try std.testing.expectEqualStrings("first generation", first_generation.compacted_summary.summary);
+    try std.testing.expectEqual(@as(usize, 0), first_generation.compacted_summary.permission_feedback.len);
 }
 
 fn persistedResultForTest(call_id: []const u8, tool_name: []const u8) session.PersistedToolResult {
@@ -8235,12 +8185,6 @@ fn expectHistoryTurnEqual(expected: session.HistoryTurn, actual: session.History
             try std.testing.expectEqualSlices(u8, entry.summary, actual.compacted_summary.summary);
             try std.testing.expectEqual(entry.removed_turn_count, actual.compacted_summary.removed_turn_count);
             try std.testing.expectEqual(entry.compaction_count, actual.compacted_summary.compaction_count);
-            try std.testing.expect(!actual.compacted_summary.root_user_messages_complete);
-            try std.testing.expectEqual(
-                @as(usize, 0),
-                actual.compacted_summary.root_user_messages.len,
-            );
-            try std.testing.expect(!actual.compacted_summary.permission_feedback_complete);
             try std.testing.expectEqual(
                 @as(usize, 0),
                 actual.compacted_summary.permission_feedback.len,
@@ -8582,7 +8526,7 @@ test "default ultrafast state writes the legacy-compatible preference shape" {
     };
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    _ = try encodeState(state, &encoded.writer);
+    try encodeState(state, &encoded.writer);
     try std.testing.expect(std.mem.find(u8, encoded.written(), "\"ultrafast_mode\"") == null);
 
     var source = std.Io.Reader.fixed(encoded.written());
@@ -8639,7 +8583,7 @@ test "recovery checkpoint round trips while legacy state stays absent" {
 
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    _ = try encodeState(state, &encoded.writer);
+    try encodeState(state, &encoded.writer);
     try std.testing.expect(std.mem.find(u8, encoded.written(), "\"requested_ultrafast_mode\":true") != null);
     try std.testing.expect(std.mem.find(u8, encoded.written(), "\"ultrafast_mode\":true") != null);
     var source = std.Io.Reader.fixed(encoded.written());
@@ -8693,8 +8637,10 @@ test "recovery checkpoint accepts the exact composer byte limit" {
         .max_provider_attempts = 3,
         .consumed_provider_attempts = 0,
     };
-    const encoded = try encodeRecoveryCheckpoint(alloc, checkpoint);
-    defer alloc.free(encoded);
+    var encoded_out: std.Io.Writer.Allocating = .init(alloc);
+    defer encoded_out.deinit();
+    try writeRecoveryCheckpoint(&encoded_out.writer, checkpoint);
+    const encoded = encoded_out.written();
     try std.testing.expect(encoded.len > prompt.len);
     try std.testing.expect(encoded.len <= max_recovery_checkpoint_bytes);
     try std.testing.expect(std.mem.find(u8, encoded, "\"requested_ultrafast_mode\"") == null);
@@ -8748,7 +8694,7 @@ test "session permission state round trips while legacy state stays empty" {
     };
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    _ = try encodeState(state, &encoded.writer);
+    try encodeState(state, &encoded.writer);
     var source = std.Io.Reader.fixed(encoded.written());
     var decoded = try decodeState(alloc, &source, .{});
     defer decoded.deinit(alloc);
@@ -8863,7 +8809,7 @@ test "an old session's usage field is skipped in its place, and the rest loads" 
     defer decoded.deinit(alloc);
     var saved: std.Io.Writer.Allocating = .init(alloc);
     defer saved.deinit();
-    _ = try encodeState(decoded, &saved.writer);
+    try encodeState(decoded, &saved.writer);
     try std.testing.expect(std.mem.find(u8, saved.written(), "\"usage\"") == null);
 
     // The field still has to be where it always was.
@@ -9411,7 +9357,7 @@ test "a recovery checkpoint saved with the old system_resumed cause loads as a l
 
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    _ = try encodeState(state, &encoded.writer);
+    try encodeState(state, &encoded.writer);
     const current = "\"cause\":\"connectivity_lost\"";
     const old = try std.mem.replaceOwned(u8, alloc, encoded.written(), current, "\"cause\":\"system_resumed\"");
     defer alloc.free(old);
@@ -9474,8 +9420,10 @@ test "recovery checkpoint image and tool source refs round trip with independent
         .max_provider_attempts = 3,
         .consumed_provider_attempts = 1,
     };
-    const bytes = try encodeRecoveryCheckpoint(alloc, checkpoint);
-    defer alloc.free(bytes);
+    var bytes_out: std.Io.Writer.Allocating = .init(alloc);
+    defer bytes_out.deinit();
+    try writeRecoveryCheckpoint(&bytes_out.writer, checkpoint);
+    const bytes = bytes_out.written();
     try std.testing.expect(std.mem.find(u8, bytes, "\"sourceRef\"") == null);
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn check(a: Allocator, encoded: []const u8) !void {

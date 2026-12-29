@@ -281,7 +281,7 @@ pub const Runtime = struct {
             self.on_no_image = .notice;
             self.text_only = false;
             self.guard = .none;
-            debug_trace.logf("images", "event=clipboard_read_spawn_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("images", "event=clipboard_read_spawn_failed err={t}", .{err});
             return err;
         };
         self.requester = requester;

@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const browser_callback = @import("browser_callback.zig");
 const io_mod = @import("../shared/io.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const jwt_claims = @import("jwt_claims.zig");
@@ -272,7 +273,7 @@ pub fn requestDeviceAuthorization(
 ) !DeviceAuthorization {
     var form: FormBody = .{};
     var writer: std.Io.Writer.Allocating = .init(alloc);
-    defer writer.deinit();
+    defer mem_utils.deinit_writer_allocating(&writer);
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "scope", default_scope);
     const bytes = try fetchJson(
@@ -301,7 +302,7 @@ pub fn pollDeviceTokenBounded(
     var form: FormBody = .{};
     var wiping: secret.Wiping = .init(alloc);
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
-    defer writer.deinit();
+    defer mem_utils.deinit_writer_allocating(&writer);
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "grant_type", "urn:ietf:params:oauth:grant-type:device_code");
     try form.append(&writer.writer, "device_code", device_code);
@@ -335,7 +336,7 @@ pub fn refreshToken(
     var form: FormBody = .{};
     var wiping: secret.Wiping = .init(alloc);
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
-    defer writer.deinit();
+    defer mem_utils.deinit_writer_allocating(&writer);
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "grant_type", "refresh_token");
     try form.append(&writer.writer, "refresh_token", refresh_token);
@@ -378,8 +379,8 @@ pub fn accountOfAccessToken(
     if (!response.redirected() and (response.status == 401 or response.status == 403)) return OAuthError.OAuthRequestFailed;
     if (response.redirected() or response.disposition != .accepted) return error.UserInfoUnavailable;
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch return null;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch return null;
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     const sub = parsed.value.object.get("sub") orelse return null;
     if (sub != .string or !types.validGatewayTeam(sub.string)) return null;
@@ -404,7 +405,7 @@ pub fn revokeToken(
 ) !void {
     var wiping: secret.Wiping = .init(alloc);
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
-    defer writer.deinit();
+    defer mem_utils.deinit_writer_allocating(&writer);
     try writeRevocationForm(&writer.writer, client_id, token, token_type_hint);
     const bytes = try fetchJson(
         alloc,
@@ -430,8 +431,8 @@ fn writeRevocationForm(
 }
 
 pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.InvalidOAuthResponse;
     const object = parsed.value.object;
     const issuer_value = try dupeRequiredString(alloc, object, "issuer");
@@ -459,14 +460,10 @@ pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
     };
 }
 
-pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuthorization {
-    return parseDeviceAuthorizationForIssuer(alloc, bytes, false);
-}
-
-fn parseDeviceAuthorizationForIssuer(alloc: Allocator, bytes: []const u8, allow_loopback_http: bool) !DeviceAuthorization {
+pub fn parseDeviceAuthorizationForIssuer(alloc: Allocator, bytes: []const u8, allow_loopback_http: bool) !DeviceAuthorization {
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.InvalidOAuthResponse;
     const object = parsed.value.object;
     const expires_in = try requiredInteger(object, "expires_in");
@@ -510,8 +507,8 @@ fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
 
 fn parseRefreshedTokenSet(alloc: Allocator, bytes: []const u8) !RefreshedTokenSet {
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.InvalidOAuthResponse;
     const object = parsed.value.object;
     const token_type = try dupeRequiredString(alloc, object, "token_type");
@@ -549,11 +546,11 @@ fn accountOf(alloc: Allocator, object: std.json.ObjectMap) Allocator.Error!?[]u8
     const value = object.get("id_token") orelse return null;
     if (value != .string) return null;
     var wiping: secret.Wiping = .init(alloc);
-    var claims = jwt_claims.parse(&wiping, value.string) catch |err| switch (err) {
+    const claims = jwt_claims.parse(&wiping, value.string) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidJwt => return null,
     };
-    defer claims.deinit();
+    defer mem_utils.deinitParsed(claims);
     const sub = claims.value.object.get("sub") orelse return null;
     if (sub != .string or !types.validGatewayTeam(sub.string)) return null;
     return try alloc.dupe(u8, sub.string);
@@ -564,8 +561,8 @@ pub fn parseBrowserTokenSet(
     bytes: []const u8,
 ) !BrowserTokenSet {
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.InvalidOAuthResponse;
     const object = parsed.value.object;
     const access_token = try dupeRequiredBearerToken(alloc, object, "access_token");
@@ -623,8 +620,8 @@ fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
     // A refused reply can quote the device code or token it refused, so
     // every block the parse gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.OAuthRequestFailed;
     const object = parsed.value.object;
     const value = object.get("error") orelse return OAuthError.OAuthRequestFailed;
@@ -737,15 +734,11 @@ fn percentDecodeAllocDetailed(alloc: Allocator, value: []const u8) PercentDecode
 }
 
 pub const FormCallback = struct {
-    state: []u8,
     code: ?[]u8,
-    issuer: ?[]u8,
     denied: bool,
 
     pub fn deinit(self: *FormCallback, alloc: Allocator) void {
-        secret.zeroAndFree(alloc, self.state);
         if (self.code) |value| secret.zeroAndFree(alloc, value);
-        if (self.issuer) |value| secret.zeroAndFree(alloc, value);
         self.* = undefined;
     }
 };
@@ -753,8 +746,6 @@ pub const FormCallback = struct {
 pub const FormCallbackContext = struct {
     expected_state: []const u8,
     invalid_error: anyerror,
-    allow_issuer: bool = false,
-    require_visible_ascii: bool = false,
     max_value_bytes: usize,
     code_max_bytes: usize = 2048,
     consumed: bool = false,
@@ -782,19 +773,11 @@ fn decodeFormCallbackComponent(
 ) ![]u8 {
     const decoded = percentDecodeAllocDetailed(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.TruncatedPercentEncoding => return if (context.require_visible_ascii)
-            context.invalid_error
-        else
-            error.InvalidPercentEncoding,
-        error.InvalidPercentDigit => return if (context.require_visible_ascii)
-            error.InvalidCharacter
-        else
-            error.InvalidPercentEncoding,
+        error.TruncatedPercentEncoding => return context.invalid_error,
+        error.InvalidPercentDigit => return error.InvalidCharacter,
     };
     errdefer secret.zeroAndFree(alloc, decoded);
-    if (context.require_visible_ascii) {
-        for (decoded) |byte| if (byte < 0x21 or byte > 0x7e) return context.invalid_error;
-    }
+    for (decoded) |byte| if (byte < 0x21 or byte > 0x7e) return context.invalid_error;
     return decoded;
 }
 
@@ -803,7 +786,7 @@ fn parseFormCallbackBody(
     body: []const u8,
     context: *const FormCallbackContext,
 ) !FormCallback {
-    var values: [4]?[]u8 = @splat(null);
+    var values: [3]?[]u8 = @splat(null);
     defer for (values) |value| if (value) |bytes| secret.zeroAndFree(alloc, bytes);
     var fields = std.mem.splitScalar(u8, body, '&');
     while (fields.next()) |field| {
@@ -816,8 +799,6 @@ fn parseFormCallbackBody(
             1
         else if (std.mem.eql(u8, name, "error"))
             2
-        else if (context.allow_issuer and std.mem.eql(u8, name, "iss"))
-            3
         else
             return context.invalid_error;
         if (values[index] != null) return context.invalid_error;
@@ -831,14 +812,10 @@ fn parseFormCallbackBody(
     }
     if ((values[1] == null) == (values[2] == null)) return context.invalid_error;
     const result: FormCallback = .{
-        .state = values[0].?,
         .code = values[1],
-        .issuer = values[3],
         .denied = values[2] != null,
     };
-    values[0] = null;
     values[1] = null;
-    values[3] = null;
     return result;
 }
 
@@ -1022,9 +999,10 @@ fn checkMetadataAllocationFailures(alloc: Allocator) !void {
 }
 
 fn checkDeviceAuthorizationAllocationFailures(alloc: Allocator) !void {
-    var device = try parseDeviceAuthorization(
+    var device = try parseDeviceAuthorizationForIssuer(
         alloc,
         "{\"device_code\":\"device\",\"user_code\":\"user\",\"verification_uri\":\"https://vercel.com/verify\",\"verification_uri_complete\":\"https://vercel.com/verify?code=user\",\"expires_in\":600,\"interval\":5}",
+        false,
     );
     defer device.deinit(alloc);
 }
@@ -1319,7 +1297,7 @@ test "oauth expiry timestamps reject invalid durations" {
 
 test "oauth parsers reject non-object JSON" {
     try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseMetadata(std.testing.allocator, "[]"));
-    try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorization(std.testing.allocator, "null"));
+    try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorizationForIssuer(std.testing.allocator, "null", false));
     try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseTokenSet(std.testing.allocator, "\"token\""));
     try std.testing.expectError(OAuthError.OAuthRequestFailed, mapOAuthHttpError(std.testing.allocator, "42"));
 }
@@ -1385,8 +1363,11 @@ test "parsing an OAuth reply gives back no block that still holds its secrets" {
     {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         const alloc = scan.allocator();
-        var device = try parseDeviceAuthorization(alloc,
+        var device = try parseDeviceAuthorizationForIssuer(
+            alloc,
             \\{"device_code":"SECRET_MARK_device","user_code":"ABCD-EFGH","verification_uri":"https://vercel.com/device","expires_in":600,"interval":5}
+        ,
+            false,
         );
         device.deinit(alloc);
         try scan.expectWiped();
@@ -1464,7 +1445,6 @@ test "decoding a callback value gives back no block that still holds it, also wh
     var context: FormCallbackContext = .{
         .expected_state = "S1",
         .invalid_error = error.InvalidTestFormCallback,
-        .require_visible_ascii = true,
         .max_value_bytes = 256,
     };
     switch (parseFormCallback(&context, alloc, "state=S1&code=AUTH_CODE_MARK%20x")) {
@@ -1539,7 +1519,12 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
     const text = reply.written();
     const bytes = if (recipe.len % 3 == 1) text[0 .. text.len * recipe[recipe.len - 1] / 256] else text;
 
-    inline for (.{ parseTokenSet, parseRefreshedTokenSet, parseDeviceAuthorization, parseBrowserTokenSet }) |parse| {
+    const DeviceAuth = struct {
+        fn parse(alloc: Allocator, input_bytes: []const u8) !DeviceAuthorization {
+            return parseDeviceAuthorizationForIssuer(alloc, input_bytes, false);
+        }
+    };
+    inline for (.{ parseTokenSet, parseRefreshedTokenSet, DeviceAuth.parse, parseBrowserTokenSet }) |parse| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
         const alloc = scan.allocator();
         if (parse(alloc, bytes)) |value| {
@@ -1701,7 +1686,7 @@ test "OAuth discovery and device authorization validate URLs and user codes" {
         "{\"device_code\":\"SECRET_MARK_dev\",\"user_code\":\"AB\\u007fCD\",\"verification_uri\":\"https://vercel.test/v\",\"expires_in\":60}",
     }) |bad| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
-        try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorization(scan.allocator(), bad));
+        try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorizationForIssuer(scan.allocator(), bad, false));
         try scan.expectWiped();
     }
 }
@@ -1748,7 +1733,7 @@ fn fuzzSignInUrlValidation(_: void, smith: *std.testing.Smith) anyerror!void {
         if (metadata.userinfo_endpoint) |endpoint| try std.testing.expect(isAllowedOAuthUrl(endpoint, allow_loopback));
     } else |_| {}
 
-    if (parseDeviceAuthorization(alloc, input)) |value| {
+    if (parseDeviceAuthorizationForIssuer(alloc, input, false)) |value| {
         var device = value;
         defer device.deinit(alloc);
         try std.testing.expect(url_authority.isAllowedOpenUrl(device.verification_uri));
