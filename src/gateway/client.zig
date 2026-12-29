@@ -538,6 +538,8 @@ test "isRetryableGatewayError matches active retryable transport errors" {
     try std.testing.expect(isRetryableGatewayError(error.ConnectionTimedOut));
     try std.testing.expect(isRetryableGatewayError(error.LocalAddressGone));
     try std.testing.expect(!isRetryableGatewayError(error.AccessDenied));
+    try std.testing.expect(!isRetryableAgentNetworkError(error.TlsCertificateKeyUsageNotAllowed));
+    try std.testing.expect(!isRetryableConnectionSetupError(error.TlsCertificateKeyUsageNotAllowed));
 }
 
 test "native network failure evidence covers setup send read and resume failures" {
@@ -2528,7 +2530,7 @@ fn raceOpens(
         }
         // Proxy 407 requires different credentials; do not keep launching later
         // race attempts while an earlier attempt is still stalled.
-        if (race.last_error) |err| if (err == error.ProxyAuthenticationRequired) {
+        if (race.last_error) |err| if (err == error.ProxyAuthenticationRequired or err == error.TlsCertificateKeyUsageNotAllowed) {
             race.stopAll(uri, options, @errorName(err));
             return err;
         };

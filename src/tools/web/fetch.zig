@@ -192,12 +192,13 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
     var result = http_fetch.fetch(ctx.allocator, target, .{ .cancel_flag = ctx.cancel_flag }, transport) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         recordTargetHttpDiagnostic(ctx.trace_chat, transport_started_at_ms, 0, 0, @errorName(err));
+        const bad_ku = err == error.TlsCertificateKeyUsageNotAllowed;
         return .{ .failure = try urlFailureBody(
             ctx.allocator,
             err,
             url,
-            "web_fetch transport failed",
-            "Retry after checking the remote server's DNS, network, TLS, or HTTP response behavior. Use web_search when direct retrieval remains unavailable.",
+            if (bad_ku) types.knownErrorText(@errorName(err)).? else "web_fetch transport failed",
+            if (bad_ku) "Do not retry until the server presents a certificate that allows digital signatures. Use web_search when direct retrieval remains unavailable." else "Retry after checking the remote server's DNS, network, TLS, or HTTP response behavior. Use web_search when direct retrieval remains unavailable.",
         ) };
     };
     defer result.deinit(ctx.allocator);

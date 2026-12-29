@@ -11,10 +11,12 @@ const std = @import("std");
 
 const certificate_rel = "std/crypto/Certificate.zig";
 const tls_client_rel = "std/crypto/tls/Client.zig";
+const http_client_rel = "std/http/Client.zig";
 const chain_check_rel = "std/crypto/Certificate/chain_check.zig";
 
 const expected_certificate_sha256 = "df5db175d5194c460bb1465817a046734b0420528c5cb9778442d8df71061918";
 const expected_tls_client_sha256 = "c6fbf80138bcf5cf5e46090294e94159815e2e175df56256679ddec87cf64d2c";
+const expected_http_client_sha256 = "37a0da365f6188f7d3fc0c41a020be3cb71293421a4373c8e14e4c72b6845903";
 
 const Replacement = struct {
     old: []const u8,
@@ -161,6 +163,19 @@ const certificate_replacements = [_]Replacement{
 const tls_client_replacements = [_]Replacement{
     .{
         .old =
+        \\    TlsCertificateNotVerified,
+        \\    TlsBadSignatureScheme,
+        \\
+        ,
+        .new =
+        \\    TlsCertificateNotVerified,
+        \\    TlsCertificateKeyUsageNotAllowed,
+        \\    TlsBadSignatureScheme,
+        \\
+        ,
+    },
+    .{
+        .old =
         \\    var cert_index: usize = 0;
         \\
         ,
@@ -223,7 +238,7 @@ const tls_client_replacements = [_]Replacement{
         ,
         .new =
         \\                                if (options.ca == .bundle) {
-        \\                                    Certificate.chain_check.checkLeaf(subject_der, subject.pub_key_algo == .rsaEncryption) catch return error.TlsCertificateNotVerified;
+        \\                                    Certificate.chain_check.checkLeaf(subject_der) catch |err| return if (err == error.KeyUsageNotAllowed) error.TlsCertificateKeyUsageNotAllowed else error.TlsCertificateNotVerified;
         \\                                    nc_subjects[0] = subject_der;
         \\                                    nc_subject_count = 1;
         \\                                }
@@ -297,6 +312,33 @@ const tls_client_replacements = [_]Replacement{
     },
 };
 
+const http_client_replacements = [_]Replacement{
+    .{
+        .old =
+        \\pub const ConnectTcpError = error{
+        \\    TlsInitializationFailed,
+        \\
+        ,
+        .new =
+        \\pub const ConnectTcpError = error{
+        \\    TlsInitializationFailed,
+        \\    TlsCertificateKeyUsageNotAllowed,
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\                else => return error.TlsInitializationFailed,
+        \\
+        ,
+        .new =
+        \\                error.TlsCertificateKeyUsageNotAllowed => |e| return e,
+        \\                else => return error.TlsInitializationFailed,
+        \\
+        ,
+    },
+};
+
 /// Wires the patched `zig_lib_dir` onto every compile step reachable from any
 /// top-level step except the host overlay tool itself.
 pub fn attach(b: *std.Build) void {
@@ -349,10 +391,11 @@ pub fn main(init: std.process.Init) !void {
     defer out.close(io);
 
     try symlinkExcept(gpa, io, src_lib, src, out, "", &.{"std"});
-    try symlinkExcept(gpa, io, src_lib, src, out, "std", &.{"crypto"});
+    try symlinkExcept(gpa, io, src_lib, src, out, "std", &.{ "crypto", "http" });
     try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto", &.{ "Certificate.zig", "Certificate", "tls" });
     try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto/Certificate", &.{"chain_check.zig"});
     try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto/tls", &.{"Client.zig"});
+    try symlinkExcept(gpa, io, src_lib, src, out, "std/http", &.{"Client.zig"});
 
     const checker_bytes = try std.Io.Dir.cwd().readFileAlloc(io, checker_src, gpa, .limited(2 * 1024 * 1024));
     defer gpa.free(checker_bytes);
@@ -360,6 +403,7 @@ pub fn main(init: std.process.Init) !void {
 
     try patchFile(gpa, io, src, out, certificate_rel, expected_certificate_sha256, &certificate_replacements);
     try patchFile(gpa, io, src, out, tls_client_rel, expected_tls_client_sha256, &tls_client_replacements);
+    try patchFile(gpa, io, src, out, http_client_rel, expected_http_client_sha256, &http_client_replacements);
 }
 
 fn symlinkExcept(

@@ -870,6 +870,7 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "OpenJobLimitReached", "too many pending connections" },
         .{ "LocalAddressGone", "network changed" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
+        .{ "TlsCertificateKeyUsageNotAllowed", tls_roots.cert_key_usage_text },
         .{ "TlsConnectionTruncated", "secure connection ended early" },
         .{ "TlsAlert", "secure connection closed with an alert" },
         .{ "TlsBadRecordMac", "corrupted secure reply" },
@@ -950,6 +951,10 @@ test "knownErrorText gives fx's phrase for an error name and null for a name it 
     try std.testing.expectEqualStrings("corrupted secure reply", knownErrorText("TlsBadRecordMac").?);
     try std.testing.expectEqualStrings("secure connection error", knownErrorText("TlsDecodeError").?);
     try std.testing.expectEqualStrings(tls_roots.unusable_file_text, knownErrorText("SslCertFileUnusable").?);
+    try std.testing.expectEqualStrings(
+        "the server's certificate does not allow digital signatures",
+        knownErrorText("TlsCertificateKeyUsageNotAllowed") orelse "",
+    );
     try std.testing.expect(knownErrorText("OAuthRequestFailed") == null);
     try std.testing.expect(knownErrorText("a provider's own message") == null);
     var buf: [64]u8 = undefined;

@@ -636,8 +636,8 @@ pub const Client = struct {
                 c.setRootsError(err);
                 return null;
             };
-            c.setRootsError(null);
         }
+        c.setRootsError(null);
         var fresh = false;
         while (true) {
             var with = options;
@@ -649,6 +649,7 @@ pub const Client = struct {
             }, uri, with) catch |err| {
                 if (with.connection) |kept| c.http.connection_pool.release(kept, c.io);
                 if (err == error.Canceled) return error.Canceled;
+                if (err == error.TlsCertificateKeyUsageNotAllowed) c.setRootsError(err);
                 return null;
             };
             req.accept_encoding = identity_only;

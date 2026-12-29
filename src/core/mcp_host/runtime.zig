@@ -4479,6 +4479,7 @@ fn describeFailure(why: []const u8) []const u8 {
         .{ "AccessDenied", "its command could not be run (permission denied)" },
         .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "TlsCertificateKeyUsageNotAllowed", tls_roots.cert_key_usage_text },
     };
     for (known) |entry| if (std.mem.eql(u8, entry[0], why)) return entry[1];
     return why;

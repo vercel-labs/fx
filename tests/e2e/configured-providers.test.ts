@@ -2646,7 +2646,7 @@ describe("custom connection behind a private CA", () => {
     const lEcValid = makeIssued("l-ecvalid", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"], { kind: "ec" });
     const lEcClientEku = makeIssued("l-ecclient", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=clientAuth", "subjectAltName=IP:127.0.0.1"], { kind: "ec" });
 
-    type Case = { name: string; cert: string; key: string; caPath: string; accept: boolean };
+    type Case = { name: string; cert: string; key: string; caPath: string; accept: boolean; errCode?: string };
     const cases: Case[] = [
       { name: "direct-leaf", cert: lDirect.pem, key: lDirect.key, caPath: root.pemPath, accept: true },
       { name: "intermediate-pathlen-0", cert: lInter0.pem + inter0.pem, key: lInter0.key, caPath: root.pemPath, accept: true },
@@ -2657,7 +2657,7 @@ describe("custom connection behind a private CA", () => {
       { name: "pinned-self-signed-leaf", cert: pinnedLeaf.pem, key: pinnedLeaf.key, caPath: pinnedLeaf.pemPath, accept: true },
       { name: "leaf-without-eku-or-ku", cert: lNoEkuKu.pem, key: lNoEkuKu.key, caPath: root.pemPath, accept: true },
       { name: "leaf-any-eku", cert: lAnyEku.pem, key: lAnyEku.key, caPath: root.pemPath, accept: true },
-      { name: "rsa-leaf-key-encipherment", cert: lRsaKe.pem, key: lRsaKe.key, caPath: root.pemPath, accept: true },
+      { name: "rsa-leaf-key-encipherment", cert: lRsaKe.pem, key: lRsaKe.key, caPath: root.pemPath, accept: false, errCode: "TlsCertificateKeyUsageNotAllowed" },
       { name: "ec-leaf-valid", cert: lEcValid.pem, key: lEcValid.key, caPath: root.pemPath, accept: true },
       { name: "unknown-critical-rejected", cert: lUnkCrit.pem, key: lUnkCrit.key, caPath: root.pemPath, accept: false },
       { name: "issuer-ca-false", cert: lCaFalse.pem + interCaFalse.pem, key: lCaFalse.key, caPath: root.pemPath, accept: false },
@@ -2671,8 +2671,8 @@ describe("custom connection behind a private CA", () => {
       { name: "intermediate-sha1-signature", cert: lInterSha1.pem + interSha1.pem, key: lInterSha1.key, caPath: root.pemPath, accept: false },
       { name: "leaf-client-auth-eku", cert: lClientEku.pem, key: lClientEku.key, caPath: root.pemPath, accept: false },
       { name: "intermediate-code-signing-eku", cert: lInterCs.pem + interCodeSign.pem, key: lInterCs.key, caPath: root.pemPath, accept: false },
-      { name: "leaf-key-cert-sign-only", cert: lKcsOnly.pem, key: lKcsOnly.key, caPath: root.pemPath, accept: false },
-      { name: "leaf-crl-sign-only", cert: lCrlOnly.pem, key: lCrlOnly.key, caPath: root.pemPath, accept: false },
+      { name: "leaf-key-cert-sign-only", cert: lKcsOnly.pem, key: lKcsOnly.key, caPath: root.pemPath, accept: false, errCode: "TlsCertificateKeyUsageNotAllowed" },
+      { name: "leaf-crl-sign-only", cert: lCrlOnly.pem, key: lCrlOnly.key, caPath: root.pemPath, accept: false, errCode: "TlsCertificateKeyUsageNotAllowed" },
       { name: "ec-leaf-client-auth-eku", cert: lEcClientEku.pem, key: lEcClientEku.key, caPath: root.pemPath, accept: false },
     ];
 
@@ -2709,6 +2709,17 @@ describe("custom connection behind a private CA", () => {
             });
             if (run.code !== 0 || hits !== 1 || JSON.parse(run.stdout).output !== "ok") {
               failures.push(`${c.name}: expected accept, got code=${run.code} hits=${hits} stderr=${run.stderr.trim()}`);
+            }
+          } else if (c.errCode === "TlsCertificateKeyUsageNotAllowed") {
+            const run = await runFx(["ask", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: { ...f.env, SSL_CERT_FILE: c.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" },
+              timeoutMs: 4000,
+            });
+            const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            const wantText = "fx: the server's certificate does not allow digital signatures";
+            if (run.code === 0 || run.code === null || hits !== 0 || !run.stderr.includes(wantText) || !trace.includes("err=TlsCertificateKeyUsageNotAllowed")) {
+              failures.push(`${c.name} (${tracePath}): code=${run.code} hits=${hits} stderr=${run.stderr.trim()}`);
             }
           } else {
             let exited = false;
@@ -2846,12 +2857,11 @@ describe("custom connection behind a private CA", () => {
               stderr: "pipe",
             });
             child.exited.then(() => { exited = true; });
-            const sawTlsErr = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("err=TlsInitializationFailed");
+            const sawTlsErr = () => existsSync(tracePath) && /err=Tls(InitializationFailed|CertificateKeyUsageNotAllowed)/.test(readFileSync(tracePath, "utf8"));
             await waitForCondition(() => hits > 0 || exited || sawTlsErr(), 10000);
             if (!exited) child.kill("SIGTERM");
             await child.exited;
-            const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
-            if (hits !== 0 || !trace.includes("err=TlsInitializationFailed")) failures.push(`seed ${i}: expected reject, got hits=${hits}`);
+            if (hits !== 0 || !sawTlsErr()) failures.push(`seed ${i}: expected reject, got hits=${hits}`);
           }
         } finally {
           tls.stop(true);
@@ -3130,6 +3140,65 @@ describe("custom connection behind a private CA", () => {
       };
     });
     await runNameConstraintCases(cases);
+  }, 120000);
+
+  test("fixed-seed randomized RSA leaf keyUsage sets require digitalSignature or omitted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-rsa-ku-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args.join(" ")} failed: ${res.stderr}`);
+    };
+    const keyPath = join(dir, "rsa.key");
+    ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", keyPath]);
+    const caPath = join(dir, "ca.pem");
+    writeFileSync(join(dir, "ca.cnf"), "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=ku-ca\n[ext]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n");
+    ossl(["req", "-x509", "-new", "-key", keyPath, "-days", "2", "-sha256", "-config", "ca.cnf", "-out", caPath]);
+    const keyPem = readFileSync(keyPath, "utf8");
+    const bits = ["digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment", "keyAgreement"];
+    let s = 0x2026122b;
+    const next = (n: number) => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s % n; };
+    const f = fixture();
+    const failures: string[] = [];
+    const wantText = "fx: the server's certificate does not allow digital signatures";
+    try {
+      for (let i = 0; i < 8; i++) {
+        const omit = i === 0;
+        const chosen = omit ? [] : i === 1 ? ["keyEncipherment"] : bits.filter(() => next(2) === 1);
+        if (!omit && chosen.length === 0) chosen.push("dataEncipherment");
+        const exts = ["basicConstraints=CA:FALSE", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"];
+        if (!omit) exts.push(`keyUsage=${chosen.join(",")}`);
+        writeFileSync(join(dir, `l${i}.cnf`), exts.join("\n") + "\n");
+        ossl(["req", "-new", "-key", keyPath, "-subj", `/CN=l-${i}`, "-out", `l${i}.csr`]);
+        ossl(["x509", "-req", "-in", `l${i}.csr`, "-CA", caPath, "-CAkey", keyPath, "-set_serial", `${i + 1}`, "-days", "2", "-sha256", "-extfile", `l${i}.cnf`, "-out", `l${i}.pem`]);
+        const accept = omit || chosen.includes("digitalSignature");
+        let hits = 0;
+        const tls = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          tls: { cert: readFileSync(join(dir, `l${i}.pem`), "utf8"), key: keyPem },
+          async fetch(req) { hits += 1; return completion((await req.json()).model, "ok"); },
+        });
+        const tracePath = join(dir, `ku-${i}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+        f.save();
+        try {
+          const run = await runFx(["ask", "--no-save", "hi"], {
+            cwd: f.workspace,
+            env: { ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" },
+            timeoutMs: 4000,
+          });
+          if (accept ? (run.code !== 0 || hits !== 1) : (run.code === 0 || run.code === null || hits !== 0 || !run.stderr.includes(wantText))) {
+            failures.push(`ku-${i} (${chosen.join(",") || "none"}): accept=${accept} code=${run.code} hits=${hits} stderr=${run.stderr.trim()}`);
+          }
+        } finally {
+          tls.stop(true);
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 120000);
 });
 

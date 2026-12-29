@@ -26,6 +26,9 @@ pub const unusable_file_text = "SSL_CERT_FILE is set but could not be read or ha
 /// The words every surface shows for `error.CertificateBundleLoadFailure`.
 pub const load_failed_text = "couldn't load trusted certificates";
 
+/// The words every surface shows for `error.TlsCertificateKeyUsageNotAllowed`.
+pub const cert_key_usage_text = "the server's certificate does not allow digital signatures";
+
 /// The system-store scan that `load` runs. `Bundle.rescan` in production.
 const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp) Bundle.RescanError!void;
 
