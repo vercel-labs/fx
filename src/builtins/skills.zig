@@ -306,24 +306,111 @@ noinline fn logCloneTempDirFailed(stage: []const u8, err: anyerror, path: []cons
     debug_trace.logf("skills", "clone temp dir failed stage={s} err={t} path={s}", .{ stage, err, path });
 }
 
-fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8, stop: InstallStop) !InstallResult {
-    try io_mod.makeDirRecursive(skills_dir);
+const clone_temp_dir_prefix = "fx-skill-install-";
+const clone_temp_dir_random_bytes = 16;
+const clone_temp_dir_leaf_len = clone_temp_dir_prefix.len + clone_temp_dir_random_bytes * 2;
 
-    const tmp_dir = try alloc.print("/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
-    defer alloc.free(tmp_dir);
-    debug_trace.logf("skills", "clone temp dir ready owned=false mode=none path={s}", .{tmp_dir});
-    defer {
-        if (std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir)) |_| {
-            debug_trace.logf("skills", "clone temp dir removed owned=false path={s}", .{tmp_dir});
-        } else |err| {
-            logCloneTempDirFailed("cleanup", err, tmp_dir);
-        }
+fn resolveCloneTempBase() []const u8 {
+    return io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp";
+}
+
+noinline fn writeHexLower(out: []u8, src: []const u8) void {
+    const digits = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        out[i * 2] = digits[b >> 4];
+        out[i * 2 + 1] = digits[b & 0xf];
+    }
+}
+
+fn formatCloneTempLeaf(entropy: [clone_temp_dir_random_bytes]u8) [clone_temp_dir_leaf_len]u8 {
+    var leaf: [clone_temp_dir_leaf_len]u8 = undefined;
+    @memcpy(leaf[0..clone_temp_dir_prefix.len], clone_temp_dir_prefix);
+    writeHexLower(leaf[clone_temp_dir_prefix.len..], &entropy);
+    return leaf;
+}
+
+/// Exclusive 0o700 clone directory pinned to its canonicalized parent handle; call deinit to remove and free it.
+const CloneTempDir = struct {
+    parent: std.Io.Dir,
+    path: []u8,
+
+    fn create(alloc: Allocator) !CloneTempDir {
+        const zio = io_mod.getIo();
+        var entropy: [clone_temp_dir_random_bytes]u8 = undefined;
+        zio.randomSecure(&entropy) catch |err| {
+            logCloneTempDirFailed("entropy", err, "");
+            return err;
+        };
+        return createAt(alloc, resolveCloneTempBase(), entropy);
     }
 
+    fn createAt(alloc: Allocator, raw_base: []const u8, entropy: [clone_temp_dir_random_bytes]u8) !CloneTempDir {
+        const zio = io_mod.getIo();
+        // Reject embedded NUL bytes before passing to realpathAlloc, which expects a C string.
+        if (std.mem.findScalar(u8, raw_base, 0) != null) {
+            logCloneTempDirFailed("resolve", error.BadPathName, "");
+            return error.BadPathName;
+        }
+        if (!std.Io.Dir.path.isAbsolute(raw_base)) {
+            logCloneTempDirFailed("resolve", error.InvalidPath, raw_base);
+            return error.InvalidPath;
+        }
+        const base = io_mod.realpathAlloc(alloc, raw_base) catch |err| {
+            logCloneTempDirFailed("resolve", err, raw_base);
+            return err;
+        };
+        const leaf = formatCloneTempLeaf(entropy);
+        var parent: std.Io.Dir = undefined;
+        const path = blk: {
+            defer alloc.free(base);
+            // Opened without .iterate (O_PATH on Linux); only valid as a dirfd for *at operations.
+            parent = io_mod.openDirAbsoluteNoFollow(base, .{}) catch |err| {
+                logCloneTempDirFailed("open", err, base);
+                return err;
+            };
+            errdefer parent.close(zio);
+            // Allocate path before createDir so OOM cannot leave an empty directory behind.
+            break :blk try std.Io.Dir.path.join(alloc, &.{ base, &leaf });
+        };
+        errdefer {
+            alloc.free(path);
+            parent.close(zio);
+        }
+
+        // Fail closed on PathAlreadyExists without retrying or deleting any existing entry.
+        parent.createDir(zio, &leaf, .fromMode(0o700)) catch |err| {
+            logCloneTempDirFailed("create", err, path);
+            return err;
+        };
+        debug_trace.logf("skills", "clone temp dir ready owned=true mode=0700 path={s}", .{path});
+        return .{ .parent = parent, .path = path };
+    }
+
+    noinline fn deinit(self: *CloneTempDir, alloc: Allocator) void {
+        const zio = io_mod.getIo();
+        const leaf = self.path[self.path.len - clone_temp_dir_leaf_len ..];
+        const prev = zio.swapCancelProtection(.blocked);
+        if (self.parent.deleteTree(zio, leaf)) |_| {
+            debug_trace.logf("skills", "clone temp dir removed owned=true path={s}", .{self.path});
+        } else |err| {
+            logCloneTempDirFailed("cleanup", err, self.path);
+        }
+        _ = zio.swapCancelProtection(prev);
+        self.parent.close(zio);
+        alloc.free(self.path);
+        self.* = undefined;
+    }
+};
+
+fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8, stop: InstallStop) !InstallResult {
     const git_url = try cloneUrlForSource(alloc, url);
     defer alloc.free(git_url);
+    try io_mod.makeDirRecursive(skills_dir);
 
-    const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, tmp_dir };
+    var clone_dir = try CloneTempDir.create(alloc);
+    defer clone_dir.deinit(alloc);
+
+    const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, clone_dir.path };
     const term = try runClone(alloc, &argv, stop);
 
     switch (term) {
@@ -333,7 +420,7 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
 
     const copy = try beginCopy(stop);
     defer copy.end();
-    return installFromDirectory(alloc, skills_dir, tmp_dir, extractRepoName(url), filter);
+    return installFromDirectory(alloc, skills_dir, clone_dir.path, extractRepoName(url), filter);
 }
 
 fn installFromDirectory(alloc: Allocator, skills_dir: []const u8, source_dir: []const u8, fallback_name: []const u8, filter: ?[]const u8) !InstallResult {
