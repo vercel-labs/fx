@@ -7153,6 +7153,7 @@ test "workspace access sync: seeded concurrent installs and scopeCopy stay coher
     const Ctx = struct {
         app: *FakeApp,
         valid: *const [4]WsAccess,
+        max_reads: ?usize = null,
         stop: std.atomic.Value(bool) = .init(false),
         failed: std.atomic.Value(bool) = .init(false),
         reads: std.atomic.Value(usize) = .init(0),
@@ -7161,7 +7162,8 @@ test "workspace access sync: seeded concurrent installs and scopeCopy stay coher
             var ra = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer ra.deinit();
             ready.set(io_mod.getIo());
-            while (!ctx.stop.load(.acquire)) {
+            var local_reads: usize = 0;
+            while (!ctx.stop.load(.acquire) and (ctx.max_reads == null or local_reads < ctx.max_reads.?)) : (local_reads += 1) {
                 _ = ra.reset(.retain_capacity);
                 const snap = WsRt.scopeCopy(ctx.app, ra.allocator()) catch {
                     ctx.failed.store(true, .release);
@@ -7191,7 +7193,11 @@ test "workspace access sync: seeded concurrent installs and scopeCopy stay coher
         .{ .traced = false, .ops = 2000 },
     };
     for (phases) |phase| {
-        var ctx: Ctx = .{ .app = &app, .valid = &templates };
+        var ctx: Ctx = .{
+            .app = &app,
+            .valid = &templates,
+            .max_reads = if (phase.traced) 256 else null,
+        };
         var ready = [2]std.Io.Event{ .unset, .unset };
         var had_old = false;
         var expected_frees: usize = 0;
@@ -7224,6 +7230,7 @@ test "workspace access sync: seeded concurrent installs and scopeCopy stay coher
             try std.testing.expectEqual(expected_frees, counts.frees);
             try std.testing.expect(counts.unchanged >= 1);
             try std.testing.expect(counts.snapshots >= 2);
+            try std.testing.expectEqual(1 + ctx.reads.load(.monotonic), counts.snapshots);
         }
     }
 }
