@@ -4757,6 +4757,41 @@ noinline fn settleParallelPermissionDenied(
     if (hook_retry) try runtime_tool_batch.appendToolNotice(arena, step_batch, try runtime_user_hooks.deniedRetryNote(arena, parallel_call));
 }
 
+// Only builtin read-only tools enter `.read_only` groups, so `.host` tools named `"vision"` stay blocked.
+noinline fn validateParallelAuthority(
+    execution_authority: *const ?command_admission.ToolExecutionAuthority,
+    is_read_only_group: bool,
+    call_name: []const u8,
+) !*const command_admission.ToolExecutionAuthority {
+    const authority = if (execution_authority.*) |*value| value else return error.MissingToolExecutionAuthority;
+    const allow_vision_paths = is_read_only_group and std.mem.eql(u8, call_name, "vision");
+    return switch (authority.*) {
+        .ordinary => authority,
+        .vision_paths => if (allow_vision_paths) authority else error.UnexpectedCommandExecutionAuthority,
+        .run_command, .file_mutation => error.UnexpectedCommandExecutionAuthority,
+    };
+}
+
+noinline fn recordAlwaysGrant(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    local_grants: *std.ArrayList(PermissionGrant),
+    workspace_root: []const u8,
+    call: ToolCall,
+    permission_outcome: *const command_admission.PermissionOutcome,
+    authority: *const command_admission.ToolExecutionAuthority,
+    advertised_dynamic_tool_names: []const []const u8,
+) !void {
+    if (authority.* == .vision_paths) {
+        for (authority.vision_paths.targets) |target| {
+            try runtime_tool_admission.applyInitialSessionGrants(deps, arena, local_grants, workspace_root, call, permission_outcome.mcp_permission, target.canonical_path, permission_outcome.human_approval.shell_epoch);
+        }
+        return;
+    }
+    const target_path = try deps.permission_target_for_call(deps.ctx, arena, call, advertised_dynamic_tool_names);
+    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, local_grants, workspace_root, call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
+}
+
 fn rejectPermissionForLiveAuthority(
     outcome: *command_admission.PermissionOutcome,
 ) void {
@@ -20746,18 +20781,13 @@ fn processQueuedPromptLoop(
                         continue;
                     }
 
+                    const parallel_authority = try validateParallelAuthority(&permission_outcome.execution_authority, parallel_group.kind == .read_only, parallel_call.name);
                     if (decision == .always) {
-                        const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
+                        try recordAlwaysGrant(deps, arena, &local_grants, config.workspace_root, parallel_call, &permission_outcome, parallel_authority, advertised_dynamic_tool_names);
                     }
 
                     if (!parallel_status_started[group_index]) {
                         parallel_status_started[group_index] = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, parallel_call, null, advertised_dynamic_tool_names);
-                    }
-                    const parallel_authority = permission_outcome.execution_authority orelse
-                        return error.MissingToolExecutionAuthority;
-                    if (parallel_authority != .ordinary) {
-                        return error.UnexpectedCommandExecutionAuthority;
                     }
                     const classification_complete = if (preparation_batch.preparations[tool_call_index + group_index]) |preparation|
                         switch (preparation) {
@@ -20780,6 +20810,7 @@ fn processQueuedPromptLoop(
                     } else {
                         try executable_calls.append(tool_call_arena, parallel_call);
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
+                            .authority = parallel_authority.*,
                             .permission_mode = action_permission_mode,
                             .classification_complete = classification_complete,
                             .expected_read_identity = permission_outcome.expected_read_identity,
@@ -20840,11 +20871,10 @@ fn processQueuedPromptLoop(
                                 latest_generation_stale = true;
                                 continue;
                             }
+                            const revalidated_authority = try validateParallelAuthority(&revalidated.execution_authority, parallel_group.kind == .read_only, slot.call.name);
                             if (revalidated.decision == .always and slot.permission_outcome.decision != .always) {
-                                const target_path = try deps.permission_target_for_call(deps.ctx, arena, slot.call, advertised_dynamic_tool_names);
-                                try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, slot.call, revalidated.mcp_permission, target_path, revalidated.human_approval.shell_epoch);
+                                try recordAlwaysGrant(deps, arena, &local_grants, config.workspace_root, slot.call, &revalidated, revalidated_authority, advertised_dynamic_tool_names);
                             }
-                            if ((revalidated.execution_authority orelse return error.MissingToolExecutionAuthority) != .ordinary) return error.UnexpectedCommandExecutionAuthority;
                             slot.permission_outcome = revalidated;
                             slot.permission_mode = permissionModeForAction(job.permission_mode, root_live_permission_mode, if (slot.live_authority) |resolved| resolved.authority.permission_mode else null);
                         }
@@ -20856,6 +20886,7 @@ fn processQueuedPromptLoop(
                         if (parallel_group.kind == .read_only and slot.permission_mode == .ask) has_ask_read_only_state = true;
                         try executable_calls.append(tool_call_arena, slot.call);
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
+                            .authority = slot.permission_outcome.execution_authority.?,
                             .live_authority = if (slot.live_authority) |resolved| resolved.authority else null,
                             .permission_mode = slot.permission_mode,
                             .session_grants = if (slot.live_authority) |resolved| resolved.authority.grants else local_grants.items,
@@ -22134,22 +22165,8 @@ fn processQueuedPromptLoop(
                         offer.grants,
                         permission_outcome.human_approval.shell_epoch,
                     );
-                } else if (execution_authority == .vision_paths) {
-                    for (execution_authority.vision_paths.targets) |target| {
-                        try runtime_tool_admission.applyInitialSessionGrants(
-                            deps,
-                            arena,
-                            &local_grants,
-                            config.workspace_root,
-                            tool_call,
-                            permission_outcome.mcp_permission,
-                            target.canonical_path,
-                            permission_outcome.human_approval.shell_epoch,
-                        );
-                    }
                 } else {
-                    const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
+                    try recordAlwaysGrant(deps, arena, &local_grants, config.workspace_root, tool_call, &permission_outcome, &execution_authority, advertised_dynamic_tool_names);
                 }
             }
 
