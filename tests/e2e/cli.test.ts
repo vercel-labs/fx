@@ -9039,6 +9039,9 @@ describe("cli: logout", () => {
     for (const line of text.split("\n")) {
       const m = re.exec(line);
       if (m) events.push({ status: Number(m[1]), ok: m[2] === "true" });
+      else if (line.includes("oauth_revoke_result")) {
+        throw new Error(`malformed revoke trace line: ${line}`);
+      }
     }
     return events;
   }
@@ -9104,8 +9107,13 @@ describe("cli: logout", () => {
 
   async function startRawClose204Server(loginPath: string) {
     let requests = 0;
+    let requestLine = "";
     let localSessionPresent: boolean | null = null;
+    const sockets = new Set<{ destroy(): void }>();
     const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
       let buf = Buffer.alloc(0);
       let responded = false;
       socket.on("data", (chunk) => {
@@ -9119,18 +9127,29 @@ describe("cli: logout", () => {
         if (buf.length < headEnd + 4 + need) return;
         responded = true;
         requests += 1;
+        requestLine = head.split("\r\n", 1)[0] ?? "";
         localSessionPresent = existsSync(loginPath);
         socket.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
       });
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
     const addr = server.address();
     if (!addr || typeof addr === "string") throw new Error("unexpected socket address");
     return {
       revokeUrl: `http://127.0.0.1:${addr.port}/revoke`,
       getRequests: () => requests,
+      getRequestLine: () => requestLine,
       getLocalSessionPresent: () => localSessionPresent,
-      stop: () => new Promise<void>((resolve) => server.close(() => resolve())),
+      stop: () => {
+        for (const s of sockets) s.destroy();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      },
     };
   }
 
@@ -9265,8 +9284,10 @@ describe("cli: logout", () => {
         expect(res.code, ctx).toBe(0);
         expect(res.stdout, ctx).toBe(codex.stdout);
         expect(res.stderr, ctx).toBe("");
+        expect(existsSync(rawLogin), ctx).toBe(false);
         expect(existsSync(rawKept), ctx).toBe(false);
         expect(rawServer.getRequests(), ctx).toBe(1);
+        expect(rawServer.getRequestLine(), ctx).toMatch(/^POST \/revoke HTTP\/1\.[01]$/);
         expect(rawServer.getLocalSessionPresent(), ctx).toBe(false);
         expect(events, ctx).toEqual([{ status: 204, ok: true }]);
         expect(trace, ctx).not.toContain(codex.refreshToken);
@@ -9292,27 +9313,35 @@ describe("cli: logout", () => {
           env: logoutEnv(retryReal, t1, codex.envFor(retryServer.revokeUrl)),
           timeoutMs: 15_000,
         });
-        const e1 = parseRevokeTraceEvents(readTraceIfPresent(t1));
-        const c1 = `codex:retry1 events=${JSON.stringify(e1)} stderr=${JSON.stringify(r1.stderr)}`;
+        const raw1 = readTraceIfPresent(t1);
+        const e1 = parseRevokeTraceEvents(raw1);
+        const c1 =
+          `codex:retry1 trace=${t1} events=${JSON.stringify(e1)} ` +
+          `stderr=${JSON.stringify(r1.stderr)}`;
         expect(r1.code, c1).toBe(0);
         expect(r1.stdout, c1).toBe(codex.stdout);
         expect(r1.stderr, c1).toBe(codex.warn);
         expect(existsSync(retryKept), c1).toBe(true);
         expect(e1, c1).toEqual([{ status: 503, ok: false }]);
+        expect(raw1, c1).not.toContain(codex.tokens[0]!);
 
         const r2 = await runFx(codex.argv, {
           cwd: retryReal,
           env: logoutEnv(retryReal, t2, codex.envFor(retryServer.revokeUrl)),
           timeoutMs: 15_000,
         });
-        const e2 = parseRevokeTraceEvents(readTraceIfPresent(t2));
-        const c2 = `codex:retry2 events=${JSON.stringify(e2)} stderr=${JSON.stringify(r2.stderr)}`;
+        const raw2 = readTraceIfPresent(t2);
+        const e2 = parseRevokeTraceEvents(raw2);
+        const c2 =
+          `codex:retry2 trace=${t2} events=${JSON.stringify(e2)} ` +
+          `stderr=${JSON.stringify(r2.stderr)}`;
         expect(r2.code, c2).toBe(0);
         expect(r2.stdout, c2).toBe("No Codex login session found.\n");
         expect(r2.stderr, c2).toBe("");
         expect(existsSync(retryKept), c2).toBe(false);
         expect(retryServer.posts.length, c2).toBe(2);
         expect(e2, c2).toEqual([{ status: 204, ok: true }]);
+        expect(raw2, c2).not.toContain(codex.tokens[0]!);
       } finally {
         retryServer.stop();
         cleanupIsolatedTestHome(retryHome);
