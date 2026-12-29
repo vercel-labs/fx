@@ -1019,6 +1019,19 @@ describe("fx ask presentation", () => {
     };
     const shellTool = firstRequest.tools.find(({ name }) => name === "shell");
     const shellSchema = shellTool?.inputSchema;
+    const statusResult = await runFx(["status", "--json"], {
+      cwd: root.workspace,
+      env: {
+        HOME: root.home,
+        FX_HOME: join(root.home, ".fx"),
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(statusResult.code, statusResult.stderr).toBe(0);
+    const isDevBuild = JSON.parse(statusResult.stdout).build_channel === "dev";
     // No-save asks advertise the process-only fields, flat with one action enum.
     expect(Object.keys(shellSchema?.properties ?? {})).toEqual([
       "action",
@@ -1029,6 +1042,7 @@ describe("fx ask presentation", () => {
       "timeout_ms",
       "session_id",
       "force",
+      ...(isDevBuild ? ["run_in_background"] : []),
     ]);
     expect(shellSchema?.required).toEqual(["action"]);
     expect(shellSchema?.additionalProperties).toBe(false);

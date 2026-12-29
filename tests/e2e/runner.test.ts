@@ -52,10 +52,33 @@ afterAll(() => {
   rmSync(testBase, { recursive: true, force: true });
 });
 
+function detectDevBuild(): boolean {
+  if (!existsSync(FX_BIN)) return process.env.FX_E2E_BUILD_CHANNEL === "dev";
+  const home = mkdtempSync(join(tmpdir(), "fx-runner-ch-"));
+  try {
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const res = bunSpawnFxSync(["status", "--json"], {
+      env: {
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        NO_COLOR: "1",
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+      },
+    });
+    if (res.exitCode !== 0) return process.env.FX_E2E_BUILD_CHANNEL === "dev";
+    return JSON.parse(res.stdout.toString("utf8")).build_channel === "dev";
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+const DEV_BG_KEYS = detectDevBuild() ? ["run_in_background"] : [];
+
 // The `shell` schema a surface advertises, as property names in order.
 // `fx ask --no-save` gets the process-only form; the TUI and ACP get the full form.
 // The runner field comes last in both when it is on.
-const ASK_KEYS = ["action", "command", "cwd", "profile", "yield_time_ms", "timeout_ms", "session_id", "force"];
+const ASK_KEYS = ["action", "command", "cwd", "profile", "yield_time_ms", "timeout_ms", "session_id", "force", ...DEV_BG_KEYS];
 const FULL_KEYS = [
   "action",
   "command",
@@ -69,6 +92,7 @@ const FULL_KEYS = [
   "session_id",
   "chars",
   "force",
+  ...DEV_BG_KEYS,
 ];
 const RUNNER_PROPERTY = {
   type: "string",
@@ -657,18 +681,7 @@ describe("phase 2 attacks on the runner field", () => {
     // A child gets the full shell schema, as it did before the runner work: its
     // projection never used the process-only variant. Only `runner` is new.
     expect(Object.keys(schema?.properties ?? {})).toEqual([
-      "action",
-      "command",
-      "cwd",
-      "profile",
-      "shell",
-      "tty",
-      "yield_time_ms",
-      "timeout_ms",
-      "reload",
-      "session_id",
-      "chars",
-      "force",
+      ...FULL_KEYS,
       "runner",
     ]);
   }, TIMEOUT * 2);

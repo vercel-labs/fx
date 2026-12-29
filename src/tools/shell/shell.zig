@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 const host_target = @import("../../core/hosts/target.zig");
 const experiment_build = @import("../../core/config/experiment_build.zig");
 const has_runner = experiment_build.included and !host_target.is_wasm;
-const has_run_in_background = experiment_build.native and !host_target.is_wasm;
+pub const has_run_in_background = experiment_build.native and !host_target.is_wasm;
 const fx_version = @import("../../version.zig").version;
 const command_admission = @import("../../core/permissions/command_admission.zig");
 const command_contract = @import("../../core/execution/command_contract.zig");
@@ -75,16 +75,16 @@ const Input = struct {
     yield_time_ms: u32 = managed_contract.default_yield_time_ms,
     timeout_ms: ?u64 = null,
     reload: bool = false,
+    run_in_background: if (has_run_in_background) bool else void = if (has_run_in_background) false else {},
     session_id: ?[]const u8 = null,
     chars: ?[]const u8 = null,
     force: bool = false,
 };
 
 const public_field_names = blk: {
-    const field_names = @typeInfo(Input).@"struct".field_names;
-    var names: [field_names.len][]const u8 = undefined;
-    for (field_names, 0..) |field_name, index| names[index] = field_name;
-    break :blk names;
+    var names: []const []const u8 = &.{};
+    for (@typeInfo(Input).@"struct".field_names, @typeInfo(Input).@"struct".field_types) |name, T| names = if (T != void) names ++ &[_][]const u8{name} else names;
+    break :blk names[0..names.len].*;
 };
 
 const ActionFieldContract = struct {
@@ -93,7 +93,7 @@ const ActionFieldContract = struct {
     conflicts: []const tool_result_errors.TerminalActionFieldConflict = &.{},
 };
 
-const run_fields = [_][]const u8{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" };
+const run_fields = [_][]const u8{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" } ++ if (has_run_in_background) [_][]const u8{"run_in_background"} else [_][]const u8{};
 const run_fields_with_runner = run_fields ++ [_][]const u8{runner_key};
 
 fn runFields(runner_field: bool) []const []const u8 {
@@ -236,6 +236,7 @@ fn fieldsFitAction(object: std.json.ObjectMap, contract: ActionFieldContract, em
     var fields = object.iterator();
     while (fields.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, runner_key)) continue;
+        if (comptime has_run_in_background) if (std.mem.eql(u8, entry.key_ptr.*, "run_in_background") and entry.value_ptr.* == .bool) continue;
         if (isAbsentValue(entry.value_ptr.*)) continue;
         if (containsFieldName(contract.allowed, entry.key_ptr.*)) continue;
         if (empty_fields == .ignored_outside_action and isDroppableOutsideAction(entry.key_ptr.*, entry.value_ptr.*)) continue;
@@ -259,6 +260,7 @@ fn isAbsentValue(value: std.json.Value) bool {
 /// Unknown names still reach the field check, since they can carry intent
 /// that dropping would lose.
 fn isDroppableOutsideAction(name: []const u8, value: std.json.Value) bool {
+    if (comptime has_run_in_background) if (std.mem.eql(u8, name, "run_in_background") and value == .bool) return true;
     return containsFieldName(public_field_names[1..], name) and tool_args.isEmptyArgumentValue(value);
 }
 
@@ -656,7 +658,7 @@ fn parseStrictValue(comptime T: type, value: std.json.Value) error{InvalidValue}
             var out: T = undefined;
             var seen: usize = 0;
             inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
-                if (value.object.get(name)) |field_value| {
+                if (comptime FieldType == void) @field(out, name) = {} else if (value.object.get(name)) |field_value| {
                     @field(out, name) = try parseStrictValue(FieldType, field_value);
                     seen += 1;
                 } else if (attrs.defaultValue(FieldType)) |default| {
@@ -824,6 +826,7 @@ fn requestCorrectionFor(
     var canonical: std.json.ObjectMap = .empty;
     const input_info = @typeInfo(Input).@"struct";
     inline for (input_info.field_names, input_info.field_types) |field_name, field_type| {
+        if (comptime field_type == void) continue;
         if (object.get(field_name)) |original| {
             var value = original;
             const T = if (@typeInfo(field_type) == .optional) @typeInfo(field_type).optional.child else field_type;
@@ -1084,12 +1087,12 @@ pub fn call(
     return switch (input.action) {
         .run => blk: {
             const run_input = runInputFor(ctx, input);
-            if (!input.tty and input.yield_time_ms > 0 and input.yield_time_ms < managed_contract.min_captured_run_yield_time_ms) {
+            if ((if (comptime has_run_in_background) !input.run_in_background else true) and !input.tty and input.yield_time_ms > 0 and input.yield_time_ms < managed_contract.min_captured_run_yield_time_ms) {
                 debug_trace.logf("shell", "shell run yield floored requested_ms={d} effective_ms={d} trailing={}", .{ input.yield_time_ms, run_input.yield_time_ms, ctx.has_trailing_ready_call });
             }
             if (comptime has_run_in_background) debug_trace.eventf("shell", "run_dispatch", .{}, "v=1 tty={} bg={} requested_ms={d} effective_ms={d} deferred={} call_id={s}", .{
                 input.tty,
-                false,
+                input.run_in_background,
                 input.yield_time_ms,
                 run_input.yield_time_ms,
                 !run_input.tty and ctx.defer_wait and run_input.yield_time_ms > 0 and ctx.pending_call_sink != null,
@@ -1512,6 +1515,7 @@ fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
     else
         input.yield_time_ms;
     result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, requested_ms);
+    if (if (comptime has_run_in_background) input.run_in_background else false) result.yield_time_ms = 0;
     return result;
 }
 
@@ -3937,15 +3941,24 @@ fn sessionPresentation(
 }
 
 test "shell action fields are closed and command authority covers every run" {
+    const expected_run: []const []const u8 = if (has_run_in_background)
+        &.{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload", "run_in_background" }
+    else
+        &.{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" };
     try std.testing.expectEqualSlices(
         []const u8,
-        &.{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" },
+        expected_run,
         actionFieldContract(.run).allowed,
     );
     try std.testing.expectEqualSlices(
         []const u8,
         &.{ "action", "session_id", "chars", "yield_time_ms" },
         actionFieldContract(.interact).allowed,
+    );
+    try std.testing.expectEqualSlices(
+        []const u8,
+        &.{ "action", "session_id", "force" },
+        actionFieldContract(.stop).allowed,
     );
 }
 
@@ -4946,6 +4959,9 @@ fn expectDecodedMatchesStrictJson(arena: Allocator, raw_json: []const u8, decode
         } else if (std.mem.eql(u8, key, "force")) {
             if (value != .bool) return error.TestUnexpectedResult;
             try std.testing.expectEqual(decoded.force, value.bool);
+        } else if (has_run_in_background and std.mem.eql(u8, key, "run_in_background")) {
+            if (value != .bool) return error.TestUnexpectedResult;
+            try std.testing.expectEqual(decoded.action == .run and value.bool, decoded.run_in_background);
         } else if (std.mem.eql(u8, key, "yield_time_ms")) {
             if (value != .number_string or !isAsciiDigits(value.number_string)) return error.TestUnexpectedResult;
             const parsed_wait = std.fmt.parseInt(u32, value.number_string, 10) catch return error.TestUnexpectedResult;
@@ -4990,6 +5006,7 @@ fn expectDecodedMatchesStrictJson(arena: Allocator, raw_json: []const u8, decode
     if (raw.object.get("tty") == null) try std.testing.expect(!decoded.tty);
     if (raw.object.get("reload") == null) try std.testing.expect(!decoded.reload);
     if (raw.object.get("force") == null) try std.testing.expect(!decoded.force);
+    if (comptime has_run_in_background) if (raw.object.get("run_in_background") == null) try std.testing.expect(!decoded.run_in_background);
     if (raw.object.get("yield_time_ms") == null) {
         try std.testing.expectEqual(defaultYieldTime(decoded.action), decoded.yield_time_ms);
     }
@@ -5929,6 +5946,455 @@ test "shell wait cap fuzz covers random, broken, and quiet poll laws" {
         try std.testing.expect(done.end == .ceiling and done.crossed == (step.eff >= limit));
     }
     try std.testing.expect(seen_capped and seen_floored and seen_passthrough and seen_acp_capped and seen_zero);
+}
+
+test "shell run_dispatch trace event fires on run" {
+    if (comptime !has_run_in_background) return;
+    const alloc = std.testing.allocator;
+    var trace_file = try debug_trace.TestTraceFile.start(alloc, "run-dispatch.log", "shell");
+    defer trace_file.deinit(alloc);
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var env_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer env_arena_state.deinit();
+    const env_arena = env_arena_state.allocator();
+    const environment = try commandEnvironment(env_arena, .{ .allocator = alloc, .workspace_root = "/tmp" }, .clean);
+    const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = "true",
+            .resolved_cwd = try resolveCwd(env_arena, .{ .allocator = alloc, .workspace_root = "/tmp" }, "/tmp", false),
+            .target_os = builtin.target.os.tag,
+            .environment = environment,
+        }),
+        .source = .yolo,
+    } };
+    const decoded = try decode(
+        .{ .allocator = alloc, .scratch_allocator = alloc },
+        "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"/tmp\",\"profile\":\"clean\"}",
+    );
+    const input = switch (decoded) {
+        .input => |in| in,
+        .failure => |reason| {
+            defer alloc.free(reason);
+            std.debug.print("unexpected decode failure: {s}\n", .{reason});
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer input.deinit(alloc);
+    const res = try call(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = "/tmp",
+        .tool_call_id = "rb-dispatch-1",
+        .terminal_transport_role = .headless,
+        .managed_executions = &runtime,
+        .execution_authority = .{ .run_command = authority },
+        .max_command_output_bytes = 4096,
+    }, input);
+    defer res.deinit(alloc);
+    _ = try expectSuccessText(res);
+    const trace = try trace_file.finish(alloc, 1 << 20);
+    defer alloc.free(trace);
+    _ = try traceLineWith(
+        trace,
+        "[shell] event=run_dispatch",
+        "v=1 tty=false bg=false requested_ms=30000 effective_ms=30000 deferred=false call_id=rb-dispatch-1",
+    );
+}
+
+test "shell run_in_background decode override ignore and infer" {
+    if (comptime !has_run_in_background) return;
+    const alloc = std.testing.allocator;
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .scratch_allocator = alloc };
+    const H = struct {
+        fn decodeOk(a: Allocator, c: tool_dispatch.DispatchContext, raw: []const u8) !tool_dispatch.ToolInput {
+            return switch (try decode(c, raw)) {
+                .input => |in| in,
+                .failure => |reason| {
+                    defer a.free(reason);
+                    std.debug.print("expected decode ok for {s}, got: {s}\n", .{ raw, reason });
+                    return error.TestUnexpectedResult;
+                },
+            };
+        }
+
+        fn expectInvalid(a: Allocator, c: tool_dispatch.DispatchContext, raw: []const u8, needle: ?[]const u8, expect_retry: ?bool) ![]u8 {
+            const failure = decodeFailureText(a, c, raw) catch |err| {
+                std.debug.print("expected decode failure for {s}\n", .{raw});
+                return err;
+            };
+            errdefer a.free(failure);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, failure, .{});
+            defer parsed.deinit();
+            const err_obj = parsed.value.object.get("error").?.object;
+            try std.testing.expectEqualStrings("invalid_shell_request", err_obj.get("code").?.string);
+            try std.testing.expect(!err_obj.get("executed").?.bool);
+            if (expect_retry) |want| {
+                try std.testing.expectEqual(want, err_obj.get("retry_with") != null);
+            }
+            if (needle) |want_problem| {
+                var found = false;
+                for (err_obj.get("problems").?.array.items) |item| {
+                    if (std.mem.eql(u8, item.string, want_problem)) found = true;
+                }
+                if (!found) {
+                    std.debug.print("missing problem \"{s}\" in {s} for {s}\n", .{ want_problem, failure, raw });
+                    return error.TestUnexpectedResult;
+                }
+            }
+            return failure;
+        }
+
+        fn runTraced(a: Allocator, name: []const u8, call_id: []const u8, raw: []const u8) ![]u8 {
+            var trace_file = try debug_trace.TestTraceFile.start(a, name, "shell");
+            defer trace_file.deinit(a);
+            var runtime = managed_execution.Runtime.init(a);
+            defer runtime.deinit();
+            var env_arena_state = std.heap.ArenaAllocator.init(a);
+            defer env_arena_state.deinit();
+            const env_arena = env_arena_state.allocator();
+            const environment = try commandEnvironment(env_arena, .{ .allocator = a, .workspace_root = "/tmp" }, .clean);
+            const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+                .fingerprint = .init(.{
+                    .command = "true",
+                    .resolved_cwd = try resolveCwd(env_arena, .{ .allocator = a, .workspace_root = "/tmp" }, "/tmp", false),
+                    .target_os = builtin.target.os.tag,
+                    .environment = environment,
+                }),
+                .source = .yolo,
+            } };
+            const in = try decodeOk(a, .{ .allocator = a, .scratch_allocator = a }, raw);
+            defer in.deinit(a);
+            const res = try call(.{
+                .allocator = a,
+                .scratch_allocator = a,
+                .workspace_root = "/tmp",
+                .tool_call_id = call_id,
+                .terminal_transport_role = .headless,
+                .managed_executions = &runtime,
+                .execution_authority = .{ .run_command = authority },
+                .max_command_output_bytes = 4096,
+            }, in);
+            defer res.deinit(a);
+            _ = try expectSuccessText(res);
+            return trace_file.finish(a, 1 << 20);
+        }
+    };
+
+    // run + true (omitted yield_time_ms) preserves decoded default 30000 and yields 0 across all roles.
+    {
+        const in = try H.decodeOk(alloc, ctx, "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":true}");
+        defer in.deinit(alloc);
+        const val = in.as(OwnedInput).value;
+        try std.testing.expectEqual(@as(u32, 30_000), val.yield_time_ms);
+        for ([_]terminal_contracts.TransportRole{ .headless, .interactive, .acp }) |role| {
+            const eff = runInputFor(.{ .allocator = alloc, .terminal_transport_role = role, .has_trailing_ready_call = false }, val);
+            try std.testing.expectEqual(@as(u32, 0), eff.yield_time_ms);
+        }
+    }
+
+    // run + true + explicit yield_time_ms preserves bounded decoded value and overrides runInputFor to 0.
+    var buf: [256]u8 = undefined;
+    for ([_]u32{ 0, 1, 500, 15_000, 120_000, 300_000 }) |req| {
+        const raw = try std.mem.print(&buf, "{{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":true,\"yield_time_ms\":{d}}}", .{req});
+        const in = try H.decodeOk(alloc, ctx, raw);
+        defer in.deinit(alloc);
+        const val = in.as(OwnedInput).value;
+        try std.testing.expectEqual(@min(req, @as(u32, 120_000)), val.yield_time_ms);
+        try std.testing.expect(val.yield_time_ms <= 120_000);
+        for ([_]terminal_contracts.TransportRole{ .headless, .acp }) |role| {
+            const eff = runInputFor(.{ .allocator = alloc, .terminal_transport_role = role, .has_trailing_ready_call = false }, val);
+            try std.testing.expectEqual(@as(u32, 0), eff.yield_time_ms);
+        }
+    }
+
+    // run + false / null / "null" match absent, including 10000 ms solo floor for yield_time_ms=5000.
+    {
+        const base_default = try H.decodeOk(alloc, ctx, "{\"action\":\"run\",\"command\":\"true\"}");
+        defer base_default.deinit(alloc);
+        const base_floor = try H.decodeOk(alloc, ctx, "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":5000}");
+        defer base_floor.deinit(alloc);
+        for ([_][]const u8{ "false", "null", "\"null\"" }) |lit| {
+            const raw_d = try std.mem.print(&buf, "{{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":{s}}}", .{lit});
+            const in_d = try H.decodeOk(alloc, ctx, raw_d);
+            defer in_d.deinit(alloc);
+            try std.testing.expectEqualDeep(base_default.as(OwnedInput).value, in_d.as(OwnedInput).value);
+            try std.testing.expectEqual(@as(u32, 30_000), runInputFor(.{ .allocator = alloc, .terminal_transport_role = .headless }, in_d.as(OwnedInput).value).yield_time_ms);
+
+            const raw_f = try std.mem.print(&buf, "{{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":5000,\"run_in_background\":{s}}}", .{lit});
+            const in_f = try H.decodeOk(alloc, ctx, raw_f);
+            defer in_f.deinit(alloc);
+            try std.testing.expectEqualDeep(base_floor.as(OwnedInput).value, in_f.as(OwnedInput).value);
+            try std.testing.expectEqual(@as(u32, 10_000), runInputFor(.{ .allocator = alloc, .terminal_transport_role = .headless }, in_f.as(OwnedInput).value).yield_time_ms);
+        }
+    }
+
+    // run + true + tty / timeout_ms.
+    {
+        const in_tty = try H.decodeOk(alloc, ctx, "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"run_in_background\":true,\"yield_time_ms\":5000}");
+        defer in_tty.deinit(alloc);
+        const eff_tty = runInputFor(.{ .allocator = alloc, .terminal_transport_role = .interactive }, in_tty.as(OwnedInput).value);
+        try std.testing.expectEqual(@as(u32, 0), eff_tty.yield_time_ms);
+        try std.testing.expect(eff_tty.tty);
+
+        const in_to = try H.decodeOk(alloc, ctx, "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":100,\"run_in_background\":true}");
+        defer in_to.deinit(alloc);
+        const eff_to = runInputFor(.{ .allocator = alloc, .terminal_transport_role = .headless }, in_to.as(OwnedInput).value);
+        try std.testing.expectEqual(@as(?u64, 100), eff_to.timeout_ms);
+        try std.testing.expectEqual(@as(u32, 0), eff_to.yield_time_ms);
+    }
+
+    // run + non-bool rejected with no retry_with.
+    for ([_][]const u8{ "\"true\"", "1", "0", "[]", "{}" }) |bad| {
+        const raw = try std.mem.print(&buf, "{{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":{s}}}", .{bad});
+        const failure = try H.expectInvalid(alloc, ctx, raw, "run_in_background must be a boolean.", false);
+        alloc.free(failure);
+    }
+
+    // run + missing command + invalid run_in_background reports both.
+    {
+        const failure = try H.expectInvalid(alloc, ctx, "{\"action\":\"run\",\"run_in_background\":\"yes\"}", "run_in_background must be a boolean.", false);
+        defer alloc.free(failure);
+        try std.testing.expect(std.mem.find(u8, failure, "command is required for run.") != null);
+    }
+
+    // run + true + invalid yield_time_ms rejected; string integer preserves run_in_background in retry_with.
+    {
+        const failure = try H.expectInvalid(alloc, ctx, "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":true,\"yield_time_ms\":\"1000\"}", "yield_time_ms must be an integer.", true);
+        defer alloc.free(failure);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, failure, .{});
+        defer parsed.deinit();
+        const retry = parsed.value.object.get("error").?.object.get("retry_with").?.object;
+        try std.testing.expectEqual(true, retry.get("run_in_background").?.bool);
+        try std.testing.expectEqual(@as(i64, 1000), retry.get("yield_time_ms").?.integer);
+    }
+    for ([_][]const u8{ "-1", "1.5", "4294967296" }) |bad_y| {
+        const raw = try std.mem.print(&buf, "{{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":true,\"yield_time_ms\":{s}}}", .{bad_y});
+        const failure = try H.expectInvalid(alloc, ctx, raw, null, false);
+        alloc.free(failure);
+    }
+
+    // Duplicate run_in_background key rejected.
+    {
+        const failure = try decodeFailureText(alloc, ctx, "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":false,\"run_in_background\":true}");
+        alloc.free(failure);
+    }
+
+    // interact and stop ignore true, false, null, "null", ""; reject 1 and "yes".
+    {
+        const base_int = try H.decodeOk(alloc, ctx, "{\"action\":\"interact\",\"session_id\":\"s1\",\"yield_time_ms\":45000}");
+        defer base_int.deinit(alloc);
+        const base_stop = try H.decodeOk(alloc, ctx, "{\"action\":\"stop\",\"session_id\":\"s1\",\"force\":true}");
+        defer base_stop.deinit(alloc);
+        for ([_][]const u8{ "true", "false", "null", "\"null\"", "\"\"" }) |lit| {
+            const raw_i = try std.mem.print(&buf, "{{\"action\":\"interact\",\"session_id\":\"s1\",\"yield_time_ms\":45000,\"run_in_background\":{s}}}", .{lit});
+            const in_i = try H.decodeOk(alloc, ctx, raw_i);
+            defer in_i.deinit(alloc);
+            try std.testing.expectEqualDeep(base_int.as(OwnedInput).value, in_i.as(OwnedInput).value);
+            try std.testing.expectEqual(@as(u32, 45_000), in_i.as(OwnedInput).value.yield_time_ms);
+
+            const raw_s = try std.mem.print(&buf, "{{\"action\":\"stop\",\"session_id\":\"s1\",\"force\":true,\"run_in_background\":{s}}}", .{lit});
+            const in_s = try H.decodeOk(alloc, ctx, raw_s);
+            defer in_s.deinit(alloc);
+            try std.testing.expectEqualDeep(base_stop.as(OwnedInput).value, in_s.as(OwnedInput).value);
+        }
+        const retry_fail = try H.expectInvalid(alloc, ctx, "{\"action\":\"interact\",\"session_id\":\"s1\",\"run_in_background\":true,\"yield_time_ms\":\"1000\"}", "yield_time_ms must be an integer.", true);
+        defer alloc.free(retry_fail);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, retry_fail, .{});
+        defer parsed.deinit();
+        const retry = parsed.value.object.get("error").?.object.get("retry_with").?.object;
+        try std.testing.expect(retry.get("run_in_background") == null);
+
+        for ([_][]const u8{ "1", "\"yes\"" }) |bad| {
+            const raw_i = try std.mem.print(&buf, "{{\"action\":\"interact\",\"session_id\":\"s1\",\"run_in_background\":{s}}}", .{bad});
+            alloc.free(try H.expectInvalid(alloc, ctx, raw_i, "run_in_background is not accepted for interact.", false));
+            const raw_s = try std.mem.print(&buf, "{{\"action\":\"stop\",\"session_id\":\"s1\",\"run_in_background\":{s}}}", .{bad});
+            alloc.free(try H.expectInvalid(alloc, ctx, raw_s, "run_in_background is not accepted for stop.", false));
+        }
+    }
+
+    // inferAction skips boolean run_in_background.
+    for ([_]struct { raw: []const u8, want: ?[]const u8 }{
+        .{ .raw = "{\"command\":\"x\",\"run_in_background\":true}", .want = "run" },
+        .{ .raw = "{\"session_id\":\"s1\",\"chars\":\"x\",\"run_in_background\":true}", .want = "interact" },
+        .{ .raw = "{\"session_id\":\"s1\",\"chars\":\"\",\"run_in_background\":true}", .want = "interact" },
+        .{ .raw = "{\"session_id\":\"s1\",\"force\":true,\"run_in_background\":true}", .want = "stop" },
+        .{ .raw = "{\"session_id\":\"s1\",\"force\":false,\"run_in_background\":true}", .want = "stop" },
+        .{ .raw = "{\"session_id\":\"s1\",\"run_in_background\":true}", .want = null },
+    }) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.raw, .{});
+        defer parsed.deinit();
+        const got = inferAction(parsed.value.object);
+        if (case.want) |want| {
+            try std.testing.expectEqualStrings(want, got orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(got == null);
+        }
+    }
+
+    // White-box call() trace check for bg=true vs bg=false at yield_time_ms=500.
+    {
+        const trace_true = try H.runTraced(alloc, "rb-true.log", "rb-bg-true", "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"/tmp\",\"profile\":\"clean\",\"run_in_background\":true,\"yield_time_ms\":500}");
+        defer alloc.free(trace_true);
+        _ = try traceLineWith(trace_true, "[shell] event=run_dispatch", "v=1 tty=false bg=true requested_ms=500 effective_ms=0 deferred=false call_id=rb-bg-true");
+        try std.testing.expect(std.mem.find(u8, trace_true, "shell run yield floored") == null);
+
+        const trace_false = try H.runTraced(alloc, "rb-false.log", "rb-bg-false", "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"/tmp\",\"profile\":\"clean\",\"run_in_background\":false,\"yield_time_ms\":500}");
+        defer alloc.free(trace_false);
+        _ = try traceLineWith(trace_false, "[shell] event=run_dispatch", "v=1 tty=false bg=false requested_ms=500 effective_ms=10000 deferred=false call_id=rb-bg-false");
+        try std.testing.expect(std.mem.find(u8, trace_false, "shell run yield floored") != null);
+    }
+}
+
+test "shell run_in_background fuzz fixed seed" {
+    if (comptime !has_run_in_background) return;
+    const alloc = std.testing.allocator;
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .scratch_allocator = alloc };
+    const BgKind = enum { absent, kw_true, kw_false, kw_null, str_null, str_empty, str_true, str_yes, num_one, num_zero, arr, obj };
+    var prng = std.Random.DefaultPrng.init(0x5eed_b91d_4001_0001);
+    const rng = prng.random();
+    const edges = [_]u32{ 0, 1, 500, 9_999, 10_000, 30_000, 120_000, 300_000 };
+    var seen_override, var seen_override_default, var seen_floor_bypass = .{ false, false, false };
+    var seen_false_absent, var seen_null_absent, var seen_interact_ignore, var seen_stop_ignore = .{ false, false, false, false };
+    var seen_run_reject, var seen_other_reject, var seen_tty_bg = .{ false, false, false };
+    var raw_buf: [320]u8 = undefined;
+    var base_buf: [320]u8 = undefined;
+    var y_buf: [48]u8 = undefined;
+    var t_buf: [48]u8 = undefined;
+
+    for (0..4096) |i| {
+        const action = rng.enumValue(Action);
+        const bg = rng.enumValue(BgKind);
+        const has_yield = action != .stop and rng.uintLessThan(u8, 4) != 0;
+        const req_yield: u32 = switch (rng.uintLessThan(u8, 4)) {
+            0, 1 => edges[rng.uintLessThan(usize, edges.len)],
+            2 => rng.intRangeAtMost(u32, 1, 9_999),
+            else => rng.intRangeAtMost(u32, 0, 1_000_000),
+        };
+        const tty = action == .run and rng.boolean();
+        const trailing = rng.boolean();
+        const role = rng.enumValue(terminal_contracts.TransportRole);
+        const timeout_ms: ?u64 = if (action == .run and rng.boolean()) rng.intRangeAtMost(u64, 1, 3_600_000) else null;
+
+        const y_part: []const u8 = if (has_yield) try std.mem.print(&y_buf, ",\"yield_time_ms\":{d}", .{req_yield}) else "";
+        const t_part: []const u8 = if (timeout_ms) |tm| try std.mem.print(&t_buf, ",\"timeout_ms\":{d}", .{tm}) else "";
+        const tty_part: []const u8 = if (tty) ",\"tty\":true" else "";
+        const bg_part: []const u8 = switch (bg) {
+            .absent => "",
+            .kw_true => ",\"run_in_background\":true",
+            .kw_false => ",\"run_in_background\":false",
+            .kw_null => ",\"run_in_background\":null",
+            .str_null => ",\"run_in_background\":\"null\"",
+            .str_empty => ",\"run_in_background\":\"\"",
+            .str_true => ",\"run_in_background\":\"true\"",
+            .str_yes => ",\"run_in_background\":\"yes\"",
+            .num_one => ",\"run_in_background\":1",
+            .num_zero => ",\"run_in_background\":0",
+            .arr => ",\"run_in_background\":[]",
+            .obj => ",\"run_in_background\":{}",
+        };
+        const core: []const u8 = switch (action) {
+            .run => "\"command\":\"true\"",
+            .interact => "\"session_id\":\"s1\"",
+            .stop => "\"session_id\":\"s1\",\"force\":true",
+        };
+        const base_raw = try std.mem.print(&base_buf, "{{\"action\":\"{s}\",{s}{s}{s}{s}}}", .{ @tagName(action), core, tty_part, y_part, t_part });
+        const raw = try std.mem.print(&raw_buf, "{{\"action\":\"{s}\",{s}{s}{s}{s}{s}}}", .{ @tagName(action), core, tty_part, y_part, t_part, bg_part });
+        errdefer std.debug.print("fuzz iter={d} raw={s}\n", .{ i, raw });
+
+        const want_accept = switch (action) {
+            .run => switch (bg) {
+                .absent, .kw_true, .kw_false, .kw_null, .str_null => true,
+                else => false,
+            },
+            .interact, .stop => switch (bg) {
+                .absent, .kw_true, .kw_false, .kw_null, .str_null, .str_empty => true,
+                else => false,
+            },
+        };
+        const decoded = try decode(ctx, raw);
+        if (!want_accept) {
+            const failure = switch (decoded) {
+                .failure => |text| text,
+                .input => |in| {
+                    in.deinit(alloc);
+                    return error.TestUnexpectedResult;
+                },
+            };
+            defer alloc.free(failure);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(failure));
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, failure, .{});
+            defer parsed.deinit();
+            const err_obj = parsed.value.object.get("error").?.object;
+            try std.testing.expectEqualStrings("invalid_shell_request", err_obj.get("code").?.string);
+            try std.testing.expect(!err_obj.get("executed").?.bool);
+            try std.testing.expect(err_obj.get("retry_with") == null);
+            if (action == .run) {
+                seen_run_reject = true;
+                try std.testing.expect(std.mem.find(u8, failure, "run_in_background must be a boolean.") != null);
+            } else {
+                seen_other_reject = true;
+                try std.testing.expect(std.mem.find(u8, failure, "run_in_background is not accepted for ") != null);
+            }
+            continue;
+        }
+        const in = switch (decoded) {
+            .input => |v| v,
+            .failure => |text| {
+                defer alloc.free(text);
+                std.debug.print("fuzz iter={d} unexpected failure: {s}\n", .{ i, text });
+                return error.TestUnexpectedResult;
+            },
+        };
+        defer in.deinit(alloc);
+        const val = in.as(OwnedInput).value;
+        const base_in = (try decode(ctx, base_raw)).input;
+        defer base_in.deinit(alloc);
+        const base_val = base_in.as(OwnedInput).value;
+
+        if (action == .run and bg == .kw_true) {
+            const want_decoded: u32 = if (has_yield) @min(req_yield, @as(u32, 120_000)) else 30_000;
+            try std.testing.expectEqual(want_decoded, val.yield_time_ms);
+            const eff = runInputFor(.{ .allocator = alloc, .terminal_transport_role = role, .has_trailing_ready_call = trailing }, val);
+            try std.testing.expectEqual(@as(u32, 0), eff.yield_time_ms);
+            try std.testing.expectEqual(timeout_ms, eff.timeout_ms);
+            seen_override = true;
+            if (!has_yield) seen_override_default = true;
+            if (!tty and !trailing and want_decoded > 0 and want_decoded < 10_000) seen_floor_bypass = true;
+            if (tty) seen_tty_bg = true;
+        } else {
+            try std.testing.expectEqualDeep(base_val, val);
+            if (action == .run) {
+                const eff = runInputFor(.{ .allocator = alloc, .terminal_transport_role = role, .has_trailing_ready_call = trailing }, val);
+                const base_eff = runInputFor(.{ .allocator = alloc, .terminal_transport_role = role, .has_trailing_ready_call = trailing }, base_val);
+                try std.testing.expectEqual(base_eff.yield_time_ms, eff.yield_time_ms);
+                if (bg == .kw_false) seen_false_absent = true;
+                if (bg == .kw_null or bg == .str_null) seen_null_absent = true;
+            } else if (action == .interact and bg == .kw_true) {
+                seen_interact_ignore = true;
+            } else if (action == .stop and bg == .kw_true) {
+                seen_stop_ignore = true;
+            }
+        }
+    }
+    const coverage = [_]struct { name: []const u8, hit: bool }{
+        .{ .name = "seen_override", .hit = seen_override },
+        .{ .name = "seen_override_default", .hit = seen_override_default },
+        .{ .name = "seen_floor_bypass", .hit = seen_floor_bypass },
+        .{ .name = "seen_false_absent", .hit = seen_false_absent },
+        .{ .name = "seen_null_absent", .hit = seen_null_absent },
+        .{ .name = "seen_interact_ignore", .hit = seen_interact_ignore },
+        .{ .name = "seen_stop_ignore", .hit = seen_stop_ignore },
+        .{ .name = "seen_run_reject", .hit = seen_run_reject },
+        .{ .name = "seen_other_reject", .hit = seen_other_reject },
+        .{ .name = "seen_tty_bg", .hit = seen_tty_bg },
+    };
+    for (coverage) |entry| {
+        if (!entry.hit) {
+            std.debug.print("fuzz coverage flag not hit: {s}\n", .{entry.name});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "shell decoder rejects removed handoff and legacy actions" {
@@ -9608,8 +10074,9 @@ fn fuzzShellActionRepair(_: void, smith: *std.testing.Smith) !void {
 test "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzShellActionRepair, .{
         .corpus = &(@import("fuzz_seed").slices(.{
-            "",                                  "run",                    "runn",        "run>out", "run\n\">", "interact<arg_key>a",
-            "echo \xef\xbd\x9cDSML\xef\xbd\x9c", "echo \x1b[31m<arg_key>", "echo \x00ok", "ls -la",
+            "",                                  "run",                    "runn",        "run>out", "run\n\">",          "interact<arg_key>a",
+            "echo \xef\xbd\x9cDSML\xef\xbd\x9c", "echo \x1b[31m<arg_key>", "echo \x00ok", "ls -la",  "run_in_background", "run<arg_key>run_in_background",
+            "echo hi run_in_background",
         }) ++ @import("fuzz_corpus").shell_action_repair.*),
     });
 }
@@ -9947,6 +10414,26 @@ test "shell_decode: shell argument decode enforces strict JSON types on fuzzed b
             "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":\"1000\"}",
             "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":1e4}",
             "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":-0}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":true}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":false}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":null}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":\"null\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":true,\"yield_time_ms\":60000}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":true,\"yield_time_ms\":4294967295}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":true,\"yield_time_ms\":\"1000\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":\"true\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":1}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":0}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":[]}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":{}}",
+            "{\"action\":\"run\",\"command\":\"true\",\"run_in_background\":false,\"run_in_background\":true}",
+            "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"run_in_background\":true}",
+            "{\"action\":\"interact\",\"session_id\":\"s1\",\"run_in_background\":true}",
+            "{\"action\":\"interact\",\"session_id\":\"s1\",\"run_in_background\":false}",
+            "{\"action\":\"interact\",\"session_id\":\"s1\",\"run_in_background\":1}",
+            "{\"action\":\"stop\",\"session_id\":\"s1\",\"run_in_background\":true}",
+            "{\"action\":\"stop\",\"session_id\":\"s1\",\"run_in_background\":false}",
+            "{\"action\":\"stop\",\"session_id\":\"s1\",\"run_in_background\":\"yes\"}",
         }) ++ @import("fuzz_corpus").shell_decode.*),
     });
 }
