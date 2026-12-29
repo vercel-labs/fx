@@ -6,7 +6,7 @@ const event = @import("event.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const max_preview_bytes: usize = event.max_bytes;
+const max_preview_bytes: usize = event.max_bytes;
 const preview_capacity: usize = max_preview_bytes + 1;
 
 /// Captures the first matching line across arbitrary chunk splits with bounded

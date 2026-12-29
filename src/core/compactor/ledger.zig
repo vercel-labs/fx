@@ -44,7 +44,7 @@ pub const Heading = struct {
 };
 
 /// What one request asks notes for.
-pub const Asked = struct {
+const Asked = struct {
     /// The complete turns to note, in order.
     turns: []const Heading = &.{},
     /// A turn still in progress follows them; its number is not used.
@@ -914,7 +914,7 @@ pub const Call = struct {
 
 /// What fx's toolbox tool is in this build, as the list of skills and MCP
 /// tools reads its calls.
-pub const Toolbox = struct {
+const Toolbox = struct {
     /// The name its calls have (`compactor.Request.toolbox_name`).
     name: []const u8,
     /// What an open's result shows it opened, or null when it can't tell

@@ -12,7 +12,7 @@ pub const Limits = struct {
     max_steps: usize,
 };
 
-pub const Error = error{
+const Error = error{
     InvalidPattern,
     PatternLimitExceeded,
     InvalidUtf8,

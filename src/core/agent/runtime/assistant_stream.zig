@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
@@ -12,7 +13,7 @@ const io_mod = @import("../../shared/io.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const worker_runtime = @import("../worker_runtime.zig");
-const test_builtin_tools = if (@import("builtin").is_test)
+const test_builtin_tools = if (builtin.is_test)
     @import("../../../builtins/tools.zig")
 else
     struct {};
@@ -33,7 +34,6 @@ const ToolCall = types.ToolCall;
 const WorkerEvent = worker_runtime.WorkerEvent;
 const sanitizeAssistantText = text_utils.sanitizeAssistantText;
 const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
-const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationReport;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TablePayload = assistant_presentation.TablePayload;
@@ -90,11 +90,7 @@ pub const StreamedToolStarts = struct {
         return std.hash.Wyhash.hash(0, id);
     }
 
-    pub fn record(self: *StreamedToolStarts, id: []const u8, name: []const u8) void {
-        _ = self.recordOrdinal(id, name);
-    }
-
-    pub fn recordOrdinal(self: *StreamedToolStarts, id: []const u8, name: []const u8) u32 {
+    fn recordOrdinal(self: *StreamedToolStarts, id: []const u8, name: []const u8) u32 {
         const id_hash = hash(id);
         for (self.starts[0..self.kept], 0..) |start, idx| {
             if (start.id_hash == id_hash) return @intCast(idx);
@@ -110,12 +106,12 @@ pub const StreamedToolStarts = struct {
         return ordinal;
     }
 
-    pub fn clear(self: *StreamedToolStarts) void {
+    fn clear(self: *StreamedToolStarts) void {
         self.kept = 0;
         self.next_ordinal = 0;
     }
 
-    pub const Unfinished = struct {
+    const Unfinished = struct {
         count: usize = 0,
         /// Borrowed from the record until the next `clear`.
         first_tool: ?[]const u8 = null,
@@ -155,10 +151,10 @@ pub const StreamedToolStarts = struct {
 
 test "streamed tool starts tell which calls a cut reply never finished" {
     var starts: StreamedToolStarts = .{};
-    starts.record("read_a", "read_file");
-    starts.record("cut_1", "edit_file");
-    starts.record("cut_1", "edit_file");
-    starts.record("cut_2", "write_file");
+    _ = starts.recordOrdinal("read_a", "read_file");
+    _ = starts.recordOrdinal("cut_1", "edit_file");
+    _ = starts.recordOrdinal("cut_1", "edit_file");
+    _ = starts.recordOrdinal("cut_2", "write_file");
     const finished = [_]ToolCall{
         .{ .id = "read_a", .name = "read_file", .arguments_json = "{}" },
         .{ .id = "fx_call_1", .name = "write_file", .arguments_json = "{}", .provisional_id = "cut_2" },
@@ -213,10 +209,6 @@ pub const StreamChunkContext = struct {
     raw_text: std.ArrayList(u8) = .empty,
     /// Ends the reply where the model starts to write the next message itself.
     own_reply: imitated_turn.Filter = .{},
-    /// Every streamed byte counts as progress for the stall detector: text,
-    /// reasoning, and tool-input chunks alike. A turn composing one large
-    /// tool call must not read as zero progress.
-    streamed_output_bytes: usize = 0,
     interrupted_source: std.ArrayList(u8) = .empty,
     response_started: bool = false,
     published_phase: ?types.TurnPhase = null,
@@ -240,7 +232,7 @@ pub const StreamChunkContext = struct {
     /// `sent_tail` must be sent again.
     committed_since_tail: bool = false,
     /// Tail previews this stream has rendered. A test reads it to see that a sink with no tail builds none.
-    tail_previews_built: usize = 0,
+    tail_previews_built: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     fn markModelOutput(self: *StreamChunkContext) void {
         if (self.first_model_output_at_ms == null) self.first_model_output_at_ms = io_mod.milliTimestamp();
@@ -382,7 +374,6 @@ pub const StreamChunkContext = struct {
         self.saw_blocking_tool_start = false;
         self.saw_visible_text_after_tool_start = false;
         self.first_model_output_at_ms = null;
-        self.streamed_output_bytes = 0;
         self.published_phase = null;
         self.published_blocks_steering = false;
         publishHeldBlockProgress(self, null);
@@ -494,7 +485,6 @@ pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     if (chunk.len == 0) return stream_ctx.own_reply.partEnded();
     stream_ctx.markModelOutput();
-    stream_ctx.streamed_output_bytes += chunk.len;
     publishTurnPhase(stream_ctx, .generating);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeContent(chunk)) catch |err| {
@@ -530,7 +520,6 @@ const OwnTextSink = struct {
 pub fn onStreamReasoningChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.markModelOutput();
-    stream_ctx.streamed_output_bytes += chunk.len;
     publishTurnPhase(stream_ctx, .thinking);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeReasoning(chunk)) catch |err| {
@@ -636,7 +625,7 @@ pub fn noteStreamToolStartForSteering(
 }
 
 pub fn publishTurnPhase(stream_ctx: *StreamChunkContext, phase: types.TurnPhase) void {
-    const blocks_steering = (phase == .running and stream_ctx.saw_blocking_tool_start) or phase == .waiting_for_subagent;
+    const blocks_steering = phase == .running and stream_ctx.saw_blocking_tool_start;
     if (stream_ctx.published_phase == phase and stream_ctx.published_blocks_steering == blocks_steering) return;
     stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_phase_update = .{
         .turn_id = stream_ctx.turn_id,
@@ -654,7 +643,7 @@ pub fn publishTurnPhase(stream_ctx: *StreamChunkContext, phase: types.TurnPhase)
             stream_ctx.holds_tools_phase = true;
         },
         .working => stream_ctx.holds_tools_phase = false,
-        .thinking, .generating, .waiting_for_subagent => {},
+        .thinking, .generating => {},
     }
 }
 
@@ -669,7 +658,6 @@ pub fn endToolsPhase(stream_ctx: *StreamChunkContext) void {
 
 pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
-    stream_ctx.streamed_output_bytes += chunk.len;
     if (!stream_ctx.saw_tool_start) stream_ctx.saw_blocking_tool_start = true;
     publishTurnPhase(stream_ctx, .running);
     if (stream_ctx.token_progress) |progress| {
@@ -1035,7 +1023,6 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
         .assistant_tail => |tail| eventSlicesEqual(tail.events, b.assistant_tail.events),
         .staged_assistant_tail => |staged| staged.mode == b.staged_assistant_tail.mode and
             std.mem.eql(u8, staged.committed_text, b.staged_assistant_tail.committed_text) and
-            std.mem.eql(u8, staged.prefix_delta, b.staged_assistant_tail.prefix_delta) and
             eventSlicesEqual(staged.events, b.staged_assistant_tail.events),
     };
 }
@@ -1053,7 +1040,7 @@ fn emitCommittedTextAndTail(stream_ctx: *StreamChunkContext, out: *std.ArrayList
                     const alloc = stream_ctx.alloc;
                     var tail: std.ArrayList(assistant_presentation.Event) = .empty;
                     defer deinitEventList(alloc, &tail);
-                    stream_ctx.tail_previews_built += 1;
+                    if (comptime builtin.is_test) stream_ctx.tail_previews_built += 1;
                     _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
                     if (tail.items.len > 0) {
                         try deliverCommittedTextWithAssistantTail(
@@ -1154,7 +1141,7 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     const alloc = stream_ctx.alloc;
     var tail: std.ArrayList(assistant_presentation.Event) = .empty;
     defer deinitEventList(alloc, &tail);
-    stream_ctx.tail_previews_built += 1;
+    if (comptime builtin.is_test) stream_ctx.tail_previews_built += 1;
     _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, .{ .events = try tail.toOwnedSlice(alloc) });
@@ -1700,7 +1687,6 @@ const NoticeCapture = struct {
             .propagate_grant = propagateGrant,
             .push_event = pushEvent,
             .push_text = pushText,
-            .push_diff_block = pushDiff,
             .push_system_notice = systemNotice,
             .push_command_output_complete = commandOutputComplete,
             .push_http_error = httpError,
@@ -1747,7 +1733,6 @@ const NoticeCapture = struct {
     fn propagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
     fn pushEvent(_: *anyopaque, _: WorkerEvent) !void {}
     fn pushText(_: *anyopaque, _: runtime_deps.TextEmission) !void {}
-    fn pushDiff(_: *anyopaque, _: DiffEntryPayload) !void {}
 
     fn systemNotice(raw: *anyopaque, text: []const u8) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1817,7 +1802,6 @@ const StreamCapture = struct {
             .push_text = captureText,
             .push_tool_lifecycle = captureToolLifecycle,
             .pending_tool_headers = true,
-            .push_diff_block = noopPushDiff,
             .push_system_notice = noopSystemNotice,
             .push_command_output_complete = noopCommandOutputComplete,
             .push_http_error = noopHttpError,
@@ -1860,7 +1844,6 @@ const StreamCapture = struct {
     }
     fn noopPropagateHistory(_: *anyopaque, _: HistoryTurn) !void {}
     fn noopPropagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
-    fn noopPushDiff(_: *anyopaque, _: DiffEntryPayload) !void {}
     fn noopSystemNotice(_: *anyopaque, _: []const u8) !void {}
     fn noopCommandOutputComplete(_: *anyopaque, _: ?types.ToolLifecycleId) !void {}
     fn noopHttpError(_: *anyopaque, _: std.http.Status, _: []const u8, _: ?types.CredentialSource) !void {}
@@ -2016,7 +1999,6 @@ test "a reasoning start says Thinking once and is the first output, with no thou
 
     try std.testing.expectEqualSlices(types.TurnPhase, &.{ .working, .thinking, .generating }, capture.phase_updates.items);
     try std.testing.expectEqual(@as(usize, 1), Thoughts.count);
-    try std.testing.expectEqual(@as(usize, "reasoning".len + "answer\n".len), stream_ctx.streamed_output_bytes);
 
     // The same stream with no start counts the same tokens, in the same updates.
     var plain_capture = StreamCapture{};
@@ -3633,7 +3615,6 @@ const StagedTailCapture = struct {
     alloc: Allocator,
     calls: usize = 0,
     last_events: usize = 0,
-    last_delta_bytes: usize = 0,
     max_call_bytes: usize = 0,
     staged_prefix: std.ArrayList(u8) = .empty,
     last_text: std.ArrayList(u8) = .empty,
@@ -3646,16 +3627,8 @@ const StagedTailCapture = struct {
     fn push(raw: *anyopaque, a: Allocator, update: AssistantTailUpdate) anyerror!void {
         const self: *StagedTailCapture = @ptrCast(@alignCast(raw));
         self.calls += 1;
-        self.last_delta_bytes = update.prefix_delta.len;
-        var call_bytes: usize = update.prefix_delta.len;
-        switch (update.mode) {
-            .replace => self.staged_prefix.clearRetainingCapacity(),
-            .staged_start => {
-                self.staged_prefix.clearRetainingCapacity();
-                try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta);
-            },
-            .staged_extend => try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta),
-        }
+        var call_bytes: usize = 0;
+        self.staged_prefix.clearRetainingCapacity();
         self.last_events = update.events.len + @intFromBool(self.staged_prefix.items.len > 0);
         self.last_text.clearRetainingCapacity();
         try self.last_text.appendSlice(self.alloc, self.staged_prefix.items);

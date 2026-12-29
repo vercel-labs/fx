@@ -15,7 +15,7 @@ const runtime = @import("runtime.zig");
 const status_words = @import("status_words.zig");
 const menu_selection = @import("menu_selection.zig");
 
-pub const Selection = menu_selection.Selection;
+const Selection = menu_selection.Selection;
 pub const Item = menu_selection.Item;
 
 pub const Screen = enum { list, server, confirm };
@@ -43,7 +43,7 @@ pub const Choice = enum {
     }
 
     /// Remove, approve, and reject ask first; login and logout are quick to undo.
-    pub fn asks(c: Choice) bool {
+    fn asks(c: Choice) bool {
         return switch (c) {
             .remove, .approve, .reject => true,
             .login, .logout => false,
@@ -172,7 +172,7 @@ fn toolFilter(tools: []const Tool, filter: []const u8) fuzzy_match.Filter(ToolMa
 }
 
 /// How many tools `filter` keeps.
-pub fn toolCount(tools: Tools, filter: []const u8) usize {
+fn toolCount(tools: Tools, filter: []const u8) usize {
     const all = switch (tools) {
         .ready => |t| t,
         else => return 0,
@@ -207,11 +207,11 @@ pub const Layout = struct {
 
     /// The line the item at place `at` among the choices, then the tools,
     /// is on.
-    pub fn line(l: Layout, at: usize) usize {
+    fn line(l: Layout, at: usize) usize {
         return if (at < l.choices) l.lead + at else l.lead + l.choices + l.gap + l.waiting + (at - l.choices);
     }
 
-    pub fn counts(l: Layout) menu_selection.Counts {
+    fn counts(l: Layout) menu_selection.Counts {
         return .{ .choices = l.choices, .tools = l.tools, .filtering = l.filtering };
     }
 
@@ -222,14 +222,8 @@ pub const Layout = struct {
     }
 
     /// Where `s` is among the choices, then the tools.
-    pub fn position(l: Layout, s: Selection) usize {
+    fn position(l: Layout, s: Selection) usize {
         return menu_selection.position(menu_selection.fit(s, l.counts()), l.counts());
-    }
-
-    /// Content lines shown; when everything doesn't fit, a row goes to the
-    /// count of what's below.
-    pub fn shown(l: Layout) usize {
-        return l.shownIn(l.window);
     }
 
     /// Content lines a screen `window` lines tall shows. One that scrolls
@@ -606,7 +600,7 @@ pub const Seen = struct {
         }
     }
 
-    pub fn contains(seen: *const Seen, name: []const u8) bool {
+    fn contains(seen: *const Seen, name: []const u8) bool {
         if (seen.overflowed) return true;
         const h = nameHash(name);
         for (seen.hashes[0..seen.len]) |x| if (x == h) return true;
@@ -1129,12 +1123,12 @@ test "the selection moves on from the choices through the tools, and the screen 
     try testing.expectEqual(@as(usize, 10), layout.position(s.selection));
     // The selected tool is in view, above the count of what's below.
     const at = layout.line(layout.position(s.selection));
-    try testing.expect(at >= s.top and at < s.top + layout.shown());
+    try testing.expect(at >= s.top and at < s.top + layout.shownIn(layout.window));
     // Enter on a tool does nothing.
     try testing.expectEqual(Effect.none, press(&s, view, .enter));
     for (0..40) |_| _ = press(&s, view, .down);
     try testing.expectEqual(@as(usize, 31), layout.position(s.selection));
-    try testing.expectEqual(layout.lines() - layout.shown(), s.top);
+    try testing.expectEqual(layout.lines() - layout.shownIn(layout.window), s.top);
     for (0..40) |_| _ = press(&s, view, .up);
     try testing.expectEqual(@as(usize, 0), s.top);
 }
@@ -1186,7 +1180,7 @@ test "on a short panel, Up onto the first choice keeps it in view" {
         _ = press(&s, view, .down);
         _ = press(&s, view, .up);
         try testing.expectEqual(@as(usize, 0), l.position(s.selection));
-        try testing.expect(l.lead >= s.top and l.lead < s.top + l.shown());
+        try testing.expect(l.lead >= s.top and l.lead < s.top + l.shownIn(l.window));
     }
     // Where the first choice fits below the facts, the facts show too.
     const tall = serverLayout(r, .{ .ready = &tools }, "", 6);
