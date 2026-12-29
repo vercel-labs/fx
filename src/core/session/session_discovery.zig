@@ -398,7 +398,7 @@ fn replayCommittedLog(
     var replay = migration.loadSchemaV3ReadOnly(alloc, session_dir, candidate.summary.id) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("session", "schema_v3 log replay failed id={s} err={s}", .{ candidate.summary.id, @errorName(err) });
+            debug_trace.logf("session", "schema_v3 log replay failed id={s} err={t}", .{ candidate.summary.id, err });
             return false;
         },
     };

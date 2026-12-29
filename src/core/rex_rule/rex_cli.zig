@@ -333,7 +333,7 @@ pub fn Runner(comptime scope: []const u8, comptime wait_step: []const u8) type {
         }
 
         pub fn traceFailure(step: []const u8, err: anyerror) void {
-            debug_trace.logf(scope, "rex call failed step={s} error={s}", .{ step, @errorName(err) });
+            debug_trace.logf(scope, "rex call failed step={s} error={t}", .{ step, err });
         }
     };
 }

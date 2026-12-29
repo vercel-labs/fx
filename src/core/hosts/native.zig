@@ -41,7 +41,7 @@ fn runClipboardCopy(
         .stdout = .ignore,
         .stderr = .ignore,
     }, .{}) catch |err| {
-        debug_trace.logf("host", "clipboard copy spawn failed err={s}", .{@errorName(err)});
+        debug_trace.logf("host", "clipboard copy spawn failed err={t}", .{err});
         return error.CopyFailed;
     };
     var child = spawned.child;
@@ -58,14 +58,14 @@ fn runClipboardCopy(
     write_result catch |err| {
         debug_trace.logf(
             "host",
-            "clipboard copy write failed err={s} written_bytes={d} total_bytes={d}",
-            .{ @errorName(err), written_bytes, text.len },
+            "clipboard copy write failed err={t} written_bytes={d} total_bytes={d}",
+            .{ err, written_bytes, text.len },
         );
         return error.CopyFailed;
     };
 
     const term = process_group.waitWithDeadline(&child, spawned.slot, deadline) catch |err| {
-        debug_trace.logf("host", "clipboard copy wait failed err={s}", .{@errorName(err)});
+        debug_trace.logf("host", "clipboard copy wait failed err={t}", .{err});
         return error.CopyFailed;
     };
     if (!copySucceeded(term)) {
@@ -231,7 +231,7 @@ fn copy_file_to_clipboard(_: ?*anyopaque, alloc: std.mem.Allocator, path: []cons
     const result = run_clipboard_process(alloc, argv, deadline) catch |err| {
         const finished_ms = io_mod.milliTimestamp();
         const elapsed_ms = if (finished_ms >= started_ms) finished_ms - started_ms else 0;
-        debug_trace.logf("host", "clipboard file copy process failed err={s} elapsed_ms={d}", .{ @errorName(err), elapsed_ms });
+        debug_trace.logf("host", "clipboard file copy process failed err={t} elapsed_ms={d}", .{ err, elapsed_ms });
         return error.CopyFailed;
     };
     defer alloc.free(result.stderr);
@@ -351,7 +351,7 @@ fn runClipboardTextRead(
     max_stdout_bytes: usize,
 ) host.ClipboardError!?[]u8 {
     const result = run_clipboard_read(alloc, argv, deadline, max_stdout_bytes) catch |err| {
-        debug_trace.logf("host", "clipboard text read failed err={s}", .{@errorName(err)});
+        debug_trace.logf("host", "clipboard text read failed err={t}", .{err});
         return switch (err) {
             error.Timeout => error.ReadTimedOut,
             error.StreamTooLong => error.ReadTooLarge,

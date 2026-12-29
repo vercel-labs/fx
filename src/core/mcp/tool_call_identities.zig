@@ -136,8 +136,8 @@ pub fn restore(alloc: Allocator, session: *session_adapter.Session) Allocator.Er
         else => {
             debug_trace.logf(
                 "session",
-                "dropped unreadable tool identity record session={s} err={s}",
-                .{ session.id(), @errorName(err) },
+                "dropped unreadable tool identity record session={s} err={t}",
+                .{ session.id(), err },
             );
             return .{};
         },

@@ -490,7 +490,7 @@ fn send(alloc: Allocator, request: Request, token: []const u8, deadline: std.Io.
     ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (request.cancel_flag.load(.seq_cst)) return .{ .unavailable = .{ .reason = .cancelled } };
-        debug_trace.logf("session", "event=title_generation result=unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=title_generation result=unavailable err={t}", .{err});
         return .{ .unavailable = .{ .reason = .transport_error, .detail = @errorName(err) } };
     };
     return .{ .result = result };
@@ -781,7 +781,7 @@ pub const Task = struct {
             self.failure_detail = @errorName(err);
             self.finished_at_ms = io_mod.milliTimestamp();
             self.done.store(true, .release);
-            debug_trace.logf("session", "event=title_generation result=unavailable session={s} err={s}", .{ self.session_id, @errorName(err) });
+            debug_trace.logf("session", "event=title_generation result=unavailable session={s} err={t}", .{ self.session_id, err });
             debug_trace.logf("session", "event=title_generation_done status=unavailable session={s}", .{self.session_id});
             return;
         };

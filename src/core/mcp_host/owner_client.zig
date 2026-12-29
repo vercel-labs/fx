@@ -172,7 +172,7 @@ pub const Client = struct {
         if (c.isConnected()) return;
         c.connect_done.store(false, .release);
         c.connecting = c.io.concurrent(connectTask, .{ c, startup_timeout_ms }) catch |err| {
-            debug_trace.logf("mcp-owner", "owner connect task not started err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner connect task not started err={t}", .{err});
             c.inline_outcome = if (c.findOrStart(startup_timeout_ms)) .connected else |_| .unavailable;
             return;
         };
@@ -272,7 +272,7 @@ pub const Client = struct {
             // In slices, so a cancel of the connect task is seen between them.
             const slice = @min(left, cancel_check_ms);
             const outcome = poll_once.pollOnce(&fds, slice) catch |err| {
-                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=poll err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=poll err={t}", .{err});
                 return .eof;
             };
             switch (outcome) {
@@ -330,7 +330,7 @@ pub const Client = struct {
             }
         }
         const exe = self_exe.pathForPeerReexec(c.gpa) catch |err| {
-            debug_trace.logf("mcp-owner", "owner not started reason=self path err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner not started reason=self path err={t}", .{err});
             return null;
         };
         defer c.gpa.free(exe);
@@ -345,7 +345,7 @@ pub const Client = struct {
             .stderr = .ignore,
             .pgid = 0,
         }, .mcp_owner) catch |err| {
-            debug_trace.logf("mcp-owner", "owner not started err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner not started err={t}", .{err});
             return null;
         };
         const pid = child.id orelse {
@@ -408,7 +408,7 @@ pub const Client = struct {
         c.reader = c.io.concurrent(readerTask, .{ c, stream }) catch |err| {
             // A connection with no reader could only wait for frames that
             // never come: say so, and let the session run every server itself.
-            debug_trace.logf("mcp-owner", "owner reader not started socket={s} err={s}", .{ c.socket_path, @errorName(err) });
+            debug_trace.logf("mcp-owner", "owner reader not started socket={s} err={t}", .{ c.socket_path, err });
             c.mutex.lockUncancelable(c.io);
             c.stream = null;
             c.closed = true;
@@ -563,7 +563,7 @@ fn readerTask(c: *Client, stream: std.Io.net.Stream) std.Io.Cancelable!void {
             c.gpa.free(payload);
             // What this frame carried (a call's end, a tool page) is gone with
             // it, and the session hears nothing more for it.
-            debug_trace.logf("mcp-owner", "owner frame dropped reason=queue append bytes={d} err={s}", .{ length, @errorName(err) });
+            debug_trace.logf("mcp-owner", "owner frame dropped reason=queue append bytes={d} err={t}", .{ length, err });
             return c.markClosed();
         };
         c.queued_bytes += payload.len;

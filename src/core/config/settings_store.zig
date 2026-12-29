@@ -603,8 +603,8 @@ pub const Store = struct {
         return self.applyMutationImpl(alloc, mutation, operation, mutation_mode) catch |err| {
             debug_trace.logf(
                 "config",
-                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=failed error={s}",
-                .{ operation, @tagName(mutation.scope()), mutation_mode, @errorName(err) },
+                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=failed error={t}",
+                .{ operation, @tagName(mutation.scope()), mutation_mode, err },
             );
             return err;
         };
@@ -910,13 +910,13 @@ pub const Store = struct {
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
         self.createSequencedCopy(alloc, "backup", bytes, backup_keep_count) catch |err| {
-            debug_trace.logf("config", "settings backup skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings backup skipped err={t}", .{err});
         };
     }
 
     fn copyCorruptBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
         self.createSequencedCopy(alloc, "corrupt", bytes, corrupt_keep_count) catch |err| {
-            debug_trace.logf("config", "settings corrupt copy skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings corrupt copy skipped err={t}", .{err});
         };
     }
 
@@ -2789,7 +2789,7 @@ fn pruneSequencedCopies(
         const stat = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch continue;
         if (stat.kind != .file or stat.nlink != 1) continue;
         dir.deleteFile(io_mod.getIo(), name) catch |err| {
-            debug_trace.logf("config", "settings backup prune skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings backup prune skipped err={t}", .{err});
             continue;
         };
         deleted = true;

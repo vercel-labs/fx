@@ -120,7 +120,7 @@ const Sender = struct {
     /// The caller owns the socket until the reply or deadline.
     fn transmit(self: *Sender, line: Line) ?std.posix.fd_t {
         const fd = net_connect.tryConnectUnix(self.path) catch |err| {
-            debug_trace.logf("herdr", "send failed kind={s} err={s}", .{ @tagName(line.kind), @errorName(err) });
+            debug_trace.logf("herdr", "send failed kind={s} err={t}", .{ @tagName(line.kind), err });
             return null;
         };
         // Never retry a partial line. Closing this socket discards the incomplete request.
@@ -177,7 +177,7 @@ pub const Client = struct {
             return;
         };
         self.sender = Sender.start(alloc, path_copy) catch |err| {
-            debug_trace.logf("herdr", "disabled sender err={s}", .{@errorName(err)});
+            debug_trace.logf("herdr", "disabled sender err={t}", .{err});
             alloc.free(path_copy);
             alloc.free(pane_copy);
             return;

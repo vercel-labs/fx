@@ -209,7 +209,7 @@ fn saveStore(gpa: std.mem.Allocator, trust_file: []const u8, store: *const trust
 }
 
 fn traceNotSaved(step: []const u8, err: anyerror) void {
-    debug_trace.logf("hooks", "the trust step could not {s} the trust file: {s}", .{ step, @errorName(err) });
+    debug_trace.logf("hooks", "the trust step could not {s} the trust file: {t}", .{ step, err });
 }
 
 /// Writes each listed source and its hooks, one hook to a line with its id first, as `/trust` and `fx hook trust`

@@ -102,7 +102,7 @@ pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.Set
         switch (err) {
             error.HookGateBusy => app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
             else => {
-                debug_trace.logf("hooks", "refused the setting change: its hook check could not start: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "refused the setting change: its hook check could not start: {t}", .{err});
                 app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "The setting change was refused: its hook check could not start.");
             },
         }
@@ -136,7 +136,7 @@ pub fn showHookNotices(app: anytype, notices: []const runtime_user_hooks.HookNot
             },
             .body = notice.text,
         }, true) catch |err| {
-            debug_trace.logf("hooks", "dropped {s} hook notice: tone={s} bytes={d}: {s}", .{ change, @tagName(notice.tone), notice.text.len, @errorName(err) });
+            debug_trace.logf("hooks", "dropped {s} hook notice: tone={s} bytes={d}: {t}", .{ change, @tagName(notice.tone), notice.text.len, err });
         };
     }
 }
@@ -150,7 +150,7 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
     const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
     const change: app_hook_gate_runtime.Change = .{ .model_switched = .{ .from = old_model, .to = new_model } };
     _ = app.hook_gate.begin(lifecycle, change, @intFromPtr(agent), session_id) catch |err| {
-        debug_trace.logf("hooks", "could not start the PostModelSwitch check: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "could not start the PostModelSwitch check: {t}", .{err});
         return;
     };
 }
@@ -857,7 +857,7 @@ pub fn Runtime(comptime App: type) type {
                 return subagent_host.rosterNames(arena, roster == .working) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => blk: {
-                        debug_trace.logf("subagent", "roster unavailable for row call_id={s} err={s}", .{ call.id, @errorName(err) });
+                        debug_trace.logf("subagent", "roster unavailable for row call_id={s} err={t}", .{ call.id, err });
                         break :blk null;
                     },
                 };
@@ -1426,7 +1426,7 @@ pub fn Runtime(comptime App: type) type {
                 if (owned) |built| {
                     build.result = built;
                 } else |err| {
-                    debug_trace.logf("mcp-call", "agent context not built err={s}; the call is denied", .{@errorName(err)});
+                    debug_trace.logf("mcp-call", "agent context not built err={t}; the call is denied", .{err});
                     build.failure = err;
                 }
                 agent.mcp_call.finish(build);
@@ -1615,7 +1615,7 @@ pub fn Runtime(comptime App: type) type {
                 .read_policy = read_rules.policy(),
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
             }) catch |err| {
-                debug_trace.logf("context", "gather failed err={s}", .{@errorName(err)});
+                debug_trace.logf("context", "gather failed err={t}", .{err});
                 return err;
             };
             if (comptime @hasDecl(App, "writeDomainNotice")) {
@@ -1654,12 +1654,12 @@ pub fn Runtime(comptime App: type) type {
         /// notice names the error and what the person can do.
         pub fn ensureProjectContextForMail(app: *App, agent: *AppAgent) void {
             ensureProjectContext(app, agent) catch |err| {
-                debug_trace.logf("context", "message turn has no project instructions err={s}", .{@errorName(err)});
+                debug_trace.logf("context", "message turn has no project instructions err={t}", .{err});
                 if (comptime !@hasDecl(App, "writeDomainNotice")) return;
                 var buffer: [256]u8 = undefined;
                 const body = std.mem.print(&buffer, "fx could not read the project instructions ({s}); this turn goes out without them. Check the workspace instruction files, then send a message to go on.", .{@errorName(err)}) catch "fx could not read the project instructions; this turn goes out without them. Check the workspace instruction files, then send a message to go on.";
                 app.writeDomainNotice(.{ .topic = "context", .tone = .neutral, .body = body }, true) catch |write_err|
-                    debug_trace.logf("context", "event=missing_instructions_notice_failed err={s}", .{@errorName(write_err)});
+                    debug_trace.logf("context", "event=missing_instructions_notice_failed err={t}", .{write_err});
             };
         }
 
@@ -1854,7 +1854,7 @@ pub fn Runtime(comptime App: type) type {
                 const self: *ManualCompactionUsage = @ptrCast(@alignCast(context));
                 const write = self.deps.record_usage orelse return;
                 write(self.deps.ctx, receipt.reply(self.provider.label(), types.billingOf(self.credential_source))) catch |err| {
-                    debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=tui err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=tui err={t}", .{err});
                 };
             }
         };
@@ -1863,11 +1863,11 @@ pub fn Runtime(comptime App: type) type {
         /// still cancels it with nothing lost. The note is display only.
         fn showManualCompactionNote(arena: std.mem.Allocator, deps: *const runtime_deps.AgentRuntimeDeps, model: []const u8) void {
             const note = agent_runtime.manualCompactionNote(arena, deps.agent_stream_provider, model, .escape_key) catch |err| {
-                debug_trace.logf("context_compaction", "manual compaction note not built: {s}", .{@errorName(err)});
+                debug_trace.logf("context_compaction", "manual compaction note not built: {t}", .{err});
                 return;
             } orelse return;
             deps.pushContextInformation(note) catch |err| {
-                debug_trace.logf("context_compaction", "manual compaction note not shown: bytes={d} err={s}", .{ note.len, @errorName(err) });
+                debug_trace.logf("context_compaction", "manual compaction note not shown: bytes={d} err={t}", .{ note.len, err });
             };
         }
 
@@ -1980,7 +1980,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
             if (pre_compact.blocked_notice) |notice| {
                 deps.pushHookNotice(.warning, notice) catch |err| {
-                    debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "compaction block notice dropped: {t}", .{err});
                 };
                 // The hook's notice above already says why, so the activity shows no row of its own
                 // instead of "No context to compact.", which is false when the history has turns to compact.

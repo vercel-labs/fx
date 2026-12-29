@@ -345,7 +345,7 @@ pub fn killAndReap(child: *std.process.Child, slot: Slot, label: []const u8) voi
         // Any other failure could leave the reap blocked forever, so the child is not waited for.
         else => {
             release(slot);
-            debug_trace.logf("process", "{s} child kill failed pid={d} err={s}", .{ label, pid, @errorName(err) });
+            debug_trace.logf("process", "{s} child kill failed pid={d} err={t}", .{ label, pid, err });
             return;
         },
     };
@@ -500,7 +500,7 @@ fn withoutBridgeNamesOf(
         environment = readOwn(arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("process_group", "child not started: fx's environment holds the fx mcp call names and was not read err={s}", .{@errorName(err)});
+                debug_trace.logf("process_group", "child not started: fx's environment holds the fx mcp call names and was not read err={t}", .{err});
                 return error.AccessDenied;
             },
         };

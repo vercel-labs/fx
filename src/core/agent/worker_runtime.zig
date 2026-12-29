@@ -2716,7 +2716,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.unlock(io);
         defer self.worker_mutex.lockUncancelable(io);
         pulse.pulse() catch |err| {
-            debug_trace.logf("worker", "cooperative wait ended reason=pulse_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("worker", "cooperative wait ended reason=pulse_failed err={t}", .{err});
             return error.Canceled;
         };
         var nap: std.Io.Duration = .fromMilliseconds(cooperative_wait_poll_ms);
@@ -3633,7 +3633,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.commit_gate and self.unacknowledged_finishes > 0 and self.queued_history_owed > 0) {
             self.propagateHistoryTurnToQueue(alloc, turn, null, .{ .given = ownership }) catch |err| {
-                debug_trace.logf("worker", "queued prompt misses a committed turn err={s} dropped=turn_in_queued_history", .{@errorName(err)});
+                debug_trace.logf("worker", "queued prompt misses a committed turn err={t} dropped=turn_in_queued_history", .{err});
             };
         }
         self.releaseFinishesLocked(1, "committed");

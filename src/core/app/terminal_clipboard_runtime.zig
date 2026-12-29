@@ -44,7 +44,7 @@ pub fn Runtime(comptime App: type) type {
             app.terminal.requestClipboardImage() catch |err| {
                 reader.cancel();
                 app.terminal_input_runtime.pending_clipboard_read = .none;
-                debug_trace.logf("clipboard", "clipboard request write failed err={s}", .{@errorName(err)});
+                debug_trace.logf("clipboard", "clipboard request write failed err={t}", .{err});
                 const line = try app.alloc.print("Failed to paste clipboard image: {s}", .{@errorName(err)});
                 defer app.alloc.free(line);
                 try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = line });
@@ -367,7 +367,7 @@ pub fn Runtime(comptime App: type) type {
             app.terminal.requestClipboardPasteRead(request_bytes) catch |err| {
                 reader.cancel();
                 app.terminal_input_runtime.pending_clipboard_read = .none;
-                debug_trace.logf("clipboard", "paste event read write failed err={s}", .{@errorName(err)});
+                debug_trace.logf("clipboard", "paste event read write failed err={t}", .{err});
                 const line = try app.alloc.print("Failed to read clipboard paste: {s}; paste again", .{@errorName(err)});
                 defer app.alloc.free(line);
                 try status_note.showOn(app, .{ .topic = "input", .tone = .@"error", .body = line });
@@ -411,7 +411,7 @@ pub fn Runtime(comptime App: type) type {
             var disable_failed = false;
             app.terminal.disablePasteEvents() catch |err| {
                 disable_failed = true;
-                debug_trace.logf("clipboard", "paste_events_disable_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("clipboard", "paste_events_disable_failed err={t}", .{err});
             };
             // One note, since a second would take the first one's place.
             try status_note.showOn(app, .{

@@ -643,7 +643,7 @@ pub const Catalog = struct {
     /// the lists can't be read. The result lives in `arena`.
     pub fn menuTools(c: *Catalog, arena: Allocator, servers: []const []const u8, permission_rules: types.PermissionRuleSet) []const toolbox.ServerTools {
         return c.heldTools(arena, servers, permission_rules) catch |err| {
-            debug_trace.logf("toolbox", "MCP tool names left out of the menu err={s}", .{@errorName(err)});
+            debug_trace.logf("toolbox", "MCP tool names left out of the menu err={t}", .{err});
             return &.{};
         };
     }
@@ -703,7 +703,7 @@ pub const Catalog = struct {
         const saved = saved_tool_names.read(arena, dir, key) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("toolbox", "MCP saved tool names not read server={s} err={s}", .{ name, @errorName(err) });
+                debug_trace.logf("toolbox", "MCP saved tool names not read server={s} err={t}", .{ name, err });
                 return null;
             },
         } orelse return null;
@@ -1141,19 +1141,19 @@ pub const Catalog = struct {
             const parsed = switch (try dropped_tools.read(a, item.raw)) {
                 .tool => |tool| tool,
                 .left_out => |left_out| {
-                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(left_out.err) });
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={t}", .{ server_name, item.name, left_out.err });
                     continue;
                 },
             };
             const prefixed = c.names.name(a, c.builtins, server_name, parsed.name) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.McpToolNameLimitExceeded => {
-                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={t}", .{ server_name, item.name, err });
                     continue;
                 },
                 // The name it would get is another tool's or a built-in's: it gets none rather than another tool's.
                 error.McpToolNameTaken => {
-                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={t}", .{ server_name, item.name, err });
                     if (try c.names.firstRefusal(server_name, parsed.name)) c.runtime.noticeToolLeftOut(server_name, parsed.name);
                     continue;
                 },

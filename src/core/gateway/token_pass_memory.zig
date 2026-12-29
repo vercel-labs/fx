@@ -161,7 +161,7 @@ fn readSaved(alloc: Allocator, fx_dir: std.Io.Dir, place: []const u8) ?[]u8 {
     // A FIFO or device in its place must not stall startup: the store opens
     // only an existing regular file.
     return store_file.read(alloc, fx_dir, file_name, place, .record, max_file_bytes + 1) catch |err| {
-        debug_trace.logf("token_pass", "saved answers unreadable err={s}", .{@errorName(err)});
+        debug_trace.logf("token_pass", "saved answers unreadable err={t}", .{err});
         return null;
     };
 }

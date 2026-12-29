@@ -1330,7 +1330,7 @@ pub fn Runtime(comptime App: type) type {
             if (waiting) |pending| {
                 if (prompt.reviewCopyMatches(pending.request_id, pending.review)) return false;
                 const review = agent.worker.copyPendingReview(app.alloc, pending.request_id) catch |err| {
-                    debug_trace.logf("approval", "review copy dropped request={d} reason={s}", .{ pending.request_id, @errorName(err) });
+                    debug_trace.logf("approval", "review copy dropped request={d} reason={t}", .{ pending.request_id, err });
                     return false;
                 };
                 return prompt.adoptReview(app.alloc, pending.request_id, pending.review, review);
@@ -1444,7 +1444,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            const modal_active = agent.approval_prompt.isActive() or agent.question_prompt.isActive();
+            const modal_active = agent.approval_prompt.isActive() or (agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false));
             const worker_events_pending = if (comptime @hasField(@TypeOf(snapshot), "pending_event_count"))
                 snapshot.pending_event_count > 0
             else
@@ -1579,7 +1579,7 @@ pub fn Runtime(comptime App: type) type {
                 false;
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
-            else if (agent.question_prompt.isActive())
+            else if (agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false))
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
             else if (busy or resume_pending or runWorkBesidesScreen(app, agent))
                 .working
@@ -1867,7 +1867,7 @@ pub fn Runtime(comptime App: type) type {
             now_ms: i64,
         ) bool {
             if (agent.approval_prompt.isActive() or
-                agent.question_prompt.isActive() or
+                (agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false)) or
                 !app.shell.shimmer_active)
             {
                 return false;
@@ -1978,8 +1978,8 @@ pub fn Runtime(comptime App: type) type {
                 handlers.tool_lifecycle.finish_batch(app.alloc) catch |err| {
                     debug_trace.logf(
                         "ui_activity",
-                        "lifecycle cleanup after drain failure err={s}",
-                        .{@errorName(err)},
+                        "lifecycle cleanup after drain failure err={t}",
+                        .{err},
                     );
                 };
             };
@@ -2278,11 +2278,18 @@ pub fn Runtime(comptime App: type) type {
                                 if (!isSubagent(app, agent)) app.returnLentQuestion();
                             }
                             const was_active = agent.question_prompt.isActive();
+<<<<<<< HEAD
                             const sync_res = if (comptime @hasDecl(@TypeOf(agent.question_prompt), "syncFromOptions"))
                                 agent.question_prompt.syncFromOptions(app.alloc, question_snapshot.entries, question_snapshot.source != .route_recovery)
                             else
                                 agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries);
                             sync_res catch |err| {
+=======
+                            (if (comptime @hasDecl(@TypeOf(agent.question_prompt), "syncFromOptions"))
+                                agent.question_prompt.syncFromOptions(app.alloc, question_snapshot.entries, question_snapshot.source != .route_recovery)
+                            else
+                                agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries)) catch |err| {
+>>>>>>> 794b6c169f
                                 try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                                 drain_owns_current = false;
                                 return err;

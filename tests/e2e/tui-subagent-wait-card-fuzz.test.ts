@@ -180,7 +180,11 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: unified wait card in question_p
             await session.sendText(`FUZZ_TURN_${curSeed.toString(16)}`);
             const pane = await session.waitForPane((p) => {
               const plain = stripAnsi(p);
-              return plain.includes(want) && plain.includes(`${curAgent} asks`);
+              if (!plain.includes(want) || !plain.includes(`${curAgent} asks`)) return false;
+              if (curFault === "bare_402" || curFault === "quota_402") {
+                return plain.includes("I added credits, retry");
+              }
+              return true;
             }, 25_000);
             const plain = stripAnsi(pane);
             expect(plain).not.toContain(SECRET);
