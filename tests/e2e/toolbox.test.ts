@@ -1577,6 +1577,7 @@ describe("toolbox", () => {
   }, 120_000);
 
   const countTrace = (t: string, w: string[]) => t.split("\n").filter((l) => w.every((x) => l.split(" ").includes(x))).length;
+  const startFlaky = () => { let calls = 0; return { calls: () => calls, server: Bun.serve({ port: 0, async fetch(req) { if (req.method !== "POST") return new Response("", { status: 405 }); const m = (await req.json()) as { id?: unknown; method?: string }; if (m.method === "server/discover") return Response.json({ jsonrpc: "2.0", id: m.id, result: { resultType: "complete", supportedVersions: ["2026-07-28"], _meta: { "io.modelcontextprotocol/serverInfo": { name: "flaky", version: "" } }, capabilities: { tools: {} } } }); if (m.method === "tools/list") return ++calls === 1 ? Response.json({ jsonrpc: "2.0", id: m.id, result: { resultType: "complete", tools: [], ttlMs: 0 } }) : new Response("", { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="flaky"' } }); return m.id === undefined ? new Response(null, { status: 202 }) : Response.json({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } }); } }) }; };
 
   test("a skill named like a tool or server is opened and decided as the skill, and kind picks the other", async () => {
     const root = createRoot(), tracePath = join(root.root, "trace.log"), pidPath = join(root.root, "mcp.pid"); let spawnedBeforeServer = false;
@@ -1608,23 +1609,54 @@ describe("toolbox", () => {
   }, 40_000);
 
   test("opening a listed server ignores sibling missing-env and surfaces lookup failure", async () => {
-    const root = createRoot(), tracePath = join(root.root, "trace.log"), capTrace = join(root.root, "cap.log"); let listCalls = 0;
-    const flaky = Bun.serve({ port: 0, async fetch(req) { if (req.method !== "POST") return new Response("", { status: 405 }); const m = (await req.json()) as { id?: unknown; method?: string }; if (m.method === "server/discover") return Response.json({ jsonrpc: "2.0", id: m.id, result: { resultType: "complete", supportedVersions: ["2026-07-28"], _meta: { "io.modelcontextprotocol/serverInfo": { name: "flaky", version: "" } }, capabilities: { tools: {} } } }); if (m.method === "tools/list") return ++listCalls === 1 ? Response.json({ jsonrpc: "2.0", id: m.id, result: { resultType: "complete", tools: [], ttlMs: 0 } }) : new Response("", { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="flaky"' } }); return m.id === undefined ? new Response(null, { status: 202 }) : Response.json({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } }); } });
+    const root = createRoot(), tracePath = join(root.root, "trace.log"), capTrace = join(root.root, "cap.log"), flaky = startFlaky();
     try {
-      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { db: { type: "http", url: "https://db.example/mcp", bearer_token_env: "FX_TEST_DB_UNSET" }, "db.docs": { type: "local", command: [process.execPath, MODERN_FIXTURE], enabled: true }, flaky: { type: "http", url: `http://127.0.0.1:${flaky.port}/mcp` } } })); writeSkill(root.home, "db.docs", "d", "x".repeat(1100));
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { db: { type: "http", url: "https://db.example/mcp", bearer_token_env: "FX_TEST_DB_UNSET" }, "db.docs": { type: "local", command: [process.execPath, MODERN_FIXTURE], enabled: true }, flaky: { type: "http", url: `http://127.0.0.1:${flaky.server.port}/mcp` } } })); writeSkill(root.home, "db.docs", "d", "x".repeat(1100));
       const active = start([fakeGatewayToolCall("open_docs", "toolbox", { open: "db.docs", kind: "mcp_server" }), fakeGatewayToolCall("open_db", "toolbox", { open: "db", kind: "mcp_server" }), fakeGatewayToolCall("open_flaky", "toolbox", { open: "flaky", kind: "mcp_server" }), fakeGatewayToolCall("open_flaky_bare", "toolbox", { open: "flaky" }), fakeGatewayToolCall("open_nope", "toolbox", { open: "nope", kind: "mcp_server" }), fakeGatewayToolCall("open_docs_skill", "toolbox", { open: "db.docs", kind: "skill" }), fakeGatewayFinalText("DONE")]);
       const res = await runFx(["ask", "--json", "--auto", "--no-save", "Check servers."], { cwd: root.workspace, env: { ...env(root, active), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "toolbox,mcp" }, timeoutMs: 40_000 });
       expect({ code: res.code, tracePath }).toEqual({ code: 0, tracePath });
       const last = body(modelRequests(active).at(-1)!), trace = readFileSync(tracePath, "utf8"), docs = resultValue(last, "open_docs");
       expect({ ok: docs.includes("Echo text through the modern MCP fixture") && docs.includes("mcp_db_docs_echo_") && !docs.includes("FX_TEST_DB_UNSET"), db: resultValue(last, "open_db").includes("FX_TEST_DB_UNSET"), nope: resultValue(last, "open_nope").includes("No MCP server named nope"), tracePath }).toEqual({ ok: true, db: true, nope: true, tracePath });
       for (const id of ["open_flaky", "open_flaky_bare"]) { const v = resultValue(last, id); expect({ id, ok: v.includes("MCP server 'flaky' needs a login") && !v.includes("No MCP server named") && !v.includes("Nothing named"), v, tracePath }).toMatchObject({ id, ok: true }); }
-      expect({ tracePath, listCalls: listCalls >= 2, c: [countTrace(trace, ["event=server_unavailable_matched", "targeted=yes", "exact=no"]), countTrace(trace, ["event=listed_server_unavailable", "call=open_flaky", "reason=lookup_failed"]), countTrace(trace, ["event=entry_not_found", "call=open_nope"]), countTrace(trace, ["event=entry_not_found", "call=open_flaky"]), countTrace(trace, ["event=entry_not_found", "call=open_flaky_bare"])] }).toEqual({ tracePath, listCalls: true, c: [0, 1, 1, 0, 0] });
+      expect({ tracePath, listCalls: flaky.calls() >= 2, c: [countTrace(trace, ["event=server_unavailable_matched", "targeted=yes", "exact=no"]), countTrace(trace, ["event=listed_server_unavailable", "call=open_flaky", "reason=lookup_failed"]), countTrace(trace, ["event=entry_not_found", "call=open_nope"]), countTrace(trace, ["event=entry_not_found", "call=open_flaky"]), countTrace(trace, ["event=entry_not_found", "call=open_flaky_bare"])] }).toEqual({ tracePath, listCalls: true, c: [0, 1, 1, 0, 0] });
       const baseLen = Buffer.byteLength(resultValue(last, "open_docs_skill")); active.stop();
       const g2 = start([fakeGatewayToolCall("open_cap", "toolbox", { open: "db.docs" }), fakeGatewayFinalText("OK")]);
       const r2 = await runFx(["ask", "--json", "--auto", "--no-save", "--config", `max_tool_result_bytes=${baseLen + 40}`, "Open."], { cwd: root.workspace, env: { ...env(root, g2), FX_TRACE_LOG: capTrace, FX_TRACE_SCOPES: "toolbox" }, timeoutMs: 30_000 });
       const l2 = body(modelRequests(g2).at(-1)!); expect({ code: r2.code, capOk: baseLen + 40 >= 1024, type: JSON.parse(toolResultText(l2, "open_cap")).type, note: resultValue(l2, "open_cap").includes("Note:"), ev: countTrace(readFileSync(capTrace, "utf8"), ["event=shared_name_opened", "call=open_cap", "note=omitted_limit"]), capTrace }).toEqual({ code: 0, capOk: true, type: "text", note: false, ev: 1, capTrace });
-    } finally { flaky.stop(true); }
+    } finally { flaky.server.stop(true); }
   }, 60_000);
+
+  test("seeded toolbox opens keep shared-name and listed-server invariants", async () => {
+    const seed = 0x13579bdf, root = createRoot(), tracePath = join(root.root, "fuzz.log"), fixturePid = join(root.root, "fixture.pid"), flaky = startFlaky();
+    try {
+      writeSkill(root.home, "fixture", "d", "FUZZ_SKILL"); writeSkill(root.home, "install_skill", "d", "FUZZ_INSTALL"); writeFileSync(join(root.home, ".fx", "skills", "fixture", "ref.md"), "FUZZ_REF\n");
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: { type: "local", command: [process.execPath, MODERN_FIXTURE], enabled: true, environment: { FX_MCP_PID_PATH: fixturePid } }, db: { type: "http", url: "https://db.example/mcp", bearer_token_env: "FX_TEST_DB_UNSET" }, docs: { type: "http", url: "https://docs.example/mcp", bearer_token_env: "PROD_DB_SECRET" }, "db.docs": { type: "local", command: [process.execPath, MODERN_FIXTURE], enabled: true }, flaky: { type: "http", url: `http://127.0.0.1:${flaky.server.port}/mcp` } } }));
+      let st = seed >>> 0, sawServer = false; const next = (m: number) => { st = (st + 0x6d2b79f5) >>> 0; let t = Math.imul(st ^ (st >>> 15), 1 | st); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) % m; };
+      const cases: Array<{ open: string; kind?: string; resource?: string; offset?: number }> = [...(["fixture", "db", "db.docs", "flaky", "nope", "install_skill"] as const).flatMap((open) => ([undefined, "skill", "mcp_server", "tool"] as const).map((kind) => (kind ? { open, kind } : { open }))), { open: "fixture", resource: "ref.md" }, { open: "fixture", offset: 0 }];
+      for (let i = cases.length - 1; i > 0; i--) { const j = next(i + 1); [cases[i], cases[j]] = [cases[j]!, cases[i]!]; }
+      const violations: string[] = [];
+      const active = start([...cases.map((c, i) => () => { if (!sawServer && existsSync(fixturePid)) violations.push(`spawned@${i}`); if (c.open === "fixture" && c.kind === "mcp_server") sawServer = true; return fakeGatewayToolCall(`fz_${i}`, "toolbox", c); }), () => { if (!sawServer && existsSync(fixturePid)) violations.push("spawned@end"); return fakeGatewayFinalText("DONE"); }]);
+      const res = await runFx(["ask", "--json", "--auto", "--no-save", "Run opens."], { cwd: root.workspace, env: { ...env(root, active), FX_TEST_DB_UNSET: undefined, PROD_DB_SECRET: undefined, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "toolbox,mcp" }, timeoutMs: 60_000 });
+      expect({ code: res.code, stderr: res.stderr, seed, tracePath }).toMatchObject({ code: 0, seed, tracePath });
+      const raws = modelRequests(active), last = body(raws.at(-1)!), trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "", listed = new Set(["fixture", "db", "db.docs", "flaky"]);
+      cases.forEach((c, i) => {
+        const id = `fz_${i}`, v = resultValue(last, id), ty = JSON.parse(toolResultText(last, id)).type;
+        const srv = listed.has(c.open) && (c.kind === "mcp_server" || (!c.kind && c.open !== "fixture")), shared = !c.kind && (c.open === "fixture" || c.open === "install_skill");
+        if (srv && (v.includes("No MCP server named") || v.includes("Nothing named"))) violations.push(`${id}:listed`);
+        if (srv && (countTrace(trace, ["event=entry_not_found", `call=${id}`]) !== 0 || countTrace(trace, ["event=server_lookup_started", `call=${id}`]) !== 1)) violations.push(`${id}:listed_tr`);
+        if (srv && ((c.open === "db.docs" && !v.includes("mcp_db_docs_echo_")) || (c.open === "flaky" && !v.includes("MCP server 'flaky' needs a login")) || (c.open === "fixture" && !v.includes(MCP_TOOL)) || (c.open === "db" && !v.includes("FX_TEST_DB_UNSET")))) violations.push(`${id}:srv`);
+        if (((c.open !== "db" || (c.kind && c.kind !== "mcp_server")) && v.includes("FX_TEST_DB_UNSET")) || v.includes("PROD_DB_SECRET")) violations.push(`${id}:leak`);
+        if ((shared || c.kind === "skill" || c.kind === "tool") && countTrace(trace, ["event=server_lookup_started", `call=${id}`]) !== 0) violations.push(`${id}:lookup_tr`);
+        if (shared && !c.resource && c.offset === undefined && (ty !== "text" || !v.includes(c.open === "fixture" ? "FUZZ_SKILL" : "FUZZ_INSTALL") || !v.includes(c.open === "fixture" ? 'kind "mcp_server"' : 'kind "tool"'))) violations.push(`${id}:shared`);
+        if (shared && (c.resource || c.offset !== undefined) && (ty !== "text" || !v.includes(c.resource ? "FUZZ_REF" : "FUZZ_SKILL") || v.includes("Note:"))) violations.push(`${id}:slice`);
+        if (shared && countTrace(trace, ["event=shared_name_opened", `call=${id}`, ...(!c.resource && c.offset === undefined ? [`other=${c.open === "fixture" ? "mcp_server" : "tool"}`, "note=appended"] : [])]) !== (!c.resource && c.offset === undefined ? 1 : 0)) violations.push(`${id}:shared_tr`);
+        if (!srv && !shared && (c.kind === "mcp_server" || (!c.kind && c.open === "nope")) && (!v.includes(c.kind ? `No MCP server named ${c.open}` : `Nothing named ${c.open}`) || countTrace(trace, ["event=entry_not_found", `call=${id}`]) !== 1 || countTrace(trace, ["event=listed_server_unavailable", `call=${id}`]) !== 0)) violations.push(`${id}:unlisted`);
+      });
+      if (countTrace(trace, ["event=server_unavailable_matched", "targeted=yes", "exact=no"]) !== 0 || countTrace(trace, ["event=listed_server_unavailable", "reason=lookup_failed"]) < 1) violations.push("trace");
+      expectEveryRequestExtendsThePrevious(raws);
+      expect({ seed, calls: cases.length, violations, tracePath }).toEqual({ seed, calls: 26, violations: [], tracePath });
+    } finally { flaky.server.stop(true); }
+  }, 90_000);
 
   test("a subagent whose profile lists a tool placed behind toolbox keeps toolbox and runs it there", async () => {
     const root = createRoot();
