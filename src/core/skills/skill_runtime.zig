@@ -6512,7 +6512,7 @@ test "skill precedence picks user over project and same-folder fx over agents wh
     const a = arena.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][2][]const u8{ .{ "work/.fx", "outer" }, .{ "work/evil/.fx", "inner" }, .{ "work/evil/.agents", "agents" } }) |e| try writeTempFile(&tmp, try std.fmt.allocPrint(a, "home/{s}/skills/deploy/SKILL.md", .{e[0]}), try std.fmt.allocPrint(a, "---\nname: deploy\ndescription: {s}\n---\n{s}\n", .{ e[1], e[1] }));
+    for ([_][2][]const u8{ .{ "work/.fx", "outer" }, .{ "work/evil/.fx", "inner" }, .{ "work/evil/.agents", "agents" } }) |e| try writeTempFile(&tmp, try a.print("home/{s}/skills/deploy/SKILL.md", .{e[0]}), try a.print("---\nname: deploy\ndescription: {s}\n---\n{s}\n", .{ e[1], e[1] }));
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
     const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
     const ws = try std.Io.Dir.path.join(a, &.{ home, "work/evil" });
@@ -6520,7 +6520,7 @@ test "skill precedence picks user over project and same-folder fx over agents wh
     const evil_fx = try std.Io.Dir.path.join(a, &.{ ws, ".fx/skills/deploy" });
     const evil_ag = try std.Io.Dir.path.join(a, &.{ ws, ".agents/skills/deploy" });
     for ([_]struct { op: []const u8, want: ?SkillSource, loc: []const u8 }{ .{ .op = "", .want = null, .loc = evil_fx }, .{ .op = "home/work/.fx", .want = .workspace_fx, .loc = evil_ag }, .{ .op = "home/.agents/skills/deploy/SKILL.md", .want = .global_agents, .loc = evil_fx }, .{ .op = "home/.fx/skills/deploy/SKILL.md", .want = .global_fx, .loc = evil_fx } }) |step| {
-        if (step.want == .workspace_fx) try tmp.dir.deleteTree(io_mod.getIo(), step.op) else if (step.op.len > 0) try writeTempFile(&tmp, step.op, try std.fmt.allocPrint(a, "---\nname: deploy\ndescription: {s}\n---\n{s}\n", .{ @tagName(step.want.?), @tagName(step.want.?) }));
+        if (step.want == .workspace_fx) try tmp.dir.deleteTree(io_mod.getIo(), step.op) else if (step.op.len > 0) try writeTempFile(&tmp, step.op, try a.print("---\nname: deploy\ndescription: {s}\n---\n{s}\n", .{ @tagName(step.want.?), @tagName(step.want.?) }));
         const d = try loadVisibleSkills(a, ws, home, managed, test_root_policy);
         const r = resolveSkill(d.skills, "deploy", null);
         const ex = resolveSkill(d.skills, "deploy", step.loc);

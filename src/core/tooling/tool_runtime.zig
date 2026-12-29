@@ -9216,7 +9216,7 @@ test "skill deny and ask rules apply to bare-name user open and full-location wo
         for ([_][]const u8{ "{\"open\":\"deploy\"}", "{\"open\":\"/Users/example/work/.fx/skills/deploy\"}" }) |args| {
             const lookup = try toolbox.lookupOf(arena, .{ .id = "1", .name = "toolbox", .arguments_json = args }, &locs, &.{}, test_tool_registry);
             const decision = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = args, .toolbox_lookup = lookup }, .auto, &.{})).decision;
-            try std.testing.expectEqual(if (action == .deny) ToolPermissionDecision.policy_denied else ToolPermissionDecision.permission_required, decision);
+            try std.testing.expectEqual(if (action == .deny) types.ToolPermissionDecision.policy_denied else types.ToolPermissionDecision.permission_required, decision);
         }
     }
 }
