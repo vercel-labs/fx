@@ -570,6 +570,7 @@ fn traverseBoundedAbsoluteFileTarget(
         }
         const parent_path_end = path_len;
         const span = try appendBoundedPathComponent(path_scratch, &path_len, component);
+        if (comptime builtin_mod.is_test) if (io_mod.bounded_stat_check_for_test) |check| try check(path_scratch[0..path_len]);
         const is_final = !iter.hasNext();
 
         if (is_final) {

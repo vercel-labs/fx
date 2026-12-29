@@ -86,6 +86,8 @@ const ListFilesFn = *const fn (Allocator, Allocator, []const u8, []const u8, too
 
 /// Searches the resolved root and returns an owned tool result body.
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     return callWithWorkspaceOptions(ctx, erased, .{});
 }
 
@@ -100,6 +102,7 @@ fn callWithList(
     list_files: ListFilesFn,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
+    if (ctx.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
 
     // The scan and the per-call work use the scratch allocator, so each search
     // returns its memory when it ends; only the result body comes from
@@ -177,6 +180,7 @@ fn callWithList(
     const filter = HiddenPatternFilter.init(&compiled_pattern, list_options.include_hidden, root_relative, static_base);
     var options = list_options;
     options.skipped_names = ctx.ignored_list_entries;
+    options.cancel = ctx.cancel_flag;
     options.include_hidden = filter.includeHidden();
     if (options.include_hidden and !list_options.include_hidden) {
         debug_trace.logf("tool", "glob_files include_hidden enabled root_allows={} hidden_alts={d} total_alts={d}", .{ filter.root_allows_hidden, filter.hidden_alt_count, compiled_pattern.alternatives.len });
@@ -188,11 +192,13 @@ fn callWithList(
             options.file_filter = tool_files.patternFilter(&compiled_pattern);
         }
     }
+    options.dir_filter = .{ .context = &compiled_pattern, .matches = rootDirMatches };
     if (options.max_depth == null) options.max_depth = compiled_pattern.maxDepth();
 
     if (root.is_directory) {
         const listing = list_files(ctx.scratch_allocator, arena, ctx.workspace_root, root.absolute, options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Cancelled => return error.Cancelled,
             error.FileNotFound => return tool_dispatch.failureWithScalar(ctx, "Unable to discover glob candidates: {f} ({s})", .{ model_context_encoding.scalar(root.absolute), @errorName(err) }),
         };
         const candidate_files = listing.files;
@@ -486,6 +492,11 @@ const HiddenPatternFilter = struct {
         return filter.matchesCandidate(relative_path);
     }
 };
+
+fn rootDirMatches(context: ?*const anyopaque, dir_name: []const u8) bool {
+    const pattern: *const glob_pattern.Pattern = @ptrCast(@alignCast(context.?));
+    return pattern.canMatchBelowDir(dir_name);
+}
 
 fn pathHasAnyHiddenComponent(path: []const u8) bool {
     var start: usize = 0;
@@ -787,6 +798,94 @@ test "glob_files includes hidden directories named inside brace alternatives" {
     var hidden_files = try glob_pattern.Pattern.compile(alloc, "{.env,.gitignore}");
     defer hidden_files.deinit(alloc);
     try std.testing.expect(!HiddenPatternFilter.init(&hidden_files, false, ".", extractStaticGlobBase("{.env,.gitignore}")).includeHidden());
+}
+
+test "glob_files returns error.Cancelled when the turn cancel flag is set" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const file = try writeTempFile(alloc, &tmp, "circuits-site/vercel.json", "{}\n");
+    defer alloc.free(file);
+    var input = Input{
+        .pattern = try alloc.dupe(u8, "*circuits*/**/vercel.json"),
+        .path = try alloc.dupe(u8, "."),
+    };
+    defer input.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(true);
+    const result = call(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = workspace,
+        .cancel_flag = &cancel,
+    }, .{ .ptr = &input, .deinit_fn = noopInputDeinit });
+    if (result) |value| {
+        var owned = value;
+        owned.deinit(alloc);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.Cancelled, err);
+    }
+}
+
+test "glob_files still finds matches inside matching root folders after pruning" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const found = try writeTempFile(alloc, &tmp, "my-circuits-site/deep/nested/vercel.json", "{}\n");
+    defer alloc.free(found);
+    const other = try writeTempFile(alloc, &tmp, "Documents/deep/vercel.json", "{}\n");
+    defer alloc.free(other);
+    const project = try writeTempFile(alloc, &tmp, "delorean-v2/src/.vercel/project.json", "{}\n");
+    defer alloc.free(project);
+
+    var circuits_result = try dispatchGlobFiles(alloc, workspace, "*circuits*/**/vercel.json", ".");
+    defer circuits_result.deinit(alloc);
+    try std.testing.expectEqual(.success, circuits_result.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 1 matches for *circuits*/**/vercel.json\n - my-circuits-site/deep/nested/vercel.json\n",
+        circuits_result.body,
+    );
+
+    var delorean_result = try dispatchGlobFiles(alloc, workspace, "*delorean*/**/.vercel/project.json", ".");
+    defer delorean_result.deinit(alloc);
+    try std.testing.expectEqual(.success, delorean_result.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 1 matches for *delorean*/**/.vercel/project.json\n - delorean-v2/src/.vercel/project.json\n",
+        delorean_result.body,
+    );
+}
+
+test "glob_files skipped-name note omits names inside pruned folders" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const kept = try writeTempFile(alloc, &tmp, "keep/a.txt", "x\n");
+    defer alloc.free(kept);
+    const skipped = try writeTempFile(alloc, &tmp, "Library/build/out.txt", "x\n");
+    defer alloc.free(skipped);
+
+    var pruned = try dispatchGlobFiles(alloc, workspace, "keep*/**/*.txt", ".");
+    defer pruned.deinit(alloc);
+    try std.testing.expectEqual(.success, pruned.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 1 matches for keep*/**/*.txt\n - keep/a.txt\n",
+        pruned.body,
+    );
+
+    var plain = try dispatchGlobFiles(alloc, workspace, "**/*.txt", ".");
+    defer plain.deinit(alloc);
+    try std.testing.expectEqual(.success, plain.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 1 matches for **/*.txt\n - keep/a.txt\n... skipped 1 entry named build outside a git repository; pass path to search one\n",
+        plain.body,
+    );
 }
 
 fn stubHiddenListing(_: Allocator, arena: Allocator, _: []const u8, _: []const u8, _: tool_files.Options) tool_files.Error!tool_files.Listing {
