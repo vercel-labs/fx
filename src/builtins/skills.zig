@@ -806,7 +806,7 @@ fn copySkillDirWithOptions(
     var preserve_transaction = false;
     defer if (!preserve_transaction) {
         std.Io.Dir.cwd().deleteTree(io_mod.getIo(), transaction.root) catch |err| {
-            debug_trace.logf("skills", "install transaction cleanup failed path={s} err={s}", .{ transaction.root, @errorName(err) });
+            debug_trace.logf("skills", "install transaction cleanup failed path={s} err={t}", .{ transaction.root, err });
         };
     };
 
@@ -826,8 +826,8 @@ fn copySkillDirWithOptions(
                 preserve_transaction = true;
                 debug_trace.logf(
                     "skills",
-                    "install rollback failed destination={s} transaction={s} backup={s} commit_err={s} rollback_err={s}",
-                    .{ dest_dir, transaction.root, transaction.backup, @errorName(commit_err), @errorName(rollback_err) },
+                    "install rollback failed destination={s} transaction={s} backup={s} commit_err={t} rollback_err={t}",
+                    .{ dest_dir, transaction.root, transaction.backup, commit_err, rollback_err },
                 );
                 return error.SkillInstallRollbackFailed;
             };

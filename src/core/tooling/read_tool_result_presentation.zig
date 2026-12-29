@@ -4,6 +4,7 @@ const result_store = @import("../session/result_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const compactor = @import("../compactor/compactor.zig");
 const json_depth = @import("../shared/json_depth.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("tool_args.zig");
@@ -274,7 +275,7 @@ fn parseArguments(arguments_json: []const u8) Allocator.Error!?std.json.Parsed(s
         else => null,
     };
     if (parsed.value != .object) {
-        parsed.deinit();
+        mem_utils.deinitParsed(parsed);
         return null;
     }
     return parsed;
@@ -366,8 +367,8 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
 /// for a history search, a saved record, or arguments `decode` rejects. The
 /// caller owns the returned handle.
 pub fn requestedHandle(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(arguments_json)) orelse return null;
-    defer parsed.deinit();
+    const parsed = (try parseArguments(arguments_json)) orelse return null;
+    defer mem_utils.deinitParsed(parsed);
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     switch (view.kind) {
         .record, .history_search => return null,
@@ -381,8 +382,8 @@ pub fn requestedHandle(alloc: Allocator, arguments_json: []const u8) Allocator.E
 /// the conversation, a saved record, saved images, or arguments `decode`
 /// rejects. The caller owns the returned handle.
 pub fn rangeReadHandle(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(arguments_json)) orelse return null;
-    defer parsed.deinit();
+    const parsed = (try parseArguments(arguments_json)) orelse return null;
+    defer mem_utils.deinitParsed(parsed);
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .range) return null;
     return try restoredHandle(alloc, view.handle);
@@ -404,8 +405,8 @@ const OutputSearch = struct {
 /// What a search of a saved output looks for. Null for any other request and
 /// for arguments `decode` rejects.
 pub fn outputSearch(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?OutputSearch {
-    var parsed = (try parseArguments(arguments_json)) orelse return null;
-    defer parsed.deinit();
+    const parsed = (try parseArguments(arguments_json)) orelse return null;
+    defer mem_utils.deinitParsed(parsed);
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .query) return null;
     const handle = try restoredHandle(alloc, view.handle);
@@ -417,8 +418,8 @@ pub fn outputSearch(alloc: Allocator, arguments_json: []const u8) Allocator.Erro
 /// page. Null for any other request and for arguments `decode` rejects. The
 /// caller owns `id`.
 pub fn openedRecordId(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?OpenedRecordId {
-    var parsed = (try parseArguments(arguments_json)) orelse return null;
-    defer parsed.deinit();
+    const parsed = (try parseArguments(arguments_json)) orelse return null;
+    defer mem_utils.deinitParsed(parsed);
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .record) return null;
     return .{ .kind = recordKind(view.handle[0]), .id = try std.ascii.allocUpperString(alloc, view.handle) };
@@ -433,8 +434,8 @@ pub fn displayTarget(
     arguments_json: []const u8,
     source: ?[]const u8,
 ) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(arguments_json)) orelse return null;
-    defer parsed.deinit();
+    const parsed = (try parseArguments(arguments_json)) orelse return null;
+    defer mem_utils.deinitParsed(parsed);
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     switch (view.kind) {
         .range => {
@@ -476,8 +477,8 @@ const naming_arguments = [_]NamingArgument{
 pub fn openedRecord(arena: Allocator, head: []const u8) Allocator.Error!?types.OpenedRecord {
     const call = compactor.recordedToolCall(head) orelse return null;
     // The parse and the unwrapped request stay in the scratch; only the target is copied into `arena`.
-    var parsed = (try parseArguments(call.arguments)) orelse return null;
-    defer parsed.deinit();
+    const parsed = (try parseArguments(call.arguments)) orelse return null;
+    defer mem_utils.deinitParsed(parsed);
     const args = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     const record = namedCall(call.tool, args) orelse return null;
     return .{ .kind = record.kind, .target = try arena.dupe(u8, record.target) };

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -373,13 +374,13 @@ fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.Valid
 fn hostHeader(alloc: Allocator, target: url_policy.ValidatedUrl) ![]u8 {
     const host = try hostForHeader(alloc, target.canonical_host);
     defer alloc.free(host);
-    if (target.explicit_port) |port| return alloc.print("{s}:{d}", .{ host, port });
+    if (target.explicit_port) |port| return fmt_rt.allocPrint(alloc, "{s}:{d}", .{ host, port });
     return alloc.dupe(u8, host);
 }
 
 fn hostForHeader(alloc: Allocator, canonical_host: []const u8) ![]u8 {
     if (std.mem.findScalar(u8, canonical_host, ':') == null) return alloc.dupe(u8, canonical_host);
-    return alloc.print("[{s}]", .{canonical_host});
+    return fmt_rt.allocPrint(alloc, "[{s}]", .{canonical_host});
 }
 
 fn isRedirectStatus(status: std.http.Status) bool {
@@ -803,7 +804,8 @@ fn fetchTls(alloc: Allocator, fd: posix.fd_t, target: PinnedTarget, options: Fet
 
 fn writeRequest(writer: *std.Io.Writer, target: PinnedTarget, options: FetchOptions) !void {
     try checkControl(options);
-    try writer.print(
+    try fmt_rt.print(
+        writer,
         "GET {s} HTTP/1.1\r\n" ++
             "Host: {s}\r\n" ++
             "User-Agent: fx (web_fetch; +https://github.com/vercel-labs/fx)\r\n" ++
@@ -1619,16 +1621,16 @@ fn closeFd(fd: posix.fd_t) void {
 fn traceFailure(stage: FailureStage, err: anyerror) void {
     debug_trace.logf(
         "tool",
-        "web_fetch transport failed stage={s} err={s}",
-        .{ @tagName(stage), @errorName(err) },
+        "web_fetch transport failed stage={s} err={t}",
+        .{ @tagName(stage), err },
     );
 }
 
 fn traceDialFailure(attempt_index: usize, attempt_count: usize, err: anyerror) void {
     debug_trace.logf(
         "tool",
-        "web_fetch dial failed stage=connect attempt={d}/{d} err={s}",
-        .{ attempt_index + 1, attempt_count, @errorName(err) },
+        "web_fetch dial failed stage=connect attempt={d}/{d} err={t}",
+        .{ attempt_index + 1, attempt_count, err },
     );
 }
 

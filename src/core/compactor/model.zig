@@ -243,7 +243,7 @@ pub const Summarizer = struct {
         defer alloc.free(failure.detail);
         switch (failure.reason) {
             .transport, .provider => {
-                trace.failure(self.trace_ctx, .summary_transport_failed, "model={s} offline={} {s}", .{ model_name, failure.offline, failure.detail });
+                trace.failure(self.trace_ctx, .summary_transport_failed, "model={s} offline={s} {s}", .{ model_name, if (failure.offline) "true" else "false", failure.detail });
                 if (failure.offline) return error.SummaryUnreachable;
             },
             .overflow => {

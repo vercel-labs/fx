@@ -371,7 +371,7 @@ pub fn Runtime(comptime App: type) type {
                 // The read learns that a secret entry opened only after it began.
                 app.clipboard_read.noteKeyEntriesOpened(provider_picker_runtime.Runtime(App).keyEntriesOpened(app));
                 const started = app.clipboard_read.startText(app.alloc, agent, target, app.clipboard(), secretGuard(app)) catch |err| {
-                    debug_trace.logf("input", "ctrl+v clipboard read could not start err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "ctrl+v clipboard read could not start err={t}", .{err});
                     _ = try landClipboardText(app, agent, max_input_len, miss, .{ .failed = err }, null);
                     return;
                 };
@@ -446,7 +446,7 @@ pub fn Runtime(comptime App: type) type {
             switch (result) {
                 .failed => |err| {
                     if (read) |id| _ = app.input_runtime.edit_state.takePasteAnchor(id);
-                    debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "ctrl+v clipboard read failed err={t}", .{err});
                     try status_note.showOn(app, .{
                         .topic = "images",
                         .tone = .@"error",
@@ -1966,7 +1966,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn showComposerCopyNotStarted(app: *App, kind: composer_clipboard.Kind, err: anyerror) !void {
-            debug_trace.logf("input", "composer selection {t} not started err={s}", .{ kind, @errorName(err) });
+            debug_trace.logf("input", "composer selection {t} not started err={t}", .{ kind, err });
             try status_note.showOn(app, .{
                 .topic = "clipboard",
                 .tone = if (err == error.JobBusy) .neutral else .@"error",
@@ -2146,7 +2146,7 @@ pub fn Runtime(comptime App: type) type {
         fn continueWithClipboardText(app: *App, requester: *const anyopaque, finished: *clipboard_read.Finished) !void {
             if (comptime @hasDecl(App, "clipboard")) {
                 const started = app.clipboard_read.continueWithText(app.alloc, requester, app.clipboard(), secretGuard(app)) catch |err| {
-                    debug_trace.logf("input", "ctrl+v clipboard text read could not start err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "ctrl+v clipboard text read could not start err={t}", .{err});
                     _ = app.input_runtime.edit_state.takePasteAnchor(finished.read);
                     try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = clipboardReadFailureBody(err) });
                     return;
@@ -2319,7 +2319,15 @@ pub fn Runtime(comptime App: type) type {
             context: anytype,
             comptime edit: fn (@TypeOf(context), *App) anyerror!void,
         ) !void {
-            var scratch: HiddenDraftScratch = .{};
+            var scratch: HiddenDraftScratch = undefined;
+            scratch.picker.initInto();
+            scratch.gestures = .{};
+            scratch.input_limit_rejection = .{};
+            scratch.text_scalar = .{};
+            scratch.escape_decoder = .{};
+            scratch.skill_menu = if (HiddenDraftScratch.has_skills) .{} else {};
+            scratch.skill_menu_index = if (HiddenDraftScratch.has_skills) .{} else {};
+            scratch.skill_menu_index_ready = false;
             scratch.swap(app);
             var shown = composer_stash.State.capture(app.input_runtime.composerStashView());
             hidden.restore(app.alloc, app.input_runtime.composerStashView());
@@ -3719,6 +3727,23 @@ pub fn Runtime(comptime App: type) type {
             syncCatalogMenus(app, agent);
         }
 
+        fn streamBlocksCtrlDExit(agent: *AppAgent) bool {
+            if (!agent.stream.active) return false;
+            const cancel_requested = if (comptime agents.hasAgentField(App, "worker"))
+                if (comptime @hasDecl(@TypeOf(agent.worker), "isCancelRequested"))
+                    agent.worker.isCancelRequested()
+                else
+                    false
+            else
+                false;
+            if (!cancel_requested) return true;
+            const stops_turn = if (comptime @hasDecl(@TypeOf(agent.worker), "cancellationStopsTurn"))
+                agent.worker.cancellationStopsTurn()
+            else
+                true;
+            return !stops_turn;
+        }
+
         fn handleSemanticCtrlD(app: *App, agent: *AppAgent, max_input_len: usize) !void {
             if (exitModelPickerShortcutIfActive(app, agent, "ctrl_d")) return;
             if (composer_menus.top(app, agent)) |surface| {
@@ -3728,7 +3753,7 @@ pub fn Runtime(comptime App: type) type {
                 try routeComposerShortcutAction(app, agent, .delete_forward, max_input_len);
                 return;
             }
-            if (agent.stream.active) return;
+            if (streamBlocksCtrlDExit(agent)) return;
             app_agents_runtime.Runtime(App).decideExit(app, agent);
         }
 
@@ -3803,8 +3828,8 @@ pub fn Runtime(comptime App: type) type {
             _ = app.resumeSelectedSession(agent) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "picker resume failed err={s} picker_active={s}",
-                    .{ @errorName(err), if (picker.active) "true" else "false" },
+                    "picker resume failed err={t} picker_active={s}",
+                    .{ err, if (picker.active) "true" else "false" },
                 );
                 if (picker.active) {
                     picker.selection_failure = classifyResumeFailure(err);
@@ -4024,7 +4049,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasDecl(App, "submitForkMenu")) return false;
             if (!forkMenuActive(agent)) return false;
             const forked = app.submitForkMenu(agent, bring) catch |err| {
-                debug_trace.logf("session", "fork failed err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "fork failed err={t}", .{err});
                 try app.writeDomainNotice(.{
                     .topic = "session",
                     .tone = .@"error",
@@ -4155,7 +4180,7 @@ pub fn Runtime(comptime App: type) type {
             switch (byte) {
                 'f', 'F' => {
                     app_session_runtime.Runtime(App).forkSelectedSession(app, agent) catch |err| {
-                        debug_trace.logf("session", "event=picker_fork_failed stage=start err={s}", .{@errorName(err)});
+                        debug_trace.logf("session", "event=picker_fork_failed stage=start err={t}", .{err});
                         agent.session_persistence.session_picker.selection_failure = classifyResumeFailure(err);
                     };
                     app.shell.render_requests.request(.footer);
@@ -5167,7 +5192,7 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             };
             app.applyAuthPickerChoice(agent, choice) catch |err| {
-                debug_trace.logf("auth", "picker choice failed choice={s} err={s}", .{ @tagName(choice), @errorName(err) });
+                debug_trace.logf("auth", "picker choice failed choice={s} err={t}", .{ @tagName(choice), err });
                 app.auth.closePicker(app.alloc);
                 try app.writeDomainNotice(.{
                     .topic = "auth",
@@ -5553,8 +5578,8 @@ pub fn Runtime(comptime App: type) type {
             app_session_runtime.Runtime(App).searchSessionPicker(app, agent) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "session picker search dropped the listed sessions err={s}",
-                    .{@errorName(err)},
+                    "session picker search dropped the listed sessions err={t}",
+                    .{err},
                 );
             };
         }
@@ -6384,6 +6409,7 @@ const RoutingWorker = struct {
     submitted_question_count: usize = 0,
     question_submission_fails: bool = false,
     cancel_requested: bool = false,
+    cancel_stops_turn: bool = true,
     /// What the last interactive cancel decided its line asks.
     cancel_question: ?types.CancelQuestion = null,
     question_source: worker_runtime.QuestionPromptSource = .agent_question,
@@ -6418,6 +6444,10 @@ const RoutingWorker = struct {
 
     pub fn isCancelRequested(self: *const RoutingWorker) bool {
         return self.cancel_requested;
+    }
+
+    pub fn cancellationStopsTurn(self: *RoutingWorker) bool {
+        return self.cancel_stops_turn;
     }
 
     pub fn requestCancel(self: *RoutingWorker) void {
@@ -33169,6 +33199,88 @@ test "stale screen agent slash menu cue matches model across fixed-seed fuzz" {
             try std.testing.expectEqual(@as(usize, if (byte == '/') 1 else 0), app.sound_count);
         } else {
             try CueCloseHook.run(alloc, kinds[rng.uintLessThan(usize, kinds.len)], rng.boolean(), rng.boolean(), rng.boolean(), drafts[rng.uintLessThan(usize, drafts.len)]);
+        }
+    }
+}
+
+test "ctrl+d on empty composer exits while turn-stopping cancel tears down, and keeps normal stream and non-empty composer unchanged" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        stream_active: bool,
+        cancel_requested: bool,
+        cancel_stops_turn: bool,
+        draft: []const u8,
+        cursor: usize,
+        want_exit: bool,
+        want_draft: []const u8,
+    };
+    const cases = [_]Case{
+        // Active tool turn cancelled (Esc+Esc): stream.active is still true during teardown, empty composer exits.
+        .{ .stream_active = true, .cancel_requested = true, .cancel_stops_turn = true, .draft = "", .cursor = 0, .want_exit = true, .want_draft = "" },
+        // Idle prompt, empty composer: exits.
+        .{ .stream_active = false, .cancel_requested = false, .cancel_stops_turn = true, .draft = "", .cursor = 0, .want_exit = true, .want_draft = "" },
+        // Normal active stream (not cancelled): Ctrl+D does not exit.
+        .{ .stream_active = true, .cancel_requested = false, .cancel_stops_turn = true, .draft = "", .cursor = 0, .want_exit = false, .want_draft = "" },
+        // Steer interrupt (cancel_requested but turn continues): Ctrl+D does not exit.
+        .{ .stream_active = true, .cancel_requested = true, .cancel_stops_turn = false, .draft = "", .cursor = 0, .want_exit = false, .want_draft = "" },
+        // Non-empty composer during turn-stopping cancel: Ctrl+D deletes forward, does not exit.
+        .{ .stream_active = true, .cancel_requested = true, .cancel_stops_turn = true, .draft = "abc", .cursor = 0, .want_exit = false, .want_draft = "bc" },
+        // Non-empty composer while idle: Ctrl+D deletes forward, does not exit.
+        .{ .stream_active = false, .cancel_requested = false, .cancel_stops_turn = true, .draft = "abc", .cursor = 1, .want_exit = false, .want_draft = "ac" },
+    };
+    for (cases) |c| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = c.stream_active;
+        app.agent().worker.cancel_requested = c.cancel_requested;
+        app.agent().worker.cancel_stops_turn = c.cancel_stops_turn;
+        if (c.draft.len > 0) {
+            try app.input_runtime.edit_state.input.appendSlice(alloc, c.draft);
+            app.input_runtime.edit_state.cursor = c.cursor;
+        }
+        _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(
+            &app,
+            .{ .event = .{ .raw = .{ .byte = ctrl_d_byte } } },
+            .{},
+            100,
+        );
+        try std.testing.expectEqual(c.want_exit, app.should_exit);
+        try std.testing.expectEqualStrings(c.want_draft, app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "ctrl+d exit decision after cancel matches stream visibility across fixed-seed fuzz" {
+    const alloc = std.testing.allocator;
+    const drafts = [_][]const u8{ "", "x", "hello", "ab" };
+    var prng = std.Random.DefaultPrng.init(0xc71d_4a29);
+    const rng = prng.random();
+    for (0..64) |_| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const stream_active = rng.boolean();
+        const cancel_requested = rng.boolean();
+        const cancel_stops_turn = rng.boolean();
+        const draft = drafts[rng.uintLessThan(usize, drafts.len)];
+        const cursor = if (draft.len == 0) 0 else rng.uintLessThan(usize, draft.len + 1);
+        app.agent().stream.active = stream_active;
+        app.agent().worker.cancel_requested = cancel_requested;
+        app.agent().worker.cancel_stops_turn = cancel_stops_turn;
+        if (draft.len > 0) {
+            try app.input_runtime.edit_state.input.appendSlice(alloc, draft);
+            app.input_runtime.edit_state.cursor = cursor;
+        }
+        _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(
+            &app,
+            .{ .event = .{ .raw = .{ .byte = ctrl_d_byte } } },
+            .{},
+            100,
+        );
+        const visible_active = stream_active and !(cancel_requested and cancel_stops_turn);
+        const expected_exit = draft.len == 0 and !visible_active;
+        try std.testing.expectEqual(expected_exit, app.should_exit);
+        if (draft.len > 0) {
+            const expected_len = if (cursor < draft.len) draft.len - 1 else draft.len;
+            try std.testing.expectEqual(expected_len, app.input_runtime.edit_state.input.items.len);
         }
     }
 }

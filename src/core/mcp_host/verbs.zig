@@ -518,7 +518,7 @@ const KeptSignOutRetry = struct {
     }
 
     fn notTold(dropped: u32, write_err: anyerror) error{NotTold} {
-        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d} err={s}", .{ dropped, @errorName(write_err) });
+        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d} err={t}", .{ dropped, write_err });
         return error.NotTold;
     }
 };
@@ -618,7 +618,7 @@ pub fn run(c: Context, args: []const []const u8) u8 {
     var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
     defer arena_state.deinit();
     const code = runParsed(c, arena_state.allocator(), args) catch |err| code: {
-        debug_trace.logf("mcp", "MCP verb failed args0={s} err={s}", .{ if (args.len > 0) args[0] else "", @errorName(err) });
+        debug_trace.logf("mcp", "MCP verb failed args0={s} err={t}", .{ if (args.len > 0) args[0] else "", err });
         break :code reportFailure(c.err, c.surface, err);
     };
     flush(c);
@@ -630,7 +630,7 @@ pub fn runCommand(c: Context, command: Command) u8 {
     var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
     defer arena_state.deinit();
     const code = executeCommand(c, arena_state.allocator(), command) catch |err| code: {
-        debug_trace.logf("mcp", "MCP verb failed cmd={s} err={s}", .{ @tagName(command), @errorName(err) });
+        debug_trace.logf("mcp", "MCP verb failed cmd={s} err={t}", .{ @tagName(command), err });
         break :code reportFailure(c.err, c.surface, err);
     };
     flush(c);
@@ -703,6 +703,7 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
 }
 
 fn executeCommand(c: Context, arena: Allocator, command: Command) !u8 {
+    @branchHint(.cold);
     // Trust comes only from the person, so fx's own agent cannot approve a project server, by name or with --all.
     // This is the one check for `fx mcp approve`, `/mcp approve`, and the /mcp menu's Approve, and it comes before any
     // file is read. Rejecting a server only takes trust away, so the agent may.
@@ -847,9 +848,9 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
     // A command that names no program shows as the terminal's list shows it. The owner answers the login pick-up
     // after it, so the statuses read below hold its result.
-    if (host) |h| h.runtime.checkCommands() catch |err| debug_trace.logf("mcp", "MCP commands not checked err={s}", .{@errorName(err)});
+    if (host) |h| h.runtime.checkCommands() catch |err| debug_trace.logf("mcp", "MCP commands not checked err={t}", .{err});
     // A login another fx saved since counts before statuses are read.
-    if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
+    if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={t}", .{err});
     const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
     if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses, c.surface);
     if (host) |h| try writeNotes(c, arena, h);
@@ -879,7 +880,7 @@ fn peekOwner(arena: Allocator, share_home: []const u8, statuses: []Status, surfa
     for (statuses) |s| if (s.share_key) |key| if (takesPeek(surface, s)) keys.append(arena, key) catch return;
     if (keys.items.len == 0) return;
     const answers = owner_client.peek(io_mod.getIo(), arena, share_home, keys.items, owner_peek_ms) catch |err| {
-        debug_trace.logf("mcp", "MCP owner not asked what it runs reason={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "MCP owner not asked what it runs reason={t}", .{err});
         return;
     };
     putPeeked(statuses, answers, surface);
@@ -1182,7 +1183,7 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
             return 0;
         }
         signInAfterAdd(c, arena, name) catch |err| {
-            debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
+            debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={t}", .{ name, err });
             // A hung-up terminal ends the command quietly, as it does for `login`.
             if (err == error.TerminalHungUp) return err;
             try fmt_rt.print(c.err, "Couldn't check whether {s} needs a login: {s}. {s} login {s} signs in.\n", .{ name, describe(err), c.surface.prog(), name });
@@ -1280,7 +1281,7 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
         forgot = store.remove(arena, .{ .name = name, .url = u, .workspace = if (file == .project) c.workspace_root else null }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => no: {
-                debug_trace.logf("mcp", "MCP credential not removed server={s} err={s}", .{ name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP credential not removed server={s} err={t}", .{ name, err });
                 kept = .{ .store = store, .err = err };
                 break :no false;
             },

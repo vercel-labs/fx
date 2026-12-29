@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const types = @import("../shared/types.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
 const session_adapter = @import("session_adapter.zig");
@@ -37,6 +38,11 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 
 const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
+
+/// Whether this build includes the libfx journal store. Unit tests run both
+/// kernels in one binary; `fx-term.wasm` sets `libfx = true` with
+/// `libfx_kernel = false`, so this gates on `libfx_kernel`, not `libfx`.
+const has_journal = builtin.is_test or build_options.libfx_kernel;
 
 /// How a libfx journal reaches its host: the connection gives it
 /// (`src/acp/prompt.zig` `journalWire`).
@@ -234,7 +240,7 @@ pub fn openLogStore(alloc: Allocator, home: ?[]const u8) ?session_adapter.Store 
         session_adapter.Store.open(alloc, path)
     else
         session_adapter.Store.openFromEnv(alloc)) catch |err| {
-        debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={t}", .{err});
         return null;
     };
 }
@@ -290,8 +296,10 @@ pub const SessionSink = union(enum) {
     /// named, so there each call's `.v2` prong drops out of the build: the
     /// build target is chosen here, once, and no caller gates a call on it.
     v2: if (runtime_profile.host.durable_sessions) *Session else noreturn,
-    /// The libfx journal a host keeps. The sink owns it: `close` frees it.
-    journal: *JournalHandle,
+    /// The libfx journal a host keeps. The sink owns it: `close` frees it. A
+    /// build without it (`has_journal`) has the case as `noreturn`, mirroring
+    /// `v2`, so each call's `.journal` prong drops out of the build.
+    journal: if (has_journal) *JournalHandle else noreturn,
     /// The snapshot a wasm host keeps of the whole session (`fx-core.wasm`'s
     /// `session/*`). The sink owns it: `close` frees it.
     snapshot_store: *SnapshotHandle,
@@ -390,6 +398,11 @@ pub const SessionSink = union(enum) {
     /// Waits until the store holds `mark` and every fact before it. The
     /// caller does not hold the session's write lock.
     pub fn store(self: SessionSink, mark: Unstored) !void {
+        if (comptime !has_journal) return switch (mark) {
+            .stored => {},
+            // Only a journal makes a journal mark.
+            .journal => unreachable,
+        };
         switch (mark) {
             .stored => {},
             .journal => |seq| switch (self) {
@@ -1123,6 +1136,7 @@ pub const SessionSink = union(enum) {
         image_store: bool,
         window: session_codec.ImageWindow,
     ) !JournalOpened {
+        if (comptime !has_journal) return error.SessionPersistenceUnavailable;
         if (self.hasStore()) return error.SessionHasStore;
         var opened_journal, const opened = try libfx_journal.open(alloc, session_alloc, wire, runtime, events_json, snapshot_json, inputs_durable, images, image_store, window);
         const journaled = session_alloc.create(Journaled) catch |err| {
@@ -1138,6 +1152,7 @@ pub const SessionSink = union(enum) {
     /// A new journal with no events on `wire`, as this session's store, for
     /// the host connection's tests.
     pub fn openJournalForTest(self: *SessionSink, session_alloc: Allocator, session_id: []const u8, wire: JournalWire, inputs_durable: bool) !void {
+        if (comptime !builtin.is_test) @compileError("openJournalForTest is for tests only");
         if (self.hasStore()) return error.SessionHasStore;
         const journaled = try session_alloc.create(Journaled);
         journaled.* = .{ .log = .{ .wire = wire, .inputs_durable = inputs_durable }, .alloc = session_alloc, .session_id = session_id };
@@ -1350,10 +1365,10 @@ pub const SessionSink = union(enum) {
 
     /// The session as a reopen restores it.
     pub fn durableState(self: SessionSink, alloc: Allocator, workspace: []const u8) !session_adapter.Resumed {
-        return switch (self) {
-            .none, .snapshot_store, .journal => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.durableState(alloc, workspace),
-        };
+        switch (self) {
+            .none, .snapshot_store, .journal => return failResumed(error.SessionPersistenceUnavailable),
+            .v2 => |log| return log.durableState(alloc, workspace),
+        }
     }
 
     /// The capability that lets the session's children and artifacts reach
@@ -1402,6 +1417,14 @@ pub const SessionSink = union(enum) {
         };
     }
 };
+
+inline fn failResumed(err: anytype) @TypeOf(err)!session_adapter.Resumed {
+    return @errorCast(failResumedDynamic(err));
+}
+
+noinline fn failResumedDynamic(err: anyerror) anyerror!session_adapter.Resumed {
+    return err;
+}
 
 /// Puts into `next`, a whole session about to be saved, what the live session
 /// holds beside its history: `runtime`'s permissions and language, the time,

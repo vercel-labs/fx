@@ -13,6 +13,7 @@ const WasmSurface = enum {
 const PgsoArtifact = enum {
     fx,
     file_index,
+    grep,
     ui_activity,
     approval_review,
     unit_tests,
@@ -524,6 +525,7 @@ pub fn build(b: *std.Build) void {
         const selected: *std.Build.Step.Compile = switch (artifact) {
             .fx => exe,
             .file_index => file_index_bench,
+            .grep => grep_bench,
             .ui_activity => ui_activity_bench,
             .approval_review => approval_review_bench,
             .unit_tests => pgso_tests,
