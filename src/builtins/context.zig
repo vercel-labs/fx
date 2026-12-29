@@ -1386,6 +1386,11 @@ fn collectTargetCandidates(
     if (containsString(options.evaluated_endpoints, logical_endpoint) or
         containsString(scratch.evaluated_endpoints.items, logical_endpoint)) return;
 
+    // A folder that is not downloaded gives no rules, and no file tool can read or change anything in it. It is not
+    // marked as evaluated, so its rules load once it is there.
+    if (files == .filesystem and std.Io.Dir.path.isAbsolute(logical_endpoint) and
+        io_mod.dataless_policy.pathIsOnlyInCloud(logical_endpoint)) return;
+
     try scratch.addEvaluated(logical_endpoint);
     if (!std.Io.Dir.path.isAbsolute(logical_endpoint)) {
         try scratch.addOmission(if (target.path.len > 0) target.path else "(empty target)", .unsafe_target);

@@ -14802,3 +14802,15 @@ test "white-box: live authority copies are freed after each tool-call step" {
         try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
     }
 }
+
+test "a whole turn goes on after a failed file call without retrying" {
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "read_file failed: Unexpected", .status = .failure } }};
+    const calls = [_]ToolCall{toolCall("r", "read_file", "{\"path\":\"cloud.txt\"}")};
+    var gateway = FakeGateway.init(std.testing.allocator, &.{ .{ .tool_calls = &calls }, .{ .content = "final" } });
+    defer gateway.deinit();
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+}
