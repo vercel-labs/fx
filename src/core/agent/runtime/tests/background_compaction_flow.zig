@@ -578,6 +578,7 @@ const SpyDeps = struct {
     // Optional ordering probe for E14 between-turn (0,0) drain.
     turn_piece_count: usize = 0,
     compaction_calls_at_first_piece: usize = 0,
+    first_piece_saved_model_calls: usize = 0,
     first_piece_captured: bool = false,
     // Optional mirror into a real child `session_adapter.Session` for E12.
     child_session: ?*session_adapter.Session = null,
@@ -627,6 +628,7 @@ const SpyDeps = struct {
     fn resetTurnPieceProbe(self: *SpyDeps) void {
         self.turn_piece_count = 0;
         self.compaction_calls_at_first_piece = 0;
+        self.first_piece_saved_model_calls = 0;
         self.first_piece_captured = false;
     }
 
@@ -697,6 +699,7 @@ const SpyDeps = struct {
         self.turn_piece_count += 1;
         if (!self.first_piece_captured) {
             self.first_piece_captured = true;
+            self.first_piece_saved_model_calls = progress.execution.model_calls.len;
             var calls = self.countCompactionModelCalls();
             for (progress.execution.model_calls) |call| {
                 if (call.purpose == .compaction and calls == 0) calls += 1;
@@ -2706,9 +2709,23 @@ test "bg_compaction: E14 snapshot usage, no empty receipt, between-turn (0,0) dr
         }
         try std.testing.expect(found_snap);
 
-        // Drained before Turn 2's first save at (0, 0) with outcome = .cancelled.
+        // Drained live before Turn 2's first prompt save, while kept out of the pre-step-0
+        // prompt piece so step 0 `runtime_context`/`context_note` can precede it without
+        // triggering `sessions_v2_stream_mismatch`, then persisted at (0, 0) on commit.
         try std.testing.expect(spy.first_piece_captured);
         try std.testing.expect(spy.compaction_calls_at_first_piece >= 1);
+        try std.testing.expectEqual(@as(usize, 0), spy.first_piece_saved_model_calls);
+        const committed_turn = spy.hooks.history_turns.items[spy.hooks.history_turns.items.len - 1].assistant;
+        var persisted_discard = false;
+        for (committed_turn.execution.model_calls) |call| {
+            if (call.purpose == .compaction and call.generation_id != null and std.mem.eql(u8, call.generation_id.?, "gen_bg_snap")) {
+                try std.testing.expectEqual(@as(usize, 0), call.after_tool_step_count);
+                try std.testing.expectEqual(@as(usize, 0), call.after_steering_count);
+                try std.testing.expectEqual(types.ModelCallOutcome.cancelled, call.outcome);
+                persisted_discard = true;
+            }
+        }
+        try std.testing.expect(persisted_discard);
         var discarded_call: ?types.ModelCallRecord = null;
         for (spy.hooks.model_calls.items) |call| {
             if (call.purpose == .compaction and call.generation_id != null and std.mem.eql(u8, call.generation_id.?, "gen_bg_snap")) {

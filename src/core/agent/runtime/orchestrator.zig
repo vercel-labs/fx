@@ -7480,6 +7480,12 @@ fn persistPromptAtStart(
     job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
 ) void {
+    // Keep early-drained bg model_calls out of the prompt save so step 0 context notes precede them.
+    const held = if (comptime bg.enabled) finalization.model_calls.items.len else 0;
+    if (comptime bg.enabled) finalization.model_calls.items.len = 0;
+    defer {
+        if (comptime bg.enabled) finalization.model_calls.items.len = held;
+    }
     persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err| {
         finalization.prompt_unsaved = true;
         debug_trace.logf("session", "event=prompt_at_start_unsaved err={t}", .{err});
