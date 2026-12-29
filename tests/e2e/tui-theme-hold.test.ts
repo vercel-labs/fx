@@ -136,12 +136,16 @@ type Run = { pty: PtySession; terminal: LightTerminal; home: string; tracePath: 
 
 const runs: Run[] = [];
 
+async function disposeRun(run: Run): Promise<void> {
+  const idx = runs.indexOf(run);
+  if (idx >= 0) runs.splice(idx, 1);
+  await run.pty.dispose();
+  run.gateway.stop();
+  cleanupIsolatedTestHome(run.home);
+}
+
 afterEach(async () => {
-  for (const run of runs.splice(0)) {
-    await run.pty.dispose();
-    run.gateway.stop();
-    cleanupIsolatedTestHome(run.home);
-  }
+  for (const run of runs.splice(0)) await disposeRun(run);
 });
 
 function writeSettings(home: string, theme: string): void {
@@ -367,6 +371,7 @@ async function runPairedThemeTurn(
     throw err;
   } finally {
     held.dispose();
+    if (run) await disposeRun(run);
   }
 }
 
@@ -389,6 +394,8 @@ describe("live theme flips during streaming", () => {
     });
   }, 40_000);
 
+  const isNightly = process.env.GITHUB_EVENT_NAME === "schedule" || process.env.GITHUB_WORKFLOW === "Nightly";
+
   test("fuzzes seeded chunk splits and live theme flip order cleanly", async () => {
     const body = "FZ_HEAD `code_tok` **bold_tok**\n- [x] task_tok\n" +
       "[`link_tok`](https://example.com)\n```diff\n-FZ_OLD\n+FZ_NEW\n```\n";
@@ -396,34 +403,59 @@ describe("live theme flips during streaming", () => {
       "FZ_HEAD", "code_tok", "bold_tok", "task_tok", "link_tok",
       "Wrote note.txt +1/-1", "-FZ_OLD", "+FZ_NEW", "FZ_TAIL",
     ];
-    let seed = 0x5f3759df;
-    const next = () => {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      return seed;
-    };
-    const chunks: string[] = [];
-    for (let pos = 0; pos < body.length; ) {
-      const len = (next() % 11) + 1;
-      chunks.push(body.slice(pos, pos + len));
-      pos += len;
+    const allSeeds = [
+      0x5f3759df, 0x7c19dcc6, 0x6b46c871, 0x1560f19f, 0xe5bda74b, 0x89e5f475, 0x4d7bc5ae, 0x07bb057b, 0x77898d4a, 0x125c5675,
+      0x6052eefe, 0x9f916027, 0x20377a19, 0xf29cebfc, 0xf1794393, 0x57afd3cd, 0xd0162f54, 0x47fe8dfe, 0xc58c0aba, 0xe01463e9,
+      0x1fc1c7ea, 0xde81b40b, 0x51341d9a, 0x51d10e97, 0x0dd35120, 0xf6f9a2e3, 0x62556957, 0x04064138, 0x0ab4d350, 0x6f8753f3,
+      0xf7ea9b4e, 0xe5169ea4, 0x377f9433, 0x3001fd8f, 0x154006ed, 0xc862d4d6, 0xa610f233, 0xb65b415b, 0x9c5b0f58, 0x50974f23,
+      0x88eebb81, 0xe4287cd2, 0xbf135eec, 0x64cde717, 0xd7c2a5b5, 0xdd07c774, 0xcfda401c, 0xda6ae5f9, 0xd9b017a3, 0x4dcd675e,
+      0x2c42d318, 0xe0744c12, 0x72ff39f8, 0xfbf8c8cb, 0xfdd48303, 0x28183625, 0x9775e425, 0x724f9e76, 0xc2af4013, 0x6ba0750f,
+    ] as const;
+    for (const initialSeed of isNightly ? allSeeds : allSeeds.slice(0, 20)) {
+      let seed = initialSeed >>> 0;
+      const hex = seed.toString(16).padStart(8, "0");
+      const next = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed;
+      };
+      const chunks: string[] = [];
+      for (let pos = 0; pos < body.length; ) {
+        const len = (next() % 11) + 1;
+        chunks.push(body.slice(pos, pos + len));
+        pos += len;
+      }
+      const steps: string[] = [];
+      try {
+        await runPairedThemeTurn(tokens, async (run, held, flip) => {
+          let flips = 0;
+          let idx = 0;
+          while (idx < chunks.length) {
+            if (flips < 6 && (next() % 4) === 0) {
+              const dark = !run.terminal.dark;
+              steps.push(`flip:${dark ? "dark" : "light"}`);
+              await flip(dark);
+              flips += 1;
+            } else {
+              const chunk = chunks[idx++]!;
+              steps.push(`chunk:${chunk}`);
+              held.send(chunk);
+            }
+          }
+          while (flips < 2) {
+            const dark = !run.terminal.dark;
+            steps.push(`flip:${dark ? "dark" : "light"}`);
+            await flip(dark);
+            flips += 1;
+          }
+          held.release("FZ_TAIL\n");
+          expect(await until(run, () => run.pty.output().includes("FZ_TAIL"), 6_000)).toBe(true);
+        });
+      } catch (err) {
+        throw new Error(
+          `seed=0x${hex} steps=${JSON.stringify(steps)}\n${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
     }
-    await runPairedThemeTurn(tokens, async (run, held, flip) => {
-      let flips = 0;
-      let idx = 0;
-      while (idx < chunks.length) {
-        if (flips < 6 && (next() % 4) === 0) {
-          await flip(!run.terminal.dark);
-          flips += 1;
-        } else {
-          held.send(chunks[idx++]);
-        }
-      }
-      while (flips < 2) {
-        await flip(!run.terminal.dark);
-        flips += 1;
-      }
-      held.release("FZ_TAIL\n");
-      expect(await until(run, () => run.pty.output().includes("FZ_TAIL"), 6_000)).toBe(true);
-    });
-  }, 40_000);
+  }, isNightly ? 300_000 : 120_000);
 });
