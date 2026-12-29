@@ -4993,25 +4993,18 @@ fn lineRunsMysqlClient(line: []const u8) bool {
     return false;
 }
 
-/// The first PEM private-key `-----BEGIN ... PRIVATE KEY-----` header in `text`.
-pub fn findPemPrivateKeyHeader(text: []const u8) ?usize {
-    return findPemPrivateKeyTag(text, "-----BEGIN ");
-}
-
-/// The first PEM private-key boundary line starting with `tag` (`-----BEGIN ` or `-----END `).
-pub noinline fn findPemPrivateKeyTag(text: []const u8, tag: []const u8) ?usize {
+/// The first PEM private-key boundary (`-----BEGIN ` or `-----END `) range in `text`.
+pub noinline fn findPemPrivateKeyTag(text: []const u8, tag: []const u8) ?struct { start: usize, end: usize } {
     var at: usize = 0;
-    while (std.mem.findPos(u8, text, at, tag)) |pos| : (at = pos + 1) {
-        if (pemPrivateKeyLabel(text, pos, tag) != null) return pos;
-    }
+    while (std.mem.findPos(u8, text, at, tag)) |pos| : (at = pos + 1)
+        if (pemPrivateKeyLabel(text, pos, tag)) |lbl| return .{ .start = pos, .end = pos + tag.len + lbl.len + 5 };
     return null;
 }
 
 noinline fn pemPrivateKeyLabel(text: []const u8, start: usize, tag: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, text[start..], tag)) return null;
     const from = start + tag.len;
-    const close = std.mem.find(u8, text[from..@min(text.len, from + 53)], "-----") orelse return null;
-    if (close == 0 or close > 48) return null;
+    const close = std.mem.find(u8, text[from..@min(text.len, from +| 53)], "-----") orelse return null;
     const label = text[from .. from + close];
     for (label) |c| if (!(std.ascii.isUpper(c) or std.ascii.isDigit(c) or c == ' ' or c == '-')) return null;
     return if (std.mem.find(u8, label, "PRIVATE KEY") != null) label else null;
@@ -5019,43 +5012,39 @@ noinline fn pemPrivateKeyLabel(text: []const u8, start: usize, tag: []const u8) 
 
 noinline fn skipPemBreak(slice: []const u8, at: usize) ?usize {
     const i = Segment.plain(slice).skipLineSpace(at);
-    const n = lineBreakLen(slice, i);
-    if (n > 0) return i + n;
-    if (i + 1 < slice.len and slice[i] == '\\') {
-        const inner = lineBreakLen(slice, i + 1);
-        if (inner > 0) return i + 1 + inner;
-    }
-    return null;
+    if (std.mem.startsWith(u8, slice[i..], "\\\\r\\\\n")) return i + 6;
+    const slash: usize = @intFromBool(i + 1 < slice.len and slice[i] == '\\' and lineBreakLen(slice, i) == 0);
+    const n = lineBreakLen(slice, i + slash);
+    return if (n > 0) i + slash + n else null;
 }
 
 /// A PEM private key block (multi-line, escaped-newline, or truncated) up to `max_secret_lookback`.
 noinline fn matchesPemPrivateKey(text: []const u8, start: usize) ?SecretSpan {
     const label = pemPrivateKeyLabel(text, start, "-----BEGIN ") orelse return null;
-    const slice = text[0..@min(text.len, start + max_secret_lookback)];
+    const slice = text[0..@min(text.len, start +| max_secret_lookback)];
     const header_end = start + 16 + label.len;
     var i = header_end;
     var end = header_end;
-    var was_hdr = false;
+    var state: enum { start, hdr, body } = if (std.mem.eql(u8, label, "PGP PRIVATE KEY BLOCK")) .hdr else .start;
     while (i < slice.len) {
-        i = skipPemBreak(slice, i) orelse break;
-        if (was_hdr) if (skipPemBreak(slice, i)) |next| {
-            i = next;
+        i = indentEnd(slice, skipPemBreak(slice, i) orelse break);
+        if (state == .hdr) if (skipPemBreak(slice, i)) |next| {
+            i = indentEnd(slice, next);
+            state = .body;
         };
-        i = Segment.plain(slice).skipLineSpace(i);
-        if (pemPrivateKeyLabel(slice, i, "-----END ")) |close| if (std.mem.eql(u8, close, label)) {
+        if (pemPrivateKeyLabel(slice, i, "-----END ")) |close| if (std.mem.eql(u8, close, label))
             return .{ .prefix_end = start, .value_len = i + 14 + close.len - start, .kind = "pem_private_key" };
-        };
-        was_hdr = std.mem.startsWith(u8, slice[i..], "Proc-Type:") or std.mem.startsWith(u8, slice[i..], "DEK-Info:");
+        var h = i;
+        while (state != .body and h < slice.len and (std.ascii.isAlphabetic(slice[h]) or slice[h] == '-')) : (h += 1) {}
+        const is_hdr = h > i and h < slice.len and slice[h] == ':';
         const body_start = i;
         while (i < slice.len) : (i += 1) {
             const c = slice[i];
-            const ok = if (was_hdr)
-                c >= 0x20 and c < 0x7f and c != '"' and c != '\'' and c != '\\' and c != '}'
-            else
-                std.ascii.isAlphanumeric(c) or c == '+' or c == '/' or c == '=';
-            if (!ok) break;
+            if (is_hdr and (c < 0x20 or c >= 0x7f or c == '"' or c == '\'' or c == '\\' or c == '}')) break;
+            if (!is_hdr and !(std.ascii.isAlphanumeric(c) or c == '+' or c == '/' or c == '=')) break;
         }
         if (i == body_start) break;
+        state = if (is_hdr) .hdr else .body;
         end = i;
     }
     return if (end > header_end) .{ .prefix_end = start, .value_len = end - start, .kind = "pem_private_key" } else null;
@@ -10507,6 +10496,24 @@ test "maskSecrets redacts PEM private keys while keeping public blocks and prose
     try std.testing.expectEqualStrings("[redacted]...", try maskSecretsCutShort(arena, trunc_dot));
     const trunc_prose = beg ++ "PRIVATE KEY-----\nMIIFakeProse888\n\nhello world";
     try std.testing.expectEqualStrings("[redacted]\n\nhello world", try maskSecrets(arena, trunc_prose));
+    const blank_prose = "See " ++ beg ++ "PRIVATE KEY-----\n\nhello world";
+    try std.testing.expectEqualStrings(blank_prose, try maskSecrets(arena, blank_prose));
+    const pgp_blank = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\n\nlQOYFakePgp111+/=\n=abcd\n" ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_blank));
+    const pgp_hdr = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\nComment: test\n\nlQOYFakePgp222+/=\n=abcd\n" ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_hdr));
+    const pgp_trunc = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYFakePgpTrunc333";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_trunc));
+    const pgp_trunc_prose = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYFakePgp555\n\nhello world";
+    try std.testing.expectEqualStrings("[redacted]\n\nhello world", try maskSecrets(arena, pgp_trunc_prose));
+    const pgp_dbl_blank = "See " ++ beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\n\n\nhello world";
+    try std.testing.expectEqualStrings(pgp_dbl_blank, try maskSecrets(arena, pgp_dbl_blank));
+    const dbl_crlf = "echo '{\"k\":\"" ++ beg ++ "RSA " ++ "PRIVATE KEY-----\\\\r\\\\nMIIFakeDblCrlf1==\\\\r\\\\n" ++ end_tag ++ "RSA " ++ "PRIVATE KEY-----\"}'";
+    try std.testing.expectEqualStrings("echo '{\"k\":\"[redacted]\"}'", try maskSecrets(arena, dbl_crlf));
+    const esc_tab = "{\"k\":\"" ++ beg ++ "PRIVATE KEY-----\\n\\tMIIFakeEscTab1==\\n\\t" ++ end_tag ++ "PRIVATE KEY-----\"}";
+    try std.testing.expectEqualStrings("{\"k\":\"[redacted]\"}", try maskSecrets(arena, esc_tab));
+    const ruled = "│ " ++ beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\n│ \n│ lQOYFakeRule1==\n│ " ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----";
+    try std.testing.expectEqualStrings("│ [redacted]", try maskSecrets(arena, ruled));
     const pub_labels = [_][]const u8{
         "CERTIFICATE",
         "PUBLIC KEY",
@@ -10538,7 +10545,7 @@ test "maskSecrets seeded fuzz covers PEM private keys and sibling non-HTTP URIs"
     defer arena_state.deinit();
     var prng = std.Random.DefaultPrng.init(0x2026_1229);
     const rng = prng.random();
-    const pem_labels = [_][]const u8{ "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY" };
+    const pem_labels = [_][]const u8{ "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "PGP PRIVATE KEY BLOCK" };
     const pub_labels = [_][]const u8{ "CERTIFICATE", "PUBLIC KEY", "RSA PUBLIC KEY" };
     const schemes = [_][]const u8{ "postgres", "postgresql", "mysql", "redis", "rediss", "amqp", "amqps", "mongodb", "mongodb+srv" };
     const beg = "-----" ++ "BEGIN ";
@@ -10550,10 +10557,14 @@ test "maskSecrets seeded fuzz covers PEM private keys and sibling non-HTTP URIs"
         const label = pem_labels[rng.uintLessThan(usize, pem_labels.len)];
         const br: []const u8 = if (rng.boolean()) "\n" else "\\n";
         const trunc = rng.boolean();
-        const pem = if (trunc)
-            try arena.print("before {s}{s}-----{s}MII{s}{s}MIISecond{s}", .{ beg, label, br, tag, br, tag })
+        const pad = if (std.mem.eql(u8, label, "PGP PRIVATE KEY BLOCK"))
+            (if (rng.boolean()) try arena.print("Version: GnuPG v2{s}{s}", .{ br, br }) else br)
         else
-            try arena.print("before {s}{s}-----{s}MII{s}{s}MIISecond{s}{s}{s}{s}----- after", .{ beg, label, br, tag, br, tag, br, end_tag, label });
+            "";
+        const pem = if (trunc)
+            try arena.print("before {s}{s}-----{s}{s}MII{s}{s}MIISecond{s}", .{ beg, label, br, pad, tag, br, tag })
+        else
+            try arena.print("before {s}{s}-----{s}{s}MII{s}{s}MIISecond{s}{s}{s}{s}----- after", .{ beg, label, br, pad, tag, br, tag, br, end_tag, label });
         const m_pem = try maskSecretsCutShort(arena, pem);
         try std.testing.expect(std.mem.find(u8, m_pem, tag) == null);
         if (!trunc) try std.testing.expect(std.mem.find(u8, m_pem, "after") != null);

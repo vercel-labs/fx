@@ -269,7 +269,7 @@ fn secretLineStart(text: []const u8) ?usize {
     if (std.mem.findScalar(u8, text, '\\') != null) {
         earliest = earlierStart(earliest, secretLineStartBothWays(text, .any_run).start);
     }
-    if (text_utils.findPemPrivateKeyHeader(text)) |pos| earliest = earlierStart(earliest, lineStartBefore(text, pos));
+    if (text_utils.findPemPrivateKeyTag(text, "-----BEGIN ")) |m| earliest = earlierStart(earliest, lineStartBefore(text, m.start));
     return earliest;
 }
 

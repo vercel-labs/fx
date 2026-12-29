@@ -2142,7 +2142,7 @@ const Disk = struct {
             },
             else => return false,
         };
-        return text_utils.findPemPrivateKeyHeader(buf[0..n]) != null;
+        return text_utils.findPemPrivateKeyTag(buf[0..n], "-----BEGIN ") != null;
     }
 };
 
