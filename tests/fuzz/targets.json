@@ -1961,6 +1961,12 @@
       "module": "fx",
       "test": "read_file_streaming_bounded matches exact prefix and covers_full flag on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "tty_output_clean",
+      "module": "fx",
+      "test": "tty_output_clean preserves control-byte and tail invariants on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }

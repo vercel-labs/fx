@@ -150,6 +150,7 @@ test {
     _ = @import("core/subagent/reports.zig");
     _ = @import("core/subagent/tool_host.zig");
     _ = @import("core/terminal/engine.zig");
+    _ = @import("core/terminal/managed_observer.zig");
     _ = @import("core/terminal/native_session.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("core/tooling/command_output_content.zig");
