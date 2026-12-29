@@ -1622,8 +1622,8 @@ fn traceLifecycleFailure(
 ) void {
     debug_trace.logf(
         "ui_activity",
-        "lifecycle transaction failed kind={s} turn_id={d} err={s}",
-        .{ event_kind, turn_id, @errorName(err) },
+        "lifecycle transaction failed kind={s} turn_id={d} err={t}",
+        .{ event_kind, turn_id, err },
     );
 }
 
@@ -6948,6 +6948,15 @@ const CompactTranscriptSourceCache = struct {
     next_replacement: usize = 0,
     live_rows: ?u16 = null,
 
+    fn initInto(self: *CompactTranscriptSourceCache) void {
+        const info = @typeInfo(CompactTranscriptSourceCache).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "entries")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        for (&self.entries) |*entry| entry.* = null;
+    }
+
     fn setLiveRows(self: *CompactTranscriptSourceCache, alloc: Allocator, rows: ?u16) void {
         if (self.live_rows == rows) return;
         self.deinit(alloc);
@@ -6958,7 +6967,7 @@ const CompactTranscriptSourceCache = struct {
         for (&self.entries) |*entry| {
             if (entry.*) |*cached| cached.source.deinit(alloc);
         }
-        self.* = .{};
+        self.initInto();
     }
 
     fn findEntry(
@@ -7118,6 +7127,18 @@ pub const TranscriptNotebook = struct {
     /// The tool-group projection its preparations keep, and the first entry
     /// a write changed since (`derived/derived.zig`).
     derived: derived.Derived = .{},
+
+    pub fn initInto(self: *TranscriptNotebook) void {
+        @setEvalBranchQuota(10_000);
+        const info = @typeInfo(TranscriptNotebook).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "compact_transcript_source_cache") or
+                std.mem.eql(u8, field_name, "worker_status")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.compact_transcript_source_cache.initInto();
+        self.worker_status = .none;
+    }
 };
 
 /// A hash of everything a tool detail holds, its text included.
@@ -7658,15 +7679,29 @@ pub const TranscriptRuntime = struct {
     last_screen_write_accepted_bytes: usize = 0,
     ui_observer: render_engine.ui_observer.UiObserver = .{},
 
-    pub noinline fn init() TranscriptRuntime {
-        var result: TranscriptRuntime = .{
-            .notebook = .{ .compact_transcript_source_cache = undefined },
-        };
-        for (&result.notebook.compact_transcript_source_cache.entries) |*entry| {
-            entry.* = null;
+    pub fn initInto(self: *TranscriptRuntime) void {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(TranscriptRuntime).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "notebook") or
+                std.mem.eql(u8, field_name, "transcript_window") or
+                std.mem.eql(u8, field_name, "terminal_owed") or
+                std.mem.eql(u8, field_name, "layout")) continue;
+            if (comptime field_type == void) {
+                @field(self.*, field_name) = {};
+                continue;
+            }
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
         }
-        result.notebook.compact_transcript_source_cache.next_replacement = 0;
-        result.notebook.compact_transcript_source_cache.live_rows = null;
+        self.layout = undefined;
+        self.notebook.initInto();
+        self.transcript_window = null;
+        self.terminal_owed.initInto();
+    }
+
+    pub noinline fn init() TranscriptRuntime {
+        var result: TranscriptRuntime = undefined;
+        result.initInto();
         return result;
     }
 
@@ -7689,6 +7724,18 @@ pub const TranscriptRuntime = struct {
         self.discardInstalledFullTranscriptPage();
     }
 
+    pub fn initSlotInto(slot: *TranscriptSlot) void {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(TranscriptSlot).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "notebook") or
+                std.mem.eql(u8, field_name, "transcript_window")) continue;
+            @field(slot.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        slot.notebook.initInto();
+        slot.transcript_window = null;
+    }
+
     /// Puts `slot`'s transcript on the screen and keeps the one that was
     /// attached in `slot`. Never runs mid-paint or during a scrollback
     /// handoff. A caller that changes which agent is on screen requests a
@@ -7704,7 +7751,8 @@ pub const TranscriptRuntime = struct {
 
     /// Frees a transcript that is not on screen.
     pub fn deinitSlot(slot: *TranscriptSlot, alloc: Allocator) void {
-        var holder: TranscriptRuntime = .{};
+        var holder: TranscriptRuntime = undefined;
+        holder.initInto();
         holder.swapSlot(slot);
         holder.deinit(alloc);
     }
@@ -7786,8 +7834,8 @@ pub const TranscriptRuntime = struct {
             assistant_presentation.freeEventSlice(alloc, events);
             debug_trace.logf(
                 "transcript",
-                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=append_failed err={s} tail_id={d}",
-                .{ events_len, @errorName(err), id },
+                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=append_failed err={t} tail_id={d}",
+                .{ events_len, err, id },
             );
             return id;
         };
@@ -7861,8 +7909,8 @@ pub const TranscriptRuntime = struct {
         const entries = transcript_store.tailEntriesFromEvents(alloc, events) catch |err| {
             debug_trace.logf(
                 "transcript",
-                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=apply_failed err={s}",
-                .{ events.len, @errorName(err) },
+                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=apply_failed err={t}",
+                .{ events.len, err },
             );
             transcript_store.clearAssistantTail(self, alloc);
             return;
@@ -9371,7 +9419,7 @@ pub const TranscriptRuntime = struct {
                         if (@import("builtin").is_test and @as(anyerror, err) == error.TestOtherBlockOutOfSync) {
                             std.debug.panic("trim of command block {d} found another block out of sync", .{block_index});
                         }
-                        debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
+                        debug_trace.logf("command_output", "trim skipped err={t}", .{err});
                     };
                 }
             }
@@ -9633,8 +9681,8 @@ pub const TranscriptRuntime = struct {
                 defer alloc.free(row.display);
                 self.setToolCommandMetadata(alloc, started.id, row.display, row.action_label) catch |err| debug_trace.logf(
                     "ui_activity",
-                    "command metadata unavailable turn_id={d} err={s}",
-                    .{ started.id.turn_id, @errorName(err) },
+                    "command metadata unavailable turn_id={d} err={t}",
+                    .{ started.id.turn_id, err },
                 );
             },
         }
@@ -11363,7 +11411,7 @@ pub const TranscriptRuntime = struct {
             return;
         }
         self.trimTranscriptArchiveToNewestPage() catch |err| {
-            debug_trace.logf("full_transcript_cache", "archive_dropped back=1 reason=trim_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("full_transcript_cache", "archive_dropped back=1 reason=trim_failed err={t}", .{err});
             self.discardTranscriptArchive();
             // Reading it again would trim it the same way: until the cycle
             // changes, Ctrl+O reads it when it opens, as it did before.
@@ -11675,7 +11723,7 @@ pub const TranscriptRuntime = struct {
                 .top = target_row,
                 .bottom = self.layout.rows,
             }) catch |err| {
-                debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={s}", .{ target_row, self.layout.rows, @errorName(err) });
+                debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={t}", .{ target_row, self.layout.rows, err });
             };
             return true;
         }
@@ -11724,7 +11772,7 @@ pub const TranscriptRuntime = struct {
             .top = exact_top,
             .bottom = self.layout.rows,
         }) catch |err| {
-            debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={s}", .{ exact_top, self.layout.rows, @errorName(err) });
+            debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={t}", .{ exact_top, self.layout.rows, err });
         };
         self.render_requests.request(.transcript);
         self.render_requests.request(.footer);
@@ -11755,7 +11803,7 @@ pub const TranscriptRuntime = struct {
             .top = top,
             .bottom = self.layout.rows,
         }) catch |err| {
-            debug_trace.logf("frame_plan", "launch_theme_invalidation_drop top={d} bottom={d} err={s}", .{ top, self.layout.rows, @errorName(err) });
+            debug_trace.logf("frame_plan", "launch_theme_invalidation_drop top={d} bottom={d} err={t}", .{ top, self.layout.rows, err });
         };
         self.render_requests.request(.transcript);
         self.render_requests.request(.footer);
@@ -15667,9 +15715,9 @@ pub const TranscriptRuntime = struct {
             };
             debug_trace.logf(
                 "scroll",
-                "transcript_target_resolution_failed err={s} source_compatible={s} geometry_rebase={s} recovery_rebase={s} normal_buffer_recovery_pending={s} target_visual_offset={d}",
+                "transcript_target_resolution_failed err={t} source_compatible={s} geometry_rebase={s} recovery_rebase={s} normal_buffer_recovery_pending={s} target_visual_offset={d}",
                 .{
-                    @errorName(err),
+                    err,
                     if (scroll_facts.source_compatible) "true" else "false",
                     if (scroll_facts.geometry_rebase) "true" else "false",
                     if (scroll_facts.recovery_rebase) "true" else "false",
@@ -17269,7 +17317,7 @@ pub const TranscriptRuntime = struct {
         // Without it fx cannot tell which rows the terminal holds, and a
         // restart replays the rows the frame's view shows (`firstRowTerminalLacks`).
         const held = render_engine.terminal_diff.heldScreen(alloc, before, cols, rows, wire, taken) catch |err| {
-            debug_trace.logf("terminal", "held screen not kept err={s}", .{@errorName(err)});
+            debug_trace.logf("terminal", "held screen not kept err={t}", .{err});
             return;
         };
         self.terminal_owed.holdScreen(held);
@@ -17570,8 +17618,8 @@ pub const TranscriptRuntime = struct {
         source.ensureLineIndex(alloc) catch |err| {
             debug_trace.logf(
                 "render",
-                "committed transcript source dropped before reuse err={s}",
-                .{@errorName(err)},
+                "committed transcript source dropped before reuse err={t}",
+                .{err},
             );
             source.deinit(alloc);
             return;
@@ -17651,12 +17699,12 @@ pub const TranscriptRuntime = struct {
                 if (failure != error.InputPending) {
                     debug_trace.logf(
                         "full_transcript_cache",
-                        "window_build_failed revision={d} cols={d} offset={d} err={s}",
+                        "window_build_failed revision={d} cols={d} offset={d} err={t}",
                         .{
                             window_task.request.page_request.content_revision,
                             window_task.request.page_request.cols,
                             window_task.request.target_offset,
-                            @errorName(failure),
+                            failure,
                         },
                     );
                 }
@@ -17693,8 +17741,8 @@ pub const TranscriptRuntime = struct {
             if (failure != error.InputPending) {
                 debug_trace.logf(
                     "full_transcript_cache",
-                    "page_build_failed revision={d} cols={d} err={s}",
-                    .{ request.content_revision, request.cols, @errorName(failure) },
+                    "page_build_failed revision={d} cols={d} err={t}",
+                    .{ request.content_revision, request.cols, failure },
                 );
             }
         } else if (!task.cancel_requested.load(.acquire) and
@@ -18009,8 +18057,8 @@ pub const TranscriptRuntime = struct {
                 self.full_transcript_failure_pending = true;
                 debug_trace.logf(
                     "full_transcript_cache",
-                    "page_snapshot_rejected revision={d} cols={d} err={s}",
-                    .{ request.content_revision, request.cols, @errorName(err) },
+                    "page_snapshot_rejected revision={d} cols={d} err={t}",
+                    .{ request.content_revision, request.cols, err },
                 );
                 return;
             },

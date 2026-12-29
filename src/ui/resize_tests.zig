@@ -6228,10 +6228,616 @@ test "a lent wait card stays in the visible pane while main's turn streams" {
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
 
-    try expectGridContains(&h, "The provider rejected this request");
+    try expectGridContains(&h, "The provider rejected this request. What should fx do?");
     try expectGridContains(&h, "Open ship's screen");
-    try expectGridContains(&h, "\u{2191}\u{2193} choose");
+    try expectGridContains(&h, "1\u{2013}5 choose now    \u{2191}\u{2193} options    enter answer    esc cancel");
+    try expectGridContains(&h, "ship asks");
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.unplanned_scroll_rows);
+}
+
+fn cardWaitStatus(
+    need: @FieldType(types.RouteRecoveryStatus, "need"),
+    comptime text: []const u8,
+    comptime model_missing: []const u8,
+) types.RouteRecoveryStatus {
+    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
+    @memcpy(status.text.bytes[0..text.len], text);
+    status.text.len = text.len;
+    if (model_missing.len > 0) {
+        @memcpy(status.model_missing.bytes[0..model_missing.len], model_missing);
+        status.model_missing.len = model_missing.len;
+    }
+    return status;
+}
+
+const WaitCardScreenCase = struct {
+    name: []const u8,
+    status: types.RouteRecoveryStatus,
+    heading: []const u8,
+    labels: []const []const u8,
+    description: ?[]const u8 = null,
+};
+
+fn waitCardScreenCases() [8]WaitCardScreenCase {
+    return .{
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", ""),
+            .heading = "The provider rejected this request. What should fx do?",
+            .labels = &.{ "Retry", "Sign in", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "google/gemini-4-neon-unknown"),
+            .heading = "Model 'google/gemini-4-neon-unknown' not found. What should fx do?",
+            .labels = &.{ "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s", ""),
+            .heading = "Sign-in expired. What should fx do?",
+            .labels = &.{ "Retry", "Sign in", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+            .description = "waiting 0s \u{b7} next try in 3m 00s",
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.quota, "Out of credits", ""),
+            .heading = "Out of credits. What should fx do?",
+            .labels = &.{ "Retry", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.daily_limit, "Usage limit reached \u{b7} resets in 1 h 30 min", ""),
+            .heading = "Usage limit reached. What should fx do?",
+            .labels = &.{ "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.too_long, "Still too long after compacting \u{b7} press Esc and shorten your message", ""),
+            .heading = "Still too long after compacting. What should fx do?",
+            .labels = &.{ "Retry", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.content_filter, "Blocked by the content filter \u{b7} press Esc and rephrase", ""),
+            .heading = "Blocked by the content filter. What should fx do?",
+            .labels = &.{ "Retry", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.rejected, "Not sent: network down \u{b7} Enter to send again, \u{2191} to edit, Esc to stop", ""),
+            .heading = "Not sent: network down. What should fx do?",
+            .labels = &.{ "Retry", "Sign in", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+    };
+}
+
+fn waitCardStyleFromEscape(alloc: Allocator, escape: []const u8) !vt_emulator.Style {
+    var grid = try vt_emulator.Grid.init(alloc, 1, 1);
+    defer grid.deinit();
+    try grid.feed(escape);
+    try grid.feed("x");
+    return grid.cellAt(1, 1).?.style;
+}
+
+fn expectWaitCardOptionStyle(h: *Harness, row: u16, selected: bool) !void {
+    const cell = h.vt.cellAt(row, 5) orelse return error.TestUnexpectedResult;
+    const expected = try waitCardStyleFromEscape(h.alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
+    try std.testing.expect(cell.style.eql(expected));
+}
+
+fn expectWaitCardDivider(h: *Harness, row: u16) !void {
+    var col: u16 = 1;
+    while (col <= h.vt.cols) : (col += 1) {
+        try std.testing.expectEqual(@as(u21, 0x2500), h.vt.cellAt(row, col).?.codepoint);
+    }
+}
+
+fn hintThatFits(widest: []const u8, variants: []const []const u8, width: usize) ?[]const u8 {
+    if (widest.len > 0 and display_width.visibleWidth(widest) <= width) return widest;
+    for (variants) |variant| {
+        if (display_width.visibleWidth(variant) <= width) return variant;
+    }
+    return null;
+}
+
+/// The exact footer hint row for a wait card with `option_count` options,
+/// named `asker`, as the existing question hint code draws it.
+fn expectedWaitCardHintRow(alloc: Allocator, cols: u16, option_count: usize, asker: []const u8) ![]u8 {
+    var widest_buf: [128]u8 = undefined;
+    const widest_text = try std.mem.print(&widest_buf, "1\u{2013}{d} choose now    \u{2191}\u{2193} options    enter answer    esc cancel", .{option_count});
+    const variants = [_][]const u8{
+        "\u{2191}\u{2193} options · enter answer · esc cancel",
+        "enter answer · esc cancel",
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    if (asker.len > 0) {
+        var counter_buf: [96]u8 = undefined;
+        const counter = try std.mem.print(&counter_buf, "{s} asks", .{asker});
+        const counter_width = display_width.visibleWidth(counter);
+        const room = @as(usize, cols) -| (counter_width + 2);
+        if (hintThatFits(widest_text, &variants, room)) |hint| {
+            try out.appendSlice(alloc, hint);
+            try out.appendNTimes(alloc, ' ', cols - display_width.visibleWidth(hint) - counter_width);
+            try out.appendSlice(alloc, counter);
+            return out.toOwnedSlice(alloc);
+        }
+    }
+    const hint = hintThatFits(widest_text, &variants, cols) orelse variants[variants.len - 1];
+    try out.appendSlice(alloc, hint);
+    return out.toOwnedSlice(alloc);
+}
+
+fn expectWaitCardOptionRow(
+    h: *Harness,
+    row: u16,
+    index: usize,
+    label: []const u8,
+    selected: bool,
+    description: ?[]const u8,
+) !void {
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(h.alloc);
+    try expected.print(h.alloc, "    {d}) {s}", .{ index + 1, label });
+    if (description) |desc| {
+        try std.testing.expect(h.vt.cols >= 72);
+        const indent: usize = 38 - 1;
+        const visible = display_width.visibleWidth(expected.items);
+        if (visible < indent) try expected.appendNTimes(h.alloc, ' ', indent - visible);
+        try expected.appendSlice(h.alloc, desc);
+    }
+    try expectRowTrimmedEquals(h, row, expected.items);
+    try expectWaitCardOptionStyle(h, row, selected);
+}
+
+fn renderWaitCardFooter(
+    h: *Harness,
+    approval: *const approval_prompt.ApprovalPrompt,
+    ctx: render_input.RenderContext,
+) !void {
+    h.frame_redraw = true;
+    try renderTestFooterWithContext(h, approval, &h.frame_redraw, ctx);
+    try h.flush();
+}
+
+/// Every non-empty grid row, trimmed at both ends and joined with one space.
+fn gridRowsJoinedTrimmed(alloc: Allocator, h: *Harness) ![]u8 {
+    var joined: std.ArrayList(u8) = .empty;
+    errdefer joined.deinit(alloc);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    var row: u16 = 1;
+    while (row <= h.vt.rows) : (row += 1) {
+        row_buf.clearRetainingCapacity();
+        try h.vt.rowTextTrimmed(row, &row_buf);
+        const text = std.mem.trim(u8, row_buf.items, " ");
+        if (text.len == 0) continue;
+        if (joined.items.len > 0) try joined.append(alloc, ' ');
+        try joined.appendSlice(alloc, text);
+    }
+    return joined.toOwnedSlice(alloc);
+}
+
+test "each wait card kind draws through the question panel at 153x39 and 80 columns" {
+    const alloc = std.testing.allocator;
+    for (waitCardScreenCases()) |case| {
+        for ([_]u16{ 153, 80 }) |cols| {
+            var h = try Harness.init(alloc, cols, 39, 4);
+            defer h.deinit();
+            var input = InputRuntime{};
+            defer input.deinit(alloc);
+            var approval = approval_prompt.ApprovalPrompt{};
+            defer approval.deinit(alloc);
+            var card: wait_card.WaitCardPrompt = .{};
+            try h.shell.initViewport(&h.metrics, 1);
+            try h.renderTranscriptFrame();
+            try h.flush();
+
+            _ = card.sync(1, case.status, case.name);
+            var ctx = defaultFooterContext(&input);
+            ctx.wait_card = &card;
+            try renderWaitCardFooter(&h, &approval, ctx);
+
+            const panel_rows: u16 = @intCast(2 + 1 + case.labels.len);
+            const footer = h.shell.committed_frame_layout.footer_area;
+            try std.testing.expectEqual(footer.bottom, footer.top + panel_rows + 2);
+
+            var row = footer.top;
+            try expectWaitCardDivider(&h, row);
+            row += 1;
+            const heading = try std.mem.concat(alloc, u8, &.{ "  ", case.heading });
+            defer alloc.free(heading);
+            try expectRowTrimmedEquals(&h, row, heading);
+            const bold_cell = h.vt.cellAt(row, 3).?.style;
+            try std.testing.expect(bold_cell.eql(try waitCardStyleFromEscape(alloc, ui_render.bold_style)));
+            row += 1;
+            try expectRowEmpty(&h, row);
+            row += 1;
+            for (case.labels, 0..) |label, index| {
+                try expectWaitCardOptionRow(&h, row, index, label, index == 0, if (index == 0) case.description else null);
+                row += 1;
+            }
+            try expectRowEmpty(&h, row);
+            row += 1;
+            try expectWaitCardDivider(&h, row);
+            row += 1;
+            const hint = try expectedWaitCardHintRow(alloc, cols, case.labels.len, case.name);
+            defer alloc.free(hint);
+            try expectRowTrimmedEquals(&h, row, hint);
+        }
+    }
+}
+
+test "wait card: the missing-model and five-option cards fit 40 columns, and 60x12 keeps every option reachable" {
+    const alloc = std.testing.allocator;
+    const cases = waitCardScreenCases();
+    // At 40 columns the missing-model and five-option cards keep every option.
+    for ([_]usize{ 0, 1 }) |case_index| {
+        const case = cases[case_index];
+        var h = try Harness.init(alloc, 40, 39, 4);
+        defer h.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        var card: wait_card.WaitCardPrompt = .{};
+        try h.shell.initViewport(&h.metrics, 1);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        _ = card.sync(1, case.status, case.name);
+        var ctx = defaultFooterContext(&input);
+        ctx.wait_card = &card;
+        try renderWaitCardFooter(&h, &approval, ctx);
+
+        const heading_rows: u16 = 2;
+        const panel_rows = 2 + heading_rows + @as(u16, @intCast(case.labels.len));
+        const footer = h.shell.committed_frame_layout.footer_area;
+        try std.testing.expectEqual(footer.bottom, footer.top + panel_rows + 2);
+        var row = footer.top;
+        try expectWaitCardDivider(&h, row);
+        row += 1;
+        if (case_index == 1) {
+            try expectRowTrimmedEquals(&h, row, "  Model 'google/gemini-4-neon-unknown'");
+            row += 1;
+            try expectRowTrimmedEquals(&h, row, "  not found. What should fx do?");
+            row += 1;
+        } else {
+            try expectRowTrimmedEquals(&h, row, "  The provider rejected this request.");
+            row += 1;
+            try expectRowTrimmedEquals(&h, row, "  What should fx do?");
+            row += 1;
+        }
+        try expectRowEmpty(&h, row);
+        row += 1;
+        for (case.labels, 0..) |label, index| {
+            try expectWaitCardOptionRow(&h, row, index, label, index == 0, null);
+            row += 1;
+        }
+        try expectRowEmpty(&h, row);
+        row += 1;
+        try expectWaitCardDivider(&h, row);
+        row += 1;
+        const hint = try expectedWaitCardHintRow(alloc, 40, case.labels.len, case.name);
+        defer alloc.free(hint);
+        try expectRowTrimmedEquals(&h, row, hint);
+        try expectGridNotContains(&h, "watch-build-queue asks");
+    }
+
+    // At 60x12 every option is reachable: stepping the selection shows each
+    // option highlighted, and the card keeps 60 columns wide.
+    for ([_]usize{ 0, 1 }) |case_index| {
+        const case = cases[case_index];
+        var h = try Harness.init(alloc, 60, 12, 4);
+        defer h.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        var card: wait_card.WaitCardPrompt = .{};
+        try h.shell.initViewport(&h.metrics, 1);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        _ = card.sync(1, case.status, case.name);
+        var ctx = defaultFooterContext(&input);
+        ctx.wait_card = &card;
+        for (0..case.labels.len) |step| {
+            try renderWaitCardFooter(&h, &approval, ctx);
+            const selected_label = case.labels[step];
+            const label_row = try findRowContaining(&h, selected_label);
+            try expectWaitCardOptionStyle(&h, label_row, true);
+            const hint = try expectedWaitCardHintRow(alloc, 60, case.labels.len, case.name);
+            defer alloc.free(hint);
+            try expectRowTrimmedEquals(&h, h.shell.committed_frame_layout.footer_area.bottom, hint);
+            card.moveChoice(1);
+        }
+        // Every option's label shows somewhere on the 60x12 screen.
+        try renderWaitCardFooter(&h, &approval, ctx);
+        for (case.labels) |label| {
+            try expectGridContains(&h, label);
+        }
+        try expectGridNotContains(&h, "more");
+    }
+}
+
+test "wait card: the sign-in card shows the countdown beside Retry and updates it" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 39, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var card: wait_card.WaitCardPrompt = .{};
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    var status = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s", "");
+    _ = card.sync(3, status, "watch-build-queue");
+    var ctx = defaultFooterContext(&input);
+    ctx.wait_card = &card;
+    try renderWaitCardFooter(&h, &approval, ctx);
+
+    const top = h.shell.committed_frame_layout.footer_area.top;
+    const option_row = top + 3;
+    try expectWaitCardOptionRow(&h, option_row, 0, "Retry", true, "waiting 0s \u{b7} next try in 3m 00s");
+    const desc_cell = h.vt.cellAt(option_row, 38).?;
+    try std.testing.expectEqual(@as(u21, 'w'), desc_cell.codepoint);
+    try std.testing.expect(desc_cell.style.eql(try waitCardStyleFromEscape(alloc, ui_render.dim_style)));
+
+    status = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 3s \u{b7} next try in 2m 57s", "");
+    try std.testing.expect(card.sync(3, status, "watch-build-queue"));
+    try renderWaitCardFooter(&h, &approval, ctx);
+    try expectWaitCardOptionRow(&h, option_row, 0, "Retry", true, "waiting 3s \u{b7} next try in 2m 57s");
+    try expectGridNotContains(&h, "waiting 0s");
+}
+
+test "a wait card survives a resize while open, and closes leaving no card and the draft back" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 30, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var card: wait_card.WaitCardPrompt = .{};
+    try input.edit_state.input.appendSlice(alloc, "DRAFT_KEEP_42");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    _ = card.sync(1, cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "google/gemini-4-neon-unknown"), "worker");
+    var ctx = defaultFooterContext(&input);
+    ctx.wait_card = &card;
+    try renderWaitCardFooter(&h, &approval, ctx);
+    try expectGridContains(&h, "Model 'google/gemini-4-neon-unknown' not found. What should fx do?");
+    try expectGridNotContains(&h, "DRAFT_KEEP_42");
+
+    // Resize while the card is open: the card redraws at the new size.
+    try h.driveResize(70, 20, 4, true);
+    try renderWaitCardFooter(&h, &approval, ctx);
+    const footer = h.shell.committed_frame_layout.footer_area;
+    try expectGridContains(&h, "Model 'google/gemini-4-neon-unknown' not found. What should fx do?");
+    try expectGridContains(&h, "1) Change model");
+    try expectGridContains(&h, "3) Stop worker");
+    const hint = try expectedWaitCardHintRow(alloc, 70, 3, "worker");
+    defer alloc.free(hint);
+    try expectRowTrimmedEquals(&h, footer.bottom, hint);
+    try expectGridNotContains(&h, "DRAFT_KEEP_42");
+
+    // Close the card: nothing of it is left, and the draft returns.
+    card.clear();
+    ctx.wait_card = null;
+    try renderWaitCardFooter(&h, &approval, ctx);
+    try expectGridNotContains(&h, "What should fx do?");
+    try expectGridNotContains(&h, "Change model");
+    try expectGridNotContains(&h, "Stop worker");
+    try expectGridNotContains(&h, "Open worker's screen");
+    try expectGridNotContains(&h, "worker asks");
+    try expectGridNotContains(&h, "enter answer");
+    try expectGridContains(&h, "DRAFT_KEEP_42");
+}
+
+test "wait card: the selection survives a status update that changes nothing and resets when the choices change" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 39, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var card: wait_card.WaitCardPrompt = .{};
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    // A sign-in card, with the second option (Sign in) selected.
+    const sign_in = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s", "");
+    _ = card.sync(5, sign_in, "worker");
+    card.moveChoice(1);
+    try std.testing.expectEqual(wait_card.Choice.sign_in, card.highlighted().?);
+    var ctx = defaultFooterContext(&input);
+    ctx.wait_card = &card;
+    try renderWaitCardFooter(&h, &approval, ctx);
+    var top = h.shell.committed_frame_layout.footer_area.top;
+    try expectWaitCardOptionRow(&h, top + 3, 0, "Retry", false, "waiting 0s \u{b7} next try in 3m 00s");
+    try expectWaitCardOptionRow(&h, top + 4, 1, "Sign in", true, null);
+
+    // The same status again changes nothing and keeps the selection.
+    try std.testing.expect(!card.sync(5, sign_in, "worker"));
+    try renderWaitCardFooter(&h, &approval, ctx);
+    top = h.shell.committed_frame_layout.footer_area.top;
+    try expectWaitCardOptionRow(&h, top + 4, 1, "Sign in", true, null);
+
+    // The sign-in wait's own retry gets a 404: the choices change to the
+    // three-option missing-model list, and the first option is selected.
+    const missing = cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "google/gemini-4-neon-unknown");
+    try std.testing.expect(card.sync(5, missing, "worker"));
+    try std.testing.expectEqual(@as(usize, 0), card.selected);
+    try renderWaitCardFooter(&h, &approval, ctx);
+    top = h.shell.committed_frame_layout.footer_area.top;
+    try expectWaitCardOptionRow(&h, top + 3, 0, "Change model", true, null);
+    try expectWaitCardOptionRow(&h, top + 4, 1, "Open worker's screen", false, null);
+    try expectWaitCardOptionRow(&h, top + 5, 2, "Stop worker", false, null);
+    try expectGridNotContains(&h, "1) Retry");
+    try expectGridNotContains(&h, "2) Sign in");
+}
+
+test "wait card: long, multi-byte, and hostile agent names and model IDs draw safe text in the terminal" {
+    const alloc = std.testing.allocator;
+    var long_name: [64]u8 = @splat('n');
+    var long_model: [85 * 3]u8 = undefined;
+    for (0..85) |index| @memcpy(long_model[index * 3 ..][0..3], "日");
+    var multi_name: [30 * 3]u8 = undefined;
+    for (0..30) |index| @memcpy(multi_name[index * 3 ..][0..3], "日");
+    const cases = [_]struct { name: []const u8, model: []const u8 }{
+        .{ .name = "evil\x1b[2Jname\nEND", .model = "plain-model" },
+        .{ .name = "plain-model", .model = "evil\x1b[31mModel\nX" },
+        .{ .name = "模型名前-é", .model = "模型名前-é" },
+        .{ .name = long_name[0..], .model = long_model[0..] },
+        .{ .name = multi_name[0..], .model = "provider/model." },
+    };
+    for (cases) |case| {
+        for ([_]u16{ 80, 40 }) |cols| {
+            var h = try Harness.init(alloc, cols, 39, 4);
+            defer h.deinit();
+            var input = InputRuntime{};
+            defer input.deinit(alloc);
+            var approval = approval_prompt.ApprovalPrompt{};
+            defer approval.deinit(alloc);
+            var card: wait_card.WaitCardPrompt = .{};
+            try h.shell.initViewport(&h.metrics, 1);
+            try h.renderTranscriptFrame();
+            try h.flush();
+            var status = cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "");
+            const mlen = @min(case.model.len, status.model_missing.bytes.len);
+            @memcpy(status.model_missing.bytes[0..mlen], case.model[0..mlen]);
+            status.model_missing.len = @intCast(mlen);
+            _ = card.sync(1, status, case.name);
+            var ctx = defaultFooterContext(&input);
+            ctx.wait_card = &card;
+            try renderWaitCardFooter(&h, &approval, ctx);
+
+            // Every cell is visible text, every row is valid UTF-8 and holds
+            // no cell past the terminal, and the selected row still shows.
+            var selected_found = false;
+            const selected_style = try waitCardStyleFromEscape(alloc, ui_render.selected_completion_style);
+            var row: u16 = 1;
+            while (row <= h.vt.rows) : (row += 1) {
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(alloc);
+                try h.vt.rowTextTrimmed(row, &buf);
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(buf.items) <= cols);
+                try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+                var col: u16 = 1;
+                while (col <= h.vt.cols) : (col += 1) {
+                    const cell = h.vt.cellAt(row, col).?;
+                    if (cell.codepoint != 0) try std.testing.expect(cell.codepoint >= 0x20);
+                    if (cell.style.eql(selected_style)) selected_found = true;
+                }
+            }
+            try std.testing.expect(selected_found);
+            const joined = try gridRowsJoinedTrimmed(alloc, &h);
+            defer alloc.free(joined);
+            try std.testing.expect(std.mem.find(u8, joined, "What should fx do?") != null);
+            try std.testing.expect(std.mem.find(u8, joined, ".. What should fx do?") == null);
+            if (std.mem.find(u8, case.name, "\x1b") != null or std.mem.find(u8, case.model, "\x1b") != null) {
+                try expectGridContains(&h, "\\x1b");
+            }
+            if (std.mem.find(u8, case.model, "日") != null) {
+                try expectGridContains(&h, "日");
+                try expectGridNotContains(&h, "\\xe6");
+                try expectGridNotContains(&h, "\\xe5");
+            }
+            if (std.mem.find(u8, case.name, "日") != null) {
+                try expectGridContains(&h, "日");
+                try expectGridNotContains(&h, "\\xe5");
+                try expectGridNotContains(&h, "\\x97");
+            }
+            if (std.mem.find(u8, case.name, "é") != null) {
+                try expectGridContains(&h, "é");
+                try expectGridNotContains(&h, "\\xc3");
+            }
+        }
+    }
+}
+
+test "wait card fuzz: random names, model IDs, kinds, and terminal sizes obey the card laws" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(20261228);
+    const random = prng.random();
+    const chunks = [_][]const u8{
+        "a",      "Z",        " ",         "q",        "'",    ".",   "\"", "\\", "0",  "9",
+        "\u{e9}", "\u{65e5}", "\u{1f600}", "\u{0301}", "\x1b", "[2J", "\n", "\r", "\t", "\xff",
+        "\xc3",
+    };
+    var chunk_buf: [240]u8 = undefined;
+    const cases = waitCardScreenCases();
+    const selected_style = try waitCardStyleFromEscape(alloc, ui_render.selected_completion_style);
+    for (0..24) |iteration| {
+        var len: usize = 0;
+        const want_len = random.intRangeAtMost(usize, 0, 120);
+        while (len < want_len) {
+            const chunk = chunks[random.uintLessThan(usize, chunks.len)];
+            if (len + chunk.len > chunk_buf.len) break;
+            @memcpy(chunk_buf[len..][0..chunk.len], chunk);
+            len += chunk.len;
+        }
+        const raw = chunk_buf[0..len];
+        const name = raw[0..random.intRangeAtMost(usize, 0, len)];
+        const model_id = raw[0..random.intRangeAtMost(usize, 0, len)];
+        const case = cases[random.uintLessThan(usize, cases.len)];
+        var status = case.status;
+        if (status.model_missing.len > 0) {
+            const mlen = @min(model_id.len, status.model_missing.bytes.len);
+            @memcpy(status.model_missing.bytes[0..mlen], model_id[0..mlen]);
+            status.model_missing.len = @intCast(mlen);
+        }
+        const cols: u16 = @intCast(random.intRangeAtMost(usize, 40, 170));
+        const rows: u16 = @intCast(random.intRangeAtMost(usize, 12, 50));
+        var h = try Harness.init(alloc, cols, rows, 4);
+        defer h.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        var card: wait_card.WaitCardPrompt = .{};
+        try h.shell.initViewport(&h.metrics, 1);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        _ = card.sync(iteration + 1, status, name);
+        var ctx = defaultFooterContext(&input);
+        ctx.wait_card = &card;
+        try renderWaitCardFooter(&h, &approval, ctx);
+        const footer = h.shell.committed_frame_layout.footer_area;
+        errdefer std.debug.print("iter {d} cols={d} rows={d} top={d} bottom={d}\n", .{ iteration, cols, rows, footer.top, footer.bottom });
+        // Nothing of the card spills above its top divider.
+        var row: u16 = 1;
+        while (row < footer.top) : (row += 1) {
+            try expectRowEmpty(&h, row);
+        }
+        var selected_found = false;
+        while (row <= footer.bottom) : (row += 1) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(alloc);
+            try h.vt.rowTextTrimmed(row, &buf);
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(buf.items) <= cols);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+            try std.testing.expect(std.mem.find(u8, buf.items, ".. What should fx do?") == null);
+            var col: u16 = 1;
+            while (col <= cols) : (col += 1) {
+                const cell = h.vt.cellAt(row, col).?;
+                if (cell.codepoint != 0) try std.testing.expect(cell.codepoint >= 0x20);
+                if (cell.style.eql(selected_style)) selected_found = true;
+            }
+        }
+        try std.testing.expect(selected_found);
+        try expectWaitCardDivider(&h, footer.top);
+        try expectWaitCardDivider(&h, footer.bottom - 1);
+    }
 }
 
 test "resized question cancellation keeps the footer in place through a repaint and the first edit" {

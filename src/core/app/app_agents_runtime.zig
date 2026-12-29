@@ -74,6 +74,19 @@ pub const ScreenSlot = struct {
     /// always holds the one of the agent in context, as in a second fx.
     fast_mode: bool = false,
 
+    /// Initializes every field to its declared default in place so callers do
+    /// not materialize the full `transcript` or `draft` payloads.
+    pub fn initInto(self: *ScreenSlot) void {
+        const slot_info = @typeInfo(ScreenSlot).@"struct";
+        inline for (slot_info.field_names, slot_info.field_types, slot_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "transcript") or
+                std.mem.eql(u8, field_name, "draft")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        TranscriptRuntime.initSlotInto(&self.transcript);
+        self.draft.initInto();
+    }
+
     pub fn deinit(self: *ScreenSlot, alloc: Allocator) void {
         TranscriptRuntime.deinitSlot(&self.transcript, alloc);
         self.pacer.deinit(alloc);
@@ -142,6 +155,23 @@ pub const ChildAgent = struct {
     status_slot: bool = false,
     /// Backs `footerLabel`.
     label_buf: [160]u8 = undefined,
+
+    /// Initializes every field in place with owned `id`, delegating `agent` and
+    /// `screen` to their `initInto` methods without copying `label_buf`.
+    pub fn initInto(self: *ChildAgent, id: []u8) void {
+        const child_info = @typeInfo(ChildAgent).@"struct";
+        inline for (child_info.field_names, child_info.field_types, child_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "id") or
+                std.mem.eql(u8, field_name, "agent") or
+                std.mem.eql(u8, field_name, "screen") or
+                std.mem.eql(u8, field_name, "label_buf")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.id = id;
+        self.label_buf = undefined;
+        self.agent.initInto();
+        self.screen.initInto();
+    }
 
     /// How fx names the agent to the user: its name, or its id without one.
     pub fn displayName(self: *const ChildAgent) []const u8 {
@@ -294,6 +324,17 @@ pub const AgentsMenu = struct {
     /// so Esc returns to this picker and a second Esc restores `origin`. Owned.
     monitor_detail_return: ?MonitorDetailReturn = null,
 
+    /// Initializes every field to its declared default in place without
+    /// materializing the optional `draft` payload.
+    pub fn initInto(self: *AgentsMenu) void {
+        const menu_info = @typeInfo(AgentsMenu).@"struct";
+        inline for (menu_info.field_names, menu_info.field_types, menu_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "draft")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.draft = null;
+    }
+
     pub fn deinit(self: *AgentsMenu, alloc: Allocator) void {
         self.rows.deinit(alloc);
         self.names.deinit(alloc);
@@ -303,7 +344,7 @@ pub const AgentsMenu = struct {
         self.monitor_summaries.deinit(alloc);
         self.clearMonitorDetailReturn(alloc);
         if (self.draft) |*draft| draft.deinit(alloc);
-        self.* = .{};
+        self.initInto();
     }
 
     fn clearSelectedMonitor(self: *AgentsMenu, alloc: Allocator) void {
@@ -321,6 +362,7 @@ pub const AgentsMenu = struct {
     }
 
     fn replaceMonitorRows(self: *AgentsMenu, alloc: Allocator, next: []monitor.menu.Row) void {
+        if (comptime !monitor.supported) return;
         for (self.monitor_rows) |row| row.deinit(alloc);
         if (self.monitor_rows.len > 0) alloc.free(self.monitor_rows);
         self.monitor_rows = next;
@@ -1579,13 +1621,13 @@ pub fn Runtime(comptime App: type) type {
             // A closed first instance keeps its address and its slot, but its screen is never shown again.
             if (app.agent_on_screen != null and firstOpen(app)) {
                 visitScreen(app, &app.main_agent, &app.main_screen, themes, Themes.retint) catch |err| {
-                    debug_trace.logf("theme", "hidden_retint_failed agent=main err={s} kept=old_colors", .{@errorName(err)});
+                    debug_trace.logf("theme", "hidden_retint_failed agent=main err={t} kept=old_colors", .{err});
                 };
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
                 visit(app, child, themes, Themes.retint) catch |err| {
-                    debug_trace.logf("theme", "hidden_retint_failed agent={s} err={s} kept=old_colors", .{ child.id, @errorName(err) });
+                    debug_trace.logf("theme", "hidden_retint_failed agent={s} err={t} kept=old_colors", .{ child.id, err });
                 };
             }
         }
@@ -1608,13 +1650,13 @@ pub fn Runtime(comptime App: type) type {
             };
             if (app.agent_on_screen != null and firstOpen(app)) {
                 visitScreen(app, &app.main_agent, &app.main_screen, {}, Mark.mark) catch |err| {
-                    debug_trace.logf("theme", "hidden_redraw_failed agent=main err={s} kept=cached_rows", .{@errorName(err)});
+                    debug_trace.logf("theme", "hidden_redraw_failed agent=main err={t} kept=cached_rows", .{err});
                 };
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
                 visit(app, child, {}, Mark.mark) catch |err| {
-                    debug_trace.logf("theme", "hidden_redraw_failed agent={s} err={s} kept=cached_rows", .{ child.id, @errorName(err) });
+                    debug_trace.logf("theme", "hidden_redraw_failed agent={s} err={t} kept=cached_rows", .{ child.id, err });
                 };
             }
         }
@@ -2128,7 +2170,7 @@ pub fn Runtime(comptime App: type) type {
         /// when no card shows.
         pub fn answerWaitCard(app: *App, choice: wait_card.Choice) !bool {
             const child = returnWaitCard(app) orelse return false;
-            if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm();
+            if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm(io_mod.milliTimestamp());
             debug_trace.eventf("host", "wait_card_answered", .{}, "agent={s} choice={t}", .{ child.id, choice });
             switch (choice) {
                 .retry => try visit(app, child, {}, continueInContext),
@@ -2287,7 +2329,7 @@ pub fn Runtime(comptime App: type) type {
         /// list, those started before a restart too (`syncChildList`).
         pub fn listRestoredSubagents(app: *App) void {
             syncChildList(app) catch |err| {
-                debug_trace.logf("host", "child list sync failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "child list sync failed err={t}", .{err});
             };
         }
 
@@ -2336,7 +2378,7 @@ pub fn Runtime(comptime App: type) type {
                         restored_child.last_end = LastEnd.of(entry.last_outcome);
                         try showSavedTitle(app, host, restored_child);
                         const history = host.childHistory(app.alloc, entry.id) catch |err| {
-                            debug_trace.logf("host", "saved reply time unavailable agent={s} err={s}", .{ entry.id, @errorName(err) });
+                            debug_trace.logf("host", "saved reply time unavailable agent={s} err={t}", .{ entry.id, err });
                             break :restored restored_child;
                         };
                         defer types.freeHistoryTurnSlice(app.alloc, history);
@@ -2357,7 +2399,7 @@ pub fn Runtime(comptime App: type) type {
         /// so its row in the list names it before its conversation opens.
         fn showSavedTitle(app: *App, host: *subagent_tool_host.Runtime, child: *ChildAgent) !void {
             const title = host.childTitle(app.alloc, child.id) catch |err| {
-                debug_trace.logf("host", "saved title unavailable agent={s} err={s}", .{ child.id, @errorName(err) });
+                debug_trace.logf("host", "saved title unavailable agent={s} err={t}", .{ child.id, err });
                 return;
             } orelse return;
             defer app.alloc.free(title);
@@ -2448,6 +2490,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn freeMonitorRows(alloc: Allocator, rows: []monitor.menu.Row) void {
+            if (comptime !monitor.supported) return;
             for (rows) |row| row.deinit(alloc);
             if (rows.len > 0) alloc.free(rows);
         }
@@ -3417,7 +3460,7 @@ pub fn Runtime(comptime App: type) type {
             menu.close_armed = null;
             menu.window_start = 0;
             previewHighlight(app) catch |err| {
-                debug_trace.logf("host", "agent list search preview failed err={s}; keeping agent={s}", .{ @errorName(err), nameOf(app.agent_on_screen) });
+                debug_trace.logf("host", "agent list search preview failed err={t}; keeping agent={s}", .{ err, nameOf(app.agent_on_screen) });
             };
             debug_trace.eventf("host", "agents_menu_search", .{}, "bytes={d} agent={s}", .{ searchText(app).len, nameOf(app.agent_on_screen) });
             app.shell.render_requests.request(.footer);
@@ -3553,7 +3596,7 @@ pub fn Runtime(comptime App: type) type {
                     app.openMonitorDetail(id_copy) catch |err| {
                         _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "monitor_detail_failed");
                         restoreOrigin(app, origin) catch |restore_err| {
-                            debug_trace.logf("host", "monitor detail error restore origin failed err={s}", .{@errorName(restore_err)});
+                            debug_trace.logf("host", "monitor detail error restore origin failed err={t}", .{restore_err});
                         };
                         return err;
                     }
@@ -3713,7 +3756,7 @@ pub fn Runtime(comptime App: type) type {
             };
             if (!hasAnotherAgent(app) and !has_owner_monitors) {
                 restoreOrigin(app, ret.origin) catch |err| {
-                    debug_trace.logf("host", "monitor detail return restore origin failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("host", "monitor detail return restore origin failed err={t}", .{err});
                 };
                 app.shell.render_requests.request(.footer);
                 return;
@@ -3725,7 +3768,7 @@ pub fn Runtime(comptime App: type) type {
             menu.close_armed = null;
             menu.edit_run = null;
             menu.setSelectedMonitor(app.alloc, ret.monitor_id) catch |err| {
-                debug_trace.logf("host", "monitor detail return highlight failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "monitor detail return highlight failed err={t}", .{err});
                 menu.clearSelectedMonitor(app.alloc);
             };
             setDraftAside(app);
@@ -3748,7 +3791,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn restoreMonitorDetailOrigin(app: *App, origin: AgentsMenu.Highlight) void {
             if (comptime !hasFullAgentsMenu()) return;
             restoreOrigin(app, origin) catch |err| {
-                debug_trace.logf("host", "monitor detail ctrl+c restore origin failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "monitor detail ctrl+c restore origin failed err={t}", .{err});
             };
         }
 
@@ -4330,7 +4373,7 @@ pub fn Runtime(comptime App: type) type {
                 // Attach the child's own saved session before rebuilding its
                 // view so `rebuildChildView` sees `v2 != null`, as `startInContext` does.
                 if (!child.session_attached) attachSession(app, agents.screenAgentOf(app), child) catch |err| {
-                    debug_trace.logf("host", "session not opened on show agent={s} err={s}", .{ child.id, @errorName(err) });
+                    debug_trace.logf("host", "session not opened on show agent={s} err={t}", .{ child.id, err });
                 };
                 if (!child.view_built) buildSavedView(app, agents.screenAgentOf(app), child);
             }
@@ -4365,22 +4408,22 @@ pub fn Runtime(comptime App: type) type {
             if (child.agent.role == .instance) {
                 const instance_history = child.agent.session.agent.history.items;
                 buildView(app, agent, instance_history) catch |err| {
-                    debug_trace.logf("host", "instance view failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                    debug_trace.logf("host", "instance view failed agent={s} err={t}", .{ child.id, err });
                 };
                 // A fresh instance says after its welcome that its sessions are not saved, once: its view is built once.
                 if (instance_history.len == 0) app_session_runtime.Runtime(App).writeSessionsUnsavedNotice(app, &child.agent) catch |err| {
-                    debug_trace.logf("host", "instance unsaved notice failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                    debug_trace.logf("host", "instance unsaved notice failed agent={s} err={t}", .{ child.id, err });
                 };
                 return;
             }
             const host = hostOf(app, child) orelse return;
             const history = host.childHistory(app.alloc, child.id) catch |err| {
-                debug_trace.logf("host", "saved view unavailable agent={s} err={s}", .{ child.id, @errorName(err) });
+                debug_trace.logf("host", "saved view unavailable agent={s} err={t}", .{ child.id, err });
                 return;
             };
             defer types.freeHistoryTurnSlice(app.alloc, history);
             buildView(app, agent, history) catch |err| {
-                debug_trace.logf("host", "saved view failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                debug_trace.logf("host", "saved view failed agent={s} err={t}", .{ child.id, err });
                 return;
             };
             debug_trace.eventf("host", "agent_view_rebuilt", .{}, "agent={s} turns={d}", .{ child.id, history.len });
@@ -4411,7 +4454,7 @@ pub fn Runtime(comptime App: type) type {
             // with the list, which shows each agent it highlights by switching
             // to it.
             const searching = menuActive(app);
-            var search: composer_stash.State = if (searching) composer_stash.State.capture(app.input_runtime.composerStashView()) else .{};
+            var search: composer_stash.State = if (searching) composer_stash.State.capture(app.input_runtime.composerStashView()) else undefined;
             if (searching) putDraftBack(app);
             leaving.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
             app.shell.discardFullTranscriptForScreenChange();
@@ -4892,7 +4935,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 deliverReport(app, post) catch |err| {
-                    debug_trace.eventf("host", "child_delivery_dropped", .{}, "child={s} work_id={s} kind={s} reason={s}", .{ post.child_id, post.work_id, @tagName(post.kind), @errorName(err) });
+                    debug_trace.eventf("host", "child_delivery_dropped", .{}, "child={s} work_id={s} kind={s} reason={t}", .{ post.child_id, post.work_id, @tagName(post.kind), err });
                 };
                 removeDelivered(app, post);
             }
@@ -5109,7 +5152,7 @@ pub fn Runtime(comptime App: type) type {
                 if (taken) |_| {
                     post.settle(.taken);
                 } else |err| {
-                    debug_trace.eventf("host", "child_handoff_failed", .{}, "agent={s} kind={s} reason={s}", .{ post.turn.child_id orelse "", kind, @errorName(err) });
+                    debug_trace.eventf("host", "child_handoff_failed", .{}, "agent={s} kind={s} reason={t}", .{ post.turn.child_id orelse "", kind, err });
                     post.settle(switch (err) {
                         error.Cancelled => .closed,
                         // The slot's report names this cause to the parent.
@@ -5292,7 +5335,7 @@ pub fn Runtime(comptime App: type) type {
                 return error.StoppedTurnMissing;
             };
             const found = (v2.interruptedRequest() catch |err| {
-                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={t}", .{ child.id, work_id, err });
                 return err;
             }) orelse {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
@@ -5303,7 +5346,7 @@ pub fn Runtime(comptime App: type) type {
                 return error.StoppedTurnMissing;
             };
             SessionRuntime.continueStoppedTurn(app, agent, .{ .record = found.record, .crashes = found.crashes }, stop) catch |err| {
-                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={t}", .{ child.id, work_id, err });
                 return err;
             };
         }
@@ -5331,8 +5374,13 @@ pub fn Runtime(comptime App: type) type {
         fn addChild(app: *App, id: []const u8) !*ChildAgent {
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
-            child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent, .screen_id = takeScreenId(app) } };
-            errdefer app.alloc.free(child.id);
+            const owned_id = try app.alloc.dupe(u8, id);
+            errdefer app.alloc.free(owned_id);
+            child.* = undefined;
+            child.initInto(owned_id);
+            child.agent.app = @ptrCast(app);
+            child.agent.role = .subagent;
+            child.agent.screen_id = takeScreenId(app);
             shareRestartPhase(app, &child.agent);
             installCooperativePulse(app, &child.agent);
             {
@@ -5355,8 +5403,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn addInstance(app: *App) !*ChildAgent {
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
-            child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
-            errdefer app.alloc.free(child.id);
+            const owned_id = try app.alloc.dupe(u8, "instance");
+            errdefer app.alloc.free(owned_id);
+            child.* = undefined;
+            child.initInto(owned_id);
+            child.agent.app = @ptrCast(app);
+            child.agent.role = .instance;
+            child.agent.screen_id = takeScreenId(app);
             shareRestartPhase(app, &child.agent);
             installCooperativePulse(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
@@ -5413,7 +5466,7 @@ pub fn Runtime(comptime App: type) type {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
             };
             app.main_screen.deinit(app.alloc);
-            app.main_screen = .{};
+            app.main_screen.initInto();
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
@@ -6182,7 +6235,7 @@ pub fn Runtime(comptime App: type) type {
             agent.context_snapshot.deinit(app.alloc);
             if (agent.child_run) |*run| run.deinit(app.alloc);
             agent.profile.deinit();
-            agent.* = .{};
+            agent.initInto();
         }
 
         /// Frees every child agent's screen and storage. Call `shutdownChildren`
@@ -6210,7 +6263,7 @@ pub fn Runtime(comptime App: type) type {
             app.child_agents.deinit(app.alloc);
             app.child_agents = .empty;
             app.main_screen.deinit(app.alloc);
-            app.main_screen = .{};
+            app.main_screen.initInto();
             app.child_handoffs.deinit();
         }
     };

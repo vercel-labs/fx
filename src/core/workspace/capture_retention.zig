@@ -746,7 +746,7 @@ fn lockStore(arena: Allocator, io: std.Io, locks: *collections.List(std.Io.File)
         var entries = dir.iterate();
         while (entries.next(io) catch |err| {
             capture_store.keepCancel(io, err);
-            debug_trace.logf("workspace", "event=workspace_capture_worktrees_unlisted store={s} err={s}", .{ store_dir, @errorName(err) });
+            debug_trace.logf("workspace", "event=workspace_capture_worktrees_unlisted store={s} err={t}", .{ store_dir, err });
             return null;
         }) |entry| {
             if (entry.kind == .directory) try names.append(arena, try arena.dupe(u8, entry.name));
@@ -756,7 +756,7 @@ fn lockStore(arena: Allocator, io: std.Io, locks: *collections.List(std.Io.File)
         error.FileNotFound => {},
         else => {
             capture_store.keepCancel(io, err);
-            debug_trace.logf("workspace", "event=workspace_capture_worktrees_unlisted store={s} err={s}", .{ store_dir, @errorName(err) });
+            debug_trace.logf("workspace", "event=workspace_capture_worktrees_unlisted store={s} err={t}", .{ store_dir, err });
             return null;
         },
     }

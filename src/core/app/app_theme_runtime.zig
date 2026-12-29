@@ -85,10 +85,10 @@ pub fn Runtime(comptime App: type) type {
             if (now_ms < state.next_check_ms) return;
             state.next_check_ms = now_ms + check_interval_ms;
             followSettings(app) catch |err| {
-                debug_trace.logf("theme", "theme_settings_check_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_settings_check_failed err={t}", .{err});
             };
             followActiveFiles(app) catch |err| {
-                debug_trace.logf("theme", "theme_file_check_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_file_check_failed err={t}", .{err});
             };
         }
 
@@ -192,7 +192,7 @@ pub fn Runtime(comptime App: type) type {
 fn readSettingsTheme(alloc: std.mem.Allocator, home: []const u8) !?[]u8 {
     var store = settings_store.Store.initFromHome(alloc, home, .read_only) catch |err| {
         // No profile folder, or one fx cannot open: no theme to follow.
-        debug_trace.logf("theme", "theme_settings_unreadable err={s}", .{@errorName(err)});
+        debug_trace.logf("theme", "theme_settings_unreadable err={t}", .{err});
         return null;
     };
     defer store.deinit(alloc);

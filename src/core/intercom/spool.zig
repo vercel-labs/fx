@@ -1170,7 +1170,8 @@ fn extractBodyHashFromJson(raw: []const u8, out: *[64]u8) bool {
             out.* = std.fmt.bytesToHex(digest, .lower);
             found = true;
         } else {
-            scanner.skipValue() catch return false;
+            const skip_tok = scanner.peekNextTokenType() catch return false;
+            skipJsonValueSafe(&scanner, skip_tok) catch return false;
         }
     }
     if (!found) return false;
@@ -1744,7 +1745,7 @@ fn parseWatchesJson(raw: []const u8, session_id: []const u8, out: *[core.max_idl
             break;
         }
         if (peek != .object_begin) {
-            scanner.skipValue() catch return count;
+            skipJsonValueSafe(&scanner, peek) catch return 0;
             continue;
         }
         const entry = (parseWatchObject(&scanner) catch return count) orelse continue;
@@ -1801,7 +1802,7 @@ fn parseWatchObject(scanner: *std.json.Scanner) error{Invalid}!?core.IdleWatch {
             if (std.mem.eql(u8, k, "watcher_id")) {
                 if (seen_id or val_type != .string) {
                     valid = false;
-                    scanner.skipValue() catch return error.Invalid;
+                    try skipJsonValueSafe(scanner, val_type);
                 } else {
                     seen_id = true;
                     if (try readJsonStringFixed(scanner, &id_buf)) |s| {
@@ -1813,7 +1814,7 @@ fn parseWatchObject(scanner: *std.json.Scanner) error{Invalid}!?core.IdleWatch {
             } else if (std.mem.eql(u8, k, "armed_ms")) {
                 if (seen_armed or val_type != .number) {
                     valid = false;
-                    scanner.skipValue() catch return error.Invalid;
+                    try skipJsonValueSafe(scanner, val_type);
                 } else {
                     seen_armed = true;
                     if (try readJsonInt64(scanner)) |v| {
@@ -1825,7 +1826,7 @@ fn parseWatchObject(scanner: *std.json.Scanner) error{Invalid}!?core.IdleWatch {
             } else if (std.mem.eql(u8, k, "expires_ms")) {
                 if (seen_expires or val_type != .number) {
                     valid = false;
-                    scanner.skipValue() catch return error.Invalid;
+                    try skipJsonValueSafe(scanner, val_type);
                 } else {
                     seen_expires = true;
                     if (try readJsonInt64(scanner)) |v| {
@@ -1835,10 +1836,10 @@ fn parseWatchObject(scanner: *std.json.Scanner) error{Invalid}!?core.IdleWatch {
                     }
                 }
             } else {
-                scanner.skipValue() catch return error.Invalid;
+                try skipJsonValueSafe(scanner, val_type);
             }
         } else {
-            scanner.skipValue() catch return error.Invalid;
+            try skipJsonValueSafe(scanner, val_type);
         }
     }
 
@@ -1850,6 +1851,13 @@ fn parseWatchObject(scanner: *std.json.Scanner) error{Invalid}!?core.IdleWatch {
     };
     @memcpy(item.watcher_id[0..id_len], id_buf[0..id_len]);
     return item;
+}
+
+fn skipJsonValueSafe(scanner: *std.json.Scanner, tok_type: std.json.TokenType) error{Invalid}!void {
+    switch (tok_type) {
+        .array_end, .object_end, .end_of_document => return error.Invalid,
+        else => scanner.skipValue() catch return error.Invalid,
+    }
 }
 
 fn readJsonStringFixed(scanner: *std.json.Scanner, buf: []u8) error{Invalid}!?[]const u8 {
@@ -2982,6 +2990,8 @@ test "an Intercom watches.json record parses safely on fuzzed bytes" {
             "[",
             "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100,\"expires_ms\":2000000}",
             "[]x",
+            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100,\"expires_ms\":2000000},{\"watcher_id\":\"peer-1\",\"armed_ms\":200,\"expires_ms\":3000000},{\"watcher_id\":\"peer-1\",\"armed_ms\":50,\"expires_ms\":4000000}}",
+            "[{\"watcher_id\":]",
             "\xff\xfe[]",
             fuzzRepeat("[", 130) ++ fuzzRepeat("]", 130),
         }) ++ @import("fuzz_corpus").intercom_watches.*),
