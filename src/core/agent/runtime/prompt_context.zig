@@ -9,12 +9,7 @@ const json_decode = @import("../../shared/json_decode.zig");
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
 
-noinline fn textTokens(body: []const u8) usize {
-    var estimator = token_estimate.StreamingEstimator{};
-    var cursor: usize = 0;
-    skipOpaque(body, &estimator, &cursor, body.len, body.len, null);
-    return @intCast(@min(estimator.estimate(), std.math.maxInt(usize)));
-}
+const textTokens = token_estimate.textTokens;
 
 pub const RequestCost = struct {
     serialized_bytes: usize,
@@ -33,9 +28,6 @@ pub const RequestCost = struct {
     /// order is unknown, as in an estimate an older fx saved.
     image_order: ?types.ImageOrderDigest = null,
     opaque_bytes: ?usize = 0,
-    pub fn hasOpaque(self: RequestCost) bool {
-        return (self.opaque_bytes orelse 0) != 0;
-    }
 };
 
 /// The most images whose order a measurement keeps. Past this many (for
@@ -69,7 +61,7 @@ pub const RequestTokenCalibration = struct {
     /// it had. New images add their own cost, which the next count shows.
     pub fn applies(self: RequestTokenCalibration, cost: RequestCost) bool {
         if (self.request.serialized_bytes == 0 or self.exact_input_tokens == 0) return false;
-        if (if (cost.hasOpaque()) self.request.opaque_bytes == null else self.request.hasOpaque()) return false;
+        if (if ((cost.opaque_bytes orelse 0) != 0) self.request.opaque_bytes == null else (self.request.opaque_bytes orelse 0) != 0) return false;
         if (std.meta.eql(cost.image_identity, self.request.image_identity)) return true;
         const before = self.request.image_order orelse return false;
         const after = cost.images orelse return false;
@@ -105,16 +97,16 @@ pub fn costOfEstimate(estimate: types.RequestEstimate) ?RequestCost {
 const OpaqueSpan = struct {
     start: u32 = 0,
     end: u32 = 0,
-    pub fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !OpaqueSpan {
-        const is_str = try source.peekNextTokenType() == .string;
-        const start = source.cursor;
+    pub noinline fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !OpaqueSpan {
+        const start = if (try source.peekNextTokenType() == .string) source.cursor else null;
         try source.skipValue();
-        return if (is_str and source.cursor <= std.math.maxInt(u32)) .{ .start = @intCast(start), .end = @intCast(source.cursor) } else .{};
+        return if (start != null and source.cursor <= std.math.maxInt(u32)) .{ .start = @intCast(start.?), .end = @intCast(source.cursor) } else .{};
     }
 };
 const OpaqueOptions = struct {
     spans: [8]OpaqueSpan = undefined,
     len: u8 = 0,
+    thought_mask: u8 = 0,
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !OpaqueOptions {
         var out: OpaqueOptions = .{};
         var depth: u8 = 0;
@@ -130,6 +122,7 @@ const OpaqueOptions = struct {
                 const span = try OpaqueSpan.jsonParse(alloc, source, options);
                 const key = if (k.end > k.start +| 2) source.input[k.start + 1 .. k.end - 1] else "";
                 if (span.end > span.start +| 2 and out.len < out.spans.len and (std.mem.eql(u8, key, "reasoningEncryptedContent") or std.mem.eql(u8, key, "thoughtSignature") or std.mem.eql(u8, key, "signature") or std.mem.eql(u8, key, "redactedData"))) {
+                    if (std.mem.eql(u8, key, "thoughtSignature")) out.thought_mask |= @as(u8, 1) << @intCast(out.len);
                     out.spans[out.len] = span;
                     out.len += 1;
                 }
@@ -138,12 +131,11 @@ const OpaqueOptions = struct {
     }
 };
 noinline fn skipOpaque(body: []const u8, estimator: *token_estimate.StreamingEstimator, cursor: *usize, start: usize, end: usize, opaque_bytes: ?*usize) void {
-    const from = if (opaque_bytes != null) start +| 1 else start;
-    const to = if (opaque_bytes != null) end -| 1 else end;
-    if (opaque_bytes != null and (to <= from or from < cursor.* or to > body.len)) return;
-    estimator.consume(body[cursor.*..from]);
-    cursor.* = to;
-    if (opaque_bytes) |ob| ob.* += to - from;
+    const q: usize = @intFromBool(opaque_bytes != null);
+    if (opaque_bytes != null and (end <= start +| 2 or start + 1 < cursor.* or end > body.len)) return;
+    estimator.consume(body[cursor.* .. start + q]);
+    cursor.* = end - q;
+    if (opaque_bytes) |ob| ob.* += end - start - 2;
 }
 
 /// AI SDK file parts wrap the payload as `{type,data}`; Gemini Interactions
@@ -223,10 +215,12 @@ const MeasurementError = error{ OutOfMemory, InvalidRequestMeasurement };
 /// Borrows the prepared body and request; releases parsing scratch before returning.
 /// Image payloads are transport bytes, not text. Their initial token cost is unknown.
 pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: stream_provider.RequestData) MeasurementError!RequestCost {
+    var has_replay = false;
+    for (request.messages) |message| has_replay = has_replay or message.provider_replay != null;
     const has_images = image_input: {
         if (request.verified_images) |images| if (images.len != 0) break :image_input true;
         for (request.messages) |message| {
-            if (message.images.len != 0 or message.provider_replay != null) break :image_input true;
+            if (message.images.len != 0) break :image_input true;
             // Retained tool images serialize as follow-up user-message file
             // parts, so they never appear in message.images. Count them as
             // image input or their base64 payloads are priced as text.
@@ -234,7 +228,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         }
         break :image_input false;
     };
-    if (!has_images) {
+    if (!has_images and !has_replay) {
         const tokens = textTokens(body);
         const none: ImageOrder = .{};
         return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens, .images = none, .image_order = none.whole() };
@@ -266,17 +260,18 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
     var found_image = false;
     var order: ImageOrder = .{};
     var order_complete = true;
-    for (messages) |*message| {
-        if (parsed.value.input != null and (std.mem.eql(u8, message.type, "reasoning") or std.mem.eql(u8, message.type, "thought"))) {
+    for (messages) |message| {
+        if (has_replay and parsed.value.input != null and (std.mem.eql(u8, message.type, "reasoning") or std.mem.eql(u8, message.type, "thought"))) {
             const span = if (message.type[0] == 'r') message.encrypted_content else message.signature;
             skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
-        } else if (std.mem.eql(u8, message.role, "assistant")) {
-            for (message.content.parts) |*part| {
+        } else if (has_replay and std.mem.eql(u8, message.role, "assistant")) {
+            for (message.content.parts) |part| {
                 const single: OpaqueSpan = if (parsed.value.messages == null) .{} else if (std.mem.eql(u8, part.type, "thinking")) part.signature else if (std.mem.eql(u8, part.type, "redacted_thinking") and part.data != null and part.data.? == .bare) part.data.?.bare else .{};
-                for (if (parsed.value.prompt != null and (std.mem.eql(u8, part.type, "reasoning") or std.mem.eql(u8, part.type, "text") or std.mem.eql(u8, part.type, "tool-call"))) part.providerOptions.spans[0..part.providerOptions.len] else (&single)[0..1]) |span| skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
+                const mask: u8 = if (parsed.value.prompt != null and !std.mem.eql(u8, part.type, "reasoning")) part.providerOptions.thought_mask else 0xff;
+                for (if (parsed.value.prompt != null and (std.mem.eql(u8, part.type, "reasoning") or std.mem.eql(u8, part.type, "text") or std.mem.eql(u8, part.type, "tool-call"))) part.providerOptions.spans[0..part.providerOptions.len] else (&single)[0..1], 0..) |span, i| if ((mask & (@as(u8, 1) << @intCast(i))) != 0) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
             }
-            for (message.reasoning_details orelse &.{}) |d| if (parsed.value.messages != null and std.mem.eql(u8, d.type, "reasoning.encrypted"))
-                for (if (d.data.start <= d.signature.start) [2]OpaqueSpan{ d.data, d.signature } else .{ d.signature, d.data }) |span| skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
+            if (parsed.value.messages != null) for (message.reasoning_details orelse &.{}) |d|
+                for (if (d.data.start <= d.signature.start) [2]OpaqueSpan{ d.data, d.signature } else .{ d.signature, d.data }) |span| if (span.start == d.signature.start or std.mem.eql(u8, d.type, "reasoning.encrypted")) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
         }
         // Retained tool images never land in user-message content on
         // input-style bodies: the responses protocol writes them as
@@ -299,9 +294,8 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
                 (part.image_url orelse return error.InvalidRequestMeasurement).url
             else if (parsed.value.input != null and std.mem.eql(u8, part.type, "image")) payload: {
                 const data = part.data orelse return error.InvalidRequestMeasurement;
-                if (data != .bare or data.bare.end < data.bare.start +| 2) return error.InvalidRequestMeasurement;
-                const raw = body[data.bare.start + 1 .. data.bare.end - 1];
-                break :payload if (std.mem.findScalar(u8, raw, '\\') == null) raw else return error.InvalidRequestMeasurement;
+                if (data != .bare or data.bare.end < data.bare.start +| 2 or std.mem.findScalar(u8, body[data.bare.start + 1 .. data.bare.end - 1], '\\') != null) return error.InvalidRequestMeasurement;
+                break :payload body[data.bare.start + 1 .. data.bare.end - 1];
             } else if (parsed.value.messages != null and std.mem.eql(u8, part.type, "image_url"))
                 (part.image_url orelse return error.InvalidRequestMeasurement).url
             else if (parsed.value.prompt != null and std.mem.eql(u8, part.type, "file") and
@@ -348,7 +342,7 @@ pub fn calibrateProviderRequest(
     calibration: RequestTokenCalibration,
 ) RequestCost {
     if (!calibration.applies(cost)) return cost;
-    const calibrated_tokens = if (cost.image_identity != null or cost.hasOpaque())
+    const calibrated_tokens = if (cost.image_identity != null or (cost.opaque_bytes orelse 0) != 0)
         if (cost.text_tokens >= calibration.request.text_tokens)
             calibration.exact_input_tokens +| (cost.text_tokens - calibration.request.text_tokens)
         else
@@ -610,35 +604,16 @@ test "provider usage corrects a serialized estimate downward" {
     try std.testing.expectEqual(cost.text_tokens, calibrated.text_tokens);
 }
 
-fn measurement_test_request_with(with_images: bool, with_replay: bool) stream_provider.RequestData {
-    const Fixtures = struct {
-        const img_msg = [_]ChatMessage{.{
-            .role = .user,
-            .images = &.{.{ .path = @constCast("fixture.png"), .media_type = @constCast("image/png") }},
-        }};
-        const replay_msg = [_]ChatMessage{.{
-            .role = .assistant,
-            .provider_replay = .{ .source = .{ .provider = .gateway, .model = "fixture/model" }, .parts_json = "[]" },
-        }};
-        const both_msgs = [_]ChatMessage{ img_msg[0], replay_msg[0] };
-    };
+fn measurement_test_request(with_images: bool) stream_provider.RequestData {
     return .{
         .model = "fixture/model",
-        .messages = if (with_images and with_replay)
-            &Fixtures.both_msgs
-        else if (with_images)
-            &Fixtures.img_msg
-        else if (with_replay)
-            &Fixtures.replay_msg
-        else
-            &.{},
+        .messages = if (with_images) &.{.{
+            .role = .user,
+            .images = &.{.{ .path = @constCast("fixture.png"), .media_type = @constCast("image/png") }},
+        }} else &.{},
         .tool_choice = .none,
         .provider_options = .{},
     };
-}
-
-fn measurement_test_request(with_images: bool) stream_provider.RequestData {
-    return measurement_test_request_with(with_images, false);
 }
 
 test "provider request image accounting preserves text and tool payloads" {
@@ -1077,31 +1052,60 @@ test "provider request image accounting handles allocation and malformed input f
     }
 }
 
-fn gatewayOpaqueBody(
-    alloc: Allocator,
-    images: []const []const u8,
-    cipher_chunks: []const usize,
-    text_bytes: usize,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"prompt\":[");
-    for (images, 0..) |img, index| {
-        if (index > 0) try out.writer.writeByte(',');
-        try out.writer.print("{{\"role\":\"user\",\"content\":[{{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{{\"type\":\"data\",\"data\":\"{s}\"}}}}]}}", .{img});
+const OpaqueTest = struct {
+    fn requestWith(with_images: bool, with_replay: bool) stream_provider.RequestData {
+        const Fixtures = struct {
+            const img_msg = [_]ChatMessage{.{
+                .role = .user,
+                .images = &.{.{ .path = @constCast("fixture.png"), .media_type = @constCast("image/png") }},
+            }};
+            const replay_msg = [_]ChatMessage{.{
+                .role = .assistant,
+                .provider_replay = .{ .source = .{ .provider = .gateway, .model = "fixture/model" }, .parts_json = "[]" },
+            }};
+            const both_msgs = [_]ChatMessage{ img_msg[0], replay_msg[0] };
+        };
+        return .{
+            .model = "fixture/model",
+            .messages = if (with_images and with_replay)
+                &Fixtures.both_msgs
+            else if (with_images)
+                &Fixtures.img_msg
+            else if (with_replay)
+                &Fixtures.replay_msg
+            else
+                &.{},
+            .tool_choice = .none,
+            .provider_options = .{},
+        };
     }
-    if (images.len > 0) try out.writer.writeByte(',');
-    try out.writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"");
-    try out.writer.splatByteAll('x', text_bytes);
-    try out.writer.writeAll("\"}]}");
-    for (cipher_chunks) |chunk_len| {
-        try out.writer.writeAll(",{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"");
-        try out.writer.splatByteAll('Q', chunk_len);
-        try out.writer.writeAll("\"}}},{\"type\":\"text\",\"text\":\"ok\"}]}");
+
+    fn gatewayOpaqueBody(
+        alloc: Allocator,
+        images: []const []const u8,
+        cipher_chunks: []const usize,
+        text_bytes: usize,
+    ) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"prompt\":[");
+        for (images, 0..) |img, index| {
+            if (index > 0) try out.writer.writeByte(',');
+            try out.writer.print("{{\"role\":\"user\",\"content\":[{{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{{\"type\":\"data\",\"data\":\"{s}\"}}}}]}}", .{img});
+        }
+        if (images.len > 0) try out.writer.writeByte(',');
+        try out.writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"");
+        try out.writer.splatByteAll('x', text_bytes);
+        try out.writer.writeAll("\"}]}");
+        for (cipher_chunks) |chunk_len| {
+            try out.writer.writeAll(",{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"");
+            try out.writer.splatByteAll('Q', chunk_len);
+            try out.writer.writeAll("\"}}},{\"type\":\"text\",\"text\":\"ok\"}]}");
+        }
+        try out.writer.writeAll("]}");
+        return out.toOwnedSlice();
     }
-    try out.writer.writeAll("]}");
-    return out.toOwnedSlice();
-}
+};
 
 test "opaque reasoning: observed regressions stay calibrated without spike" {
     const alloc = std.testing.allocator;
@@ -1112,12 +1116,12 @@ test "opaque reasoning: observed regressions stay calibrated without spike" {
         // Step 1 has ~13,000 text tokens (52,000 B, no replay, exact = 13,000).
         // Step 2 adds 73,000 B reasoningEncryptedContent + 228 B visible text.
         {
-            const step1_body = try gatewayOpaqueBody(alloc, imgs, &.{}, 52_000);
+            const step1_body = try OpaqueTest.gatewayOpaqueBody(alloc, imgs, &.{}, 52_000);
             defer alloc.free(step1_body);
-            const step2_body = try gatewayOpaqueBody(alloc, imgs, &.{73_000}, 52_228);
+            const step2_body = try OpaqueTest.gatewayOpaqueBody(alloc, imgs, &.{73_000}, 52_228);
             defer alloc.free(step2_body);
-            const step1 = try measureProviderRequest(alloc, step1_body, measurement_test_request_with(with_images, false));
-            const step2 = try measureProviderRequest(alloc, step2_body, measurement_test_request_with(with_images, true));
+            const step1 = try measureProviderRequest(alloc, step1_body, OpaqueTest.requestWith(with_images, false));
+            const step2 = try measureProviderRequest(alloc, step2_body, OpaqueTest.requestWith(with_images, true));
             try std.testing.expectEqual(step2_body.len, step2.serialized_bytes);
             if (step2.text_tokens >= 14_000) {
                 std.debug.print("reg1 with_images={} step2.text_tokens={d} (expected < 14000)\n", .{ with_images, step2.text_tokens });
@@ -1137,12 +1141,12 @@ test "opaque reasoning: observed regressions stay calibrated without spike" {
         // Step 1 has ~31,000 text tokens (124,000 B, exact = 31,000).
         // Step 2 adds ~54,000 B reasoningEncryptedContent + small visible text.
         {
-            const step1_body = try gatewayOpaqueBody(alloc, imgs, &.{}, 124_000);
+            const step1_body = try OpaqueTest.gatewayOpaqueBody(alloc, imgs, &.{}, 124_000);
             defer alloc.free(step1_body);
-            const step2_body = try gatewayOpaqueBody(alloc, imgs, &.{54_000}, 124_240);
+            const step2_body = try OpaqueTest.gatewayOpaqueBody(alloc, imgs, &.{54_000}, 124_240);
             defer alloc.free(step2_body);
-            const step1 = try measureProviderRequest(alloc, step1_body, measurement_test_request_with(with_images, false));
-            const step2 = try measureProviderRequest(alloc, step2_body, measurement_test_request_with(with_images, true));
+            const step1 = try measureProviderRequest(alloc, step1_body, OpaqueTest.requestWith(with_images, false));
+            const step2 = try measureProviderRequest(alloc, step2_body, OpaqueTest.requestWith(with_images, true));
             try std.testing.expectEqual(step2_body.len, step2.serialized_bytes);
             const calibrated = calibrateProviderRequest(step2, .{ .request = step1, .exact_input_tokens = 31_000 });
             if (calibrated.estimated_input_tokens < 31_000 or calibrated.estimated_input_tokens > 31_600) {
@@ -1156,7 +1160,7 @@ test "opaque reasoning: observed regressions stay calibrated without spike" {
 
 test "opaque reasoning: all five wire shapes exclude opaque payloads and keep visible text" {
     const alloc = std.testing.allocator;
-    const req = measurement_test_request_with(false, true);
+    const req = OpaqueTest.requestWith(false, true);
     const opaque_len: usize = 80_000;
     const visible_len: usize = 80_000;
     const blob = try alloc.alloc(u8, opaque_len);
@@ -1258,10 +1262,10 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
 
 test "opaque reasoning: subsequent plain text growth stays additive without under-estimation" {
     const alloc = std.testing.allocator;
-    const req = measurement_test_request_with(false, true);
-    const step1_body = try gatewayOpaqueBody(alloc, &.{}, &.{73_000}, 52_000);
+    const req = OpaqueTest.requestWith(false, true);
+    const step1_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{}, &.{73_000}, 52_000);
     defer alloc.free(step1_body);
-    const step2_body = try gatewayOpaqueBody(alloc, &.{}, &.{73_000}, 152_000);
+    const step2_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{}, &.{73_000}, 152_000);
     defer alloc.free(step2_body);
     const step1 = try measureProviderRequest(alloc, step1_body, req);
     const step2 = try measureProviderRequest(alloc, step2_body, req);
@@ -1276,12 +1280,12 @@ test "opaque reasoning: subsequent plain text growth stays additive without unde
 
 test "opaque reasoning: fixed request rejects calibration from opaque request" {
     const alloc = std.testing.allocator;
-    const opaque_body = try gatewayOpaqueBody(alloc, &.{}, &.{73_000}, 20_000);
+    const opaque_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{}, &.{73_000}, 20_000);
     defer alloc.free(opaque_body);
-    const fixed_body = try gatewayOpaqueBody(alloc, &.{}, &.{}, 20_000);
+    const fixed_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{}, &.{}, 20_000);
     defer alloc.free(fixed_body);
-    const with_opaque = try measureProviderRequest(alloc, opaque_body, measurement_test_request_with(false, true));
-    const fixed = try measureProviderRequest(alloc, fixed_body, measurement_test_request_with(false, false));
+    const with_opaque = try measureProviderRequest(alloc, opaque_body, OpaqueTest.requestWith(false, true));
+    const fixed = try measureProviderRequest(alloc, fixed_body, OpaqueTest.requestWith(false, false));
     const calibration: RequestTokenCalibration = .{ .request = with_opaque, .exact_input_tokens = 50_000 };
     if (calibration.applies(fixed)) {
         std.debug.print("fixed request unexpectedly matched opaque calibration\n", .{});
@@ -1295,12 +1299,12 @@ test "opaque reasoning: image and opaque combined keep anchor across append and 
 
     // Same image + new 400 KB reasoningEncryptedContent + 6 KB text -> exact + delta_text.
     {
-        const first_body = try gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{}, 4_000);
+        const first_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{}, 4_000);
         defer alloc.free(first_body);
-        const next_body = try gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{400_000}, 10_000);
+        const next_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{400_000}, 10_000);
         defer alloc.free(next_body);
-        const first = try measureProviderRequest(alloc, first_body, measurement_test_request_with(true, false));
-        const next = try measureProviderRequest(alloc, next_body, measurement_test_request_with(true, true));
+        const first = try measureProviderRequest(alloc, first_body, OpaqueTest.requestWith(true, false));
+        const next = try measureProviderRequest(alloc, next_body, OpaqueTest.requestWith(true, true));
         if (next.text_tokens >= 4_000) {
             std.debug.print("image+opaque same-image: next.text_tokens={d} (expected < 4000)\n", .{next.text_tokens});
         }
@@ -1312,12 +1316,12 @@ test "opaque reasoning: image and opaque combined keep anchor across append and 
 
     // Appended 2nd image + existing 400 KB + new 200 KB -> keeps anchor, exact + delta_text.
     {
-        const first_body = try gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{400_000}, 4_000);
+        const first_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{400_000}, 4_000);
         defer alloc.free(first_body);
-        const next_body = try gatewayOpaqueBody(alloc, &.{ "AAAA", "BBBB" }, &.{ 400_000, 200_000 }, 5_000);
+        const next_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{ "AAAA", "BBBB" }, &.{ 400_000, 200_000 }, 5_000);
         defer alloc.free(next_body);
-        const first = try measureProviderRequest(alloc, first_body, measurement_test_request_with(true, true));
-        const next = try measureProviderRequest(alloc, next_body, measurement_test_request_with(true, true));
+        const first = try measureProviderRequest(alloc, first_body, OpaqueTest.requestWith(true, true));
+        const next = try measureProviderRequest(alloc, next_body, OpaqueTest.requestWith(true, true));
         const cal: RequestTokenCalibration = .{ .request = first, .exact_input_tokens = 8_000 };
         try std.testing.expect(cal.applies(next));
         try std.testing.expectEqual(8_000 + (next.text_tokens - first.text_tokens), calibrateProviderRequest(next, cal).estimated_input_tokens);
@@ -1325,12 +1329,12 @@ test "opaque reasoning: image and opaque combined keep anchor across append and 
 
     // Transition 0 images + 400 KB opaque -> 1 image + 400 KB opaque -> keeps anchor via image_order.
     {
-        const first_body = try gatewayOpaqueBody(alloc, &.{}, &.{400_000}, 4_000);
+        const first_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{}, &.{400_000}, 4_000);
         defer alloc.free(first_body);
-        const next_body = try gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{400_000}, 4_400);
+        const next_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{400_000}, 4_400);
         defer alloc.free(next_body);
-        const first = try measureProviderRequest(alloc, first_body, measurement_test_request_with(false, true));
-        const next = try measureProviderRequest(alloc, next_body, measurement_test_request_with(true, true));
+        const first = try measureProviderRequest(alloc, first_body, OpaqueTest.requestWith(false, true));
+        const next = try measureProviderRequest(alloc, next_body, OpaqueTest.requestWith(true, true));
         try std.testing.expectEqual(@as(?[32]u8, null), first.image_identity);
         try std.testing.expect(next.image_identity != null);
         const cal: RequestTokenCalibration = .{ .request = first, .exact_input_tokens = 8_000 };
@@ -1341,9 +1345,9 @@ test "opaque reasoning: image and opaque combined keep anchor across append and 
     // Legacy pre-fix RequestEstimate JSON without opaque_bytes (text_tokens = 100_050 included
     // cipher, exact = 5_000) must not underflow to 1 or apply stale scale when next carries 400 KB.
     {
-        const next_no_img_body = try gatewayOpaqueBody(alloc, &.{}, &.{400_000}, 800);
+        const next_no_img_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{}, &.{400_000}, 800);
         defer alloc.free(next_no_img_body);
-        const next_no_img = try measureProviderRequest(alloc, next_no_img_body, measurement_test_request_with(false, true));
+        const next_no_img = try measureProviderRequest(alloc, next_no_img_body, OpaqueTest.requestWith(false, true));
         const legacy_no_img_json = "{\"serialized_bytes\":400500,\"text_tokens\":100050,\"estimated_input_tokens\":100050,\"image_identity\":null,\"compaction_count\":0}";
         const parsed_no_img = try json_decode.parseFromSlice(types.RequestEstimate, alloc, legacy_no_img_json, .{ .ignore_unknown_fields = true });
         defer parsed_no_img.deinit();
@@ -1355,9 +1359,9 @@ test "opaque reasoning: image and opaque combined keep anchor across append and 
             try std.testing.expectEqual(next_no_img.text_tokens, out.estimated_input_tokens);
         }
 
-        const next_img_body = try gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{400_000}, 800);
+        const next_img_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{"AAAA"}, &.{400_000}, 800);
         defer alloc.free(next_img_body);
-        const next_img = try measureProviderRequest(alloc, next_img_body, measurement_test_request_with(true, true));
+        const next_img = try measureProviderRequest(alloc, next_img_body, OpaqueTest.requestWith(true, true));
         var id_buf: std.Io.Writer.Allocating = .init(alloc);
         defer id_buf.deinit();
         try std.json.Stringify.value(next_img.image_identity.?, .{}, &id_buf.writer);
@@ -1377,273 +1381,274 @@ test "opaque reasoning: image and opaque combined keep anchor across append and 
     }
 }
 
-const FuzzVisWriter = struct {
-    out: *std.Io.Writer,
-    est: token_estimate.StreamingEstimator = .{},
-    vis_bytes: usize = 0,
-    opaque_bytes: usize = 0,
-
-    fn visible(self: *FuzzVisWriter, bytes: []const u8) !void {
-        try self.out.writeAll(bytes);
-        self.est.consume(bytes);
-        self.vis_bytes += bytes.len;
-    }
-
-    fn visibleSplat(self: *FuzzVisWriter, byte: u8, count: usize) !void {
-        try self.out.splatByteAll(byte, count);
-        var buf: [256]u8 = @splat(byte);
-        var rem = count;
-        while (rem > 0) {
-            const n = @min(rem, buf.len);
-            self.est.consume(buf[0..n]);
-            rem -= n;
-        }
-        self.vis_bytes += count;
-    }
-
-    fn visibleAligned(self: *FuzzVisWriter, target_bytes: usize, seed_byte: u8) !void {
-        // 7 non-whitespace bytes + 1 space = 8 bytes = ceil(7/4) = 2 tokens (exact 4 B/tok).
-        var word: [8]u8 = undefined;
-        for (0..7) |i| word[i] = 'a' + @as(u8, @intCast((@as(usize, seed_byte) + i * 5) % 26));
-        word[7] = ' ';
-        var rem = target_bytes;
-        while (rem >= 8) {
-            try self.visible(&word);
-            rem -= 8;
-        }
-        if (rem > 0) {
-            try self.visibleSplat('a' + (seed_byte % 26), rem);
-        }
-    }
-
-    fn hidden(self: *FuzzVisWriter, byte: u8, count: usize) !void {
-        try self.out.splatByteAll(byte, count);
-        self.opaque_bytes += count;
-    }
-
-    fn hiddenRaw(self: *FuzzVisWriter, bytes: []const u8) !void {
-        try self.out.writeAll(bytes);
-        self.opaque_bytes += bytes.len;
-    }
-
-    fn imagePayload(self: *FuzzVisWriter, bytes: []const u8) !void {
-        try self.out.writeAll(bytes);
-    }
-
-    fn visibleTokens(self: FuzzVisWriter) usize {
-        return @intCast(@min(self.est.estimate(), std.math.maxInt(usize)));
-    }
-};
-
-const FuzzStep = struct {
-    text_len: usize,
-    text_seed: u8,
-    plain_reasoning_len: usize,
-    opaque_len: usize,
-    opaque_len_2: usize,
-    escaped_opaque: bool,
-    gateway_variant: u8,
-    reversed_chat_keys: bool,
-};
-
-fn buildFuzzConversationBody(
-    alloc: Allocator,
-    wire_shape: u8,
-    image_count: usize,
-    steps: []const FuzzStep,
-) !struct { body: []u8, vis_tokens: usize, vis_bytes: usize, opaque_bytes: usize } {
-    var alloc_writer: std.Io.Writer.Allocating = .init(alloc);
-    defer alloc_writer.deinit();
-    var w = FuzzVisWriter{ .out = &alloc_writer.writer };
-
-    const env_open = switch (wire_shape) {
-        0 => "{\"prompt\":[",
-        1, 2 => "{\"input\":[",
-        3, 4 => "{\"messages\":[",
-        else => unreachable,
-    };
-    try w.visible(env_open);
-    var first_item = true;
-    const img_payloads = [_][]const u8{
-        "IMG_ONE_PAYLOAD_AAAAAAAA",
-        "IMG_TWO_PAYLOAD_BBBBBBBBBBBB",
-        "IMG_THREE_PAYLOAD_CCCCCCCCCCCCCCCC",
-    };
-
-    // Stable 256-byte leading prompt keeps multiplicative density rounding tiny before opaque arrives.
-    if (wire_shape == 2) {
-        try w.visible("{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"");
-        try w.visibleAligned(256, 3);
-        try w.visible("\"}]}");
-    } else if (wire_shape == 1) {
-        try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"");
-        try w.visibleAligned(256, 3);
-        try w.visible("\"}]}");
-    } else {
-        try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"");
-        try w.visibleAligned(256, 3);
-        try w.visible("\"}]}");
-    }
-    first_item = false;
-
-    for (0..image_count) |idx| {
-        if (!first_item) try w.visible(",");
-        first_item = false;
-        const payload = img_payloads[idx];
-        switch (wire_shape) {
-            0 => {
-                try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"");
-                try w.imagePayload(payload);
-                try w.visible("\"}}]}");
-            },
-            1 => {
-                try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"");
-                try w.imagePayload("data:image/png;base64,");
-                try w.imagePayload(payload);
-                try w.visible("\"}]}");
-            },
-            2 => {
-                try w.visible("{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":\"");
-                try w.imagePayload(payload);
-                try w.visible("\"}]}");
-            },
-            4 => {
-                try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"");
-                try w.imagePayload("data:image/png;base64,");
-                try w.imagePayload(payload);
-                try w.visible("\"}}]}");
-            },
-            else => {},
-        }
-    }
-
-    for (steps) |s| {
-        if (!first_item) try w.visible(",");
-        first_item = false;
-        const esc_sample = "ab\\\"cd\\\\ef\\ngh";
-        const emit_opaque = s.opaque_len > 0;
-        switch (wire_shape) {
-            0 => {
-                try w.visible("{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"");
-                try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
-                if (emit_opaque) {
-                    const key_open = switch (s.gateway_variant % 6) {
-                        0 => "\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"",
-                        1 => "\",\"providerOptions\":{\"anthropic\":{\"signature\":\"",
-                        2 => "\",\"providerOptions\":{\"anthropic\":{\"redactedData\":\"",
-                        3 => "\",\"providerOptions\":{\"google\":{\"thoughtSignature\":\"",
-                        4 => "\",\"providerOptions\":{\"vertex\":{\"thoughtSignature\":\"",
-                        else => "\",\"providerOptions\":{\"googleVertex\":{\"thoughtSignature\":\"",
-                    };
-                    try w.visible(key_open);
-                    if (s.escaped_opaque) {
-                        try w.hiddenRaw(esc_sample);
-                    } else {
-                        try w.hidden('Q', s.opaque_len);
-                    }
-                    if (s.gateway_variant % 6 == 5) {
-                        try w.visible("\"},\"vertex\":{\"thoughtSignature\":\"");
-                        try w.hidden('R', s.opaque_len_2);
-                    }
-                    try w.visible("\"}}},");
-                } else {
-                    try w.visible("\"},");
-                }
-                try w.visible("{\"type\":\"text\",\"text\":\"");
-                try w.visibleAligned(s.text_len, s.text_seed);
-                try w.visible("\"}]}");
-            },
-            1 => {
-                if (emit_opaque or s.plain_reasoning_len > 0) {
-                    try w.visible("{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"");
-                    try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
-                    try w.visible("\"}]");
-                    if (emit_opaque) {
-                        try w.visible(",\"encrypted_content\":\"");
-                        if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
-                        try w.visible("\"");
-                    }
-                    try w.visible("},");
-                }
-                try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"");
-                try w.visibleAligned(s.text_len, s.text_seed);
-                try w.visible("\"}]}");
-            },
-            2 => {
-                if (emit_opaque or s.plain_reasoning_len > 0) {
-                    try w.visible("{\"type\":\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"");
-                    try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
-                    try w.visible("\"}]");
-                    if (emit_opaque) {
-                        try w.visible(",\"signature\":\"");
-                        if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
-                        try w.visible("\"");
-                    }
-                    try w.visible("},");
-                }
-                try w.visible("{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"");
-                try w.visibleAligned(s.text_len, s.text_seed);
-                try w.visible("\"}]}");
-            },
-            3 => {
-                try w.visible("{\"role\":\"assistant\",\"content\":[");
-                var pfirst = true;
-                if (emit_opaque or s.plain_reasoning_len > 0) {
-                    try w.visible("{\"type\":\"thinking\",\"thinking\":\"");
-                    try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
-                    try w.visible("\",\"signature\":\"");
-                    if (emit_opaque) {
-                        if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
-                    }
-                    try w.visible("\"}");
-                    if (s.opaque_len_2 > 0) {
-                        try w.visible(",{\"type\":\"redacted_thinking\",\"data\":\"");
-                        try w.hidden('R', s.opaque_len_2);
-                        try w.visible("\"}");
-                    }
-                    pfirst = false;
-                }
-                if (!pfirst) try w.visible(",");
-                try w.visible("{\"type\":\"text\",\"text\":\"");
-                try w.visibleAligned(s.text_len, s.text_seed);
-                try w.visible("\"}]}");
-            },
-            4 => {
-                try w.visible("{\"role\":\"assistant\",\"content\":\"");
-                try w.visibleAligned(s.text_len, s.text_seed);
-                try w.visible("\",\"reasoning_content\":\"");
-                try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
-                try w.visible("\"");
-                if (emit_opaque) {
-                    if (s.reversed_chat_keys) {
-                        try w.visible(",\"reasoning_details\":[{\"signature\":\"");
-                        if (s.opaque_len_2 > 0) try w.hidden('S', s.opaque_len_2);
-                        try w.visible("\",\"data\":\"");
-                        if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
-                        try w.visible("\",\"type\":\"reasoning.encrypted\"}]");
-                    } else {
-                        try w.visible(",\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"");
-                        if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
-                        try w.visible("\",\"signature\":\"");
-                        if (s.opaque_len_2 > 0) try w.hidden('S', s.opaque_len_2);
-                        try w.visible("\"}]");
-                    }
-                }
-                try w.visible("}");
-            },
-            else => unreachable,
-        }
-    }
-    try w.visible("]}");
-    return .{
-        .body = try alloc_writer.toOwnedSlice(),
-        .vis_tokens = w.visibleTokens(),
-        .vis_bytes = w.vis_bytes,
-        .opaque_bytes = w.opaque_bytes,
-    };
-}
-
 test "fuzz opaque reasoning calibration bounds" {
+    const Fuzz = struct {
+        const FuzzVisWriter = struct {
+            out: *std.Io.Writer,
+            est: token_estimate.StreamingEstimator = .{},
+            vis_bytes: usize = 0,
+            opaque_bytes: usize = 0,
+
+            fn visible(self: *FuzzVisWriter, bytes: []const u8) !void {
+                try self.out.writeAll(bytes);
+                self.est.consume(bytes);
+                self.vis_bytes += bytes.len;
+            }
+
+            fn visibleSplat(self: *FuzzVisWriter, byte: u8, count: usize) !void {
+                try self.out.splatByteAll(byte, count);
+                var buf: [256]u8 = @splat(byte);
+                var rem = count;
+                while (rem > 0) {
+                    const n = @min(rem, buf.len);
+                    self.est.consume(buf[0..n]);
+                    rem -= n;
+                }
+                self.vis_bytes += count;
+            }
+
+            fn visibleAligned(self: *FuzzVisWriter, target_bytes: usize, seed_byte: u8) !void {
+                // 7 non-whitespace bytes + 1 space = 8 bytes = ceil(7/4) = 2 tokens (exact 4 B/tok).
+                var word: [8]u8 = undefined;
+                for (0..7) |i| word[i] = 'a' + @as(u8, @intCast((@as(usize, seed_byte) + i * 5) % 26));
+                word[7] = ' ';
+                var rem = target_bytes;
+                while (rem >= 8) {
+                    try self.visible(&word);
+                    rem -= 8;
+                }
+                if (rem > 0) {
+                    try self.visibleSplat('a' + (seed_byte % 26), rem);
+                }
+            }
+
+            fn hidden(self: *FuzzVisWriter, byte: u8, count: usize) !void {
+                try self.out.splatByteAll(byte, count);
+                self.opaque_bytes += count;
+            }
+
+            fn hiddenRaw(self: *FuzzVisWriter, bytes: []const u8) !void {
+                try self.out.writeAll(bytes);
+                self.opaque_bytes += bytes.len;
+            }
+
+            fn imagePayload(self: *FuzzVisWriter, bytes: []const u8) !void {
+                try self.out.writeAll(bytes);
+            }
+
+            fn visibleTokens(self: FuzzVisWriter) usize {
+                return @intCast(@min(self.est.estimate(), std.math.maxInt(usize)));
+            }
+        };
+
+        const FuzzStep = struct {
+            text_len: usize,
+            text_seed: u8,
+            plain_reasoning_len: usize,
+            opaque_len: usize,
+            opaque_len_2: usize,
+            escaped_opaque: bool,
+            gateway_variant: u8,
+            reversed_chat_keys: bool,
+        };
+
+        fn buildFuzzConversationBody(
+            alloc: Allocator,
+            wire_shape: u8,
+            image_count: usize,
+            steps: []const FuzzStep,
+        ) !struct { body: []u8, vis_tokens: usize, vis_bytes: usize, opaque_bytes: usize } {
+            var alloc_writer: std.Io.Writer.Allocating = .init(alloc);
+            defer alloc_writer.deinit();
+            var w = FuzzVisWriter{ .out = &alloc_writer.writer };
+
+            const env_open = switch (wire_shape) {
+                0 => "{\"prompt\":[",
+                1, 2 => "{\"input\":[",
+                3, 4 => "{\"messages\":[",
+                else => unreachable,
+            };
+            try w.visible(env_open);
+            var first_item = true;
+            const img_payloads = [_][]const u8{
+                "IMG_ONE_PAYLOAD_AAAAAAAA",
+                "IMG_TWO_PAYLOAD_BBBBBBBBBBBB",
+                "IMG_THREE_PAYLOAD_CCCCCCCCCCCCCCCC",
+            };
+
+            // Stable 256-byte leading prompt keeps multiplicative density rounding tiny before opaque arrives.
+            if (wire_shape == 2) {
+                try w.visible("{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"");
+                try w.visibleAligned(256, 3);
+                try w.visible("\"}]}");
+            } else if (wire_shape == 1) {
+                try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"");
+                try w.visibleAligned(256, 3);
+                try w.visible("\"}]}");
+            } else {
+                try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"");
+                try w.visibleAligned(256, 3);
+                try w.visible("\"}]}");
+            }
+            first_item = false;
+
+            for (0..image_count) |idx| {
+                if (!first_item) try w.visible(",");
+                first_item = false;
+                const payload = img_payloads[idx];
+                switch (wire_shape) {
+                    0 => {
+                        try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"");
+                        try w.imagePayload(payload);
+                        try w.visible("\"}}]}");
+                    },
+                    1 => {
+                        try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"");
+                        try w.imagePayload("data:image/png;base64,");
+                        try w.imagePayload(payload);
+                        try w.visible("\"}]}");
+                    },
+                    2 => {
+                        try w.visible("{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":\"");
+                        try w.imagePayload(payload);
+                        try w.visible("\"}]}");
+                    },
+                    4 => {
+                        try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"");
+                        try w.imagePayload("data:image/png;base64,");
+                        try w.imagePayload(payload);
+                        try w.visible("\"}}]}");
+                    },
+                    else => {},
+                }
+            }
+
+            for (steps) |s| {
+                if (!first_item) try w.visible(",");
+                first_item = false;
+                const esc_sample = "ab\\\"cd\\\\ef\\ngh";
+                const emit_opaque = s.opaque_len > 0;
+                switch (wire_shape) {
+                    0 => {
+                        try w.visible("{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"");
+                        try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
+                        if (emit_opaque) {
+                            const key_open = switch (s.gateway_variant % 6) {
+                                0 => "\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"",
+                                1 => "\",\"providerOptions\":{\"anthropic\":{\"signature\":\"",
+                                2 => "\",\"providerOptions\":{\"anthropic\":{\"redactedData\":\"",
+                                3 => "\",\"providerOptions\":{\"google\":{\"thoughtSignature\":\"",
+                                4 => "\",\"providerOptions\":{\"vertex\":{\"thoughtSignature\":\"",
+                                else => "\",\"providerOptions\":{\"googleVertex\":{\"thoughtSignature\":\"",
+                            };
+                            try w.visible(key_open);
+                            if (s.escaped_opaque) {
+                                try w.hiddenRaw(esc_sample);
+                            } else {
+                                try w.hidden('Q', s.opaque_len);
+                            }
+                            if (s.gateway_variant % 6 == 5) {
+                                try w.visible("\"},\"vertex\":{\"thoughtSignature\":\"");
+                                try w.hidden('R', s.opaque_len_2);
+                            }
+                            try w.visible("\"}}},");
+                        } else {
+                            try w.visible("\"},");
+                        }
+                        try w.visible("{\"type\":\"text\",\"text\":\"");
+                        try w.visibleAligned(s.text_len, s.text_seed);
+                        try w.visible("\"}]}");
+                    },
+                    1 => {
+                        if (emit_opaque or s.plain_reasoning_len > 0) {
+                            try w.visible("{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"");
+                            try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
+                            try w.visible("\"}]");
+                            if (emit_opaque) {
+                                try w.visible(",\"encrypted_content\":\"");
+                                if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
+                                try w.visible("\"");
+                            }
+                            try w.visible("},");
+                        }
+                        try w.visible("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"");
+                        try w.visibleAligned(s.text_len, s.text_seed);
+                        try w.visible("\"}]}");
+                    },
+                    2 => {
+                        if (emit_opaque or s.plain_reasoning_len > 0) {
+                            try w.visible("{\"type\":\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"");
+                            try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
+                            try w.visible("\"}]");
+                            if (emit_opaque) {
+                                try w.visible(",\"signature\":\"");
+                                if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
+                                try w.visible("\"");
+                            }
+                            try w.visible("},");
+                        }
+                        try w.visible("{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"");
+                        try w.visibleAligned(s.text_len, s.text_seed);
+                        try w.visible("\"}]}");
+                    },
+                    3 => {
+                        try w.visible("{\"role\":\"assistant\",\"content\":[");
+                        var pfirst = true;
+                        if (emit_opaque or s.plain_reasoning_len > 0) {
+                            try w.visible("{\"type\":\"thinking\",\"thinking\":\"");
+                            try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
+                            try w.visible("\",\"signature\":\"");
+                            if (emit_opaque) {
+                                if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
+                            }
+                            try w.visible("\"}");
+                            if (s.opaque_len_2 > 0) {
+                                try w.visible(",{\"type\":\"redacted_thinking\",\"data\":\"");
+                                try w.hidden('R', s.opaque_len_2);
+                                try w.visible("\"}");
+                            }
+                            pfirst = false;
+                        }
+                        if (!pfirst) try w.visible(",");
+                        try w.visible("{\"type\":\"text\",\"text\":\"");
+                        try w.visibleAligned(s.text_len, s.text_seed);
+                        try w.visible("\"}]}");
+                    },
+                    4 => {
+                        try w.visible("{\"role\":\"assistant\",\"content\":\"");
+                        try w.visibleAligned(s.text_len, s.text_seed);
+                        try w.visible("\",\"reasoning_content\":\"");
+                        try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
+                        try w.visible("\"");
+                        if (emit_opaque) {
+                            if (s.reversed_chat_keys) {
+                                try w.visible(",\"reasoning_details\":[{\"signature\":\"");
+                                if (s.opaque_len_2 > 0) try w.hidden('S', s.opaque_len_2);
+                                try w.visible("\",\"data\":\"");
+                                if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
+                                try w.visible("\",\"type\":\"reasoning.encrypted\"}]");
+                            } else {
+                                try w.visible(",\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"");
+                                if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
+                                try w.visible("\",\"signature\":\"");
+                                if (s.opaque_len_2 > 0) try w.hidden('S', s.opaque_len_2);
+                                try w.visible("\"}]");
+                            }
+                        }
+                        try w.visible("}");
+                    },
+                    else => unreachable,
+                }
+            }
+            try w.visible("]}");
+            return .{
+                .body = try alloc_writer.toOwnedSlice(),
+                .vis_tokens = w.visibleTokens(),
+                .vis_bytes = w.vis_bytes,
+                .opaque_bytes = w.opaque_bytes,
+            };
+        }
+    };
     const alloc = std.testing.allocator;
     const seed: u64 = 0x5A1E_70CE_0001;
     var prng = std.Random.DefaultPrng.init(seed);
@@ -1661,7 +1666,7 @@ test "fuzz opaque reasoning calibration bounds" {
             rand.intRangeAtMost(usize, 0, 2_000),
         };
         var image_count: usize = 0;
-        var steps_buf: [12]FuzzStep = undefined;
+        var steps_buf: [12]Fuzz.FuzzStep = undefined;
         var steps_len: usize = 0;
         var has_any_opaque = false;
         var prev_cal: ?RequestTokenCalibration = null;
@@ -1714,10 +1719,10 @@ test "fuzz opaque reasoning calibration bounds" {
             };
             steps_len += 1;
 
-            const built = try buildFuzzConversationBody(alloc, wire_shape, image_count, steps_buf[0..steps_len]);
+            const built = try Fuzz.buildFuzzConversationBody(alloc, wire_shape, image_count, steps_buf[0..steps_len]);
             defer alloc.free(built.body);
 
-            const req = measurement_test_request_with(image_count > 0, has_any_opaque);
+            const req = OpaqueTest.requestWith(image_count > 0, has_any_opaque);
             const measured = measureProviderRequest(alloc, built.body, req) catch |err| {
                 std.debug.print("fuzz error seed=0x{x} trial={d} step={d} wire={d} err={t}\n", .{ seed, trial, step, wire_shape, err });
                 return err;
@@ -1782,7 +1787,7 @@ test "fuzz opaque reasoning malformed and broken inputs" {
     const seed: u64 = 0xBAD0_70CE_0003;
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
-    const req = measurement_test_request_with(false, true);
+    const req = OpaqueTest.requestWith(false, true);
 
     const weird_provider_options = [_][]const u8{
         "null",
@@ -1837,19 +1842,19 @@ test "fuzz opaque reasoning malformed and broken inputs" {
                 try std.testing.expectEqual(body.len, cost.serialized_bytes);
             },
             1 => {
-                // Valid JSON with 9..20 opaque keys in one message must succeed.
-                const count = rand.intRangeAtMost(usize, 9, 20);
+                // Valid JSON with 9..12 opaque keys in a single providerOptions object must succeed.
+                const count = rand.intRangeAtMost(usize, 9, 12);
                 var out: std.Io.Writer.Allocating = .init(alloc);
                 defer out.deinit();
-                try out.writer.writeAll("{\"prompt\":[{\"role\":\"assistant\",\"content\":[");
+                try out.writer.writeAll("{\"prompt\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{");
                 for (0..count) |k| {
                     if (k > 0) try out.writer.writeByte(',');
-                    const len = rand.intRangeAtMost(usize, 0, 200);
-                    try out.writer.writeAll("{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"");
+                    const len = rand.intRangeAtMost(usize, 1, 200);
+                    try out.writer.print("\"ns{d}\":{{\"thoughtSignature\":\"", .{k});
                     try out.writer.splatByteAll('Z', len);
-                    try out.writer.writeAll("\"}}}");
+                    try out.writer.writeAll("\"}");
                 }
-                try out.writer.writeAll("]}]}");
+                try out.writer.writeAll("}}]}]}");
                 const body = try out.toOwnedSlice();
                 defer alloc.free(body);
                 const cost = try measureProviderRequest(alloc, body, req);
@@ -1899,29 +1904,30 @@ test "fuzz opaque reasoning malformed and broken inputs" {
     }
 }
 
-fn mainRefCalibrate(cost: RequestCost, cal: RequestTokenCalibration) RequestCost {
-    const applies = blk: {
-        if (cal.request.serialized_bytes == 0 or cal.exact_input_tokens == 0) break :blk false;
-        if (std.meta.eql(cost.image_identity, cal.request.image_identity)) break :blk true;
-        const before = cal.request.image_order orelse break :blk false;
-        const after = cost.images orelse break :blk false;
-        if (after.len <= before.count) break :blk false;
-        break :blk after.digestOf(@intCast(before.count)) == before.digest;
-    };
-    if (!applies) return cost;
-    const tokens = if (cost.image_identity != null)
-        if (cost.text_tokens >= cal.request.text_tokens)
-            cal.exact_input_tokens +| (cost.text_tokens - cal.request.text_tokens)
-        else
-            cal.exact_input_tokens -| (cal.request.text_tokens - cost.text_tokens)
-    else
-        multiplyDivideCeilSaturating(cost.serialized_bytes, cal.exact_input_tokens, cal.request.serialized_bytes);
-    var res = cost;
-    res.estimated_input_tokens = @max(1, tokens);
-    return res;
-}
-
 test "fuzz opaque reasoning differential against main for non-opaque requests" {
+    const Ref = struct {
+        fn mainRefCalibrate(cost: RequestCost, cal: RequestTokenCalibration) RequestCost {
+            const applies = blk: {
+                if (cal.request.serialized_bytes == 0 or cal.exact_input_tokens == 0) break :blk false;
+                if (std.meta.eql(cost.image_identity, cal.request.image_identity)) break :blk true;
+                const before = cal.request.image_order orelse break :blk false;
+                const after = cost.images orelse break :blk false;
+                if (after.len <= before.count) break :blk false;
+                break :blk after.digestOf(@intCast(before.count)) == before.digest;
+            };
+            if (!applies) return cost;
+            const tokens = if (cost.image_identity != null)
+                if (cost.text_tokens >= cal.request.text_tokens)
+                    cal.exact_input_tokens +| (cost.text_tokens - cal.request.text_tokens)
+                else
+                    cal.exact_input_tokens -| (cal.request.text_tokens - cost.text_tokens)
+            else
+                multiplyDivideCeilSaturating(cost.serialized_bytes, cal.exact_input_tokens, cal.request.serialized_bytes);
+            var res = cost;
+            res.estimated_input_tokens = @max(1, tokens);
+            return res;
+        }
+    };
     const alloc = std.testing.allocator;
     const seed: u64 = 0xD1FF_70CE_0002;
     var prng = std.Random.DefaultPrng.init(seed);
@@ -2001,7 +2007,7 @@ test "fuzz opaque reasoning differential against main for non-opaque requests" {
         const body = try out.toOwnedSlice();
         defer alloc.free(body);
 
-        const actual = try measureProviderRequest(alloc, body, measurement_test_request_with(with_images, with_replay));
+        const actual = try measureProviderRequest(alloc, body, OpaqueTest.requestWith(with_images, with_replay));
         const ref_tokens: usize = @intCast(@min(ref_est.estimate(), std.math.maxInt(usize)));
         const ref = RequestCost{
             .serialized_bytes = body.len,
@@ -2020,7 +2026,7 @@ test "fuzz opaque reasoning differential against main for non-opaque requests" {
 
         if (prev_actual) |pa| {
             const act_cal = calibrateProviderRequest(actual, .{ .request = pa, .exact_input_tokens = prev_exact });
-            const ref_cal = mainRefCalibrate(ref, .{ .request = prev_ref.?, .exact_input_tokens = prev_exact });
+            const ref_cal = Ref.mainRefCalibrate(ref, .{ .request = prev_ref.?, .exact_input_tokens = prev_exact });
             if (act_cal.estimated_input_tokens != ref_cal.estimated_input_tokens) {
                 std.debug.print("diff mismatch seed=0x{x} i={d} actual={d} ref={d}\n", .{ seed, i, act_cal.estimated_input_tokens, ref_cal.estimated_input_tokens });
             }
@@ -2053,7 +2059,42 @@ test "costOfEstimate round-trips opaque_bytes, preserves legacy null, and reject
         .{text_utils.repeat("a\\\"b\\\\", 2_000)},
     );
     defer std.testing.allocator.free(escaped);
-    const measured = try measureProviderRequest(std.testing.allocator, escaped, measurement_test_request_with(false, true));
+    const measured = try measureProviderRequest(std.testing.allocator, escaped, OpaqueTest.requestWith(false, true));
     try std.testing.expectEqual(escaped.len, measured.serialized_bytes);
     try std.testing.expect(measured.text_tokens < 100);
+
+    // Legacy null opaque_bytes is distinct from explicitly zero.
+    try std.testing.expect(costOfEstimate(legacy).?.opaque_bytes != 0);
+
+    // Chat Completions reasoning_details skips signature on reasoning.text and untyped entries while keeping text.
+    const sig = text_utils.repeat("S", 40_000);
+    const vis = text_utils.repeat("v", 40_000);
+    const chat_body = try std.testing.allocator.print(
+        "{{\"messages\":[{{\"role\":\"assistant\",\"content\":\"\",\"reasoning_details\":[{{\"type\":\"reasoning.text\",\"text\":\"{s}\",\"signature\":\"{s}\"}},{{\"signature\":\"{s}\"}}]}}]}}",
+        .{ vis, sig, sig },
+    );
+    defer std.testing.allocator.free(chat_body);
+    const chat_stripped = try std.testing.allocator.print(
+        "{{\"messages\":[{{\"role\":\"assistant\",\"content\":\"\",\"reasoning_details\":[{{\"type\":\"reasoning.text\",\"text\":\"{s}\",\"signature\":\"\"}},{{\"signature\":\"\"}}]}}]}}",
+        .{vis},
+    );
+    defer std.testing.allocator.free(chat_stripped);
+    const chat_cost = try measureProviderRequest(std.testing.allocator, chat_body, OpaqueTest.requestWith(false, true));
+    try std.testing.expectEqual(textTokens(chat_stripped), chat_cost.text_tokens);
+    try std.testing.expectEqual(@as(?usize, 80_000), chat_cost.opaque_bytes);
+
+    // Gateway Anthropic compaction text part keeps signature counted (only thoughtSignature skipped on text/tool-call).
+    const gw_cmp = try std.testing.allocator.print(
+        "{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"summary\",\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"{s}\"}}}}}}]}}]}}",
+        .{sig},
+    );
+    defer std.testing.allocator.free(gw_cmp);
+    const gw_cmp_cost = try measureProviderRequest(std.testing.allocator, gw_cmp, OpaqueTest.requestWith(false, true));
+    try std.testing.expectEqual(@as(?usize, 0), gw_cmp_cost.opaque_bytes);
+    try std.testing.expectEqual(textTokens(gw_cmp), gw_cmp_cost.text_tokens);
+
+    // Image request without provider_replay leaves Gemini's placeholder thoughtSignature untouched.
+    const placeholder = "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"AAAA\"}}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"t\",\"input\":{},\"providerOptions\":{\"google\":{\"thoughtSignature\":\"skip_thought_signature_validator\"}}}]}]}";
+    const ph_cost = try measureProviderRequest(std.testing.allocator, placeholder, measurement_test_request(true));
+    try std.testing.expectEqual(@as(?usize, 0), ph_cost.opaque_bytes);
 }
