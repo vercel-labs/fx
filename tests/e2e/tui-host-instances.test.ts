@@ -6749,13 +6749,14 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   const isNightly = process.env.GITHUB_EVENT_NAME === "schedule" || process.env.GITHUB_WORKFLOW === "Nightly";
 
   test("instance lifecycle fuzz emits ordered authority traces for fixed-seed commands", async () => {
-    // 10 PR / 30 nightly seeds x 12 steps (~43.9s local, ~55.8s CI for 10 seeds on macOS ReleaseSafe).
+    // 20 PR / 30 nightly seeds x 12 steps.
     const allSeeds = [
       0x4a7c2e12, 0xf163aa1e, 0x50d6101e, 0x8c4f7829, 0x03279c5d, 0xde9b60de, 0xb88fd57a, 0xf538b83e, 0xf3c036b2, 0xdc301c79,
       0xa372ae6e, 0x0b4f9ed2, 0xe24bcf6a, 0x5ef722f9, 0x9ca0b16d, 0xc7b10fc2, 0xe5f3cbb1, 0xbf71a705, 0xbfcf2fe9, 0x80919065,
       0x3fb1fc61, 0x8a9d2d11, 0x3c4c1651, 0x24f28142, 0x2f60dac2, 0x8c7d0a59, 0x04b5cf62, 0xf433f689, 0x96114b16, 0x479ab3d6,
     ] as const;
-    for (const initialSeed of isNightly ? allSeeds : allSeeds.slice(0, 10)) {
+    const selected = isNightly ? allSeeds : allSeeds.slice(0, 20);
+    const runSeed = async (initialSeed: number) => {
       const hex = initialSeed.toString(16).padStart(8, "0");
       const steps: string[] = [];
       try {
@@ -6802,6 +6803,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           { cause: err },
         );
       }
+    };
+    for (let i = 0; i < selected.length; i += 4) {
+      await Promise.all(selected.slice(i, i + 4).map(runSeed));
     }
   }, isNightly ? 480_000 : 180_000);
 
