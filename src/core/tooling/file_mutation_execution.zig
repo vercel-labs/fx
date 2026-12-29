@@ -169,8 +169,8 @@ fn captureFullViewAfterCommit(
     handoff.attachFullView(alloc, after_content, lifecycle_id) catch |err| {
         debug_trace.logf(
             "tool",
-            "committed file full-view capture unavailable call_id={s} err={s}",
-            .{ lifecycle_id.call_id, @errorName(err) },
+            "committed file full-view capture unavailable call_id={s} err={t}",
+            .{ lifecycle_id.call_id, err },
         );
     };
 }

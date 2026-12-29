@@ -155,7 +155,7 @@ pub fn prepare(
     // Servers shared with other fx sessions live under the profile's folder;
     // when it can't be named, each server stays in this process.
     const fx_home: ?[]u8 = profile_paths.rootDir(alloc, home) catch |err| blk: {
-        debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={t}", .{err});
         if (err == error.OutOfMemory) return error.OutOfMemory;
         break :blk null;
     };
