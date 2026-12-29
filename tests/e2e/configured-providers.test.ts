@@ -2295,6 +2295,15 @@ describe("custom connection errors name the setting", () => {
 });
 
 
+/**
+ * An openssl config for a CA made with `req -x509`. Without `-config`,
+ * OpenSSL 1.1.1 adds its default CA extensions next to each `-addext`, so the
+ * CA gets two basicConstraints, and fx rightly refuses it.
+ */
+function caReqConfig(keyUsage: string) {
+  return `[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\n[dn]\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,${keyUsage}\n`;
+}
+
 /** Like makePrivateCa, but the CA key is RSA, so the root's public key is RSA. */
 function makeRsaPrivateCa(dir: string) {
   const run = (args: string[]) => {
@@ -2302,7 +2311,8 @@ function makeRsaPrivateCa(dir: string) {
     if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
   };
   writeFileSync(join(dir, "san.cnf"), `subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
-  run(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e RSA private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
+  writeFileSync(join(dir, "ca.cnf"), caReqConfig("keyCertSign,cRLSign"));
+  run(["req", "-x509", "-sha256", "-newkey", "rsa:2048", "-nodes", "-config", "ca.cnf", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e RSA private CA", "-out", "ca.pem"]);
   run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
   run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
   return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
@@ -2914,8 +2924,8 @@ describe("custom connection behind a private CA", () => {
 
     // Trusted RSA-2048 cert for IP:127.0.0.1 so ServerKeyExchange verification is reached.
     ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "ca.key"]);
-    ossl(["req", "-x509", "-new", "-key", "ca.key", "-days", "2", "-sha256", "-subj", "/CN=fx der test ca",
-      "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", "ca.pem"]);
+    writeFileSync(join(dir, "ca.cnf"), caReqConfig("keyCertSign"));
+    ossl(["req", "-x509", "-new", "-key", "ca.key", "-days", "2", "-sha256", "-config", "ca.cnf", "-subj", "/CN=fx der test ca", "-out", "ca.pem"]);
     ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "leaf.key"]);
     ossl(["req", "-new", "-key", "leaf.key", "-subj", "/CN=127.0.0.1", "-out", "leaf.csr"]);
     writeFileSync(join(dir, "ext.cnf"), "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n");
@@ -3027,7 +3037,8 @@ describe("custom connection behind a private CA", () => {
       return Buffer.concat([db, h, Buffer.from([0xbc])]);
     };
 
-    ossl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-sha256", "-subj", "/CN=fx pss test ca", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", "ca.pem"]);
+    writeFileSync(join(dir, "ca.cnf"), caReqConfig("keyCertSign"));
+    ossl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-sha256", "-config", "ca.cnf", "-subj", "/CN=fx pss test ca", "-out", "ca.pem"]);
     ossl(["req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-subj", "/CN=127.0.0.1", "-out", "leaf.csr"]);
     writeFileSync(join(dir, "ext.cnf"), "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n");
     ossl(["x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "1", "-days", "2", "-sha256", "-extfile", "ext.cnf", "-outform", "DER", "-out", "leaf.der"]);
@@ -3169,13 +3180,14 @@ describe("custom connection behind a private CA", () => {
     };
     writeFileSync(join(dir, "leaf.cnf"), "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n");
     writeFileSync(join(dir, "ca.cnf"), "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n");
+    writeFileSync(join(dir, "root.cnf"), caReqConfig("keyCertSign"));
     let serial = 0;
     const issue = (name: string, keyPath: string, isCa: boolean, ca?: { path: string; key: string }) => {
       let v = certs.get(name);
       if (!v) {
         const subj = isCa ? `/CN=fx rsa ${name}` : "/CN=127.0.0.1";
         if (!ca) {
-          ossl(["req", "-x509", "-new", "-key", keyPath, "-days", "2", "-sha256", "-subj", subj, "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", `${name}.pem`]);
+          ossl(["req", "-x509", "-new", "-key", keyPath, "-days", "2", "-sha256", "-config", "root.cnf", "-subj", subj, "-out", `${name}.pem`]);
         } else {
           ossl(["req", "-new", "-key", keyPath, "-subj", subj, "-out", `${name}.csr`]);
           ossl(["x509", "-req", "-in", `${name}.csr`, "-CA", ca.path, "-CAkey", ca.key, "-set_serial", `${++serial}`, "-days", "2", "-sha256", "-extfile", isCa ? "ca.cnf" : "leaf.cnf", "-out", `${name}.pem`]);
