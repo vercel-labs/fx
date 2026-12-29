@@ -1000,6 +1000,21 @@ pub fn Runtime(comptime App: type) type {
                     },
                 };
             }
+            if (comptime tool_dispatch.session_message_supported) {
+                if (std.mem.eql(u8, call.name, "session_message")) {
+                    if (ctx.session_message) |sm| {
+                        const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch null;
+                        if (args) |obj| {
+                            if (tool_args.optionalStringArg(obj, "to")) |to| {
+                                const info = sm.inspectTarget(to, ctx.permission_mode.label());
+                                const shown = info.displayName();
+                                if (shown.len > 0) return try arena.dupe(u8, shown);
+                            }
+                        }
+                    }
+                    return null;
+                }
+            }
             return tool_presentation.resolveTerminalDisplayTarget(
                 arena,
                 ctx.tool_registry,
@@ -2695,8 +2710,11 @@ fn formatToolAction(
         return formatInvalidArgsToolAction(arena, state, denied_label);
     };
 
-    const action = try tool_presentation.shownAction(arena, ctx.tool_registry, spec, args, call);
-    const value = display_target orelse call.resolved_display_target orelse action.value orelse action.presentation.label_arg_default;
+    const action = try tool_presentation.shownAction(arena, ctx.tool_registry, spec, args, subagent_call);
+    const value = if (comptime tool_dispatch.session_message_supported)
+        (if (action.presentation.label_arg_kind == .to) action.value else display_target orelse call.resolved_display_target orelse action.value) orelse action.presentation.label_arg_default
+    else
+        display_target orelse call.resolved_display_target orelse action.value orelse action.presentation.label_arg_default;
     const label = presentationLabel(action.presentation, state, denied_label);
     if (toolbox.isCall(call.name) and std.mem.eql(u8, label, "Cancelled")) {
         const active = action.presentation.action_label;

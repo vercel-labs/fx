@@ -4,6 +4,8 @@ const approval_decision = @import("../../core/permissions/approval_decision.zig"
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
@@ -1600,8 +1602,8 @@ pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, w
             );
             defer preview_safe.deinit(alloc);
             var action_line: std.Io.Writer.Allocating = .init(alloc);
-            defer action_line.deinit();
-            try action_line.writer.print("  \"{s}\"", .{preview_safe.bytes});
+            defer mem_utils.deinit_writer_allocating(&action_line);
+            try fmt_rt.print(&action_line.writer, "  \"{s}\"", .{preview_safe.bytes});
             var action_row: std.ArrayList(u8) = .empty;
             errdefer action_row.deinit(alloc);
             try row_text.appendSingleLineEllipsized(
@@ -1702,7 +1704,7 @@ fn buildApprovalPanelLineWithLabel(
             return switch (row_index) {
                 0 => "  Peer message · Choose one",
                 1 => "",
-                2 => std.mem.print(buf, "  {s}Allow this peer message?{s}", .{ b, r }) catch "  Allow this peer message?",
+                2 => fmt_rt.bufPrint(buf, "  {s}Allow this peer message?{s}", .{ b, r }) catch "  Allow this peer message?",
                 3 => peerMessageReasonLine(buf, pm),
                 4 => peerMessageActionLine(buf, pm.preview),
                 5 => "",
@@ -1710,19 +1712,19 @@ fn buildApprovalPanelLineWithLabel(
                 7 => approvalChoiceLine(buf, approval.choice_index == 1, approvalChoiceLabel(approval, 1)),
                 8 => approvalChoiceLine(buf, approval.choice_index == 2, approvalChoiceLabel(approval, 2)),
                 9 => "",
-                10 => std.mem.print(buf, "  {s}{s}{s}", .{ dim, approvalHint(approval, width -| 2), r }) catch interaction_state.approval_hint,
+                10 => fmt_rt.bufPrint(buf, "  {s}{s}{s}", .{ dim, approvalHint(approval, width -| 2), r }) catch interaction_state.approval_hint,
                 else => "",
             };
         }
         return switch (row_index) {
             0 => "  Peer message · Choose one",
-            1 => std.mem.print(buf, "  {s}Allow this peer message?{s}", .{ b, r }) catch "  Allow this peer message?",
+            1 => fmt_rt.bufPrint(buf, "  {s}Allow this peer message?{s}", .{ b, r }) catch "  Allow this peer message?",
             2 => peerMessageReasonLine(buf, pm),
             3 => peerMessageActionLine(buf, pm.preview),
             4 => approvalChoiceLine(buf, approval.choice_index == 0, approvalChoiceLabel(approval, 0)),
             5 => approvalChoiceLine(buf, approval.choice_index == 1, approvalChoiceLabel(approval, 1)),
             6 => approvalChoiceLine(buf, approval.choice_index == 2, approvalChoiceLabel(approval, 2)),
-            7 => std.mem.print(buf, "  {s}{s}{s}", .{ dim, approvalHint(approval, width -| 2), r }) catch interaction_state.approval_hint,
+            7 => fmt_rt.bufPrint(buf, "  {s}{s}{s}", .{ dim, approvalHint(approval, width -| 2), r }) catch interaction_state.approval_hint,
             else => "",
         };
     }

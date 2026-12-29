@@ -4246,9 +4246,9 @@ fn promptPermissionOutcome(
             const info = (try inspectSessionMessageSendTarget(input, arena, call.arguments_json, permission_mode)) orelse break :blk null;
             if (info.scope != .unknown and info.handle().len > 0) {
                 request.explanation = if (request.explanation) |base|
-                    try arena.print("Target: @{s} ({s}). {s}", .{ info.handle(), @tagName(info.scope), base })
+                    try fmt_rt.allocPrint(arena, "Target: @{s} ({s}). {s}", .{ info.handle(), @tagName(info.scope), base })
                 else
-                    try arena.print("Target: @{s} ({s}).", .{ info.handle(), @tagName(info.scope) });
+                    try fmt_rt.allocPrint(arena, "Target: @{s} ({s}).", .{ info.handle(), @tagName(info.scope) });
             }
             break :blk admissionSessionMessagePin(tool_dispatch.SessionMessagePin.fromInfo(info));
         } else {};

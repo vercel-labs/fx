@@ -82,9 +82,6 @@ pub const AgentRow = struct {
     id: []const u8,
     /// Text after `@` inserted when picking the row (quoted with `"` when needed).
     mention: []const u8,
-    /// Deterministic handle (without `@`) shown beside a mutable peer title.
-    /// Empty for subagents and when `mention` is already the handle.
-    handle: []const u8 = "",
     kind: Kind,
     /// Short folder label for peers; empty for subagents.
     folder: []const u8 = "",

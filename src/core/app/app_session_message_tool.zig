@@ -10,7 +10,9 @@ const std = @import("std");
 const closer = @import("../agent/runtime/closer.zig");
 const intercom = @import("../intercom/intercom.zig");
 const close_latch = @import("../shared/close_latch.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const session_message = @import("../../tools/session/session_message.zig");
@@ -228,7 +230,7 @@ const Envelope = struct {
 
 fn encodeResult(alloc: Allocator, envelope: Envelope) error{OutOfMemory}!tool_dispatch.ToolResult {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     std.json.Stringify.value(envelope, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     const body = try out.toOwnedSlice();
     return if (envelope.ok) .{ .success = body } else .{ .failure = body };
@@ -284,7 +286,7 @@ fn callList(
     defer scope_dir.close(io);
 
     var scratch_state: std.heap.ArenaAllocator = .init(ctx.scratch_allocator);
-    defer scratch_state.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var scanned = intercom.scan(scratch, io, scope_dir, .{
@@ -339,7 +341,7 @@ fn callList(
     else if (list_items.len == 1)
         "1 live session."
     else
-        try scratch.print("{d} live sessions.", .{list_items.len});
+        try fmt_rt.allocPrint(scratch, "{d} live sessions.", .{list_items.len});
 
     return encodeResult(ctx.allocator, .{
         .ok = true,
@@ -478,7 +480,7 @@ fn resolveFoundAck(scratch: Allocator, ack: anytype) error{OutOfMemory}!Resolved
             .ok = false,
             .status = .denied,
             .detail = if (ack.reason) |r|
-                try scratch.print("Message denied by recipient ({s}).", .{r})
+                try fmt_rt.allocPrint(scratch, "Message denied by recipient ({s}).", .{r})
             else
                 "Message denied by recipient.",
             .reason = if (ack.reason) |r| std.meta.stringToEnum(Reason, r) else null,
@@ -494,7 +496,7 @@ fn resolveFoundAck(scratch: Allocator, ack: anytype) error{OutOfMemory}!Resolved
         .rejected => blk: {
             const reason: Reason = if (ack.reason) |r| std.meta.stringToEnum(Reason, r) orelse .invalid else .invalid;
             const detail = if (ack.reason) |r|
-                try scratch.print("Message rejected by recipient ({s}).", .{r})
+                try fmt_rt.allocPrint(scratch, "Message rejected by recipient ({s}).", .{r})
             else
                 "Message rejected by recipient.";
             break :blk .{
@@ -649,7 +651,7 @@ pub fn inspectTarget(
     defer scope_dir.close(io);
 
     var scratch_state: std.heap.ArenaAllocator = .init(alloc);
-    defer scratch_state.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var scanned = intercom.scan(scratch, io, scope_dir, .{
@@ -684,10 +686,24 @@ pub fn inspectTarget(
         }
     }
     var hbuf: [intercom.max_handle_bytes]u8 = undefined;
+    var fallback_label: []const u8 = "";
     if (intercom.formatHandle(entry.id, collides, &hbuf)) |label| {
         const n = @min(label.len, out.handle_buf.len);
         @memcpy(out.handle_buf[0..n], label[0..n]);
         out.handle_len = @intCast(n);
+        fallback_label = label;
+    }
+    var dtmp: [64]u8 = undefined;
+    const shown = if (intercom.formatTitleExcerpt(entry.title, dtmp.len, &dtmp)) |excerpt|
+        excerpt
+    else blk: {
+        const base = folderBasename(entry.folder);
+        break :blk if (base.len > 0) base else fallback_label;
+    };
+    if (shown.len > 0) {
+        const dn = @min(shown.len, out.display_name_buf.len);
+        @memcpy(out.display_name_buf[0..dn], shown[0..dn]);
+        out.display_name_len = @intCast(dn);
     }
 
     if (entry.id.len > out.id_buf.len) return out;
@@ -735,7 +751,7 @@ fn callSend(
     defer scope_dir.close(io);
 
     var scratch_state: std.heap.ArenaAllocator = .init(ctx.scratch_allocator);
-    defer scratch_state.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var scanned = intercom.scan(scratch, io, scope_dir, .{
@@ -976,7 +992,7 @@ fn callStatus(
     if (!handle.info(io, &info)) return unavailableResult(ctx.allocator);
 
     var scratch_state: std.heap.ArenaAllocator = .init(ctx.scratch_allocator);
-    defer scratch_state.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     if (input.message_id) |raw_id| {
@@ -1055,7 +1071,7 @@ fn callStatus(
     const detail = if (count == 1)
         "1 tracked message."
     else
-        try scratch.print("{d} tracked messages.", .{count});
+        try fmt_rt.allocPrint(scratch, "{d} tracked messages.", .{count});
 
     return encodeResult(ctx.allocator, .{
         .ok = true,

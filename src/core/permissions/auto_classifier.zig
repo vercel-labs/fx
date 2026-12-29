@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const auto_classifier_context = @import("auto_classifier_context.zig");
@@ -2540,7 +2541,7 @@ fn serializeEvidence(
                     const prefixed = if (recipient.handle[0] == '@')
                         null
                     else
-                        try alloc.print("@{s}", .{recipient.handle});
+                        try fmt_rt.allocPrint(alloc, "@{s}", .{recipient.handle});
                     defer if (prefixed) |owned| alloc.free(owned);
                     try writeBoundedField(
                         &out.writer,

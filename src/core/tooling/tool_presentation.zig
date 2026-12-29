@@ -2313,12 +2313,12 @@ pub fn shownAction(arena: Allocator, registry: tool_dispatch.Registry, spec: *co
         const value = try statusLabelValue(arena, base, args);
         if (comptime tool_dispatch.session_message_supported) {
             if (base.label_arg_kind == .to) {
-                if (value) |raw_target| {
+                if (call.resolved_display_target orelse value) |raw_target| {
                     const target = (try text_utils.encodeTerminalSafe(arena, raw_target, 64)).bytes;
                     if (tool_args.optionalStringArg(args, "message")) |msg| {
                         const preview = try subagentPreview(arena, msg);
                         if (preview.len > 0) {
-                            return .{ .presentation = base, .value = try arena.print("{s}: {s}", .{ target, preview }) };
+                            return .{ .presentation = base, .value = try fmt_rt.allocPrint(arena, "{s}: {s}", .{ target, preview }) };
                         }
                     }
                     return .{ .presentation = base, .value = if (target.len == 0) null else target };

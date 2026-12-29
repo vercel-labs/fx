@@ -59,6 +59,7 @@ const testing_event = @import("../shared/testing_event.zig");
 const testing_threads = @import("../shared/testing_threads.zig");
 const activity_status = @import("../output/activity_status.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const shared_theme = @import("../shared/theme.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const ascii_case = @import("../shared/ascii_case.zig");
@@ -4229,10 +4230,10 @@ pub fn Runtime(comptime App: type) type {
             const held_suffix = formatHeldPeerSuffix(instanceDeferredHeldPeerCount(app, app.agent_on_screen), &held_buf);
             if (openAgentCount(app) <= 1 and !hasActiveMonitors(app)) {
                 if (instancePeerMuted(app, app.agent_on_screen)) {
-                    return std.mem.print(&app.instances.label_buf, "muted{s}", .{held_suffix}) catch "";
+                    return fmt_rt.bufPrint(&app.instances.label_buf, "muted{s}", .{held_suffix}) catch "";
                 }
                 if (held_suffix.len > held_prefix.len) {
-                    return std.mem.print(&app.instances.label_buf, "{s}", .{held_suffix[held_prefix.len..]}) catch "";
+                    return fmt_rt.bufPrint(&app.instances.label_buf, "{s}", .{held_suffix[held_prefix.len..]}) catch "";
                 }
                 return "";
             }
@@ -4246,7 +4247,7 @@ pub fn Runtime(comptime App: type) type {
         fn formatHeldPeerSuffix(count: usize, buf: *[40]u8) []const u8 {
             if (count == 0) return "";
             if (count == 1) return " · 1 held peer message";
-            return std.mem.print(buf, " · {d} held peer messages", .{count}) catch "";
+            return fmt_rt.bufPrint(buf, " · {d} held peer messages", .{count}) catch "";
         }
 
         fn instanceDeferredHeldPeerCount(app: *App, child: ?*ChildAgent) usize {
@@ -4262,7 +4263,7 @@ pub fn Runtime(comptime App: type) type {
             if (app.agent_on_screen) |child| if (child.agent.role == .subagent) return child.footerLabel();
             const total = openInstanceCount(app);
             const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
-            if (total <= 1) return if (suffix.len == 0) "main" else (std.mem.print(buf, "main{s}", .{suffix}) catch "main");
+            if (total <= 1) return if (suffix.len == 0) "main" else (fmt_rt.bufPrint(buf, "main{s}", .{suffix}) catch "main");
             const position = instanceNumber(app, app.agent_on_screen) orelse 1;
             return std.mem.print(buf, "fx {d}/{d}{s}", .{ position, total, suffix }) catch "fx";
         }

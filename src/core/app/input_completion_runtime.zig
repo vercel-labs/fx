@@ -1388,7 +1388,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
             if (comptime @hasField(App, "child_agents")) {
                 app_agents_runtime.Runtime(App).mentionRows(app, agent, &picker.agent_rows) catch |err| {
-                    debug_trace.logf("input", "agent rows unavailable err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "agent rows unavailable err={t}", .{err});
                     picker.agent_rows.clearRetainingCapacity();
                 };
             } else {
@@ -1402,7 +1402,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             const viewer_host = app_intercom_runtime.Runtime(App).currentHost(app);
             const viewer_mode = viewerPermissionMode(app, agent);
             const workspace_root: []const u8 = if (comptime @hasField(App, "workspace_root")) app.workspace_root else "";
-            for (app_intercom_runtime.Runtime(App).cachedPeers(app)) |peer| {
+            const dup_ordinals = [_][]const u8{ "#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8", "#9" };
+            const all_peers = app_intercom_runtime.Runtime(App).cachedPeers(app);
+            for (all_peers, 0..) |peer, peer_idx| {
                 if (viewer_id) |own| if (std.mem.eql(u8, own, peer.id)) continue;
                 if (viewer_host.len > 0 and !std.mem.eql(u8, viewer_host, peer.host)) continue;
                 const mention = if (peer.mention_token.len > 0) peer.mention_token else peer.handle;
@@ -1411,13 +1413,27 @@ pub fn CompletionRuntime(comptime App: type) type {
                 const folder_base = std.Io.Dir.path.basename(peer.folder);
                 const folder_label = if (same_folder) "" else if (folder_base.len > 0) folder_base else peer.folder;
                 const state_label = if (std.mem.eql(u8, peer.state_label, "idle")) "" else peer.state_label;
-                const using_title = intercom.isUsableTitle(peer.title) and !std.mem.eql(u8, mention, peer.handle);
-                const title = if (using_title) "" else peer.title;
-                const handle = if (using_title) peer.handle else "";
+                var same_name_total: usize = 0;
+                var same_name_before: usize = 0;
+                for (all_peers, 0..) |other, other_idx| {
+                    if (viewer_id) |own| if (std.mem.eql(u8, own, other.id)) continue;
+                    if (viewer_host.len > 0 and !std.mem.eql(u8, viewer_host, other.host)) continue;
+                    const other_mention = if (other.mention_token.len > 0) other.mention_token else other.handle;
+                    if (!intercom.titlesMatchNormalized(mention, other_mention)) continue;
+                    const other_same = workspace_root.len > 0 and std.mem.eql(u8, other.folder, workspace_root);
+                    const other_base = std.Io.Dir.path.basename(other.folder);
+                    const other_folder = if (other_same) "" else if (other_base.len > 0) other_base else other.folder;
+                    if (!std.mem.eql(u8, folder_label, other_folder)) continue;
+                    same_name_total += 1;
+                    if (other_idx < peer_idx) same_name_before += 1;
+                }
+                const title = if (same_name_total > 1)
+                    (if (same_name_before < dup_ordinals.len) dup_ordinals[same_name_before] else "#+")
+                else
+                    "";
                 picker.agent_rows.append(app.alloc, .{
                     .id = peer.id,
                     .mention = mention,
-                    .handle = handle,
                     .kind = .peer,
                     .folder = folder_label,
                     .same_folder = same_folder,
@@ -1426,7 +1442,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     .title = title,
                     .activity_ms = peer.activity_ms,
                 }) catch |err| {
-                    debug_trace.logf("input", "peer rows truncated err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "peer rows truncated err={t}", .{err});
                     break;
                 };
             }
@@ -1531,7 +1547,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                             .id = row.id,
                             .label = row.mention,
                         }) catch |err| blk: {
-                            debug_trace.logf("input", "peer mention bind failed err={s}", .{@errorName(err)});
+                            debug_trace.logf("input", "peer mention bind failed err={t}", .{err});
                             break :blk false;
                         };
                         if (!bound) debug_trace.logf("input", "peer mention stayed plain reason=cap_or_invalid", .{});
@@ -4280,7 +4296,7 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
     mention_test_wake_event = .unset;
     loop_wake.arm(onMentionTestWake);
     rt.reconcileFilePicker(&app, &app.main_agent);
-    try app.input_runtime.edit_state.insertSlice(alloc, "ro");
+    try app.input_runtime.edit_state.insertSlice(alloc, "e");
     rt.reconcileFilePicker(&app, &app.main_agent);
     try std.testing.expectEqual(@as(usize, 1), app.intercom.peer_scan_started_count);
     try std.testing.expect(testing_event.setInTime(&mention_test_wake_event));
@@ -4289,8 +4305,9 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
 
     const footer = rt.mentionFooterRows(&app, &app.main_agent);
     try std.testing.expectEqual(@as(usize, 2), footer.agentCount());
-    // Same-folder peer `sess-example-1` (`round-yak.22f7`) ranks above other-folder peer.
-    try std.testing.expectEqualStrings("round-yak.22f7", footer.agents_before[0].mention);
+    // Untitled peers use their folder basename (`repo` / `other`); same-folder ranks first.
+    try std.testing.expectEqualStrings("repo", footer.agents_before[0].mention);
+    try std.testing.expectEqualStrings("", footer.agents_before[0].title);
     try std.testing.expect(footer.agents_before[0].full_access_mismatch);
     try std.testing.expect(!footer.agents_before[1].full_access_mismatch);
     // Viewer in full access suppresses mismatch badge.
@@ -4298,7 +4315,7 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
     try std.testing.expect(!rt.mentionFooterRows(&app, &app.main_agent).agents_before[0].full_access_mismatch);
     app.main_agent.permission_mode = .ask;
 
-    // Tab completes highlighted peer row as plain `@handle.<id4> ` (needs_quotes == false).
+    // Tab completes highlighted peer row as plain `@repo ` (needs_quotes == false).
     const encoded = try file_picker_path.encode(alloc, "round-yak.22f7", .{});
     defer alloc.free(encoded);
     try std.testing.expectEqualStrings("@round-yak.22f7", encoded);
@@ -4307,19 +4324,19 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
     try std.testing.expect("round-yak.22f7".len <= agent_mentions.max_name_bytes);
 
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, try rt.autocompleteFilePickerSelection(&app, &app.main_agent, 4096));
-    try std.testing.expectEqualStrings("hi @round-yak.22f7 ", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(agent_mentions.readsIn(app.input_runtime.edit_state.input.items, 3, "round-yak.22f7"));
+    try std.testing.expectEqualStrings("hi @repo ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(agent_mentions.readsIn(app.input_runtime.edit_state.input.items, 3, "repo"));
     // Tab pick binds immutable Contact.id (`sess-example-1`), not plain text.
     const tab_bound = app.input_runtime.entities.peerMentionsSlice();
     try std.testing.expectEqual(@as(usize, 1), tab_bound.len);
     try std.testing.expectEqual(agent_mentions.Relation.peer, tab_bound[0].relation);
     try std.testing.expectEqual(@as(usize, 3), tab_bound[0].start);
-    try std.testing.expectEqual("@round-yak.22f7".len, tab_bound[0].len);
+    try std.testing.expectEqual("@repo".len, tab_bound[0].len);
     try std.testing.expectEqualStrings("sess-example-1", tab_bound[0].id);
-    try std.testing.expectEqualStrings("round-yak.22f7", tab_bound[0].label);
+    try std.testing.expectEqualStrings("repo", tab_bound[0].label);
 
-    // Replacing text (or plain typed/pasted `@handle`) clears prior binding and never auto-binds.
-    try app.input_runtime.textReplacementState().replace(alloc, "hi @round-yak.22f7");
+    // Replacing text (or plain typed/pasted `@repo`) clears prior binding and never auto-binds.
+    try app.input_runtime.textReplacementState().replace(alloc, "hi @repo");
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.peerMentionsSlice().len);
     try std.testing.expectEqual(
         edit_contract.InsertResult.inserted,

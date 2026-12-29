@@ -33,7 +33,9 @@ const approval_prompt = @import("../permissions/approval_prompt.zig");
 const submission_state = @import("../session/submission_state.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const close_latch = @import("../shared/close_latch.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -77,7 +79,7 @@ const PeerSnapshot = struct {
     entries: []const PeerEntry = &.{},
 
     fn deinit(self: *PeerSnapshot) void {
-        self.arena.deinit();
+        mem_utils.deinit_arena_ref(&self.arena);
         self.* = undefined;
     }
 };
@@ -131,13 +133,13 @@ const PeerScanJob = struct {
             .host = host,
             .prune_stale = false,
         }) catch |err| {
-            debug_trace.logf("intercom", "event=peer_scan_failed gen={d} err={s}", .{ self.generation, @errorName(err) });
+            debug_trace.logf("intercom", "event=peer_scan_failed gen={d} err={t}", .{ self.generation, err });
             return;
         };
         defer scanned.deinit();
         if (self.cancel.load(.acquire) or isCloseLatched()) return;
         self.snapshot = buildPeerSnapshot(self.alloc, scanned.found, self_id) catch |err| {
-            debug_trace.logf("intercom", "event=peer_scan_copy_failed gen={d} err={s}", .{ self.generation, @errorName(err) });
+            debug_trace.logf("intercom", "event=peer_scan_copy_failed gen={d} err={t}", .{ self.generation, err });
             return;
         };
     }
@@ -944,7 +946,7 @@ pub fn Runtime(comptime App: type) type {
                             .doorbell = doorbell_path,
                             .blocked = blocked,
                         }) catch |err| {
-                            debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ chat.id, @errorName(err) });
+                            debug_trace.logf("intercom", "event=offer_failed session={s} err={t}", .{ chat.id, err });
                             if (isCloseLatched()) {
                                 if (detachOfferAndResetSlot(state, io, app.alloc, slot)) |detached| {
                                     var offer = detached;
@@ -1115,7 +1117,7 @@ pub fn Runtime(comptime App: type) type {
                 if (enabled) {
                     if (state.dirs) |dirs| {
                         scan_dir_opt = dirs.scope.openDir(io, ".", .{ .iterate = true }) catch |err| blk: {
-                            debug_trace.logf("intercom", "event=mention_probe_open_failed err={s}", .{@errorName(err)});
+                            debug_trace.logf("intercom", "event=mention_probe_open_failed err={t}", .{err});
                             break :blk null;
                         };
                     }
@@ -1136,7 +1138,7 @@ pub fn Runtime(comptime App: type) type {
                 .host = host,
                 .prune_stale = false,
             }) catch |err| {
-                debug_trace.logf("intercom", "event=mention_probe_scan_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("intercom", "event=mention_probe_scan_failed err={t}", .{err});
                 return 0;
             };
             defer scanned.deinit();
@@ -1203,20 +1205,20 @@ pub fn Runtime(comptime App: type) type {
             };
             const scope_dup = dirs.scope.openDir(io, ".", .{ .iterate = true }) catch |err| {
                 state.peer_scan_pending = false;
-                debug_trace.logf("intercom", "event=peer_scan_open_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("intercom", "event=peer_scan_open_failed err={t}", .{err});
                 return;
             };
             const job = PeerScanJob.create(app.alloc, scope_dup, host, state.pendingSelfId(), state.peer_scan_generation) catch |err| {
                 scope_dup.close(io);
                 state.peer_scan_pending = false;
-                debug_trace.logf("intercom", "event=peer_scan_alloc_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("intercom", "event=peer_scan_alloc_failed err={t}", .{err});
                 return;
             };
             job.future = io.concurrent(PeerScanJob.run, .{job}) catch |err| {
                 job.scope_dir.close(io);
                 state.peer_scan_pending = false;
                 job.destroy();
-                debug_trace.logf("intercom", "event=peer_scan_spawn_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("intercom", "event=peer_scan_spawn_failed err={t}", .{err});
                 return;
             };
             state.peer_scan_job = job;
@@ -1495,7 +1497,7 @@ pub fn Runtime(comptime App: type) type {
                             acked = true;
                             debug_trace.logf("intercom", "event=delivered_acked session={s} ack={s}", .{ chat_id, @tagName(ack_res) });
                         } else |err| {
-                            debug_trace.logf("intercom", "event=ack_failed session={s} err={s}", .{ chat_id, @errorName(err) });
+                            debug_trace.logf("intercom", "event=ack_failed session={s} err={t}", .{ chat_id, err });
                         }
                     }
                 }
@@ -1581,7 +1583,7 @@ pub fn Runtime(comptime App: type) type {
                             .reason = reason.label(),
                             .at_ms = now,
                         }) catch |err| {
-                            debug_trace.logf("intercom", "event=reject_ack_failed session={s} reason={s} err={s}", .{ chat_id, reason.label(), @errorName(err) });
+                            debug_trace.logf("intercom", "event=reject_ack_failed session={s} reason={s} err={t}", .{ chat_id, reason.label(), err });
                             continue;
                         };
                         acked[i] = true;
@@ -1827,7 +1829,7 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 };
                 var arena = std.heap.ArenaAllocator.init(app.alloc);
-                defer arena.deinit();
+                defer mem_utils.deinit_arena_ref(&arena);
                 const msg = switch (drain.readMessage(arena.allocator(), io, &presented.item.entry)) {
                     .read_error => {
                         const st = drain.new_dir.statFile(io, presented.item.entry.name(), .{ .follow_symlinks = false }) catch |err| {
@@ -1909,7 +1911,7 @@ pub fn Runtime(comptime App: type) type {
                 .reason = "denied",
                 .at_ms = now,
             }) catch |err| {
-                debug_trace.logf("intercom", "event=deny_ack_failed session={s} err={s}", .{ id, @errorName(err) });
+                debug_trace.logf("intercom", "event=deny_ack_failed session={s} err={t}", .{ id, err });
                 _ = holds.pushFront(presented.item);
                 slot.drain_retry_needed = true;
                 return;
@@ -1968,7 +1970,7 @@ pub fn Runtime(comptime App: type) type {
                 .tone = .cancelled,
                 .body = body,
             }, true) catch |err| {
-                debug_trace.logf("intercom", "event=denied_notice_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("intercom", "event=denied_notice_failed err={t}", .{err});
             };
         }
 
@@ -2101,7 +2103,7 @@ pub fn Runtime(comptime App: type) type {
             var drain = intercom.DrainSession.open(io, scope_dir, chat.id) orelse return;
             defer drain.close(io);
             var arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer arena.deinit();
+            defer mem_utils.deinit_arena_ref(&arena);
             var host_buf: [intercom.max_host_bytes]u8 = undefined;
             const host = state.copyHost(io, &host_buf);
 
@@ -2166,7 +2168,7 @@ pub fn Runtime(comptime App: type) type {
                 const from_label = formatPeerLabel(msg.from_id, item.senderTitle(), item.is_cli, &from_buf);
                 const to_label = formatPeerLabel(chat.id, chat.title, false, &to_buf);
                 var label_buf: [max_peer_label_bytes * 2 + 24]u8 = undefined;
-                const label = std.mem.print(&label_buf, "peer_message {s} -> {s}", .{ from_label, to_label }) catch "peer_message";
+                const label = fmt_rt.bufPrint(&label_buf, "peer_message {s} -> {s}", .{ from_label, to_label }) catch "peer_message";
                 const preview_end = text_utils.utf8BackwardBoundary(msg.body, @min(msg.body.len, max_preview_bytes));
                 const allow_session = !item.is_cli and
                     !std.mem.eql(u8, msg.from_id, "cli") and
@@ -2510,7 +2512,7 @@ pub fn Runtime(comptime App: type) type {
             state.doorbell_attempted = true;
             const scope_path = resolveScopePath(app.alloc, state, scope_dir);
             state.doorbell = intercom.Doorbell.bind(io, scope_dir, scope_path, io_mod.getenv("TMPDIR")) catch |err| {
-                debug_trace.logf("intercom", "event=doorbell_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("intercom", "event=doorbell_failed err={t}", .{err});
                 return;
             };
         }
@@ -2596,7 +2598,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             var arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer arena.deinit();
+            defer mem_utils.deinit_arena_ref(&arena);
             var host_buf: [intercom.max_host_bytes]u8 = undefined;
             const host = state.copyHost(io, &host_buf);
 
@@ -2645,7 +2647,7 @@ pub fn Runtime(comptime App: type) type {
                             .status = .delivered,
                             .at_ms = now,
                         }) catch |err| {
-                            debug_trace.logf("intercom", "event=dedup_ack_failed session={s} err={s}", .{ chat.id, @errorName(err) });
+                            debug_trace.logf("intercom", "event=dedup_ack_failed session={s} err={t}", .{ chat.id, err });
                             slot.drain_retry_needed = true;
                             non_inflight_remaining = true;
                             continue;
@@ -2891,13 +2893,12 @@ pub fn Runtime(comptime App: type) type {
             }
 
             const is_cli = msg.source == .cli or std.mem.eql(u8, msg.from_id, "cli");
-            var from_name_buf: [intercom.max_handle_bytes]u8 = undefined;
             const from_name = if (is_cli)
                 "cli"
             else if (intercom.isUsableTitle(sender_title))
                 sender_title
             else
-                intercom.formatHandle(msg.from_id, false, &from_name_buf) orelse msg.from_id;
+                "Untitled session";
             const framed = agent_frame.peerMessage(a, .{
                 .name = from_name,
                 .peer_id = msg.from_id,
@@ -2949,7 +2950,7 @@ pub fn Runtime(comptime App: type) type {
                     inflight.recomputeRetryNeeded();
                 }
                 state.guard_mutex.unlock(io);
-                debug_trace.logf("intercom", "event=post_failed session={s} err={s}", .{ chat_id, @errorName(err) });
+                debug_trace.logf("intercom", "event=post_failed session={s} err={t}", .{ chat_id, err });
                 slot.drain_retry_needed = true;
                 return .deferred_stop;
             };
@@ -3153,7 +3154,7 @@ fn peerStateLabel(entry: intercom.Contact) []const u8 {
 
 fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact, self_id: ?[]const u8) Allocator.Error!PeerSnapshot {
     var snap: PeerSnapshot = .{ .arena = .init(alloc) };
-    errdefer snap.arena.deinit();
+    errdefer mem_utils.deinit_arena_ref(&snap.arena);
     const arena = snap.arena.allocator();
     if (found.len == 0) return snap;
     var list: std.ArrayList(PeerEntry) = .empty;
@@ -3172,11 +3173,14 @@ fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact, self_id:
             }
         }
         const formatted = intercom.formatHandle(entry.id, collides, &handle_buf) orelse continue;
-        const mention = if (intercom.isUsableTitle(entry.title)) blk: {
-            const candidate = agent_mentions.formatMentionToken(entry.title, &tok_buf) orelse break :blk formatted;
-            if (intercom.titlesMatchNormalized(candidate, entry.title)) break :blk candidate;
-            break :blk formatted;
-        } else formatted;
+        const folder_base = std.Io.Dir.path.basename(entry.folder);
+        const raw_mention = if (intercom.isUsableTitle(entry.title))
+            agent_mentions.formatMentionToken(entry.title, &tok_buf)
+        else
+            null;
+        const mention = raw_mention orelse
+            (if (folder_base.len > 0) agent_mentions.formatMentionToken(folder_base, &tok_buf) else null) orelse
+            "\"Untitled session\"";
         // check_alloc_literals: all duplicated slices live in `snap.arena`, freed on `errdefer` or `PeerSnapshot.deinit`.
         list.appendAssumeCapacity(.{
             .id = try arena.dupe(u8, entry.id),
@@ -3269,11 +3273,11 @@ fn formatPeerLabel(from_id: []const u8, title: []const u8, is_cli: bool, buf: *[
         var excerpt_buf: [32]u8 = undefined;
         if (intercom.formatTitleExcerpt(title, excerpt_buf.len, &excerpt_buf)) |excerpt| {
             if (!std.ascii.eqlIgnoreCase(excerpt, handle)) {
-                return std.mem.print(buf, "@{s} ({s})", .{ handle, excerpt }) catch "peer";
+                return fmt_rt.bufPrint(buf, "@{s} ({s})", .{ handle, excerpt }) catch "peer";
             }
         }
     }
-    return std.mem.print(buf, "@{s}", .{handle}) catch "peer";
+    return fmt_rt.bufPrint(buf, "@{s}", .{handle}) catch "peer";
 }
 
 fn holdReasonToPrompt(reason: intercom.HoldReason) approval_prompt.PeerMessageReason {
@@ -3504,7 +3508,7 @@ fn flushPendingInFlight(
                 .status = .delivered,
                 .at_ms = now,
             }) catch |err| {
-                debug_trace.logf("intercom", "event=ack_failed session={s} err={s}", .{ session_id, @errorName(err) });
+                debug_trace.logf("intercom", "event=ack_failed session={s} err={t}", .{ session_id, err });
                 any_failed = true;
                 continue;
             };
@@ -3521,7 +3525,7 @@ fn flushPendingInFlight(
                 .reason = reason.label(),
                 .at_ms = now,
             }) catch |err| {
-                debug_trace.logf("intercom", "event=reject_ack_failed session={s} reason={s} err={s}", .{ session_id, reason.label(), @errorName(err) });
+                debug_trace.logf("intercom", "event=reject_ack_failed session={s} reason={s} err={t}", .{ session_id, reason.label(), err });
                 any_failed = true;
                 continue;
             };
@@ -3718,7 +3722,7 @@ fn loadWatchesIfNeeded(
 
 fn persistWatches(watches: []const intercom.IdleWatch, io: std.Io, scope_dir: std.Io.Dir, session_id: []const u8) void {
     intercom.saveWatches(io, scope_dir, session_id, watches) catch |err| {
-        debug_trace.logf("intercom", "event=watch_save_failed session={s} err={s}", .{ session_id, @errorName(err) });
+        debug_trace.logf("intercom", "event=watch_save_failed session={s} err={t}", .{ session_id, err });
     };
 }
 
@@ -3831,7 +3835,7 @@ fn fireWatches(
             .body = watchStateBody(event.state),
             .notify_when_idle = false,
         }, sent_ms) catch |err| {
-            debug_trace.logf("intercom", "event=watch_failed session={s} state={s} err={s}", .{ session_id, @tagName(event.state), @errorName(err) });
+            debug_trace.logf("intercom", "event=watch_failed session={s} state={s} err={t}", .{ session_id, @tagName(event.state), err });
             continue;
         };
         if (enq == .queued) {
@@ -3920,13 +3924,15 @@ fn resolveSenderTrust(
             .cross_folder = !std.mem.eql(u8, entry.folder, workspace_root),
             .mode_is_auto = std.mem.eql(u8, entry.mode, "auto"),
         };
-        if (intercom.isUsableTitle(entry.title)) {
-            var title_tmp: [64]u8 = undefined;
-            if (intercom.formatTitleExcerpt(entry.title, out.title_buf.len, &title_tmp)) |excerpt| {
-                const title_len = @min(excerpt.len, out.title_buf.len);
-                @memcpy(out.title_buf[0..title_len], excerpt[0..title_len]);
-                out.title_len = @intCast(title_len);
-            }
+        var title_tmp: [64]u8 = undefined;
+        const sender_label = if (intercom.formatTitleExcerpt(entry.title, out.title_buf.len, &title_tmp)) |excerpt|
+            excerpt
+        else
+            std.Io.Dir.path.basename(entry.folder);
+        if (intercom.isUsableTitle(sender_label)) {
+            const title_len = @min(sender_label.len, out.title_buf.len);
+            @memcpy(out.title_buf[0..title_len], sender_label[0..title_len]);
+            out.title_len = @intCast(title_len);
         }
         return out;
     }
@@ -3956,7 +3962,7 @@ fn rejectEntry(
         .reason = reason.label(),
         .at_ms = now,
     }) catch |err| {
-        debug_trace.logf("intercom", "event=reject_ack_failed session={s} reason={s} err={s}", .{ session_id, reason.label(), @errorName(err) });
+        debug_trace.logf("intercom", "event=reject_ack_failed session={s} reason={s} err={t}", .{ session_id, reason.label(), err });
         return false;
     };
     guardsDedupInsert(state, io, guards, id16);
@@ -4013,7 +4019,7 @@ fn drainMutedSlot(
                     .status = .delivered,
                     .at_ms = now,
                 }) catch |err| {
-                    debug_trace.logf("intercom", "event=dedup_ack_failed session={s} err={s}", .{ session_id, @errorName(err) });
+                    debug_trace.logf("intercom", "event=dedup_ack_failed session={s} err={t}", .{ session_id, err });
                     slot.drain_retry_needed = true;
                     failed = true;
                     continue;
@@ -4136,7 +4142,7 @@ fn slotForGuarded(guard_mutex: ?*std.Io.Mutex, alloc: Allocator, slots: *[max_ch
         if (evicted_id_len > 0 and !isCloseLatched()) {
             persistWatches(&.{}, io, dir, evicted_id_buf[0..evicted_id_len]);
         }
-        debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("intercom", "event=offer_failed session={s} err={t}", .{ id, err });
         return null;
     };
     var evicted_id_buf: [intercom.max_id_bytes]u8 = undefined;

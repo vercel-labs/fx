@@ -124,10 +124,10 @@ pub fn formatHandle(session_id: []const u8, disambiguate: bool, buf: []u8) ?[]co
     const a = wordAt(adjectives_raw, d[0]);
     const n = wordAt(nouns_raw, d[1]);
     if (!disambiguate) {
-        return std.mem.print(buf, "{s}-{s}", .{ a, n }) catch null;
+        return sys.concatBuf(buf, &.{ a, "-", n }) catch null;
     }
     const suffix = std.fmt.bytesToHex(d[2..4].*, .lower);
-    return std.mem.print(buf, "{s}-{s}.{s}", .{ a, n, suffix }) catch null;
+    return sys.concatBuf(buf, &.{ a, "-", n, ".", &suffix }) catch null;
 }
 
 const TargetQuery = union(enum) {
