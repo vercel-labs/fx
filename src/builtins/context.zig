@@ -6,6 +6,7 @@ const host = @import("../core/hosts/host.zig");
 const io_mod = @import("../core/shared/io.zig");
 const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
+const name_fold = @import("../core/shared/name_fold.zig");
 const scoped_rules_tag = model_context_encoding.scoped_rules_tag;
 const pathing = @import("../core/workspace/pathing.zig");
 const rule_updates = @import("../core/rule_updates/rule_updates.zig");
@@ -257,6 +258,7 @@ const RuleLoad = union(enum) {
     missing,
     blank,
     denied,
+    skipped: ScopeSkipReason,
     body: RuleBody,
     omitted: context_contract.OmissionReason,
 };
@@ -303,6 +305,7 @@ const StampedBody = struct {
 const SelectionScratch = struct {
     arena: Allocator,
     remind_sources: []const []const u8 = &.{},
+    skip_policy: ?RuleSkipPolicy = null,
     reminded_sources: std.ArrayList([]const u8) = .empty,
     candidates: std.ArrayList(RuleCandidate) = .empty,
     ranking_endpoints: std.ArrayList([]const u8) = .empty,
@@ -488,13 +491,15 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
     var usable: std.ArrayList(*RuleCandidate) = .empty;
     if (rule_files) |files| {
         const home = try canonicalHome(arena, &scratch, options, files);
+        const policy = try RuleSkipPolicy.init(arena, files, options.workspace_root, home);
+        scratch.skip_policy = policy;
         if (options.initial) {
             if (home) |home_root| {
                 global_source_path = try profile_paths.rootPath(arena, home_root, &.{"AGENTS.md"});
                 // The profile rule may link to instructions shared elsewhere in home.
                 global_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, global_source_path.?, options.context_limits.project_instruction_file_bytes, home_root);
                 if (pathing.pathInside(home_root, options.workspace_root)) {
-                    try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources);
+                    try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources, policy);
                 } else {
                     // Workspace, global, and nested AGENTS.md files still load; only
                     // the launch-ancestor walk stops at HOME. Reporting `from="."`
@@ -509,7 +514,8 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
                 if (global_source_path == null or
                     !std.mem.eql(u8, global_source_path.?, project_source))
                 {
-                    project_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, project_source, options.context_limits.project_instruction_file_bytes, null);
+                    if (!policy.check(.project_root, policy.ws, options.workspace_root, false, null))
+                        project_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, project_source, options.context_limits.project_instruction_file_bytes, null);
                 }
             } else {
                 try scratch.addOmission(options.workspace_root, .unsafe_target);
@@ -517,19 +523,22 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         }
 
         for (options.targets) |target| {
-            try collectTargetCandidates(arena, &scratch, options, files, home, target);
+            try collectTargetCandidates(arena, &scratch, options, home, policy, target);
         }
 
         for (scratch.candidates.items) |*candidate| {
-            const outside = candidate.class == .target and !pathing.pathInside(options.workspace_root, candidate.source);
+            const outside = candidate.class == .target and
+                !pathing.pathInside(options.workspace_root, candidate.source) and
+                !pathing.pathInside(policy.ws, candidate.source);
             if (!rulePathAllowed(options.outside_read_policy, files, outside, candidate.source)) {
                 debug_trace.logf("context", "rule load skipped: read policy refuses path={s}", .{candidate.source});
                 continue;
             }
+            const phase: SkipPhase = if (candidate.class == .ancestor) .launch_ancestor else .target_walk;
             // Launch ancestors are found only at the initial gather, so they load at session start.
             const load_reason: context_contract.InstructionLoadReason = if (candidate.class == .ancestor) .session_start else .nested_traversal;
             try scratch.stampBeforeRead(options, candidate.source);
-            switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null, options.outside_read_policy)) {
+            switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null, options.outside_read_policy, policy)) {
                 .body => |body| {
                     if (!try mayLoadInstruction(arena, &scratch, options, candidate.source, load_reason)) continue;
                     try scratch.keepHostBody(options, candidate.source, body.text);
@@ -544,6 +553,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
                     scratch.dropLastStamp(candidate.source);
                     debug_trace.logf("context", "rule load skipped: read policy refuses path={s}", .{candidate.source});
                 },
+                .skipped => |reason| _ = dropSkip(&scratch, phase, reason, candidate.source),
                 .omitted => |reason| try scratch.addOmission(candidate.source, reason),
             }
         }
@@ -963,6 +973,7 @@ fn selectRuleUpdatesWithHome(
         .context_limits = input.context_limits,
     };
     const home_root = try canonicalHome(arena, &scratch, options, files);
+    const policy = try RuleSkipPolicy.init(arena, files, input.workspace_root, home_root);
     const profile_path: ?[]const u8 = if (home_root) |root| try profile_paths.rootPath(arena, root, &.{"AGENTS.md"}) else null;
     const limit = input.context_limits.project_instruction_file_bytes;
 
@@ -978,6 +989,9 @@ fn selectRuleUpdatesWithHome(
             const is_reused = held.root_ref != .none;
             if (is_reused != reused_pass) continue;
             const kind = classifyRule(held.path, input.workspace_root, profile_path, home_root);
+            const held_dir = std.Io.Dir.path.dirname(held.path) orelse held.path;
+            if (kind != .profile and
+                policy.check(.rule_update, try policy.resolve(arena, held_dir), held.path, false, null)) continue;
             const shown = pathing.workspaceRelative(input.workspace_root, held.path);
             // Each check comes before fx touches the file, so nothing about a
             // file it may not read, not even that it is gone, reaches the model.
@@ -1027,7 +1041,7 @@ fn selectRuleUpdatesWithHome(
                     }
                 },
             }
-            const body = switch (try loadRuleFrom(arena, files, held.path, limit, if (kind == .profile) home_root else null, input.outside_read_policy)) {
+            const body = switch (try loadRuleFrom(arena, files, held.path, limit, if (kind == .profile) home_root else null, input.outside_read_policy, policy)) {
                 .body => |body| body,
                 .missing, .blank => {
                     if (held.text != null or held.stamp != 0 or held.root_ref != .none) {
@@ -1039,6 +1053,10 @@ fn selectRuleUpdatesWithHome(
                 },
                 .denied => {
                     debug_trace.logf("context", "rule update skipped: read policy refuses path={s}", .{held.path});
+                    continue;
+                },
+                .skipped => |reason| {
+                    emitScoped(true, held.path, SkipPhase.rule_update, reason);
                     continue;
                 },
                 .omitted => |reason| {
@@ -1309,7 +1327,7 @@ fn loadRuleForSelection(
         return null;
     }
     try scratch.stampBeforeRead(options, source);
-    switch (try loadRuleFrom(arena, files, source, limit, link_authority, options.outside_read_policy)) {
+    switch (try loadRuleFrom(arena, files, source, limit, link_authority, options.outside_read_policy, scratch.skip_policy)) {
         .body => |body| {
             if (filter_reason) |reason| {
                 if (!try mayLoadInstruction(arena, scratch, options, source, reason)) return null;
@@ -1329,6 +1347,7 @@ fn loadRuleForSelection(
             debug_trace.logf("context", "rule load skipped: read policy refuses path={s}", .{source});
             return null;
         },
+        .skipped => |reason| return dropSkip(scratch, .project_root, reason, source),
         .omitted => |reason| {
             try scratch.addOmission(source, reason);
             return null;
@@ -1342,11 +1361,12 @@ fn collectLaunchAncestorCandidates(
     home: []const u8,
     workspace_root: []const u8,
     prior_delivered: []const []const u8,
+    policy: RuleSkipPolicy,
 ) !void {
     var current = std.Io.Dir.path.dirname(workspace_root);
     while (current) |scope| : (current = std.Io.Dir.path.dirname(scope)) {
-        if (std.mem.eql(u8, scope, home)) break;
-        if (!pathing.pathInside(home, scope)) break;
+        if (!inAnchor(home, scope, workspace_root)) break;
+        if (policy.check(.launch_ancestor, try policy.resolve(arena, scope), scope, false, null)) continue;
         try appendRuleCandidate(arena, scratch, scope, .ancestor, prior_delivered);
     }
 }
@@ -1381,6 +1401,82 @@ const WalkTop = struct {
     loads_own_rules: bool,
 };
 
+const ScopeSkipReason = enum { node_modules, temp_root };
+const SkipPhase = enum { project_root, launch_ancestor, target_walk, rule_update };
+const static_temp_roots = [_][]const u8{
+    "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders", "/dev/shm",
+};
+fn inAnchor(root: []const u8, anchor: []const u8, dir: []const u8) bool {
+    return !std.mem.eql(u8, root, anchor) and pathing.pathInside(root, anchor) and pathing.pathInside(anchor, dir);
+}
+fn hasNodeModules(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, std.Io.Dir.path.sep);
+    while (it.next()) |part| if (name_fold.eql(part, "node_modules")) return true;
+    return false;
+}
+const RuleSkipPolicy = struct {
+    fs: bool,
+    ws: []const u8 = "",
+    home: ?[]const u8 = null,
+    extra: ?[]const u8 = null,
+    fn init(arena: Allocator, files: RuleFiles, ws_raw: []const u8, home_raw: ?[]const u8) Allocator.Error!@This() {
+        const b: @This() = .{ .fs = files == .filesystem };
+        const ws = try b.resolve(arena, ws_raw);
+        const home = if (home_raw) |h| try b.resolve(arena, h) else null;
+        const tmp = if (b.fs) (if (io_mod.getenvAbsolutePath("TMPDIR")) |r| try b.resolve(arena, r) else "") else "";
+        const mac_os_tmp = std.mem.endsWith(u8, tmp, "/T") and
+            (pathing.pathInside("/private/var/folders", tmp) or pathing.pathInside("/var/folders", tmp));
+        const keep = tmp.len > 1 and
+            (mac_os_tmp or (!std.mem.eql(u8, tmp, ws) and (home == null or !std.mem.eql(u8, tmp, home.?))));
+        return .{ .fs = b.fs, .ws = ws, .home = home, .extra = if (keep) tmp else null };
+    }
+    fn resolve(self: @This(), arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        const out = if (self.fs and std.Io.Dir.path.isAbsolute(path)) blk: {
+            const res = pathing.resolveAbsoluteCreateTargetPath(arena, path) catch |e| {
+                // non-OOM: caller rejects unreadable paths
+                break :blk if (e == error.OutOfMemory) return error.OutOfMemory else path;
+            };
+            break :blk try io_mod.onDiskPathAlloc(arena, res);
+        } else path;
+        const t = std.mem.trimEnd(u8, out, "/");
+        return if (t.len == 0 and out.len > 0) "/" else t;
+    }
+    fn skipDir(self: @This(), arena: Allocator, dir: []const u8, check_tmp: bool) Allocator.Error!?ScopeSkipReason {
+        const stored = try self.resolve(arena, dir);
+        if (hasNodeModules(stored)) return .node_modules;
+        return if (check_tmp and self.isTmp(stored)) .temp_root else null;
+    }
+    fn isTmp(self: @This(), dir: []const u8) bool {
+        for (0..static_temp_roots.len + 1) |i| {
+            const root = if (i < static_temp_roots.len) static_temp_roots[i] else self.extra orelse break;
+            if (!pathing.pathInside(root, dir) or inAnchor(root, self.ws, dir)) continue;
+            if (self.home == null or !inAnchor(root, self.home.?, dir)) return true;
+        }
+        return false;
+    }
+    fn check(self: @This(), ph: SkipPhase, dir: []const u8, path: []const u8, tmp_only: bool, seen: ?*u2) bool {
+        const nm = !tmp_only and hasNodeModules(dir);
+        const r: ScopeSkipReason = if (nm) .node_modules else if (self.isTmp(dir)) .temp_root else return false;
+        if (seen) |s| if (s.* & (@as(u2, 1) << @backingInt(r)) != 0) return true;
+        if (seen) |s| s.* |= @as(u2, 1) << @backingInt(r);
+        emitScoped(true, path, ph, r);
+        return true;
+    }
+};
+fn emitScoped(comptime is_skip: bool, path: []const u8, a: anytype, b: anytype) void {
+    if (!debug_trace.isScopeEnabled("context")) return;
+    var buf: [omission_source_prefix_bytes]u8 = undefined;
+    const ev = if (is_skip) "scoped_rules_skip" else "scoped_rules_collect";
+    const fmt = if (is_skip) "v=1 phase={t} reason={t} path={s}" else "v=1 added={d} skipped={d} path={s}";
+    const a_val: if (is_skip) SkipPhase else usize = a;
+    const b_val: if (is_skip) ScopeSkipReason else usize = b;
+    debug_trace.eventf("context", ev, .{}, fmt, .{ a_val, b_val, debug_trace.terminalPreview(&buf, path) });
+}
+fn dropSkip(scratch: *SelectionScratch, phase: SkipPhase, reason: ScopeSkipReason, source: []const u8) ?LoadedRule {
+    scratch.dropLastStamp(source);
+    emitScoped(true, source, phase, reason);
+    return null;
+}
 /// A target inside the workspace walks up to the workspace root. A target
 /// outside it walks up to the root of its own git repository, so work in
 /// another checkout follows that repository's rules. The walk never reaches
@@ -1391,38 +1487,29 @@ const WalkTop = struct {
 fn targetWalkTop(
     arena: Allocator,
     options: SelectionOptions,
-    files: RuleFiles,
     home: ?[]const u8,
+    policy: RuleSkipPolicy,
     endpoint: []const u8,
+    stored: []const u8,
+    seen: *u2,
 ) !?WalkTop {
-    if (pathing.pathInside(options.workspace_root, endpoint)) {
-        return .{ .folder = options.workspace_root, .loads_own_rules = false };
+    for ([_][]const u8{ options.workspace_root, policy.ws }) |root| {
+        if (pathing.pathInside(root, endpoint)) return .{ .folder = root, .loads_own_rules = false };
     }
-    if (files != .filesystem or options.outside_read_policy == null) return null;
+    if (!policy.fs or options.outside_read_policy == null) return null;
+    if (policy.check(.target_walk, stored, endpoint, true, seen)) return null;
     const repository = try pathing.repositoryRoot(arena, endpoint) orelse return null;
-    if (home) |home_root| {
-        const below_home = pathing.pathInside(home_root, repository) and !std.mem.eql(u8, repository, home_root);
-        if (pathing.pathInside(home_root, endpoint) and !below_home) return null;
-    }
+    if (home) |h| if (pathing.pathInside(h, endpoint) and !inAnchor(h, repository, endpoint)) return null;
+    if (policy.check(.target_walk, try policy.resolve(arena, repository), endpoint, true, seen)) return null;
     return .{ .folder = repository, .loads_own_rules = true };
-}
-
-fn emitScopedRulesCollect(added: usize, skipped: usize, path: []const u8) void {
-    if (!debug_trace.isScopeEnabled("context")) return;
-    var buf: [omission_source_prefix_bytes]u8 = undefined;
-    debug_trace.eventf("context", "scoped_rules_collect", .{}, "v=1 added={d} skipped={d} path={s}", .{
-        added,
-        skipped,
-        debug_trace.terminalPreview(&buf, path),
-    });
 }
 
 fn collectTargetCandidates(
     arena: Allocator,
     scratch: *SelectionScratch,
     options: SelectionOptions,
-    files: RuleFiles,
     home: ?[]const u8,
+    policy: RuleSkipPolicy,
     target: context_contract.ApplicableTarget,
 ) !void {
     const raw_endpoint = switch (target.kind) {
@@ -1435,7 +1522,7 @@ fn collectTargetCandidates(
 
     // A folder that is not downloaded gives no rules, and no file tool can read or change anything in it. It is not
     // marked as evaluated, so its rules load once it is there.
-    if (files == .filesystem and std.Io.Dir.path.isAbsolute(logical_endpoint) and
+    if (policy.fs and std.Io.Dir.path.isAbsolute(logical_endpoint) and
         io_mod.dataless_policy.pathIsOnlyInCloud(logical_endpoint)) return;
 
     try scratch.addEvaluated(logical_endpoint);
@@ -1443,23 +1530,28 @@ fn collectTargetCandidates(
         try scratch.addOmission(if (target.path.len > 0) target.path else "(empty target)", .unsafe_target);
         return;
     }
-    const endpoint = if (files == .filesystem)
+    const endpoint = if (policy.fs)
         pathing.resolveAbsoluteCreateTargetPath(arena, logical_endpoint) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return,
         }
     else
         logical_endpoint;
+    const stored = try policy.resolve(arena, endpoint);
+    const ext = hasNodeModules(logical_endpoint) and !hasNodeModules(stored) and !pathing.pathInside(policy.ws, stored);
+    if (ext and hasNodeModules(try std.Io.Dir.path.resolveAlloc(arena, &.{logical_endpoint}))) {
+        emitScoped(true, endpoint, .target_walk, .node_modules);
+        return emitScoped(false, endpoint, 0, 1);
+    }
     if (!std.mem.eql(u8, endpoint, logical_endpoint)) {
         if (containsString(options.evaluated_endpoints, endpoint) or
             containsString(scratch.evaluated_endpoints.items, endpoint)) return;
         try scratch.addEvaluated(endpoint);
     }
-    const before_candidates = scratch.candidates.items.len;
-    const top = try targetWalkTop(arena, options, files, home, endpoint) orelse {
-        emitScopedRulesCollect(0, 0, endpoint);
-        return;
-    };
+    const before = scratch.candidates.items.len;
+    var seen: u2 = 0;
+    const top = try targetWalkTop(arena, options, home, policy, endpoint, stored, &seen) orelse
+        return emitScoped(false, endpoint, 0, @popCount(seen));
 
     try scratch.addRankingEndpoint(endpoint);
     var current: ?[]const u8 = endpoint;
@@ -1467,10 +1559,12 @@ fn collectTargetCandidates(
         const at_top = std.mem.eql(u8, scope, top.folder);
         if (at_top and !top.loads_own_rules) break;
         if (!pathing.pathInside(top.folder, scope)) break;
-        try appendRuleCandidate(arena, scratch, scope, .target, options.delivered_sources);
+        const s = if (std.mem.eql(u8, endpoint, stored)) scope else try policy.resolve(arena, scope);
+        if (!policy.check(.target_walk, s, scope, false, &seen))
+            try appendRuleCandidate(arena, scratch, scope, .target, options.delivered_sources);
         if (at_top) break;
     }
-    emitScopedRulesCollect(scratch.candidates.items.len - before_candidates, 0, endpoint);
+    emitScoped(false, endpoint, scratch.candidates.items.len - before, @popCount(seen));
 }
 
 fn appendRuleCandidate(
@@ -1506,9 +1600,10 @@ fn loadRuleFrom(
     limit: context_limits.Resolved,
     link_authority: ?[]const u8,
     read_policy: ?context_contract.InstructionReadPolicy,
+    policy: ?RuleSkipPolicy,
 ) Allocator.Error!RuleLoad {
     return switch (files) {
-        .filesystem => loadFilesystemRule(arena, path, limit, link_authority, read_policy),
+        .filesystem => loadFilesystemRuleWithPolicy(arena, path, limit, link_authority, read_policy, policy),
         .host => |reader| loadHostRule(arena, reader, path, limit),
     };
 }
@@ -1593,6 +1688,17 @@ fn loadFilesystemRule(
     link_authority: ?[]const u8,
     read_policy: ?context_contract.InstructionReadPolicy,
 ) Allocator.Error!RuleLoad {
+    return loadFilesystemRuleWithPolicy(arena, path, limit, link_authority, read_policy, null);
+}
+
+fn loadFilesystemRuleWithPolicy(
+    arena: Allocator,
+    path: []const u8,
+    limit: context_limits.Resolved,
+    link_authority: ?[]const u8,
+    read_policy: ?context_contract.InstructionReadPolicy,
+    policy: ?RuleSkipPolicy,
+) Allocator.Error!RuleLoad {
     // Callers check `read_policy` against the logical `path` before stamping;
     // this function checks the canonical target whenever `path` or a parent is a symlink.
     const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| {
@@ -1616,29 +1722,35 @@ fn loadFilesystemRule(
         const inside_authority = pathing.pathInside(authority, canonical_target) or
             (if (link_authority) |extra| pathing.pathInside(extra, canonical_target) else false);
         if (!inside_authority) return .{ .omitted = .symlink };
+        if (hasNodeModules(canonical_target)) return .{ .skipped = .node_modules };
+        if (policy) |p| if (link_authority == null) {
+            const dir = std.Io.Dir.path.dirname(canonical_target) orelse canonical_target;
+            if (try p.skipDir(arena, dir, true)) |r| return .{ .skipped = r };
+        };
         if (read_policy != null and !readPolicyAllows(read_policy, canonical_target)) return .denied;
 
         break :blk openCanonicalRegularFile(canonical_target) catch {
             return .{ .omitted = .symlink };
         };
     } else blk: {
-        const opened = if (read_policy != null) parent_blk: {
-            const logical_parent = std.Io.Dir.path.dirname(path) orelse return .{ .omitted = .unreadable };
-            const canonical_parent = io_mod.realpathAlloc(arena, logical_parent) catch |err| {
-                return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.FileNotFound, error.NotDir => .missing,
-                    else => .{ .omitted = .unreadable },
-                };
+        const logical_parent = std.Io.Dir.path.dirname(path) orelse return .{ .omitted = .unreadable };
+        const canonical_parent = io_mod.realpathAlloc(arena, logical_parent) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.FileNotFound, error.NotDir => .missing,
+                else => .{ .omitted = .unreadable },
             };
-            const canonical_target = if (std.mem.eql(u8, canonical_parent, logical_parent))
-                path
-            else
-                try std.Io.Dir.path.join(arena, &.{ canonical_parent, std.Io.Dir.path.basename(path) });
-            if (!std.mem.eql(u8, canonical_target, path) and !readPolicyAllows(read_policy, canonical_target)) return .denied;
-            break :parent_blk openCanonicalRegularFile(canonical_target);
-        } else io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow);
-        break :blk opened catch |err| {
+        };
+        if (policy) |p| {
+            if (try p.skipDir(arena, canonical_parent, link_authority == null)) |r| return .{ .skipped = r };
+        }
+        const canonical_target = if (std.mem.eql(u8, canonical_parent, logical_parent))
+            path
+        else
+            try std.Io.Dir.path.join(arena, &.{ canonical_parent, std.Io.Dir.path.basename(path) });
+        if (read_policy != null and !std.mem.eql(u8, canonical_target, path) and
+            !readPolicyAllows(read_policy, canonical_target)) return .denied;
+        break :blk openCanonicalRegularFile(canonical_target) catch |err| {
             return switch (err) {
                 error.FileNotFound, error.NotDir => .missing,
                 error.DurablePathUnsafe => .{ .omitted = .non_regular },
@@ -7623,4 +7735,316 @@ test "initial gather respects read policy for profile, ancestor, and project sym
     defer allowed_ctx.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, allowed_ctx.modelVisibleBytes(), "ALLOWED_ROOT_TARGET") != null);
     try std.testing.expectEqual(@as(usize, 1), allowed_ctx.delivered_sources.len);
+}
+
+const SkipProbe = struct {
+    const alloc = std.testing.allocator;
+    const Held = context_contract.HeldRule;
+    const Pair = struct { ScopeSkipReason, []const u8 };
+    const Row = struct {
+        ws: []const u8 = "work",
+        home: []const u8 = "home",
+        tmpdir: ?[]const u8 = null,
+        target: []const u8 = "",
+        is_git: bool = false,
+        initial: bool = false,
+        use_pol: bool = true,
+        want: ?[]const u8 = null,
+        forbid: ?[]const u8 = null,
+        reason: ?ScopeSkipReason = null,
+        skip: ?[]const u8 = null,
+    };
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    trace: debug_trace.TestTraceFile,
+    env: std.process.Environ.Map,
+    policy: TestReadPolicy = .{},
+    trace_offset: usize = 0,
+    fn init() !SkipProbe {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(root);
+        const trace = try debug_trace.TestTraceFile.start(alloc, "context.log", "context");
+        return .{ .tmp = tmp, .root = root, .trace = trace, .env = std.process.Environ.Map.init(alloc) };
+    }
+    fn deinit(self: *SkipProbe) void {
+        io_mod.resetEnvironForTest();
+        self.env.deinit();
+        self.trace.deinit(alloc);
+        alloc.free(self.root);
+        self.tmp.cleanup();
+    }
+    fn resolve(self: *const SkipProbe, arena: Allocator, rel: []const u8) ![]const u8 {
+        return if (rel.len > 0 and rel[0] == '/') rel else std.Io.Dir.path.join(arena, &.{ self.root, rel });
+    }
+    fn seedDir(self: *const SkipProbe, arena: Allocator, rel: []const u8, token: []const u8, is_git: bool) !void {
+        const dir = try self.resolve(arena, rel);
+        const rule = try std.Io.Dir.path.join(arena, &.{ dir, "AGENTS.md" });
+        const cwd = std.Io.Dir.cwd();
+        if (cwd.statFile(std.testing.io, rule, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
+        try writeTestFile(cwd, rule, token);
+        try writeTestFile(cwd, try std.Io.Dir.path.join(arena, &.{ dir, "a.txt" }), "x");
+        if (is_git) try writeTestFile(cwd, try std.Io.Dir.path.join(arena, &.{ dir, ".git/HEAD" }), "");
+    }
+    fn readTrace(self: *SkipProbe, arena: Allocator) ![]const u8 {
+        const all = self.trace.read(alloc, 1024 * 1024) catch |err| return if (err == error.FileNotFound) "" else err;
+        defer alloc.free(all);
+        defer self.trace_offset = all.len;
+        return arena.dupe(u8, all[@min(self.trace_offset, all.len)..]);
+    }
+    fn hasLine(arena: Allocator, trace: []const u8, prefix: []const u8, path: []const u8) !bool {
+        const shown = try std.mem.replaceOwned(u8, arena, path, "\xc5\xbf", "\\xc5\\xbf");
+        var lines = std.mem.splitScalar(u8, trace, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, prefix) != null and std.mem.endsWith(u8, line, shown) and
+                std.mem.endsWith(u8, line[0 .. line.len - shown.len], " path=")) return true;
+        }
+        return false;
+    }
+    fn hasSkip(arena: Allocator, trace: []const u8, phase: SkipPhase, reason: ScopeSkipReason, path: []const u8) !bool {
+        if (std.mem.find(u8, trace, "read policy refuses") != null) return false;
+        const prefix = try arena.print("event=scoped_rules_skip v=1 phase={t} reason={t} path=", .{ phase, reason });
+        return hasLine(arena, trace, prefix, path);
+    }
+    fn setEnv(self: *SkipProbe, arena: Allocator, home: []const u8, tmpdir: ?[]const u8) ![]const u8 {
+        const home_abs = try self.resolve(arena, home);
+        _ = self.env.swapRemove("TMPDIR");
+        if (tmpdir) |val| try self.env.put("TMPDIR", try self.resolve(arena, val));
+        try self.env.put("HOME", home_abs);
+        io_mod.setEnvironMap(&self.env);
+        return home_abs;
+    }
+    fn run(self: *SkipProbe, arena: Allocator, row: Row, evaluated: []const []const u8) !ProviderContext {
+        const home_abs = try self.setEnv(arena, row.home, row.tmpdir);
+        self.policy = .{};
+        const is_dir = std.mem.endsWith(u8, row.target, "/");
+        const path = if (row.initial) "" else try self.resolve(arena, std.mem.trimEnd(u8, row.target, "/"));
+        return selectProjectContext(alloc, .{
+            .workspace_root = try self.resolve(arena, row.ws),
+            .home = home_abs,
+            .initial = row.initial,
+            .targets = if (row.initial) &.{} else &.{.{ .path = path, .kind = if (is_dir) .directory else .file }},
+            .evaluated_endpoints = evaluated,
+            .outside_read_policy = if (row.use_pol) self.policy.policy() else null,
+        });
+    }
+    fn checkRow(self: *SkipProbe, arena: Allocator, row: Row, evaluated: []const []const u8) !ProviderContext {
+        var call = row;
+        if (!row.initial and !std.mem.endsWith(u8, row.target, "/"))
+            call.target = try std.Io.Dir.path.join(arena, &.{ row.target, "a.txt" });
+        var ctx = try self.run(arena, call, evaluated);
+        errdefer ctx.deinit(alloc);
+        const visible = ctx.modelVisibleBytes();
+        if (row.forbid) |tok| try expectNotContains(visible, tok);
+        if (row.want) |tok| try expectContains(visible, tok);
+        try std.testing.expectEqual(@as(usize, 0), ctx.notices.len);
+        try expectNotContains(visible, "omitted");
+        const trace = try self.readTrace(arena);
+        const abs_dir = try self.resolve(arena, if (row.initial) row.ws else std.mem.trimEnd(u8, row.target, "/"));
+        const endpoint = if (row.initial) abs_dir else try pathing.resolveAbsoluteCreateTargetPath(arena, abs_dir);
+        if (!row.initial) try std.testing.expect(try hasLine(arena, trace, "event=scoped_rules_collect v=1", endpoint));
+        if (row.reason) |reason| {
+            const phase: SkipPhase = if (row.initial) .project_root else .target_walk;
+            const skip_path = if (row.skip) |path| try self.resolve(arena, path) else endpoint;
+            try std.testing.expect(try hasSkip(arena, trace, phase, reason, skip_path));
+            if (!row.initial and row.want == null)
+                try std.testing.expectEqual(@as(usize, @intFromBool(row.skip != null)), self.policy.asked);
+        } else try expectNotContains(trace, "event=scoped_rules_skip");
+        return ctx;
+    }
+    fn expectRow(self: *SkipProbe, arena: Allocator, row: Row, evaluated: []const []const u8) !void {
+        var ctx = try self.checkRow(arena, row, evaluated);
+        ctx.deinit(alloc);
+    }
+    fn checkUpdate(self: *@This(), arena: Allocator, held: []const Held, want: ?[]const u8, skips: []const Pair) !void {
+        self.policy = .{};
+        var updates = try selectRuleUpdatesWithHome(alloc, .{
+            .workspace_root = try self.resolve(arena, "dyn/home/work"),
+            .held = held,
+            .outside_read_policy = self.policy.policy(),
+        }, try self.resolve(arena, "dyn/home"));
+        defer updates.deinit(alloc);
+        const text = updates.content orelse "";
+        if (want) |tok| try expectContains(text, tok);
+        for ([_][]const u8{ "NMPKG", "DEVIL", "PROFNM", "deleted", "omitted" }) |tok| try expectNotContains(text, tok);
+        try std.testing.expectEqual(@as(usize, 0), updates.notices.len);
+        try std.testing.expectEqual(@as(usize, 1), self.policy.asked);
+        const trace = try self.readTrace(arena);
+        for (skips) |skip| try std.testing.expect(try hasSkip(arena, trace, .rule_update, skip[0], skip[1]));
+    }
+};
+
+test "scoped selection skips node_modules and external temp roots" {
+    const mod_r = ScopeSkipReason.node_modules;
+    const tmp_r = ScopeSkipReason.temp_root;
+    var arena_state = std.heap.ArenaAllocator.init(SkipProbe.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var probe = try SkipProbe.init();
+    defer probe.deinit();
+    var rand_bytes: [8]u8 = undefined;
+    std.testing.io.random(&rand_bytes);
+    const real_tmp = try arena.print("/tmp/fx-scope-skip-{s}", .{&std.fmt.bytesToHex(rand_bytes, .lower)});
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, real_tmp);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, real_tmp) catch {}; // best-effort cleanup
+    const evil = try std.Io.Dir.path.join(arena, &.{ real_tmp, "evil" });
+    const scratch = try std.Io.Dir.path.join(arena, &.{ real_tmp, "scratch" });
+    const dyn_ws = "dyn/home/work";
+    const dyn_home = "dyn/home";
+    const sub_tmp = "work/sub_tmp";
+    const sub_rule = sub_tmp ++ "/AGENTS.md";
+    const sym_rule = "home_sym/.fx/AGENTS.md";
+    const mac_tmp = "/private/var/folders/xx/yy/T";
+    const rows = [_]SkipProbe.Row{
+        .{ .target = "work/node_modules/pkg", .forbid = "NMPKG", .reason = mod_r },
+        .{ .target = "work/node_modules/", .forbid = "NMDIR", .reason = mod_r },
+        .{ .target = "work/link_nm", .forbid = "NMPKG", .reason = mod_r },
+        .{ .ws = "case_up", .target = "case_up/NODE_MODULES/pkg", .forbid = "NMUP", .reason = mod_r },
+        .{ .ws = "fold", .target = "fold/node_module\xc5\xbf/pkg", .forbid = "NMFOLD", .reason = mod_r },
+        .{ .target = "work/sub", .forbid = "DN_NM", .reason = mod_r, .skip = "work/sub/AGENTS.md" },
+        .{ .tmpdir = sub_tmp ++ "/.tmp", .target = sub_tmp, .forbid = "DN_TMP", .reason = tmp_r, .skip = sub_rule },
+        .{ .target = "work/packages/app/node_modules/dep", .want = "APP_OK", .forbid = "DEP_NO", .reason = mod_r },
+        .{ .target = "work/build", .want = "BUILD_OK" },
+        .{ .target = "work/my_node_modules", .want = "LOOKALIKE" },
+        .{ .target = "work/tmp/wt-1", .want = "TMP_WT" },
+        .{ .target = "work/node_modules/local", .want = "LOCAL_OK" },
+        .{ .target = evil, .is_git = true, .forbid = "EVIL", .reason = tmp_r },
+        .{ .home = "/tmp", .tmpdir = "/tmp", .target = evil, .forbid = "EVIL", .reason = tmp_r },
+        .{ .tmpdir = "dyn", .target = "dyn/evil", .is_git = true, .forbid = "DEVIL", .reason = tmp_r },
+        .{ .tmpdir = "/", .target = "ext_repo", .is_git = true, .want = "EXT_OK" },
+        .{ .tmpdir = "home", .target = "home/front", .is_git = true, .want = "HFRONT_OK" },
+        .{ .tmpdir = "work", .target = "work/build", .want = "BUILD_OK" },
+        .{ .ws = "/tmp", .target = evil, .forbid = "EVIL", .reason = tmp_r },
+        .{ .ws = scratch, .target = try std.Io.Dir.path.join(arena, &.{ real_tmp, "scratch/sub" }), .want = "SCR" },
+        .{ .ws = scratch, .target = evil, .forbid = "EVIL", .reason = tmp_r },
+        .{ .ws = dyn_ws, .home = dyn_home, .tmpdir = "dyn", .target = "dyn/home/front", .is_git = true, .want = "DF" },
+        .{ .ws = dyn_ws, .home = dyn_home, .tmpdir = "dyn", .target = "dyn/other", .forbid = "DO", .reason = tmp_r },
+        .{ .ws = scratch, .initial = true, .want = "SCRATCH" },
+        .{ .home = "home_sym", .initial = true, .use_pol = false, .forbid = "SYMP", .reason = mod_r, .skip = sym_rule },
+        .{ .ws = mac_tmp, .tmpdir = mac_tmp ++ "/", .initial = true, .use_pol = false, .reason = tmp_r },
+        .{ .ws = mac_tmp ++ "/fx-1/ws", .tmpdir = mac_tmp ++ "/fx-1/ws", .initial = true, .use_pol = false },
+    };
+    try probe.seedDir(arena, "dyn/other", "DO", true);
+    for ([_][2][]const u8{
+        .{ "work/packages/app", "APP_OK" },         .{ "work/packages/local", "LOCAL_OK" },
+        .{ "work/sub/node_modules/pkg", "DN_NM" },  .{ "work/sub_tmp/.tmp/evil", "DN_TMP" },
+        .{ "home/node_modules", "ANC_NM" },         .{ "home/node_modules/pkg/work", "ROOT_NM" },
+        .{ "home_sym/node_modules/pkg", "SYMP" },   .{ "dyn/home/.fx", "PROFILE_OK" },
+        .{ "dyn/home/node_modules/pkg", "PROFNM" }, .{ scratch, "SCRATCH" },
+    }) |entry| try probe.seedDir(arena, entry[0], entry[1], false);
+    for ([_][2][]const u8{
+        .{ "node_modules/pkg", "work/link_nm" },                 .{ "../packages/local", "work/node_modules/local" },
+        .{ ".tmp/evil/AGENTS.md", sub_rule },                    .{ "node_modules/pkg", "home_sym/.fx" },
+        .{ "node_modules/pkg/AGENTS.md", "work/sub/AGENTS.md" },
+    }) |link| try createSymlinkOrSkip(probe.tmp.dir, link[0], link[1]);
+    try createSymlinkOrSkip(probe.tmp.dir, try probe.resolve(arena, "ext_repo"), "work/node_modules/ext");
+    for (rows) |row| if (!row.initial and row.skip == null)
+        try probe.seedDir(arena, std.mem.trimEnd(u8, row.target, "/"), row.forbid orelse row.want.?, row.is_git);
+    for ([_][]const u8{ "work/sub/a.txt", "work/sub_tmp/a.txt" }) |file| try writeTestFile(probe.tmp.dir, file, "x");
+    try probe.tmp.dir.createDirPath(std.testing.io, dyn_ws);
+    for (rows) |row| try probe.expectRow(arena, row, &.{});
+    const nm_ws = try probe.resolve(arena, "home/node_modules/pkg/work");
+    var nm_ctx = try probe.run(arena, .{ .ws = nm_ws, .initial = true }, &.{});
+    defer nm_ctx.deinit(SkipProbe.alloc);
+    try expectNotContains(nm_ctx.modelVisibleBytes(), "ROOT_NM");
+    try expectNotContains(nm_ctx.modelVisibleBytes(), "ANC_NM");
+    try std.testing.expectEqual(@as(usize, 0), nm_ctx.notices.len);
+    const nm_trace = try probe.readTrace(arena);
+    try std.testing.expect(try SkipProbe.hasSkip(arena, nm_trace, .project_root, mod_r, nm_ws));
+    const anc_path = try probe.resolve(arena, "home/node_modules");
+    try std.testing.expect(try SkipProbe.hasSkip(arena, nm_trace, .launch_ancestor, mod_r, anc_path));
+    const svd = try arena.print("/System/Volumes/Data/private{s}", .{evil});
+    if (std.Io.Dir.cwd().statFile(std.testing.io, svd, .{})) |_| {
+        try probe.expectRow(arena, .{ .target = svd, .forbid = "EVIL", .reason = tmp_r }, &.{});
+    } else |err| if (err != error.FileNotFound) return err;
+    const ext_row: SkipProbe.Row = .{ .target = "work/node_modules/ext", .forbid = "EXT_OK", .reason = mod_r };
+    var ext_nm = try probe.checkRow(arena, ext_row, &.{});
+    defer ext_nm.deinit(SkipProbe.alloc);
+    try probe.expectRow(arena, .{ .target = "ext_repo", .want = "EXT_OK" }, ext_nm.evaluated_endpoints);
+    _ = try probe.setEnv(arena, dyn_home, "dyn");
+    const held = [_]SkipProbe.Held{
+        .{ .path = try probe.resolve(arena, "work/node_modules/pkg/AGENTS.md"), .stamp = 1, .text = "OLD" },
+        .{ .path = try probe.resolve(arena, "dyn/evil/AGENTS.md"), .stamp = 1, .text = "OLD" },
+        .{ .path = try probe.resolve(arena, "dyn/home/.fx/AGENTS.md"), .stamp = 1, .text = "OLD" },
+    };
+    try probe.checkUpdate(arena, &held, "PROFILE_OK", &.{ .{ mod_r, held[0].path }, .{ tmp_r, held[1].path } });
+    try probe.tmp.dir.deleteFile(std.testing.io, "dyn/home/.fx/AGENTS.md");
+    try createSymlinkOrSkip(probe.tmp.dir, "../node_modules/pkg/AGENTS.md", "dyn/home/.fx/AGENTS.md");
+    try probe.checkUpdate(arena, held[2..3], null, &.{.{ mod_r, held[2].path }});
+}
+
+test "scoped selection skip invariants hold on seeded random layouts" {
+    const seed: u64 = 0x9e37_79b9_0001;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const segs = [_][]const u8{ "pkg", "sub", "node_modules", "Node_Modules", "my_node_modules", "tmp", "build" };
+    const mode_dirs = [_][]const u8{ "work", "dyn/work", "dyn/ext", "home/ext", "dyn" };
+    var probe = try SkipProbe.init();
+    defer probe.deinit();
+    var first_skip_miss: ?usize = null;
+    for (0..160) |trial| {
+        var arena_state = std.heap.ArenaAllocator.init(SkipProbe.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const rng = prng.random();
+        const mode = rng.uintLessThan(u8, 5);
+        const tmp_mode = rng.uintLessThan(u8, 4);
+        const has_git = rng.boolean();
+        const sym = rng.uintLessThan(u8, 6);
+        const is_link = sym == 1 or sym == 2;
+        const ws = try arena.print("t{d}/{s}", .{ trial, mode_dirs[if (mode == 1 or mode == 4) mode else 0] });
+        const home = try arena.print("t{d}/home", .{trial});
+        for ([_][]const u8{ ws, home }) |dir| try probe.tmp.dir.createDirPath(std.testing.io, dir);
+        var cur = try arena.print("t{d}/{s}", .{ trial, mode_dirs[mode] });
+        if (mode == 2 or (has_git and mode == 3))
+            try writeTestFile(probe.tmp.dir, try arena.print("{s}/.git/HEAD", .{cur}), "");
+        const expect_tmp = sym != 1 and mode == 2 and (tmp_mode == 1 or tmp_mode == 2);
+        const walk_ok = sym != 1 and (mode != 3 or has_git) and !expect_tmp;
+        var has_nm = false;
+        var tokens: [4]?[]const u8 = @splat(null);
+        var expected: [4]bool = @splat(false);
+        for (0..1 + rng.uintLessThan(usize, 4)) |step| {
+            const seg = segs[rng.uintLessThan(usize, segs.len)];
+            cur = try arena.print("{s}/{s}", .{ cur, seg });
+            has_nm = has_nm or std.ascii.eqlIgnoreCase(seg, "node_modules");
+            if (rng.boolean()) {
+                tokens[step] = try arena.print("FZ_{d}_{d}_E", .{ trial, step });
+                try writeTestFile(probe.tmp.dir, try arena.print("{s}/AGENTS.md", .{cur}), tokens[step].?);
+                expected[step] = walk_ok and !has_nm;
+            }
+        }
+        try writeTestFile(probe.tmp.dir, try arena.print("{s}/f.txt", .{cur}), "x");
+        const cur_abs = try probe.resolve(arena, cur);
+        if (is_link)
+            try createSymlinkOrSkip(probe.tmp.dir, if (sym == 1) "l" else cur_abs, try arena.print("{s}/l", .{ws}));
+        const target = if (is_link) try arena.print("{s}/l/f.txt", .{ws}) else try arena.print("{s}/f.txt", .{cur});
+        const tmp_rel = try arena.print("t{d}/dyn", .{trial});
+        const tmpdir = ([_]?[]const u8{ null, tmp_rel, try arena.print("{s}/", .{tmp_rel}), "/" })[tmp_mode];
+        var ctx = try probe.run(arena, .{ .ws = ws, .home = home, .tmpdir = tmpdir, .target = target }, &.{});
+        defer ctx.deinit(SkipProbe.alloc);
+        var fail: ?[]const u8 = null;
+        for (tokens, expected) |maybe_tok, want| if (maybe_tok) |tok| {
+            if ((std.mem.find(u8, ctx.modelVisibleBytes(), tok) != null) != want) fail = "oracle";
+        };
+        const trace = try probe.readTrace(arena);
+        const skip: ?ScopeSkipReason = if (expect_tmp) .temp_root else if (walk_ok and has_nm) .node_modules else null;
+        if (fail == null and ctx.notices.len != 0) fail = "notices";
+        if (fail == null and expect_tmp and probe.policy.asked != 0) fail = "read_policy_asked";
+        const col = "event=scoped_rules_collect v=1";
+        if (fail == null and sym != 1 and !try SkipProbe.hasLine(arena, trace, col, cur_abs)) fail = "missing_collect";
+        const bad_skip = skip == null and std.mem.find(u8, trace, "event=scoped_rules_skip") != null;
+        if (fail == null and bad_skip) fail = "unexpected_skip";
+        if (fail) |reason| {
+            std.debug.print("seed=0x{x} steps={d} mode={d} reason={s}\n", .{ seed, trial, mode, reason });
+            return error.TestExpectedEqual;
+        }
+        if (skip) |reason| {
+            if (!try SkipProbe.hasSkip(arena, trace, .target_walk, reason, cur_abs))
+                first_skip_miss = first_skip_miss orelse trial;
+        }
+    }
+    if (first_skip_miss) |step| {
+        std.debug.print("seed=0x{x} steps={d} reason=missing_skip_trace\n", .{ seed, step });
+        return error.TestExpectedEqual;
+    }
 }

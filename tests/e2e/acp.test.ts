@@ -23158,12 +23158,13 @@ describe("acp: model-independent", () => {
     "a deleted outside rule file that a read rule denies by name gets no note",
     async () => {
       const root = createIsolatedRoot("fx-acp-denied-rule-delete-");
-      const outsideRules = join(root.external, "AGENTS.md");
+      const externalRoot = join(root.home, "external");
+      const outsideRules = join(externalRoot, "AGENTS.md");
       const marker = "ACP_DENIED_OUTSIDE_RULE_SENTINEL";
-      mkdirSync(join(root.external, ".git"), { recursive: true });
-      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      mkdirSync(join(externalRoot, ".git"), { recursive: true });
+      writeFileSync(join(externalRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
       writeFileSync(outsideRules, `${marker}\n`);
-      writeFileSync(join(root.external, "app.ts"), "export const app = 1;\n");
+      writeFileSync(join(externalRoot, "app.ts"), "export const app = 1;\n");
       // The rule names the file alone, so its folder stays readable. Full
       // access reads past it on the first turn; ask mode applies it after.
       writeFileSync(
@@ -23171,7 +23172,7 @@ describe("acp: model-independent", () => {
         JSON.stringify({ permission: { read: { [outsideRules]: "deny" } } }),
       );
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("denied_rule_read", "read_file", { path: join(root.external, "app.ts") }),
+        fakeGatewayToolCall("denied_rule_read", "read_file", { path: join(externalRoot, "app.ts") }),
         finalText("first turn complete"),
         finalText("second turn complete"),
       ]);
@@ -23311,9 +23312,10 @@ describe("acp: model-independent", () => {
     "an outside rule file whose folder became a file is reported gone",
     async () => {
       const root = createIsolatedRoot("fx-acp-outside-rule-notdir-");
-      const pkg = join(root.external, "pkg");
-      mkdirSync(join(root.external, ".git"), { recursive: true });
-      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      const externalRoot = join(root.home, "external");
+      const pkg = join(externalRoot, "pkg");
+      mkdirSync(join(externalRoot, ".git"), { recursive: true });
+      writeFileSync(join(externalRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
       mkdirSync(pkg, { recursive: true });
       writeFileSync(join(pkg, "AGENTS.md"), "PKG_RULE_SENTINEL\n");
       writeFileSync(join(pkg, "app.ts"), "export const app = 1;\n");
@@ -23353,10 +23355,11 @@ describe("acp: model-independent", () => {
     "an outside rule file whose folder became a link to a file in a denied folder gets no note",
     async () => {
       const root = createIsolatedRoot("fx-acp-outside-rule-link-to-denied-");
-      const pkg = join(root.external, "pkg");
-      const secret = join(root.external, "secret");
-      mkdirSync(join(root.external, ".git"), { recursive: true });
-      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      const externalRoot = join(root.home, "external");
+      const pkg = join(externalRoot, "pkg");
+      const secret = join(externalRoot, "secret");
+      mkdirSync(join(externalRoot, ".git"), { recursive: true });
+      writeFileSync(join(externalRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
       mkdirSync(join(pkg, "sub"), { recursive: true });
       writeFileSync(join(pkg, "sub", "AGENTS.md"), "PKG_SUB_RULE_SENTINEL\n");
       writeFileSync(join(pkg, "sub", "app.ts"), "export const app = 1;\n");
@@ -23408,10 +23411,11 @@ describe("acp: model-independent", () => {
       `an outside rule file whose folder became a link that climbs out of a linked folder ${shape.name} in a denied folder gets no note`,
       async () => {
         const root = createIsolatedRoot("fx-acp-outside-rule-link-climbs-to-denied-");
-        const pkg = join(root.external, "pkg");
-        const secret = join(root.external, "secret");
-        mkdirSync(join(root.external, ".git"), { recursive: true });
-        writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+        const externalRoot = join(root.home, "external");
+        const pkg = join(externalRoot, "pkg");
+        const secret = join(externalRoot, "secret");
+        mkdirSync(join(externalRoot, ".git"), { recursive: true });
+        writeFileSync(join(externalRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
         mkdirSync(join(pkg, "sub"), { recursive: true });
         writeFileSync(join(pkg, "sub", "AGENTS.md"), "PKG_SUB_RULE_SENTINEL\n");
         writeFileSync(join(pkg, "sub", "app.ts"), "export const app = 1;\n");
@@ -23438,7 +23442,7 @@ describe("acp: model-independent", () => {
           // `jump` leads into the denied folder, so the system reads `jump/..`
           // as that folder, though the text names the checkout's own folder.
           rmSync(pkg, { recursive: true, force: true });
-          symlinkSync(join(secret, "sub"), join(root.external, "jump"));
+          symlinkSync(join(secret, "sub"), join(externalRoot, "jump"));
           symlinkSync(shape.target, pkg);
           await client.request("session/set_mode", { modeId: "ask" }, 4);
           const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
