@@ -6746,40 +6746,63 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     }, ["session_publish", "child_unpublish", "first_instance_unpublish"]);
   }, TIMEOUT);
 
+  const isNightly = process.env.GITHUB_EVENT_NAME === "schedule" || process.env.GITHUB_WORKFLOW === "Nightly";
+
   test("instance lifecycle fuzz emits ordered authority traces for fixed-seed commands", async () => {
-    await runAuthorityTrace(async (session, waitReady) => {
-      let seed = 0x4a7c2e12 >>> 0;
-      const next = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
-      let count = 2;
-      let active = 1;
-      const hasHeader = (p: string) => (count === 1 ? !/fx \d+\/\d+/.test(p) : p.includes(`fx ${active}/${count}`));
-      const waitHeader = () => waitReady(hasHeader);
-      for (let i = 0; i < 12; i += 1) {
-        const op = next(4);
-        if (op === 0 && count < 4) {
-          count += 1;
-          active = count;
-          await session.sendText("/launch");
-          await waitHeader();
-        } else if (op === 1 && count > 1) {
-          const target = ((active - 1 + 1 + next(count - 1)) % count) + 1;
-          active = target;
-          await switchAgent(session, target);
-          await waitHeader();
-        } else if (op === 2 && count > 1) {
-          count -= 1;
-          await session.sendText("/close");
-          const pane = await waitReady((p) => (count === 1 ? !/fx \d+\/\d+/.test(p) : p.includes(`/${count}`)));
-          active = count === 1 ? 1 : Number(new RegExp(`fx (\\d+)/${count}`).exec(pane)?.[1] ?? "1");
-        } else {
-          const tag = `FZ_${i}`;
-          await promptMarker(session, tag);
-          await session.sendText("/new");
-          await waitReady((p) => !p.includes(`DONE_${tag}`));
-          await waitHeader();
-        }
+    // 10 PR / 30 nightly seeds x 12 steps (~43.9s local, ~55.8s CI for 10 seeds on macOS ReleaseSafe).
+    const allSeeds = [
+      0x4a7c2e12, 0xf163aa1e, 0x50d6101e, 0x8c4f7829, 0x03279c5d, 0xde9b60de, 0xb88fd57a, 0xf538b83e, 0xf3c036b2, 0xdc301c79,
+      0xa372ae6e, 0x0b4f9ed2, 0xe24bcf6a, 0x5ef722f9, 0x9ca0b16d, 0xc7b10fc2, 0xe5f3cbb1, 0xbf71a705, 0xbfcf2fe9, 0x80919065,
+      0x3fb1fc61, 0x8a9d2d11, 0x3c4c1651, 0x24f28142, 0x2f60dac2, 0x8c7d0a59, 0x04b5cf62, 0xf433f689, 0x96114b16, 0x479ab3d6,
+    ] as const;
+    for (const initialSeed of isNightly ? allSeeds : allSeeds.slice(0, 10)) {
+      const hex = initialSeed.toString(16).padStart(8, "0");
+      const steps: string[] = [];
+      try {
+        await runAuthorityTrace(async (session, waitReady) => {
+          let seed = initialSeed >>> 0;
+          const next = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
+          let count = 2;
+          let active = 1;
+          const hasHeader = (p: string) => (count === 1 ? !/fx \d+\/\d+/.test(p) : p.includes(`fx ${active}/${count}`));
+          const waitHeader = () => waitReady(hasHeader);
+          for (let i = 0; i < 12; i += 1) {
+            const op = next(4);
+            if (op === 0 && count < 4) {
+              steps.push("launch");
+              count += 1;
+              active = count;
+              await session.sendText("/launch");
+              await waitHeader();
+            } else if (op === 1 && count > 1) {
+              const target = ((active - 1 + 1 + next(count - 1)) % count) + 1;
+              steps.push(`switch:${target}`);
+              active = target;
+              await switchAgent(session, target);
+              await waitHeader();
+            } else if (op === 2 && count > 1) {
+              steps.push("close");
+              count -= 1;
+              await session.sendText("/close");
+              const pane = await waitReady((p) => (count === 1 ? !/fx \d+\/\d+/.test(p) : p.includes(`/${count}`)));
+              active = count === 1 ? 1 : Number(new RegExp(`fx (\\d+)/${count}`).exec(pane)?.[1] ?? "1");
+            } else {
+              const tag = `FZ_${i}`;
+              steps.push(`new:${tag}`);
+              await promptMarker(session, tag);
+              await session.sendText("/new");
+              await waitReady((p) => !p.includes(`DONE_${tag}`));
+              await waitHeader();
+            }
+          }
+        }, ["session_publish", "child_unpublish"]);
+      } catch (err) {
+        throw new Error(
+          `seed=0x${hex} steps=${JSON.stringify(steps)}\n${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
       }
-    }, ["session_publish", "child_unpublish"]);
-  }, TIMEOUT);
+    }
+  }, isNightly ? 480_000 : 180_000);
 
 });
