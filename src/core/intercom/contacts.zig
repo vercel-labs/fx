@@ -119,7 +119,7 @@ pub fn hostName(buf: *[contact_mod.max_host_bytes]u8) []const u8 {
 pub fn unlinkOfferStem(dir: Io.Dir, stem: []const u8) void {
     var name_buf: [name_buffer_bytes]u8 = undefined;
     for ([_][]const u8{ record_suffix, lock_suffix }) |ext| {
-        const name = std.mem.print(&name_buf, "{s}{s}", .{ stem, ext }) catch continue;
+        const name = sys.concatBuf(&name_buf, &.{ stem, ext }) catch continue;
         sys.unlinkAt(dir, name);
     }
 }
@@ -223,7 +223,7 @@ pub const Offer = struct {
         var rand16: [16]u8 = undefined;
         sys.randomHex16(io, &rand16);
         var tmp_buf: [tmp_name_buffer_bytes]u8 = undefined;
-        const tmp_name = std.mem.print(&tmp_buf, "{s}.{s}.{s}{s}{s}", .{ self.chatId(), &self.nonce, &rand16, record_suffix, tmp_suffix }) catch return error.Invalid;
+        const tmp_name = sys.concatBuf(&tmp_buf, &.{ self.chatId(), ".", &self.nonce, ".", &rand16, record_suffix, tmp_suffix }) catch return error.Invalid;
         var created_tmp = false;
         errdefer if (created_tmp) sys.unlinkAt(tmp_dir, tmp_name);
         {
@@ -629,8 +629,8 @@ pub fn hasBusyLockForId(io: Io, dir: Io.Dir, id: []const u8) bool {
 fn pruneOrphanLock(io: Io, dir: Io.Dir, stem: []const u8) void {
     var lock_buf: [name_buffer_bytes]u8 = undefined;
     var json_buf: [name_buffer_bytes]u8 = undefined;
-    const lock_name = std.mem.print(&lock_buf, "{s}{s}", .{ stem, lock_suffix }) catch return;
-    const json_name = std.mem.print(&json_buf, "{s}{s}", .{ stem, record_suffix }) catch return;
+    const lock_name = sys.concatBuf(&lock_buf, &.{ stem, lock_suffix }) catch return;
+    const json_name = sys.concatBuf(&json_buf, &.{ stem, record_suffix }) catch return;
     // Probe with O_RDONLY + LOCK_SH (callers hold `.tmp/.prune.lock` exclusively)
     // so concurrent liveness probes never mistake an orphan lock for live.
     const lock = sys.openRegularAt(dir, lock_name, false) catch return;

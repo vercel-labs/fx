@@ -5785,14 +5785,14 @@ fn renderLiveSessionListWithIntercom(
     var scope_dir: ?std.Io.Dir = null;
     if (parent_path) |parent| if (scope_id) |sid| {
         scope_dir = openIntercomScopeReadOnly(io, parent, root_name, sid) catch |err| blk: {
-            debug_trace.logf("intercom", "event=live_scan_skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("intercom", "event=live_scan_skipped err={t}", .{err});
             break :blk null;
         };
     };
     defer if (scope_dir) |dir| dir.close(io);
 
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
 
     const merged = if (scope_dir) |dir| blk: {
@@ -5802,7 +5802,7 @@ fn renderLiveSessionListWithIntercom(
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("intercom", "event=live_scan_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("intercom", "event=live_scan_failed err={t}", .{err});
                 break :blk try mergeLiveSessionsWithContacts(arena, base, &.{}, workspace_filter);
             },
         };
@@ -8635,7 +8635,7 @@ fn writeSessionSendUsageError(
     const parser: cli_flags.Parser = .initDashOperands(builtin_commands.session_send_options, args);
     const want_json = cli_flags.hasJsonFlag(parser);
     var problem_buf: std.Io.Writer.Allocating = .init(alloc);
-    defer problem_buf.deinit();
+    defer mem_utils.deinit_writer_allocating(&problem_buf);
     if (cli_flags.failureOf(parser)) |failure| {
         try failure.write(&problem_buf.writer);
     } else if (!try cli_flags.writeRangeFailure(&problem_buf.writer, parser)) {
@@ -8668,7 +8668,7 @@ fn writeTargetOffline(
     format: output_contracts.OutputFormat,
     session_id: []const u8,
 ) !RunResult {
-    const message = try alloc.print("session {s} is offline; resume it with `fx session resume {s}`", .{ session_id, session_id });
+    const message = try fmt_rt.allocPrint(alloc, "session {s} is offline; resume it with `fx session resume {s}`", .{ session_id, session_id });
     defer alloc.free(message);
     try writeSessionSendFailure(alloc, deps, format, "TargetOffline", message);
     return .handled_failure;
@@ -8721,7 +8721,7 @@ fn findOfflineSessionId(
         const folder = session_adapter.sessionFolderInProfile(alloc, home_parent, target) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("intercom", "event=send_offline_probe_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("intercom", "event=send_offline_probe_failed err={t}", .{err});
                 return null;
             },
         };
@@ -8867,7 +8867,7 @@ fn runSessionSendWithEnv(
     defer scanned.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
 
     // Leading `@` selects handle lookup; bare targets match session ids only
@@ -8896,7 +8896,7 @@ fn runSessionSendWithEnv(
             }
             sort_utils.sort([]const u8, candidates[0..written], {}, sort_utils.lessThanBytes);
             const joined = try std.mem.join(arena, ", ", candidates[0..written]);
-            const message = try alloc.print("multiple live sessions match that handle: {s}", .{joined});
+            const message = try fmt_rt.allocPrint(alloc, "multiple live sessions match that handle: {s}", .{joined});
             defer alloc.free(message);
             try writeSessionSendFailure(alloc, deps, opts.format, "AmbiguousTarget", message);
             return .handled_failure;
@@ -9025,7 +9025,7 @@ fn runSessionSendWithEnv(
     const timeout_ms: i64 = env.wait_timeout_ms_override orelse @as(i64, opts.timeout_s) * std.time.ms_per_s;
     const deadline_ms: i64 = io_mod.awakeMilliTimestamp() +| @max(timeout_ms, 0);
     var poll_arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer poll_arena_state.deinit();
+    defer mem_utils.deinit_arena_ref(&poll_arena_state);
     while (true) {
         _ = poll_arena_state.reset(.retain_capacity);
         switch (try intercom.readAckForSender(poll_arena_state.allocator(), env.io, scope_dir, target.id, "cli", msg_id)) {
