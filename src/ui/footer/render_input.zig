@@ -159,28 +159,9 @@ pub const SessionMenuProjection = struct {
         return self.filteredItemCount() + @intFromBool(self.has_more);
     }
 
-    pub fn isLoadMoreIndex(self: SessionMenuProjection, display_index: usize) bool {
-        return self.has_more and display_index == self.filteredItemCount();
-    }
-
-    pub fn itemAt(self: SessionMenuProjection, display_index: usize) ?*const session_store.SessionSummary {
-        return session_catalog.summaryAt(self.summaries, self.query, display_index);
-    }
-
     pub fn isOpening(self: SessionMenuProjection, summary: session_store.SessionSummary) bool {
         const id = self.opening_id orelse return false;
         return std.mem.eql(u8, id, summary.id);
-    }
-
-    /// Whether a listed row shows its session opening, so the frame keeps
-    /// its loading marker blinking.
-    pub fn showsOpening(self: SessionMenuProjection) bool {
-        if (self.opening_id == null or self.load_state != .ready) return false;
-        var index: usize = 0;
-        while (self.itemAt(index)) |summary| : (index += 1) {
-            if (self.isOpening(summary.*)) return true;
-        }
-        return false;
     }
 };
 

@@ -16,7 +16,8 @@ import {
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot, writeListedSessions } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -813,4 +814,545 @@ test.skipIf(!tmuxAvailable() || process.env.FX_RESUME_50K !== "1")(
     }
   },
   1_800_000,
+);
+
+const LARGE_CATALOG_TRACE_SCOPES = "loop,core,session,frame_schedule,frame_commit,frame_plan";
+// The 20-seed fuzz test only reads loop, session, frame_schedule, and
+// frame_commit; omitting core and frame_plan avoids extra synchronous trace
+// file open/lock/write syscalls inside commit_us.
+const FUZZ_CATALOG_TRACE_SCOPES = "loop,session,frame_schedule,frame_commit";
+const MAX_COMPOSITION_US = 15_000;
+
+type SlowPassSample = {
+  workUs: number;
+  commitUs: number;
+  compUs: number;
+  frames: number;
+  line: string;
+};
+
+type FrameAttemptSample = {
+  durMs: number;
+  outcome: string;
+  reasons: string;
+};
+
+function readTraceFile(tracePath: string): string {
+  return existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+}
+
+function countWireFrames(tracePath: string): number {
+  let count = 0;
+  for (const line of readTraceFile(tracePath).split("\n")) {
+    if (line.includes("[frame_commit] wire_frame")) count += 1;
+  }
+  return count;
+}
+
+function countAttemptEnds(tracePath: string, reason?: string): number {
+  let count = 0;
+  for (const line of readTraceFile(tracePath).split("\n")) {
+    if (!line.includes("[frame_schedule] attempt_end")) continue;
+    if (reason && !line.includes(`reasons=${reason}`)) continue;
+    count += 1;
+  }
+  return count;
+}
+
+async function waitForTraceContains(tracePath: string, needle: string, timeoutMs = TIMEOUT): Promise<void> {
+  const matched = await waitForCondition(() => readTraceFile(tracePath).includes(needle), timeoutMs, 20);
+  if (!matched) {
+    const tail = readTraceFile(tracePath).split("\n").slice(-20).join("\n");
+    throw new Error(`Timed out waiting for trace text "${needle}" in ${tracePath}\nTail:\n${tail}`);
+  }
+}
+
+async function waitForNextWireFrame(tracePath: string, previous: number, timeoutMs = TIMEOUT): Promise<number> {
+  const matched = await waitForCondition(() => countWireFrames(tracePath) > previous, timeoutMs, 10);
+  if (!matched) {
+    throw new Error(`Timed out waiting for wire_frame count > ${previous} in ${tracePath}`);
+  }
+  return countWireFrames(tracePath);
+}
+
+function parseResumeFrameTrace(slice: string): {
+  slowPasses: SlowPassSample[];
+  attempts: FrameAttemptSample[];
+} {
+  const slowPasses: SlowPassSample[] = [];
+  const attempts: FrameAttemptSample[] = [];
+  let pendingBegin: { ms: number; reasons: string } | null = null;
+  for (const line of slice.split("\n")) {
+    if (line.includes("[loop] slow_pass")) {
+      const field = (name: string): number => {
+        const match = line.match(new RegExp(`\\b${name}=(\\d+)`));
+        return match ? Number(match[1]) : 0;
+      };
+      const commitUs = field("commit_us");
+      const compUs = commitUs - field("prepare_us") - field("validate_us") - field("write_us");
+      slowPasses.push({ workUs: field("work_us"), commitUs, compUs, frames: field("frames"), line });
+    }
+    const schedule = line.match(/^(\d+)\s+\[frame_schedule\]\s+(attempt_begin|attempt_end)\s+(.*)$/);
+    if (!schedule) continue;
+    const timestampMs = Number(schedule[1]);
+    const kind = schedule[2];
+    const body = schedule[3]!;
+    if (kind === "attempt_begin") {
+      pendingBegin = { ms: timestampMs, reasons: body.match(/reasons=(\S+)/)?.[1] ?? "" };
+    } else if (kind === "attempt_end" && pendingBegin) {
+      attempts.push({
+        durMs: timestampMs - pendingBegin.ms,
+        outcome: body.match(/outcome=(\S+)/)?.[1] ?? "",
+        reasons: body.match(/reasons=(\S+)/)?.[1] ?? pendingBegin.reasons,
+      });
+      pendingBegin = null;
+    }
+  }
+  return { slowPasses, attempts };
+}
+
+function trimmedPaneLines(pane: string): string[] {
+  return stripAnsi(pane)
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0);
+}
+
+function hasExactTwoDividers(pane: string, cols: number): boolean {
+  const divider = "─".repeat(cols);
+  let count = 0;
+  for (const line of stripAnsi(pane).split("\n")) {
+    if (line.trimEnd() === divider) count += 1;
+  }
+  return count === 2;
+}
+
+async function resizeAndWait(
+  session: TmuxSession,
+  tracePath: string,
+  cols: number,
+  rows: number,
+): Promise<number> {
+  const prevFrames = countWireFrames(tracePath);
+  await session.resizeWindow(cols, rows, 0);
+  await session.waitForPane(
+    (pane) => countWireFrames(tracePath) > prevFrames && hasExactTwoDividers(pane, cols),
+    TIMEOUT,
+  );
+  return countWireFrames(tracePath);
+}
+
+function extractAgeToken(lines: string[]): string {
+  for (const line of lines) {
+    const match = line.match(/^\s+session 19\s+wsA · (\S+) · 1 turn$/);
+    if (match) return match[1]!;
+  }
+  throw new Error(`Could not locate session 19 age token in pane:\n${lines.join("\n")}`);
+}
+
+function expectedBottomTwentyRows(age: string): string[] {
+  const rows: string[] = [];
+  for (let i = 19; i >= 0; i -= 1) {
+    const label = `session ${i}`;
+    // Off-screen "session 999" (width 11) sets the shared title column width,
+    // followed by a 4-column gap before the workspace metadata cluster.
+    const padSpaces = " ".repeat(11 - label.length + 4);
+    const workspace = i === 0 ? "wsB" : "wsA";
+    rows.push(`  ${label}${padSpaces}${workspace} · ${age} · 1 turn`);
+  }
+  return rows;
+}
+
+function makeSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+function createLargeCatalogFixture(label: string, count: number) {
+  const tempRoot = platform() === "darwin" ? "/private/tmp" : tmpdir();
+  const root = realpathSync(mkdtempSync(join(tempRoot, `fx-r-${label}-`)));
+  const home = join(root, "home");
+  const wsA = join(root, "wsA");
+  const wsB = join(root, "wsB");
+  const stderr = join(root, "stderr.log");
+  const trace = join(root, "trace.log");
+  const held = join(root, "held");
+  const release = join(root, "release");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(wsA);
+  mkdirSync(wsB);
+  writeFileSync(stderr, "");
+  writeFileSync(trace, "");
+  writeListedSessions(home, count, (i) => (i === 0 ? wsB : wsA), "session ");
+  return { root, home, wsA, wsB, stderr, trace, held, release };
+}
+
+test.skipIf(!tmuxAvailable())(
+  "/resume keeps frame composition fast and preserves row layout across a large loaded catalog",
+  async () => {
+    const count = 1_000;
+    const fixture = createLargeCatalogFixture("large-nav", count);
+    const gateway = startFakeGateway([]);
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume l00000000000`,
+        cwd: fixture.wsA,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-resume-large-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TEST_SESSION_OPEN_HELD: fixture.held,
+          FX_TEST_SESSION_OPEN_RELEASE: fixture.release,
+          FX_TRACE_LOG: fixture.trace,
+          FX_TRACE_SCOPES: LARGE_CATALOG_TRACE_SCOPES,
+          FX_UI_OBSERVE_DIR: undefined,
+        },
+        stderrPath: fixture.stderr,
+        width: 120,
+        height: 40,
+        startupWaitMs: 0,
+      });
+
+      await session.waitForPane(
+        (pane) => stripAnsi(pane).includes(`Sessions ${count}`) && stripAnsi(pane).includes("Restart fx there?"),
+        TIMEOUT * 2,
+      );
+      await waitForTraceContains(fixture.trace, "event=launch_pick", TIMEOUT);
+
+      const startupTrace = readTraceFile(fixture.trace);
+      expect(startupTrace).toContain(`session picker catalog shown sessions=${count}`);
+      expect(startupTrace).toContain("event=launch_folder_question session=l00000000000");
+      expect(startupTrace).toContain("event=launch_pick step=open_row session=l00000000000");
+      expect(startupTrace).toContain("[frame_plan] footer_layout");
+
+      const initialLines = trimmedPaneLines(await session.capturePane());
+      const age = extractAgeToken(initialLines);
+      const expectedRows = expectedBottomTwentyRows(age);
+      const wideDivider = "─".repeat(120);
+      expect(initialLines).toEqual([
+        "┃",
+        wideDivider,
+        `Sessions ${count}  Current workspace  [All workspaces]`,
+        `  This session works in ${fixture.wsB}. Restart fx there?`,
+        ...expectedRows,
+        wideDivider,
+        "enter restart there     n open here     esc back",
+      ]);
+
+      const navStartOffset = readTraceFile(fixture.trace).length;
+
+      // Move off the foreign session l00000000000 onto local l00000000001.
+      let frames = countWireFrames(fixture.trace);
+      await session.sendKeys("Up");
+      frames = await waitForNextWireFrame(fixture.trace, frames);
+      await session.waitForPane((pane) => !stripAnsi(pane).includes("Restart fx there?"), TIMEOUT);
+
+      const afterUpLines = trimmedPaneLines(await session.capturePane());
+      expect(afterUpLines).toEqual([
+        "┃",
+        wideDivider,
+        `Sessions ${count}  Current workspace  [All workspaces]`,
+        ...expectedRows,
+        wideDivider,
+        "↑↓ navigate     tab scope     enter resume     esc close",
+      ]);
+
+      for (let step = 0; step < 8; step += 1) {
+        const key = step < 4 ? "Up" : "Down";
+        const prev = countWireFrames(fixture.trace);
+        await session.sendKeys(key);
+        frames = await waitForNextWireFrame(fixture.trace, prev);
+      }
+
+      // Open l00000000001 while held to exercise the Opening… blink loop.
+      const animBefore = countAttemptEnds(fixture.trace, "animation");
+      await session.sendKeys("Enter");
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
+      await session.waitForPane((pane) => stripAnsi(pane).includes("Opening…"), TIMEOUT);
+      const openingLines = trimmedPaneLines(await session.capturePane());
+      const openingRow = openingLines.find((line) => line.startsWith("  session 1 "));
+      expect(openingRow).toBeDefined();
+      expect(openingRow!).toMatch(/^  session 1      (?:• |  )Opening…$/);
+
+      const animDone = await waitForCondition(
+        () => countAttemptEnds(fixture.trace, "animation") >= animBefore + 5,
+        TIMEOUT,
+        10,
+      );
+      expect(animDone).toBe(true);
+
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !stripAnsi(pane).includes("Opening…"), TIMEOUT);
+      writeFileSync(fixture.release, "");
+
+      await resizeAndWait(session, fixture.trace, 40, 24);
+      const narrowLines = trimmedPaneLines(await session.capturePane());
+      expect(narrowLines[2]).toBe(`Sessions ${count}  [All workspaces]`);
+      expect(narrowLines[narrowLines.length - 1]).toBe("↑↓ move  tab scope  enter  esc");
+
+      const traceSlice = readTraceFile(fixture.trace).slice(navStartOffset);
+      const { slowPasses, attempts } = parseResumeFrameTrace(traceSlice);
+      const committedAttempts = attempts.filter((entry) => entry.outcome === "committed");
+      expect(committedAttempts.length).toBeGreaterThanOrEqual(14);
+      const attemptDurs = committedAttempts.map((entry) => entry.durMs);
+      const p50Ms = percentile(attemptDurs, 0.5);
+      const p80Ms = percentile(attemptDurs, 0.8);
+
+      // Ignore 0-frame passes (debug_trace appendLineToFile does synchronous
+      // open/flock/write/close inside commit_us and can stall on shared VFS).
+      // Sustained O(R * N^2) stalls every frame (17/17 on unpatched baseline,
+      // p50 ~64 ms), whereas an isolated host I/O stall leaves p50/p80 low.
+      const slowComposition = slowPasses.filter((entry) => entry.frames > 0 && entry.compUs >= MAX_COMPOSITION_US);
+      const maxCompUs = slowComposition.reduce((best, entry) => Math.max(best, entry.compUs), 0);
+      const maxAllowedSpikes = Math.max(2, Math.floor(committedAttempts.length * 0.25));
+
+      expect(readFileSync(fixture.stderr, "utf8")).toBe("");
+      expect(
+        p50Ms,
+        `Median committed frame attempt was ${p50Ms} ms (limit < 15 ms, p80=${p80Ms} ms) in ${fixture.trace}`,
+      ).toBeLessThan(15);
+      expect(
+        p80Ms,
+        `p80 committed frame attempt was ${p80Ms} ms (limit < 25 ms, p50=${p50Ms} ms) in ${fixture.trace}`,
+      ).toBeLessThan(25);
+      expect(
+        slowComposition.length,
+        `Found ${slowComposition.length}/${committedAttempts.length} slow_pass composition frames (max comp_us=${maxCompUs}, p50=${p50Ms}ms, p80=${p80Ms}ms, allowed <= ${maxAllowedSpikes}) in ${fixture.trace}; first: ${slowComposition[0]?.line ?? "none"}`,
+      ).toBeLessThanOrEqual(maxAllowedSpikes);
+    } finally {
+      if (session) await session.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  120_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "outside fuzz (20 fixed seeds): resume menu stays fast and matches output",
+  async () => {
+    const count = 1_000;
+    const fixture = createLargeCatalogFixture("fuzz", count);
+    const gateway = startFakeGateway([]);
+    const sizes: ReadonlyArray<readonly [number, number]> = [
+      [120, 40],
+      [80, 30],
+      [48, 24],
+      [100, 36],
+      [112, 48],
+    ];
+    const queryChars = ["s", "e", "n", "1", "0", "z", " "];
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume l00000000000`,
+        cwd: fixture.wsA,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-resume-fuzz-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: fixture.trace,
+          FX_TRACE_SCOPES: FUZZ_CATALOG_TRACE_SCOPES,
+          FX_UI_OBSERVE_DIR: undefined,
+        },
+        stderrPath: fixture.stderr,
+        width: 120,
+        height: 40,
+        startupWaitMs: 0,
+      });
+
+      await session.waitForPane(
+        (pane) => stripAnsi(pane).includes(`Sessions ${count}`) && stripAnsi(pane).includes("Restart fx there?"),
+        TIMEOUT * 2,
+      );
+      let frames = countWireFrames(fixture.trace);
+      await session.sendKeys("Up");
+      frames = await waitForNextWireFrame(fixture.trace, frames);
+      await session.waitForPane((pane) => !stripAnsi(pane).includes("Restart fx there?"), TIMEOUT);
+
+      const fuzzStartOffset = readTraceFile(fixture.trace).length;
+      let emptyPhaseEndOffset = fuzzStartOffset;
+      let currentCols = 120;
+      let currentQuery = "";
+      let seedsCompleted = 0;
+
+      for (let seed = 20261500; seed <= 20261519; seed += 1) {
+        const rand = makeSeededRng(seed);
+        const allowQueryEdits = seed >= 20261510;
+        const steps = allowQueryEdits ? 4 : 3;
+
+        for (let step = 0; step < steps; step += 1) {
+          const paneBefore = stripAnsi(await session.capturePane());
+          const visibleSessionRows = paneBefore
+            .split("\n")
+            .filter((line) => /^\s+session\s+\d+\b/.test(line)).length;
+          const hasLoadMore = paneBefore.includes("Load more");
+          const canMove = visibleSessionRows + (hasLoadMore ? 1 : 0) >= 2;
+          const roll = rand();
+
+          if (!allowQueryEdits) {
+            if (roll < 0.78) {
+              const prev = countWireFrames(fixture.trace);
+              await session.sendKeys(rand() < 0.5 ? "Up" : "Down");
+              frames = await waitForNextWireFrame(fixture.trace, prev);
+            } else {
+              const choices = sizes.filter(([cols]) => cols !== currentCols);
+              const [nextCols, nextRows] = choices[Math.floor(rand() * choices.length)]!;
+              currentCols = nextCols;
+              frames = await resizeAndWait(session, fixture.trace, nextCols, nextRows);
+            }
+            continue;
+          }
+
+          if (roll < 0.35 && canMove) {
+            const prev = countWireFrames(fixture.trace);
+            const prevAttempts = countAttemptEnds(fixture.trace);
+            const key = rand() < 0.5 ? "Up" : "Down";
+            await session.sendKeys(key);
+            const advanced = await waitForCondition(
+              () => countWireFrames(fixture.trace) > prev || countAttemptEnds(fixture.trace) > prevAttempts,
+              10_000,
+              10,
+            );
+            expect(
+              advanced,
+              `seed=${seed} step=${step} key=${key} query=${JSON.stringify(currentQuery)} cols=${currentCols} rows=${visibleSessionRows} stalled\n${paneBefore}`,
+            ).toBe(true);
+            frames = countWireFrames(fixture.trace);
+          } else if (roll < 0.65 && currentQuery.length < 5) {
+            const ch = queryChars[Math.floor(rand() * queryChars.length)]!;
+            currentQuery += ch;
+            const prev = countWireFrames(fixture.trace);
+            await session.sendLiteral(ch);
+            frames = await waitForNextWireFrame(fixture.trace, prev);
+            await session.waitForPane(
+              (pane) =>
+                stripAnsi(pane).includes("Sessions ") &&
+                !stripAnsi(pane).includes("Loading sessions…") &&
+                hasExactTwoDividers(pane, currentCols),
+              TIMEOUT,
+            );
+          } else if (roll < 0.85 && currentQuery.length > 0) {
+            currentQuery = currentQuery.slice(0, -1);
+            const prev = countWireFrames(fixture.trace);
+            await session.sendKeys("BSpace");
+            frames = await waitForNextWireFrame(fixture.trace, prev);
+            await session.waitForPane(
+              (pane) =>
+                stripAnsi(pane).includes("Sessions ") &&
+                !stripAnsi(pane).includes("Loading sessions…") &&
+                hasExactTwoDividers(pane, currentCols),
+              TIMEOUT,
+            );
+          } else {
+            const choices = sizes.filter(([cols]) => cols !== currentCols);
+            const [nextCols, nextRows] = choices[Math.floor(rand() * choices.length)]!;
+            currentCols = nextCols;
+            frames = await resizeAndWait(session, fixture.trace, nextCols, nextRows);
+          }
+        }
+
+        const lines = trimmedPaneLines(await session.capturePane());
+        const header = lines.find((line) => line.startsWith("Sessions "));
+        expect(header, `Missing Sessions header after seed ${seed}`).toBeDefined();
+        const countMatch = header!.match(/^Sessions\s+(\d+)\b/);
+        expect(countMatch, `Malformed header "${header}" after seed ${seed}`).not.toBeNull();
+        const shownCount = Number(countMatch![1]);
+        expect(shownCount).toBeGreaterThanOrEqual(0);
+        expect(shownCount).toBeLessThanOrEqual(count);
+        expect(header!.includes("[All workspaces]") || header!.includes("[Current workspace]")).toBe(true);
+
+        const visibleIndices: number[] = [];
+        for (const line of lines) {
+          const rowMatch = line.match(/^\s+session\s+(\d+)\s+/);
+          if (rowMatch) visibleIndices.push(Number(rowMatch[1]));
+        }
+        for (let i = 1; i < visibleIndices.length; i += 1) {
+          expect(visibleIndices[i]!, `Out-of-order rows after seed ${seed}: ${visibleIndices.join(",")}`).toBeLessThan(
+            visibleIndices[i - 1]!,
+          );
+        }
+        if (!allowQueryEdits) {
+          // Keep all 1,000 sessions loaded throughout the empty-query phase.
+          expect(shownCount).toBe(count);
+          expect(visibleIndices.length).toBeGreaterThan(0);
+        } else if (shownCount === 0) {
+          const joined = lines.join("\n");
+          expect(joined.includes("No sessions found.") || joined.includes("Loading sessions…")).toBe(true);
+        } else {
+          expect(visibleIndices.length).toBeGreaterThan(0);
+        }
+        seedsCompleted += 1;
+        if (seed === 20261509) emptyPhaseEndOffset = readTraceFile(fixture.trace).length;
+      }
+
+      expect(seedsCompleted).toBe(20);
+      expect(frames).toBeGreaterThan(0);
+      expect(readFileSync(fixture.stderr, "utf8")).toBe("");
+
+      const fullTrace = readTraceFile(fixture.trace);
+      expect(fullTrace).not.toContain("attempt_restore outcome=error");
+      const emptyPhase = parseResumeFrameTrace(fullTrace.slice(fuzzStartOffset, emptyPhaseEndOffset));
+      const emptyDurs = emptyPhase.attempts.filter((entry) => entry.outcome === "committed").map((entry) => entry.durMs);
+      const emptyP50Ms = percentile(emptyDurs, 0.5);
+      const emptyP80Ms = percentile(emptyDurs, 0.8);
+      const emptySlow = emptyPhase.slowPasses.filter((entry) => entry.frames > 0 && entry.compUs >= MAX_COMPOSITION_US);
+      const emptyAllowed = Math.max(2, Math.floor(emptyDurs.length * 0.25));
+
+      const allPhase = parseResumeFrameTrace(fullTrace.slice(fuzzStartOffset));
+      const allDurs = allPhase.attempts.filter((entry) => entry.outcome === "committed").map((entry) => entry.durMs);
+      const allP50Ms = percentile(allDurs, 0.5);
+      const allP90Ms = percentile(allDurs, 0.9);
+      const allSlow = allPhase.slowPasses.filter((entry) => entry.frames > 0 && entry.compUs >= MAX_COMPOSITION_US);
+      const maxCompUs = allSlow.reduce((best, entry) => Math.max(best, entry.compUs), 0);
+      const allAllowed = Math.max(3, Math.floor(allDurs.length * 0.15));
+
+      expect(emptyDurs.length).toBeGreaterThanOrEqual(20);
+      expect(
+        emptyP50Ms,
+        `Empty-query 1000-session fuzz p50 was ${emptyP50Ms} ms (limit < 15 ms, p80=${emptyP80Ms} ms) in ${fixture.trace}`,
+      ).toBeLessThan(15);
+      expect(
+        emptyP80Ms,
+        `Empty-query 1000-session fuzz p80 was ${emptyP80Ms} ms (limit < 25 ms, p50=${emptyP50Ms} ms) in ${fixture.trace}`,
+      ).toBeLessThan(25);
+      expect(
+        emptySlow.length,
+        `Found ${emptySlow.length}/${emptyDurs.length} slow_pass frames during 1000-session fuzz phase (allowed <= ${emptyAllowed}) in ${fixture.trace}; first: ${emptySlow[0]?.line ?? "none"}`,
+      ).toBeLessThanOrEqual(emptyAllowed);
+      expect(
+        allP50Ms,
+        `Full 20-seed fuzz p50 was ${allP50Ms} ms (limit < 15 ms, p90=${allP90Ms} ms) in ${fixture.trace}`,
+      ).toBeLessThan(15);
+      expect(
+        allP90Ms,
+        `Full 20-seed fuzz p90 was ${allP90Ms} ms (limit < 25 ms, p50=${allP50Ms} ms) in ${fixture.trace}`,
+      ).toBeLessThan(25);
+      expect(
+        allSlow.length,
+        `Found ${allSlow.length}/${allDurs.length} slow_pass composition frames across 20 fuzz seeds (max comp_us=${maxCompUs}, p50=${allP50Ms}ms, p90=${allP90Ms}ms, allowed <= ${allAllowed}) in ${fixture.trace}; first: ${allSlow[0]?.line ?? "none"}`,
+      ).toBeLessThanOrEqual(allAllowed);
+    } finally {
+      if (session) await session.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  180_000,
 );
