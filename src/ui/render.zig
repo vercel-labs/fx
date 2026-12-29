@@ -64,15 +64,21 @@ pub const ActiveStyles = struct {
     diff_removed_word_style: []const u8,
 };
 
-var styles_trace: shared_theme.SyncTrace = .{};
+var styles_mutex: std.Io.Mutex = .init;
+var styles_trace: shared_theme.SyncTrace = .{ .mutex = &styles_mutex };
 
 pub noinline fn currentStyles() ActiveStyles {
-    var out: ActiveStyles = undefined;
-    inline for (@typeInfo(ActiveStyles).@"struct".field_names) |name| {
-        @field(out, name) = @field(@This(), name);
-    }
-    styles_trace.readUnsync("theme.styles.read", out.is_light);
-    return out;
+    const snap = blk: {
+        var guard = styles_trace.lock(&styles_mutex);
+        defer guard.unlock();
+        var out: ActiveStyles = undefined;
+        inline for (@typeInfo(ActiveStyles).@"struct".field_names) |name| {
+            @field(out, name) = @field(@This(), name);
+        }
+        break :blk .{ .styles = out, .tok = styles_trace.readGen(&guard) };
+    };
+    styles_trace.emitRead("theme.styles.read", snap.tok, snap.styles.is_light);
+    return snap.styles;
 }
 var active_terminal_background: ?TerminalRgb = null;
 
@@ -149,30 +155,35 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null;
     const next_added_marker = if (!theme_selected) "" else if (truecolor_enabled) theme.diff_added_marker_truecolor else theme.diff_added_marker_fallback;
     const next_removed_marker = if (!theme_selected) "" else if (truecolor_enabled) theme.diff_removed_marker_truecolor else theme.diff_removed_marker_fallback;
-    is_light = theme.light;
-    divider_style = theme.divider_style;
-    hint_style = theme.hint_style;
-    statusline_style = theme.statusline_style;
-    tag_style = theme.tag_style;
-    subtitle_style = theme.subtitle_style;
-    system_notice_label_style = theme.system_notice_label_style;
-    system_notice_text_style = theme.system_notice_text_style;
-    dim_style = theme.dim_style;
-    warning_style = theme.warning_style;
-    green_style = theme.green_style;
-    red_style = theme.red_style;
-    failure_style = next_failure;
-    diff_added_style = theme.diff_added_style;
-    diff_removed_style = theme.diff_removed_style;
-    diff_added_marker_style = next_added_marker;
-    diff_removed_marker_style = next_removed_marker;
-    approval_button_inactive_style = theme.approval_button_inactive_style;
-    selected_completion_style = theme.selected_completion_style;
-    permission_auto_style = theme.permission_auto_style;
-    accent_style = theme.accent_style;
-    diff_added_word_style = theme.diff_added_word_style;
-    diff_removed_word_style = theme.diff_removed_word_style;
-    styles_trace.writeUnsync("theme.styles.publish", theme.light);
+    const tok = blk: {
+        var guard = styles_trace.lock(&styles_mutex);
+        defer guard.unlock();
+        is_light = theme.light;
+        divider_style = theme.divider_style;
+        hint_style = theme.hint_style;
+        statusline_style = theme.statusline_style;
+        tag_style = theme.tag_style;
+        subtitle_style = theme.subtitle_style;
+        system_notice_label_style = theme.system_notice_label_style;
+        system_notice_text_style = theme.system_notice_text_style;
+        dim_style = theme.dim_style;
+        warning_style = theme.warning_style;
+        green_style = theme.green_style;
+        red_style = theme.red_style;
+        failure_style = next_failure;
+        diff_added_style = theme.diff_added_style;
+        diff_removed_style = theme.diff_removed_style;
+        diff_added_marker_style = next_added_marker;
+        diff_removed_marker_style = next_removed_marker;
+        approval_button_inactive_style = theme.approval_button_inactive_style;
+        selected_completion_style = theme.selected_completion_style;
+        permission_auto_style = theme.permission_auto_style;
+        accent_style = theme.accent_style;
+        diff_added_word_style = theme.diff_added_word_style;
+        diff_removed_word_style = theme.diff_removed_word_style;
+        break :blk styles_trace.nextWrite(&guard);
+    };
+    styles_trace.emitWrite("theme.styles.publish", tok, theme.light);
 
     const shown_background = shownBackground(theme);
     shared_theme.noteShownBackground(if (shown_background != null) theme.light else null);
@@ -565,6 +576,7 @@ fn appendSessionStatusSegments(
     model_supports_effort: bool,
     fast_indicator_active: bool,
     statusline: StatuslineItems,
+    status_style: []const u8,
 ) void {
     var model_buf: [96]u8 = undefined;
     var routed_model_buf: [96]u8 = undefined;
@@ -575,7 +587,7 @@ fn appendSessionStatusSegments(
     }
     if (statusline.ultrafast_indicator_active) {
         var marker_buf: [64]u8 = undefined;
-        const marker = std.mem.print(&marker_buf, "{s}{s}{s}", .{ ultrafastMarkerStyle(), fast_marker, statusline_style }) catch fast_marker;
+        const marker = std.mem.print(&marker_buf, "{s}{s}{s}", .{ ultrafastMarkerStyle(), fast_marker, status_style }) catch fast_marker;
         appendStatusSegment(out, end, marker);
     } else if (fast_indicator_active) {
         appendStatusSegment(out, end, fast_marker);
@@ -609,23 +621,24 @@ pub fn buildSessionStatusLine(
     width: u16,
     out: []u8,
 ) []const u8 {
+    const status_style = currentStyles().statusline_style;
     var end: usize = 0;
     const status_limit = @min(@as(usize, width), out.len);
-    appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, false, statusline);
+    appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, false, statusline, status_style);
     if (width == 0) return "";
     // A cut leaves out the sequences of the first character it leaves out,
     // so the Ultrafast marker's color does not open with nothing after it.
     // A cut right after the marker leaves out the status style that the
     // marker ends with, too, so the line ends with it again.
     const kept = display_width.cutPrefixIgnoringAnsi(out[0..end], width);
-    if (kept.len == end or statusline_style.len == 0) return kept;
+    if (kept.len == end or status_style.len == 0) return kept;
     const last_escape = std.mem.findScalarLast(u8, kept, 0x1b) orelse return kept;
-    if (std.mem.findLast(u8, kept, statusline_style)) |at| {
-        if (last_escape >= at and last_escape < at + statusline_style.len) return kept;
+    if (std.mem.findLast(u8, kept, status_style)) |at| {
+        if (last_escape >= at and last_escape < at + status_style.len) return kept;
     }
-    if (kept.len + statusline_style.len > out.len) return kept;
-    @memcpy(out[kept.len..][0..statusline_style.len], statusline_style);
-    return out[0 .. kept.len + statusline_style.len];
+    if (kept.len + status_style.len > out.len) return kept;
+    @memcpy(out[kept.len..][0..status_style.len], status_style);
+    return out[0 .. kept.len + status_style.len];
 }
 
 /// Builds the hint line from the segments that suit `width` columns. It is not
@@ -657,7 +670,7 @@ pub fn buildHintLine(
     if (leadingPermissionModeFits(status_limit, permission_label, model_label)) {
         appendStatusSegment(out, &end, permission_label);
     }
-    appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, fast_indicator_active, statusline);
+    appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, fast_indicator_active, statusline, statusline_style);
     return out[0..end];
 }
 

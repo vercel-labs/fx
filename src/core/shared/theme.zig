@@ -14,6 +14,7 @@
 const std = @import("std");
 const cold_blob = @import("cold_blob.zig");
 const debug_trace = @import("debug_trace.zig");
+const io_mod = @import("io.zig");
 const text_utils = @import("text_utils.zig");
 
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
@@ -622,28 +623,58 @@ test "agentStyle keeps a name on one set color and leaves agents plain without a
 }
 
 /// Versioned semantic trace contract (`v=1`) for synchronized theme/style state.
-/// Emits strictly outside locks; reads deduplicate monotonically per generation.
+/// Acquires the bound leaf mutex (`lockUncancelable` / `defer unlock`), captures
+/// a generation token while held, and emits strictly after unlock.
 pub const SyncTrace = struct {
-    gen: std.atomic.Value(u32) = .init(1),
+    mutex: *const std.Io.Mutex,
+    gen: u32 = 1,
     last_read: std.atomic.Value(u32) = .init(0),
 
-    pub fn writeUnsync(self: *SyncTrace, event: []const u8, light: bool) void {
-        const g = self.gen.fetchAdd(1, .monotonic) +% 1;
-        if (debug_trace.isScopeEnabled("theme")) emit(event, g, "none", light);
+    pub const Token = struct { g: u32 };
+
+    const Guard = struct {
+        owner: ?*std.Io.Mutex,
+        zio: std.Io,
+
+        pub fn unlock(self: *Guard) void {
+            const m = self.owner orelse unreachable;
+            self.owner = null;
+            m.unlock(self.zio);
+        }
+    };
+
+    pub fn lock(self: *const SyncTrace, mutex: *std.Io.Mutex) Guard {
+        std.debug.assert(mutex == self.mutex);
+        const zio = io_mod.getIo();
+        mutex.lockUncancelable(zio);
+        return .{ .owner = mutex, .zio = zio };
     }
 
-    pub fn readUnsync(self: *SyncTrace, event: []const u8, light: bool) void {
+    pub fn nextWrite(self: *SyncTrace, guard: *const Guard) Token {
+        std.debug.assert(guard.owner == self.mutex);
+        self.gen +%= 1;
+        return .{ .g = self.gen };
+    }
+
+    pub fn readGen(self: *const SyncTrace, guard: *const Guard) Token {
+        std.debug.assert(guard.owner == self.mutex);
+        return .{ .g = self.gen };
+    }
+
+    pub fn emitWrite(_: *const SyncTrace, event: []const u8, tok: Token, light: bool) void {
+        if (debug_trace.isScopeEnabled("theme")) emit(event, tok.g, light);
+    }
+
+    pub fn emitRead(self: *SyncTrace, event: []const u8, tok: Token, light: bool) void {
         if (!debug_trace.isScopeEnabled("theme")) return;
-        const g = self.gen.load(.monotonic);
-        if (self.last_read.fetchMax(g, .monotonic) >= g) return;
-        emit(event, g, "none", light);
+        if (self.last_read.fetchMax(tok.g, .monotonic) >= tok.g) return;
+        emit(event, tok.g, light);
     }
 
-    noinline fn emit(event: []const u8, g: u32, sync: []const u8, light: bool) void {
-        debug_trace.logf("theme", "event={s} v=1 gen={d} sync={s} light={s}", .{
+    noinline fn emit(event: []const u8, g: u32, light: bool) void {
+        debug_trace.logf("theme", "event={s} v=1 gen={d} sync=mutex light={s}", .{
             event,
             g,
-            sync,
             if (light) "true" else "false",
         });
     }
@@ -652,18 +683,28 @@ pub const SyncTrace = struct {
 /// The theme currently applied to the process. Core producers that cannot
 /// import ui state read their colors through `current()`; `activate` is called
 /// by the ui layer whenever a theme is applied.
+var active_theme_mutex: std.Io.Mutex = .init;
 var active_theme: Theme = fx_dark;
-var theme_trace: SyncTrace = .{};
+var theme_trace: SyncTrace = .{ .mutex = &active_theme_mutex };
 
 pub noinline fn current() Theme {
-    const theme = active_theme;
-    theme_trace.readUnsync("theme.snapshot.read", theme.light);
-    return theme;
+    const snap = blk: {
+        var guard = theme_trace.lock(&active_theme_mutex);
+        defer guard.unlock();
+        break :blk .{ .theme = active_theme, .tok = theme_trace.readGen(&guard) };
+    };
+    theme_trace.emitRead("theme.snapshot.read", snap.tok, snap.theme.light);
+    return snap.theme;
 }
 
 pub noinline fn activate(theme: Theme) void {
-    active_theme = theme;
-    theme_trace.writeUnsync("theme.activate", theme.light);
+    const tok = blk: {
+        var guard = theme_trace.lock(&active_theme_mutex);
+        defer guard.unlock();
+        active_theme = theme;
+        break :blk theme_trace.nextWrite(&guard);
+    };
+    theme_trace.emitWrite("theme.activate", tok, theme.light);
 }
 
 /// The terminal's own light or dark mode, as the ui last detected it at
