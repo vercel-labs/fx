@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
@@ -2369,13 +2370,13 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
 }
 
 fn sessionMessageTargetForCall(arena: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error![]const u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, arena, arguments_json, .{
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, arguments_json, .{
         .duplicate_field_behavior = .@"error",
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return arena.dupe(u8, "session_message"),
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return arena.dupe(u8, "session_message");
     if (tool_args.optionalStringArg(parsed.value.object, "action")) |action| {
         if (std.mem.eql(u8, action, "list")) return arena.dupe(u8, "list");

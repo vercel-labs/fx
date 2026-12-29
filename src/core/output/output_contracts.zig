@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const build_options = @import("build_options");
 const experiment_build = @import("../config/experiment_build.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -3916,7 +3917,7 @@ pub const SessionSendSnapshot = struct {
     fn renderText(self: SessionSendSnapshot, alloc: Allocator) ![]u8 {
         const safe = text_utils.terminalSafeTextLine;
         var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try out.writer.print("{f} {f} {f}", .{
             safe(self.status),
             safe(self.target_id),
@@ -3934,7 +3935,7 @@ pub const SessionSendSnapshot = struct {
 
     fn renderJson(self: SessionSendSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         var j: JsonOut = .{ .w = &out.writer };
         try j.obj(.{
             .kind = strVal("session_send"),
