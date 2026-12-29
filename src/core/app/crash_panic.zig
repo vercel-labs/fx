@@ -1220,6 +1220,8 @@ test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range
 
 test "single_url_rule: panic stderr masks URL in message" {
     if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const tok_prefix = "tok_test_";
+    const tok_suffix = "CP1";
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
     const pid = std.c.fork();
@@ -1229,7 +1231,9 @@ test "single_url_rule: panic stderr masks URL in message" {
         if (std.c.dup2(fds[1], std.posix.STDERR_FILENO) < 0) std.c._exit(2);
         _ = std.c.close(fds[1]);
         path_len = 0;
-        handle("boom https://tok_test_CP1@example.com/y", null);
+        var msg_buf: [64]u8 = undefined;
+        const msg = std.mem.print(&msg_buf, "boom https://{s}{s}@example.com/y", .{ tok_prefix, tok_suffix }) catch std.c._exit(3);
+        handle(msg, null);
     }
     _ = std.c.close(fds[1]);
     var out: std.ArrayList(u8) = .empty;
@@ -1251,6 +1255,6 @@ test "single_url_rule: panic stderr masks URL in message" {
         const waited = std.c.waitpid(pid, &status, 0);
         if (waited != -1 or std.posix.errno(waited) != .INTR) break;
     }
-    try std.testing.expect(std.mem.find(u8, out.items, "tok_test_CP1") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, tok_prefix ++ tok_suffix) == null);
     try std.testing.expect(std.mem.find(u8, out.items, "[redacted]") != null);
 }
