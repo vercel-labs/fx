@@ -33,8 +33,9 @@ fn line_end(bytes: []const u8) usize {
     return bytes.len;
 }
 
-/// Told about each delivered data event, so a connection watch can measure
-/// how long a response body has been silent.
+/// Told about each ignored line (such as comment keepalives) and each
+/// delivered data event, so a connection watch can measure how long a
+/// response body has been silent.
 pub const Progress = struct {
     context: *anyopaque,
     mark_fn: *const fn (*anyopaque) void,
@@ -79,7 +80,10 @@ pub const Reader = struct {
             const line = if (self.first_line and std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
             self.first_line = false;
             switch (classify(line)) {
-                .ignored => self.ignored_count +|= 1,
+                .ignored => {
+                    self.ignored_count +|= 1;
+                    if (self.progress) |progress| progress.mark_fn(progress.context);
+                },
                 .boundary => if (saw_data) {
                     if (self.progress) |progress| progress.mark_fn(progress.context);
                     return self.data.items;

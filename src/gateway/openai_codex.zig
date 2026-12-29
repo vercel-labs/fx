@@ -474,7 +474,7 @@ fn consumeSseCallbacks(
     var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
     reducer.secrets = secrets;
-    var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .progress = progress };
+    var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .max_total_bytes = max_sse_aggregate_bytes, .progress = progress };
     defer sse.deinit(alloc);
     const stream_limits = responses_protocol.StreamLimits{
         .aggregate_bytes = limits.aggregate_bytes,
@@ -502,6 +502,7 @@ fn consumeSseCallbacks(
 fn mapReducerError(err: anyerror) anyerror {
     return switch (err) {
         error.EventTooLarge => error.OpenAICodexSseEventTooLarge,
+        error.StreamTooLarge => error.OpenAICodexResourceLimitExceeded,
         error.InvalidEvent => error.InvalidOpenAICodexSseEvent,
         error.MalformedEvent => error.MalformedOpenAICodexSseEvent,
         error.StreamIncomplete => error.OpenAICodexStreamIncomplete,

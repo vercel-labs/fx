@@ -6713,6 +6713,14 @@ fn traceSseTermination(trace: ?ResolvedModelTrace, cause: []const u8, finish_rea
     }
 }
 
+fn traceSseReadFailure(resolved_model_trace: ?ResolvedModelTrace, finish_reason: ?types.ProviderFinishReason, event_count: usize, ignored_count: usize) void {
+    const label = finish_reason_label(finish_reason);
+    debug_trace.logf("stream", "termination cause=read_failure finish_reason={s} events={d} ignored={d}", .{ label, event_count, ignored_count });
+    if (resolved_model_trace) |resolved| {
+        debug_trace.eventf("gateway", "sse_termination", resolved.ctx, "cause=read_failure finish_reason={s} events={d} ignored={d}", .{ label, event_count, ignored_count });
+    }
+}
+
 const SseFinishEvent = struct {
     finish_reason: types.ProviderFinishReason,
     raw: types.ProviderFinishRaw = .{},
@@ -7165,7 +7173,11 @@ fn consumeSseStreamBounded(
     var removed_compaction_block = false;
     var data_event_count: usize = 0;
 
-    scope.event_reader = .{ .max_event_bytes = max_sse_event_line_bytes, .max_total_bytes = max_total_bytes };
+    scope.event_reader = .{
+        .max_event_bytes = max_sse_event_line_bytes,
+        .max_total_bytes = max_total_bytes,
+        .progress = if (progress_watch) |watch| watch.progress() else null,
+    };
     scope.event_reader_live = true;
 
     while (true) {
@@ -7186,7 +7198,7 @@ fn consumeSseStreamBounded(
                     traceSseTermination(resolved_model_trace, "cancellation", finish_reason_holder);
                     break;
                 }
-                traceSseTermination(resolved_model_trace, "read_failure", finish_reason_holder);
+                traceSseReadFailure(resolved_model_trace, finish_reason_holder, data_event_count, scope.event_reader.ignored_count);
                 return error.ReadFailed;
             },
             else => return err,
@@ -7195,7 +7207,6 @@ fn consumeSseStreamBounded(
             traceSseTermination(resolved_model_trace, "eof_without_finish", finish_reason_holder);
             break;
         };
-        if (progress_watch) |watch| watch.markStreamProgress();
         if (std.mem.eql(u8, json_text, "[DONE]")) {
             traceSseTermination(resolved_model_trace, "done_without_finish", finish_reason_holder);
             break;
