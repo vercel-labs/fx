@@ -91,36 +91,89 @@ pub const IgnoreFiles = struct {
     unavailable: bool = false,
 };
 
+const IgnoreSource = enum { git_dir, common_dir, config, excludes_file, info_exclude };
+const IgnorePolicy = enum { contained, user_follow, uncontained };
+const IgnoreOutcome = enum { loaded, missing, unavailable };
+const IgnoreResultOutcome = enum { ok, unavailable };
+const IgnoreReason = enum {
+    ok,
+    no_repo,
+    enclosing_repo,
+    root_unavailable,
+    git_entry_unsafe,
+    git_entry_unavailable,
+    invalid_git_file,
+    git_dir_uncontained,
+    common_dir_uncontained,
+    config_unavailable,
+    excludes_file_unavailable,
+    info_exclude_unavailable,
+};
+
+fn traceIgnoreSource(source: IgnoreSource, policy: IgnorePolicy, outcome: IgnoreOutcome) void {
+    const fmt = "schema=1 source={t} policy={t} outcome={t}";
+    debug_trace.eventf("indexer", "ignore_source_read", .{}, fmt, .{ source, policy, outcome });
+}
+
+fn finishIgnoreFiles(result: IgnoreFiles, reason: IgnoreReason) IgnoreFiles {
+    const out: IgnoreResultOutcome = if (result.unavailable) .unavailable else .ok;
+    const fmt = "schema=1 outcome={t} reason={t} excludes_loaded={} info_loaded={}";
+    const args = .{ out, reason, result.excludes_file != null, result.info_exclude != null };
+    debug_trace.eventf("indexer", "ignore_files_resolved", .{}, fmt, args);
+    return result;
+}
+
 /// Reads the excludes sources the way the scan reads them: through the same layout, config
 /// and settings, with the same follow rule for `core.excludesFile`. Read only. The bytes
 /// belong to `arena`.
 pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error!IgnoreFiles {
     const found = (layout.discover(arena, workspace_root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidGitFile => return .{ .unavailable = true },
-    }) orelse return .{};
+        error.InvalidGitFile => return finishIgnoreFiles(.{ .unavailable = true }, .invalid_git_file),
+    }) orelse return finishIgnoreFiles(.{}, .no_repo);
     const context = try git_config.Context.fromEnvironment(arena, found);
     const loaded = try git_config.loadAll(arena, &context);
     const settings = try git_config.ignoreSettings(arena, loaded, &context);
     var result: IgnoreFiles = .{ .unavailable = loaded.unavailable.len > 0 or settings.invalid.len > 0 };
+    var reason: IgnoreReason = if (result.unavailable) .config_unavailable else .ok;
+    traceIgnoreSource(.config, .uncontained, if (result.unavailable) .unavailable else .loaded);
     if (settings.excludes_file) |path| {
-        const outcome = if (settings.excludes_file_follows_symlinks)
+        const policy: IgnorePolicy = if (settings.excludes_file_follows_symlinks) .user_follow else .uncontained;
+        const outcome = if (policy == .user_follow)
             try bounded_read.readUserAbsolute(arena, path, ignore.max_pattern_file_bytes)
         else
             try bounded_read.readAbsolute(arena, path, ignore.max_pattern_file_bytes);
+        var kind: IgnoreOutcome = .missing;
         switch (outcome) {
-            .content => |content| result.excludes_file = content,
+            .content => |content| {
+                result.excludes_file = content;
+                kind = .loaded;
+            },
             .missing => {},
-            .unavailable => result.unavailable = true,
+            .unavailable => {
+                if (reason == .ok) reason = .excludes_file_unavailable;
+                result.unavailable = true;
+                kind = .unavailable;
+            },
         }
+        traceIgnoreSource(.excludes_file, policy, kind);
     }
     const info_exclude = try sources_mod.infoExcludePath(arena, found.common_dir);
+    var info_kind: IgnoreOutcome = .missing;
     switch (try bounded_read.readAbsolute(arena, info_exclude, ignore.max_pattern_file_bytes)) {
-        .content => |content| result.info_exclude = content,
+        .content => |content| {
+            result.info_exclude = content;
+            info_kind = .loaded;
+        },
         .missing => {},
-        .unavailable => result.unavailable = true,
+        .unavailable => {
+            if (reason == .ok) reason = .info_exclude_unavailable;
+            result.unavailable = true;
+            info_kind = .unavailable;
+        },
     }
-    return result;
+    traceIgnoreSource(.info_exclude, .uncontained, info_kind);
+    return finishIgnoreFiles(result, reason);
 }
 
 const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
