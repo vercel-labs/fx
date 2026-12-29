@@ -20464,7 +20464,12 @@ fn processQueuedPromptLoop(
             else
                 runtime_parallel_execution.LeadingGroup{};
             for (0..parallel_group.len) |offset| {
-                if (context_deferred_calls[tool_call_index + offset]) {
+                // Keep route- and required-vision-blocked calls on the serial path, which skips visible tool status.
+                const route_blocked = switch (prepared_tool_calls[tool_call_index + offset]) {
+                    .blocked => |blocked| blocked.kind == .route_unavailable or blocked.kind == .required_vision,
+                    .ready, .provider_executed => false,
+                };
+                if (context_deferred_calls[tool_call_index + offset] or route_blocked) {
                     parallel_group.len = offset;
                     break;
                 }
