@@ -6,13 +6,16 @@ import { appendFileSync, readFileSync } from "node:fs";
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
-type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[] } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
+type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
+const { answers, pingSeconds, reviewerQuotes, models: listedModels }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[] } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
+const usageOf = (a?: Answer) => a?.inputTokens === undefined ? usage : { inputTokens: { total: a.inputTokens, noCache: a.inputTokens, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
-const end = (raw: string) => ({ type: "finish", finishReason: { unified: raw, raw }, usage });
-const call = (toolCallId: string, toolName: string, input: object) => sse({ type: "tool-call", toolCallId, toolName, input }, end("tool-calls"));
+const end = (raw: string, a?: Answer) => ({ type: "finish", finishReason: { unified: raw, raw }, usage: usageOf(a) });
+const reasoningOf = (a: Answer, id: string) => a.encryptedReasoningBytes ? [{ type: "reasoning-start", id }, { type: "reasoning-end", id, providerMetadata: { openai: { reasoningEncryptedContent: "Q".repeat(a.encryptedReasoningBytes) } } }] : [];
+const call = (toolCallId: string, toolName: string, input: object, a?: Answer) => sse(...(a ? reasoningOf(a, `r_${toolCallId}`) : []), { type: "tool-call", toolCallId, toolName, input }, end("tool-calls", a));
 const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"].map((id) => ({
   id, type: "language", owned_by: "anthropic", tags: ["explicit-caching", "reasoning", "tool-use", "vision", "file-input"], context_window: 1_000_000, max_tokens: 64_000,
   reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
@@ -20,7 +23,10 @@ const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5
 // A story that lists its own models gets plain ones, so picking one needs no
 // effort or speed choice after it.
 const models = listedModels
-  ? listedModels.map((id) => ({ id, type: "language", owned_by: "anthropic", tags: ["tool-use"], context_window: 1_000_000, max_tokens: 64_000 }))
+  ? listedModels.map((item) => {
+      const m = typeof item === "string" ? { id: item } : item;
+      return { id: m.id, type: "language", owned_by: m.id.includes("/") ? m.id.split("/")[0] : "anthropic", tags: m.tags ?? ["tool-use"], context_window: m.contextWindow ?? 1_000_000, max_tokens: m.maxTokens ?? 64_000 };
+    })
   : defaultModels;
 
 // The answer limit, and a hash of all the other bytes.
@@ -79,14 +85,21 @@ Bun.serve({
     requests.push({ rest, headers });
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
-    seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"] });
+    seen("request", {
+      n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"],
+      compacted: body.includes("<compacted_conversation>"),
+      summary: body.includes("You write compaction notes") || body.includes("Write the compaction notes"),
+      opaque: body.includes("reasoningEncryptedContent"),
+    });
     if (answer.seconds) await clock.hold(answer.seconds);
     if (answer.status) {
       seen("refused", { status: answer.status, chat });
       return Response.json(answer.body ?? {}, { status: answer.status, headers: { "content-type": "application/json" } });
     }
     if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
-    return answer.tool ? call(`call_${++calls}`, answer.tool, answer.input!) : sse({ type: "text-delta", id: "a", delta: answer.say }, end("stop"));
+    return answer.tool
+      ? call(`call_${++calls}`, answer.tool, answer.input!, answer)
+      : sse(...reasoningOf(answer, `r_${requests.length}`), { type: "text-delta", id: "a", delta: answer.say }, end("stop", answer));
   },
 });
 seen("ready");
