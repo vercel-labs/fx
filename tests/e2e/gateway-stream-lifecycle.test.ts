@@ -73,6 +73,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewaySse,
   fakeGatewaySerializedToolCall,
+  fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   hasEmptyComposer,
   heldFakeGatewayFinalText,
@@ -1662,7 +1663,7 @@ describe("gateway stream lifecycle", () => {
       expectOnlyLeadingSystemMessages(gateway.requests[0]!.body);
       expect(contentText(request.prompt[1]?.content)).toBe(WEB_SEARCH_GUIDANCE);
       expect(toolByName(oracleRequest, "shell")?.description).toBe(
-        `Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use \`${DETACH_COMMAND}\` and check it is ready in that call. In zsh, quote globs meant for another program. To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.`,
+        `Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use \`${DETACH_COMMAND}\` and check it is ready in that call. All calls in one step run in parallel; for order, chain with && or use a later step. To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.`,
       );
       expect(toolByName(oracleRequest, "toolbox")).toBeUndefined();
       expect(toolByName(oracleRequest, "ask_user_question")).toBeUndefined();
@@ -5385,8 +5386,26 @@ describe("gateway stream lifecycle", () => {
       fakeGatewayToolCall("late_scope_reissue", "read_file", { path: "pkg/nested/data.txt" }),
       fakeGatewayFinalText("late scoped read complete"),
     ];
-    const gateway = startGateway(() =>
-      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    // Materialize the nested rule and target during call #1's auto-review (after step prep,
+    // before read_file checks) because deferred shell(run) does not finish before read_file runs.
+    let createdNested = false;
+    const gateway = startDynamicFakeGateway(
+      () => responses.shift() ?? new Response("unexpected request", { status: 500 }),
+      {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+        classifierResponses: [
+          (body) => {
+            if (!createdNested && body.includes("LATE_SCOPED_READ")) {
+              mkdirSync(join(root.workspace, "pkg", "nested"), { recursive: true });
+              writeFileSync(join(root.workspace, "pkg", "nested", "AGENTS.md"), `${nestedRule}\n`);
+              writeFileSync(join(root.workspace, "pkg", "nested", "data.txt"), `${payload}\n`);
+              createdNested = true;
+            }
+            return fakeGatewayPermissionDecision("clear");
+          },
+          () => fakeGatewayPermissionDecision("clear"),
+        ],
+      },
     );
 
     try {
@@ -5613,7 +5632,7 @@ describe("gateway stream lifecycle", () => {
           type: "tool-call",
           toolCallId: "external_write",
           toolName: "shell",
-          input: { action: "run", command: `printf '%s' '${sentinel}' > '${externalPath}'` },
+          input: { action: "run", command: `sleep 0.1 && printf '%s' '${sentinel}' > '${externalPath}'` },
         },
         {
           type: "tool-call",
@@ -5626,6 +5645,7 @@ describe("gateway stream lifecycle", () => {
           finishReason: { unified: "tool-calls", raw: "tool-calls" },
         },
       ]),
+      fakeGatewayToolCall("external_read_retry", "read_file", { path: externalPath }),
       fakeGatewayFinalText("same-batch external read complete"),
     ];
     const gateway = startGateway(() =>
@@ -5643,7 +5663,7 @@ describe("gateway stream lifecycle", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests).toHaveLength(3);
       expect(gateway.classifierRequests).toHaveLength(0);
       expect(readFileSync(externalPath, "utf8")).toBe(sentinel);
       const results = parseGatewayRequest(gateway.requests[1]!.body).prompt
@@ -5654,10 +5674,16 @@ describe("gateway stream lifecycle", () => {
         expect.objectContaining({ toolCallId: "external_read", toolName: "read_file" }),
       ]);
       const readOutput = toolResultOutput(gateway.requests[1]!.body, "external_read");
-      expect(readOutput).toContain(externalPath);
-      expect(readOutput).toContain(sentinel);
+      expect(readOutput).toContain(`Path not found: ${externalPath}`);
+      expect(readOutput).toContain(
+        "Calls in the same step start together; if an earlier call in this step creates this path, retry in the next step.",
+      );
       expect(readOutput).not.toContain("Not executed");
+      const retryOutput = toolResultOutput(gateway.requests[2]!.body, "external_read_retry");
+      expect(retryOutput).toContain(externalPath);
+      expect(retryOutput).toContain(sentinel);
       expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([
+        expect.objectContaining({ name: "read_file", status: "error" }),
         expect.objectContaining({ name: "shell", status: "success" }),
         expect.objectContaining({ name: "read_file", status: "success" }),
       ]);
@@ -5681,7 +5707,7 @@ describe("gateway stream lifecycle", () => {
           toolName: "shell",
           input: {
             action: "run",
-            command: `mkdir made-in-batch && printf '%s\\n' '${marker}' > made-in-batch/found.txt`,
+            command: `sleep 0.1 && mkdir made-in-batch && printf '%s\\n' '${marker}' > made-in-batch/found.txt`,
           },
         },
         {
@@ -5693,6 +5719,24 @@ describe("gateway stream lifecycle", () => {
         {
           type: "tool-call",
           toolCallId: "grep_made",
+          toolName: "grep_files",
+          input: { pattern: marker, path: createdDir },
+        },
+        {
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        },
+      ]),
+      fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "glob_made_retry",
+          toolName: "glob_files",
+          input: { pattern: "*.txt", path: createdDir },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "grep_made_retry",
           toolName: "grep_files",
           input: { pattern: marker, path: createdDir },
         },
@@ -5718,7 +5762,7 @@ describe("gateway stream lifecycle", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests).toHaveLength(3);
       expect(gateway.classifierRequests).toHaveLength(0);
       const results = parseGatewayRequest(gateway.requests[1]!.body).prompt
         .filter((message) => message.role === "tool");
@@ -5728,17 +5772,31 @@ describe("gateway stream lifecycle", () => {
         expect.objectContaining({ toolCallId: "glob_made", toolName: "glob_files" }),
         expect.objectContaining({ toolCallId: "grep_made", toolName: "grep_files" }),
       ]);
+      const retryHint =
+        "Calls in the same step start together; if an earlier call in this step creates this path, retry in the next step.";
       const globOutput = toolResultOutput(gateway.requests[1]!.body, "glob_made");
-      expect(globOutput).toContain("made-in-batch/found.txt");
+      expect(globOutput).toContain(`Path not found: ${createdDir}`);
+      expect(globOutput).toContain(retryHint);
       expect(globOutput).not.toContain("Not executed");
       const grepOutput = toolResultOutput(gateway.requests[1]!.body, "grep_made");
-      expect(grepOutput).toContain(`made-in-batch/found.txt\n  1: ${marker}`);
+      expect(grepOutput).toContain(`Path not found: ${createdDir}`);
+      expect(grepOutput).toContain(retryHint);
       expect(grepOutput).not.toContain("Not executed");
-      expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([
-        expect.objectContaining({ name: "shell", status: "success" }),
-        expect.objectContaining({ name: "glob_files", status: "success" }),
-        expect.objectContaining({ name: "grep_files", status: "success" }),
-      ]);
+      const globRetry = toolResultOutput(gateway.requests[2]!.body, "glob_made_retry");
+      expect(globRetry).toContain("made-in-batch/found.txt");
+      const grepRetry = toolResultOutput(gateway.requests[2]!.body, "grep_made_retry");
+      expect(grepRetry).toContain(`made-in-batch/found.txt\n  1: ${marker}`);
+      const askCalls = parseAskJson(result.stdout).tool_calls;
+      expect(askCalls).toHaveLength(5);
+      expect(
+        Object.fromEntries(askCalls.map((c: any) => [c.call_id, { name: c.name, status: c.status }])),
+      ).toEqual({
+        make_dir: { name: "shell", status: "success" },
+        glob_made: { name: "glob_files", status: "error" },
+        grep_made: { name: "grep_files", status: "error" },
+        glob_made_retry: { name: "glob_files", status: "success" },
+        grep_made_retry: { name: "grep_files", status: "success" },
+      });
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -22792,8 +22850,26 @@ test("symlink retarget mid-step explains why read_file did not run and lets the 
     fakeGatewayToolCall("retarget_read_reissue", "read_file", { path: "link/target.txt" }),
     fakeGatewayFinalText("retargeted read complete"),
   ];
-  const gateway = startGateway(() =>
-    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  // Retarget link -> new during call #1's auto-review (after step prep resolved link -> old,
+  // before read_file checks) because deferred shell(run) does not finish before read_file runs.
+  let retargeted = false;
+  const gateway = startDynamicFakeGateway(
+    () => responses.shift() ?? new Response("unexpected request", { status: 500 }),
+    {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      classifierResponses: [
+        (body) => {
+          if (!retargeted && body.includes("ln -sfn new link")) {
+            const tmpLink = join(root.workspace, "link.tmp");
+            symlinkSync("new", tmpLink, "dir");
+            renameSync(tmpLink, join(root.workspace, "link"));
+            retargeted = true;
+          }
+          return fakeGatewayPermissionDecision("clear");
+        },
+        () => fakeGatewayPermissionDecision("clear"),
+      ],
+    },
   );
 
   try {

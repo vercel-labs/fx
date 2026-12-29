@@ -7,7 +7,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
 type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string };
-const { answers, pingSeconds }: { answers: Answer[]; pingSeconds: number } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+const { answers, pingSeconds, reviewerQuotes }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
@@ -49,7 +49,7 @@ Bun.serve({
     if (path.endsWith("/evaluation-model")) { seen("review"); return Response.json({ answers: { decision: { type: "choice", choice: "clear", probabilities: { clear: 0.99, caution: 0.01 } } }, rounding: { probabilityDecimals: 2, scoreDecimals: 2 }, usage: { inputTokens: 100, outputTokens: 10 }, warnings: [], providerMetadata: { typesafe: { confidence: { decision: 0.97 } } } }); }
     if (req.method !== "POST") return new Response("not found", { status: 404 });
     const body = await req.text();
-    if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", { risk: "low", decision: "clear", rationale: "fine" }); }
+    if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", reviewerQuotes ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" }); }
     if (body.includes("Generate a short title")) return sse(end("stop"));
     const { limit, rest } = limitOf(body), headers = headersOf(req.headers), chat = headers["x-ai-trace-kind"] === "subagent" ? "subagent" : "main";
     if (limit === 1) {

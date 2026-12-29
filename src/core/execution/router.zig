@@ -10,7 +10,6 @@ const local_executor = @import("local_executor.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const launch = @import("../runner/runner.zig");
 
-pub const RouteKind = local_executor.RouteKind;
 pub const PreparedCommandRoute = local_executor.PreparedCommand;
 const RoutedCommandResult = local_executor.CommandResult;
 
@@ -33,7 +32,7 @@ pub fn prepareAuthorizedRoute(
     return switch (authority) {
         .direct_only => |fingerprint| blk: {
             if (!fingerprint.matches(command_ctx)) return error.CommandAdmissionChanged;
-            if (!host_target.is_wasm and command_ctx.placement != .local) break :blk try placedRoute(alloc, command_ctx, null, null);
+            if (!host_target.is_wasm and command_ctx.placement != .local) break :blk try placedRoute(alloc, command_ctx, null);
             var admission = command_effect.plan(
                 alloc,
                 command_ctx.command,
@@ -57,7 +56,7 @@ pub fn prepareAuthorizedRoute(
                 return error.CommandAuthorityContextMismatch;
             }
             if (!host_target.is_wasm and command_ctx.placement != .local) {
-                break :blk try placedRoute(alloc, command_ctx, shell.source, shell.grant_epoch);
+                break :blk try placedRoute(alloc, command_ctx, shell.grant_epoch);
             }
             if (command_ctx.environment.requiresShellRoute()) {
                 debug_trace.logf(
@@ -70,8 +69,6 @@ pub fn prepareAuthorizedRoute(
                 );
                 break :blk .{ .approved_shell = .{
                     .command_ctx = command_ctx,
-                    .reason = .dynamic_shell,
-                    .source = shell.source,
                     .grant_epoch = shell.grant_epoch,
                 } };
             }
@@ -83,8 +80,6 @@ pub fn prepareAuthorizedRoute(
                 command_ctx.target_os,
             ) catch break :blk .{ .approved_shell = .{
                 .command_ctx = command_ctx,
-                .reason = .planning_failure,
-                .source = shell.source,
                 .grant_epoch = shell.grant_epoch,
             } };
             switch (admission) {
@@ -96,8 +91,6 @@ pub fn prepareAuthorizedRoute(
                     debug_trace.logf("core", "shell.run authority=shell_allowed source={s} route=approved_shell reason={s}", .{ @tagName(shell.source), @tagName(reason) });
                     break :blk .{ .approved_shell = .{
                         .command_ctx = command_ctx,
-                        .reason = reason,
-                        .source = shell.source,
                         .grant_epoch = shell.grant_epoch,
                     } };
                 },
@@ -112,7 +105,6 @@ pub fn prepareAuthorizedRoute(
 fn placedRoute(
     alloc: std.mem.Allocator,
     command_ctx: command_admission.CommandContext,
-    source: ?command_admission.ShellAuthorizationSource,
     grant_epoch: ?u64,
 ) !PreparedCommandRoute {
     // WASM hosts never place a command (A4), so no launch exists there.
@@ -134,8 +126,6 @@ fn placedRoute(
     );
     return .{ .approved_shell = .{
         .command_ctx = command_ctx,
-        .reason = .dynamic_shell,
-        .source = source,
         .grant_epoch = grant_epoch,
         .run_command = run_command,
         .termination_grace_ms = @as(i64, sandbox.grace_ms),
@@ -150,22 +140,9 @@ pub fn executePreparedRoute(
     return local_executor.executePreparedCommand(cfg, alloc, route);
 }
 
-fn executePlannedCommand(
-    cfg: command_runner.Config,
-    alloc: std.mem.Allocator,
-    command_ctx: command_admission.CommandContext,
-    authority: command_admission.CommandExecutionAuthority,
-) !RoutedCommandResult {
-    try validateConfigContext(cfg, command_ctx);
-    const route = try prepareAuthorizedRoute(alloc, command_ctx, authority);
-    return executePreparedRoute(cfg, alloc, route);
-}
-
 pub fn validateConfigContext(
-    cfg: command_runner.Config,
     command_ctx: command_admission.CommandContext,
 ) !void {
-    _ = cfg;
     if (command_ctx.target_os != builtin.target.os.tag) return error.CommandTargetMismatch;
 }
 
@@ -247,10 +224,6 @@ test "router never sends explicit profiles through direct execution" {
         );
         defer route.deinit(std.testing.allocator);
         try std.testing.expect(route == .approved_shell);
-        try std.testing.expectEqual(
-            command_effect.ApprovalReason.dynamic_shell,
-            route.approved_shell.reason,
-        );
     }
 }
 
@@ -272,11 +245,6 @@ test "router permits approval-bearing grammar only with sourced shell authority"
         @as(usize, 1024),
         foregroundResultComparisonLimit(route, 1024),
     );
-    try std.testing.expectEqual(command_effect.ApprovalReason.filesystem_write, route.approved_shell.reason);
-    try std.testing.expectEqual(
-        @as(?command_admission.ShellAuthorizationSource, .configured_rule),
-        route.approved_shell.source,
-    );
 }
 
 test "router rejects shell fingerprint and target mismatches" {
@@ -296,7 +264,7 @@ test "router rejects shell fingerprint and target mismatches" {
     changed_target.target_os = if (builtin.target.os.tag == .macos) .linux else .macos;
     try std.testing.expectError(
         error.CommandTargetMismatch,
-        validateConfigContext(.{ .max_command_output_bytes = 1024 }, changed_target),
+        validateConfigContext(changed_target),
     );
 
     var changed_environment = ctx;
@@ -316,10 +284,11 @@ test "router executes direct plan without consulting approved shell capacity" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const ctx = context("printf x | wc -c", false);
-    const routed = try executePlannedCommand(.{
+    try validateConfigContext(ctx);
+    const route = try prepareAuthorizedRoute(arena, ctx, directAuthority(ctx));
+    const routed = try executePreparedRoute(.{
         .max_command_output_bytes = 1,
-    }, arena, ctx, directAuthority(ctx));
-    try std.testing.expectEqual(RouteKind.direct_read_only, routed.route);
+    }, arena, route);
     try std.testing.expect(std.mem.find(u8, routed.result.output, "<stdout>\n1\n</stdout>") != null);
     try std.testing.expectEqual(
         @as(?[]const u8, null),
@@ -347,8 +316,6 @@ test "router sends a placed command to its provider invocation for either author
         direct.approved_shell.run_command.?,
     );
     try std.testing.expectEqual(@as(?i64, 2500), direct.approved_shell.termination_grace_ms);
-    try std.testing.expectEqual(command_effect.ApprovalReason.dynamic_shell, direct.approved_shell.reason);
-    try std.testing.expectEqual(@as(?command_admission.ShellAuthorizationSource, null), direct.approved_shell.source);
     try std.testing.expectEqualStrings("pwd", direct.approved_shell.command_ctx.command);
 
     var shell = try prepareAuthorizedRoute(
@@ -359,10 +326,6 @@ test "router sends a placed command to its provider invocation for either author
     defer shell.deinit(std.testing.allocator);
     try std.testing.expect(shell == .approved_shell);
     try std.testing.expectEqualStrings(direct.approved_shell.run_command.?, shell.approved_shell.run_command.?);
-    try std.testing.expectEqual(
-        @as(?command_admission.ShellAuthorizationSource, .configured_rule),
-        shell.approved_shell.source,
-    );
 }
 
 test "router refuses a placed command without a sandbox launch" {

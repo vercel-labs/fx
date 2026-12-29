@@ -70,7 +70,7 @@ pub const SearchToolsFn = *const fn (*anyopaque, Allocator, SearchRequest, types
 pub const ToolSchemaFn = *const fn (*anyopaque, Allocator, []const u8, types.PermissionRuleSet, context_limits.Values, Access, ?*std.atomic.Value(bool)) anyerror!?ToolSchemaResult;
 
 pub const Progress = mcp_contract.Progress;
-pub const ProgressSink = mcp_contract.ProgressSink;
+const ProgressSink = mcp_contract.ProgressSink;
 
 /// The MCP servers an agent may use, by name: an instance's profile.
 const ServerFilter = struct {
@@ -118,13 +118,11 @@ pub const ResultView = enum {
 pub const CallOptions = struct {
     observer: ?*observation.Observer = null,
     call_id: ?[]const u8 = null,
-    mcp_observation: ?*observation.McpCall = null,
     expected_binding: ?Binding = null,
     expected_runtime_generation: ?u64 = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     progress: ?ProgressSink = null,
     input_responder: ?InputResponder = null,
-    continuation: ?Continuation = null,
     access: Access = .unrestricted,
     /// The model, unless the caller is `fx mcp call`'s bridge, which names `.as_sent`.
     view: ResultView = .model,
@@ -136,8 +134,6 @@ pub const InputRequired = struct {
     requests: []const mrtr.RawRequest = &.{},
     /// `{key: request, ...}` as text, read when `requests` is empty.
     input_requests_json: []const u8,
-    request_state_json: ?[]const u8 = null,
-    legacy_retry_without_responses: bool = false,
     legacy_url_phase: LegacyUrlPhase = .consent,
     legacy_url_completion_signal: ?*const LegacyUrlCompletionSignal = null,
 };
@@ -213,15 +209,6 @@ pub const InputResponder = struct {
     }
 };
 
-const InputCompletion = struct {
-    responder: InputResponder,
-    origin: InputOrigin,
-
-    pub fn finish(self: InputCompletion, alloc: Allocator, outcome: ContinuationTerminal) void {
-        self.responder.finish(alloc, self.origin, outcome);
-    }
-};
-
 pub const LegacyUrlCompletion = struct {
     server_name: []const u8,
     elicitation_id: []const u8,
@@ -280,11 +267,6 @@ pub const LegacyUrlAcceptTransition = union(enum) {
 pub const ContinuationTerminal = enum {
     completed,
     abandoned,
-};
-
-pub const Continuation = struct {
-    input_responses_json: []const u8,
-    request_state_json: ?[]const u8 = null,
 };
 
 pub const CallStatus = enum {
@@ -490,10 +472,6 @@ pub fn dynamicToolAvailability(input: AvailabilityInput, name: []const u8) Looku
     const context = input.runtime.context orelse return .unavailable;
     const has_tool = input.runtime.has_tool orelse return .unavailable;
     return has_tool(context, name, input.runtime.access, input.runtime.cancel);
-}
-
-pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) LookupError!bool {
-    return (try dynamicToolAvailability(input, name)) == .available;
 }
 
 /// What a call of an advertised MCP tool says when the tool is gone or its

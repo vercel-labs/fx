@@ -83,7 +83,6 @@ pub fn main(init: std.process.Init) !void {
         .prompt_policy = .{ .system_prompt = "" },
         .ignored_list_entries = &.{},
         .max_list_entries = 0,
-        .max_read_file_bytes = 0,
         .max_read_file_lines = 0,
         .max_read_file_line_len = 0,
         .max_command_output_bytes = 0,
@@ -121,7 +120,6 @@ const js_host_provider_set = set: {
     var providers = provider_set.gateway_only(.{
         .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true },
         .presentation = provider_catalog.find(.gateway),
-        .auth_strategy = .vercel,
         .fallback_model_capabilities_fn = vercel_model_policy.capabilitiesForModel,
         .agent_stream = js_host_stream_provider.provider(),
         .cli_model_catalog = .{ .fetch_fn = fetchCliModelCatalog },
@@ -131,13 +129,11 @@ const js_host_provider_set = set: {
     providers.codex = .{
         .capabilities = openai_codex.bundle_capabilities,
         .presentation = provider_catalog.find(.codex),
-        .auth_strategy = .chatgpt,
         .agent_stream = host_openai_codex.provider(@constCast(&codex_context)),
         .model_catalog = host_openai_codex.modelCatalogProvider(@constCast(&codex_context)),
     };
     providers.grok = .{
         .presentation = provider_catalog.find(.grok),
-        .auth_strategy = .grok,
         .agent_stream = host_xai_grok.provider(&grok_context),
         .model_catalog = host_xai_grok.modelCatalogProvider(&grok_context),
     };

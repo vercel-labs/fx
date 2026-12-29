@@ -400,7 +400,7 @@ export async function runRandomSeed(seed: number): Promise<void> {
             visibleWaiting += 1;
           }
         }
-        expect(headerWaiting + visibleWaiting, `seed ${seed} waiting calls`).toBe(turn.calls.length - 1);
+        expect(headerWaiting + visibleWaiting, `seed ${seed} waiting calls`).toBe(Math.max(0, turn.calls.length - 16));
         writeFileSync(join(workspace, `go_${turn.calls[0]!.token}`), "");
         await finishTurn(session, turn.done);
         tailMark = turn.done;

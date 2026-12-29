@@ -15,7 +15,7 @@ const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
 
 /// How well an item matches, worst first (R1).
-pub const Tier = enum {
+const Tier = enum {
     /// Every query word matched, at least one only by its letters in order (R5).
     fuzzy,
     /// Every query word matched as typed, ignoring punctuation in names (R4).

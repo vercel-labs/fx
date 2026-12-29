@@ -270,7 +270,6 @@ function startFakes(c: SubscriptionCase, authPath: string, helpers: any) {
       FX_TEST_CHATGPT_TOKEN_URL: `${base}/token`,
       FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/models`,
       FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${base}/responses`,
-      FX_TEST_CODEX_CLIENT_VERSION: "0.153.0",
     }
     : {
       FX_PROVIDER: "grok",
@@ -280,7 +279,6 @@ function startFakes(c: SubscriptionCase, authPath: string, helpers: any) {
       FX_TEST_XAI_GROK_MODELS_URL: `${base}/models`,
       FX_TEST_XAI_GROK_MODALITIES_URL: `${base}/modalities`,
       FX_TEST_XAI_GROK_RESPONSES_URL: `${base}/responses`,
-      FX_TEST_GROK_CLIENT_VERSION: "1.0.6",
     };
   return {
     env: { ...env, FX_GATEWAY_BASE_URL: gatewayBase, FX_GATEWAY_CHAT_URL: `${gatewayBase}/v1/chat/completions` },

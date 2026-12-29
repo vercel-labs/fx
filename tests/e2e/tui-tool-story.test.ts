@@ -3275,8 +3275,8 @@ test.skipIf(!tmuxAvailable())(
     });
     const lines = paneLines(pane);
     expect(lines).toContain("● Ran 3 commands ✗ · 1 failed");
-    // With no rows to show them, the header keeps the edit's counts.
-    expect(lines).toContain("● Edited 1 file +1 -1, ran 1 command, read 1 file, and more ✓");
+    // With no rows to show them, the header keeps the edit's counts and lists every kind.
+    expect(lines).toContain("● Edited 1 file +1 -1, ran 1 command, read 1 file, searched ✓");
     expect(lines.filter((line) => line.startsWith("├ ") || line.startsWith("└ "))).toEqual([]);
   },
   TIMEOUT * 2,
@@ -3377,6 +3377,57 @@ test.skipIf(!tmuxAvailable())(
       allowStep2.resolve();
       allowStep3.resolve();
     }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "collapsed mode names the subagent when starting or messaging one subagent",
+  async () => {
+    const root = rowsRoot({ collapse_tool_calls: true });
+    const tracePath = join(root.home, "trace.log");
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("SCOUT_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("PROMPT_START")) {
+        if (toolResultsAfter(prompt, "PROMPT_START") === 0) {
+          return storyReply({
+            calls: [{ name: "subagent", input: rowsMessage("scout", "Initial task", { report: "never" }) }],
+          });
+        }
+        return fakeGatewayFinalText("REPLY_START");
+      }
+      if (latestUserText(prompt).includes("PROMPT_MSG")) {
+        if (toolResultsAfter(prompt, "PROMPT_MSG") === 0) {
+          return storyReply({
+            calls: [{ name: "subagent", input: rowsMessage("scout", "Follow-up task", { report: "never" }) }],
+          });
+        }
+        return fakeGatewayFinalText("REPLY_MSG");
+      }
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+    gateways.push(gateway);
+    const env = { ...storyEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "tool,render" };
+    const session = await TmuxSession.create({ cwd: root.workspace, env, width: 100, height: 40 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("PROMPT_START");
+    const startPane = await session.waitForReplyAndTurnEnd("REPLY_START", TIMEOUT);
+    const startRows = rowsBetweenPromptAndFinal(startPane, "PROMPT_START", "REPLY_START");
+    expect(startRows, `trace: ${tracePath}`).toContain("● Started scout");
+    expect(startRows.filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
+
+    await session.sendText("PROMPT_MSG");
+    const msgPane = await session.waitForReplyAndTurnEnd("REPLY_MSG", TIMEOUT);
+    const msgRows = rowsBetweenPromptAndFinal(msgPane, "PROMPT_MSG", "REPLY_MSG");
+    expect(
+      msgRows.some((l) => l === "● Messaged scout" || l === "● Sent feedback to scout"),
+      `trace: ${tracePath}\nrows: ${msgRows.join("\n")}`,
+    ).toBe(true);
+    expect(msgRows.some((l) => l.includes("1 subagent")), `trace: ${tracePath}`).toBe(false);
+    expect(msgRows.filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
   },
   TIMEOUT * 3,
 );

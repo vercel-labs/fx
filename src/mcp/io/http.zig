@@ -352,16 +352,20 @@ pub const Client = struct {
         if (oldest) |s| c.start(s) catch {};
     }
 
-    const Dropped = struct { ended: bool = false, fetched: bool = false };
-
     /// Closes request `key`'s stream, if it is still open, and wipes any
     /// queued items it already posted (`RULES.md` S3). Nothing more comes
     /// for it.
     pub fn cancel(c: *Client, key: u64) void {
-        _ = c.cancelTracked(key);
+        c.cancelSlots(key);
+        var dropped_buf: [PostedQueue.capacity]Posted = undefined;
+        for (c.queue.dropKey(c.io, key, &dropped_buf)) |posted| {
+            c.giveBack(posted);
+            posted.free(c.gpa);
+        }
+        c.startWaiting();
     }
 
-    fn cancelTracked(c: *Client, key: u64) Dropped {
+    fn cancelSlots(c: *Client, key: u64) void {
         for (c.slots) |*s| if (s.state != .free and s.key == key) {
             // One still waiting never went out.
             if (s.state == .running) {
@@ -370,19 +374,6 @@ pub const Client = struct {
             }
             freeSlot(s);
         };
-        var dropped_buf: [PostedQueue.capacity]Posted = undefined;
-        var seen: Dropped = .{};
-        for (c.queue.dropKey(c.io, key, &dropped_buf)) |posted| {
-            switch (posted) {
-                .ended => seen.ended = true,
-                .fetched => seen.fetched = true,
-                else => {},
-            }
-            c.giveBack(posted);
-            posted.free(c.gpa);
-        }
-        c.startWaiting();
-        return seen;
     }
 
     /// The next message, mark, or ending, waiting at most `timeout_ms` (forever when null).
@@ -1426,7 +1417,7 @@ pub const HeldScan = struct {
     /// `needle`. Safe while worker tasks mutate their own HTTP connection
     /// buffers, because main-thread allocations (slot arenas and client-level
     /// buffers) are not written by workers.
-    pub fn holdingFromCurrentThread(s: *HeldScan) usize {
+    fn holdingFromCurrentThread(s: *HeldScan) usize {
         const me = std.Thread.getCurrentId();
         s.take();
         defer s.give();
@@ -2366,9 +2357,8 @@ fn expectNoWord(c: *Client, key: u64) !void {
 /// Cancels `key` and asserts its task posted no `ended` and no `fetched`
 /// before `cancel` drained `key`'s queued items.
 fn expectCancelNoWord(c: *Client, key: u64) !void {
-    const dropped = c.cancelTracked(key);
-    if (dropped.ended) return error.TestUnexpectedEnding;
-    if (dropped.fetched) return error.TestUnexpectedFetch;
+    c.cancelSlots(key);
+    defer c.startWaiting();
     try expectNoWord(c, key);
 }
 
