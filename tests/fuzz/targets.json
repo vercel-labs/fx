@@ -1951,6 +1951,12 @@
       "iterations": 200000
     },
     {
+      "name": "retry_cause_detail",
+      "module": "fx",
+      "test": "retry_cause_detail extracts bounded non-stage prefix without crashing on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "typing_gate_enter_guard",
       "module": "fx",
       "test": "typing_gate_enter_guard enforces single-Enter drop and gesture state invariants on fuzzed events",

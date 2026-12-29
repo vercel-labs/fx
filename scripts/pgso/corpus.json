@@ -1548,6 +1548,18 @@
       ],
       "test_file": "tui-subagent-typing-gate-fuzz.test.ts",
       "requires_tmux": true
+    },
+    {
+      "name": "verify-tui-subagent-retry-row-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-subagent-retry-row-fuzz.test.ts"
+      ],
+      "test_file": "tui-subagent-retry-row-fuzz.test.ts",
+      "requires_tmux": true
     }
   ]
 }
