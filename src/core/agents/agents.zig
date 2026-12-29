@@ -17,7 +17,7 @@ pub const NoticeTurn = @import("agent.zig").NoticeTurn;
 pub const max_history_turns = @import("agent.zig").max_history_turns;
 /// Maximum interactive instances one fx process may host simultaneously.
 pub const max_instances: usize = 64;
-/// Buffer size for an instance's formatted label (e.g. `adj-noun.hex4 64/64`).
+/// Buffer size for an instance's formatted label (e.g. `fx 64/64 · muted`).
 pub const max_instance_label_bytes: usize = 48;
 pub const ChildRun = @import("child_run.zig").ChildRun;
 pub const ChildRunCompletion = @import("child_run.zig").Completion;

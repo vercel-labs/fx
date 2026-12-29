@@ -721,7 +721,7 @@ pub const subagent = ToolSpec{
 
 const session_message_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "list", "send", "status" } } },
-    .{ .name = "to", .json_type = .string, .description = "For send: target session id, handle, or handle.<id4>." },
+    .{ .name = "to", .json_type = .string, .description = "For send: target session id, @title, or @\"Session Title\"." },
     .{ .name = "message", .json_type = .string, .description = "For send: UTF-8 message body, up to 65536 bytes." },
     .{ .name = "reply_to", .json_type = .string, .description = "For send: optional 1 to 128 byte correlation tag; carries no routing or authority." },
     .{ .name = "wake", .json_type = .boolean, .description = "For send: wake an idle target session (default true)." },

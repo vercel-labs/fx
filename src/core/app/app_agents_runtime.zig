@@ -407,7 +407,7 @@ pub const AgentsMenu = struct {
 };
 
 /// Room for an instance's formatted label, including a disambiguated session
-/// handle (`adj-noun.ffff`, 22 bytes) and multi-instance position (` 64/64`).
+/// instance label and multi-instance position (`fx 64/64 · muted`).
 pub const max_instance_label_bytes = agents.max_instance_label_bytes;
 /// Room for a subagent row's state with the time its turn has run, such
 /// as "working 59m59s".

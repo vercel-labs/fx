@@ -1390,7 +1390,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             );
             defer if (display_skill_tokens.len > 0) app.alloc.free(display_skill_tokens);
             // Preserve immutable peer `session_id`s captured at pick time;
-            // never re-resolve by `@handle` on submit or save into history.
+            // never re-resolve by `@title` on submit or save into history.
             var peer_ref_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.Ref = undefined;
             const peer_mentions: []const agent_mentions.Ref = if (comptime peer_mentions_built)
                 if (experiments.on(.walkie_talkie))
@@ -2686,7 +2686,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Projects picked peer mentions from raw composer offsets to the final
         /// submitted text while preserving each immutable `id` verbatim (never
-        /// re-resolving by `@handle`). Drops any mention whose span no longer
+        /// re-resolving by `@title`). Drops any mention whose span no longer
         /// reads `@label`. Borrows `refs`'s string slices; writes into `out`.
         fn projectPeerMentionsForSubmit(
             raw_input: []const u8,

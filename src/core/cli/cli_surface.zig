@@ -5838,7 +5838,7 @@ fn canonicalContactMode(raw: []const u8) ?[]const u8 {
 
 /// Unions `base` (from `session_adapter.listLive`) with live local-host
 /// intercom `contacts`, deduplicating by session id, filtering unsaved contacts
-/// to `workspace_filter` when set, and assigning deterministic handles
+/// to `workspace_filter` when set, and populating reachability and permission mode
 /// disambiguated across `base` and all scanned valid contacts before applying
 /// `workspace_filter`. Copies live in `arena`; entries from `base` continue to
 /// borrow their slices from `base`.
@@ -6019,22 +6019,18 @@ test "live session list deduplicates saved and unsaved contacts, respects worksp
     try std.testing.expectEqual(@as(usize, 4), local.sessions.len);
     try std.testing.expectEqual(@as(usize, 4), local.intercom.len);
     try std.testing.expectEqualStrings("sess-example-1", local.sessions[0].summary.id);
-    try std.testing.expect(local.intercom[0].handle == null);
     try std.testing.expectEqualStrings("full-access", local.intercom[0].permission_mode.?);
     try std.testing.expectEqual(@as(?bool, true), local.intercom[0].reachable);
 
     try std.testing.expectEqualStrings("saved-only-1", local.sessions[1].summary.id);
-    try std.testing.expect(local.intercom[1].handle == null);
     try std.testing.expect(local.intercom[1].permission_mode == null);
     try std.testing.expectEqual(@as(?bool, false), local.intercom[1].reachable);
 
     try std.testing.expectEqualStrings("cand-251046", local.sessions[2].summary.id);
-    try std.testing.expect(local.intercom[2].handle == null);
     try std.testing.expectEqualStrings("ask", local.intercom[2].permission_mode.?);
     try std.testing.expectEqual(@as(?bool, true), local.intercom[2].reachable);
 
     try std.testing.expectEqualStrings("legacy-mode-1", local.sessions[3].summary.id);
-    try std.testing.expect(local.intercom[3].handle == null);
     try std.testing.expect(local.intercom[3].permission_mode == null);
     try std.testing.expectEqual(@as(?bool, true), local.intercom[3].reachable);
 
@@ -6043,7 +6039,6 @@ test "live session list deduplicates saved and unsaved contacts, respects worksp
 
     const single = try mergeLiveSessionsWithContacts(arena, base[0..1], contacts[0..1], "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), single.sessions.len);
-    try std.testing.expect(single.intercom[0].handle == null);
 }
 
 test "live session list omits handles and preserves reachability across workspace filters" {
@@ -6104,21 +6099,17 @@ test "live session list omits handles and preserves reachability across workspac
 
     const unreachable_local = try mergeLiveSessionsWithContacts(arena, &base, &.{web_collider}, "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), unreachable_local.sessions.len);
-    try std.testing.expect(unreachable_local.intercom[0].handle == null);
     try std.testing.expectEqual(@as(?bool, false), unreachable_local.intercom[0].reachable);
 
     const reachable_local = try mergeLiveSessionsWithContacts(arena, &base, &.{ api_contact, web_collider }, "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), reachable_local.sessions.len);
-    try std.testing.expect(reachable_local.intercom[0].handle == null);
     try std.testing.expectEqual(@as(?bool, true), reachable_local.intercom[0].reachable);
 
     const unsaved_local = try mergeLiveSessionsWithContacts(arena, &.{}, &.{ api_contact, web_collider }, "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), unsaved_local.sessions.len);
-    try std.testing.expect(unsaved_local.intercom[0].handle == null);
 
     const non_colliding = try mergeLiveSessionsWithContacts(arena, &.{}, &.{ api_contact, web_other }, "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), non_colliding.sessions.len);
-    try std.testing.expect(non_colliding.intercom[0].handle == null);
 }
 
 test "live session list intercom scan never creates or deletes on absent or read-only directories" {
@@ -6211,9 +6202,9 @@ test "live session list intercom scan never creates or deletes on absent or read
 
     const text = try renderLiveSessionListWithIntercom(alloc, io, &.{}, "/Users/example/api", false, .{ .now_ms = 100 }, .text, parent_path, "ro500-fx", "scope1", "studio");
     defer alloc.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "HANDLE") != null);
+    try std.testing.expect(std.mem.find(u8, text, "HANDLE") == null);
     try std.testing.expect(std.mem.find(u8, text, "full access") != null);
-    try std.testing.expect(std.mem.find(u8, text, "fx session send @<handle> \"<message>\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "fx session send @\"<title>\" \"<message>\"") != null);
     try std.testing.expect(std.mem.find(u8, text, "yolo") == null);
 
     _ = try ro500_dirs.scope.statFile(io, stale_500_json, .{});

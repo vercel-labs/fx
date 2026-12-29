@@ -517,48 +517,10 @@ fn resolveSendTarget(
         return resolveByTitle(scanned, self_id, raw_target, matches_buf);
     }
     const norm = intercom.normalizeTargetQuery(raw_target);
-    if (norm.len == 0) return .not_found;
-    // Never allow bare (even quoted/padded) `self_id` to fall through to another
-    // peer whose title happens to share the caller's session id.
-    if (std.mem.eql(u8, norm, self_id)) return .not_found;
-    // Evaluate both title and `.id` against the same normalized query so
-    // a session id cannot shadow a title (or vice versa).
-    const by_name = resolveByTitle(scanned, self_id, raw_target, matches_buf);
-    const by_id = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .id = norm }, &.{});
-    var combined = by_name;
-    switch (by_id) {
-        .not_found => {},
-        .incomplete => combined = .incomplete,
-        .ambiguous => unreachable,
-        .match => |id_contact| switch (by_name) {
-            .not_found => combined = .{ .match = id_contact },
-            .incomplete => combined = .incomplete,
-            .match => |h_contact| {
-                if (std.mem.eql(u8, id_contact.id, h_contact.id)) {
-                    combined = .{ .match = id_contact };
-                } else {
-                    matches_buf[0] = id_contact;
-                    matches_buf[1] = h_contact;
-                    combined = .{ .ambiguous = 2 };
-                }
-            },
-            .ambiguous => |count| {
-                const shown = @min(count, matches_buf.len);
-                var already = false;
-                for (matches_buf[0..shown]) |entry| {
-                    if (std.mem.eql(u8, entry.id, id_contact.id)) {
-                        already = true;
-                        break;
-                    }
-                }
-                if (!already) {
-                    if (shown < matches_buf.len) matches_buf[shown] = id_contact;
-                    combined = .{ .ambiguous = count + 1 };
-                }
-            },
-        },
-    }
-    return combined;
+    if (norm.len == 0 or std.mem.eql(u8, norm, self_id)) return .not_found;
+    // Bare targets resolve strictly by immutable session_id (never falling back
+    // to mutable titles, so an offline session's ID cannot be hijacked by title).
+    return intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .id = norm }, &.{});
 }
 
 fn classifyTargetScope(
@@ -1330,7 +1292,7 @@ test "session_message send covers 7 statuses, dedup, idempotency_conflict, and s
     defer off_a.withdraw(io, h.scope);
     var off_b = try h.addPeerWithTitle("dup-peer-b", "shared-title");
     defer off_b.withdraw(io, h.scope);
-    const r_amb = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"shared-title\",\"message\":\"hi\"}");
+    const r_amb = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"@shared-title\",\"message\":\"hi\"}");
     defer r_amb.deinit(alloc);
     try std.testing.expect(r_amb == .failure);
     try std.testing.expect(std.mem.find(u8, resultText(r_amb), "\"status\":\"ambiguous\"") != null);
@@ -1476,27 +1438,33 @@ test "session_message rejects bare self_id and flags bare title shadowed by anot
     try std.testing.expect(r_self == .failure);
     try std.testing.expect(std.mem.find(u8, resultText(r_self), "\"status\":\"not_found\"") != null);
 
-    // Another peer whose raw id equals victim's title makes bare lookup ambiguous.
-    var shadow = try h.addPeerWithTitle("shared-name", "Shadow");
-    defer shadow.withdraw(io, h.scope);
+    // Bare lookup when that session ID is offline must NOT redirect to victim's title (fx/442).
     const ctx: tool_dispatch.DispatchContext = .{
         .allocator = alloc,
         .scratch_allocator = alloc,
         .permission_mode = .auto,
         .session_message = h.handleFor("caller-1"),
     };
-    const r_amb = try runCall(alloc, ctx, self_args);
-    defer r_amb.deinit(alloc);
-    try std.testing.expect(r_amb == .failure);
-    try std.testing.expect(std.mem.find(u8, resultText(r_amb), "\"status\":\"ambiguous\"") != null);
-    try std.testing.expect(std.mem.find(u8, resultText(r_amb), "\"candidates\":[\"shared-name\",\"victim-session-1\"]") != null);
+    const r_offline = try runCall(alloc, ctx, self_args);
+    defer r_offline.deinit(alloc);
+    try std.testing.expect(r_offline == .failure);
+    try std.testing.expect(std.mem.find(u8, resultText(r_offline), "\"status\":\"not_found\"") != null);
+    try std.testing.expect(!intercom.hasPendingMail(io, h.scope, "victim-session-1"));
 
-    // Explicit `@` prefix still resolves strictly by title to victim.
+    // When a peer with that exact ID is live, bare lookup resolves strictly to that ID.
+    var shadow = try h.addPeerWithTitle("shared-name", "Shadow");
+    defer shadow.withdraw(io, h.scope);
+    const r_id = try runCall(alloc, ctx, self_args);
+    defer r_id.deinit(alloc);
+    try std.testing.expect(r_id == .success);
+    try std.testing.expect(intercom.hasPendingMail(io, h.scope, "shared-name"));
+    try std.testing.expect(!intercom.hasPendingMail(io, h.scope, "victim-session-1"));
+
+    // Explicit `@` prefix resolves strictly by title to victim.
     const r_at = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"@shared-name\",\"message\":\"hi\"}");
     defer r_at.deinit(alloc);
     try std.testing.expect(r_at == .success);
     try std.testing.expect(intercom.hasPendingMail(io, h.scope, "victim-session-1"));
-    try std.testing.expect(!intercom.hasPendingMail(io, h.scope, "shared-name"));
 }
 
 test "session_message scopes spool_msg_id by sender, checks duplicate payload, rings doorbell on wake, and gates on close_latch" {

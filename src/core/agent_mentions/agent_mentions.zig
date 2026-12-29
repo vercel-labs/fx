@@ -3,7 +3,7 @@
 //! (`src/core/input/mention_picker.zig`).
 //!
 //! Only a row picked in the composer binds a peer's immutable `Contact.id` /
-//! `session_id`; typed or pasted `@handle` text stays plain. This module
+//! `session_id`; typed or pasted `@title` text stays plain. This module
 //! performs no I/O, reads no clock, keeps no global state, and imports only
 //! `std` and `../shared/mem_utils.zig`.
 
@@ -20,7 +20,7 @@ pub const max_refs_per_prompt: usize = 32;
 /// The longest agent or session id a mention keeps.
 pub const max_id_bytes: usize = 128;
 /// The longest subagent name or peer handle (`[a-z0-9_-]`, plus interior `.`
-/// for disambiguated peer handles such as `handle.<id4>`).
+/// for quoted or multi-word peer titles).
 pub const max_name_bytes: usize = 64;
 /// The text a mention inserts for the parent row: the name of the existing
 /// route to it (`message{agent: "parent"}`).
@@ -67,7 +67,7 @@ fn isAgentNameByte(byte: u8) bool {
 }
 
 /// Whether `text[index]` continues a mention name: any `[a-zA-Z0-9_-]`, or an
-/// interior `.` immediately followed by `[a-zA-Z0-9_-]` (for `handle.<id4>`).
+/// interior `.` immediately followed by `[a-zA-Z0-9_-]`.
 fn continuesNameAt(text: []const u8, index: usize) bool {
     if (index >= text.len) return false;
     if (isNameByte(text[index])) return true;
@@ -553,7 +553,7 @@ test "reconcileEdits shifts on earlier edits, preserves id, and drops edited or 
     reconcileEdits(alloc, &refs, "@round-yak.22f7", "@round-yk.22f7");
     try std.testing.expectEqual(@as(usize, 0), refs.items.len);
 
-    // Plain typed/pasted `@handle` text is never auto-bound on reconcile.
+    // Plain typed/pasted `@title` text is never auto-bound on reconcile.
     reconcileEdits(alloc, &refs, "", "hi @round-yak.22f7");
     try std.testing.expectEqual(@as(usize, 0), refs.items.len);
 }

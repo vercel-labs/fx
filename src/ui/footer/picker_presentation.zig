@@ -869,7 +869,7 @@ fn fitAgentColumns(columns: AgentColumns, available: usize) AgentColumns {
 }
 
 /// Composes one flat `@` mention row (4-column cap):
-/// `◇ <handle>  <folder>  <state>  [full access]  <title>` (`∴` for subagents).
+/// `◇ <name>  <folder>  <state>  [full access]  <note>` (`∴` for subagents).
 /// Every untrusted field is sanitized via `row_text.appendTerminalSafeSingleLine`
 /// (RULES S8). The `full access` badge renders only on mismatch (`full_access_mismatch`).
 pub fn composeAgentPickerOptionRow(alloc: Allocator, start_col: u16, agent: mention_picker.AgentRow, columns: AgentColumns, selected: bool, width: u16) !std.ArrayList(u8) {
