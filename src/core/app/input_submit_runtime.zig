@@ -5580,8 +5580,8 @@ fn RestoreFakeApp(comptime composer_bytes: usize) type {
         input_runtime: @import("../input/runtime.zig").Runtime = .{},
         prompt_history: struct {
             enabled: bool = false,
-            fn recordAccepted(_: *@This(), _: std.mem.Allocator, _: i64, _: []const u8, _: []const u8) enum { appended, warning } {
-                return .appended;
+            fn recordAccepted(_: *@This(), _: std.mem.Allocator, _: i64, _: []const u8, _: []const u8) bool {
+                return false;
             }
             fn lastAppendError(_: *const @This()) ?anyerror {
                 return null;
@@ -5589,7 +5589,7 @@ fn RestoreFakeApp(comptime composer_bytes: usize) type {
             fn noteAppendWarningShown(_: *@This()) void {}
         } = .{},
         main_agent: struct {
-            submission: State = .{},
+            submission: submission_state.State = .{},
             pending_images: std.ArrayList(types.ImageAttachment) = .empty,
             next_image_id: usize = 1,
             worker: struct {
@@ -5864,7 +5864,7 @@ test "prompt-only restore fails closed on overflow, invalid spans, off-screen, a
     defer child.screen.draft.deinit(alloc);
     var off: OffApp = .{ .alloc = alloc, .agent_on_screen = &child };
     defer off.main_screen.draft.deinit(alloc);
-    try off.main_screen.draft.fillEmpty(alloc, "hidden");
+    try std.testing.expect(try off.main_screen.draft.appendToDraft(alloc, "\n\n", "hidden", 64));
     for ([_]struct { text: []const u8, po: bool, want: []const u8 }{ .{ .text = "/model claude", .po = true, .want = "hidden" }, .{ .text = "plain", .po = false, .want = "hidden\n\nplain" } }) |c| {
         var d = try buildPendingPromptDraft(alloc, 1, c.text, &.{}, &.{});
         defer d.deinit(alloc);

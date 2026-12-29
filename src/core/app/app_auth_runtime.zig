@@ -5788,7 +5788,7 @@ test "logout cancels awaiting_auth prompts according to provider hold rules" {
         selected_model: std.ArrayList(u8) = .empty,
         main_agent: struct {
             session: FakeWarmingSession = .{},
-            submission: @import("input_submit_runtime.zig").State = .{},
+            submission: submission_state.State = .{},
             stream: struct { active: bool = false } = .{},
             worker: struct {
                 queued_prompts: usize = 0,

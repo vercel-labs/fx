@@ -6226,7 +6226,7 @@ const FakeApprovalCancelApp = struct {
     terminal_input_runtime: test_ui_input.Runtime = .{},
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
-        submission: input_submit_runtime.State = .{},
+        submission: @import("../session/submission_state.zig").State = .{},
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
         question_prompt: question_prompt.QuestionPrompt = .{},
         worker: FakeApprovalCancelWorker = .{},
@@ -23006,7 +23006,7 @@ test "direct escape on empty draft cancels parked awaiting_auth prompt" {
     };
     try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
     app.input_runtime.edit_state.cursor = 5;
-    const steps = [_]struct { ts: i64, phase: ?input_submit_runtime.PendingPhase = null, input: []const u8, pending: bool, retry: bool, notice: []const u8 }{
+    const steps = [_]struct { ts: i64, phase: ?@import("../session/submission_state.zig").PendingPhase = null, input: []const u8, pending: bool, retry: bool, notice: []const u8 }{
         .{ .ts = 1, .input = "draft", .pending = true, .retry = true, .notice = "" },
         .{ .ts = 2, .input = "", .pending = true, .retry = true, .notice = "" },
         .{ .ts = 3, .phase = .adopted, .input = "", .pending = true, .retry = true, .notice = "" },
