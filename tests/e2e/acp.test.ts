@@ -4,6 +4,7 @@ import { writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive, processGroupAlive } from "./process-alive";
+import { parseTrace, traceTail } from "./deferred-shell-helpers";
 import { parseToolResultJson } from "./tool-result-json";
 import { createConfiguredProviderFixture, completion as configuredCompletion, neverAnswers, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
@@ -53,6 +54,7 @@ import {
   fakeGatewayRoutedFinalText,
   heldFakeGatewayFinalText,
   hasEmptyComposer,
+  fakeGatewayHeldDecision,
   fakeGatewayPermissionDecision,
   fakeGatewaySerializedToolCall,
   fakeGatewaySse,
@@ -33163,4 +33165,48 @@ describe("imitated turns", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT);
+});
+
+async function runAcpHeaderCase(out: "clear" | "caution" | null, prompt: string, tag: string, title?: string): Promise<string> {
+  const root = createIsolatedRoot(`fx-acp-hdr-${tag}-`), trace = join(root.root, "trace.log"), marker = join(root.workspace, "marker.txt"), caution = out === "caution", ctx = `${tag} (out=${out ?? "rename"})`;
+  const hdrs = (h: Headers) => ["x-session-id", "x-session-affinity", "x-ai-trace-id", "x-ai-trace-kind", "x-ai-parent-trace-id"].map((k) => h.get(k));
+  let gw: ReturnType<typeof startFakeGateway> | undefined, client: AcpClient | undefined, sid = "", stderr = "";
+  try {
+    if (out) writeFileSync(join(root.home, ".fx", "settings.json"), '{"sandbox":"none","permission":{}}');
+    const titleResponses = title === undefined ? undefined : [finalText(`Initial ${tag}`), finalText(title)];
+    gw = out ? startFakeGateway([fakeShellRun(`acp_call_${tag}`, `touch ${JSON.stringify(marker)}`), finalText(`ACP_DONE_${tag}`)], { classifierResponses: [caution ? fakeGatewayHeldDecision(`acp_rev_${tag}`, "blocked") : fakeGatewayPermissionDecision("clear", `acp_rev_${tag}`, "authorized")], titleResponses }) : startDynamicFakeGateway(() => finalText("ACP_RENAME_ANSWER_OK"), { titleResponses });
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gw), FX_SOUND: "0", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "permission,session,gateway" } });
+      sid = await startAutoSession(client);
+      for (const text of title === undefined ? [prompt] : [prompt, "/rename"]) { const { promptResult: r } = await runPrompt(client, text, TIMEOUT); expect([r.error, r.result?.stopReason], `${ctx} ${text}`).toEqual([undefined, "end_turn"]); }
+      stderr = client.stderr;
+    } finally { await client?.close(); }
+    expect(stderr, ctx).toBe("");
+    const ev = parseTrace(trace), diag = `${ctx}\n${traceTail(trace, 40)}`;
+    const has = (scope: string | null, name: string, result?: string) => ev.some((e) => (!scope || e.scope === scope) && e.event === name && (!result || e.fields.result === result));
+    expect([has(null, "auto_review_provider_selected"), has(null, "auto_review_typesafe_transport_start")], diag).toEqual([false, false]);
+    if (out) {
+      expect({ marker: existsSync(marker), main: gw.requests.length >= 2, cls: gw.classifierRequests.length, conf: gw.confirmationRequests.length, evals: gw.evaluationRequests.length }, ctx).toEqual({ marker: !caution, main: true, cls: 1, conf: caution ? 1 : 0, evals: 0 });
+      expect({ starts: ev.filter((e) => e.scope === "permission" && e.event === "auto_review_transport_start").length, completion: has("permission", "auto_review_transport", "completion"), confirmStart: has("permission", "auto_review_confirm_start"), confirmCaution: !caution || has("permission", "auto_review_confirm_result", "caution"), open: has("gateway", "before_request_open"), done: has("gateway", "stream_complete") }, diag).toEqual({ starts: caution ? 2 : 1, completion: true, confirmStart: caution, confirmCaution: true, open: true, done: true });
+    } else expect({ main: gw.requests.length, cls: gw.classifierRequests.length, conf: gw.confirmationRequests.length, evals: gw.evaluationRequests.length }, ctx).toEqual({ main: 1, cls: 0, conf: 0, evals: 0 });
+    if (title !== undefined) {
+      const raw = readFileSync(trace, "utf8");
+      expect({ usage: occurrenceCount(raw, `event=title_generation_usage session=${sid} `), apply: raw.includes(`event=title_rename_apply result=installed surface=acp session=${sid}\n`), titles: gw.titleRequests.length }, diag).toEqual({ usage: 2, apply: true, titles: 2 });
+      for (const [i, req] of gw.titleRequests.entries()) expect(hdrs(req.headers), `${ctx} title[${i}]`).toEqual([sid, sid, sid, null, null]);
+    }
+    for (const [i, req] of [...gw.requests, ...gw.classifierRequests, ...gw.confirmationRequests].entries()) expect(hdrs(req.headers), `${ctx} req[${i}]`).toEqual([sid, sid, sid, "main", null]);
+    return sid;
+  } finally { gw?.stop(); rmSync(root.root, { recursive: true, force: true }); }
+}
+describe("ACP session headers on side requests", () => {
+  test("auto-mode tool review forwards ACP session id and trace headers", async () => { expect(await runAcpHeaderCase("clear", "Create the requested marker file.", "clear")).not.toBe(await runAcpHeaderCase("caution", "Create the requested marker file.", "caution")); }, TIMEOUT * 2);
+  test("bare /rename forwards ACP session id on v2 sink", async () => { await runAcpHeaderCase(null, "Summarize the release checklist.", "rename", "Renamed ACP Title"); }, TIMEOUT);
+});
+describe("ACP session headers fuzz", () => {
+  for (const seed of [0x5e55_a001, 0x5e55_a002, 0x5e55_a003, 0x5e55_a004])
+    test(`seed 0x${seed.toString(16)} preserves ACP side-request session headers`, async () => {
+      const pick = ((s: number) => <T,>(xs: readonly T[]) => { s = (s + 0x6d2b_79f5) >>> 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return xs[Math.floor((((t ^ (t >>> 14)) >>> 0) / 4_294_967_296) * xs.length)]!; })(seed >>> 0);
+      const out = pick(["clear", "caution"] as const);
+      await runAcpHeaderCase(out, `Create marker for ${pick(["alpha-1", "  spaced item  ", "utf8-naive-λ", "notes_77"] as const)}.`, `fz_${seed.toString(16)}_${out}`, pick(["Focused Summary", "Release Notes Check", "Marker Update", "Workspace Cleanup"] as const));
+    }, 60_000);
 });

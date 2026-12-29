@@ -90,6 +90,10 @@ const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolCall = types.ToolCall;
 
+noinline fn dupeOptional(alloc: Allocator, text: ?[]const u8) Allocator.Error!?[]u8 {
+    return if (text) |s| try alloc.dupe(u8, s) else null;
+}
+
 /// Holds a setting change for its ConfigChange hooks (RULES H3, RULES S1). True when the change must not apply now: its check
 /// waits, or the check could not start (a notice says so). False when no trusted hook would run for it: the caller
 /// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
@@ -1423,6 +1427,7 @@ pub fn Runtime(comptime App: type) type {
         /// between the reads cannot pass), seeds fail-closed defaults, clones
         /// the admitted MCP view, and never retains `*ChildRun`.
         fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*BuiltCall {
+            @branchHint(.cold);
             var ctx = base;
             var child: ?ChildResolve = null;
             if (childRun(agent) != null or if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false) {
@@ -1449,6 +1454,8 @@ pub fn Runtime(comptime App: type) type {
                 // request reaches its command's next one (`retainMcpCallGrant`).
                 ctx.session_grants = try types.dupePermissionGrantSlice(arena, try app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, ctx.session_grants));
             }
+            ctx.lifecycle_scope.session_id = try dupeOptional(arena, ctx.lifecycle_scope.session_id);
+            if (ctx.agent_trace) |*trace| trace.parent_session_id = try dupeOptional(arena, trace.parent_session_id);
             ctx.model = try arena.dupe(u8, ctx.model);
             ctx.agent_settings = try ctx.agent_settings.clone(arena);
             ctx.cancel_flag = null;
@@ -1458,15 +1465,15 @@ pub fn Runtime(comptime App: type) type {
             // other uses main's, as its turns do (`main.zig` queued prompt).
             if (if (childRun(agent)) |run| run.credential else null) |credential| {
                 ctx.api_key = try arena.dupe(u8, credential.token);
-                ctx.gateway_team = if (credential.gatewayTeam()) |team| try arena.dupe(u8, team) else null;
+                ctx.gateway_team = try dupeOptional(arena, credential.gatewayTeam());
                 ctx.credential_source = credential.source;
-                ctx.account_id = if (credential.accountId()) |id| try arena.dupe(u8, id) else null;
+                ctx.account_id = try dupeOptional(arena, credential.accountId());
             } else if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "queuedPromptCredential")) {
                 if (app.auth.queuedPromptCredential()) |credential| {
-                    ctx.api_key = if (credential.api_key) |key| try arena.dupe(u8, key) else "";
-                    ctx.gateway_team = if (credential.gateway_team) |team| try arena.dupe(u8, team) else null;
+                    ctx.api_key = (try dupeOptional(arena, credential.api_key)) orelse "";
+                    ctx.gateway_team = try dupeOptional(arena, credential.gateway_team);
                     ctx.credential_source = credential.source;
-                    ctx.account_id = if (app.auth.accountId()) |id| try arena.dupe(u8, id) else null;
+                    ctx.account_id = try dupeOptional(arena, app.auth.accountId());
                 }
             }
             const built = try arena.create(BuiltCall);
@@ -1905,6 +1912,7 @@ pub fn Runtime(comptime App: type) type {
                 .provider = job.provider,
                 .credential_source = job.credential_source,
             };
+            const lifecycle = lifecycleContext(app, agent);
             var summary_model: agent_runtime.CompactorCaller = .{
                 .stream_provider = deps.agent_stream_provider,
                 .cooperative_transport_pulse = deps.cooperative_transport_pulse,
@@ -1914,8 +1922,8 @@ pub fn Runtime(comptime App: type) type {
                 .credential_source = job.credential_source,
                 .account_id = job.account_id,
                 .gateway_team = job.gateway_team,
-                .session_id = app_session_runtime.Runtime(App).activeSessionId(agent),
-                .agent_trace = lifecycleContext(app, agent).agentTrace(),
+                .session_id = lifecycle.scope.session_id,
+                .agent_trace = lifecycle.agentTrace(),
                 .retry_count = gateway_retry_count,
                 .provider_options = provider_options,
                 .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
@@ -4193,11 +4201,12 @@ fn makeQueuedPrompt(alloc: Allocator) !worker_runtime.QueuedPrompt {
     };
 }
 
-test "manual compaction worker call commits a checkpoint without a continuation" {
+test "manual compaction worker call commits a checkpoint without a continuation and manual compact lifecycle session id ownMcpCallContext fuzz" {
     const Gateway = struct {
         request_count: usize = 0,
         saw_no_tools: bool = false,
         observed_model: ?[]const u8 = null,
+        cap: struct { sl: ?usize = null, sb: [256]u8 = undefined, tk: ?agent_stream_provider.AgentTrace.Kind = null, pl: ?usize = null, pb: [256]u8 = undefined } = .{},
 
         fn stream(
             raw: ?*anyopaque,
@@ -4207,6 +4216,8 @@ test "manual compaction worker call commits a checkpoint without a continuation"
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.request_count += 1;
             self.observed_model = request.model;
+            self.cap.sl, self.cap.tk, self.cap.pl = .{ if (request.session_id) |x| x.len else null, if (request.agent_trace) |x| x.kind else null, if (request.agent_trace) |x| if (x.parent_session_id) |p| p.len else null else null };
+            for ([_]struct { []u8, ?[]const u8 }{ .{ &self.cap.sb, request.session_id }, .{ &self.cap.pb, if (request.agent_trace) |x| x.parent_session_id else null } }) |p| if (p[1]) |x| @memcpy(p[0][0..x.len], x);
             self.saw_no_tools = request.tools.advertised_names.len == 0 and
                 request.tools.advertised_functions.len == 0 and
                 request.tools.additional_functions.len == 0 and
@@ -4245,6 +4256,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
         .tool_name = @constCast("read_file"),
         .status = .success,
         .output = @constCast("notes"),
+        .output_handle = @constCast("tool-results/read-1.txt"),
         .output_bytes = 5,
         .stored_output_bytes = 5,
     }};
@@ -4263,6 +4275,10 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     const Worker = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         failure: ?anyerror = null,
+        rt: *const worker_runtime.WorkerRuntime = undefined,
+        pub fn done(self: *const @This()) bool {
+            return self.rt.worker_events.pending().len > 0 or self.returned.load(.acquire);
+        }
 
         fn run(self: *@This(), target: *FakeApp, task: worker_runtime.ContextCompactionTask) void {
             Runtime(FakeApp).processContextCompaction(target, target.agent(), task, 1, null) catch |err| {
@@ -4355,6 +4371,54 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     try std.testing.expect(std.mem.find(u8, model_text, "User 1:\nexact user request\n") != null);
     try std.testing.expect(std.mem.find(u8, model_text, "Continue after manual compaction") != null);
     try std.testing.expect(std.mem.find(u8, model_text, "second user request") == null);
+    for ([_]u64{ 0, 0x2026_0101_a1b2_c3d4, 0x2026_0202_5e6f_7081, 0x2026_0303_9a8b_7c6d, 0x2026_0404_dead_beef }) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        for (0..@as(usize, if (seed == 0) 4 else 8)) |i| {
+            var rb: [48]u8, var res: @import("../subagent/authority.zig").Resolver = .{ undefined, undefined };
+            const is_c = if (seed == 0) i < 2 else prng.random().boolean();
+            const has_v2, const cl, const pl = .{ if (seed == 0) (i == 1 or i == 2) else !is_c and prng.random().boolean(), 6 + prng.random().uintLessThan(usize, 18), 6 + prng.random().uintLessThan(usize, 18) };
+            for (&rb) |*b| b.* = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"[prng.random().uintLessThan(usize, 64)];
+            const cid: []const u8, const pid: []const u8 = .{ if (seed == 0 and i == 0) "child-no-v2" else if (seed == 0 and i == 1) "child-distinct-v2" else @as([]const u8, rb[0..cl]), if (seed == 0) "parent-main" else @as([]const u8, rb[24..][0..pl]) };
+            var tr = try debug_trace.TestTraceFile.start(alloc, "compact-sid.log", "context_compaction");
+            defer tr.deinit(alloc);
+            var a2 = try FakeApp.init(alloc);
+            defer a2.deinit();
+            defer a2.agent().session_persistence.deinit(alloc);
+            if (has_v2) _ = try a2.agent().session_persistence.adoptStore(alloc, try @import("../session/session_adapter.zig").Store.open(alloc, try io_mod.dirRealpathAlloc(app.context_arena.allocator(), tr.tmp.dir, ".")));
+            if (has_v2) a2.agent().session_persistence.v2 = try @import("../session/session_adapter.zig").Session.create(alloc, a2.agent().session_persistence.v2_store.?, try io_mod.dirRealpathAlloc(app.context_arena.allocator(), tr.tmp.dir, "."), .app, .{ .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false }, .language = types.ConversationLanguage.default(), .permission_state = .{} });
+            const v2_id: ?[]const u8 = if (a2.agent().session_persistence.v2) |v| try app.context_arena.allocator().dupe(u8, v.id()) else null;
+            var adm = if (is_c) try subagent_domain.captureAdmission(alloc, .{ .parent_id = pid, .source_id = pid, .model = "test-model", .effort = .auto, .permission_mode = .auto }) else null;
+            errdefer if (a2.main_agent.child_run == null) if (adm) |*x| x.deinit(alloc);
+            if (adm) |x| a2.main_agent.child_run = .{ .child_id = try alloc.dupe(u8, cid), .admission = x, .authority_resolver = &res };
+            defer if (a2.main_agent.child_run) |*c| c.deinit(alloc);
+            gateway, a2.agent_stream_provider = .{ .{}, provider };
+            for (job.history) |turn| try a2.agent().session.appendHistoryEntry(alloc, turn);
+            if (a2.agent().session_persistence.v2) |v| for (job.history) |turn| try v.commitTurn(turn, types.ConversationLanguage.default());
+            var w: Worker, var g: std.Io.Group, var awaited = .{ .{ .rt = &a2.agent().worker }, .init, false };
+            try g.concurrent(io_mod.getIo(), Worker.run, .{ &w, &a2, job });
+            defer if (!awaited) g.cancel(io_mod.getIo());
+            defer if (!awaited) a2.agent().worker.requestShutdown();
+            a2.agent().worker.worker_mutex.lockUncancelable(io_mod.getIo());
+            const woke = cond_wait.waitUntil(io_mod.getIo(), &a2.agent().worker.worker_cond, &a2.agent().worker.worker_mutex, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }, &w) catch false;
+            a2.agent().worker.worker_mutex.unlock(io_mod.getIo());
+            var b2 = a2.agent().worker.takeEvents();
+            defer b2.deinit(std.heap.c_allocator);
+            defer for (b2.items) |ev| worker_runtime.freeWorkerEvent(std.heap.c_allocator, ev);
+            if (b2.items.len == 0 and w.returned.load(.acquire)) if (w.failure) |e| return e;
+            try std.testing.expect(woke and b2.items.len > 0 and b2.items[0] == .context_compaction);
+            a2.agent().worker.resolveContextCompaction(std.heap.c_allocator, b2.items[0].context_compaction.*, &a2, Worker.commit);
+            try g.await(io_mod.getIo());
+            awaited = true;
+            if (w.failure) |e| return e;
+            const tb = try tr.finish(app.context_arena.allocator(), 256 * 1024);
+            try std.testing.expect((std.mem.find(u8, tb, "event=provider_start") orelse return error.TestUnexpectedResult) < (std.mem.find(u8, tb, "event=provider_completed") orelse return error.TestUnexpectedResult) and std.mem.find(u8, tb, "event=summary_transport_failed") == null and gateway.request_count == 1 and gateway.cap.tk == (if (is_c) agent_stream_provider.AgentTrace.Kind.subagent else .main) and (!is_c or v2_id == null or !std.mem.eql(u8, v2_id orelse return error.TestUnexpectedResult, cid)));
+            try std.testing.expectEqualDeep([_]?[]const u8{ if (is_c) cid else v2_id, if (is_c) pid else null }, [_]?[]const u8{ if (gateway.cap.sl) |n| gateway.cap.sb[0..n] else null, if (gateway.cap.pl) |n| gateway.cap.pb[0..n] else null });
+            const orig, const built = .{ if (!is_c and has_v2) @intFromPtr(a2.agent().session_persistence.v2.?.id().ptr) else 0, if (!is_c and has_v2) try Runtime(FakeApp).ownMcpCallContext(&a2, a2.agent(), app.context_arena.allocator(), try testToolContext(&a2)) else null };
+            if (built != null) a2.agent().session_persistence.v2.?.close();
+            if (built != null) a2.agent().session_persistence.v2 = null;
+            if (built) |b| try std.testing.expect(@intFromPtr((b.bridge.ctx.lifecycle_scope.session_id orelse return error.TestUnexpectedResult).ptr) != orig and std.mem.eql(u8, b.bridge.ctx.lifecycle_scope.session_id orelse return error.TestUnexpectedResult, v2_id orelse return error.TestUnexpectedResult));
+        }
+    }
 }
 
 test "TUI manual compaction records attributed usage in the session ledger once and skips failed retries" {
@@ -6689,6 +6753,7 @@ test "subagent ownMcpCallContext skips resolver under input_loop_guard and survi
     try std.testing.expectEqual(@as(usize, 0), host_state.resolve_calls);
 
     // Free ChildRun and its owned child_id before resolving on the bridge thread.
+    const orig_sid, const orig_par = .{ @intFromPtr(app.main_agent.child_run.?.child_id.ptr), @intFromPtr(app.main_agent.child_run.?.admission.parent_id.ptr) };
     app.main_agent.child_run.?.deinit(alloc);
     app.main_agent.child_run = null;
     var bridge = built.bridge;
@@ -6697,6 +6762,7 @@ test "subagent ownMcpCallContext skips resolver under input_loop_guard and survi
     try std.testing.expectEqual(PermissionMode.auto, bridge.ctx.permission_mode);
     try std.testing.expectEqual(@as(usize, 1), bridge.ctx.advertised_dynamic_tool_names.len);
     try std.testing.expectEqualStrings("mcp_docs_get", bridge.ctx.advertised_dynamic_tool_names[0]);
+    try std.testing.expect(@intFromPtr((bridge.ctx.lifecycle_scope.session_id orelse return error.TestUnexpectedResult).ptr) != orig_sid and @intFromPtr(((bridge.ctx.agent_trace orelse return error.TestUnexpectedResult).parent_session_id orelse return error.TestUnexpectedResult).ptr) != orig_par and std.mem.eql(u8, bridge.ctx.lifecycle_scope.session_id orelse return error.TestUnexpectedResult, "child-work") and std.mem.eql(u8, (bridge.ctx.agent_trace orelse return error.TestUnexpectedResult).parent_session_id orelse return error.TestUnexpectedResult, parent.parent.id()));
 }
 
 test "subagent ownMcpCallContext rejects a subagent role with no child_run" {

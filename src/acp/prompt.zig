@@ -2891,7 +2891,7 @@ fn titleFromRecentMessages(
         .credential_source = sign_in.credential_source,
         .account_id = sign_in.account_id,
         .gateway_team = sign_in.gateway_team,
-        .session_id = session.sink.id(),
+        .session_id = if (session.session_id.len > 0) session.session_id else null,
         .prompt_excerpt = excerpt,
         .source = .recent_messages,
         .cancel_flag = &session.cancel_flag,
@@ -13375,7 +13375,7 @@ test "acpTitleCall requests none reasoning only on AI Gateway when the title mod
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), codex_none.ready.reasoning);
 }
 
-test "ACP title paths keep the captured TurnSignIn when live state switches account or logs out" {
+test "ACP title paths keep the captured TurnSignIn when live state switches account or logs out and titleFromRecentMessages session id and fuzz" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const stored_login_testing = @import("../core/auth/stored_login_testing.zig");
     const oauth_session = @import("../core/auth/oauth_session.zig");
@@ -13433,6 +13433,7 @@ test "ACP title paths keep the captured TurnSignIn when live state switches acco
         account_len: usize = 0,
         team_buf: [32]u8 = @splat(0),
         team_len: usize = 0,
+        sid: struct { on: bool = false, fail: bool = false, len: ?usize = null, buf: [256]u8 = undefined } = .{},
 
         fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -13441,6 +13442,11 @@ test "ACP title paths keep the captured TurnSignIn when live state switches acco
             self.account_len = Helpers.copySlot(&self.account_buf, request.credential.accountId());
             self.team_len = Helpers.copySlot(&self.team_buf, request.credential.tenant());
             try request.admission.admit();
+            if (self.sid.on) {
+                self.sid.len = if (request.session_id) |x| x.len else null;
+                if (request.session_id) |x| @memcpy(self.sid.buf[0..x.len], x);
+                return if (self.sid.fail) .{ .failed = .{ .kind = .server_error } } else .{ .completed = .{ .completion = .{ .content = "Generated Title", .finish_reason = .stop } } };
+            }
             // Switch live server/session state (zeroing and freeing Account A's
             // live credential) and place Account B on the same team in the store.
             try Helpers.adopt(self.state, self.alloc, "tok-acct-b", "acct-b", "team-shared", .fx_login, stored_login_testing.far_future_ms);
@@ -13526,6 +13532,33 @@ test "ACP title paths keep the captured TurnSignIn when live state switches acco
     try std.testing.expectEqualStrings("tok-acct-a", task_after_logout.api_key.?);
     try std.testing.expectEqualStrings("acct-a", task_after_logout.account_id.?);
     try std.testing.expectEqualStrings("team-shared", task_after_logout.gateway_team.?);
+    try Helpers.adopt(&state, alloc, "tok-acct-a", "acct-a", "team-shared", .fx_login, stored_login_testing.far_future_ms);
+    var arena: std.heap.ArenaAllocator, var pos: usize = .{ .init(alloc), 0 };
+    defer arena.deinit();
+    var tr = try debug_trace.TestTraceFile.start(alloc, "acp-title-sid.log", "session");
+    defer tr.deinit(alloc);
+    for ([_]u64{ 0, 0x2026_0101_a1b2_c3d4, 0x2026_0202_5e6f_7081, 0x2026_0303_9a8b_7c6d, 0x2026_0404_dead_beef }) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        for (0..@as(usize, if (seed == 0) 3 else 16)) |i| {
+            var rb: [64]u8, var w: std.Io.Writer.Allocating = .{ undefined, .init(arena.allocator()) };
+            const rlen, const use_v2, const fail = .{ 1 + prng.random().uintLessThan(usize, 64), if (seed == 0) i == 2 else prng.random().boolean(), seed != 0 and prng.random().uintLessThan(u8, 4) == 0 };
+            for (rb[0..rlen]) |*b| b.* = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:- "[prng.random().uintLessThan(usize, 67)];
+            session.sink.close();
+            session.sink = .none;
+            if (use_v2) session.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, workspace, .acp, .{ .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false }, .language = types.ConversationLanguage.default(), .permission_state = .{} }) };
+            const next = try alloc.dupe(u8, if (use_v2) session.sink.v2.id() else if (seed == 0) ([_][]const u8{ "acp-non-v2-1", "", "" })[i] else if (prng.random().boolean()) ([_][]const u8{ "", "   ", "\t", "utf8-λ-cafe", "a\r\nb", "x\ny", "sess_a.b:c-1" })[prng.random().uintLessThan(usize, 7)] else @as([]const u8, rb[0..rlen]));
+            alloc.free(session.session_id);
+            session.session_id, hook.calls, hook.sid = .{ next, 0, .{ .on = true, .fail = fail } };
+            const out = try titleFromRecentMessages(&state, alloc, session, null);
+            defer if (out == .title) alloc.free(out.title);
+            try std.testing.expect(hook.calls == 1 and if (fail) out == .kept else out == .title);
+            try std.testing.expectEqualDeep(@as(?[]const u8, if (next.len > 0) next else null), @as(?[]const u8, if (hook.sid.len) |n| hook.sid.buf[0..n] else null));
+            for (next) |b| if (b >= 0x20 and b <= 0x7e) try w.writer.writeByte(b) else try w.writer.print("\\x{x:0>2}", .{b});
+            const tb = try tr.read(arena.allocator(), 512 * 1024);
+            if (!fail) try std.testing.expect(std.mem.find(u8, tb[pos..], try arena.allocator().print("event=title_generation_usage session={s} ", .{w.written()})) != null);
+            pos = tb.len;
+        }
+    }
 }
 
 test "grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {

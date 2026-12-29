@@ -1631,6 +1631,8 @@ const AskContext = struct {
             .credential_source = self.credential_source,
             .account_id = self.account_id,
             .tenant = self.gateway_team,
+            .session_id = self.activeSessionId(),
+            .agent_trace = .{ .kind = .main },
             .endpoint = self.cfg.gateway_chat_url,
             .reviewer_model = self.turn_settings.review_model,
             .gateway_routing = .on(self.provider, self.turn_settings.provider_order, self.turn_settings.provider_strict),
@@ -8617,18 +8619,24 @@ test "fx ask refuses a refreshed login on another team" {
     try std.testing.expectEqualStrings("team_123", ctx.gateway_team.?);
 }
 
-test "fx ask never hands a safety review a sign-in the reviewer's provider does not take" {
+test "fx ask never hands a safety review a sign-in the reviewer's provider does not take and ask admissionAutoClassifier forwards session id and trace" {
     const configured_provider = @import("../config/configured_provider.zig");
     const Reviewer = struct {
         var calls: usize = 0;
+        var st: struct { last: permission_auto_classifier.ProviderInput = .{}, ov: usize = 0 } = .{};
 
         fn review(
             _: ?*anyopaque,
             _: Allocator,
-            _: permission_auto_classifier.ProviderInput,
+            in: permission_auto_classifier.ProviderInput,
             _: permission_auto_classifier.ReviewRequest,
         ) anyerror!permission_auto_classifier.ParseOutcome {
             calls += 1;
+            st.last = in;
+            return .evidence_incomplete;
+        }
+        fn ov(_: *anyopaque, _: Allocator, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            st.ov += 1;
             return .evidence_incomplete;
         }
 
@@ -8653,6 +8661,8 @@ test "fx ask never hands a safety review a sign-in the reviewer's provider does 
     cfg.provider_set.gateway.permission_reviewer = .{ .review_fn = Reviewer.review };
     cfg.provider_set.definitions = &definitions;
     cfg.provider_set.configured_fn = Reviewer.configuredBundle;
+    var tr = try debug_trace.TestTraceFile.start(alloc, "cli-cls.log", "permission");
+    defer tr.deinit(alloc);
     var ctx = AskContext.init(
         alloc,
         cfg,
@@ -8697,6 +8707,21 @@ test "fx ask never hands a safety review a sign-in the reviewer's provider does 
     ctx.credential_source = .configured;
     try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
     try std.testing.expectEqual(@as(usize, 3), Reviewer.calls);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    ctx.v2_store, ctx.provider, ctx.api_key, ctx.account_id, ctx.gateway_team = .{ try session_adapter.Store.open(alloc, try io_mod.dirRealpathAlloc(arena.allocator(), tr.tmp.dir, ".")), .gateway, "tok_test_123", "acct-cli", "team-cli" };
+    for ([_]bool{ false, true }, 2..) |saved, i| {
+        if (saved) ctx.v2 = try session_adapter.Session.create(alloc, &ctx.v2_store.?, try io_mod.dirRealpathAlloc(arena.allocator(), tr.tmp.dir, "."), .ask, .{ .preferences = .{ .provider = .gateway, .model = @constCast("m"), .effort = .auto, .fast_mode = false, .ultrafast_mode = false }, .language = ctx.session.languageSnapshot(), .permission_state = .{} });
+        Reviewer.calls, Reviewer.st, ctx.auto_classifier, ctx.credential_source = .{ 0, .{}, .disabled(), .chatgpt_subscription };
+        try std.testing.expect(std.meta.eql(try ctx.admissionAutoClassifier().review(alloc, request), .{ .invalid = .provider_context_missing }) and Reviewer.calls == 0 and std.mem.count(u8, try tr.read(arena.allocator(), 64 * 1024), "event=auto_review_refused ") == i and (if (saved) (ctx.v2 orelse return error.TestUnexpectedResult).id().len > 0 else ctx.v2 == null));
+        ctx.credential_source = .ai_gateway_api_key;
+        for ([_]permission_auto_classifier.Classifier{ ctx.admissionAutoClassifier(), (try ctx.captureMcpCallContext(arena.allocator(), null)).auto_classifier }, 1..) |cls, want| {
+            try std.testing.expect(try cls.review(alloc, request) == .evidence_incomplete and Reviewer.calls == want and (want == 1 or cls.provider_input.cancel_flag == null) and std.mem.count(u8, try (if (saved and want == 2) tr.finish(arena.allocator(), 64 * 1024) else tr.read(arena.allocator(), 64 * 1024)), "event=auto_review_refused ") == i and std.meta.eql(Reviewer.st.last.agent_trace, .{ .kind = .main }));
+            try std.testing.expectEqualDeep([_]?[]const u8{ "team-cli", "acct-cli", if (ctx.v2) |v| v.id() else null }, [_]?[]const u8{ Reviewer.st.last.tenant, Reviewer.st.last.account_id, Reviewer.st.last.session_id });
+        }
+        ctx.auto_classifier = .withOverride(@ptrCast(&stdout_capture), Reviewer.ov);
+        try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete and Reviewer.st.ov == 1 and Reviewer.calls == 2);
+    }
 }
 
 test "fx ask ChatGPT route disables Gateway-backed auxiliary providers" {

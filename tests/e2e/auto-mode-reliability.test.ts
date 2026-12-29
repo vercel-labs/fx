@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { parseTrace, traceTail } from "./deferred-shell-helpers";
 import { spawnFx } from "./fx-spawn";
 import { readPermissionsPanel } from "./info-panel";
 import { endedLogLines, logLines, rebuildLog, rootSessionIds, savedSession } from "./saved-sessions";
@@ -5384,4 +5385,54 @@ describe("auto mode shell admission", () => {
     },
     TIMEOUT * 4,
   );
+});
+
+const AMBIENT_ENV = { FX_SESSION_ID: "outer_leaked_session_123", FX_PARENT_SESSION_ID: "outer_parent_456", FX_AGENT: "outer_agent" };
+async function runReviewedAsk({ r: shared, saved, resume, out, prompt, tag, env, forbid }: { r?: IsolatedRoot; saved: boolean; resume?: boolean; out: "clear" | "caution" | "unproven_caution"; prompt: string; tag: string; env?: Record<string, string | undefined>; forbid?: string }): Promise<string> {
+  const r = shared ?? createIsolatedRoot(), caution = out === "caution";
+  const marker = join(r.workspace, `m_${tag}.txt`), trace = join(r.root, `t_${tag}.log`), ctx = `${tag} (saved=${saved} out=${out})`;
+  let gw: ReturnType<typeof startFakeGateway> | undefined;
+  try {
+    gw = startFakeGateway([commandCall(`touch ${JSON.stringify(marker)}`, `call_${tag}`), fakeGatewayFinalText(`DONE_${tag}`)], { classifierResponses: [caution ? fakeGatewayHeldDecision(`rev_${tag}`, "blocked") : fakeGatewayPermissionDecision(out === "clear" ? "clear" : "caution", `rev_${tag}`, out)] });
+    const res = await runFx(["ask", "--quiet", "--json", ...(saved ? [] : ["--no-save"]), ...(resume ? ["--resume", "last"] : []), prompt], { cwd: r.workspace, timeoutMs: TIMEOUT, env: { ...gatewayEnv(r, gw), FX_SOUND: "0", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "permission,gateway", ...env } });
+    expect(res.code, `${ctx} stdout=${res.stdout} stderr=${res.stderr}`).toBe(0);
+    const parsed = JSON.parse(res.stdout.trim()) as { session_id: string; output: string };
+    expect(parsed.output, ctx).toContain(`DONE_${tag}`);
+    expect(saved ? parsed.session_id.length > 0 && parsed.session_id !== forbid : parsed.session_id === "", `${ctx} sid=${parsed.session_id}`).toBe(true);
+    expect({ marker: existsSync(marker), main: gw.requests.length >= 2, cls: gw.classifierRequests.length, conf: gw.confirmationRequests.length, evals: gw.evaluationRequests.length }, ctx).toEqual({ marker: !caution, main: true, cls: 1, conf: caution ? 1 : 0, evals: 0 });
+    const ev = parseTrace(trace), diag = `${ctx}\n${traceTail(trace, 40)}`;
+    const has = (scope: string | null, name: string, result?: string) => ev.some((e) => (!scope || e.scope === scope) && e.event === name && (!result || e.fields.result === result));
+    expect({ starts: ev.filter((e) => e.scope === "permission" && e.event === "auto_review_transport_start").length, completion: has("permission", "auto_review_transport", "completion"), confirmStart: has("permission", "auto_review_confirm_start"), confirmCaution: !caution || has("permission", "auto_review_confirm_result", "caution"), unproven: has("permission", "auto_review_caution_unproven"), open: has("gateway", "before_request_open"), done: has("gateway", "stream_complete"), provider: has(null, "auto_review_provider_selected"), typesafe: has(null, "auto_review_typesafe_transport_start") }, diag).toEqual({ starts: caution ? 2 : 1, completion: true, confirmStart: caution, confirmCaution: true, unproven: out === "unproven_caution", open: true, done: true, provider: false, typesafe: false });
+    const sid = saved ? parsed.session_id : null;
+    for (const [i, req] of [...gw.requests, ...gw.classifierRequests, ...gw.confirmationRequests].entries()) expect(["x-session-id", "x-session-affinity", "x-ai-trace-id", "x-ai-trace-kind", "x-ai-parent-trace-id"].map((k) => req.headers.get(k)), `${ctx} req[${i}]`).toEqual([sid, sid, sid, "main", null]);
+    return parsed.session_id;
+  } finally { gw?.stop(); if (!shared) rmSync(r.root, { recursive: true, force: true }); }
+}
+describe("gateway permission reviewer session headers", () => {
+  for (const [label, saved, out, amb] of [["saved clear", true, "clear", true], ["saved proven caution", true, "caution", false], ["saved unproven caution", true, "unproven_caution", false], ["no-save clear", false, "clear", true], ["no-save proven caution", false, "caution", false]] as const)
+    test(`forwards expected headers for ${label}`, async () => { await runReviewedAsk({ saved, out, prompt: "Create the requested marker file.", tag: label.replaceAll(" ", "_"), env: amb ? AMBIENT_ENV : undefined, forbid: amb ? AMBIENT_ENV.FX_SESSION_ID : undefined }); }, TIMEOUT);
+  test("resume preserves and fresh session rotates reviewer session id", async () => {
+    const r = createIsolatedRoot();
+    try {
+      const sid1 = await runReviewedAsk({ r, saved: true, out: "clear", prompt: "Create first marker file.", tag: "rot_1" });
+      expect(await runReviewedAsk({ r, saved: true, resume: true, out: "clear", prompt: "Create second marker file.", tag: "rot_2" })).toBe(sid1);
+      expect(await runReviewedAsk({ r, saved: true, out: "clear", prompt: "Create third marker file.", tag: "rot_3" })).not.toBe(sid1);
+    } finally { rmSync(r.root, { recursive: true, force: true }); }
+  }, TIMEOUT * 2);
+});
+describe("gateway permission reviewer session headers fuzz", () => {
+  for (const seed of [0x5e55_0001, 0x5e55_0002, 0x5e55_0003, 0x5e55_0004])
+    test(`seed 0x${seed.toString(16)} preserves reviewer session header invariants`, async () => {
+      const pick = ((s: number) => <T,>(xs: readonly T[]) => { s = (s + 0x6d2b_79f5) >>> 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return xs[Math.floor((((t ^ (t >>> 14)) >>> 0) / 4_294_967_296) * xs.length)]!; })(seed >>> 0);
+      const r = createIsolatedRoot(), modes = [...pick([["saved-new", "no-save"], ["no-save", "saved-new"]]), pick(["saved-resume-last", "saved-new", "no-save"])];
+      try {
+        let last: string | null = null;
+        for (let i = 0; i < modes.length; i++) {
+          const mode = modes[i]!, out = pick(["clear", "caution", "unproven_caution"] as const), amb = pick([undefined, "", "   ", `ambient_seed_${seed.toString(16)}_${i}`] as const);
+          const saved = mode !== "no-save", resume = mode === "saved-resume-last", tag = `s${seed.toString(16)}_${i}_${out}`;
+          const sid = await runReviewedAsk({ r, saved, resume, out, prompt: `Create marker for ${pick(["alpha-42", "  padded token  ", "cafe-naive-utf8-λ", "item_99:ok"] as const)}.`, tag, env: amb === undefined ? undefined : { FX_SESSION_ID: amb }, forbid: amb?.trim() ? amb : undefined });
+          if (resume) expect(sid, tag).toBe(last!); else if (saved) { if (last) expect(sid, tag).not.toBe(last); last = sid; }
+        }
+      } finally { rmSync(r.root, { recursive: true, force: true }); }
+    }, 60_000);
 });

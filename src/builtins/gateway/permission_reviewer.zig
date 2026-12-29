@@ -11,6 +11,7 @@ const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig")
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 const refusal_reason = @import("refusal_reason.zig");
+const stream_provider = @import("../../core/agent/stream_provider.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -20,11 +21,9 @@ const reviewer_model = "openai/gpt-5.6-luna";
 const StreamFn = *const fn (
     *anyopaque,
     Allocator,
-    []const u8,
-    ?[]const u8,
+    *const GatewayConfig,
     []const u8,
     usize,
-    []const u8,
     []const u8,
     std.Io.Clock.Timestamp,
     *gateway_client.DeliveryCertainty,
@@ -41,6 +40,8 @@ const GatewayConfig = struct {
     api_key: ?[]const u8,
     credential_source: ?types.CredentialSource = null,
     team: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
+    agent_trace: ?stream_provider.AgentTrace = null,
     chat_url: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     /// The session's routing; the review sends what a side request sends.
@@ -91,6 +92,8 @@ fn reviewGatewayWithStream(
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
         .credential_source = input.credential_source,
         .team = input.tenant,
+        .session_id = input.session_id,
+        .agent_trace = input.agent_trace,
         .chat_url = input.endpoint,
         .cancel_flag = input.cancel_flag,
         .routing = input.gateway_routing,
@@ -204,11 +207,9 @@ fn sendGatewayReview(
     var stream = config.stream_fn(
         config.stream_ctx,
         alloc,
-        config.api_key orelse "",
-        config.team,
+        config,
         model,
         single_transport_attempt,
-        config.chat_url,
         payload,
         deadline,
         &delivery,
@@ -281,11 +282,9 @@ fn mapTransportError(
 fn streamGatewayReviewer(
     raw_ctx: *anyopaque,
     alloc: Allocator,
-    api_key: []const u8,
-    team: ?[]const u8,
+    config: *const GatewayConfig,
     model: []const u8,
     retry_count: usize,
-    chat_url: []const u8,
     payload: []const u8,
     deadline: std.Io.Clock.Timestamp,
     delivery: *gateway_client.DeliveryCertainty,
@@ -295,11 +294,13 @@ fn streamGatewayReviewer(
     return gateway_client.streamGatewayRequiredToolCompletionBounded(
         alloc,
         .{
-            .api_key = if (api_key.len > 0) api_key else null,
-            .team = team,
+            .api_key = if (config.api_key) |k| if (k.len > 0) k else null else null,
+            .team = config.team,
+            .session_id = config.session_id,
+            .agent_trace = config.agent_trace,
             .model = model,
             .retry_count = retry_count,
-            .chat_url = chat_url,
+            .chat_url = config.chat_url,
             .payload = payload,
             .delivery = delivery,
             .shared_pool = stream_ctx.shared_pool,
@@ -312,6 +313,9 @@ fn streamGatewayReviewer(
 
 const FakeOutcome = enum {
     valid,
+    proven_caution,
+    unproven_caution,
+    read_prior,
     malformed,
     transient_error,
     permanent_error,
@@ -346,15 +350,14 @@ const FakeStream = struct {
     saw_read_tool: bool = false,
     first_offers_decision: bool = false,
     deadlines: [2]?std.Io.Clock.Timestamp = .{ null, null },
+    rec: [8]struct { tb: [64]u8 = undefined, tl: ?usize = null, sb: [160]u8 = undefined, sl: ?usize = null, tk: ?stream_provider.AgentTrace.Kind = null, pb: [160]u8 = undefined, pl: ?usize = null } = @splat(.{}),
 
     fn execute(
         raw_ctx: *anyopaque,
         alloc: Allocator,
-        _: []const u8,
-        _: ?[]const u8,
+        config: *const GatewayConfig,
         model: []const u8,
         retry_count: usize,
-        _: []const u8,
         payload: []const u8,
         deadline: std.Io.Clock.Timestamp,
         delivery: *gateway_client.DeliveryCertainty,
@@ -362,6 +365,9 @@ const FakeStream = struct {
     ) anyerror!gateway_client.StreamResult {
         const self: *FakeStream = @ptrCast(@alignCast(raw_ctx));
         if (self.calls < self.deadlines.len) self.deadlines[self.calls] = deadline;
+        const r = &self.rec[@min(self.calls, 7)];
+        r.tl, r.sl, r.tk, r.pl = .{ if (config.team) |x| x.len else null, if (config.session_id) |x| x.len else null, if (config.agent_trace) |t| t.kind else null, if (config.agent_trace) |t| if (t.parent_session_id) |p| p.len else null else null };
+        for ([_]struct { []u8, ?[]const u8 }{ .{ &r.tb, config.team }, .{ &r.sb, config.session_id }, .{ &r.pb, if (config.agent_trace) |t| t.parent_session_id else null } }) |p| if (p[1]) |x| @memcpy(p[0][0..x.len], x);
         self.saw_single_attempt_only = self.saw_single_attempt_only and retry_count == 1;
         self.saw_expected_model_only = self.saw_expected_model_only and std.mem.eql(u8, model, self.expected_model);
         self.saw_required_tool_payload = self.saw_required_tool_payload and
@@ -372,6 +378,9 @@ const FakeStream = struct {
         self.calls += 1;
         return switch (outcome) {
             .valid => validStream(alloc),
+            .proven_caution => .{ .status = .ok, .completion = .{ .tool_calls = try types.dupeToolCallSlice(alloc, &.{.{ .id = "rc", .name = permission_auto_classifier.tool_name, .arguments_json = "{\"risk\":\"high\",\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"glob_files\",\"rationale\":\"held\"}" }}), .finish_reason = .tool_calls } },
+            .unproven_caution => .{ .status = .ok, .completion = .{ .tool_calls = try types.dupeToolCallSlice(alloc, &.{.{ .id = "ru", .name = permission_auto_classifier.tool_name, .arguments_json = "{\"risk\":\"high\",\"decision\":\"caution\",\"rationale\":\"none\"}" }}), .finish_reason = .tool_calls } },
+            .read_prior => .{ .status = .ok, .completion = .{ .tool_calls = try types.dupeToolCallSlice(alloc, &.{.{ .id = "r1", .name = "read_prior_result", .arguments_json = "{\"handle\":\"answers-1\",\"start_byte\":1,\"byte_count\":100}" }}), .finish_reason = .tool_calls } },
             .malformed => malformedStream(alloc),
             .transient_error => error.ConnectionResetByPeer,
             .permanent_error => error.AccessDenied,
@@ -852,7 +861,7 @@ test "a refused review without a body keeps no reason" {
     try std.testing.expectEqualStrings("", attempt.gateway_reason.text());
 }
 
-test "gateway reviewer reuses one TCP connection across sequential reviews on side_call pool" {
+test "gateway permission reviewer reuses one TCP connection across sequential reviews on side_call pool, forwards wire headers, retries, and fuzzes" {
     if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
     const testing_listener = @import("../../core/shared/testing_listener.zig");
     const alloc = std.testing.allocator;
@@ -864,6 +873,8 @@ test "gateway reviewer reuses one TCP connection across sequential reviews on si
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",
         .{sse.len},
     ) ++ sse;
+    const cs = "data: {\"type\":\"tool-input-start\",\"id\":\"r2\",\"toolName\":\"permission_decision\"}\n\n" ++ "data: {\"type\":\"tool-call\",\"toolCallId\":\"r2\",\"toolName\":\"permission_decision\",\"input\":{\"risk\":\"high\",\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"glob_files\",\"rationale\":\"held\"}}\n\n" ++ "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n";
+    const ca = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ cs.len, cs });
     const Server = struct {
         io_backend: std.Io.Threaded = .init_single_threaded,
         server: std.Io.net.Server,
@@ -871,6 +882,7 @@ test "gateway reviewer reuses one TCP connection across sequential reviews on si
         accepted: std.atomic.Value(usize) = .init(0),
         served: std.atomic.Value(usize) = .init(0),
         failure: ?anyerror = null,
+        cap: struct { caut: std.atomic.Value(bool) = .init(false), hb: [16][4096]u8 = undefined, hl: [16]usize = @splat(0) } = .{},
 
         fn run(self: *@This()) void {
             self.serve() catch |err| {
@@ -889,17 +901,21 @@ test "gateway reviewer reuses one TCP connection across sequential reviews on si
                 var writer = stream.writer(zio, &write_buf);
                 conn_loop: while (true) {
                     var content_length: usize = 0;
+                    const slot, var pos: usize = .{ self.served.load(.acquire), 0 };
                     const prefix = "content-length:";
                     while (true) {
                         const line = reader.interface.takeDelimiterInclusive('\n') catch break :conn_loop;
                         if (line.len <= 2) break;
+                        if (slot < 16) @memcpy(self.cap.hb[slot][pos..][0..@min(line.len, 4096 - pos)], line[0..@min(line.len, 4096 - pos)]);
+                        pos = @min(4096, pos + line.len);
                         if (line.len >= prefix.len and std.ascii.eqlIgnoreCase(line[0..prefix.len], prefix)) {
                             const raw = std.mem.trim(u8, line[prefix.len..], " \t\r\n");
                             content_length = try std.fmt.parseInt(usize, raw, 10);
                         }
                     }
+                    if (slot < 16) self.cap.hl[slot] = pos;
                     if (content_length > 0) reader.interface.discardAll(content_length) catch break :conn_loop;
-                    try writer.interface.writeAll(answer);
+                    try writer.interface.writeAll(if (self.cap.caut.load(.acquire)) ca else answer);
                     try writer.interface.flush();
                     _ = self.served.fetchAdd(1, .seq_cst);
                 }
@@ -911,6 +927,8 @@ test "gateway reviewer reuses one TCP connection across sequential reviews on si
     var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
     defer server.server.deinit(server.io_backend.io());
+    var trace: ?debug_trace.TestTraceFile = null;
+    defer if (trace) |*t| t.deinit(alloc);
     const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
     var thread_joined = false;
     defer if (!thread_joined) {
@@ -941,8 +959,63 @@ test "gateway reviewer reuses one TCP connection across sequential reviews on si
     try std.testing.expectEqual(@as(usize, 4), server.served.load(.seq_cst));
 
     _ = side_pool.deinit();
+    trace = try debug_trace.TestTraceFile.start(alloc, "reviewer-wire.log", "permission");
+    const cases = [_]struct { cred: []const u8 = "tok_test_123", sid: ?[]const u8, tr: ?stream_provider.AgentTrace, caut: bool = false, rej: bool = false, auth: ?[]const u8 = "Bearer tok_test_123", esid: ?[]const u8 = null, tid: ?[]const u8 = null, kind: ?[]const u8 = null, par: ?[]const u8 = null }{ .{ .sid = "sess_main_1", .tr = .{ .kind = .main }, .esid = "sess_main_1", .tid = "sess_main_1", .kind = "main" }, .{ .sid = "child_sub_2", .tr = .{ .kind = .subagent, .parent_session_id = "parent_main_0" }, .esid = "child_sub_2", .tid = "child_sub_2", .kind = "subagent", .par = "parent_main_0" }, .{ .sid = "sess_caution_3", .tr = .{ .kind = .main }, .caut = true, .esid = "sess_caution_3", .tid = "sess_caution_3", .kind = "main" }, .{ .sid = null, .tr = .{ .kind = .main }, .kind = "main" }, .{ .sid = "", .tr = null }, .{ .sid = "has space", .tr = .{ .kind = .main }, .esid = "has space", .kind = "main" }, .{ .cred = "", .sid = "sess_empty_cred", .tr = .{ .kind = .main }, .auth = null, .esid = "sess_empty_cred", .tid = "sess_empty_cred", .kind = "main" }, .{ .sid = "bad\r\nx-injected: 1", .tr = .{ .kind = .main }, .rej = true } };
+    for (cases) |c| {
+        server.cap.caut.store(c.caut, .release);
+        var o = try reviewGateway(null, alloc, .{ .credential = c.cred, .credential_source = .ai_gateway_api_key, .account_id = "acct-other", .tenant = "team-review", .session_id = c.sid, .agent_trace = c.tr, .endpoint = url, .cancel_flag = &cancel }, testRequest());
+        defer o.deinit(alloc);
+        try std.testing.expect(if (c.rej) o == .invalid else o == .valid and o.valid.decision == (if (c.caut) permission_auto_classifier.Decision.caution else .clear));
+    }
     server.stopping.store(true, .seq_cst);
     thread.join();
     thread_joined = true;
     if (server.failure) |err| return err;
+    try std.testing.expect(server.served.load(.seq_cst) == 12 and server.accepted.load(.seq_cst) == 9);
+    var cur: usize, var arena: std.heap.ArenaAllocator, var u: u8 = .{ 4, .init(alloc), 0 };
+    defer arena.deinit();
+    for (cases) |c| for (0..@as(usize, if (c.rej) 0 else if (c.caut) 2 else 1)) |_| {
+        defer cur += 1;
+        try std.testing.expectEqualDeep([_]?[]const u8{ c.auth, "team-review", c.esid, c.esid, c.tid, c.kind, c.par, null }, [_]?[]const u8{ hdrVal(server.cap.hb[cur][0..server.cap.hl[cur]], "authorization"), hdrVal(server.cap.hb[cur][0..server.cap.hl[cur]], "x-vercel-ai-gateway-team"), hdrVal(server.cap.hb[cur][0..server.cap.hl[cur]], "x-session-id"), hdrVal(server.cap.hb[cur][0..server.cap.hl[cur]], "x-session-affinity"), hdrVal(server.cap.hb[cur][0..server.cap.hl[cur]], "x-ai-trace-id"), hdrVal(server.cap.hb[cur][0..server.cap.hl[cur]], "x-ai-trace-kind"), hdrVal(server.cap.hb[cur][0..server.cap.hl[cur]], "x-ai-parent-trace-id"), hdrVal(server.cap.hb[cur][0..server.cap.hl[cur]], "x-injected") });
+    };
+    const tb = try trace.?.read(arena.allocator(), 256 * 1024);
+    try std.testing.expect(std.mem.count(u8, tb, "event=auto_review_transport_start ") >= 8 and std.mem.count(u8, tb, "event=auto_review_transport result=completion ") == 8 and std.mem.count(u8, tb, "event=auto_review_confirm_start ") == 1 and std.mem.count(u8, tb, "event=auto_review_provider_selected ") == 0 and std.mem.count(u8, tb, "event=auto_review_typesafe_transport_start ") == 0);
+    var pos = tb.len;
+    const pre = [_]?[]const u8{ null, "", "   ", "\t", "has space", "has/slash", "a\r\nb", "\x00", "\xff\xfe", "utf8-λ-cafe", &@as([128]u8, @splat('a')), &@as([129]u8, @splat('b')) };
+    for ([_]u64{ 0, 0x2026_0101_a1b2_c3d4, 0x2026_0202_5e6f_7081, 0x2026_0303_9a8b_7c6d, 0x2026_0404_dead_beef }) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        for (0..@as(usize, if (seed == 0) 2 else 48)) |iter| {
+            var sb: [64]u8, var hb: [gateway_client.agent_trace_headers_max]std.http.Header, var seen: [3]?[]const u8 = .{ undefined, undefined, .{ null, null, null } };
+            const sl, const tk, const m = .{ 1 + prng.random().uintLessThan(usize, 64), prng.random().uintLessThan(u8, 3), if (seed == 0) @as(u8, @intCast(4 + iter)) else prng.random().uintLessThan(u8, 4) };
+            for (sb[0..sl]) |*b| b.* = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:- /"[prng.random().uintLessThan(usize, 68)];
+            const sid: ?[]const u8, const par: ?[]const u8 = .{ if (seed == 0) "child_sub_9" else if (prng.random().boolean()) pre[prng.random().uintLessThan(usize, pre.len)] else @as([]const u8, sb[0..sl]), if (seed == 0) "parent_main_0" else pre[prng.random().uintLessThan(usize, pre.len)] };
+            const at: ?stream_provider.AgentTrace = if (seed != 0 and tk == 0) null else .{ .kind = if (seed == 0 or tk == 2) .subagent else .main, .parent_session_id = par };
+            const hs = gateway_client.agentTraceHeaders(&hb, sid, at);
+            for (hs, 0..) |h, i| for (hs[0..i]) |p| try std.testing.expect(!std.ascii.eqlIgnoreCase(p.name, h.name));
+            for (hs) |h| try std.testing.expect(std.mem.findScalar(u8, h.value, '\r') == null and std.mem.findScalar(u8, h.value, '\n') == null);
+            for (hs) |h| seen = .{ if (std.ascii.eqlIgnoreCase(h.name, "x-ai-trace-id")) h.value else seen[0], if (std.ascii.eqlIgnoreCase(h.name, "x-ai-trace-kind")) h.value else seen[1], if (std.ascii.eqlIgnoreCase(h.name, "x-ai-parent-trace-id")) h.value else seen[2] };
+            try std.testing.expectEqualDeep([_]?[]const u8{ if (sid) |x| if (okTid(x)) x else null else null, if (at) |t| @tagName(t.kind) else null, if (at) |t| if (t.kind == .subagent) (if (t.parent_session_id) |p| if (okTid(p)) p else null else null) else null else null }, seen);
+            var req, var f: FakeStream = .{ testRequest(), .{ .outcomes = ([_][]const FakeOutcome{ &.{.valid}, &.{ .proven_caution, .proven_caution }, &.{.unproven_caution}, &.{.valid}, &.{ .transient_error, .valid }, &.{ .read_prior, .proven_caution, .proven_caution } })[m] } };
+            req.prior_tool_results, req.stored_results = .{ if (m == 5) .{ .entries = &.{.{ .tool_call_id = "ask", .tool_name = "ask_user_question", .content = "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]", .user_answer = true, .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]".len } }} } else .{}, .{ .context = @ptrCast(&u), .read_fn = readAns } };
+            var o = try reviewGatewayWithStream(alloc, .{ .credential = "tok_test_123", .credential_source = if (m == 3) .chatgpt_subscription else .ai_gateway_api_key, .account_id = "acct-other", .tenant = "team-review", .session_id = sid, .agent_trace = at, .endpoint = "https://example.test/chat" }, req, @ptrCast(&f), FakeStream.execute);
+            defer o.deinit(alloc);
+            const rb, const w = .{ try trace.?.read(arena.allocator(), 4 * 1024 * 1024), ([_]usize{ 1, 2, 1, 0, 2, 3 })[m] };
+            try std.testing.expect(hs.len <= hb.len and f.calls == w and (seed != 0 or (o == .valid and o.valid.decision == (if (m == 5) permission_auto_classifier.Decision.caution else .clear))) and std.mem.count(u8, rb[pos..], "event=auto_review_transport_start ") == w and std.mem.count(u8, rb[pos..], "event=auto_review_refused ") == @intFromBool(m == 3) and (seed != 0 or std.mem.count(u8, rb[pos..], "event=auto_review_confirm_start ") == @intFromBool(m == 5)));
+            pos = rb.len;
+            for (f.rec[0..w]) |r| try std.testing.expectEqualDeep([_]?[]const u8{ "team-review", sid, if (at) |t| t.parent_session_id else null }, [_]?[]const u8{ if (r.tl) |l| r.tb[0..l] else null, if (r.sl) |l| r.sb[0..l] else null, if (r.pl) |l| r.pb[0..l] else null });
+            for (f.rec[0..w]) |r| try std.testing.expectEqual(@as(?stream_provider.AgentTrace.Kind, if (at) |t| t.kind else null), r.tk);
+        }
+    }
+}
+fn hdrVal(raw: []const u8, name: []const u8) ?[]const u8 {
+    var it = std.mem.splitSequence(u8, raw, "\r\n");
+    while (it.next()) |ln| if (std.mem.findScalar(u8, ln, ':')) |c| if (std.ascii.eqlIgnoreCase(ln[0..c], name)) return std.mem.trim(u8, ln[c + 1 ..], " \t");
+    return null;
+}
+fn okTid(s: []const u8) bool {
+    for (s) |b| if (!(std.ascii.isAlphanumeric(b) or std.mem.findScalar(u8, "._:-", b) != null)) return false;
+    return s.len > 0 and s.len <= 128;
+}
+fn readAns(_: *anyopaque, a: Allocator, h: []const u8) anyerror![]u8 {
+    return if (std.mem.eql(u8, h, "answers-1")) a.dupe(u8, "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]") else error.StoredResultMissing;
 }
