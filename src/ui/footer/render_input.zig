@@ -30,7 +30,6 @@ const info_panel = @import("../../core/input/info_panel.zig");
 const usage_menu = @import("../../core/session/usage_menu.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const ui_render = @import("../render.zig");
-const render_engine = @import("../render_engine.zig");
 const render_request = @import("../render_request.zig");
 const shimmer_runtime = @import("../transcript/shimmer_runtime.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
@@ -1010,8 +1009,7 @@ test "steering preview layout skips blank lines, so they draw no empty row or lo
     try std.testing.expectEqual(@as(u16, 3), steeringBannerRowsForMessages(&.{"first\n\nthird"}, true, 80));
 }
 
-pub fn transientActivityGapRows(shell: *const TranscriptRuntime, tool_before_activity: bool) u16 {
-    if (tool_before_activity) return 0;
+pub fn transientActivityGapRows(shell: *const TranscriptRuntime) u16 {
     return shell.transientAssistantGapRows();
 }
 
@@ -1021,7 +1019,7 @@ pub fn activityProjectionRows(projection: ActivityProjection, cols: u16) u16 {
             1
         else
             shimmer_runtime.staticActivityLabelRows(thinking.label, cols, max_static_status_activity_rows),
-        .none, .tool_slot => 1,
+        .none => 1,
     };
 }
 
@@ -1038,7 +1036,6 @@ pub fn frameOwnedActivityProjection(
         .none => {},
     }
     switch (ctx.activity) {
-        .tool_slot => {},
         .turn_thinking => |thinking| {
             if (thinking.tone != .thinking) return fitStatusLabel(thinking, shell.layout.cols);
         },
@@ -1200,73 +1197,6 @@ fn turnActivityProjection(
     } };
 }
 
-fn toolSlotLabelWithTokens(buf: []u8, label: []const u8, stream: StreamState) []const u8 {
-    var out: std.Io.Writer = .fixed(buf);
-    out.writeAll(label) catch return label;
-    activity_status.appendTurnTokenSuffix(&out, stream) catch return out.buffered();
-    return out.buffered();
-}
-
-fn appendConnectedToolLabel(
-    alloc: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    label: []const u8,
-    cols: u16,
-) !void {
-    var marker_start: usize = 0;
-    while (marker_start < label.len and label[marker_start] == 0x1b) {
-        const ansi_end = display_width.ansiSequenceEnd(label, marker_start);
-        if (ansi_end <= marker_start) break;
-        marker_start = ansi_end;
-    }
-    const marker = display_width.decodeNextRune(label, marker_start);
-    if (marker.len == 0) return;
-    const marker_end = @min(marker_start + marker.len, label.len);
-    const marker_bytes = label[marker_start..marker_end];
-    const line_end = std.mem.findScalar(u8, label[marker_end..], '\n') orelse label[marker_end..].len;
-
-    // The live label arrives with the formatter's bold styling; the connected
-    // row belongs to the dimmed group block, so restyle it plain gray.
-    var connected: std.ArrayList(u8) = .empty;
-    defer connected.deinit(alloc);
-    try connected.appendSlice(alloc, ui_render.statusline_style);
-    // `■` is the cancelled marker older sessions recorded before `▪`.
-    if (std.mem.eql(u8, marker_bytes, "●") or std.mem.eql(u8, marker_bytes, "▪") or std.mem.eql(u8, marker_bytes, "■")) {
-        try connected.appendSlice(alloc, "└");
-        try appendWithoutAnsi(alloc, &connected, label[marker_end .. marker_end + line_end]);
-    } else {
-        try appendWithoutAnsi(alloc, &connected, label[0 .. marker_end + line_end]);
-    }
-
-    const clipped = try render_engine.transcript_blocks.formatCompactCommandStatus(
-        alloc,
-        connected.items,
-        cols,
-    );
-    defer alloc.free(clipped);
-    try out.appendSlice(alloc, clipped);
-    try out.appendSlice(alloc, ui_render.reset_style);
-}
-
-fn appendWithoutAnsi(
-    alloc: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    text: []const u8,
-) !void {
-    var index: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b) {
-            const ansi_end = display_width.ansiSequenceEnd(text, index);
-            if (ansi_end > index) {
-                index = ansi_end;
-                continue;
-            }
-        }
-        try out.append(alloc, text[index]);
-        index += 1;
-    }
-}
-
 test "skillsMenuProjection mirrors runtime menu state" {
     var skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "managed desc", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
@@ -1319,26 +1249,11 @@ test "modelMenuProjection mirrors cache-owned catalog state" {
     try std.testing.expectEqual(cache.menu.catalog_state, projection.catalog_state);
 }
 
-pub fn activityFallbackLabel(buf: []u8, projection: ActivityProjection, ctx: RenderContext) []const u8 {
+pub fn activityFallbackLabel(projection: ActivityProjection) []const u8 {
     return switch (projection) {
         .none => "",
         .turn_thinking => |thinking| thinking.label,
-        .tool_slot => |slot| slot.thinking_label orelse toolSlotLabelWithTokens(buf, slot.fallback_label, ctx.stream),
     };
-}
-
-pub fn appendActivityToolLabel(
-    alloc: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    projection: ActivityProjection,
-    cols: u16,
-) !void {
-    switch (projection) {
-        .tool_slot => |slot| if (slot.thinking_label != null) {
-            try appendConnectedToolLabel(alloc, out, slot.fallback_label, cols);
-        },
-        .none, .turn_thinking => {},
-    }
 }
 
 test "frame-owned thinking activity projects the thinking label" {
@@ -1357,7 +1272,7 @@ test "frame-owned thinking activity projects the thinking label" {
     var dot_buf: [128]u8 = undefined;
     switch (frameOwnedActivityProjection(&dot_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Thinking", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -1437,8 +1352,6 @@ test "frame compaction overrides idle and tool activity but not blocking feedbac
     try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
     try std.testing.expect(!ctx.stream.active);
-    ctx.activity = .{ .tool_slot = .{ .entry_id = 1, .fallback_label = "reading", .active = true, .kind = .read } };
-    try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     ctx.activity = .{ .turn_thinking = .{ .label = "Blocking status", .tone = .danger } };
     try std.testing.expectEqualStrings("Blocking status", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
@@ -1500,7 +1413,7 @@ test "a waiting prompt's first frame says Working with its seconds from Enter, o
             try std.testing.expectEqualStrings("• Working (0s)", thinking.label);
             try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
     try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
     try std.testing.expect(waitHoldsRow(ctx));
@@ -1512,7 +1425,7 @@ test "a waiting prompt's first frame says Working with its seconds from Enter, o
     } };
     switch (frameOwnedActivityProjection(&label_buf, &shell, retry_ctx, null)) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Working (0s)", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -1650,7 +1563,7 @@ test "frame-owned activity renders the thinking elapsed counter from the frame c
     var counter_buf: [128]u8 = undefined;
     switch (frameOwnedActivityProjection(&counter_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Working (3s)", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -1666,12 +1579,6 @@ test "frame-owned activity keeps active tools out of the turn status row" {
         .stream = .{ .active = true, .last_activity_kind = .read, .read_count = 1 },
         .has_api_key = true,
         .model = "gpt-5.1",
-        .activity = .{ .tool_slot = .{
-            .entry_id = 123,
-            .fallback_label = "reading src/main.zig",
-            .active = true,
-            .kind = .read,
-        } },
         .input = &input,
     };
 
@@ -1681,7 +1588,7 @@ test "frame-owned activity keeps active tools out of the turn status row" {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
             try std.testing.expectEqualStrings("• Working", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -1707,12 +1614,6 @@ test "current frame-owned activity leaves the focused tool in the transcript" {
         },
         .has_api_key = true,
         .model = "test-model",
-        .activity = .{ .tool_slot = .{
-            .entry_id = 123,
-            .fallback_label = "● Running\x1b[0m \x1b[38;5;245mzig build test\x1b[0m\n",
-            .active = true,
-            .kind = .command,
-        } },
         .now_ms = 13_000,
         .input = &input,
     };
@@ -1724,7 +1625,7 @@ test "current frame-owned activity leaves the focused tool in the transcript" {
             "• Running (12s) (↑50k ↓1.2k)",
             thinking.label,
         ),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     var streaming_buf: [256]u8 = undefined;
@@ -1736,30 +1637,8 @@ test "current frame-owned activity leaves the focused tool in the transcript" {
             "• Generating (12s) (↑50k ↓1.2k)",
             thinking.label,
         ),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
-}
-
-test "minimal connected tool label clips with an ellipsis" {
-    const shared_theme = @import("../../core/shared/theme.zig");
-    const alloc = std.testing.allocator;
-    const projection: ActivityProjection = .{ .tool_slot = .{
-        .entry_id = 123,
-        .fallback_label = "● Running\x1b[0m \x1b[38;5;245mzig build test with a deliberately long target\x1b[0m\n",
-        .thinking_label = "• Thinking",
-        .active = true,
-        .kind = .command,
-    } };
-
-    var label: std.ArrayList(u8) = .empty;
-    defer label.deinit(alloc);
-    try appendActivityToolLabel(alloc, &label, projection, 24);
-
-    try std.testing.expect(std.mem.startsWith(u8, label.items, shared_theme.fx_dark.statusline_style ++ "└ Running"));
-    try std.testing.expect(std.mem.find(u8, label.items, "\x1b[1m") == null);
-    try std.testing.expect(std.mem.find(u8, label.items, "…") != null);
-    try std.testing.expect(std.mem.findScalar(u8, label.items, '\n') == null);
-    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(label.items) <= 24);
 }
 
 test "frame-owned activity keeps a live retrying status in place of the thinking row" {
@@ -1784,7 +1663,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
             try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
             try std.testing.expectEqualStrings("• Gateway error · retrying (try 4) · 1m 20s", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -1810,7 +1689,7 @@ test "frame-owned activity preserves route recovery status tone" {
             try std.testing.expectEqual(ActivityProjection.Tone.warning, thinking.tone);
             try std.testing.expectEqualStrings("⚠ API error · attempt 1/3 failed · retrying", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     var question_ctx = ctx;
@@ -1853,7 +1732,7 @@ test "frame-owned activity shows live streaming token progress" {
             try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     // Pacer caught up mid-response and is waiting on the next chunk: the
@@ -1866,7 +1745,7 @@ test "frame-owned activity shows live streaming token progress" {
             try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     // The model moved on to a tool payload that prints nothing: only the phase
@@ -1881,7 +1760,7 @@ test "frame-owned activity shows live streaming token progress" {
             try std.testing.expectEqualStrings("• Running (12s) (↑50k ↓1.2k)", thinking.label);
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     var tail_ctx = ctx;
@@ -1893,7 +1772,7 @@ test "frame-owned activity shows live streaming token progress" {
             try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     var done_ctx = tail_ctx;
@@ -1947,12 +1826,6 @@ test "frame-owned activity uses clipped command activity label" {
         },
         .has_api_key = true,
         .model = "gpt-5.1",
-        .activity = .{ .tool_slot = .{
-            .entry_id = 123,
-            .fallback_label = "running read-only tools",
-            .active = true,
-            .kind = .command,
-        } },
         .input = &input,
     };
 
@@ -1962,6 +1835,6 @@ test "frame-owned activity uses clipped command activity label" {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
             try std.testing.expectEqualStrings("• Working (↑10 ↓20)", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }

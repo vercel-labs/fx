@@ -86,17 +86,8 @@ pub const ActivityProjection = union(enum) {
         tone: Tone = .thinking,
     };
 
-    pub const ToolSlot = struct {
-        entry_id: u32,
-        fallback_label: []const u8,
-        active: bool,
-        kind: types.ToolActivityKind,
-        thinking_label: ?[]const u8 = null,
-    };
-
     none,
     turn_thinking: TurnThinking,
-    tool_slot: ToolSlot,
 };
 
 /// Immutable view of lifecycle state. Slice fields borrow presenter-owned

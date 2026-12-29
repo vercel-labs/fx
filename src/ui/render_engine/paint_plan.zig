@@ -36,7 +36,7 @@ pub const FrameBand = struct {
 pub fn activityBand(activity: activity_overlay.ActivityPlacement) FrameBand {
     return switch (activity) {
         .transient_row => |transient| .{
-            .top = transient.tool_row orelse transient.row,
+            .top = transient.row,
             .bottom = transient.row +| transient.row_count -| 1,
             .owner = .activity,
         },
@@ -297,7 +297,6 @@ pub const FrameCursorTarget = struct {
 
 pub const ActivityPaintResult = struct {
     painted: bool,
-    overlay: bool,
 };
 
 const PaintPlanError = error{
@@ -372,10 +371,6 @@ pub const PaintPlan = struct {
             .transient_row => |activity| {
                 if (activity.row == 0 or activity.row > self.layout.rows) return error.InvalidActivityPlacement;
                 if (!self.activity_band.containsRow(activity.row)) return error.InvalidActivityPlacement;
-                if (activity.tool_row) |tool_row| {
-                    if (tool_row == 0 or tool_row +| 2 != activity.row) return error.InvalidActivityPlacement;
-                    if (!self.activity_band.containsRow(tool_row)) return error.InvalidActivityPlacement;
-                }
                 if (self.activity.transcriptReservationRows() == 0) return error.InvalidActivityPlacement;
             },
         }
@@ -523,10 +518,6 @@ test "activity band maps transient rows and overlay ownership" {
     try std.testing.expectEqual(
         FrameBand{ .top = 8, .bottom = 9, .owner = .activity },
         activityBand(.{ .transient_row = .{ .row = 8, .row_count = 2, .gap_above_rows = 1 } }),
-    );
-    try std.testing.expectEqual(
-        FrameBand{ .top = 6, .bottom = 9, .owner = .activity },
-        activityBand(.{ .transient_row = .{ .row = 8, .row_count = 2, .gap_above_rows = 1, .tool_row = 6 } }),
     );
     try std.testing.expect(activityBand(.none).isEmpty());
 }

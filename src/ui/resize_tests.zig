@@ -297,14 +297,6 @@ pub const Harness = struct {
         defer if (prepared) |*paint| paint.deinit(self.alloc);
         var resolved_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
         const activity = frameActivityState(self, &measurement);
-        const tracked_entry_id = switch (measurement.activity_projection) {
-            .tool_slot => |slot| slot.entry_id,
-            .none, .turn_thinking => null,
-        };
-        const omitted_entry_id = switch (measurement.activity_projection) {
-            .tool_slot => |slot| if (slot.thinking_label != null) slot.entry_id else null,
-            .none, .turn_thinking => null,
-        };
         const prev_tail_max = self.shell.tail_preview_max_rows;
         defer self.shell.tail_preview_max_rows = prev_tail_max;
         self.shell.tail_preview_max_rows = render_engine.frame_layout.replyAreaCapacity(
@@ -314,12 +306,10 @@ pub const Harness = struct {
         );
         var source = if (self.shell.fullTranscriptActive())
             try self.prepareFullTranscriptSource()
-        else if (omitted_entry_id) |entry_id|
-            try source_preparation.prepareTranscriptSourceInterruptible(&self.shell, self.alloc, null, null, entry_id, null)
         else if (self.cached_frame_source)
             try self.shell.cachedTranscriptSource(self.alloc)
         else
-            try self.shell.prepareTranscriptSource(self.alloc, tracked_entry_id);
+            try self.shell.prepareTranscriptSource(self.alloc, null);
         defer source.deinit(self.alloc);
         const fixed_point = try solveTestFrame(
             self,
@@ -631,24 +621,18 @@ fn frameActivityState(
 ) render_engine.frame_layout.ActivityState {
     return switch (measurement.activity_projection) {
         .none => .none,
-        .tool_slot => |slot| if (slot.active)
-            transientActivityState(h, measurement.activity_projection, slot.thinking_label != null)
-        else
-            .none,
-        .turn_thinking => transientActivityState(h, measurement.activity_projection, false),
+        .turn_thinking => transientActivityState(h, measurement.activity_projection),
     };
 }
 
 fn transientActivityState(
     h: *const Harness,
     projection: activity_runtime.ActivityProjection,
-    tool_before_activity: bool,
 ) render_engine.frame_layout.ActivityState {
     return .{ .thinking = .{
         .gap_above_activity = h.shell.transientAssistantGapRows(),
         .activity_rows = render_input.activityProjectionRows(projection, h.shell.layout.cols),
         .footer_gap_after_activity = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
-        .tool_before_activity = tool_before_activity,
     } };
 }
 
@@ -658,7 +642,6 @@ const TestFramePaintContext = struct {
     footer_frame: ?*const surface_frame.SurfaceFooterFrame = null,
     activity_result: render_engine.paint_plan.ActivityPaintResult = .{
         .painted = false,
-        .overlay = false,
     },
 
     fn paintBody(ctx: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) anyerror!void {
@@ -679,7 +662,6 @@ const TestFramePaintContext = struct {
         const frame = self.footer_frame orelse return;
         self.activity_result = try shimmer_runtime.paintActivityIntoSurface(surface, .{
             .label = frame.label(),
-            .tool_label = frame.toolLabel(),
             .shimmer_pos = frame.shimmer_pos,
         });
     }
@@ -773,10 +755,7 @@ fn commitTestFrame(
             surface_frame.commitSurfaceFooterFrame(h.alloc, &h.shell, frame, footer_measurement);
         }
         h.shell.shimmer_active = paint_ctx.activity_result.painted;
-        h.shell.shimmer_is_overlay = paint_ctx.activity_result.overlay;
-        if (paint_ctx.activity_result.overlay) {
-            h.shell.invalidateTranscriptAnchor("test_transcript_activity_overlay_commit");
-        }
+        h.shell.shimmer_is_overlay = false;
         h.shell.transcript_band_dirty = false;
         h.shell.footer_viewport.clearExternalInvalidation();
     }
@@ -933,19 +912,6 @@ fn defaultFooterContext(input: *const InputRuntime) render_input.RenderContext {
         .model = "test-model",
         .input = input,
     };
-}
-
-fn setToolActivity(
-    ctx: *render_input.RenderContext,
-    entry_id: u32,
-    label: []const u8,
-) void {
-    ctx.activity = activity_runtime.ActivityProjection{ .tool_slot = .{
-        .entry_id = entry_id,
-        .fallback_label = label,
-        .active = true,
-        .kind = .read,
-    } };
 }
 
 fn appendCompletedToolStatus(h: *Harness, label: []const u8) !u32 {
@@ -4698,135 +4664,6 @@ test "a 49-row open table committing mid-growth into a code block never loses vi
     try std.testing.expectEqual(@as(usize, 49), after_finish);
 }
 
-test "entry-bound shimmer resolves to the painted status row without moving footer" {
-    var h = try Harness.init(std.testing.allocator, 80, 22, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewport(&h.metrics, 12);
-    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "first\n\n", .unknown_raw);
-    const status_id = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Writing index.html\n", .unknown_raw);
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const painted_status_row = try findRowContaining(&h, "Writing index.html");
-    const footer_before = try findFirstDividerRowAfter(&h, 1);
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Writing index.html");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    const shimmer_row = try findRowContaining(&h, "Writing index.html");
-    const footer_after = try findFirstDividerRowAfter(&h, 1);
-    try std.testing.expectEqual(painted_status_row, shimmer_row);
-    try std.testing.expectEqual(footer_before, footer_after);
-}
-
-test "entry-bound shimmer overlays status row without moving footer" {
-    var h = try Harness.init(std.testing.allocator, 80, 22, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewport(&h.metrics, 12);
-    const status_id = try appendCompletedToolStatus(&h, "running tests");
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const footer_before = try findFirstDividerRowAfter(&h, 1);
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "running tests");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    const footer_during = try findFirstDividerRowAfter(&h, 1);
-    try std.testing.expectEqual(footer_before, footer_during);
-}
-
-test "moving entry-bound shimmer restores the previous transcript row" {
-    var h = try Harness.init(std.testing.allocator, 80, 22, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewport(&h.metrics, 12);
-    const first_id = try appendCompletedToolStatus(&h, "status-one complete");
-    const second_id = try appendCompletedToolStatus(&h, "status-two pending");
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const first_row = try findRowContaining(&h, "status-one complete");
-    const second_row = try findRowContaining(&h, "status-two pending");
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, first_id, "Reading alpha");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-    try std.testing.expectEqual(first_row, try findRowContaining(&h, "status-one complete"));
-    try expectGridNotContains(&h, "Reading alpha");
-
-    setToolActivity(&ctx, second_id, "Reading beta");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    try std.testing.expectEqual(first_row, try findRowContaining(&h, "status-one complete"));
-    try std.testing.expectEqual(second_row, try findRowContaining(&h, "status-two pending"));
-    try expectGridNotContains(&h, "Reading beta");
-}
-
-test "clearing entry-bound shimmer restores the transcript row" {
-    var h = try Harness.init(std.testing.allocator, 80, 22, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewport(&h.metrics, 12);
-    const status_id = try appendCompletedToolStatus(&h, "status survives overlay");
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const status_row = try findRowContaining(&h, "status survives overlay");
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Loading overlay");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-    try std.testing.expectEqual(status_row, try findRowContaining(&h, "status survives overlay"));
-    try expectGridNotContains(&h, "Loading overlay");
-
-    ctx.activity = .none;
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    try std.testing.expectEqual(status_row, try findRowContaining(&h, "status survives overlay"));
-    try expectGridNotContains(&h, "Loading overlay");
-}
-
 test "entry-bound shimmer is suppressed when footer banner covers its row" {
     var h = try Harness.init(std.testing.allocator, 80, 12, 4);
     defer h.deinit();
@@ -4837,7 +4674,7 @@ test "entry-bound shimmer is suppressed when footer banner covers its row" {
     defer approval.deinit(h.alloc);
 
     try h.shell.initViewport(&h.metrics, h.shell.layout.content_bottom);
-    const status_id = try appendCompletedToolStatus(&h, "bottom status row");
+    _ = try appendCompletedToolStatus(&h, "bottom status row");
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -4846,12 +4683,10 @@ test "entry-bound shimmer is suppressed when footer banner covers its row" {
     try std.testing.expect(status_row < try findFirstDividerRowAfter(&h, status_row));
 
     var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Overlay should fit");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
     try std.testing.expectEqual(status_row, try findRowContaining(&h, "bottom status row"));
-    try expectGridNotContains(&h, "Overlay should fit");
 
     ctx.steering_messages = &.{"pending steering"};
     ctx.steering_waits_for_boundary = true;
@@ -4860,7 +4695,6 @@ test "entry-bound shimmer is suppressed when footer banner covers its row" {
     try h.flush();
 
     try expectGridContains(&h, "pending steering");
-    try expectGridNotContains(&h, "Overlay should fit");
     try std.testing.expect(!h.shell.shimmer_active);
 }
 
@@ -4874,11 +4708,10 @@ test "footer banner keeps a gap after entry-bound activity" {
     defer approval.deinit(h.alloc);
 
     try h.shell.initViewport(&h.metrics, 6);
-    const status_id = try appendCompletedToolStatus(&h, "Opening file");
+    _ = try appendCompletedToolStatus(&h, "Opening file");
     try h.renderTranscriptFrame();
 
     var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Overlay should be hidden by banner");
     ctx.steering_messages = &.{"pending steering"};
     ctx.steering_waits_for_boundary = true;
     h.frame_redraw = true;
@@ -4888,7 +4721,6 @@ test "footer banner keeps a gap after entry-bound activity" {
     const activity_row = try findRowContaining(&h, "Opening file");
     const banner_row = try findRowContaining(&h, "pending steering");
     try expectExactlyOneBlankRowBetween(&h, activity_row, banner_row);
-    try expectGridNotContains(&h, "Overlay should be hidden by banner");
     try std.testing.expect(!h.shell.shimmer_active);
 }
 
@@ -4909,7 +4741,7 @@ test "footer banner reserves blank row after bottom entry-bound activity" {
         try filler.appendSlice(h.alloc, "paragraph line\n");
     }
     _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, filler.items, .subagent_status);
-    const status_id = try appendCompletedToolStatus(&h, "Creating project");
+    _ = try appendCompletedToolStatus(&h, "Creating project");
     try h.renderTranscriptFrame();
     try h.flush();
 
@@ -4917,7 +4749,6 @@ test "footer banner reserves blank row after bottom entry-bound activity" {
     try std.testing.expectEqual(h.shell.layout.content_bottom, bottom_activity_row);
 
     var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Creating project");
     ctx.steering_messages = &.{"pending steering"};
     ctx.steering_waits_for_boundary = true;
     h.frame_redraw = true;
@@ -4956,12 +4787,11 @@ test "banner-suppressed overlay restore keeps reserved footer gap" {
         try filler.appendSlice(h.alloc, "paragraph line\n");
     }
     _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, filler.items, .subagent_status);
-    const status_id = try appendCompletedToolStatus(&h, "Creating project");
+    _ = try appendCompletedToolStatus(&h, "Creating project");
     try h.renderTranscriptFrame();
     try h.flush();
 
     var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Creating project");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -5115,12 +4945,11 @@ test "active tool status stays above the thinking slot" {
     defer approval.deinit(h.alloc);
 
     try h.shell.initViewport(&h.metrics, 6);
-    const status_id = try appendCompletedToolStatus(&h, "Running read_file");
+    _ = try appendCompletedToolStatus(&h, "Running read_file");
     try h.renderTranscriptFrame();
 
     var ctx = defaultFooterContext(&input);
     ctx.stream.active = true;
-    setToolActivity(&ctx, status_id, "Running read_file");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -5219,11 +5048,10 @@ test "assistant paragraph and next tool keep one gap after inspected tool" {
         &h.metrics,
         "\nassistant paragraph after inspect\nwith more detail\nand a final line",
     );
-    const creating_id = try appendCompletedToolStatus(&h, "Creating project");
+    _ = try appendCompletedToolStatus(&h, "Creating project");
     try h.renderTranscriptFrameIfDirty();
 
     ctx.stream.active = false;
-    setToolActivity(&ctx, creating_id, "Creating project");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -7857,7 +7685,7 @@ test "long live command output keeps running tool visible with stable footer" {
     try h.shell.initViewport(&h.metrics, 1);
     const prompt = try h.alloc.dupe(u8, "run the streaming command");
     _ = try transcript_store.appendUserTurnOwnedForTest(&h.shell, h.alloc, .{ .text = prompt, .images = &.{} });
-    const status_id = try appendCompletedToolStatus(&h, "Running python stream");
+    _ = try appendCompletedToolStatus(&h, "Running python stream");
 
     var line_index: usize = 1;
     while (line_index <= 18) : (line_index += 1) {
@@ -7868,8 +7696,6 @@ test "long live command output keeps running tool visible with stable footer" {
 
     var ctx = defaultFooterContext(&input);
     ctx.stream = .{ .active = true, .command_count = 1, .last_activity_kind = .command };
-    setToolActivity(&ctx, status_id, "Running python stream");
-    ctx.activity.tool_slot.kind = .command;
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -7908,7 +7734,7 @@ test "resize keeps transcript-owned active command above output and thinking" {
     try h.shell.initViewport(&h.metrics, 1);
     const prompt = try h.alloc.dupe(u8, "resize the active tool");
     _ = try transcript_store.appendUserTurnOwnedForTest(&h.shell, h.alloc, .{ .text = prompt, .images = &.{} });
-    const status_id = try appendCompletedToolStatus(&h, "Resize activity active");
+    _ = try appendCompletedToolStatus(&h, "Resize activity active");
     var line_index: usize = 1;
     while (line_index <= 18) : (line_index += 1) {
         const line = try h.alloc.print("resize-line-{d}\n", .{line_index});
@@ -7929,8 +7755,6 @@ test "resize keeps transcript-owned active command above output and thinking" {
         .command_count = 1,
         .last_activity_kind = .command,
     };
-    setToolActivity(&ctx, status_id, "Resize activity active");
-    ctx.activity.tool_slot.kind = .command;
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -8469,7 +8293,7 @@ test "render engine preserves transcript footer activity behavior" {
 
     _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "\x1b[2m  │ subagent done | checked rendering\n\x1b[0m", .subagent_status);
 
-    const status_id = try appendCompletedToolStatus(&h, "Writing render-engine-plan");
+    _ = try appendCompletedToolStatus(&h, "Writing render-engine-plan");
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -8513,22 +8337,17 @@ test "render engine preserves transcript footer activity behavior" {
     try std.testing.expect(!h.shell.last_visible_transcript_split_active);
 
     ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Overlay writing render-engine-plan");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
     try std.testing.expect(!h.shell.shimmer_active);
-    try expectGridNotContains(&h, "Overlay writing render-engine-plan");
     try std.testing.expectEqual(status_row, try findRowContaining(&h, "Writing render-engine-plan"));
 
     ctx.steering_messages = &.{"pending steering"};
     ctx.steering_waits_for_boundary = true;
-    setToolActivity(&ctx, status_id, "Overlay hidden by banner");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
-    try expectGridNotContains(&h, "Overlay hidden by banner");
-    try expectGridNotContains(&h, "Overlay writing render-engine-plan");
     try std.testing.expect(!h.shell.shimmer_active);
     const restored_status_row = try findRowContaining(&h, "Writing render-engine-plan");
     const banner_row = try findRowContaining(&h, "pending steering");
@@ -8963,47 +8782,6 @@ test "conversation tail takes priority over pinned welcome" {
     try std.testing.expect(!h.shell.last_visible_transcript_split_active);
     try expectGridContains(&h, "user message must stay visible");
     try expectGridContains(&h, "assistant response line 4");
-}
-
-test "entry-bound shimmer resolves inside pinned welcome tail selection" {
-    var h = try Harness.init(std.testing.allocator, 96, 43, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewportWithReservedRows(&h.metrics, 6, ui_render.welcome_message_reserved_rows);
-    const welcome = try ui_render.welcomeMessage(h.alloc);
-    defer h.alloc.free(welcome);
-    try h.shell.writeTranscriptClassified(h.alloc, &h.metrics, welcome, true, .welcome);
-
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(h.alloc);
-    var i: usize = 0;
-    while (i < 28) : (i += 1) {
-        const line = try h.alloc.print("content line {d}\n", .{i});
-        defer h.alloc.free(line);
-        try body.appendSlice(h.alloc, line);
-    }
-    try h.shell.writeTranscriptClassified(h.alloc, &h.metrics, body.items, true, .subagent_status);
-    const status_id = try appendCompletedToolStatus(&h, "tail status line");
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const status_row = try findRowContaining(&h, "tail status line");
-    try expectGridContains(&h, "𝒇x v");
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Reading pinned tail");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    try std.testing.expectEqual(status_row, try findRowContaining(&h, "tail status line"));
-    try expectGridNotContains(&h, "Reading pinned tail");
 }
 
 test "long transcript overflow does not start or end on orphan gap rows" {

@@ -71,7 +71,6 @@ pub const ActivityState = union(enum) {
         gap_above_activity: u16,
         activity_rows: u16 = 1,
         footer_gap_after_activity: u16 = 0,
-        tool_before_activity: bool = false,
     };
 };
 
@@ -88,7 +87,6 @@ pub const CommittedLayoutSnapshot = struct {
     footer_area: FrameRect = .{},
     activity_row: ?u16 = null,
     activity_rows: u16 = 0,
-    tool_activity_row: ?u16 = null,
     solved_frame_height: u16 = 0,
     terminal_rows: u16 = 0,
     terminal_cols: u16 = 0,
@@ -103,7 +101,6 @@ pub const CommittedLayoutSnapshot = struct {
             .footer_area = layout.footer_area,
             .activity_row = layout.activity_row,
             .activity_rows = layout.activity_rows,
-            .tool_activity_row = layout.tool_activity_row,
             .solved_frame_height = layout.solved_frame_height,
             .terminal_rows = layout.terminal.rows,
             .terminal_cols = layout.terminal.cols,
@@ -140,7 +137,6 @@ pub const CommittedLayoutSnapshot = struct {
             .footer_area = footer_area,
             .activity_row = plan.activity.row(),
             .activity_rows = plan.activity.primaryRowCount(),
-            .tool_activity_row = plan.activity.toolRow(),
             .blank_area = rectFromBand(plan.blank_band),
             .footer_gap_area = rectFromBand(plan.footer_gap_band),
             .solved_frame_height = owned_band.height(),
@@ -185,14 +181,13 @@ pub const FrameLayout = struct {
     footer_area: FrameRect,
     activity_row: ?u16,
     activity_rows: u16 = 0,
-    tool_activity_row: ?u16 = null,
     blank_area: FrameRect,
     footer_gap_area: FrameRect,
     solved_frame_height: u16,
 
     pub fn toPaintPlan(self: FrameLayout, options: PaintPlanOptions) paint_plan.PaintPlan {
         const footer_rows = shiftFooterRows(options.footer_rows, self.footer_area.top);
-        const activity = shiftActivity(options.activity, self.activity_row, self.activity_rows, self.tool_activity_row, self.transcript_area);
+        const activity = shiftActivity(options.activity, self.activity_row, self.activity_rows, self.transcript_area);
         const preserved_band = if (self.owned_top > 1)
             paint_plan.FrameBand{ .top = 1, .bottom = self.owned_top - 1, .owner = .preserved_shell }
         else
@@ -278,17 +273,7 @@ pub fn solve(input: SolveInput) FrameLayout {
     const blank_top = if (transcript_area.isEmpty()) owned_top else transcript_area.bottom + 1;
     const blank_area = rectFromTopHeight(blank_top, reservation.boundary_gap +| neutral_rows);
     const activity_top = blank_top + reservation.boundary_gap + neutral_rows;
-    const activity_row: ?u16 = if (reservation.activity_rows > 0)
-        if (reservation.tool_before_activity)
-            activity_top + 2
-        else
-            activity_top
-    else
-        null;
-    const tool_activity_row: ?u16 = if (reservation.tool_before_activity)
-        activity_top
-    else
-        null;
+    const activity_row: ?u16 = if (reservation.activity_rows > 0) activity_top else null;
     const footer_gap_top = if (activity_row) |row| row + reservation.primary_rows else activity_top;
     const footer_gap_area = rectFromTopHeight(footer_gap_top, reservation.footer_gap);
     const footer_top = if (footer_height > 0 and !owned_band.isEmpty())
@@ -312,7 +297,6 @@ pub fn solve(input: SolveInput) FrameLayout {
         .footer_area = footer_area,
         .activity_row = activity_row,
         .activity_rows = if (activity_row != null) reservation.primary_rows else 0,
-        .tool_activity_row = tool_activity_row,
         .blank_area = blank_area,
         .footer_gap_area = footer_gap_area,
         .solved_frame_height = solved_frame_height,
@@ -387,7 +371,6 @@ const ActivityReservation = struct {
     activity_rows: u16 = 0,
     primary_rows: u16 = 1,
     footer_gap: u16 = 0,
-    tool_before_activity: bool = false,
 };
 
 fn solveActivityReservation(input: SolveInput, footer_height: u16, available_rows: u16) ActivityReservation {
@@ -395,14 +378,13 @@ fn solveActivityReservation(input: SolveInput, footer_height: u16, available_row
     switch (input.activity) {
         .thinking => |thinking| {
             const primary_rows = @max(thinking.activity_rows, 1);
-            const full_rows: u16 = if (thinking.tool_before_activity) primary_rows +| 2 else primary_rows;
+            const full_rows: u16 = primary_rows;
             const fixed_rows = footer_height +| min_body_rows +| thinking.gap_above_activity +| thinking.footer_gap_after_activity;
             if (available_rows >= fixed_rows +| full_rows) return .{
                 .boundary_gap = thinking.gap_above_activity,
                 .activity_rows = full_rows,
                 .primary_rows = primary_rows,
                 .footer_gap = thinking.footer_gap_after_activity,
-                .tool_before_activity = thinking.tool_before_activity,
             };
             if (available_rows >= fixed_rows +| 1) return .{
                 .boundary_gap = thinking.gap_above_activity,
@@ -488,7 +470,6 @@ fn layoutId(layout: FrameLayout) u64 {
     hashRect(&hasher, layout.footer_area);
     hashU16(&hasher, layout.activity_row orelse 0);
     hashU16(&hasher, layout.activity_rows);
-    hashU16(&hasher, layout.tool_activity_row orelse 0);
     hashRect(&hasher, layout.blank_area);
     hashRect(&hasher, layout.footer_gap_area);
     hashU16(&hasher, layout.solved_frame_height);
@@ -528,7 +509,6 @@ fn shiftActivity(
     activity: activity_overlay.ActivityPlacement,
     row: ?u16,
     row_count: u16,
-    tool_row: ?u16,
     _: FrameRect,
 ) activity_overlay.ActivityPlacement {
     return switch (activity) {
@@ -538,7 +518,6 @@ fn shiftActivity(
                 .row_count = @max(row_count, 1),
                 .gap_above_rows = transient.gap_above_rows,
                 .footer_clearance_rows = transient.footer_clearance_rows,
-                .tool_row = tool_row,
             } }
         else
             .none,
@@ -881,24 +860,6 @@ test "a frame that reached the bottom row compacts after a resize, a shorter foo
     try std.testing.expectEqual(@as(u16, 18), solve(whole_source).owned_band.bottom);
 }
 
-test "tool plus thinking falls back to the pinned tool row when space is short" {
-    const layout = solve(.{
-        .terminal = testLayout(9, 80),
-        .owned_top = 1,
-        .footer = testFooter(4),
-        .transcript = .{ .natural_visual_rows = 1 },
-        .activity = .{ .thinking = .{
-            .gap_above_activity = 1,
-            .footer_gap_after_activity = 1,
-            .tool_before_activity = true,
-        } },
-    });
-
-    try std.testing.expect(layout.activity_row != null);
-    try std.testing.expectEqual(@as(?u16, null), layout.tool_activity_row);
-    try std.testing.expectEqual(@as(u16, 1), layout.footer_gap_area.height());
-}
-
 test "wrapped status activity falls back to one row when full height is short" {
     const layout = solve(.{
         .terminal = testLayout(8, 80),
@@ -914,7 +875,6 @@ test "wrapped status activity falls back to one row when full height is short" {
 
     try std.testing.expectEqual(@as(?u16, 3), layout.activity_row);
     try std.testing.expectEqual(@as(u16, 1), layout.activity_rows);
-    try std.testing.expectEqual(@as(?u16, null), layout.tool_activity_row);
     try std.testing.expectEqual(FrameRect{ .top = 5, .bottom = 8 }, layout.footer_area);
 
     const plan = layout.toPaintPlan(.{

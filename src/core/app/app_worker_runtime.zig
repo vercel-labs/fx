@@ -1925,11 +1925,11 @@ pub fn Runtime(comptime App: type) type {
             // bullet.
             switch (app.shell.activityProjection()) {
                 .turn_thinking => |status| return if (status.tone.blinks()) status.label else null,
-                .none, .tool_slot => {},
+                .none => {},
             }
             switch (activity_status.compactionProjection(buf, compaction, now_ms)) {
                 .turn_thinking => |thinking| return if (thinking.tone.blinks()) thinking.label else null,
-                .none, .tool_slot => {},
+                .none => {},
             }
             // Existence guard only: no frame shows this label, so it reads no clock.
             if (!agent.stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
@@ -1938,7 +1938,6 @@ pub fn Runtime(comptime App: type) type {
             if (activity_status.buildTurnLabel(buf, agent.stream, 0)) |label| return label;
             if (agent.stream.last_activity_kind == .ask) return ui_render.ask_activity_label;
             switch (presenter.snapshot().activity) {
-                .tool_slot => |slot| return slot.fallback_label,
                 .none, .turn_thinking => {},
             }
             return activity_status.buildProgressLabel(buf, agent.stream);
@@ -5050,7 +5049,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.warning, thinking.tone);
             try std.testing.expectEqualStrings("⚠ Connection lost · retrying in 4s (try 2) · 3s", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
@@ -5070,7 +5069,7 @@ test "core.app_worker_runtime clears route recovery activity on clear event but 
     try tickNoop(&app);
     switch (app.shell.activityProjection()) {
         .turn_thinking => {},
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .clear_route_recovery_status);
@@ -5089,7 +5088,7 @@ test "core.app_worker_runtime clears route recovery activity on clear event but 
     try tickNoop(&app);
     switch (app.shell.activityProjection()) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("⚠ Provider unavailable · stopped after 3 attempts", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -5115,7 +5114,7 @@ test "core.app_worker_runtime replaces a waiting status with its terminal attemp
             "⚠ Provider unavailable · test provider serialization failed · stopped after 1 attempt",
             thinking.label,
         ),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -5445,7 +5444,7 @@ test "core.app_worker_runtime projects API status text as sticky status row" {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.danger, thinking.tone);
             try std.testing.expectEqualStrings("⚠ API access denied · HTTP 403 · Provider: wafer", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });

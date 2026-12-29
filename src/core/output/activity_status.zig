@@ -405,7 +405,7 @@ pub fn appendTokenProgressSuffix(writer: *std.Io.Writer, progress: types.TurnTok
     try writeTokenProgress(writer, progress);
 }
 
-pub fn appendTurnTokenSuffix(writer: *std.Io.Writer, stream: StreamState) !void {
+fn appendTurnTokenSuffix(writer: *std.Io.Writer, stream: StreamState) !void {
     try appendTokenProgressSuffix(writer, stream.token_progress);
 }
 

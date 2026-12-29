@@ -17,7 +17,6 @@ const surface_shimmer_paint_trace_fmt = "shimmer_surface_paint row={d} visible={
 
 const ActivityPaintInput = struct {
     label: []const u8,
-    tool_label: ?[]const u8 = null,
     shimmer_pos: i16,
     style: ActivityPaintStyle = .thinking,
     /// How the bullet of a thinking or live row shows: on the row's own
@@ -30,7 +29,6 @@ pub const ActivityPaintStyle = enum {
     /// `thinking`'s bullet, color, and blink with a still label, for a
     /// status that is not the thinking row itself.
     live,
-    tool_marker,
     neutral,
     warning,
     success,
@@ -482,26 +480,8 @@ pub fn paintActivityIntoSurface(
     input: ActivityPaintInput,
 ) !paint_plan.ActivityPaintResult {
     return switch (surface.plan.activity) {
-        .none => .{ .painted = false, .overlay = false },
-        .transient_row => |activity| blk: {
-            if (activity.tool_row) |tool_row| {
-                const tool_label = input.tool_label orelse return error.MissingToolActivityLabel;
-                _ = try paintPlannedActivityRow(surface, .{
-                    .label = tool_label,
-                    .shimmer_pos = input.shimmer_pos,
-                    .style = .tool_marker,
-                }, tool_row);
-            }
-            const primary = if (activity.tool_row == null) if (input.tool_label) |tool_label|
-                ActivityPaintInput{
-                    .label = tool_label,
-                    .shimmer_pos = input.shimmer_pos,
-                    .style = .tool_marker,
-                }
-            else
-                input else input;
-            break :blk try paintPlannedActivityRow(surface, primary, activity.row);
-        },
+        .none => .{ .painted = false },
+        .transient_row => |activity| try paintPlannedActivityRow(surface, input, activity.row),
     };
 }
 
@@ -517,11 +497,11 @@ fn paintPlannedActivityRow(
     const max_rows = surface.plan.activity_band.bottom -| row +| 1;
     const static_status = switch (input.style) {
         .live, .neutral, .warning, .success, .danger => true,
-        .thinking, .tool_marker => false,
+        .thinking => false,
     };
     const preserve_trailing_context = switch (input.style) {
         .live, .warning, .danger => true,
-        .thinking, .tool_marker, .neutral, .success => false,
+        .thinking, .neutral, .success => false,
     };
     const preview = if (static_status)
         try wrappedStaticActivityLabel(
@@ -541,7 +521,6 @@ fn paintPlannedActivityRow(
             preview.bytes,
             input.thinking_blink.visible(input.shimmer_pos),
         ),
-        .tool_marker => writeToolMarkerBlinkText(&buf, preview.bytes, input.shimmer_pos),
         .neutral => writeStaticStyledText(&buf, preview.bytes, ui_render.dim_style),
         .warning => writeStaticStyledText(&buf, preview.bytes, ui_render.warning_style),
         .success => writeStaticStyledText(&buf, preview.bytes, ui_render.green_style),
@@ -567,7 +546,6 @@ fn paintPlannedActivityRow(
 
     return .{
         .painted = true,
-        .overlay = false,
     };
 }
 
@@ -640,60 +618,6 @@ test "activity status styles paint static colored text" {
         .{ ui_render.warning_style, ui_render.reset_style },
     ) catch return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(expected, result);
-}
-
-fn writeToolMarkerBlinkText(out: []u8, label: []const u8, shimmer_pos: i16) []const u8 {
-    var marker_start: usize = 0;
-    while (marker_start < label.len and label[marker_start] == 0x1b) {
-        const ansi_end = display_width.ansiSequenceEnd(label, marker_start);
-        if (ansi_end <= marker_start) break;
-        marker_start = ansi_end;
-    }
-    const marker_unit = display_width.displayUnitAt(label, marker_start);
-    if (marker_unit.byte_len == 0) return label;
-    const marker_end = @min(marker_start + marker_unit.byte_len, label.len);
-    const marker = label[marker_start..marker_end];
-    if (!std.mem.eql(u8, marker, "●") and !std.mem.eql(u8, marker, "└")) return label;
-
-    var marker_buf: [64]u8 = undefined;
-    var marker_writer: std.Io.Writer = .fixed(&marker_buf);
-    if (render_request.markerBlinkVisible(shimmer_pos)) {
-        marker_writer.print("{s}{s}{s}", .{
-            ui_render.accent_style,
-            label[marker_start..marker_end],
-            ui_render.reset_style,
-        }) catch return label;
-    } else {
-        marker_writer.writeAll(" ") catch return label;
-    }
-    const animated_marker = marker_writer.buffered();
-    const prefix = label[0..marker_start];
-    const suffix = label[marker_end..];
-    const required = prefix.len * 2 + animated_marker.len + suffix.len + ui_render.reset_style.len;
-    if (required > out.len) return label;
-
-    var end: usize = 0;
-    @memcpy(out[end .. end + prefix.len], prefix);
-    end += prefix.len;
-    @memcpy(out[end .. end + animated_marker.len], animated_marker);
-    end += animated_marker.len;
-    @memcpy(out[end .. end + prefix.len], prefix);
-    end += prefix.len;
-    @memcpy(out[end .. end + suffix.len], suffix);
-    end += suffix.len;
-    @memcpy(out[end .. end + ui_render.reset_style.len], ui_render.reset_style);
-    end += ui_render.reset_style.len;
-    return out[0..end];
-}
-
-test "tool marker shimmer accepts the minimal final connector" {
-    var out: [256]u8 = undefined;
-    const result = writeToolMarkerBlinkText(&out, "└ Running zig build", 0);
-    try std.testing.expect(std.mem.find(u8, result, "Running zig build") != null);
-    try std.testing.expect(!std.mem.eql(u8, result, "└ Running zig build"));
-
-    const unchanged = writeToolMarkerBlinkText(&out, "├ Read runtime.zig", 0);
-    try std.testing.expectEqualStrings("├ Read runtime.zig", unchanged);
 }
 
 fn traceSurfaceShimmerPaint(surface: *const frame_surface.FrameSurface, row: u16, label: []const u8) void {
@@ -778,7 +702,6 @@ test "activity surface painter writes transient activity only on planned row" {
     const result = try paintActivityIntoSurface(&fixtures.surface, .{ .label = "thinking", .shimmer_pos = 0 });
 
     try std.testing.expect(result.painted);
-    try std.testing.expect(!result.overlay);
     try std.testing.expectEqual(@as(u21, 't'), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(paint_plan.CellOwner.activity, fixtures.surface.cellAt(4, 1).?.owner);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(3, 1).?.codepoint);
@@ -1831,29 +1754,6 @@ test "activity surface painter breaks static status rows at word boundaries" {
     try fixtures.surface.validate();
 }
 
-test "activity surface painter falls back to the tool label when the stack cannot fit" {
-    var fixtures = try testSurface(testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
-        .{ .top = 4, .bottom = 4, .owner = .activity },
-    ));
-    defer fixtures.surface.deinit();
-    defer fixtures.shadow.deinit();
-
-    _ = try paintActivityIntoSurface(&fixtures.surface, .{
-        .label = "• Thinking",
-        .tool_label = "● Running read_file",
-        .shimmer_pos = 0,
-    });
-
-    var row: std.ArrayList(u8) = .empty;
-    defer row.deinit(std.testing.allocator);
-    var target = try fixtures.surface.copyToTargetGrid(std.testing.allocator);
-    defer target.deinit();
-    try target.rowText(4, &row);
-    try std.testing.expect(std.mem.find(u8, row.items, "Running read_file") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "Thinking") == null);
-}
-
 test "activity surface painter uses width-fitting omission markers" {
     const Case = struct {
         cols: u16,
@@ -1910,52 +1810,6 @@ test "activity surface painter treats multiline transient label as one row" {
     try std.testing.expectEqual(@as(u21, '.'), fixtures.surface.cellAt(4, 12).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(5, 1).?.codepoint);
     try std.testing.expectEqual(paint_plan.CellOwner.footer, fixtures.surface.cellAt(5, 1).?.owner);
-}
-
-test "activity surface painter limits tool animation to its marker" {
-    const plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
-        .{ .top = 4, .bottom = 4, .owner = .activity },
-    );
-    var first = try testSurface(plan);
-    defer first.surface.deinit();
-    defer first.shadow.deinit();
-    var second = try testSurface(plan);
-    defer second.surface.deinit();
-    defer second.shadow.deinit();
-
-    const label = "● Running command\x1b[0m";
-    _ = try paintActivityIntoSurface(&first.surface, .{
-        .label = label,
-        .shimmer_pos = -8,
-        .style = .tool_marker,
-    });
-    _ = try paintActivityIntoSurface(&second.surface, .{
-        .label = label,
-        .shimmer_pos = 4,
-        .style = .tool_marker,
-    });
-
-    const first_marker = first.surface.cellAt(4, 1).?;
-    const second_marker = second.surface.cellAt(4, 1).?;
-    const first_text = first.surface.cellAt(4, 3).?;
-    const second_text = second.surface.cellAt(4, 3).?;
-    try std.testing.expectEqual(@as(u21, '●'), first_marker.codepoint);
-    try std.testing.expectEqual(@as(u21, ' '), second_marker.codepoint);
-    try std.testing.expect(first_text.style.eql(second_text.style));
-    try std.testing.expect(first_text.codepoint == 'R' and first_text.style.eql(.{}));
-
-    _ = try paintActivityIntoSurface(&first.surface, .{
-        .label = "thinking",
-        .shimmer_pos = -8,
-        .style = .thinking,
-    });
-    _ = try paintActivityIntoSurface(&second.surface, .{
-        .label = "thinking",
-        .shimmer_pos = 0,
-        .style = .thinking,
-    });
-    try std.testing.expect(first.surface.cellAt(4, 1).?.style.fg.eql(second.surface.cellAt(4, 1).?.style.fg));
 }
 
 test "activity surface painter honors the thinking blink override" {
@@ -2075,7 +1929,6 @@ test "activity surface painter skips none placement without writing cells" {
     const result = try paintActivityIntoSurface(&fixtures.surface, .{ .label = "hidden", .shimmer_pos = 0 });
 
     try std.testing.expect(!result.painted);
-    try std.testing.expect(!result.overlay);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(2, 1).?.codepoint);
     try std.testing.expectEqual(paint_plan.CellOwner.transcript, fixtures.surface.cellAt(2, 1).?.owner);
 }

@@ -4502,7 +4502,7 @@ pub fn Runtime(comptime App: type) type {
             const projection = state.projection() orelse return "";
             return switch (projection) {
                 .turn_thinking => |row| try alloc.dupe(u8, row.label),
-                .none, .tool_slot => "",
+                .none => "",
             };
         }
 

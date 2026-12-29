@@ -11852,10 +11852,7 @@ test "transcript lifecycle preserves caller resolved activity metadata" {
     try std.testing.expectEqual(types.ToolActivityKind.open, started_kind);
     try std.testing.expectEqual(types.ToolActivityKind.open, runtime.toolActivityRecord(id).?.activity_kind);
     try std.testing.expectEqual(types.ToolActivityKind.open, runtime.focusedToolActivityKind().?);
-    switch (runtime.activityProjection()) {
-        .tool_slot => |slot| try std.testing.expectEqual(types.ToolActivityKind.open, slot.kind),
-        else => return error.TestExpectedEqual,
-    }
+    try std.testing.expect(runtime.activityProjection() == .none);
 }
 
 test "transcript lifecycle terminal and finalization transitions stay batch safe" {

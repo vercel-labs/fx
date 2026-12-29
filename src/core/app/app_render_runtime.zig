@@ -2121,10 +2121,6 @@ pub fn Runtime(comptime App: type) type {
                     visible_approval,
                     footer_ctx,
                 );
-                const omitted_entry_id: ?u32 = if (!presentation_shell.fullTranscriptActive() and footer_measurement != null) switch (footer_measurement.?.activity_projection) {
-                    .tool_slot => |slot| if (slot.active) slot.entry_id else null,
-                    .none, .turn_thinking => null,
-                } else null;
                 if (!presentation_shell.fullTranscriptActive()) {
                     const prepare = loop_trace.span(.prepare);
                     defer prepare.end();
@@ -2137,19 +2133,10 @@ pub fn Runtime(comptime App: type) type {
                             frameActivityStateFromMeasurement(presentation_shell, measurement),
                         );
                     }
-                    if (omitted_entry_id) |entry_id| {
-                        owned_transcript_source = try presentation_shell.prepareTranscriptSourceForFrameInterruptible(
-                            app.alloc,
-                            entry_id,
-                            null,
-                            checkpoint,
-                        );
-                    } else {
-                        owned_transcript_source = try presentation_shell.cachedTranscriptSourceInterruptible(
-                            app.alloc,
-                            checkpoint,
-                        );
-                    }
+                    owned_transcript_source = try presentation_shell.cachedTranscriptSourceInterruptible(
+                        app.alloc,
+                        checkpoint,
+                    );
                     if (transcript_source == null) {
                         transcript_source = &owned_transcript_source.?;
                     }
@@ -2482,7 +2469,6 @@ pub fn Runtime(comptime App: type) type {
                 .prepared_transcript = if (prepared_transcript) |*prepared| prepared else null,
                 .footer_frame = &footer_frame,
                 .activity_style = switch (observation_activity) {
-                    .tool_slot => |slot| if (slot.thinking_label != null) .thinking else .tool_marker,
                     .turn_thinking => |thinking| switch (thinking.tone) {
                         .thinking => .thinking,
                         .live => .live,
@@ -2493,7 +2479,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .none => .thinking,
                 },
-                .activity_result = .{ .painted = false, .overlay = false },
+                .activity_result = .{ .painted = false },
                 .inline_wait_row = inline_wait_row,
                 .inline_wait_bytes = inline_wait_bytes.items,
             };
@@ -2725,7 +2711,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 presentation_shell.recordCommittedPrimaryCleanupOffset();
                 presentation_shell.shimmer_active = frame_ctx.activity_result.painted;
-                presentation_shell.shimmer_is_overlay = frame_ctx.activity_result.overlay or inline_wait_row != 0;
+                presentation_shell.shimmer_is_overlay = inline_wait_row != 0;
                 presentation_shell.loading_marker_active = footer_frame.composed.loading_marker_visible;
                 if (scroll_plan.remaining_inline_advance_rows > 0) {
                     presentation_shell.markTranscriptDirty();
@@ -3351,7 +3337,6 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 scroll_plan,
                 scroll_facts,
                 destructive_invalidation,
-                false,
             );
             self.resolved_target.* = target;
             const occupied_rows = occupiedTranscriptRowsWithPendingTail(
@@ -3484,7 +3469,6 @@ fn FramePaintContext(comptime App: type) type {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.activity_result = try shimmer_runtime.paintActivityIntoSurface(surface, .{
                 .label = self.footer_frame.label(),
-                .tool_label = self.footer_frame.toolLabel(),
                 .shimmer_pos = self.footer_frame.shimmer_pos,
                 .style = self.activity_style,
                 .thinking_blink = self.footer_frame.thinking_blink,
@@ -3587,7 +3571,6 @@ fn activityStateFromPlacement(activity: render_engine.activity_overlay.ActivityP
             .gap_above_activity = transient.gap_above_rows,
             .activity_rows = transient.row_count,
             .footer_gap_after_activity = transient.footer_clearance_rows,
-            .tool_before_activity = transient.tool_row != null,
         } },
         .none => .none,
     };
@@ -3599,24 +3582,18 @@ noinline fn frameActivityStateFromMeasurement(
 ) render_engine.frame_layout.ActivityState {
     return switch (measurement.activity_projection) {
         .none => .none,
-        .tool_slot => |slot| if (slot.active)
-            transientActivityState(shell, measurement.activity_projection, slot.thinking_label != null)
-        else
-            .none,
-        .turn_thinking => transientActivityState(shell, measurement.activity_projection, false),
+        .turn_thinking => transientActivityState(shell, measurement.activity_projection),
     };
 }
 
 fn transientActivityState(
     shell: *const transcript_runtime.TranscriptRuntime,
     projection: activity_runtime.ActivityProjection,
-    tool_before_activity: bool,
 ) render_engine.frame_layout.ActivityState {
     return .{ .thinking = .{
-        .gap_above_activity = render_input.transientActivityGapRows(shell, tool_before_activity),
+        .gap_above_activity = render_input.transientActivityGapRows(shell),
         .activity_rows = render_input.activityProjectionRows(projection, shell.layout.cols),
         .footer_gap_after_activity = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
-        .tool_before_activity = tool_before_activity,
     } };
 }
 
@@ -6125,42 +6102,6 @@ test "core.app_render_runtime gives all transient activity the turn-summary foot
         .thinking => |thinking| try std.testing.expectEqual(@as(u16, 1), thinking.footer_gap_after_activity),
         .none => return error.TestUnexpectedResult,
     }
-
-    const active_tool = surface_frame.SurfaceFooterMeasurement{
-        .activity_projection = .{ .tool_slot = .{
-            .entry_id = 9,
-            .fallback_label = "Running",
-            .active = true,
-            .kind = .read,
-        } },
-    };
-    switch (frameActivityStateFromMeasurement(&shell, &active_tool)) {
-        .thinking => |thinking| try std.testing.expectEqual(@as(u16, 1), thinking.footer_gap_after_activity),
-        .none => return error.TestUnexpectedResult,
-    }
-}
-
-test "core.app_render_runtime connects minimal focused tools to the transcript block" {
-    var shell = transcript_runtime.TranscriptRuntime{};
-    defer shell.deinit(std.testing.allocator);
-
-    const active_tool = surface_frame.SurfaceFooterMeasurement{
-        .activity_projection = .{ .tool_slot = .{
-            .entry_id = 9,
-            .fallback_label = "Running zig build",
-            .thinking_label = "Thinking",
-            .active = true,
-            .kind = .command,
-        } },
-    };
-
-    switch (frameActivityStateFromMeasurement(&shell, &active_tool)) {
-        .thinking => |thinking| {
-            try std.testing.expectEqual(@as(u16, 0), thinking.gap_above_activity);
-            try std.testing.expect(thinking.tool_before_activity);
-        },
-        .none => return error.TestUnexpectedResult,
-    }
 }
 
 test "core.app_render_runtime rejects prepared transcript outside final plan band" {
@@ -7420,7 +7361,7 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
             try std.testing.expectEqualStrings(expected_label, thinking.label);
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, thinking.tone);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     app.pacer.pending = false;
@@ -7519,7 +7460,7 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
                 try std.testing.expectEqualStrings(expected_label, thinking.label);
                 try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, thinking.tone);
             },
-            .none, .tool_slot => return error.TestUnexpectedResult,
+            .none => return error.TestUnexpectedResult,
         }
     }
 

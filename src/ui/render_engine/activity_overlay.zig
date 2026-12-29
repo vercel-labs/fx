@@ -4,7 +4,6 @@ pub const ActivityPlacement = union(enum) {
         row_count: u16 = 1,
         gap_above_rows: u16,
         footer_clearance_rows: u16 = 0,
-        tool_row: ?u16 = null,
     };
 
     none,
@@ -20,9 +19,8 @@ pub const ActivityPlacement = union(enum) {
     pub fn reservedTopRow(self: ActivityPlacement) ?u16 {
         return switch (self) {
             .transient_row => |activity| {
-                const first_row = activity.tool_row orelse activity.row;
-                if (first_row <= activity.gap_above_rows) return 1;
-                return first_row - activity.gap_above_rows;
+                if (activity.row <= activity.gap_above_rows) return 1;
+                return activity.row - activity.gap_above_rows;
             },
             .none => null,
         };
@@ -30,7 +28,7 @@ pub const ActivityPlacement = union(enum) {
 
     pub fn transcriptReservationRows(self: ActivityPlacement) u16 {
         return switch (self) {
-            .transient_row => |activity| activity.gap_above_rows +| (activity.row -| (activity.tool_row orelse activity.row)) +| activity.row_count +| activity.footer_clearance_rows,
+            .transient_row => |activity| activity.gap_above_rows +| activity.row_count +| activity.footer_clearance_rows,
             .none => 0,
         };
     }
@@ -46,13 +44,6 @@ pub const ActivityPlacement = union(enum) {
         return switch (self) {
             .transient_row => |activity| activity.row_count,
             .none => 0,
-        };
-    }
-
-    pub fn toolRow(self: ActivityPlacement) ?u16 {
-        return switch (self) {
-            .transient_row => |activity| activity.tool_row,
-            .none => null,
         };
     }
 };

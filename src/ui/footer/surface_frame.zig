@@ -61,22 +61,16 @@ pub const SurfaceFooterFrame = struct {
     paint: PaintPlan,
     composed: footer_viewport.ComposedFooterFrame,
     activity_label: std.ArrayList(u8) = .empty,
-    tool_activity_label: std.ArrayList(u8) = .empty,
     shimmer_pos: i16 = -render_request.animation_padding,
     thinking_blink: render_request.ActivityBlink = .animation,
 
     pub fn deinit(self: *SurfaceFooterFrame, alloc: Allocator) void {
         self.composed.deinit(alloc);
         self.activity_label.deinit(alloc);
-        self.tool_activity_label.deinit(alloc);
     }
 
     pub fn label(self: *const SurfaceFooterFrame) []const u8 {
         return self.activity_label.items;
-    }
-
-    pub fn toolLabel(self: *const SurfaceFooterFrame) ?[]const u8 {
-        return if (self.tool_activity_label.items.len > 0) self.tool_activity_label.items else null;
     }
 };
 
@@ -602,14 +596,9 @@ fn buildFooterSurfaceProjection(
 fn appendActivityLabels(
     alloc: Allocator,
     primary: *std.ArrayList(u8),
-    tool: *std.ArrayList(u8),
     projection: ActivityProjection,
-    ctx: RenderContext,
-    cols: u16,
 ) !void {
-    var primary_buf: [256]u8 = undefined;
-    try primary.appendSlice(alloc, render_input.activityFallbackLabel(&primary_buf, projection, ctx));
-    try render_input.appendActivityToolLabel(alloc, tool, projection, cols);
+    try primary.appendSlice(alloc, render_input.activityFallbackLabel(projection));
 }
 
 const FooterFrameTraceInput = struct {
@@ -622,7 +611,6 @@ const FooterFrameTraceInput = struct {
 
 fn recordFooterFrameTrace(
     shell: *TranscriptRuntime,
-    ctx: RenderContext,
     input: FooterFrameTraceInput,
 ) void {
     const activity_kind_id: u8 = switch (input.activity) {
@@ -652,8 +640,7 @@ fn recordFooterFrameTrace(
             .none => "none",
             .transient_row => "transient",
         };
-        var fallback_label_buf: [256]u8 = undefined;
-        const label = render_input.activityFallbackLabel(&fallback_label_buf, input.activity_projection, ctx);
+        const label = render_input.activityFallbackLabel(input.activity_projection);
         debug_trace.logf(
             "frame_plan",
             "footer_layout top={d} top_divider={d} input_base={d} bottom_divider={d} hint={d} activity_kind={s} activity_row={d} activity_reserved={d} force_redraw={s} external_invalid={s} cursor={d},{d} label_bytes={d} label_hash={x}",
@@ -707,22 +694,16 @@ fn assembleSurfaceFooterFrame(
 
     var activity_label: std.ArrayList(u8) = .empty;
     errdefer activity_label.deinit(alloc);
-    var tool_activity_label: std.ArrayList(u8) = .empty;
-    errdefer tool_activity_label.deinit(alloc);
     try appendActivityLabels(
         alloc,
         &activity_label,
-        &tool_activity_label,
         assembly.activity_projection,
-        assembly.planner_input.ctx,
-        shell.layout.cols,
     );
 
     return .{
         .paint = paint,
         .composed = composed,
         .activity_label = activity_label,
-        .tool_activity_label = tool_activity_label,
         .shimmer_pos = assembly.planner_input.ctx.shimmer_pos,
         .thinking_blink = render_input.frameActivityBlink(assembly.planner_input.ctx),
     };
@@ -971,14 +952,6 @@ pub noinline fn measureSurfaceFooter(
     defer projection.deinit(alloc);
     switch (projection.activity_projection) {
         .none => {},
-        .tool_slot => |slot| {
-            var copied = slot;
-            if (slot.thinking_label) |label| {
-                try measurement.active_label.appendSlice(alloc, label);
-                copied.thinking_label = measurement.active_label.items;
-            }
-            measurement.activity_projection = .{ .tool_slot = copied };
-        },
         .turn_thinking => |thinking| {
             try measurement.active_label.appendSlice(alloc, thinking.label);
             measurement.activity_projection = .{ .turn_thinking = .{
@@ -1016,12 +989,6 @@ pub noinline fn measureSurfaceFooter(
     measurement.footer_gap_active = projection.footer_gap_active;
     measurement.banner_active = projection.banner_active;
     measurement.banner_rows = projection.banner_rows;
-    if (measurement.footer_gap_active) {
-        switch (measurement.activity_projection) {
-            .tool_slot => measurement.activity_projection = .none,
-            .none, .turn_thinking => {},
-        }
-    }
     measurement.footer_extra = projection.footer_extra;
 
     return measurement;
@@ -1049,7 +1016,7 @@ pub noinline fn prepareMeasuredSurfaceFooterFrameForPlan(
     if (footer_reservation_changed) paint.footer_clean_allowed = false;
     try paint.validate();
 
-    recordFooterFrameTrace(shell, ctx, .{
+    recordFooterFrameTrace(shell, .{
         .rows = paint.footer,
         .activity = paint.activity,
         .footer_clean_allowed = paint.footer_clean_allowed,
@@ -1150,7 +1117,7 @@ fn prepareMeasuredTestFooterFrameFromMeasurement(
 ) !SurfaceFooterFrame {
     const frame_activity: render_engine.frame_layout.ActivityState = switch (measurement.activity_projection) {
         .none => .none,
-        .turn_thinking, .tool_slot => .{ .thinking = .{
+        .turn_thinking => .{ .thinking = .{
             .gap_above_activity = 0,
             .footer_gap_after_activity = if (measurement.footer_gap_active) 0 else 1,
         } },
@@ -1385,7 +1352,6 @@ test "a waiting prompt's first frame paints its bullet whatever animation phase 
     defer surface.deinit();
     const painted = try shimmer_runtime.paintActivityIntoSurface(&surface, .{
         .label = frame.label(),
-        .tool_label = frame.toolLabel(),
         .shimmer_pos = frame.shimmer_pos,
         .style = .live,
         .thinking_blink = frame.thinking_blink,
@@ -1448,12 +1414,6 @@ test "surface footer measurement preserves the narrow tool activity projection" 
         .stream = .{ .active = true, .last_activity_kind = .read, .read_count = 1 },
         .has_api_key = true,
         .model = "gpt-5.1",
-        .activity = .{ .tool_slot = .{
-            .entry_id = 123,
-            .fallback_label = "reading src/main.zig",
-            .active = true,
-            .kind = .read,
-        } },
         .input = &input,
     };
 
@@ -1465,7 +1425,7 @@ test "surface footer measurement preserves the narrow tool activity projection" 
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
             try std.testing.expectEqualStrings("• Working", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -1497,7 +1457,7 @@ test "surface footer measurement preserves route recovery status tone" {
             try std.testing.expectEqual(ActivityProjection.Tone.danger, thinking.tone);
             try std.testing.expectEqualStrings("⚠ blocked · content filter", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -1520,7 +1480,7 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
 
     var metrics = types.Metrics{};
     try shell.writeTranscript(alloc, &metrics, "one\ntwo\nthree\nfour\n", true);
-    const status_id = try shell.appendRawTranscriptEntryClassified(alloc, "running read-only tools\n", .tool_status);
+    _ = try shell.appendRawTranscriptEntryClassified(alloc, "running read-only tools\n", .tool_status);
     shell.last_viewport_selection = .{
         .top_row = 1,
         .bottom_row = 20,
@@ -1540,12 +1500,6 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
         },
         .has_api_key = true,
         .model = "gpt-5.1",
-        .activity = .{ .tool_slot = .{
-            .entry_id = status_id,
-            .fallback_label = "running read-only tools",
-            .active = true,
-            .kind = .command,
-        } },
         .input = &input,
     };
 
@@ -1557,7 +1511,7 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
             try std.testing.expectEqualStrings("• Working (↑10 ↓20)", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 

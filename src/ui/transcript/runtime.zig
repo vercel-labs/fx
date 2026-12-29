@@ -1699,7 +1699,7 @@ test "appendTurnSummaryEntry leaves terminal route status visible" {
 
     switch (runtime.activityProjection()) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("⚠ blocked · content filter", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
     try std.testing.expect(std.mem.find(u8, runtime.notebook.entries.items[0].raw_bytes.bytes, "  2m 10s (↑10k ↓5k)") != null);
 }
@@ -7455,7 +7455,7 @@ pub const TranscriptRuntime = struct {
     has_committed_frame: bool = false,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot = .{},
     /// Number of rows from the last committed primary frame's cursor row up to
-    /// its earliest transient row (`activity_row`, `tool_activity_row`, or
+    /// its earliest transient row (`activity_row` or
     /// footer top). Retained across resize invalidation (`footer_viewport.has_frame
     /// = false`) so unanchored exit cleanup erases stale activity rows without
     /// touching completed conversation lines above (UI-7.1, RULES A4).
@@ -8368,23 +8368,7 @@ pub const TranscriptRuntime = struct {
         self: *const TranscriptRuntime,
     ) activity_runtime.ActivityProjection {
         if (self.notebook.worker_status.projection()) |projection| return projection;
-        const record = self.notebook.lifecycle_state.focusedRecord() orelse {
-            return .none;
-        };
-        const label = transcript_store.toolStatusEntryLabel(self, record.entry_id) orelse {
-            debug_trace.logf(
-                "ui_activity",
-                "focused lifecycle missing transcript entry turn_id={d} entry_id={d}",
-                .{ record.id.turn_id, record.entry_id },
-            );
-            return .none;
-        };
-        return .{ .tool_slot = .{
-            .entry_id = record.entry_id,
-            .fallback_label = label,
-            .active = record.phase != .terminal,
-            .kind = record.activity_kind,
-        } };
+        return .none;
     }
 
     pub fn worker_status_state(self: *TranscriptRuntime) *worker_status.State {
@@ -15612,7 +15596,6 @@ pub const TranscriptRuntime = struct {
             scroll_plan,
             scroll_facts,
             destructive_invalidation,
-            false,
         );
     }
 
@@ -15626,7 +15609,6 @@ pub const TranscriptRuntime = struct {
         scroll_plan: render_engine.frame_scroll_plan.FrameScrollPlan,
         scroll_facts: TranscriptScrollFacts,
         destructive_invalidation: bool,
-        _: bool,
     ) !ResolvedTranscriptTarget {
         const target_area = target_layout.transcript_area;
         if (target_area.isEmpty() != projection_area.isEmpty() or
@@ -17211,9 +17193,6 @@ pub const TranscriptRuntime = struct {
         }
         if (self.committed_frame_layout.activity_row) |act_row| {
             if (act_row > 0) row = @min(row, act_row);
-        }
-        if (self.committed_frame_layout.tool_activity_row) |tool_row| {
-            if (tool_row > 0) row = @min(row, tool_row);
         }
         self.last_primary_cursor_to_cleanup_rows = anchor_cursor -| @max(@as(u16, 1), row);
     }
@@ -19850,7 +19829,6 @@ test "pending tail projection seals against the complete frame layout" {
             scroll_plan,
             facts,
             false,
-            false,
         ),
     );
     const resolved = try runtime.resolveTranscriptTransitionTargetForFrameInArea(
@@ -19861,7 +19839,6 @@ test "pending tail projection seals against the complete frame layout" {
         projection_area,
         scroll_plan,
         facts,
-        false,
         false,
     );
     try std.testing.expectEqual(projection_area.bottom, resolved.selection().bottom_row);
@@ -19978,7 +19955,6 @@ test "history recovery preserves retained geometry and stages painted frames" {
             scroll,
             facts,
             repaint,
-            false,
         );
         if (repaint) {
             try std.testing.expect(resolved.target.body_disposition == .paint);
