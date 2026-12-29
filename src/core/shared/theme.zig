@@ -3325,10 +3325,10 @@ pub const TestSync = if (@import("builtin").is_test) struct {
             }
         };
         var latch: Latch = .{};
-        const thread = try std.Thread.spawn(.{}, Writer.run, .{ &latch, apply, pool, seed });
+        var task = try std.testing.io.concurrent(Writer.run, .{ &latch, apply, pool, seed });
         defer {
             latch.stop.store(true, .release);
-            thread.join();
+            task.await(std.testing.io);
         }
         while (!latch.ready.load(.acquire)) std.atomic.spinLoopHint();
         var seen: u8 = 0;
@@ -3375,10 +3375,10 @@ pub const TestSync = if (@import("builtin").is_test) struct {
         };
         var latch: Latch = .{};
         var joined = false;
-        const thread = try std.Thread.spawn(.{}, Reader.run, .{&latch});
+        var task = try std.testing.io.concurrent(Reader.run, .{&latch});
         defer if (!joined) {
             latch.stop.store(true, .release);
-            thread.join();
+            task.await(std.testing.io);
         };
         while (!latch.ready.load(.acquire)) std.atomic.spinLoopHint();
         for (0..writes) |i| {
@@ -3389,7 +3389,7 @@ pub const TestSync = if (@import("builtin").is_test) struct {
             }
         }
         latch.stop.store(true, .release);
-        thread.join();
+        task.await(std.testing.io);
         joined = true;
         resetTrace();
 
