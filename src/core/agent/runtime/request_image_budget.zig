@@ -33,7 +33,7 @@ pub const EvictionReason = enum {
     size,
     count,
 
-    pub fn limitPhrase(self: EvictionReason) []const u8 {
+    fn limitPhrase(self: EvictionReason) []const u8 {
         return switch (self) {
             .size => "size limit",
             .count => "image limit",
@@ -462,10 +462,10 @@ pub const ImageRefusals = struct {
     refused_len: usize = 0,
 
     /// Matches the largest supported per-request image cap (Google AI Studio).
-    pub const max_accepted_images: usize = 3600;
+    const max_accepted_images: usize = 3600;
     /// The most refused images a conversation keeps out. A newer refusal
     /// replaces the oldest.
-    pub const max_refused_images = 64;
+    const max_refused_images = 64;
 
     pub noinline fn clear(self: *ImageRefusals, alloc: Allocator) void {
         self.accepted.deinit(alloc);
@@ -1576,7 +1576,10 @@ fn fuzzProjectNativeImages(_: void, smith: *std.testing.Smith) anyerror!void {
         }
         if (m.tool_result_memory) |mem| {
             for (mem.tool_images) |ti| {
-                try std.testing.expect(execution_memory.requestToolImageFits(ti, provider_limits.max_dimension_px));
+                const dims = image_data.encodedImageDimensions(ti.data) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(!dims.exceeds(provider_limits.max_dimension_px));
+                try std.testing.expect(ti.data.len <= image_data.max_encoded_image_bytes);
+                try std.testing.expect(image_data.supportedMediaType(ti.mime_type));
             }
         }
     }
@@ -1595,7 +1598,10 @@ fn fuzzProjectNativeImages(_: void, smith: *std.testing.Smith) anyerror!void {
                 }
                 if (m.tool_result_memory) |mem| {
                     for (mem.tool_images) |ti| {
-                        try std.testing.expect(execution_memory.requestToolImageFits(ti, c.max_dimension_px));
+                        const dims = image_data.encodedImageDimensions(ti.data) orelse return error.TestUnexpectedResult;
+                        try std.testing.expect(!dims.exceeds(c.max_dimension_px));
+                        try std.testing.expect(ti.data.len <= image_data.max_encoded_image_bytes);
+                        try std.testing.expect(image_data.supportedMediaType(ti.mime_type));
                     }
                 }
             }

@@ -56,7 +56,7 @@ pub const Reconciliation = union(enum) {
     }
 };
 
-pub const Updated = struct {
+const Updated = struct {
     access: workspace_access.WorkspaceAccess,
     mutation: Mutation,
 
@@ -66,7 +66,7 @@ pub const Updated = struct {
     }
 };
 
-pub const Result = union(enum) {
+const Result = union(enum) {
     updated: Updated,
     indeterminate: Reconciliation,
 

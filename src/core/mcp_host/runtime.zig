@@ -137,19 +137,24 @@ pub fn teardownCancels() u32 {
     return teardown_cancels.load(.acquire);
 }
 
-/// Test only: waits until a `teardown` caught a cancel while it waited for a caller after `teardownCancels` was
-/// `count`, at most `limit_ms`; whether one did.
-pub fn teardownCanceledSince(count: u32, limit_ms: i64) bool {
-    if (!builtin.is_test) @compileError("teardownCanceledSince is for tests");
+fn waitCancelSince(counter: *std.atomic.Value(u32), count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("waitCancelSince is for tests");
     const deadline = io_mod.milliTimestamp() + limit_ms;
     while (true) {
-        const now = teardown_cancels.load(.acquire);
+        const now = counter.load(.acquire);
         if (now != count) return true;
         const left = deadline - io_mod.milliTimestamp();
         if (left <= 0) return false;
         // A timeout or a cancel only goes back to the check.
-        io_mod.getIo().futexWaitTimeout(u32, &teardown_cancels.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+        io_mod.getIo().futexWaitTimeout(u32, &counter.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
     }
+}
+
+/// Test only: waits until a `teardown` caught a cancel while it waited for a caller after `teardownCancels` was
+/// `count`, at most `limit_ms`; whether one did.
+pub fn teardownCanceledSince(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("teardownCanceledSince is for tests");
+    return waitCancelSince(&teardown_cancels, count, limit_ms);
 }
 
 /// Test only: how many cancels a `submit` caught while it waited for the owner to end a request.
@@ -170,15 +175,7 @@ fn submitCancels() u32 {
 /// `count`, at most `limit_ms`; whether one did.
 fn submitCanceledSince(count: u32, limit_ms: i64) bool {
     if (!builtin.is_test) @compileError("submitCanceledSince is for tests");
-    const deadline = io_mod.milliTimestamp() + limit_ms;
-    while (true) {
-        const now = submit_cancels.load(.acquire);
-        if (now != count) return true;
-        const left = deadline - io_mod.milliTimestamp();
-        if (left <= 0) return false;
-        // A timeout or a cancel only goes back to the check.
-        io_mod.getIo().futexWaitTimeout(u32, &submit_cancels.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
-    }
+    return waitCancelSince(&submit_cancels, count, limit_ms);
 }
 
 pub const State = enum {
@@ -1273,21 +1270,6 @@ pub const Runtime = struct {
             .failed => |err| err,
             else => unreachable,
         };
-    }
-
-    /// Calls `tool` with a JSON object (or null), after fx's permission
-    /// allowed it; blocks until it ends. Setting `cancel` cancels it. The
-    /// server's questions go to `asker`, and are declined without one.
-    pub fn call(
-        r: *Runtime,
-        alloc: Allocator,
-        server: []const u8,
-        tool: []const u8,
-        arguments: ?[]const u8,
-        cancel: ?*const std.atomic.Value(bool),
-        asker: ?Asker,
-    ) Error!CallResult {
-        return r.callObserved(alloc, server, tool, arguments, cancel, asker, null, null);
     }
 
     pub fn callObserved(r: *Runtime, alloc: Allocator, server: []const u8, tool: []const u8, arguments: ?[]const u8, cancel: ?*const std.atomic.Value(bool), asker: ?Asker, progress: ?mcp_contract.ProgressSink, observed: ?observation.McpCall) Error!CallResult {
@@ -3509,8 +3491,7 @@ pub const Runtime = struct {
         return r.engine.instructions(name);
     }
 
-    fn reconnectOf(r: *Runtime, name: []const u8) (engine.Error || shared_servers.Error)!void {
-        if (r.shared) |*s| if (s.has(name)) return s.reconnect(name);
+    fn reconnectOf(r: *Runtime, name: []const u8) engine.Error!void {
         return r.engine.reconnect(name);
     }
 
@@ -4858,7 +4839,7 @@ test "tools and calls go through the owner thread, from several threads at once"
         fn run(runtime: *Runtime, ok: *std.atomic.Value(u32)) void {
             var a: std.heap.ArenaAllocator = .init(testing.allocator);
             defer a.deinit();
-            const result = runtime.call(a.allocator(), "fake", "echo", "{}", null, null) catch return;
+            const result = runtime.callObserved(a.allocator(), "fake", "echo", "{}", null, null, null, null) catch return;
             if (result == .result and std.mem.find(u8, result.result.content, "hi") != null) _ = ok.fetchAdd(1, .acq_rel);
         }
     };
@@ -5216,7 +5197,7 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
     };
     var cancel: std.atomic.Value(bool) = .init(false);
     const canceller = try std.Thread.spawn(.{}, Canceller.run, .{ &f, &cancel });
-    const cancelled = r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null) catch |err| {
+    const cancelled = r.callObserved(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null, null, null) catch |err| {
         canceller.join();
         return err;
     };
@@ -5227,7 +5208,7 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
         fn run(runtime: *Runtime, stop_flag: *std.atomic.Value(bool), got: *?Error) void {
             var a: std.heap.ArenaAllocator = .init(testing.allocator);
             defer a.deinit();
-            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", stop_flag, null) catch |err| {
+            _ = runtime.callObserved(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", stop_flag, null, null, null) catch |err| {
                 got.* = err;
             };
         }
@@ -5260,12 +5241,12 @@ test "a call cancelled before it is queued never reaches its server, and ends ca
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var cancel: std.atomic.Value(bool) = .init(true);
-    const cancelled = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null);
+    const cancelled = try r.callObserved(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null, null, null);
     try testing.expectEqual(engine.Outcome.cancelled, cancelled.ended.outcome);
     try testing.expect(!cancelled.ended.maybe_ran);
     // The server reads its lines in turn, so once a later call is answered,
     // a slow call sent before it would have been counted.
-    const after = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"after\"}", null, null);
+    const after = try r.callObserved(arena.allocator(), "fake", "echo", "{\"text\":\"after\"}", null, null, null, null);
     try testing.expect(std.mem.find(u8, after.result.content, "hi") != null);
     try testing.expectEqual(@as(usize, 0), f.slowCalls());
 }
@@ -5468,7 +5449,7 @@ test "while a retired host's servers stop, nothing starts a server, and a cancel
         fn call(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch return;
+            const result = runtime.callObserved(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null, null, null) catch return;
             if (result == .ended) out.* = result.ended.outcome;
         }
         fn list(runtime: *Runtime, done: *std.Io.Event) void {
@@ -5593,7 +5574,7 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
             defer done.set(testing.io);
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"late\"}", cancel, null) catch return;
+            const result = runtime.callObserved(ca.allocator(), "fake", "echo", "{\"text\":\"late\"}", cancel, null, null, null) catch return;
             if (result == .ended) out.* = result.ended.outcome;
         }
     };
@@ -5671,7 +5652,7 @@ test "a replaced runtime still in use serves its calls, and holds the others unt
 
 /// Server `name`'s process id, as the fake server says it.
 fn pidOf(r: *Runtime, a: Allocator, name: []const u8) ![]const u8 {
-    const result = try r.call(a, name, "echo", "{\"text\":\"pid\"}", null, null);
+    const result = try r.callObserved(a, name, "echo", "{\"text\":\"pid\"}", null, null, null, null);
     if (result != .result) return error.TestUnexpectedResult;
     const at = std.mem.find(u8, result.result.content, "pid=") orelse return error.TestUnexpectedResult;
     const digits = result.result.content[at + 4 ..];
@@ -5801,7 +5782,7 @@ test "a call in flight keeps an idle server up" {
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch return;
+            const result = runtime.callObserved(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null, null, null) catch return;
             if (result == .ended) out.* = result.ended.outcome;
         }
     };
@@ -5846,7 +5827,7 @@ test "a call past the most calls its server's engine takes fails at once as Serv
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), full: *Full) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            _ = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
+            _ = runtime.callObserved(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null, null, null) catch |err| {
                 if (err != error.ServerFull) return;
                 _ = full.count.fetchAdd(1, .acq_rel);
                 full.first.set(testing.io);
@@ -6042,7 +6023,7 @@ test "a reload keeps a server whose config is the same on its process, and resta
     try testing.expect(!std.mem.eql(u8, args, try pidOf(&r, a, "args")));
     try testing.expect(!std.mem.eql(u8, env, try pidOf(&r, a, "env")));
     _ = try pidOf(&r, a, "added");
-    try testing.expectEqual(CallResult.unknown_server, try r.call(a, "gone", "echo", "{}", null, null));
+    try testing.expectEqual(CallResult.unknown_server, try r.callObserved(a, "gone", "echo", "{}", null, null, null, null));
 
     // Taking only an added server drops nothing.
     var more: [5]mcp_contract.McpServerConfig = undefined;
@@ -6081,7 +6062,7 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
             defer c.done.set(testing.io);
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            const result = runtime.call(ca.allocator(), c.server, "echo", "{\"text\":\"slow\"}", &c.cancel, null) catch return;
+            const result = runtime.callObserved(ca.allocator(), c.server, "echo", "{\"text\":\"slow\"}", &c.cancel, null, null, null) catch return;
             if (result != .ended) return;
             c.ended = result.ended;
             if (result.ended.why) |why| {
@@ -6169,7 +6150,7 @@ test "an answer to a withdrawn 2025 question reaches no one, and the next questi
     var user: u8 = 0;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const result = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"withdraw\"}", null, .{ .context = &user, .ask = User.ask });
+    const result = try r.callObserved(arena.allocator(), "fake", "echo", "{\"text\":\"withdraw\"}", null, .{ .context = &user, .ask = User.ask }, null, null);
     try testing.expect(result == .result);
     try testing.expect(std.mem.find(u8, result.result.content, "e2=for-Q2") != null);
     try testing.expect(std.mem.find(u8, result.result.content, "e1 ") == null);
@@ -6211,7 +6192,7 @@ test "a question no call can show is answered cancel, and the server goes on" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     // fx can take questions, but this call has no one to ask.
-    const result = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"confirm\"}", null, null);
+    const result = try r.callObserved(arena.allocator(), "fake", "echo", "{\"text\":\"confirm\"}", null, null, null, null);
     try testing.expect(result == .result);
     try testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"c1=cancel\"}]", result.result.content);
 }
@@ -6273,7 +6254,7 @@ test "a hang-up in a URL wait ends the call even when its URLs completed, and th
     var asks: u8 = 0;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectError(error.TerminalHungUp, r.call(arena.allocator(), "fake", "echo", "{\"text\":\"urlwait\"}", null, .{ .context = &asks, .ask = Hangup.ask }));
+    try testing.expectError(error.TerminalHungUp, r.callObserved(arena.allocator(), "fake", "echo", "{\"text\":\"urlwait\"}", null, .{ .context = &asks, .ask = Hangup.ask }, null, null));
     r.deinit();
     stopped = true;
     try testing.expectEqual(@as(u8, 2), asks);
@@ -7109,7 +7090,7 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expectEqual(State.waiting_for_approval, statuses_[2].state);
     try testing.expectEqualStrings("the project server is waiting for approval", (try r.tools(a, "pending", null)).failed);
     try testing.expect((try r.tools(a, "nope", null)) == .unknown_server);
-    try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
+    try testing.expectError(error.Held, r.callObserved(a, "off", "echo", null, null, null, null, null));
     try testing.expectError(error.NotHttp, r.login("fake", false, null));
     try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
 }
@@ -7152,7 +7133,8 @@ fn toolNamesDirForTest(home: []const u8) ![]u8 {
 
 fn savedNamesExist(dir: []const u8, key: saved_tool_names.Key) !bool {
     const names = (try saved_tool_names.read(testing.allocator, dir, key)) orelse return false;
-    saved_tool_names.freeNames(testing.allocator, names);
+    for (names) |name| testing.allocator.free(name);
+    testing.allocator.free(names);
     return true;
 }
 
@@ -8397,7 +8379,7 @@ test "a reload that changes a shared server's env ends this session's call on it
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
+            out.* = runtime.callObserved(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null, null, null) catch null;
         }
     };
     var cancel: std.atomic.Value(bool) = .init(false);
@@ -8453,7 +8435,7 @@ test "a reload that removes a shared server ends this session's call on it, and 
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
+            out.* = runtime.callObserved(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null, null, null) catch null;
         }
     };
     var cancel: std.atomic.Value(bool) = .init(false);
@@ -8574,7 +8556,7 @@ test "two runtimes share one server through one owner, and one leaving keeps the
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch return;
+            const result = runtime.callObserved(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null, null, null) catch return;
             if (result == .ended) out.* = result.ended.outcome;
         }
     };
@@ -8632,7 +8614,7 @@ test "an owner that dies ends a call in flight as lost, and the next call starts
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
+            out.* = runtime.callObserved(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null, null, null) catch null;
         }
     };
     var cancel: std.atomic.Value(bool) = .init(false);
@@ -8691,7 +8673,7 @@ test "deinit while a shared call waits ends it and returns" {
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), err_out: *?Error, outcome: *?engine.Outcome) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
+            const result = runtime.callObserved(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null, null, null) catch |err| {
                 err_out.* = err;
                 return;
             };
@@ -8739,7 +8721,7 @@ test "a cancel of a task that waits on the owner for its request stays requested
             var a: std.heap.ArenaAllocator = .init(testing.allocator);
             defer a.deinit();
             // The fake server never answers a call that mentions "slow": only the call's own cancel ends it.
-            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", flag, null) catch {};
+            _ = runtime.callObserved(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", flag, null, null, null) catch {};
             testing.io.checkCancel() catch return true;
             return false;
         }

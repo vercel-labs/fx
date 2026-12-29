@@ -154,7 +154,6 @@ pub fn runCheckMode(raw_args: []const [*:0]const u8) u8 {
     if (comptime !subprocess_supported) return 1;
     if (!isCheckModeRaw(raw_args)) return 1;
     const channel = Channel.parse(std.mem.sliceTo(raw_args[2], 0)) orelse return 1;
-    // check_alloc_literals: page_allocator arena is freed via defer before exit.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const raw = fetchTargetRaw(scratch.allocator(), channel, resolveCdnBase(), .{}) catch return 1;
@@ -168,7 +167,6 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
     // Run the HTTP client, TLS CA bundle, and raw response reads in a
     // request-scoped page-backed arena so temporary pages return to the OS via
     // munmap instead of staying retained in c_allocator magazines (`RULES.md` A7).
-    // check_alloc_literals: page_allocator arena is freed via defer before return.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const raw = try fetchTargetRaw(scratch.allocator(), channel, base_url, control);
@@ -277,17 +275,6 @@ fn parseTargetRaw(alloc: Allocator, channel: Channel, raw: []const u8) !Target {
         .stable => Target.initStable(alloc, raw) catch return error.FetchFailed,
         .dev => Target.parseDevManifest(alloc, raw) catch return error.FetchFailed,
     };
-}
-
-/// Takes ownership of `raw` and returns it without surrounding whitespace.
-/// The caller owns the result. `raw` is freed when the result is a new copy
-/// and when making that copy fails.
-fn trimOwnedVersion(alloc: Allocator, raw: []u8) ![]u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == raw.len) return raw;
-
-    defer alloc.free(raw);
-    return alloc.dupe(u8, trimmed);
 }
 
 pub fn cancelRequested(cancel: ?*const std.atomic.Value(bool)) bool {
@@ -2070,24 +2057,6 @@ test "upgrade check closes a keep-alive latest.txt whose Content-Length is too l
 test "upgrade check closes a keep-alive latest.txt error answer without reading its body" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     try expectRefusedWithoutWaiting("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4096\r\n\r\n");
-}
-
-test "a trimmed latest.txt version frees the fetched text when its copy fails" {
-    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
-    const alloc = failing.allocator();
-    const raw = try alloc.dupe(u8, "0.4.10\n");
-    try std.testing.expectError(error.OutOfMemory, trimOwnedVersion(alloc, raw));
-    try std.testing.expectEqual(failing.allocations, failing.deallocations);
-}
-
-test "a trimmed latest.txt version keeps untrimmed text and copies trimmed text" {
-    const alloc = std.testing.allocator;
-    const plain = try trimOwnedVersion(alloc, try alloc.dupe(u8, "0.4.10"));
-    defer alloc.free(plain);
-    try std.testing.expectEqualStrings("0.4.10", plain);
-    const padded = try trimOwnedVersion(alloc, try alloc.dupe(u8, " \t0.4.10\r\n"));
-    defer alloc.free(padded);
-    try std.testing.expectEqualStrings("0.4.10", padded);
 }
 
 test "upgrade text, download, and checksum reads stop at each chunk edge" {

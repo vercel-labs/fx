@@ -44,7 +44,7 @@ const hold_marker = @import("../shared/hold_marker.zig");
 
 /// The longest any hold waits for its release file. Every seam in this folder
 /// reads it from here.
-pub const max_hold_ms = 60_000;
+pub const max_hold_ms = hold_marker.max_hold_ms;
 
 var holds = std.atomic.Value(u32).init(0);
 
@@ -194,7 +194,8 @@ pub const HoldFiles = struct { held: []const u8, release: []const u8 };
 /// The paths that `held_var` and `release_var` name, or null unless both are
 /// set to absolute paths. A hold with any other value is not armed.
 pub fn holdFiles(held_var: []const u8, release_var: []const u8) ?HoldFiles {
-    return usableHoldFiles(io_mod.getenv(held_var), io_mod.getenv(release_var));
+    const held = io_mod.getenv(held_var) orelse return null;
+    return usableHoldFiles(held, io_mod.getenv(release_var));
 }
 
 fn usableHoldFiles(held: ?[]const u8, release: ?[]const u8) ?HoldFiles {
@@ -207,27 +208,13 @@ fn usableHoldFiles(held: ?[]const u8, release: ?[]const u8) ?HoldFiles {
 /// Writes `<held>.<n>` with the text `fmt` makes, for the n-th hold counted
 /// in `counter`, then waits until `<release>` or `<release>.<n>` exists, for
 /// at most `max_hold_ms`.
-fn holdOnFiles(counter: *std.atomic.Value(u32), files: HoldFiles, comptime fmt: []const u8, args: anytype) void {
-    const n = counter.fetchAdd(1, .seq_cst) + 1;
-    var marker_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const marker = std.mem.print(&marker_buf, "{s}.{d}", .{ files.held, n }) catch return;
-    var own_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const own_release = std.mem.print(&own_buf, "{s}.{d}", .{ files.release, n }) catch return;
-    var contents_buf: [256]u8 = undefined;
-    const contents = std.mem.print(&contents_buf, fmt, args) catch return;
-    hold_marker.write(marker, contents) catch return;
-    const deadline = io_mod.milliTimestamp() + max_hold_ms;
-    while (!pathExists(files.release) and !pathExists(own_release) and io_mod.milliTimestamp() < deadline) {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+pub fn holdOnFiles(counter: *std.atomic.Value(u32), files: HoldFiles, comptime fmt: []const u8, args: anytype) void {
+    hold_marker.holdNumbered(counter, files.held, files.release, fmt, args);
 }
 
 /// Whether a hold's release file exists. Every seam in this folder checks it
 /// here.
-pub fn pathExists(path: []const u8) bool {
-    std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
-    return true;
-}
+pub const pathExists = hold_marker.pathExists;
 
 test "a test build holds a stopped work's end only through its hook" {
     // Without a hook nothing is armed, a hold returns at once, and the file

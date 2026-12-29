@@ -112,7 +112,7 @@ pub const HttpPool = struct {
 
     /// Tears the pool down, waiting at most until `deadline_ms` on the awake
     /// clock across both `warm_done` and `open_jobs`.
-    pub fn deinitByDeadline(self: *HttpPool, deadline_ms: i64) DestroyDisposition {
+    fn deinitByDeadline(self: *HttpPool, deadline_ms: i64) DestroyDisposition {
         if (self.deinitialized) return .destroyed;
         self.deinitialized = true;
         if (self.warm_started.load(.acquire) and !waitUntil(self, deadline_ms, warmFlightDone)) {
@@ -690,7 +690,7 @@ pub const PoolPair = struct {
     /// Tears both pools down by `deadline_ms` on the awake clock, returning
     /// `.destroyed` only when both freed cleanly so the caller never destroys a
     /// `PoolPair` while either pool still has an in-flight warm or open job.
-    pub fn deinitByDeadline(self: *PoolPair, deadline_ms: i64) HttpPool.DestroyDisposition {
+    fn deinitByDeadline(self: *PoolPair, deadline_ms: i64) HttpPool.DestroyDisposition {
         const fg = self.foreground.deinitByDeadline(deadline_ms);
         const side = self.side_call.deinitByDeadline(deadline_ms);
         return if (fg != .destroyed) fg else side;
@@ -702,12 +702,6 @@ const PooledRequest = struct {
     request: std.http.Client.Request,
     reused: bool,
 };
-
-/// Ends `request` without stamping a pooled idle time. Callers backed by an
-/// `HttpPool` should call `endPooledRequest` so per-socket idle TTL stays updated.
-pub fn endRequest(request: *std.http.Client.Request) void {
-    endPooledRequest(null, request);
-}
 
 /// Ends `request` using Zig 0.17 `std.http.Client.Request.deinit`'s `closing`
 /// and drain check, then wipes its connection's spent buffers and stamps its
@@ -986,7 +980,7 @@ test "a kept connection waits in the pool holding none of its last request or an
     var first_body_read: std.Io.Writer = .fixed(&body);
     _ = try first_response.reader(&.{}).streamRemaining(&first_body_read);
     try std.testing.expectEqualStrings(first_body, first_body_read.buffered());
-    endRequest(&first.request);
+    endPooledRequest(null, &first.request);
 
     // The connection waits cleanly with nothing of the first request or its answer.
     try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
@@ -999,7 +993,7 @@ test "a kept connection waits in the pool holding none of its last request or an
     var second_body_read: std.Io.Writer = .fixed(&body);
     _ = try second_response.reader(&.{}).streamRemaining(&second_body_read);
     try std.testing.expectEqualStrings("ok", second_body_read.buffered());
-    endRequest(&second.request);
+    endPooledRequest(null, &second.request);
     try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
     if (server.failure) |err| return err;
 }
@@ -1454,7 +1448,7 @@ test "openRequest evicts an idle connection closed by its peer via poll" {
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
 }
 
-test "openRequest evicts an idle connection with unread buffered bytes while endRequest preserves them" {
+test "openRequest evicts an idle connection with unread buffered bytes while endPooledRequest preserves them" {
     const zio = io_mod.getIo();
     var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var server = try address.listen(zio, .{ .reuse_address = true });
@@ -1472,7 +1466,7 @@ test "openRequest evicts an idle connection with unread buffered bytes while end
     @memcpy(conn.stream_reader.interface.buffer[0..4], "HTTP");
     conn.stream_reader.interface.seek = 0;
     conn.stream_reader.interface.end = 4;
-    endRequest(&first.request);
+    endPooledRequest(null, &first.request);
     try std.testing.expectEqualStrings("HTTP", conn.stream_reader.interface.buffered());
 
     var second = try pool.openRequest(.POST, uri, .{ .keep_alive = true });

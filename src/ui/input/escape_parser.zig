@@ -629,22 +629,6 @@ fn sgrMouseAction(button: u16, column: u16, row: u16, terminator: u8) InputEscap
     } };
 }
 
-pub fn consumeInputEscapeByte(stage: *u8, param: *u16, param2: *u16, byte: u8) ?InputEscapeAction {
-    var mouse = MouseInput{};
-    return consumeInputEscapeByteWithMouse(stage, param, param2, &mouse, byte);
-}
-
-pub fn consumeInputEscapeByteWithMouse(
-    stage: *u8,
-    param: *u16,
-    param2: *u16,
-    mouse: *MouseInput,
-    byte: u8,
-) ?InputEscapeAction {
-    var chord: ?shortcut_rules.Chord = null;
-    return consumeKeyReport(stage, param, param2, mouse, byte, &chord);
-}
-
 pub fn consumeKeyReport(
     stage: *u8,
     param: *u16,

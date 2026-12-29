@@ -38,14 +38,14 @@ const max_proxy_url_bytes = 2048;
 const max_no_proxy_bytes = 4096;
 
 /// One proxy, held in fixed buffers so its slices stay valid for the process.
-pub const Route = struct {
+const Route = struct {
     proxy: std.http.Client.Proxy = undefined,
     host_buf: [HostName.max_len]u8 = undefined,
     authorization_buf: [std.http.Client.basic_authorization.max_value_len]u8 = undefined,
     set: bool = false,
 };
 
-pub const Settings = struct {
+const Settings = struct {
     http: Route = .{},
     https: Route = .{},
     no_proxy_buf: [max_no_proxy_bytes]u8 = undefined,
@@ -53,7 +53,7 @@ pub const Settings = struct {
     loaded: bool = false,
 };
 
-pub const Lookup = *const fn (name: []const u8) ?[]const u8;
+const Lookup = *const fn (name: []const u8) ?[]const u8;
 
 /// The lowercase name wins over the uppercase one, as curl does. A specific
 /// variable wins over `all_proxy`, and an empty value is unset.
@@ -162,7 +162,7 @@ fn wholeEntriesLen(list: []const u8, limit: usize) usize {
 }
 
 /// Reads the proxy variables into `settings`. Pure apart from `lookup`.
-pub fn loadFrom(target: *Settings, lookup: Lookup) void {
+fn loadFrom(target: *Settings, lookup: Lookup) void {
     loadRoute(&target.http, lookup, &http_names);
     loadRoute(&target.https, lookup, &https_names);
     target.no_proxy_len = 0;
@@ -213,7 +213,7 @@ var settings_lock: std.Io.Mutex = .init;
 var settings: Settings = .{};
 
 /// The process settings, read from the environment on first use.
-pub fn current() *Settings {
+fn current() *Settings {
     const io = io_mod.getIo();
     settings_lock.lockUncancelable(io);
     defer settings_lock.unlock(io);
@@ -268,7 +268,7 @@ fn ipv4Loopback(host: []const u8) bool {
 
 /// `localhost`, `127.0.0.0/8`, and `::1`. These go direct with or without
 /// `NO_PROXY`.
-pub fn isLoopback(host: []const u8) bool {
+fn isLoopback(host: []const u8) bool {
     return std.ascii.eqlIgnoreCase(host, "localhost") or
         std.mem.eql(u8, host, "::1") or
         ipv4Loopback(host);
@@ -278,7 +278,7 @@ pub fn isLoopback(host: []const u8) bool {
 /// the host is loopback. An entry matches the host exactly or as a domain
 /// suffix, with or without a leading dot. `*` matches every host. Ports and
 /// CIDR ranges are not supported, so such an entry matches nothing.
-pub fn bypasses(no_proxy: ?[]const u8, host_text: []const u8) bool {
+fn bypasses(no_proxy: ?[]const u8, host_text: []const u8) bool {
     const host = std.mem.trim(u8, host_text, "[]");
     if (isLoopback(host)) return true;
     const list = no_proxy orelse return false;
@@ -332,7 +332,7 @@ const TunnelError = error{
 };
 
 pub const OpenError = std.http.Client.RequestError || TunnelError || error{InvalidHttpHeader};
-pub const ConnectError = std.http.Client.ConnectError || TunnelError;
+const ConnectError = std.http.Client.ConnectError || TunnelError;
 
 fn isHeaderNameChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
@@ -1148,7 +1148,6 @@ test "a storm of signals does not hold the CONNECT wait past its deadline" {
 const DripProxy = struct {
     server: std.Io.net.Server,
     serving: ?std.Io.Future(@typeInfo(@TypeOf(serveDrip)).@"fn".return_type.?) = null,
-    drip_ms: u32,
 
     fn serveDrip(server: *std.Io.net.Server, drip_ms: u32) !void {
         const stream = try server.accept(std.testing.io);
@@ -1170,7 +1169,7 @@ const DripProxy = struct {
 
     fn start(d: *DripProxy, drip_ms: u32) !void {
         var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-        d.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }), .drip_ms = drip_ms };
+        d.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }) };
         d.serving = try std.testing.io.concurrent(serveDrip, .{ &d.server, drip_ms });
     }
 
