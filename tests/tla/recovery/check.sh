@@ -34,6 +34,10 @@
 #                       a request once                                     NotSentResendsOnRelaunch
 #   pick-dropped        a model picked during a sign-in wait's resend
 #                       changes nothing when that resend fails             PickAnswersPoll
+#   fallback-twice      a refusal fallback switches a second time in one turn  FallbackOnce
+#   fallback-mutates-choice  a refusal fallback changes the chosen model   FallbackKeepsChoice
+#   fallback-replays-tool    a refusal fallback executes a tool twice      FallbackNoDoubleTool
+#   fallback-no-end     a refusal on the fallback model keeps resending    FallbackEnds
 #
 # RecoveryTimed.tla adds a discrete clock. recovery-timed.cfg must pass, and
 # each of its mutations plants one defect:
@@ -258,6 +262,10 @@ Recovery recovery-mutation-updates-return DropsUpdatesOnce
 Recovery recovery-mutation-not-sent-ends NeverGivesUp
 Recovery recovery-mutation-not-sent-relaunch-asks NotSentResendsOnRelaunch
 Recovery recovery-mutation-pick-dropped PickAnswersPoll
+Recovery recovery-mutation-fallback-twice FallbackOnce
+Recovery recovery-mutation-fallback-mutates-choice FallbackKeepsChoice
+Recovery recovery-mutation-fallback-replays-tool FallbackNoDoubleTool
+Recovery recovery-mutation-fallback-no-end FallbackEnds
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh

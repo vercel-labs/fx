@@ -153,7 +153,7 @@ TNext ==
     \/ Follow(NetDown, FALSE) \/ Follow(NetUp, FALSE)
     \/ Follow(GatewayBreak, FALSE) \/ Follow(GatewayHeal, FALSE)
     \/ Follow(NeedUserFault, FALSE) \/ Follow(TroubleClears, FALSE)
-    \/ Follow(FilterFault, FALSE) \/ Follow(FilterClears, FALSE)
+    \/ Follow(FilterFault, FALSE) \/ Follow(FilterClears, FALSE) \/ Follow(FallbackFault, FALSE)
     \/ Follow(RefusalFault, FALSE) \/ Follow(RefusalClears, FALSE)
     \/ Follow(SignInPoll, FALSE)
     \/ Follow(Crash, FALSE) \/ Follow(Close, FALSE) \/ Follow(Relaunch, FALSE)
