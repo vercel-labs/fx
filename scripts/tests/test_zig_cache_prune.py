@@ -20,7 +20,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts import delete_stale_caches as stale
+from scripts import delete_stale_caches as stale, zig_text
 from scripts.tests.test_delete_stale_caches import FAKE_GH, api_line
 from scripts.tests.workflow_text import WORKFLOWS, has_line, permissions_entries, step_index, top_level_block, workflow_job, workflow_jobs
 
@@ -164,7 +164,7 @@ def hash_files_args(line: str) -> tuple[str, ...]:
 
 def std_tls_overlay_inputs() -> tuple[str, ...]:
     """Return unique b.path(...) inputs declared in build_std_tls.zig."""
-    text = (REPO_ROOT / "build_std_tls.zig").read_text(encoding="utf-8")
+    text = zig_text.read(REPO_ROOT / "build_std_tls.zig")
     return tuple(dict.fromkeys(re.findall(r'b\.path\("([^"]+)"\)', text)))
 
 
