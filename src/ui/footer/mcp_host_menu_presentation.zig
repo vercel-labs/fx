@@ -589,7 +589,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     if (line < l.lead) {
         const facts = l.lead - 1;
         if (line >= facts) return .empty;
-        if (line == 0) return row_text.composeFactRow(alloc, if (r.status.transport == .stdio) "runs" else @tagName(r.status.transport), try verbs.maskTarget(arena, r.status.transport != .stdio, r.target orelse ""), width, fact_col, "", row_indent);
+        if (line == 0) return row_text.composeFactRow(alloc, if (r.status.transport == .stdio) "runs" else @tagName(r.status.transport), r.target orelse "", width, fact_col, "", row_indent);
         if (line == 1) return row_text.composeFactRow(alloc, "file", Projection.fileOf(r), width, fact_col, "", row_indent);
         if (line == 2) return statusFactRow(alloc, try statusFact(arena, r), loads(r), p.marker_phase, width);
         // Then the facts a server has only sometimes, in the order `fx mcp show` prints them: the tools fx left out, its
@@ -804,7 +804,7 @@ const Confirm = struct {
                 out.detail = "Its saved login is deleted too.";
             },
             .approve => {
-                out.target = try drawnText(alloc, try verbs.maskTarget(alloc, r.status.transport != .stdio, r.target orelse ""));
+                out.target = try drawnText(alloc, r.target orelse "");
                 if (r.status.meta) |m| out.detail = try drawnText(alloc, m);
             },
             else => {},
@@ -3349,15 +3349,13 @@ test "approval confirm screen wraps changed notice and env/header names at row i
         .approval_changed = true,
         .meta = "env: API_KEY, SECOND_TOKEN · headers: X-Tenant",
     };
-    const rows = [_]menu.Row{.{ .status = status, .target = "node ./docs-v2.js --token=tok_test_CARD_SECRET" }};
+    const rows = [_]menu.Row{.{ .status = status, .target = "node ./docs-v2.js" }};
     var p: Projection = .{ .rows = &rows };
     menu.open(&p.state);
     _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
     _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
     const text = try render(p, 48);
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.find(u8, text, "tok_test") == null);
-    try testing.expect(std.mem.find(u8, text, "node ./docs-v2.js") != null);
     const changed_at = std.mem.find(u8, text, "The MCP server \"docs\" has changed").?;
     const approve_at = std.mem.find(u8, text, "Approve docs for this project?").?;
     const meta_at = std.mem.find(u8, text, "API_KEY").?;
@@ -3371,44 +3369,4 @@ test "approval confirm screen wraps changed notice and env/header names at row i
         checked += 1;
     }
     try testing.expect(checked >= 4);
-
-    var url_status = status;
-    url_status.transport = .http;
-    const url_rows = [_]menu.Row{.{ .status = url_status, .target = "https://api.example/mcp?token=tok_test_CARD_URL&api-key=tok_test_CARD_KEY&q=1" }};
-    var dp: Projection = .{ .rows = &url_rows };
-    menu.open(&dp.state);
-    _ = menu.press(&dp.state, .{ .rows = &url_rows }, .enter);
-    const dtext = try render(dp, 120);
-    defer testing.allocator.free(dtext);
-    try testing.expect(std.mem.find(u8, dtext, "tok_test") == null);
-    try testing.expect(std.mem.find(u8, dtext, "https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1") != null);
-
-    const up = testApproval(&url_rows);
-    const utext = try render(up, 80);
-    defer testing.allocator.free(utext);
-    try testing.expect(std.mem.find(u8, utext, "tok_test") == null);
-    try testing.expect(std.mem.find(u8, utext, "https://api.example/mcp?token=[redacted]") != null);
-
-    const stdio_rows = [_]menu.Row{.{ .status = status, .target = "node ./docs-v2.js --token [redacted] -H 'Authorization: [redacted]'" }};
-    var sp: Projection = .{ .rows = &stdio_rows };
-    menu.open(&sp.state);
-    _ = menu.press(&sp.state, .{ .rows = &stdio_rows }, .enter);
-    const detail_stdio = try render(sp, 120);
-    defer testing.allocator.free(detail_stdio);
-    try testing.expect(std.mem.find(u8, detail_stdio, "tok_test") == null);
-    try testing.expect(std.mem.find(u8, detail_stdio, "--token [redacted] -H 'Authorization: [redacted]'") != null);
-    _ = menu.press(&sp.state, .{ .rows = &stdio_rows, .open = stdio_rows[0], .layout = sp.layout(stdio_rows[0]) }, .enter);
-    const confirm_stdio = try render(sp, 120);
-    defer testing.allocator.free(confirm_stdio);
-    try testing.expect(std.mem.find(u8, confirm_stdio, "tok_test") == null);
-    try testing.expect(std.mem.find(u8, confirm_stdio, "--token [redacted] -H 'Authorization: [redacted]'") != null);
-
-    const pg_rows = [_]menu.Row{.{ .status = status, .target = "postgres://alice:tok_test_PG@db/app" }};
-    var pp: Projection = .{ .rows = &pg_rows };
-    menu.open(&pp.state);
-    _ = menu.press(&pp.state, .{ .rows = &pg_rows }, .enter);
-    const detail_pg = try render(pp, 120);
-    defer testing.allocator.free(detail_pg);
-    try testing.expect(std.mem.find(u8, detail_pg, "tok_test") == null);
-    try testing.expect(std.mem.find(u8, detail_pg, "postgres://[redacted]@db/app") != null);
 }
