@@ -1727,21 +1727,30 @@ const StartupCredentialOutcome = union(enum) {
 const StartupCredentialTask = struct {
     secret_store: host.SecretStore,
     request: StartupCredentialRequest,
+    wake: ?*const fn () void = null,
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = .init(false),
     outcome: StartupCredentialOutcome = .{ .resolved = .{} },
 
-    fn start(secret_store: host.SecretStore, request: StartupCredentialRequest) !*StartupCredentialTask {
+    fn start(
+        secret_store: host.SecretStore,
+        request: StartupCredentialRequest,
+        wake: ?*const fn () void,
+    ) !*StartupCredentialTask {
         const alloc = std.heap.c_allocator;
         const task = try alloc.create(StartupCredentialTask);
         errdefer alloc.destroy(task);
-        task.* = .{ .secret_store = secret_store, .request = request };
+        task.* = .{ .secret_store = secret_store, .request = request, .wake = wake };
         task.thread = try std.Thread.spawn(.{}, workerMain, .{task});
         return task;
     }
 
     fn workerMain(self: *StartupCredentialTask) void {
-        defer self.done.store(true, .release);
+        const wake = self.wake;
+        defer {
+            self.done.store(true, .release);
+            if (wake) |notify| notify();
+        }
         // Matches the blocking launch path: stored credentials only, no network.
         const resolution = credentials.resolveForProvider(
             std.heap.c_allocator,
@@ -3370,6 +3379,9 @@ pub const Runtime = struct {
     /// Optional loop-wake callback copied into each prompt refresh task so the
     /// UI loop wakes when it finishes instead of waiting for its idle poll.
     prompt_refresh_wake: ?*const fn () void = null,
+    /// Optional loop-wake callback copied into each startup credential task so
+    /// the UI loop wakes when it finishes instead of waiting for its idle poll.
+    startup_credential_wake: ?*const fn () void = null,
     /// Refreshes a prompt stopped waiting for, still running. Each still saves
     /// the new login; finished ones are freed as the prompt refresh is used,
     /// `deinit` waits for the rest, and process exit leaves them.
@@ -3429,7 +3441,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 52) {
+            if (@typeInfo(Self).@"struct".field_names.len != 53) {
                 @compileError("update Runtime.initIntoWithMode for the changed field set");
             }
         }
@@ -3473,6 +3485,7 @@ pub const Runtime = struct {
         storage.inventory_refresh_task = null;
         storage.prompt_credential_refresh_task = null;
         storage.prompt_refresh_wake = null;
+        storage.startup_credential_wake = null;
         storage.abandoned_prompt_refreshes = .empty;
         storage.cancelled_provider_preparations = .empty;
         storage.remote_revocation_tasks = .empty;
@@ -5141,6 +5154,13 @@ pub const Runtime = struct {
         self.prompt_refresh_wake = wake;
     }
 
+    /// `wake` wakes the terminal loop when the deferred startup credential load
+    /// ends so settlement runs at once instead of waiting for the next idle poll.
+    /// Copied into the task at spawn and invoked on its worker thread.
+    pub fn wakeLoopOnStartupCredential(self: *Self, wake: *const fn () void) void {
+        self.startup_credential_wake = wake;
+    }
+
     pub fn beginPromptCredentialRefresh(self: *Self) PromptCredentialRefreshStart {
         if (comptime host_target.is_wasm) return .not_needed;
         if (self.auth_mode == .host_managed) return .not_needed;
@@ -5315,7 +5335,7 @@ pub const Runtime = struct {
         // Single-threaded builds have no worker; the caller resolves inline.
         if (comptime builtin.single_threaded) return false;
         std.debug.assert(self.startup_credential_task == null);
-        self.startup_credential_task = StartupCredentialTask.start(self.secret_store, request) catch |err| {
+        self.startup_credential_task = StartupCredentialTask.start(self.secret_store, request, self.startup_credential_wake) catch |err| {
             debug_trace.logf("auth", "startup credential worker unavailable err={t}", .{err});
             return false;
         };
@@ -5559,6 +5579,7 @@ test "auth in-place initialization preserves empty runtime state" {
     try std.testing.expect(runtime.sign_in_code_input.items.len == 0);
     try std.testing.expect(runtime.api_key_input.items.len == 0);
     try std.testing.expect(runtime.prompt_refresh_wake == null);
+    try std.testing.expect(runtime.startup_credential_wake == null);
 }
 
 test "host-managed runtime exposes authority without local credential state" {
@@ -9246,7 +9267,7 @@ test "the input loop guard reports joining a running launch credential load, and
     const request: StartupCredentialRequest = .{ .provider = .gateway, .preferred = .stored_key };
 
     var held: HeldSecretStore = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
-    const running = try StartupCredentialTask.start(held.secretStore(), request);
+    const running = try StartupCredentialTask.start(held.secretStore(), request, null);
     input_loop_guard.enter();
     running.deinit();
     input_loop_guard.leave();
@@ -9264,6 +9285,190 @@ test "the input loop guard reports joining a running launch credential load, and
     input_loop_guard.leave();
     outcome.deinit();
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "startup credential load wakes the loop after publishing done and stays exact across seeded interleavings" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const testing_event = @import("../shared/testing_event.zig");
+    const alloc = std.testing.allocator;
+    const request: StartupCredentialRequest = .{ .provider = .gateway, .preferred = .stored_key };
+    const Mode = enum { credential, empty, fail_oom };
+    const TestStore = struct {
+        mode: Mode = .empty,
+        hold: bool = true,
+        started: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn secretStore(self: *@This()) host.SecretStore {
+            var store = host.unavailable_secret_store;
+            store.context = self;
+            store.load_fn = load;
+            return store;
+        }
+
+        fn load(raw: ?*anyopaque, load_alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.started.set(io_mod.getIo());
+            if (self.hold) self.release.waitUncancelable(io_mod.getIo());
+            return switch (self.mode) {
+                .credential => try load_alloc.dupe(u8, "sk-test-startup"),
+                .empty => null,
+                .fail_oom => error.OutOfMemory,
+            };
+        }
+    };
+    const Spy = struct {
+        var calls: std.atomic.Value(usize) = .init(0);
+        var task: std.atomic.Value(?*StartupCredentialTask) = .init(null);
+        var saw_done: std.atomic.Value(usize) = .init(0);
+        var saw_undone: std.atomic.Value(usize) = .init(0);
+        var woken: std.Io.Event = .unset;
+
+        fn reset() void {
+            calls.store(0, .seq_cst);
+            task.store(null, .seq_cst);
+            saw_done.store(0, .seq_cst);
+            saw_undone.store(0, .seq_cst);
+            woken = .unset;
+        }
+
+        fn wake() void {
+            if (task.load(.acquire)) |current| {
+                if (current.done.load(.acquire)) {
+                    _ = saw_done.fetchAdd(1, .seq_cst);
+                } else {
+                    _ = saw_undone.fetchAdd(1, .seq_cst);
+                }
+            }
+            _ = calls.fetchAdd(1, .seq_cst);
+            woken.set(io_mod.getIo());
+        }
+    };
+
+    const cases = [_]struct { mode: Mode, wire_wake: bool }{
+        .{ .mode = .credential, .wire_wake = true },
+        .{ .mode = .empty, .wire_wake = true },
+        .{ .mode = .fail_oom, .wire_wake = true },
+        .{ .mode = .empty, .wire_wake = false },
+    };
+    for (cases) |case| {
+        Spy.reset();
+        var store: TestStore = .{ .mode = case.mode, .hold = true };
+        var runtime: Runtime = .{ .secret_store = store.secretStore() };
+        defer runtime.deinit(alloc);
+        defer store.release.set(io_mod.getIo());
+        if (case.wire_wake) runtime.wakeLoopOnStartupCredential(Spy.wake);
+        try std.testing.expect(runtime.beginStartupCredentialLoad(request));
+        try std.testing.expect(testing_event.setInTime(&store.started));
+        const task = runtime.startup_credential_task.?;
+        Spy.task.store(task, .release);
+        store.release.set(io_mod.getIo());
+        while (!task.done.load(.acquire)) std.Thread.yield() catch {};
+        var taken = runtime.takeStartupCredentialLoad().?;
+        defer taken.deinit();
+        switch (case.mode) {
+            .credential => {
+                try std.testing.expect(taken == .resolved);
+                try std.testing.expect(taken.resolved.credential != null);
+            },
+            .empty => {
+                try std.testing.expect(taken == .resolved);
+                try std.testing.expect(taken.resolved.credential == null);
+            },
+            .fail_oom => {
+                try std.testing.expect(taken == .failed);
+                try std.testing.expectEqual(error.OutOfMemory, taken.failed);
+            },
+        }
+        try std.testing.expectEqual(@as(usize, if (case.wire_wake) 1 else 0), Spy.calls.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, if (case.wire_wake) 1 else 0), Spy.saw_done.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), Spy.saw_undone.load(.seq_cst));
+    }
+
+    // Direct start with a null callback completes cleanly without firing the spy.
+    Spy.reset();
+    var direct_store: TestStore = .{ .mode = .credential, .hold = false };
+    const direct = try StartupCredentialTask.start(direct_store.secretStore(), request, null);
+    var direct_outcome = direct.takeOutcome();
+    defer direct_outcome.deinit();
+    try std.testing.expect(direct_outcome == .resolved);
+    try std.testing.expectEqual(@as(usize, 0), Spy.calls.load(.seq_cst));
+
+    // Seeded interleavings across repeated starts, outcomes, wakes, and teardown.
+    const seeds = [_]u64{ 0x11a2b3c4, 0x55d6e7f8, 0x99a0b1c2, 0xdeadbeef };
+    const modes = [_]Mode{ .credential, .empty, .fail_oom };
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rand = prng.random();
+        var expected_wakes: usize = 0;
+        var expected_observed: usize = 0;
+        Spy.reset();
+
+        for (0..24) |_| {
+            const use_wake = rand.boolean();
+            const hold = rand.boolean();
+            const via_runtime = rand.boolean();
+            const drop_via_deinit = rand.boolean();
+            const mode = modes[rand.uintLessThan(usize, modes.len)];
+            var store: TestStore = .{ .mode = mode, .hold = hold };
+            Spy.woken = .unset;
+            Spy.task.store(null, .seq_cst);
+
+            if (via_runtime) {
+                var runtime: Runtime = .{ .secret_store = store.secretStore() };
+                defer runtime.deinit(alloc);
+                defer store.release.set(io_mod.getIo());
+                if (use_wake) runtime.wakeLoopOnStartupCredential(Spy.wake);
+                try std.testing.expect(runtime.beginStartupCredentialLoad(request));
+                const task = runtime.startup_credential_task.?;
+                if (hold) {
+                    try std.testing.expect(testing_event.setInTime(&store.started));
+                    Spy.task.store(task, .release);
+                    for (0..rand.uintLessThan(usize, 4)) |_| std.Thread.yield() catch {};
+                    store.release.set(io_mod.getIo());
+                    if (use_wake) expected_observed += 1;
+                }
+                if (use_wake and !drop_via_deinit) {
+                    try std.testing.expect(testing_event.setInTime(&Spy.woken));
+                    try std.testing.expect(task.done.load(.acquire));
+                }
+                if (drop_via_deinit) {
+                    runtime.deinit(alloc);
+                } else {
+                    while (!task.done.load(.acquire)) std.Thread.yield() catch {};
+                    var taken = runtime.takeStartupCredentialLoad().?;
+                    defer taken.deinit();
+                    try std.testing.expectEqual(mode == .fail_oom, taken == .failed);
+                }
+            } else {
+                const task = try StartupCredentialTask.start(
+                    store.secretStore(),
+                    request,
+                    if (use_wake) Spy.wake else null,
+                );
+                var took = false;
+                defer if (!took) {
+                    store.release.set(io_mod.getIo());
+                    task.deinit();
+                };
+                if (hold) {
+                    try std.testing.expect(testing_event.setInTime(&store.started));
+                    Spy.task.store(task, .release);
+                    store.release.set(io_mod.getIo());
+                    if (use_wake) expected_observed += 1;
+                }
+                if (use_wake) try std.testing.expect(testing_event.setInTime(&Spy.woken));
+                took = true;
+                var taken = task.takeOutcome();
+                defer taken.deinit();
+                try std.testing.expectEqual(mode == .fail_oom, taken == .failed);
+            }
+            if (use_wake) expected_wakes += 1;
+        }
+        try std.testing.expectEqual(expected_wakes, Spy.calls.load(.seq_cst));
+        try std.testing.expectEqual(expected_observed, Spy.saw_done.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), Spy.saw_undone.load(.seq_cst));
+    }
 }
 
 test "the input loop guard reports joining a running provider preparation, and not taking one that ended" {
