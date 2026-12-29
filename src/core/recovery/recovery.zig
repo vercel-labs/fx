@@ -2823,6 +2823,51 @@ test "a resumed request keeps its run of blocks" {
     try testing.expectEqualStrings("Blocked by the content filter · retrying (2/3)", resend.status.?.text.slice());
 }
 
+test "refusal fallback counts two resends, switches once, and respects stop and resume" {
+    const cases = [_]struct { seq: []const Failure.Refusal, sends: usize, fb: bool }{
+        .{ .seq = &.{ .fallback, .fallback, .fallback, .fallback }, .sends = 4, .fb = true },
+        .{ .seq = &.{ .retry_only, .retry_only, .retry_only }, .sends = 3, .fb = false },
+        .{ .seq = &.{.stop}, .sends = 1, .fb = false },
+        .{ .seq = &.{ .retry_only, .retry_only, .stop }, .sends = 3, .fb = false },
+        .{ .seq = &.{ .none, .none, .none, .none }, .sends = 4, .fb = false },
+    };
+    for (cases) |c| {
+        var s: State = .{};
+        try testing.expect(!step(&s, .{ .start = .{} }, 0).send.?.use_fallback);
+        var sends: usize = 1;
+        var fb = false;
+        for (c.seq, 0..) |ref, i| {
+            try testing.expectEqual(i >= 2 and !fb, needsRefusalFallback(&s));
+            const p = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = ref } }, (i + 1) * 500);
+            if (p.send) |send| {
+                try testing.expect(p.save != null and decode(p.save.?) != null);
+                sends += 1;
+                fb = fb or send.use_fallback;
+                if (ref == .fallback) try testing.expectEqualStrings(if (i == 0) "Blocked by the content filter · retrying (1/2)" else if (i == 1) "Blocked by the content filter · retrying (2/2)" else "Opus 5.6 refused · trying Opus 5.5", p.status.?.text.slice());
+            } else try testing.expectEqual(Status.Need.content_filter, p.status.?.need.?);
+        }
+        try testing.expect(sends == c.sends and fb == c.fb and s.phase == .need_user);
+    }
+    var s: State = .{};
+    _ = step(&s, .{ .start = .{} }, 0);
+    _ = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, 100);
+    _ = fail(&s, .offline, 200);
+    var t = tickUntilSend(&s, 200).at_ms;
+    _ = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, t + 10);
+    try testing.expect(needsRefusalFallback(&s));
+    _ = fail(&s, .server, t + 20);
+    t = tickUntilSend(&s, t + 20).at_ms;
+    try testing.expect(!needsRefusalFallback(&s));
+    try testing.expect(step(&s, .{ .start = .{ .fallback_used = true } }, t + 30).send.?.use_fallback);
+    try testing.expectEqual(Status.Need.content_filter, step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .fallback } }, t + 40).status.?.need.?);
+    try testing.expect(step(&s, .user_continue, t + 50).send.?.use_fallback);
+    _ = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .stop } }, t + 60);
+    try testing.expect(!step(&s, .model_picked, t + 70).send.?.use_fallback);
+    const rec = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, t + 80).save.?;
+    var r: State = .{};
+    try testing.expect(rec.len == 32 and step(&r, .{ .start = .{ .resume_from = rec, .fallback_used = true } }, 10).send.?.use_fallback);
+}
+
 // Simulation: random hosts that follow fx's side of the contract, with
 // junk events mixed in, checked against the rules after every step.
 
@@ -3075,6 +3120,69 @@ test "simulation: the rules hold across random hosts and faults" {
             std.debug.print("recovery simulation failed with seed {d}\n", .{seed});
             return err;
         };
+    }
+}
+
+test "simulation: refusal fallback invariants hold across seeded sequences" {
+    const refs = [_]Failure.Refusal{ .none, .stop, .retry_only, .fallback };
+    const trans = [_]Failure.Kind{ .server, .offline, .dropped };
+    for (0..1_000) |run| {
+        const seed: u64 = 0x5f42c1a9 +% run;
+        errdefer std.debug.print("refusal fallback simulation failed seed={d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        var s: State = .{};
+        var now: u64 = 1_000;
+        var saved = step(&s, .{ .start = .{} }, now).save.?;
+        var fb = false;
+        var sw: usize = 0;
+        var none_run: usize = 0;
+        for (0..32) |_| {
+            const was_send = s.phase == .sending;
+            const was_need = s.phase == .need_user;
+            now += 1_000;
+            const ev: Event = switch (rng.uintLessThan(u8, 12)) {
+                0...4 => .{ .failed = .{ .kind = .content_filter, .refusal = refs[rng.uintLessThan(usize, 4)] } },
+                5...6 => .{ .failed = .{ .kind = trans[rng.uintLessThan(usize, 3)] } },
+                7 => .tick,
+                8 => .user_continue,
+                9 => .model_picked,
+                10 => .user_cancel,
+                else => .closing,
+            };
+            var p = step(&s, ev, now);
+            if (p.save) |rec| {
+                try testing.expect(rec.len == 32 and decode(rec) != null);
+                saved = rec;
+            }
+            if (ev == .closing) {
+                s = .{};
+                now += 5_000;
+                p = step(&s, .{ .start = .{ .resume_from = saved, .fallback_used = fb } }, now);
+                if (p.save) |rec| {
+                    try testing.expect(rec.len == 32 and decode(rec) != null);
+                    saved = rec;
+                }
+            }
+            if (p.status) |st| try testing.expect(columns(st.short.slice()) <= short_columns and std.mem.findScalar(u8, st.text.slice(), '_') == null);
+            if (ev == .failed and was_send and ev.failed.kind == .content_filter) {
+                if (ev.failed.refusal == .stop or (ev.failed.refusal != .none and fb)) try testing.expect(p.send == null);
+                none_run = if (ev.failed.refusal == .none) none_run + 1 else 0;
+                if (none_run > content_filter_resends) try testing.expect(p.send == null);
+            } else if (ev == .failed and was_send and ev.failed.kind != .offline) none_run = 0;
+            if (ev == .model_picked and was_need) {
+                fb = false;
+                sw = 0;
+                none_run = 0;
+            } else if (ev == .user_continue and was_need) none_run = 0;
+            if (p.send) |send| {
+                try testing.expect(p.save != null and (!fb or send.use_fallback));
+                if (!fb and send.use_fallback) sw += 1;
+                fb = fb or send.use_fallback;
+                try testing.expect(sw <= 1);
+            }
+            if (p.finish != null) break;
+        }
     }
 }
 

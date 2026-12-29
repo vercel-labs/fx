@@ -325,6 +325,13 @@ test "a report says its subagent is idle only when it is" {
     defer without_note.deinit(alloc);
     try std.testing.expectEqualStrings(without_note.status, with_note.status);
     try std.testing.expectEqualStrings(without_note.text, with_note.text);
+    try std.testing.expect(std.mem.find(u8, idle, "\"model_fallback\"") == null);
+    for ([_]child_state.Outcome{ .completed, .failed }) |outcome| {
+        const msg = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = "done", .end = .{ .refusal_fallback = true }, .idle = true }, 4096);
+        defer alloc.free(msg);
+        const fb_at = std.mem.find(u8, msg, "\"model_fallback\":\"" ++ recovery_rules.refusal_fallback_notice ++ "\"").?;
+        try std.testing.expect(fb_at < std.mem.find(u8, msg, "\"next\":").?);
+    }
 }
 
 /// Traces a report when the agent it was sent to takes it into its history:

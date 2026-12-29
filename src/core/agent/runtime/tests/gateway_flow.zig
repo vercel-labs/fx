@@ -18986,6 +18986,107 @@ test "a subagent's request past the content filter's resends goes on at once on 
     try expectRequestModels(&gateway, &.{ job.model, job.model, job.model, job.model, switch_claude });
 }
 
+test "processQueuedPrompt applies Opus 5.6 refusal fallback, fast clamp, reset, and checkpoint restore" {
+    const alloc = std.testing.allocator;
+    const o56 = "anthropic/claude-opus-5.6";
+    const o55 = "anthropic/claude-opus-5.5";
+    const ref: FakeCompletion = .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal" };
+    const stop: FakeCompletion = .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .refusal_fallback = .stop };
+    const nofb: FakeCompletion = .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .refusal_fallback = .no_fallback };
+    const safety: FakeCompletion = .{ .finish_reason = .content_filter, .finish_reason_raw = "SAFETY" };
+    const wcall = [_]ToolCall{toolCall("call_w", "write_file", "{\"path\":\"a.txt\",\"content\":\"x\"}")};
+    const rcall = [_]ToolCall{toolCall("call_r", "read_file", "{\"path\":\"a\"}")};
+    const ref_tool: FakeCompletion = .{ .tool_calls = &wcall, .finish_reason = .content_filter, .finish_reason_raw = "refusal" };
+    const ok: FakeCompletion = .{ .content = "Done" };
+    const mkCap = struct {
+        fn f(m: []const u8, listed: bool, fast: bool) ModelCapabilityOverride {
+            var c = model_capabilities.resolveCapabilities(m, .{ .supports_fast_mode = fast });
+            c.catalog_listed = listed;
+            return .{ .model = m, .capabilities = c };
+        }
+    }.f;
+    const cases = [_]struct { model: []const u8 = o56, listed: bool = true, fast: bool = false, replies: []const FakeCompletion, want: []const []const u8, err: bool, q55: usize, notice: usize = 0 }{
+        .{ .replies = &.{ ref, ref, ok }, .want = &.{ o56, o56, o56 }, .err = false, .q55 = 0 },
+        .{ .fast = true, .replies = &.{ ref, ref, ref_tool, ok }, .want = &.{ o56, o56, o56, o55 }, .err = false, .q55 = 1, .notice = 1 },
+        .{ .replies = &.{ ref, ref, stop }, .want = &.{ o56, o56, o56 }, .err = true, .q55 = 0 },
+        .{ .replies = &.{stop}, .want = &.{o56}, .err = true, .q55 = 0 },
+        .{ .replies = &.{ nofb, nofb, nofb }, .want = &.{ o56, o56, o56 }, .err = true, .q55 = 0 },
+        .{ .listed = false, .replies = &.{ ref, ref, ref }, .want = &.{ o56, o56, o56 }, .err = true, .q55 = 1 },
+        .{ .replies = &.{ ref, ref, ref, ref }, .want = &.{ o56, o56, o56, o55 }, .err = true, .q55 = 1, .notice = 1 },
+        .{ .replies = &.{ safety, safety, safety, safety }, .want = &.{ o56, o56, o56, o56 }, .err = true, .q55 = 0 },
+        .{ .model = o55, .replies = &.{ ref, ref, ref, ref }, .want = &.{ o55, o55, o55, o55 }, .err = true, .q55 = 0 },
+        .{ .model = o55, .replies = &.{stop}, .want = &.{o55}, .err = true, .q55 = 0 },
+    };
+    for (cases) |c| {
+        const ov = [_]ModelCapabilityOverride{ mkCap(o56, true, true), mkCap(o55, c.listed, false) };
+        var gw = FakeGateway.init(alloc, c.replies);
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &ov;
+        var fx = PromptFixture{};
+        fx.settings.fast_mode = c.fast;
+        var job = fx.job();
+        job.model = @constCast(c.model);
+        const res = runFakePrompt(&gw, &hooks, fx.config(), job);
+        if (c.err) try std.testing.expectError(error.ModelError, res) else try res;
+        try expectRequestModels(&gw, c.want);
+        var q55: usize = 0;
+        for (hooks.capability_queries.items) |m| q55 += @intFromBool(std.mem.eql(u8, m, o55));
+        try std.testing.expect(q55 == c.q55 and hooks.executed_names.items.len == 0 and hooks.system_notices.items.len == c.notice);
+        if (c.notice == 1) try std.testing.expectEqualStrings(recovery.refusal_fallback_notice, hooks.system_notices.items[0]);
+        if (c.fast) {
+            try expectBodyContains(&gw, 0, "\"speed\":\"fast\"");
+            try expectBodyContains(&gw, 2, "\"speed\":\"fast\"");
+            try expectBodyNotContains(&gw, 3, "\"speed\":\"fast\"");
+        }
+    }
+    const base_ov = [_]ModelCapabilityOverride{ mkCap(o56, true, false), mkCap(o55, true, false) };
+    for ([_]enum { step2, pick, restore }{ .step2, .pick, .restore }) |mode| {
+        const replies: []const FakeCompletion = switch (mode) {
+            .step2 => &.{ ref, ref, ref, .{ .tool_calls = &rcall }, ref },
+            .pick => &.{ ref, ref, ref, ref, ref, ref, ref, ok },
+            .restore => &.{ref},
+        };
+        var gw = FakeGateway.init(alloc, replies);
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &base_ov;
+        var fx = PromptFixture{};
+        var cont: std.atomic.Value(bool) = .init(false);
+        var pick: std.atomic.Value(bool) = .init(false);
+        var cfg = fx.config();
+        var job = fx.job();
+        job.model = @constCast(o56);
+        if (mode == .pick) pickForSubagentWait(&hooks, &cfg, &cont, &pick, o56, null);
+        if (mode == .restore) {
+            var probe: recovery.State = .{};
+            job.resumed.request = .{ .record = recovery.step(&probe, .{ .start = .{} }, 1_000).save.? };
+            var cp = resumedCheckpoint(job, "", .none);
+            cp.authority.model = @constCast(o55);
+            job.resumed.checkpoint = cp;
+        }
+        const res = runFakePrompt(&gw, &hooks, cfg, job);
+        switch (mode) {
+            .step2 => {
+                try std.testing.expectError(error.ModelError, res);
+                try expectRequestModels(&gw, &.{ o56, o56, o56, o55, o55 });
+                try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+            },
+            .pick => {
+                try res;
+                try expectRequestModels(&gw, &.{ o56, o56, o56, o55, o56, o56, o56, o55 });
+            },
+            .restore => {
+                try std.testing.expectError(error.ModelError, res);
+                try expectRequestModels(&gw, &.{o55});
+                try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
+            },
+        }
+    }
+}
+
 test "a subagent's request fx could not send goes on at once on the model the person picked" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{

@@ -225,6 +225,7 @@ pub const FakeCompletion = struct {
     finish_reason: ?types.ProviderFinishReason = null,
     /// The provider's own stop reason, such as Gemini's MALFORMED_FUNCTION_CALL.
     finish_reason_raw: []const u8 = "",
+    refusal_fallback: types.RefusalFallback = .allow,
     omit_finish: bool = false,
     usage: types.Usage = .{},
     initial_input_tokens: ?u64 = null,
@@ -543,6 +544,7 @@ pub const FakeGateway = struct {
                 else
                     completion.finish_reason orelse if (completion.tool_calls.len > 0) .tool_calls else .stop,
                 .finish_reason_raw = types.ProviderFinishRaw.init(completion.finish_reason_raw),
+                .refusal_fallback = completion.refusal_fallback,
                 .usage = completion.usage,
                 .initial_input_tokens = completion.initial_input_tokens,
                 .generation_id = completion.generation_id,

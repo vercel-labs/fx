@@ -8535,7 +8535,11 @@ fn fuzzGatewayErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
         "data: {{\"type\":\"error\",\"error\":{{\"message\":{f}}}}}\n\n",
         "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"content-filter\"}},\"providerMetadata\":{{\"anthropic\":{{\"stopDetails\":{{\"explanation\":{f}}}}}}}}}\n\n",
     };
-    const wire = switch (smith.index(shapes.len)) {
+    const cats = [_][]const u8{ "\"cyber\"", "\"reasoning_extraction\"", "\"general_harms\"", "\"future_cat\"", "null", "42" };
+    const choice = smith.index(shapes.len + 1);
+    const wire = if (choice == shapes.len)
+        try arena.print("data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"content-filter\",\"raw\":\"refusal\"}},\"providerMetadata\":{{\"anthropic\":{{\"stopDetails\":{{\"category\":{s},\"explanation\":{f}}}}}}}}}\n\n", .{ cats[smith.index(cats.len)], std.json.fmt(text, .{}) })
+    else switch (choice) {
         inline 0...shapes.len - 1 => |shape| try arena.print(shapes[shape], .{std.json.fmt(text, .{})}),
         else => unreachable,
     };
@@ -8579,6 +8583,8 @@ test "a Gateway error event shows no piece of the held key, wherever the key fal
         fuzz_seed.encode(&.{ .{ .bytes = &@as([40]u8, @splat(0xc0)) }, .{ .int = 2 }, .{ .int = 40 }, .{ .int = 40 }, .{ .int = 1 }, .{ .int = 1 } }),
         // A refusal explanation quotes the key across the display limit.
         fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 4 }, .{ .int = 3 }, .{ .int = 7 } }),
+        // A categorized refusal explanation quotes the key across the display limit.
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 4 }, .{ .int = 4 }, .{ .int = 1 }, .{ .int = 7 } }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzGatewayErrorShowsNoKeyPiece, &seeds);
     try std.testing.fuzz({}, fuzzGatewayErrorShowsNoKeyPiece, .{
@@ -9245,23 +9251,37 @@ test "consumeSseStream lets a content filter or a classified code outrank a name
 }
 
 test "consumeSseStream keeps only a refused finish's optional human explanation" {
-    const cases = [_]struct { reason: []const u8, metadata: []const u8, previous: []const u8 = "", explanation: ?[]const u8 = null }{
-        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  Example declined.  \"}}}", .previous = "data: {\"type\":\"error\",\"error\":\"earlier error\"}\n\n", .explanation = "Example declined." },
+    const alloc = std.testing.allocator;
+    const prev_err = "data: {\"type\":\"error\",\"error\":\"earlier error\"}\n\n";
+    const cases = [_]struct { reason: []const u8, metadata: []const u8, previous: []const u8 = "", explanation: ?[]const u8 = null, detail: ?[]const u8 = null, fallback: types.RefusalFallback = .allow }{
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  Example declined.  \"}}}", .previous = prev_err, .explanation = "Example declined." },
         .{ .reason = "content-filter", .metadata = "{\"other\":{\"stopDetails\":{\"explanation\":\"not from Anthropic\"}}}" },
-        .{ .reason = "stop", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"not an error\"}}}" },
-        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  \"}}}" },
+        .{ .reason = "stop", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"general_harms\",\"explanation\":\"not an error\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  \"}}}", .previous = prev_err, .detail = "provider_error: earlier error" },
         .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":42}}}" },
         .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":null}}" },
         .{ .reason = "content-filter", .metadata = "[]" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"cyber\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"bio\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"frontier_llm\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"cryptanalysis\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":null}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\" REASONING_EXTRACTION \"}}}", .fallback = .stop },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"general_harms\"}}}", .fallback = .stop },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"future_cat\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"" ++ @as([65]u8, @splat('a')) ++ "\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":42}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"" ++ @as([65_537]u8, @splat('e')) ++ "\"}}}", .previous = prev_err, .detail = "provider_error: earlier error" },
     };
     for (cases) |case| {
-        const wire = try std.testing.allocator.print("{s}data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"{s}\"}},\"providerMetadata\":{s}}}\n\n", .{ case.previous, case.reason, case.metadata });
-        defer std.testing.allocator.free(wire);
+        const wire = try alloc.print("{s}data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"{s}\"}},\"providerMetadata\":{s}}}\n\n", .{ case.previous, case.reason, case.metadata });
+        defer alloc.free(wire);
         var completion = try testStreamOutcome(wire);
-        defer deinitGatewayCompletion(std.testing.allocator, &completion);
+        defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqualStrings(case.reason, completion.finish_reason.?.label());
         try std.testing.expectEqual(case.explanation != null, completion.has_refusal_explanation);
-        try std.testing.expectEqualStrings(case.explanation orelse "", completion.provider_failure_detail orelse "");
+        try std.testing.expectEqualStrings(case.explanation orelse case.detail orelse "", completion.provider_failure_detail orelse "");
+        try std.testing.expectEqual(case.fallback, completion.refusal_fallback);
         try std.testing.expect(completion.content == null);
     }
 }

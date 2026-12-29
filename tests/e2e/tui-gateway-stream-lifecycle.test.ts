@@ -5843,6 +5843,53 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session!.waitForComposer(TIMEOUT);
   }, TIMEOUT);
 
+  test.skipIf(!tmuxAvailable()).each([true, false] as const)(
+    "Opus 5.6 refusal fallback shows a column-0 notice and keeps the waiting line above the input box (succeeds=%s)",
+    async (succeeds) => {
+      const o56 = "anthropic/claude-opus-5.6";
+      const o55 = "anthropic/claude-opus-5.5";
+      const notice = "! Opus 5.6 refused this. fx uses Opus 5.5 for this turn.";
+      const expl = "Fallback model also declined this request.";
+      const ref = (explanation?: string) => () => fakeGatewaySse([{
+        type: "finish",
+        finishReason: { unified: "content-filter", raw: "refusal" },
+        providerMetadata: { anthropic: { stopDetails: { type: "refusal", category: "cyber", ...(explanation ? { explanation } : {}) } } },
+      }]);
+      const { queuedGateway, tracePath } = await launchRouteRecoveryTui(
+        "fx-tui-opus-refusal-",
+        [ref(), ref(), ref(), ...(succeeds ? [fakeGatewayFinalText("TUI_55_OK"), fakeGatewayFinalText("TUI_56_NEXT")] : [ref(expl)])],
+        { model: o56, models: [o56, o55].map((id) => ({ id, type: "language", tags: ["tool-use"] })), width: 100, height: 24, traceScopes: "agent,recovery,gateway,stream" },
+      );
+      await session!.sendText("Trigger Opus refusal.");
+      if (succeeds) {
+        await session!.waitForReplyAndTurnEnd("TUI_55_OK", TIMEOUT);
+        await session!.sendText("Second turn.");
+        await session!.waitForReplyAndTurnEnd("TUI_56_NEXT", TIMEOUT);
+        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o56, o55, o56]);
+        const scroll = await session!.captureFullScrollback();
+        expect(scroll.split("\n").filter((l) => l.trimEnd() === notice)).toHaveLength(1);
+      } else {
+        await session!.waitForPane((p) => p.includes("rephrase") && p.includes(expl) && p.includes(notice), TIMEOUT);
+        const lines = (await session!.capturePane()).split("\n").map((l) => l.trimEnd());
+        expect(lines.filter((l) => l === notice)).toHaveLength(1);
+        const noticeIdx = lines.indexOf(notice);
+        const waitIdx = lines.findIndex((l) => l.includes("rephrase"));
+        const borderIdx = lines.findIndex((l, i) => i > waitIdx && (isComposerLine(l) || /^[╭┌─┃]/.test(l)));
+        expect(noticeIdx).toBeGreaterThanOrEqual(0);
+        expect(noticeIdx).toBeLessThan(waitIdx);
+        expect(waitIdx).toBeLessThan(borderIdx);
+        expect(lines.slice(waitIdx + 1, borderIdx).every((l) => l.trim() === "")).toBe(true);
+        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o56, o55]);
+        await session!.sendKeys("Escape");
+        await session!.waitForComposer(TIMEOUT);
+      }
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace.split("event=refusal_fallback ").length - 1).toBe(1);
+      expect(trace.split("event=content_filter_resend ").length - 1).toBe(2);
+    },
+    TIMEOUT * 2,
+  );
+
   test(
     "a provider's refusal ends the turn on its whole message and a working link, naming the model",
     async () => {
