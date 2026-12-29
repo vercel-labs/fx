@@ -17826,6 +17826,7 @@ fn processQueuedPromptLoop(
                 }
                 break :send;
             }
+            prepared_request_body = null;
             if (comptime !build_options.libfx) {
                 if (provider_events.saved_running_search) step_saved_running_search = true;
             }
@@ -17849,32 +17850,6 @@ fn processQueuedPromptLoop(
                 if (completion.token_pass_used_up) reply_notices.token_pass_used_up = true;
                 agent.observeUsage(completion.usage);
                 recordReply(deps, &job, &completion.receipt());
-                const warming_body = if (comptime cache_warming_built) blk: {
-                    const moved = owned_request_body;
-                    owned_request_body = null;
-                    break :blk moved;
-                } else {};
-                prepared_request_body = null;
-                armCacheWarming(deps, .{
-                    .candidate = .{
-                        .gateway_with_direct_credential = job.provider == .gateway and
-                            job.credential_source != .host_managed and active_api_key.len > 0,
-                        .model = gateway_model,
-                        .prompt_caching = request_data.provider_options.prompt_caching,
-                        .reasoning = request_data.provider_options.reasoning != null,
-                        .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
-                    },
-                    .provider = deps.agent_stream_provider,
-                    .body = warming_body,
-                    .session_id = lifecycle.scope.session_id,
-                    .agent_trace = lifecycle.agentTrace(),
-                    .trace_chat = config.trace_chat,
-                    .api_key = active_api_key,
-                    .credential_source = job.credential_source,
-                    .account_id = job.account_id,
-                    .gateway_team = job.gateway_team,
-                    .started_ms = request_started_ms,
-                });
                 // The completion buffer is step-scoped, so no cross-step
                 // dedupe: each completion reports its serving provider once.
                 // The push_event callback takes ownership of the payload on
@@ -18036,6 +18011,14 @@ fn processQueuedPromptLoop(
                 types.classifyProviderCompletion(response_completion)
             else
                 types.ProviderCompletionDisposition.completed;
+            const can_accept = streamSucceeded(stream_result) and
+                (settled_disposition == .completed or settled_disposition == .length_limited);
+            if (comptime cache_warming_built) {
+                if (!can_accept) if (owned_request_body) |*owned| {
+                    owned.deinit();
+                    owned_request_body = null;
+                };
+            }
             if (streamSucceeded(stream_result) and
                 (settled_disposition == .interrupted or
                     settled_disposition == .provider_failure))
@@ -18909,10 +18892,33 @@ fn processQueuedPromptLoop(
 
             // Only a complete response finishes the request; the terminal
             // outcomes after the loop keep fx's handling.
-            if (streamSucceeded(stream_result) and
-                (settled_disposition == .completed or settled_disposition == .length_limited))
-            {
+            if (can_accept) {
                 try request_recovery.succeeded();
+                const warming_body = if (comptime cache_warming_built) blk: {
+                    const moved = owned_request_body;
+                    owned_request_body = null;
+                    break :blk moved;
+                } else {};
+                armCacheWarming(deps, .{
+                    .candidate = .{
+                        .gateway_with_direct_credential = job.provider == .gateway and
+                            job.credential_source != .host_managed and active_api_key.len > 0,
+                        .model = gateway_model,
+                        .prompt_caching = request_data.provider_options.prompt_caching,
+                        .reasoning = request_data.provider_options.reasoning != null,
+                        .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
+                    },
+                    .provider = deps.agent_stream_provider,
+                    .body = warming_body,
+                    .session_id = lifecycle.scope.session_id,
+                    .agent_trace = lifecycle.agentTrace(),
+                    .trace_chat = config.trace_chat,
+                    .api_key = active_api_key,
+                    .credential_source = job.credential_source,
+                    .account_id = job.account_id,
+                    .gateway_team = job.gateway_team,
+                    .started_ms = request_started_ms,
+                });
                 if (request_recovery.hasAutoRetried()) finalization.noteRecoveredFromRetry();
             }
             if (streamSucceeded(stream_result)) {

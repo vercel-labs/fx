@@ -348,12 +348,12 @@ pub const Warmer = struct {
         if (self.state.armed) {
             std.debug.assert(drop_a == null);
             drop_a = self.replaceArmed(snapshot);
+            debug_trace.logf("cache_warming", "event=armed model={s} generation={d} body_bytes={d} started_ms={d} age_ms={d}", .{
+                input.model, self.state.generation, body_bytes, input.started_ms, now_ms - input.started_ms,
+            });
         } else {
             drop_b = snapshot;
         }
-        debug_trace.logf("cache_warming", "event=armed model={s} generation={d} body_bytes={d} started_ms={d} age_ms={d}", .{
-            input.model, self.state.generation, body_bytes, input.started_ms, now_ms - input.started_ms,
-        });
         if (self.task == null and self.state.armed) {
             self.task = std.Io.concurrent(io, taskMain, .{self}) catch |err| spawn: {
                 debug_trace.logf("cache_warming", "event=task_unavailable err={t}", .{err});
@@ -759,7 +759,16 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
     defer result.deinit(alloc);
     return switch (result) {
         .failed => |failure| .{ .outcome = .failed, .err = @tagName(failure.kind), .unauthorized = failure.kind == .unauthorized },
-        .completed => |completed| .{ .outcome = outcomeOf(completed.completion.usage), .usage = completed.completion.usage },
+        .completed => |completed| switch (types.classifyProviderCompletion(completed.completion)) {
+            .completed, .length_limited => .{ .outcome = outcomeOf(completed.completion.usage), .usage = completed.completion.usage },
+            .invalid_completion => .{ .outcome = .failed, .usage = completed.completion.usage, .err = "invalid_completion" },
+            .provider_failure, .interrupted => .{
+                .outcome = .failed,
+                .usage = completed.completion.usage,
+                .err = if (completed.completion.finish_reason) |r| r.label() else "interrupted",
+            },
+            .step_limited, .kept_failure => unreachable,
+        },
     };
 }
 
