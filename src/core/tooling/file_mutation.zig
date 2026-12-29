@@ -45,10 +45,7 @@ const ParentCleanupResidueReason = enum {
 };
 
 const CreatedParentResidue = struct {
-    component_index: usize,
     path_end: usize,
-    permission_target_index: usize,
-    observed_identity: ?file_mutation_contract.FileIdentity,
     reason: ParentCleanupResidueReason,
 };
 
@@ -129,7 +126,7 @@ pub const CommittedFileHandoff = struct {
     }
 };
 
-pub const ApplyResult = union(enum) {
+const ApplyResult = union(enum) {
     rejected: ApplyRejection,
     committed: CommittedFileHandoff,
 };
@@ -234,6 +231,8 @@ fn prepareInternal(
     verify_target_resolution: bool,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) FileMutationPrepareError!file_mutation_contract.PrepareResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     if (policyIdentityBindingMismatch(policy_targets)) {
         return .{ .semantic_failure = identity_changed_message };
     }
@@ -342,7 +341,6 @@ const ApplyTestControls = struct {
 const CreatedParentRecord = struct {
     component_index: usize,
     path_end: usize,
-    permission_target_index: usize,
     identity: file_mutation_contract.FileIdentity,
 };
 
@@ -435,6 +433,8 @@ pub fn verifyFreshness(
     call: types.ToolCall,
     authorization: file_mutation_contract.FileExecutionAuthorization,
 ) ?ApplyRejection {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const prepared = authorization.prepared orelse {
         return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
     };
@@ -494,6 +494,8 @@ fn applyWithTestControls(
     cancel_flag: *std.atomic.Value(bool),
     test_controls: ApplyTestControls,
 ) FileMutationApplyError!ApplyResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const prepared = authorization.prepared orelse {
         return rejectedWithoutResidue(.binding_mismatch);
     };
@@ -949,7 +951,7 @@ fn realizeTraversal(
                 current.close(zio);
                 current = next;
             },
-            .create => |create| {
+            .create => {
                 current.createDir(zio, component, .default_dir) catch |err| {
                     current.close(zio);
                     return if (pathStateChanged(err) or err == error.PathAlreadyExists)
@@ -976,7 +978,6 @@ fn realizeTraversal(
                 resources.created[resources.created_count] = .{
                     .component_index = entry.component_index,
                     .path_end = entry.path_end,
-                    .permission_target_index = create.permission_target_index,
                     .identity = actual_identity,
                 };
                 resources.created_count += 1;
@@ -1239,15 +1240,15 @@ fn cleanupCreatedParent(
         zio,
         policy.anchorPath(),
         .{ .follow_symlinks = false },
-    ) catch return createdParentResidue(created, null, .identity_changed);
+    ) catch return createdParentResidue(created, .identity_changed);
 
     const anchor_identity = pathing.directoryIdentity(current) catch {
         current.close(zio);
-        return createdParentResidue(created, null, .identity_changed);
+        return createdParentResidue(created, .identity_changed);
     };
     if (!identityEql(anchor_identity, policy.anchor.identity)) {
         current.close(zio);
-        return createdParentResidue(created, null, .identity_changed);
+        return createdParentResidue(created, .identity_changed);
     }
 
     for (policy.traversal_directories[0..created.component_index], 0..) |entry, index| {
@@ -1260,17 +1261,17 @@ fn cleanupCreatedParent(
             .{ .follow_symlinks = false },
         ) catch {
             current.close(zio);
-            return createdParentResidue(created, null, .identity_changed);
+            return createdParentResidue(created, .identity_changed);
         };
         const actual_identity = pathing.directoryIdentity(next) catch {
             next.close(zio);
             current.close(zio);
-            return createdParentResidue(created, null, .identity_changed);
+            return createdParentResidue(created, .identity_changed);
         };
         if (!identityEql(actual_identity, realized[index])) {
             next.close(zio);
             current.close(zio);
-            return createdParentResidue(created, null, .identity_changed);
+            return createdParentResidue(created, .identity_changed);
         }
         current.close(zio);
         current = next;
@@ -1286,20 +1287,19 @@ fn cleanupCreatedParent(
         .{ .follow_symlinks = false },
     ) catch |err| switch (err) {
         error.FileNotFound => return null,
-        else => return createdParentResidue(created, null, .identity_changed),
+        else => return createdParentResidue(created, .identity_changed),
     };
     const observed = pathing.directoryIdentity(child) catch {
         child.close(zio);
-        return createdParentResidue(created, null, .identity_changed);
+        return createdParentResidue(created, .identity_changed);
     };
     child.close(zio);
     if (!identityEql(observed, created.identity)) {
-        return createdParentResidue(created, observed, .identity_changed);
+        return createdParentResidue(created, .identity_changed);
     }
 
     current.deleteDir(zio, component) catch |err| return createdParentResidue(
         created,
-        observed,
         if (err == error.DirNotEmpty) .not_empty else .remove_failed,
     );
     return null;
@@ -1307,14 +1307,10 @@ fn cleanupCreatedParent(
 
 fn createdParentResidue(
     created: CreatedParentRecord,
-    observed_identity: ?file_mutation_contract.FileIdentity,
     reason: ParentCleanupResidueReason,
 ) CreatedParentResidue {
     return .{
-        .component_index = created.component_index,
         .path_end = created.path_end,
-        .permission_target_index = created.permission_target_index,
-        .observed_identity = observed_identity,
         .reason = reason,
     };
 }
@@ -2585,8 +2581,6 @@ test "prepare derives a missing write without creating the target" {
 }
 
 test "prepare shows the canonical external target when a symlink redirects outside the workspace" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -3485,8 +3479,6 @@ test "prepare rejects call target and authority identity mismatches" {
 }
 
 test "prepare rejects an intermediate-directory retarget" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(std.testing.io, "approved", .default_dir);
@@ -4612,8 +4604,8 @@ test "apply rejects replacement of transaction-created parent directories" {
 
         try std.testing.expectEqual(@as(usize, 2), rejected.created_parent_residue.len);
         try std.testing.expect(
-            rejected.created_parent_residue[0].component_index >
-                rejected.created_parent_residue[1].component_index,
+            rejected.created_parent_residue[0].path_end >
+                rejected.created_parent_residue[1].path_end,
         );
         try std.testing.expectError(
             error.FileNotFound,
@@ -4708,23 +4700,20 @@ test "apply returns deepest-first bounded residue when created parents are not e
     );
     try std.testing.expectEqual(@as(usize, 2), rejected.created_parent_residue.len);
     try std.testing.expect(
-        rejected.created_parent_residue[0].component_index >
-            rejected.created_parent_residue[1].component_index,
+        rejected.created_parent_residue[0].path_end >
+            rejected.created_parent_residue[1].path_end,
     );
     for (rejected.created_parent_residue) |residue| {
         try std.testing.expectEqual(
             ParentCleanupResidueReason.not_empty,
             residue.reason,
         );
-        try std.testing.expect(residue.observed_identity != null);
     }
     const blocker = try readTestFile(call_alloc, &tmp, "one/two/blocker");
     try std.testing.expectEqualStrings("", blocker);
 }
 
 test "apply preserves the existing destination mode" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try createFile(&tmp, "mode.txt", "old");
@@ -5114,4 +5103,27 @@ test "edit_range prepare and apply guard unique text, preserve separators, delet
         defer alloc.free(disk);
         try std.testing.expectEqualStrings("head\nconcurrent_change", disk);
     }
+}
+fn prepareUnreadableWrite(alloc: Allocator, tmp: *std.testing.TmpDir) !void {
+    try createFile(tmp, "cloud.txt", "old\n");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: types.ToolCall = .{ .id = "unreadable", .name = "write_file", .arguments_json = try writeArgumentsJson(arena, "cloud.txt", "new\n") };
+    const policy = try evaluatePolicy(arena, try workspaceRoot(arena, tmp.*), call);
+    const input = try decodeTestMutationInput(arena, call);
+    io_mod.stat_check_for_test = &@import("../shared/dataless_policy_probe.zig").failCloudStat;
+    defer io_mod.stat_check_for_test = null;
+    if (prepare(arena, call, input, policy, .plain)) |result| switch (result) {
+        .prepared => return error.TestUnexpectedResult,
+        .semantic_failure => {},
+    } else |_| {}
+}
+test "a write never replaces a target whose preimage could not be read" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try prepareUnreadableWrite(std.testing.allocator, &tmp);
+    const old = try readTestFile(std.testing.allocator, &tmp, "cloud.txt");
+    defer std.testing.allocator.free(old);
+    try std.testing.expectEqualStrings("old\n", old);
 }

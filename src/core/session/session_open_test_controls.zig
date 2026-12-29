@@ -17,6 +17,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const hold_marker = @import("../shared/hold_marker.zig");
+const test_markers = @import("../shared/test_markers.zig");
 
 const max_hold_ms = 60_000;
 
@@ -52,14 +53,9 @@ fn hold(
     // controls then fails on the missing marker.
     hold_marker.write(marker, marker_text) catch return;
     const deadline = io_mod.milliTimestamp() + max_hold_ms;
-    while (!pathExists(release) and !pathExists(own_release) and
+    while (!test_markers.pathExists(release) and !test_markers.pathExists(own_release) and
         !(if (cancel) |flag| flag.load(.acquire) else false) and io_mod.milliTimestamp() < deadline)
     {
         io_mod.sleep(std.time.ns_per_ms);
     }
-}
-
-fn pathExists(path: []const u8) bool {
-    std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
-    return true;
 }

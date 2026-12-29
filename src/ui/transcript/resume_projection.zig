@@ -383,12 +383,6 @@ pub const ResumeProjection = struct {
         return self.finalizeForPresentation(false);
     }
 
-    /// A live projection may end at a valid command-output prefix. Keep that
-    /// block open so later output and its terminal event can continue it.
-    pub fn finalizeLivePresentation(self: *ResumeProjection) !void {
-        return self.finalizeForPresentation(true);
-    }
-
     fn finalizeForPresentation(
         self: *ResumeProjection,
         allow_open_command_block: bool,
@@ -456,11 +450,6 @@ pub const ResumeProjection = struct {
 
         target.discardFullTranscriptForScreenChange();
         transcript_store.swapNotebookLists(target, &self.runtime);
-        std.mem.swap(
-            @TypeOf(target.notebook.folded_command_blocks),
-            &target.notebook.folded_command_blocks,
-            &self.runtime.notebook.folded_command_blocks,
-        );
         std.mem.swap(@TypeOf(target.notebook.transcript), &target.notebook.transcript, &self.runtime.notebook.transcript);
         target.notebook.next_entry_id = self.runtime.notebook.next_entry_id;
         target.notebook.last_rendered_cols = self.runtime.notebook.last_rendered_cols;
@@ -494,35 +483,6 @@ pub const ResumeProjection = struct {
         self.consumed = true;
         return self.runtime;
     }
-
-    /// Transfers a finalized detached projection into a standalone transcript
-    /// runtime. The caller owns the returned runtime and must deinitialize it
-    /// with the same allocator.
-    pub fn intoRuntime(self: *ResumeProjection) TranscriptRuntime {
-        std.debug.assert(self.finalized);
-        std.debug.assert(!self.consumed);
-        const installed = self.publication_source.?;
-        self.publication_source = null;
-        self.runtime.reconcileDetachedInstallSource(installed.bytes);
-        self.runtime.markTranscriptDirty();
-        self.runtime.adoptInstalledFlowSource(self.alloc, installed);
-
-        self.consumed = true;
-        return self.runtime;
-    }
-
-    /// Transfers the full-diff sidecars that belong to the detached
-    /// presentation. The caller owns the returned entries and must deinitialize
-    /// each entry and the list with `std.heap.c_allocator`.
-    pub fn takePendingDiffs(
-        self: *ResumeProjection,
-    ) std.ArrayList(diff.DiffEntry) {
-        std.debug.assert(self.finalized);
-        std.debug.assert(!self.consumed);
-        const pending = self.pending_diffs;
-        self.pending_diffs = .empty;
-        return pending;
-    }
 };
 
 test "resume projection finalizes the complete flow and keeps every entry" {
@@ -534,8 +494,6 @@ test "resume projection finalizes the complete flow and keeps every entry" {
         .content_bottom = 36,
         .divider_top_row = 37,
         .input_row = 38,
-        .divider_bottom_row = 39,
-        .hint_row = 40,
     };
     defer source.deinit(alloc);
 
@@ -568,8 +526,6 @@ test "resume projection hands Ctrl+O an older cycle whole, without a screen sour
         .content_bottom = 36,
         .divider_top_row = 37,
         .input_row = 38,
-        .divider_bottom_row = 39,
-        .hint_row = 40,
     };
     defer source.deinit(alloc);
 
@@ -599,11 +555,9 @@ test "empty resume projection keeps layout without source conversation" {
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     };
     defer source.deinit(alloc);
-    _ = try source.appendRawTranscriptEntry(alloc, "main-only marker\n");
+    _ = try source.appendRawTranscriptEntryClassified(alloc, "main-only marker\n", .unknown_raw);
 
     var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
     defer projection.deinit();
@@ -627,8 +581,6 @@ test "resume projection installs the source its entries prepare, and owes every 
         .content_bottom = 36,
         .divider_top_row = 37,
         .input_row = 38,
-        .divider_bottom_row = 39,
-        .hint_row = 40,
     };
     defer source.deinit(alloc);
 
@@ -655,34 +607,6 @@ test "resume projection installs the source its entries prepare, and owes every 
     var prepared = try target.prepareTranscriptSource(alloc, null);
     defer prepared.deinit(alloc);
     try std.testing.expectEqualStrings(installed.bytes, prepared.bytes);
-}
-
-test "resume projection transfers a complete standalone runtime" {
-    const alloc = std.testing.allocator;
-    var source: TranscriptRuntime = .{};
-    source.layout = .{
-        .rows = 24,
-        .cols = 72,
-        .content_bottom = 20,
-        .divider_top_row = 21,
-        .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
-    };
-    defer source.deinit(alloc);
-
-    var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
-    defer projection.deinit();
-    try projection.appendAssistantText("standalone child\n");
-    try projection.finalize();
-
-    var runtime = projection.intoRuntime();
-    defer runtime.deinit(alloc);
-    try std.testing.expectEqual(source.layout.cols, runtime.layout.cols);
-    try std.testing.expect(runtime.flow_unwritten);
-    var installed = try runtime.cachedTranscriptSource(alloc);
-    defer installed.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, installed.bytes, "standalone child") != null);
 }
 
 test "resume projection transfers standalone full diff sidecars" {
@@ -719,19 +643,16 @@ test "resume projection transfers standalone full diff sidecars" {
     owns_payload = false;
     try projection.finalize();
 
-    var pending = projection.takePendingDiffs();
-    defer {
-        for (pending.items) |*entry| entry.deinit(c_alloc);
-        pending.deinit(c_alloc);
-    }
-    var runtime = projection.intoRuntime();
+    var runtime: TranscriptRuntime = .{};
+    runtime.layout = source.layout;
     defer runtime.deinit(alloc);
+    projection.install(&runtime);
 
-    try std.testing.expectEqual(@as(usize, 1), pending.items.len);
-    try std.testing.expectEqual(@as(u32, 7), pending.items[0].id);
+    try std.testing.expectEqual(@as(usize, 1), projection.pending_diffs.items.len);
+    try std.testing.expectEqual(@as(u32, 7), projection.pending_diffs.items[0].id);
     try std.testing.expectEqualStrings(
         "complete diff\n",
-        pending.items[0].full.?.content,
+        projection.pending_diffs.items[0].full.?.content,
     );
     // Compact view hides standalone diff blocks (UI-4.5), while the notebook retains the marker for Ctrl+O.
     var installed = try runtime.cachedTranscriptSource(alloc);
@@ -824,61 +745,6 @@ test "resume projection stores the turn recap on the turn summary entry" {
     try std.testing.expect(std.mem.find(u8, prepared.bytes, "Explored 1 file") != null);
 }
 
-test "live resume projection preserves an incomplete command block" {
-    const alloc = std.testing.allocator;
-    var source: TranscriptRuntime = .{};
-    source.layout.cols = 80;
-    defer source.deinit(alloc);
-
-    const lifecycle_id = types.ToolLifecycleId{
-        .turn_id = 7,
-        .call_id = "streaming-command",
-    };
-    var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
-    defer projection.deinit();
-    try projection.appendCommandOutput(
-        lifecycle_id,
-        .stdout,
-        "partial output\n",
-    );
-    try projection.finalizeLivePresentation();
-    try std.testing.expect(
-        projection.runtime.notebook.command_output_display.open_command_block != null,
-    );
-    try std.testing.expect(
-        std.mem.find(u8, projection.publication_source.?.bytes, "partial output") == null,
-    );
-    try std.testing.expectEqualStrings(
-        "partial output",
-        projection.runtime.notebook.command_output_blocks.items[0].lines.items[0].text,
-    );
-
-    var runtime = projection.intoRuntime();
-    defer runtime.deinit(alloc);
-    var metrics: types.Metrics = .{};
-    _ = try command_output_runtime.writeCommandOutputChunkDetached(
-        &runtime,
-        alloc,
-        &metrics,
-        runtime.retainedTranscriptStyles(),
-        lifecycle_id,
-        .stdout,
-        "completed output\n",
-        true,
-        43,
-    );
-    try command_output_runtime.flushCommandOutputSummaryDetached(
-        &runtime,
-        alloc,
-        runtime.retainedTranscriptStyles(),
-        lifecycle_id,
-        44,
-    );
-    try std.testing.expect(
-        runtime.notebook.command_output_display.open_command_block == null,
-    );
-}
-
 fn checkResumeProjectionAllocationFailures(alloc: Allocator) !void {
     var source: TranscriptRuntime = .{};
     source.layout = .{
@@ -887,8 +753,6 @@ fn checkResumeProjectionAllocationFailures(alloc: Allocator) !void {
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     };
     defer source.deinit(std.testing.allocator);
 
@@ -912,29 +776,6 @@ test "resume projection releases every failed detached build" {
     );
 }
 
-fn checkLiveResumeProjectionAllocationFailures(alloc: Allocator) !void {
-    var source: TranscriptRuntime = .{};
-    source.layout.cols = 80;
-    defer source.deinit(std.testing.allocator);
-
-    var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
-    defer projection.deinit();
-    try projection.appendCommandOutput(
-        .{ .turn_id = 9, .call_id = "allocation-command" },
-        .stdout,
-        "partial output\n",
-    );
-    try projection.finalizeLivePresentation();
-}
-
-test "live resume projection releases every failed detached build" {
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        checkLiveResumeProjectionAllocationFailures,
-        .{},
-    );
-}
-
 test "a resumed reply's text that fails an allocation leaves the reply and the dirty floor as they were" {
     // The projection notes the reply as changed only after the append that
     // can fail.
@@ -954,7 +795,7 @@ test "a resumed reply's text that fails an allocation leaves the reply and the d
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, projection.appendAssistantText(" two"));
     try std.testing.expectEqualStrings("one", segments.text.items);
-    try std.testing.expectEqual(derived.clean, projection.runtime.notebook.derived.floor());
+    try std.testing.expectEqual(derived.clean, projection.runtime.notebook.derived.floors.lowest());
 }
 
 fn checkRawResumeProjectionAllocationFailures(alloc: Allocator) !void {

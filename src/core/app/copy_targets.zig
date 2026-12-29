@@ -1010,8 +1010,8 @@ test "pipe candidates match renderer completion" {
         defer output.deinit(std.testing.allocator);
         var capture: Capture = .{};
         const completion: presentation.TableCompletion = .{ .ctx = &capture, .deliver = Capture.deliver };
-        try processor.pushWithTableCompletion(std.testing.allocator, reply, &output, &completion);
-        try processor.flushWithTableCompletion(std.testing.allocator, &output, &completion);
+        try processor.pushWithCompletions(std.testing.allocator, reply, &output, .{ .table = &completion });
+        try processor.flushWithCompletions(std.testing.allocator, &output, .{ .table = &completion });
         const targets = try collect(std.testing.allocator, &.{reply});
         defer free(std.testing.allocator, targets);
         var found: usize = 0;

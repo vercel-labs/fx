@@ -54,7 +54,7 @@ pub const StateDecision = enum {
     unresolved,
 };
 
-pub const Rule = struct {
+const Rule = struct {
     id: RuleId,
     key: RuleKey,
     display_identity: []u8,
@@ -358,7 +358,7 @@ pub const OwnedConfirmedRuleEvent = struct {
     }
 };
 
-pub const ApplyResult = union(enum) {
+const ApplyResult = union(enum) {
     applied: State,
     stale,
     full,
@@ -373,13 +373,6 @@ pub const ApplyResult = union(enum) {
             else => null,
         };
     }
-};
-
-pub const ApplyStatus = enum {
-    applied,
-    stale,
-    full,
-    invalid,
 };
 
 pub fn apply(

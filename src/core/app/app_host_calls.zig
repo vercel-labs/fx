@@ -112,7 +112,7 @@ test "an open call keeps its own copy of the URL and says whether the browser op
         try state.feedback_open.begin(testing.allocator, try OpenUrl.init(opener.opener(), &url));
         // The call reads its copy, not the caller's buffer.
         @memset(&url, 'x');
-        while (state.feedback_open.poll() == null) std.atomic.spinLoopHint();
+        while (!state.feedback_open.task.?.done.load(.acquire)) std.atomic.spinLoopHint();
         try testing.expect(state.running());
         var taken = state.feedback_open.take().?;
         defer taken.deinit();

@@ -141,10 +141,6 @@ pub const Number = struct {
         } else magnitude;
     }
 
-    pub fn eql(left: Number, right: Number) bool {
-        return order(left, right) == .eq;
-    }
-
     pub fn toNonNegativeUsize(self: Number) ?usize {
         if (self.negative or !self.isInteger()) return null;
         var result: usize = 0;
@@ -264,7 +260,7 @@ fn expectEquivalent(left: []const u8, right: []const u8) !void {
     defer left_number.deinit(std.testing.allocator);
     var right_number = try Number.parse(std.testing.allocator, right, .{});
     defer right_number.deinit(std.testing.allocator);
-    try std.testing.expect(left_number.eql(right_number));
+    try std.testing.expectEqual(std.math.Order.eq, left_number.order(right_number));
 }
 
 test "exact JSON numbers normalize signed zero exponents and high precision" {

@@ -48,7 +48,6 @@ else
 const types = @import("../shared/types.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
-const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const current_branch = @import("../workspace/current_branch.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
@@ -75,7 +74,7 @@ const SessionPermissionStateProvider = struct {
         alloc: Allocator,
     ) anyerror!session_permission_state.State,
 
-    pub fn snapshot(
+    fn snapshot(
         self: SessionPermissionStateProvider,
         alloc: Allocator,
     ) !session_permission_state.State {
@@ -129,7 +128,6 @@ pub const Input = struct {
     permission_prompter: ?permission_prompter.Prompter = null,
     advertised_dynamic_tool_names: []const []const u8,
     mcp_runtime: tool_mcp_runtime.RuntimeCapabilities,
-    context_limits: context_limits.Values = .{},
     auto_classifier: permission_auto_classifier.Classifier = .disabled(),
     terminal_review_context: ?terminal_managed_observer.Context = null,
     /// Where a review reads a question's stored answers by handle. Null when
@@ -596,13 +594,21 @@ fn decodeFileMutationInput(
 
 /// The reason a file tool gives when its target cannot be admitted. The trust file has its own reason, which
 /// names the one command that changes it.
-fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
-    return switch (failure) {
-        .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
-        .control_dir => try alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
-        .control_dir_unchecked => try alloc.dupe(u8, "fx cannot check where the control dir is, so no file tool writes until it can; make the folders on its path readable again"),
-        else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
-    };
+fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure, path: []const u8) ![]const u8 {
+    switch (failure) {
+        .hooks_trust_file => return alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
+        .control_dir => return alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
+        .control_dir_unchecked => return alloc.dupe(u8, "fx cannot check where the control dir is, so no file tool writes until it can; make the folders on its path readable again"),
+        else => {
+            const reason = "file mutation target resolution failed";
+            if (builtin.target.os.tag != .macos or failure != .filesystem_unavailable) {
+                return fmt_rt.allocPrint(alloc, "{s}: {s}", .{ reason, @tagName(failure) });
+            }
+            const shown_path = try model_context_encoding.scalarAlloc(alloc, path);
+            defer alloc.free(shown_path);
+            return fmt_rt.allocPrint(alloc, "{s}: {s}. \"{s}\"{s}", .{ reason, @tagName(failure), shown_path, cloud_storage_hint });
+        },
+    }
 }
 
 pub fn prepareFileMutationCall(
@@ -641,7 +647,7 @@ pub fn prepareFileMutationCallForExecution(
         request.workspace_root,
         input,
     )) {
-        .target_resolution_failure => |failure| return .{ .target_resolution_failure = try targetFailureText(alloc, failure) },
+        .target_resolution_failure => |failure| return .{ .target_resolution_failure = try targetFailureText(alloc, failure, input.path()) },
         .prepared => |value| value,
     };
     errdefer targets.deinit(alloc);
@@ -738,7 +744,7 @@ fn preflightPreparedFileMutation(
         );
     var policy_targets = switch (policy_result) {
         .target_resolution_failure => |failure| {
-            return .{ .tool_failure = try targetFailureText(arena, failure) };
+            return .{ .tool_failure = try targetFailureText(arena, failure, input.path()) };
         },
         .policy_denied => return .policy_denied,
         .evaluated => |evaluated| evaluated,
@@ -1369,7 +1375,7 @@ fn directGitPushBranch(
         // A word that starts with an unquoted `#` starts a comment, so the
         // words after it are not the branch that git pushes.
         if (token.raw.len > 0 and token.raw[0] == '#') return null;
-        if (!token.quoted and (command_lex.redirection_kind(token.value) != null or
+        if (!token.quoted and (command_lex.redirection_kind(token.value) or
             command_lex.isListOperator(token.value))) return null;
     }
     const branch = argv.tokens[argv.tokens.len - 1];
@@ -2410,7 +2416,7 @@ fn requestPermissionOutcomeWithName(
     );
 }
 
-const instruction_read_call_id = "fx-instruction-read";
+const instruction_read_call_id = permissions.instruction_read_call_id;
 
 /// Whether the permission policy allows a `read_file` of `path` with no
 /// prompt, no review, and no hook: fx reads an `AGENTS.md` outside the
@@ -2555,7 +2561,6 @@ pub fn monitorStartReadmissionOutcome(
         .permission_prompter = null,
         .advertised_dynamic_tool_names = &.{},
         .mcp_runtime = .{},
-        .context_limits = .{},
         .auto_classifier = .disabled(),
         .terminal_review_context = null,
         .review_result_store = null,
@@ -4395,7 +4400,6 @@ pub fn placeErrorText(
             "{s}{f}{s}",
             .{ refusal_prefix, model_context_encoding.scalar(sandbox.message()), invalid_config_suffix },
         ),
-        error.SandboxLoginMissing => return .{ .model = try arena.dupe(u8, sandbox_policy.login_missing_text) },
         error.SandboxRunnerNotPrepared => return .{ .model = try arena.dupe(u8, runner_not_prepared_text) },
         error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, remote_unavailable) },
         error.SandboxWorkspaceUnresolved => return try model_context_encoding.formatModelAndDisplay(
@@ -4931,34 +4935,6 @@ fn mcpSavedDecision(arena: Allocator, call: ToolCall, state: session_permission_
     return if (asked) .ask else .unresolved;
 }
 
-fn commandPermissionIdentityForContext(
-    arena: Allocator,
-    command: command_admission.CommandContext,
-) ![]const u8 {
-    const identity = switch (command.execution_mode) {
-        .captured => try command_environment.permissionCommandIdentity(
-            arena,
-            command.environment,
-            command.command,
-        ),
-        .tty => try command_environment.ttyPermissionCommandIdentity(
-            arena,
-            command.environment,
-            command.command,
-        ),
-    };
-    // The placement is the outermost prefix, so
-    // `commandFromPermissionIdentity` strips it first.
-    if (command.placement == .local) return identity;
-    return command_environment.placementPermissionCommandIdentity(
-        arena,
-        command.placement,
-        command.placement_profile,
-        placementDestination(command),
-        identity,
-    );
-}
-
 pub const PreparedPermissionStateAction = struct {
     key: session_permission_state.RuleKey,
     /// The key a remembered deny saves under. For a command run in a clean or
@@ -5334,6 +5310,9 @@ fn isInvalidToolArgumentsError(err: anyerror) bool {
 }
 
 const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
+/// Follows the cause of a failed path lookup on macOS, where a file that is only in cloud storage fails with an
+/// error that Zig does not name.
+const cloud_storage_hint = io_mod.dataless_policy.lookup_hint;
 
 test "a target failure text never names a null placeholder cwd as the path" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5352,6 +5331,23 @@ test "the shared permission-target failure text refuses a duplicate Vision path 
     const failure = (try permissionTargetResolutionFailureMessageTexts(arena_state.allocator(), call, error.DuplicateVisionPath)) orelse
         return error.TestExpectedFailureText;
     try std.testing.expectEqualStrings(duplicate_vision_path_failure, failure.model);
+}
+
+test "the cloud hint follows the main target failure text on macOS only" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const call = ToolCall{ .id = "call-1", .name = "write_file", .arguments_json = "{\"path\":\"note.txt\",\"content\":\"x\"}" };
+    const permission = (try permissionTargetResolutionFailureMessageTexts(alloc, call, error.Unexpected)) orelse return error.TestExpectedFailureText;
+    const target = try targetFailureText(std.testing.allocator, .filesystem_unavailable, "note.txt");
+    defer std.testing.allocator.free(target);
+    if (builtin.target.os.tag == .macos) {
+        try std.testing.expectEqualStrings("Cannot resolve path \"note.txt\": Unexpected. It" ++ cloud_storage_hint, permission.model);
+        try std.testing.expectEqualStrings("file mutation target resolution failed: filesystem_unavailable. \"note.txt\"" ++ cloud_storage_hint, target);
+    } else {
+        try std.testing.expectEqualStrings("Cannot resolve path \"note.txt\": Unexpected", permission.model);
+        try std.testing.expectEqualStrings("file mutation target resolution failed: filesystem_unavailable", target);
+    }
 }
 
 pub fn permissionTargetResolutionFailureMessageTexts(
@@ -5377,6 +5373,7 @@ pub fn permissionTargetResolutionFailureMessageTexts(
         error.HomeNotSet,
         error.InvalidPath,
         error.WorkspaceUnavailable,
+        error.Unexpected,
         => null,
         else => return null,
     };
@@ -5387,10 +5384,11 @@ pub fn permissionTargetResolutionFailureMessageTexts(
         else
             .{ .model = try arena.dupe(u8, text) };
     }
+    const hint = if (builtin.target.os.tag == .macos and err == error.Unexpected) ". It" ++ cloud_storage_hint else "";
     return if (path_arg) |path|
-        try model_context_encoding.formatModelAndDisplay(arena, "Cannot resolve path \"{f}\": {s}", .{ model_context_encoding.scalar(path), @errorName(err) })
+        try model_context_encoding.formatModelAndDisplay(arena, "Cannot resolve path \"{f}\": {s}{s}", .{ model_context_encoding.scalar(path), @errorName(err), hint })
     else
-        .{ .model = try arena.print("Cannot resolve tool target path: {s}", .{@errorName(err)}) };
+        .{ .model = try arena.print("Cannot resolve tool target path: {s}{s}", .{ @errorName(err), hint }) };
 }
 
 fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -5506,7 +5504,7 @@ fn commandPermissionTarget(
     call: ToolCall,
 ) ![]u8 {
     const context = try runCommandContext(input, arena, call);
-    const identity = try commandPermissionIdentityForContext(
+    const identity = try commandStateIdentity(
         arena,
         context,
     );
@@ -7817,9 +7815,6 @@ test "file mutation decode steps aside for a host tool reusing a reserved name" 
         fn readsOnly(_: tool_dispatch.ToolInput) bool {
             return false;
         }
-        fn irreversible(_: tool_dispatch.ToolInput) bool {
-            return false;
-        }
     };
 
     // A host tool registered under the reserved name must not enter the
@@ -7836,7 +7831,6 @@ test "file mutation decode steps aside for a host tool reusing a reserved name" 
         .decode = Hooks.decode,
         .call = Hooks.call,
         .reads_only_fn = Hooks.readsOnly,
-        .irreversible_fn = Hooks.irreversible,
     };
     const tools = [_]tool_dispatch.Tool{host_tool};
     const decoded = try decodeFileMutationInput(arena, .{ .tools = tools[0..] }, .{
@@ -8819,20 +8813,20 @@ test "automatic non-allow is recoverable regardless tool approval policy" {
             FakeAutoClassifier.classify,
         ),
     );
-    var auto_deny_tool = test_builtin_tools.read_file;
-    auto_deny_tool.name = "test_auto_deny_on_ask";
-    auto_deny_tool.model_schema.name = auto_deny_tool.name;
-    auto_deny_tool.requires_approval = true;
-    auto_deny_tool.approval_policy = .auto_deny_on_ask;
-    auto_deny_tool.label_arg_kind = .none;
-    auto_deny_tool.label_arg_default = "test input";
-    auto_deny_tool.permission_target_kind = .none;
-    const tools = [_]tool_dispatch.Tool{auto_deny_tool};
+    var standard_tool = test_builtin_tools.read_file;
+    standard_tool.name = "test_standard_approval";
+    standard_tool.model_schema.name = standard_tool.name;
+    standard_tool.requires_approval = true;
+    standard_tool.approval_policy = .standard;
+    standard_tool.label_arg_kind = .none;
+    standard_tool.label_arg_default = "test input";
+    standard_tool.permission_target_kind = .none;
+    const tools = [_]tool_dispatch.Tool{standard_tool};
     input.tool_registry = .{ .tools = tools[0..] };
     input.permission_prompter = recording.prompter();
     const call = ToolCall{
-        .id = "auto-deny-on-ask",
-        .name = "test_auto_deny_on_ask",
+        .id = "standard-approval",
+        .name = "test_standard_approval",
         .arguments_json = "{}",
     };
 
@@ -10346,8 +10340,8 @@ test "invalid automatic review returns to the agent before prompting" {
 }
 
 test "every automatic review and every review that could not start is recorded for the trace" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11569,8 +11563,9 @@ test "harden auto git routing: incomplete scans and non-repo refusal routing" {
     try std.testing.expectEqual(git_long_before + 1, fake.calls);
 
     // Exhaustively check every safe_git.Refusal: only the 5 repo-unsafe variants block.
-    inline for (@typeInfo(command_effect.GitRefusal).@"enum".field_values) |field_value| {
-        const reason: command_effect.GitRefusal = @fromBackingInt(@intCast(field_value));
+    const safe_git = @import("../shell_command/safe_git.zig");
+    inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
+        const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
         const expected_block = switch (reason) {
             .repo_config_unavailable,
             .unsupported_filter_name,
@@ -15207,11 +15202,11 @@ test "command grant identity wraps the placement outermost" {
     const arena = arena_state.allocator();
 
     const local: command_admission.CommandContext = .{ .command = "zig build test", .resolved_cwd = "/repo", .target_os = .linux };
-    try std.testing.expectEqualStrings("zig build test", try commandPermissionIdentityForContext(arena, local));
+    try std.testing.expectEqualStrings("zig build test", try commandStateIdentity(arena, local));
 
     var remote = local;
     remote.placement = .remote;
-    const remote_identity = try commandPermissionIdentityForContext(arena, remote);
+    const remote_identity = try commandStateIdentity(arena, remote);
     try std.testing.expectEqualStrings("@fx-placement:remote:setup:zig build test", remote_identity);
     try std.testing.expectEqualStrings("zig build test", command_environment.commandFromPermissionIdentity(remote_identity));
 
@@ -15219,7 +15214,7 @@ test "command grant identity wraps the placement outermost" {
     tty_isolated.execution_mode = .tty;
     tty_isolated.placement = .isolated;
     tty_isolated.placement_profile = "media";
-    const tty_identity = try commandPermissionIdentityForContext(arena, tty_isolated);
+    const tty_identity = try commandStateIdentity(arena, tty_isolated);
     try std.testing.expect(std.mem.startsWith(u8, tty_identity, "@fx-placement:isolated/media:setup:@fx-shell-mode:tty:"));
     try std.testing.expectEqualStrings("zig build test", command_environment.commandFromPermissionIdentity(tty_identity));
 }
@@ -15334,7 +15329,6 @@ test "every placement error gives a refusal text that names its reason" {
     const unavailable = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"provider\":[\"/no/such/fx-provider\"]}");
     defer unavailable.destroy();
     const cases = [_]struct { err: sandbox_policy.PlaceError, refusal: sandbox_policy.Refusal = .{}, must_contain: []const u8 }{
-        .{ .err = error.SandboxLoginMissing, .must_contain = "no Vercel login" },
         .{ .err = error.SandboxProviderUnavailable, .must_contain = "is not an executable file" },
         .{ .err = error.RemoteRunnerUnavailable, .must_contain = "remote runners are not available in this host." },
         .{
@@ -19350,8 +19344,7 @@ test "shell input admission returns non-TTY error for running captured sessions 
     try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, tty_call));
     try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, invalid_id_call));
 
-    var corrupt_entry = try capability.atomicReplace(alloc, .terminal_state, "record-captured-running.json", "{");
-    corrupt_entry.deinit(alloc);
+    try capability.atomicReplace(alloc, .terminal_state, "record-captured-running.json", "{");
     try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, running_call));
 
     // Session IDs are rendered through terminalSafe (RULES S8).
@@ -19989,23 +19982,6 @@ const DeniedReadFuzzContext = struct {
     saved_deny: *const session_permission_state.State,
 };
 
-fn appendJsonAsciiEscaped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
-    try out.append(alloc, '"');
-    const hex = "0123456789abcdef";
-    for (bytes) |byte| switch (byte) {
-        '"' => try out.appendSlice(alloc, "\\\""),
-        '\\' => try out.appendSlice(alloc, "\\\\"),
-        '\x08' => try out.appendSlice(alloc, "\\b"),
-        '\x0c' => try out.appendSlice(alloc, "\\f"),
-        '\n' => try out.appendSlice(alloc, "\\n"),
-        '\r' => try out.appendSlice(alloc, "\\r"),
-        '\t' => try out.appendSlice(alloc, "\\t"),
-        0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try out.append(alloc, byte),
-        else => try out.appendSlice(alloc, &.{ '\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 0x0f] }),
-    };
-    try out.append(alloc, '"');
-}
-
 fn expectOptionalBytesEql(expected: ?[]const u8, actual: ?[]const u8) !void {
     if (expected) |lhs| {
         const rhs = actual orelse return error.TestExpectedEqual;
@@ -20117,9 +20093,9 @@ fn fuzzDeniedReadFileMutation(ctx: DeniedReadFuzzContext, smith: *std.testing.Sm
     for (fixed_olds) |old_bytes| {
         json_buf.clearRetainingCapacity();
         try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",\"old_string\":");
-        try appendJsonAsciiEscaped(alloc, &json_buf, old_bytes);
+        try text_utils.appendJsonAsciiEscapedForTest(alloc, &json_buf, old_bytes);
         try json_buf.appendSlice(alloc, ",\"new_string\":");
-        try appendJsonAsciiEscaped(alloc, &json_buf, part_b);
+        try text_utils.appendJsonAsciiEscapedForTest(alloc, &json_buf, part_b);
         try json_buf.append(alloc, '}');
         try expectPreReadOutcomesIdentical(arena, input, mode, .{
             .id = "ed",
@@ -20141,7 +20117,7 @@ fn fuzzDeniedReadFileMutation(ctx: DeniedReadFuzzContext, smith: *std.testing.Sm
     for ([_][]const u8{ ctx.secret_content, part_c }) |content_bytes| {
         json_buf.clearRetainingCapacity();
         try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",\"content\":");
-        try appendJsonAsciiEscaped(alloc, &json_buf, content_bytes);
+        try text_utils.appendJsonAsciiEscapedForTest(alloc, &json_buf, content_bytes);
         try json_buf.append(alloc, '}');
         try expectPreReadOutcomesIdentical(arena, input, mode, .{
             .id = "wr",
@@ -20860,5 +20836,39 @@ test "ask-safe-labels: monitor and vision permission labels stay terminal-safe a
         const rem_expl = req.explanation.?;
         try std.testing.expect(text_utils.isTerminalSafe(rem_expl));
         try std.testing.expect(rem_expl.len <= 256);
+    }
+}
+test "an unreadable permission target is a failed tool call, never allowed" {
+    const alloc = std.testing.allocator;
+    const probe = @import("../shared/dataless_policy_probe.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{ test_builtin_tools.read_file, test_builtin_tools.glob_files, test_builtin_tools.grep_files, test_builtin_tools.write_file, test_builtin_tools.edit_file } };
+    io_mod.stat_check_for_test = &probe.failCloudStat;
+    io_mod.realpath_check_for_test = &probe.failCloudStat;
+    io_mod.bounded_stat_check_for_test = &probe.failCloudStat;
+    defer io_mod.stat_check_for_test = null;
+    defer io_mod.realpath_check_for_test = null;
+    defer io_mod.bounded_stat_check_for_test = null;
+    const calls = [_]ToolCall{
+        .{ .id = "r", .name = "read_file", .arguments_json = "{\"path\":\"cloud/file.txt\"}" },
+        .{ .id = "g", .name = "glob_files", .arguments_json = "{\"pattern\":\"**/*\",\"path\":\"cloud/file.txt\"}" },
+        .{ .id = "s", .name = "grep_files", .arguments_json = "{\"pattern\":\"x\",\"path\":\"cloud/file.txt\"}" },
+        .{ .id = "w", .name = "write_file", .arguments_json = "{\"path\":\"cloud/file.txt\",\"content\":\"new\"}" },
+        .{ .id = "e", .name = "edit_file", .arguments_json = "{\"path\":\"cloud/file.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+    };
+    for (calls) |call| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .yolo, &.{});
+        const failure = outcome.tool_failure orelse return error.TestExpectedToolFailure;
+        try std.testing.expect(outcome.execution_authority == null);
+        if (builtin.target.os.tag == .macos) try std.testing.expect(std.mem.find(u8, failure, "cloud") != null);
     }
 }
