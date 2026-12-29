@@ -152,7 +152,10 @@
         "src/core/shared/terminal_hangup.zig",
         "src/ui/ask_presentation.zig",
         "src/core/cli/",
-        "src/core/app/app_entry_runtime.zig"
+        "src/core/app/app_entry_runtime.zig",
+        "src/host/hooks/",
+        "src/libfx/hooks/",
+        "src/core/agent/runtime/hook_events.zig"
       ],
       "own": [
         "tests/tla/cli_hangup/",

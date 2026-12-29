@@ -192,7 +192,7 @@ test "a prompt's turn goes on from its Enter, and any other turn gets a clock of
 
 test "only the person's sign-in holds a prompt's clock still, and it goes on from where it stopped" {
     var prompt = PromptClock.start(3, 1_000);
-    // fx's own work, such as a sign-in renewal or a hook check, counts.
+    // fx's own work, such as a sign-in renewal, counts.
     prompt = prompt.synced(false, 3_000);
     try testing.expectEqual(@as(?i64, 2), seconds(prompt.marks, 3_000));
     // The person signs in for 10 s.

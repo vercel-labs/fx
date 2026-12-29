@@ -3,7 +3,7 @@
 (* The activity row of one prompt from Enter until its turn ends: the      *)
 (* setup a prompt meets before its turn starts (saved sign-in read,        *)
 (* sign-in renewal, provider or team switch, Token Pass, skills refresh,   *)
-(* a hook check, MCP config reload), the hand-off to the worker, the       *)
+(* MCP config reload), the hand-off to the worker, the                      *)
 (* turn's begin on the screen, its first phase, approvals, and the end.    *)
 (* With no prompt, a provider or team switch the person started shows the  *)
 (* row too, on its own clock.                                              *)
@@ -36,18 +36,18 @@ CONSTANTS Design, Mutant, MaxTime, Limit, MaxTurns, Class
 
 ASSUME Design \in {"current", "a", "b"}
 ASSUME Mutant \in {"none", "a_keep_grace", "a_no_copy", "a_no_signin_pause", "b_restart_on_begin",
-                   "deadline_from_enter", "origin_oldest_wait", "a_words", "a_pause_on_hook",
+                   "deadline_from_enter", "origin_oldest_wait", "a_words",
                    "a_switch_bleeds"}
 ASSUME Class \in {"ideal", "nonideal"}
 
 \* The setup waits a prompt can meet, in the order fx checks them.
 Plans == IF Class = "ideal"
          THEN {<<>>, <<"skills">>, <<"tokenpass", "skills">>}
-         ELSE {<<>>, <<"skills", "mcp">>, <<"refresh", "skills">>, <<"provider">>, <<"hook", "mcp">>}
+         ELSE {<<>>, <<"skills", "mcp">>, <<"refresh", "skills">>, <<"provider">>, <<"mcp">>}
 
 VARIABLES
   now,        \* the current second
-  stage,      \* "idle" | "pending" | "auth" | "hook" | "queued" | "taken" | "running"
+  stage,      \* "idle" | "pending" | "auth" | "queued" | "taken" | "running"
   turns,      \* prompts entered so far
   startup,    \* the start-up Keychain read runs (before any Enter it holds no prompt)
   startupAt,  \* when it began
@@ -75,12 +75,10 @@ coreVars == <<now, stage, turns, startup, startupAt, enterAt, todo, wname, wat, 
 vars == <<coreVars, swAt>>
 
 None == <<0, 0>>
-Live == stage \in {"pending", "auth", "hook", "queued", "taken", "running"}
+Live == stage \in {"pending", "auth", "queued", "taken", "running"}
 \* A wait on the person: the clock holds still, and the wait shows itself.
 PersonWaits == stage = "auth" \/ approval
-\* fx's own hook check shows its own line, and its time counts.
-OwnLine == stage = "hook"
-Hidden == PersonWaits \/ OwnLine
+Hidden == PersonWaits
 Setup == stage \in {"pending", "queued", "taken"}
 
 \* turn_clock.seconds: frozen while paused; -1 is "no seconds".
@@ -169,7 +167,7 @@ GraceEnds ==
 
 \* The prompt notes the next setup wait it meets.
 NextWait ==
-  /\ stage = "pending" /\ todo # <<>> /\ wname # Head(todo) /\ Head(todo) # "hook"
+  /\ stage = "pending" /\ todo # <<>> /\ wname # Head(todo)
   /\ Note(Head(todo))
   /\ setupAt' = IF setupAt = 0 /\ Head(todo) \in {"skills", "mcp"} THEN now ELSE setupAt
   /\ UNCHANGED <<now, stage, turns, startup, startupAt, enterAt, todo, released, relAt, notice, signedIn,
@@ -208,22 +206,6 @@ SignedIn ==
   /\ wname' = "start" /\ wat' = now /\ grace' = TRUE
   /\ UNCHANGED <<now, turns, startup, startupAt, enterAt, setupAt, released, relAt, notice, signedIn,
                  takeAt, settled, stream, approval, counted, swAt>>
-
-\* fx's own hook check, as a setting change's hooks run (app_hook_gate_runtime.zig): its line
-\* shows in the row's place, and its time counts. Its end clears the prompt's noted wait.
-HookStart ==
-  /\ stage = "pending" /\ todo # <<>> /\ Head(todo) = "hook"
-  /\ stage' = "hook"
-  /\ pend' = (IF Mutant = "a_pause_on_hook" THEN Pause(pend) ELSE pend)
-  /\ UNCHANGED <<now, turns, startup, startupAt, enterAt, todo, wname, wat, grace, setupAt, released, relAt,
-                 notice, signedIn, takeAt, settled, stream, clk, approval, counted, swAt>>
-
-HookDone ==
-  /\ stage = "hook"
-  /\ stage' = "pending" /\ todo' = Tail(todo) /\ wname' = "none"
-  /\ pend' = (IF Mutant = "a_pause_on_hook" THEN Resume(pend) ELSE pend)
-  /\ UNCHANGED <<now, turns, startup, startupAt, enterAt, wat, grace, setupAt, released, relAt, notice,
-                 signedIn, takeAt, settled, stream, clk, approval, counted, swAt>>
 
 Queue ==
   /\ stage = "pending" /\ todo = <<>>
@@ -295,7 +277,7 @@ SwitchEnd ==
 
 PromptStep ==
   \/ StartupRead \/ StartupDone \/ Enter \/ GraceEnds \/ NextWait \/ WaitDone \/ Limited
-  \/ SignInNeeded \/ SignedIn \/ HookStart \/ HookDone \/ Queue \/ Take \/ Begin \/ Settle
+  \/ SignInNeeded \/ SignedIn \/ Queue \/ Take \/ Begin \/ Settle
   \/ ApprovalOpen \/ ApprovalClose \/ End \/ Tick
 
 Next == PromptStep \/ SwitchStart \/ SwitchEnd
@@ -312,8 +294,8 @@ WorkingWhileSetup == (Live /\ ~Hidden /\ (Setup \/ ~settled)) => Row.w = "Workin
 
 \* One clock from Enter, frozen only while the person is asked (a sign-in, an
 \* approval), never reset inside the turn, and not counting a wait that happened before
-\* Enter, such as the start-up read or a switch that began before it. fx's own work, a hook
-\* check included, counts.
+\* Enter, such as the start-up read or a switch that began before it. fx's own
+\* work counts.
 ClockCountsFromEnter == (Live /\ ~Hidden) => Row.s = counted
 
 \* As a step rule: within a turn the shown seconds never go back.
@@ -330,6 +312,6 @@ QuietFallback == ~notice
 DeadlineUnchanged == released => relAt = setupAt + Limit
 
 TypeOK ==
-  /\ now \in 1..MaxTime /\ stage \in {"idle", "pending", "auth", "hook", "queued", "taken", "running"}
+  /\ now \in 1..MaxTime /\ stage \in {"idle", "pending", "auth", "queued", "taken", "running"}
   /\ turns \in 0..MaxTurns /\ counted \in 0..MaxTime /\ swAt \in 0..MaxTime
 =============================================================================

@@ -5,7 +5,7 @@
 // StoppedToolUnsaved, StopsByKind, CancelScope, and ChildrenStopped hold,
 // close-skips-stop (a close that stops only the helper
 // groups fx lists) breaks ToolsStopped, stopped-tool-saves breaks
-// StoppedToolUnsaved, chain-skips-hold breaks NoStepAfterClose, and the
+// StoppedToolUnsaved, group-skips-hold breaks NoStepAfterClose, and the
 // other planted bugs break theirs: close-kills-launcher
 // StopsByKind, cancel-stops-process-entry CancelScope, reserve-then-check
 // NoStepAfterClose, and wait-skips-reserved ChildrenStopped. Each real run
@@ -20,7 +20,7 @@
 //   while the closer holds;
 // - `fx acp` and the interactive app: a foreground shell command.
 //
-// A second hook of a chain whose first one runs at the save never starts.
+// The hook of a group of nine that still waits for a place at the save never starts.
 //
 // A tty command that ignores SIGHUP (`tty-hup`) ends only by its terminal's
 // own stop, or by its launcher's watchdog once fx is gone. It ends, and its
@@ -139,7 +139,7 @@ test("the model's CloseStop verdicts", async () => {
   expect(design.violated).toBeNull();
   expect((await run("skip", "headless-close-mutation-close-skips-stop.cfg")).violated).toBe("ToolsStopped");
   expect((await run("saves", "headless-close-mutation-stopped-tool-saves.cfg")).violated).toBe("StoppedToolUnsaved");
-  expect((await run("chain", "headless-close-mutation-chain-skips-hold.cfg")).violated).toBe("NoStepAfterClose");
+  expect((await run("group", "headless-close-mutation-group-skips-hold.cfg")).violated).toBe("NoStepAfterClose");
   // The stop by kind, the cancel's scope, and the start's one step with the
   // stop check and the wait for it.
   expect((await run("launcher", "headless-close-mutation-close-kills-launcher.cfg")).violated).toBe("StopsByKind");
@@ -282,7 +282,7 @@ async function startRun(host: Host, kind: Kind, endTurn?: string): Promise<Run> 
     mkdirSync(join(workspace, ".fx"));
     writeFileSync(
       join(workspace, ".fx", "hooks.json"),
-      JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: slowScript(run) }] }] } }),
+      JSON.stringify({ hooks: { PreToolUse: [{ id: "slow", tool: "shell", command: "/bin/sh", args: ["-c", slowScript(run)] }] } }),
     );
     execFileSync(binary, ["hook", "trust"], { cwd: workspace, env: testEnvironment(run.env), stdio: "ignore" });
   }
@@ -431,29 +431,36 @@ for (const kind of ["foreground", "background", "tty", "tty-hup", "hook", "mcp"]
   }, TIMEOUT * 3);
 }
 
-// HeadlessClose.tla NoStepAfterClose (mutant chain_skips_hold): two
-// PreModelRequest hooks match one step. The first
-// starts before the close and is still running when the close saves; the
-// second must never start, whether the first ends or the close's stop ends it.
-test("fx ask starts no next hook of a chain once its close saved", async () => {
+// HeadlessClose.tla NoStepAfterClose (mutant group_skips_hold): nine
+// PreToolUse hooks match one step, and fx runs at most eight at once. Any
+// eight start before the close and still run when the close saves. The close's
+// stop ends them, so the one left has a free place: it must never start, and
+// neither must the tool.
+test("fx ask starts no next hook of a step's group once its close saved", async () => {
   const helpers = await targetHelpers();
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-close-stops-hook-chain-")));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-close-stops-hook-group-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(join(workspace, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {}, experimental: { hooks: true } }));
-  const firstReady = join(root, "first-ready");
-  const firstRelease = join(root, "first-release");
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "full-access", permission: {}, experimental: { hooks: true } }));
+  const readyFiles = Array.from({ length: 9 }, (_, index) => join(root, `ready-${index + 1}`));
+  const startedHooks = () => readyFiles.filter((file) => existsSync(file));
+  const hookRelease = join(root, "hook-release");
   const hookLog = join(root, "hooks.log");
   const held = join(root, "closer-held");
   const release = join(root, "closer-release");
   const trace = join(root, "trace.log");
-  const first = `touch ${shellQuote(firstReady)}; while [ ! -f ${shellQuote(firstRelease)} ]; do sleep 0.02; done; echo first >> ${shellQuote(hookLog)}`;
-  const second = `echo second >> ${shellQuote(hookLog)}`;
+  const scripts = readyFiles.map((ready, index) =>
+    `touch ${shellQuote(ready)}; while [ ! -f ${shellQuote(hookRelease)} ]; do sleep 0.02; done; echo hook-${index + 1} >> ${shellQuote(hookLog)}`,
+  );
   writeFileSync(
     join(workspace, ".fx", "hooks.json"),
-    JSON.stringify({ hooks: { PreModelRequest: [{ hooks: [{ type: "command", command: first }, { type: "command", command: second }] }] } }),
+    JSON.stringify({
+      hooks: {
+        PreToolUse: scripts.map((script, index) => ({ id: `hook-${index + 1}`, tool: "shell", command: "/bin/sh", args: ["-c", script] })),
+      },
+    }),
   );
   const env = {
     HOME: home,
@@ -465,9 +472,14 @@ test("fx ask starts no next hook of a chain once its close saved", async () => {
     NO_COLOR: "1",
   };
   execFileSync(binary, ["hook", "trust"], { cwd: workspace, env: testEnvironment(env), stdio: "ignore" });
-  const gateway = helpers.startDynamicFakeGateway(async () => helpers.fakeGatewayFinalText("MUST_NOT_SEND"));
+  const prompt = "Say hello across the close.";
+  const gateway = helpers.startDynamicFakeGateway(async (body) => {
+    if (body.includes(CALL_ID)) return helpers.fakeGatewayFinalText("AFTER_TOOL");
+    if (body.includes(prompt)) return helpers.fakeShellRun(CALL_ID, "true");
+    return helpers.fakeGatewayFinalText("UNRELATED");
+  });
   try {
-    const child = spawn(binary, ["ask", "--permission-mode", "auto", "Say hello across the close."], {
+    const child = spawn(binary, ["ask", "--permission-mode", "full-access", prompt], {
       cwd: workspace,
       env: testEnvironment({
         ...env,
@@ -480,22 +492,32 @@ test("fx ask starts no next hook of a chain once its close saved", async () => {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const started = fromChild(child);
-    await within(eventually(() => existsSync(firstReady), TIMEOUT), "the first hook to start");
+    await within(eventually(() => startedHooks().length === 8, TIMEOUT), "eight hooks of the group to start");
     process.kill(child.pid!, "SIGTERM");
     await within(eventually(() => existsSync(held), TIMEOUT), "the closer's save and stop");
-    // The first hook may end now; the second must not start.
-    writeFileSync(firstRelease, "");
-    const secondRan = await eventually(() => lines(hookLog).includes("second"), 3_000);
-    const holds = lines(trace).some((line) => line.includes("event=close_hold step=process_start"));
+    const startedAtSave = startedHooks();
+    const holds = await eventually(() => lines(trace).some((line) => line.includes("event=close_hold step=process_start")), 3_000);
+    // A hook that still ran would end now and write its line.
+    writeFileSync(hookRelease, "");
+    const lastStarted = await eventually(() => startedHooks().length > 8, 1_000);
     writeFileSync(release, "");
     const end = await within(started.exited, "the closer to end fx");
+    const traced = lines(trace);
+    const toolStarted = traced.some((line) => line.includes("[hook_step]") && line.includes("event=tool_start "));
     mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });
-    writeFileSync(join(artifacts, "close-stops-processes", "ask-hook-chain.trace.log"), lines(trace).join("\n"));
-    expect({ rule: "NoStepAfterClose", secondRan, holds }).toEqual({ rule: "NoStepAfterClose", secondRan: false, holds: true });
+    writeFileSync(join(artifacts, "close-stops-processes", "ask-hook-group.trace.log"), traced.join("\n"));
+    expect({ rule: "NoStepAfterClose", startedAtSave: startedAtSave.length, lastStarted, holds, finished: lines(hookLog), toolStarted }).toEqual({
+      rule: "NoStepAfterClose",
+      startedAtSave: 8,
+      lastStarted: false,
+      holds: true,
+      finished: [],
+      toolStarted: false,
+    });
     expect(end.signal).toBe("SIGTERM");
     expect(started.stderr()).not.toContain("panic");
   } finally {
-    if (!existsSync(firstRelease)) writeFileSync(firstRelease, "");
+    if (!existsSync(hookRelease)) writeFileSync(hookRelease, "");
     if (!existsSync(release)) writeFileSync(release, "");
     gateway.stop();
     rmSync(root, { recursive: true, force: true });

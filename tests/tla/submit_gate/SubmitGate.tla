@@ -5,8 +5,8 @@
 (* src/core/session/submission_state.zig `pendingEnter`).                  *)
 (*                                                                         *)
 (* A prompt sent while fx is idle becomes the one pending prompt. It waits *)
-(* for its frame, its adoption, then a sign-in, a hook check, or nothing,  *)
-(* and is queued in the worker, which starts the turn. While it waits the  *)
+(* for its frame, its adoption, then a sign-in, an MCP config reload, or   *)
+(* nothing, and is queued in the worker, which starts the turn. While it   *)
 (* person can press Enter on:                                              *)
 (*   - another prompt;                                                     *)
 (*   - a local command, such as /trace, which starts no turn;             *)
@@ -31,8 +31,8 @@
 (* screen or, in "design", hidden, moves the prompt on as far as it can.   *)
 (* The prompt's credential check runs only on screen and chooses the app's *)
 (* one credential for its provider; the passed check stays set across the  *)
-(* waits after it (a hook check, Token Pass, the skill refresh, the        *)
-(* reload of a changed MCP config). While this agent is hidden, another    *)
+(* waits after it (Token Pass, the skill refresh, the reload of a changed  *)
+(* MCP config). While this agent is hidden, another                       *)
 (* agent's check can choose a credential for                               *)
 (* another provider, and the worker gets the app's credential when the     *)
 (* prompt is queued. On its own screen a source choice or an adoption can  *)
@@ -45,7 +45,7 @@
 (*                                                                         *)
 (* Design "current" is fx before the changes: Enter on a prompt does      *)
 (* nothing in any phase of the waiting prompt, a local command runs only   *)
-(* while the prompt waits for a sign-in or a hook check, a prompt that a   *)
+(* while the prompt waits for a sign-in or an MCP config reload, a prompt  *)
 (* command sends while another is pending reaches the assert that only one *)
 (* prompt is pending, and a session change drops a prompt the worker does  *)
 (* not have yet with only a trace line. Design "design" holds a prompt     *)
@@ -100,7 +100,7 @@ Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "flush_after_release", "flush_before_finalize",
             "drop_held_on_cancel", "no_cap", "close_silently",
             "promote_on_sign_in_cancel", "switch_misses_child_prompts", "no_clear",
-            "clear_after_hook_return",
+            "clear_after_mcp_reload_return",
             "clear_only_on_tick", "misses_queued_prompts", "close_cancels_only",
             "configured_holds_on_screen", "join_before_stop", "cancel_then_stop",
             "join_before_stop_all", "switch_waits_before_hold", "switch_never_releases"}
@@ -117,7 +117,7 @@ MaxSent == 4
 (* "idle": no pending prompt and no turn. "running": the worker began the  *)
 (* turn and the pending prompt is gone.                                    *)
 Phases == {"idle", "awaiting_frame", "awaiting_adoption", "adopted",
-           "awaiting_auth", "awaiting_hook_check", "queued", "running"}
+           "awaiting_auth", "awaiting_mcp_reload", "queued", "running"}
 Waiting == Phases \ {"idle", "running"}
 (* Phases in which the worker does not have the prompt yet.                *)
 BeforeWorker == Waiting \ {"queued"}
@@ -137,7 +137,7 @@ VARIABLES
   admitted,       \* the pending prompt's passed credential check (`credential_admitted`)
   credServes,     \* the app's credential serves the prompt's provider
   foreign,        \* a prompt reached the worker with a credential that does not serve it
-  hookPending,    \* a setting change waits for its hooks (`hook_gate.isPending`)
+  mcpReloadPending,    \* a changed MCP config still loads before the prompt's turn (`collectPendingMcpReload`)
   configured,     \* the prompt's provider is a configured connection
   hiddenTicked,   \* a tick visited the agent since it left the screen
   childHeld,      \* prompts a hidden subagent waits to send, before its worker
@@ -150,7 +150,7 @@ VARIABLES
 
 promptVars == <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
                 arrived, accounted, cancelledSignIn>>
-screenVars == <<shown, admitted, credServes, foreign, hookPending, configured, hiddenTicked>>
+screenVars == <<shown, admitted, credServes, foreign, mcpReloadPending, configured, hiddenTicked>>
 childVars == <<childHeld, childQueued, childSent, closeStep, startedInClose, childStopped, childStartedInStop>>
 vars == <<promptVars, screenVars, childVars>>
 
@@ -171,7 +171,7 @@ Init ==
   /\ admitted = FALSE
   /\ credServes = TRUE
   /\ foreign = FALSE
-  /\ hookPending = FALSE
+  /\ mcpReloadPending = FALSE
   /\ configured \in BOOLEAN
   /\ hiddenTicked = FALSE
   /\ childHeld = {}
@@ -217,7 +217,7 @@ Queue ==
 (* for its own connection (`AuthRuntime.configuredCredentialFor`). The     *)
 (* planted bug holds a configured check on screen whatever the credential, *)
 (* the code before this fix. With the record, the clears on leaving the    *)
-(* screen and before a hook check are a second defense. The planted bugs   *)
+(* screen and before an MCP config reload are a second defense. The bugs   *)
 (* that leave one out keep the old rule, and ScreenCredentialChange is off *)
 (* for them, since the old rule fails on it whatever the clears do         *)
 (* ("configured_holds_on_screen" shows that). So each of the two fails     *)
@@ -225,53 +225,53 @@ Queue ==
 HoldsIn(onScreen) ==
   IF configured
     THEN onScreen /\ (credServes \/ Mutant \in {"configured_holds_on_screen",
-                                                "clear_after_hook_return",
+                                                "clear_after_mcp_reload_return",
                                                 "clear_only_on_tick"})
     ELSE credServes
 
 (* The passed check after the clear that opens a tick. Before the change   *)
 (* there is no clear; the planted bugs leave it out, or put it after the   *)
-(* return of a prompt that waits for a hook check.                         *)
+(* return of a prompt that waits for the MCP config reload.                 *)
 Cleared ==
   IF \/ Design = "current"
      \/ Mutant = "no_clear"
-     \/ Mutant = "clear_after_hook_return" /\ phase = "awaiting_hook_check" /\ hookPending
+     \/ Mutant = "clear_after_mcp_reload_return" /\ phase = "awaiting_mcp_reload" /\ mcpReloadPending
     THEN admitted
     ELSE admitted /\ HoldsIn(shown)
 
 (* One visit of the agent's tick (`collectWaitingPrompt`): before the      *)
-(* change only on screen. After the clear, the prompt waits for a hook     *)
-(* check that has not ended, or waits for its screen when its check is not *)
-(* passed. Otherwise the check passed or runs now on screen, choosing the  *)
-(* prompt's own credential, and the prompt parks for a hook check, waits   *)
-(* for Token Pass, the skill refresh or an MCP config reload, or is        *)
-(* queued with the app's credential, whatever it is.                       *)
+(* change only on screen. After the clear, the prompt waits for the MCP    *)
+(* config reload that has not ended, or waits for its screen when its      *)
+(* check is not passed. Otherwise the check passed or runs now on screen,  *)
+(* choosing the prompt's own credential, and the prompt parks for the MCP  *)
+(* config reload, waits for Token Pass or the skill refresh, or is queued  *)
+(* with the app's credential, whatever it is.                              *)
 Tick ==
-  /\ phase \in {"adopted", "awaiting_hook_check"}
+  /\ phase \in {"adopted", "awaiting_mcp_reload"}
   /\ Design = "current" => shown
   /\ hiddenTicked' = (hiddenTicked \/ ~shown)
-  /\ IF phase = "awaiting_hook_check" /\ hookPending
+  /\ IF phase = "awaiting_mcp_reload" /\ mcpReloadPending
        THEN /\ admitted' = Cleared
-            /\ UNCHANGED <<promptVars, shown, credServes, foreign, hookPending, configured>>
+            /\ UNCHANGED <<promptVars, shown, credServes, foreign, mcpReloadPending, configured>>
      ELSE IF ~Cleared /\ ~shown
        THEN /\ admitted' = FALSE
             /\ phase' = "adopted"
             /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
-                           arrived, accounted, cancelledSignIn, shown, credServes, foreign, hookPending,
+                           arrived, accounted, cancelledSignIn, shown, credServes, foreign, mcpReloadPending,
                            configured>>
      ELSE LET serves == IF Cleared THEN credServes ELSE TRUE
           IN /\ admitted' = TRUE
              /\ credServes' = serves
-             /\ \/ /\ hookPending
-                   /\ phase' = "awaiting_hook_check"
+             /\ \/ /\ mcpReloadPending
+                   /\ phase' = "awaiting_mcp_reload"
                    /\ UNCHANGED <<heldPrompts, arrived, foreign>>
                 \/ /\ phase' = "adopted"
                    /\ UNCHANGED <<heldPrompts, arrived, foreign>>
-                \/ /\ ~hookPending
+                \/ /\ ~mcpReloadPending
                    /\ Queue
                    /\ foreign' = (foreign \/ ~serves)
              /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, accounted,
-                            cancelledSignIn, shown, hookPending, configured>>
+                            cancelledSignIn, shown, mcpReloadPending, configured>>
   /\ UNCHANGED childVars
 
 (* The planted bug's flush, a step after the hold was let go.              *)
@@ -326,7 +326,7 @@ PendingLeaves ==
             /\ pendingCount' = 0
   /\ admitted' = FALSE
   /\ UNCHANGED <<held, silentDrop, sent, arrived, cancelledSignIn>>
-  /\ UNCHANGED <<shown, credServes, foreign, hookPending, configured, hiddenTicked>>
+  /\ UNCHANGED <<shown, credServes, foreign, mcpReloadPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* The person cancels the sign-in the pending prompt waits for: Esc in the *)
@@ -351,7 +351,7 @@ SignInCancelled ==
             /\ pendingCount' = 0
   /\ admitted' = FALSE
   /\ UNCHANGED <<held, silentDrop, sent, arrived>>
-  /\ UNCHANGED <<shown, credServes, foreign, hookPending, configured, hiddenTicked>>
+  /\ UNCHANGED <<shown, credServes, foreign, mcpReloadPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* ------------------------------- Enter ---------------------------------- *)
@@ -390,14 +390,14 @@ EnterPrompt ==
   /\ IF Design = "current" /\ phase \in Waiting
        THEN UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, arrived, accounted, admitted>>
        ELSE Install(sent + 1)
-  /\ UNCHANGED <<held, silentDrop, cancelledSignIn, shown, credServes, foreign, hookPending,
+  /\ UNCHANGED <<held, silentDrop, cancelledSignIn, shown, credServes, foreign, mcpReloadPending,
                  configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* Whether submit lets a local command through in this phase.             *)
 Routes(p) ==
   IF p \notin Waiting THEN TRUE
-  ELSE IF Design = "current" THEN p \in {"awaiting_auth", "awaiting_hook_check"}
+  ELSE IF Design = "current" THEN p \in {"awaiting_auth", "awaiting_mcp_reload"}
   ELSE IF Mutant = "gate_skips_queued" THEN p # "queued"
   ELSE TRUE
 
@@ -416,7 +416,7 @@ EnterPromptCommand ==
   /\ sent < MaxSent
   /\ sent' = sent + 1
   /\ Install(sent + 1)
-  /\ UNCHANGED <<held, silentDrop, cancelledSignIn, shown, credServes, foreign, hookPending,
+  /\ UNCHANGED <<held, silentDrop, cancelledSignIn, shown, credServes, foreign, mcpReloadPending,
                  configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
@@ -459,7 +459,7 @@ DropWaiting(says, saysChild, saysQueued, own) ==
   /\ childStartedInStop' = FALSE
   /\ UNCHANGED childSent
   /\ admitted' = FALSE
-  /\ UNCHANGED <<held, sent, arrived, cancelledSignIn, shown, credServes, foreign, hookPending,
+  /\ UNCHANGED <<held, sent, arrived, cancelledSignIn, shown, credServes, foreign, mcpReloadPending,
                  configured, hiddenTicked>>
 
 (* The switch counts its subagents' prompts with the agent's in the new    *)
@@ -599,25 +599,25 @@ ChildPromptStarts ==
 (* screen goes with the switch (`noteLeftScreen`), not with a later hidden *)
 (* tick, which a pending scrollback handoff can hold back. Two planted     *)
 (* bugs leave the clear to the tick: "clear_only_on_tick", and             *)
-(* "clear_after_hook_return", which is the code before this fix.           *)
+(* "clear_after_mcp_reload_return", which clears once the reload ended.    *)
 Hide ==
   /\ shown
   /\ shown' = FALSE
   /\ hiddenTicked' = FALSE
-  /\ admitted' = IF Design = "design" /\ Mutant \notin {"no_clear", "clear_only_on_tick", "clear_after_hook_return"}
+  /\ admitted' = IF Design = "design" /\ Mutant \notin {"no_clear", "clear_only_on_tick", "clear_after_mcp_reload_return"}
                    THEN admitted /\ HoldsIn(FALSE)
                    ELSE admitted
-  /\ UNCHANGED <<promptVars, credServes, foreign, hookPending, configured>>
+  /\ UNCHANGED <<promptVars, credServes, foreign, mcpReloadPending, configured>>
   /\ UNCHANGED childVars
 
 (* In the gate's case of the code before this fix, a hidden tick ran       *)
-(* before the agent showed again, so only a prompt parked for a hook check *)
-(* kept its check.                                                         *)
+(* before the agent showed again, so only a prompt parked for the MCP      *)
+(* config reload kept its check.                                           *)
 Show ==
   /\ ~shown
-  /\ Mutant = "clear_after_hook_return" => hiddenTicked
+  /\ Mutant = "clear_after_mcp_reload_return" => hiddenTicked
   /\ shown' = TRUE
-  /\ UNCHANGED <<promptVars, admitted, credServes, foreign, hookPending, configured, hiddenTicked>>
+  /\ UNCHANGED <<promptVars, admitted, credServes, foreign, mcpReloadPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* The agent on screen, another one, runs its own credential check, which  *)
@@ -626,7 +626,7 @@ Show ==
 OtherAgentCheck ==
   /\ ~shown
   /\ credServes' = ~credServes
-  /\ UNCHANGED <<promptVars, shown, admitted, foreign, hookPending, configured, hiddenTicked>>
+  /\ UNCHANGED <<promptVars, shown, admitted, foreign, mcpReloadPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* On this agent's own screen the app's credential changes while the       *)
@@ -636,14 +636,16 @@ OtherAgentCheck ==
 (* launch. The credential may or may not serve this prompt.               *)
 ScreenCredentialChange ==
   /\ shown
-  /\ Mutant \notin {"clear_after_hook_return", "clear_only_on_tick"}
+  /\ Mutant \notin {"clear_after_mcp_reload_return", "clear_only_on_tick"}
   /\ credServes' = ~credServes
-  /\ UNCHANGED <<promptVars, shown, admitted, foreign, hookPending, configured, hiddenTicked>>
+  /\ UNCHANGED <<promptVars, shown, admitted, foreign, mcpReloadPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
-(* A setting change starts or ends its hook check.                         *)
-HookGate ==
-  /\ hookPending' = ~hookPending
+(* An MCP config reload starts or ends its wait (`collectPendingMcpReload` *)
+(* in src/main.zig, `mcpReloadStillHolds` in                               *)
+(* src/core/app/input_submit_runtime.zig).                                 *)
+McpReloadGate ==
+  /\ mcpReloadPending' = ~mcpReloadPending
   /\ UNCHANGED <<promptVars, shown, admitted, credServes, foreign, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
@@ -671,7 +673,7 @@ Next ==
       \/ Show
       \/ OtherAgentCheck
       \/ ScreenCredentialChange
-      \/ HookGate
+      \/ McpReloadGate
       \/ CloseBegins
       \/ SwitchBegins
 
@@ -741,7 +743,7 @@ TypeOK ==
   /\ admitted \in BOOLEAN
   /\ credServes \in BOOLEAN
   /\ foreign \in BOOLEAN
-  /\ hookPending \in BOOLEAN
+  /\ mcpReloadPending \in BOOLEAN
   /\ configured \in BOOLEAN
   /\ hiddenTicked \in BOOLEAN
   /\ childHeld \subseteq 1..MaxSent

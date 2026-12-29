@@ -42,7 +42,7 @@
 (* releases the terminal, waits for the cancelled turn's worker to end    *)
 (* (a wait, not a join), commits finished turns, closes the sessions      *)
 (* (with fsync, which can block past every bound), and waits for the     *)
-(* revocations, a key save, and SessionEnd hooks. Each wait ends at the   *)
+(* revocations and a key save. Each wait ends at the                    *)
 (* handover (`closer.exitHandoverMs`). A worker still running there makes *)
 (* main cut the exit (`closer.cutExit`): main never writes the sessions   *)
 (* after that. Otherwise main ends fx in three steps (`closer.finishExit`): *)
@@ -251,11 +251,11 @@ Handover == 3
 CutTime == 4
 MaxClock == Deadline + 1
 
-\* Main waits on another thread, a hook, or a revocation: each wait ends
-\* at the handover.
+\* Main waits on another thread or a revocation: each wait ends at the
+\* handover.
 MainWaits ==
     \/ stage = "c_wait" /\ worker = "running"
-    \/ stage \in {"c_auth", "c_hooks"}
+    \/ stage = "c_auth"
 
 \* A timer is due, so time cannot pass until a step runs: main's waits at
 \* the handover, the watchdog at CutTime, and every save and stop at the
@@ -325,7 +325,7 @@ TypeOK ==
     /\ closing \in BOOLEAN /\ closeRuns \in 0..2
     /\ closeSig \in {"none", "INT", "TERM", "HUP"}
     /\ stage \in {"none", "release", "release_modes", "release_tty", "persist", "release_uninst", "done",
-                  "c_words", "c_begin", "c_release", "c_wait", "c_commit", "c_close", "c_auth", "c_hooks",
+                  "c_words", "c_begin", "c_release", "c_wait", "c_commit", "c_close", "c_auth",
                   "c_finish", "c_save", "c_claimed", "c_end", "c_said"}
     /\ minimal \in BOOLEAN
     /\ exitWanted \in BOOLEAN /\ loopBlocked \in BOOLEAN
@@ -784,16 +784,9 @@ MainUnblock ==
                    endCause, clock, exitOn, claim, enders, worker, turn, kids,
                    saved, sessOpen, cstage, lastVars>>
 
-\* The revocations and a key save, then the SessionEnd hooks: each wait
-\* ends at the handover.
+\* The revocations and a key save: the wait ends at the handover.
 MainAuth ==
     /\ MainFree /\ stage = "c_auth"
-    /\ stage' = "c_hooks"
-    /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
-                   exitVars>>
-
-MainHooks ==
-    /\ MainFree /\ stage = "c_hooks"
     /\ stage' = "c_finish"
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
                    exitVars>>
@@ -1032,7 +1025,7 @@ Next ==
     \/ \E s \in Sigs : SigKill(s) \/ CloseNow(s) \/ CloseStart(s)
     \/ \E cause \in {"user", "error"} : KeyExit(cause)
     \/ MainRelease \/ MainWait \/ MainCutExit \/ MainCommit \/ MainClose
-    \/ MainBlock \/ MainUnblock \/ MainAuth \/ MainHooks
+    \/ MainBlock \/ MainUnblock \/ MainAuth
     \/ MainKeep \/ MainBegin \/ MainSkipBegin
     \/ FinishStart \/ MainSave \/ Claimed \/ MainWords \/ MainEnd \/ WriteTemporaryLine
     \/ ClaimClose \/ ClaimCloseSave \/ ClaimCloseEnd

@@ -19,10 +19,11 @@
 (* sent again once a refresh got a new sign-in after the gateway refused   *)
 (* the first (the auth replay), and the safety review of a reply's tools.  *)
 (* Every child fx starts goes through one door (`process_group.spawn`),    *)
-(* hooks included, and a step's matching hooks run one after another, so   *)
-(* one action runs the next hook before each send and before the tools. A  *)
-(* running tool can send on its own, as web_fetch does, and a turn ends    *)
-(* where every host saves its end (`session_adapter` `Session.commitTurn`).*)
+(* hooks included, and a step's matching hooks start as a group, each      *)
+(* start through the hold, so one action starts the next hook before each  *)
+(* send and before the tools. A running tool can send on its own, as       *)
+(* web_fetch does, and a turn ends where every host saves its end          *)
+(* (`session_adapter` `Session.commitTurn`).                               *)
 (* The door lists each child with its owner, the turn whose hooks started  *)
 (* it or fx itself, and with how it stops. A terminal (a tty command's     *)
 (* shell, which runs on beside the turn) belongs to fx and stops by its    *)
@@ -87,7 +88,7 @@ Bugs == {"none", "int_closes", "close_skips_save", "eof_cancels", "no_record",
          "no_latch", "latch_skips_record_only", "replay_skips_hold",
          "exit_checks_latch_only", "eof_skips_claim", "review_skips_hold",
          "hook_skips_hold", "tool_send_skips_hold", "late_end_skips_hold",
-         "close_skips_stop", "stopped_tool_saves", "chain_skips_hold",
+         "close_skips_stop", "stopped_tool_saves", "group_skips_hold",
          "check_then_lock", "failed_end_skips_check",
          "no_cancel_mark", "close_ignores_cancel", "ack_before_durable",
          "mark_not_synced", "late_cancel_marks", "late_cancel_acked",
@@ -114,9 +115,9 @@ VARIABLES
     taken,    \* "no", or the close signal the closer's handler took
     claimed,  \* the host's exit claimed the end of fx
     closing,  \* "no", or the close the closer has begun (its save is done)
-    stepped,  \* the turn sent, ran a hook, or started a tool after the
+    stepped,  \* the turn sent, started a hook, or started a tool after the
               \* close's save
-    hooked,   \* how many hooks of the turn's coming step ran, of Chain
+    hooked,   \* how many hooks of the turn's coming step have started, of Group
     reviewed, \* the safety review of the reply's tools answered
     ended,    \* "no", or how the process ended
     endedIn,  \* the phase the process was in when it ended
@@ -153,8 +154,9 @@ beside == <<hooked, reviewed>>
 \* The closer's mark of the session, and the turn ends around it.
 marks == <<flagged, earlyEnd, checked>>
 
-\* The matching hooks of one step, which run one after another.
-Chain == 2
+\* The matching hooks of one step, which start as a group; TLA interleaves
+\* their starts, each through the hold.
+Group == 2
 
 \* The processes fx started, and the close's stop of them.
 processes == <<procs, stopRan, term, helper, helperChecked>>
@@ -202,7 +204,7 @@ TypeOK ==
     /\ stepped \in BOOLEAN
     /\ ended \in Ends
     /\ endedIn \in Phases
-    /\ hooked \in 0..Chain
+    /\ hooked \in 0..Group
     /\ reviewed \in BOOLEAN
     /\ procs \in {"none", "running", "stopped"}
     /\ stopRan \in BOOLEAN
@@ -257,15 +259,15 @@ SendHeld(kind) ==
     /\ ~(kind = "replay" /\ Bug = "replay_skips_hold")
     /\ ~(kind = "review" /\ Bug = "review_skips_hold")
 
-\* The hold at the one place every hook process starts, before each hook
-\* of a chain. hook_skips_hold plants fx before the hooks held, where the
-\* hooks before a send and before the tools ran after the save;
-\* chain_skips_hold plants fx where only a step's first hook held, so the
-\* next hook of a chain whose first one ended after the save ran.
+\* The hold at the one place every hook process starts, for each start of a
+\* step's group. hook_skips_hold plants fx before the hooks held, where the
+\* hooks before a send and before the tools started after the save;
+\* group_skips_hold plants fx where only a group's first start held, so the
+\* next hook of the group started after the save.
 HookHeld ==
     /\ Held
     /\ Bug # "hook_skips_hold"
-    /\ ~(Bug = "chain_skips_hold" /\ hooked > 0)
+    /\ ~(Bug = "group_skips_hold" /\ hooked > 0)
 
 \* Every model request leaves here. The next request's record goes in the
 \* write before its send; a request that starts after the close's save is
@@ -277,7 +279,7 @@ SendModel(kind) ==
     /\ ~SendHeld(kind)
     /\ ~cn.asked
     /\ CanSend(kind)
-    /\ hooked = Chain
+    /\ hooked = Group
     /\ phase' = "send"
     /\ sent' = IF kind = "next" THEN sent + 1 ELSE sent
     /\ replayed' = (kind = "replay")
@@ -289,13 +291,14 @@ SendModel(kind) ==
     /\ reviewed' = FALSE
     /\ UNCHANGED <<taken, claimed, closing, ended, endedIn, processes, marks, cn>>
 
-\* The next hook of the turn's coming step runs: PreModelRequest before a
-\* send, and PostModelRequest and PreToolUse before the reply's tools.
+\* The next hook start of the turn's coming step: SessionStart and
+\* UserPromptSubmit before the first send, Stop before a continuation send,
+\* PreToolUse before the tools, and PostToolUse after them.
 Hook ==
     /\ ended = "no"
     /\ ~claimed
     /\ ~HookHeld
-    /\ hooked < Chain
+    /\ hooked < Group
     /\ CanSend("next") \/ CanSend("replay") \/ phase = "reply"
     /\ hooked' = hooked + 1
     /\ stepped' = (stepped \/ Closing)
@@ -303,13 +306,13 @@ Hook ==
                    closing, ended, endedIn, reviewed, processes, marks, cn>>
 
 \* auto mode sends the reply's tools to the safety review, a model request
-\* of its own that keeps no record, after their hooks ran.
+\* of its own that keeps no record, after their hook starts.
 Review ==
     /\ ended = "no"
     /\ ~claimed
     /\ ~SendHeld("review")
     /\ phase = "reply"
-    /\ hooked = Chain
+    /\ hooked = Group
     /\ ~reviewed
     /\ reviewed' = TRUE
     /\ stepped' = (stepped \/ Closing)
@@ -617,8 +620,9 @@ UnclaimedEofEnd ==
 
 \* The person cancels: Esc, `session/cancel`, or `fx ask`'s Ctrl+C. fx has
 \* it in memory only. No new step starts from here. The cancel stops what
-\* the cancelled turn owns, its hooks, and leaves fx's own children to fx's
-\* exit. cancel_stops_process_entry plants fx where `fx ask`'s
+\* the cancelled turn owns: its running tool, and its hooks end through the
+\* turn's cancel flag. It leaves fx's own children to
+\* fx's exit. cancel_stops_process_entry plants fx where `fx ask`'s
 \* SIGINT killed every listed child, a terminal's launcher included, so the
 \* terminal was lost.
 CancelAsk ==
@@ -715,8 +719,9 @@ CancelCommit ==
     /\ earlyEnd' = IF Closing THEN ~flagged ELSE earlyEnd
     /\ stepped' = (stepped \/ flagged)
     /\ cn' = [cn EXCEPT !.acked = TRUE]
-    \* The cancel stops the turn's running tool before its end, and leaves
-    \* fx's own children (CancelScope).
+    \* The cancel stops the turn's running tool before its end, and its hooks
+    \* end through the turn's cancel flag; it leaves fx's own children
+    \* (CancelScope).
     /\ procs' = IF procs = "running" THEN "none" ELSE procs
     /\ UNCHANGED <<sent, closed, replayed, taken, claimed, closing,
                    ended, endedIn, beside, stopRan, term, helper, helperChecked,
@@ -907,7 +912,7 @@ NoFalseCrash ==
 
 \* Once the close has saved the turn, the turn takes no new step: no send,
 \* the auth replay, the safety review, and a running tool's own included,
-\* no hook, and no tool start; and once the closer marked the session, no
+\* no hook start, and no tool start; and once the closer marked the session, no
 \* end of a turn that did not complete. So the next launch repeats nothing
 \* the log does not show.
 NoStepAfterClose ==
@@ -944,9 +949,10 @@ StoppedToolUnsaved ==
 StopsByKind ==
     ended # "no" => term \in {"none", "stopped"}
 
-\* A cancel, `fx ask`'s Ctrl+C among them, stops what the turn owns; fx's own
-\* children, a terminal among them, are left to fx's exit or to the close's
-\* stop, which end them by their own stop.
+\* A cancel, `fx ask`'s Ctrl+C among them, stops what the turn owns. Its
+\* running tool ends, and its hooks end through the turn's cancel flag. fx's
+\* own children, a terminal among them, are left to fx's exit or to the
+\* close's stop, which end them by their own stop.
 CancelScope ==
     (cn.asked /\ ~stopRan) => term # "lost"
 

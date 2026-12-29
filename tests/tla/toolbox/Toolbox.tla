@@ -50,8 +50,8 @@ InitMenu == Entries
 Ids == 1..MaxIds
 None == 0
 
-\* The PreToolUse hook's answer for a call: none, allow, ask, or deny.
-HookAnswers == {"none", "allow", "ask", "deny"}
+\* The PreToolUse hook's answer for a call: none, allow, or deny.
+HookAnswers == {"none", "allow", "deny"}
 
 \* The sources of a run's permission decision. The first six allow the call.
 \* full_access is the full-access mode, which the policy documents as bypassing
@@ -61,21 +61,19 @@ Sources == {"full_access", "rule_allow", "grant", "hook_allow", "reviewer_allow"
 AllowSources == {"full_access", "rule_allow", "grant", "hook_allow", "reviewer_allow", "prompt_yes"}
 
 \* The sources a call can get, given its hook answer, whether a configured deny
-\* covers it, and whether the session is in full access. The order follows the
-\* code: a hook deny is refused before admission
-\* (`src/core/agent/runtime/hook_events.zig:182-203`); full access approves
-\* before the configured rules unless a hook asks
-\* (`src/core/tooling/tool_admission.zig:2806-2816`); a configured deny refuses
-\* (:2850-2872); a hook allow approves without the reviewer or the prompt
-\* (:3026-3033); a hook ask prompts the person (:2958-2986). Configured asks
-\* and remembered session approvals are not modeled.
+\* covers it, and whether the session is in full access. A hook can only allow
+\* or deny. The order follows the code: a hook deny is refused before admission
+\* (`preToolUse` in src/core/agent/runtime/hook_events.zig). Then, in
+\* `requestPermissionOutcomeResolved` in src/core/tooling/tool_admission.zig,
+\* full access approves before the configured rules, a configured deny refuses,
+\* and a hook allow approves without the reviewer or the prompt. Configured
+\* asks and remembered session approvals are not modeled.
 Decide(hook, covered, full) ==
     IF hook = "deny" THEN {"hook_deny"}
-    ELSE IF full /\ hook # "ask" THEN {"full_access"}
+    ELSE IF full THEN {"full_access"}
     ELSE IF Bug = "hook_overrides_deny" /\ hook = "allow" THEN {"hook_allow"}
     ELSE IF covered THEN {"rule_deny"}
     ELSE IF hook = "allow" THEN {"hook_allow"}
-    ELSE IF hook = "ask" THEN {"prompt_yes", "prompt_no"}
     ELSE {"rule_allow", "grant", "reviewer_allow", "reviewer_deny", "prompt_yes", "prompt_no"}
 
 VARIABLES
@@ -88,13 +86,12 @@ VARIABLES
     executed,   \* how many times each run id reached the real tool
     admitted,   \* run ids whose permission check allowed them
     coveredRan, \* a call a configured deny covers has run without full access
-    askFull,    \* a hook's ask was answered by full access
     pending,    \* the run id in flight, or None
     pendingTool,
     nextId,
     actions
 
-vars == <<tools, menu, conv, reqs, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId, actions>>
+vars == <<tools, menu, conv, reqs, epoch, avail, executed, admitted, coveredRan, pending, pendingTool, nextId, actions>>
 
 TypeOK ==
     /\ epoch \in Nat
@@ -102,7 +99,6 @@ TypeOK ==
     /\ executed \in [Ids -> Nat]
     /\ admitted \subseteq Ids
     /\ coveredRan \in BOOLEAN
-    /\ askFull \in BOOLEAN
     /\ pending \in Ids \cup {None}
     /\ pendingTool \in Runnable \cup {"none"}
     /\ nextId \in 1..(MaxIds + 1)
@@ -118,7 +114,6 @@ Init ==
     /\ executed = [i \in Ids |-> 0]
     /\ admitted = {}
     /\ coveredRan = FALSE
-    /\ askFull = FALSE
     /\ pending = None
     /\ pendingTool = "none"
     /\ nextId = 1
@@ -133,7 +128,7 @@ OpenedIn(e, c) == \E i \in DOMAIN c : c[i].k = "opened" /\ c[i].e = e
 Send ==
     /\ Step /\ Idle
     /\ reqs' = Append(reqs, [tools |-> tools, menu |-> menu, conv |-> conv, epoch |-> epoch, avail |-> avail])
-    /\ UNCHANGED <<tools, menu, conv, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+    /\ UNCHANGED <<tools, menu, conv, epoch, avail, executed, admitted, coveredRan, pending, pendingTool, nextId>>
 
 \* toolbox {open: e}: the entry's text, or why it can't be opened, goes at
 \* the end of the conversation.
@@ -143,14 +138,14 @@ Open(e) ==
     /\ conv' = conv \o << [k |-> "open", e |-> e],
                          [k |-> IF avail[e] THEN "opened" ELSE "unavailable", e |-> e] >>
     /\ tools' = IF Bug = "append_tool" /\ e = "server" THEN Append(tools, "echo") ELSE tools
-    /\ UNCHANGED <<menu, reqs, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+    /\ UNCHANGED <<menu, reqs, epoch, avail, executed, admitted, coveredRan, pending, pendingTool, nextId>>
 
 \* toolbox {run: t}, or a call of t by its own name: both take this path.
 \* hook is the PreToolUse answer, covered says a configured deny covers the call,
 \* full says the session is in full access, and src is the decision (see Decide).
 \* A call the hook denies is refused here as a source. It never reaches the tool
-\* and is never admitted, the same as any other refusal. coveredRan and askFull
-\* record what a run did, for the properties below.
+\* and is never admitted, the same as any other refusal. coveredRan records
+\* what a run did, for the property below.
 Run(t, hook, covered, full, src) ==
     /\ Step /\ Idle
     /\ nextId <= MaxIds
@@ -162,7 +157,6 @@ Run(t, hook, covered, full, src) ==
        IN /\ nextId' = nextId + 1
           /\ admitted' = IF allowed THEN admitted \cup {id} ELSE admitted
           /\ coveredRan' = (coveredRan \/ (runs /\ covered /\ src # "full_access"))
-          /\ askFull' = (askFull \/ (runs /\ hook = "ask" /\ src = "full_access"))
           /\ executed' = IF runs THEN [executed EXCEPT ![id] = @ + 1] ELSE executed
           /\ pending' = IF runs THEN id ELSE None
           /\ pendingTool' = IF runs THEN t ELSE "none"
@@ -181,7 +175,7 @@ Finish ==
                          [k |-> "result", id |-> pending, ok |-> TRUE, allowed |-> TRUE, avail |-> TRUE] >>
     /\ pending' = None
     /\ pendingTool' = "none"
-    /\ UNCHANGED <<tools, menu, reqs, epoch, avail, executed, admitted, coveredRan, askFull, nextId, actions>>
+    /\ UNCHANGED <<tools, menu, reqs, epoch, avail, executed, admitted, coveredRan, nextId, actions>>
 
 \* fx dies while the real tool runs; the next process records the call as
 \* interrupted and never runs it again.
@@ -193,13 +187,13 @@ CrashAndResume ==
     /\ menu' = IF Bug = "menu_from_live" THEN {e \in Entries : avail[e]} ELSE menu
     /\ pending' = None
     /\ pendingTool' = "none"
-    /\ UNCHANGED <<tools, reqs, epoch, avail, admitted, coveredRan, askFull, nextId, actions>>
+    /\ UNCHANGED <<tools, reqs, epoch, avail, admitted, coveredRan, nextId, actions>>
 
 \* A resume with nothing in flight rebuilds the tools and the menu.
 Resume ==
     /\ Step /\ Idle
     /\ menu' = IF Bug = "menu_from_live" THEN {e \in Entries : avail[e]} ELSE menu
-    /\ UNCHANGED <<tools, conv, reqs, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+    /\ UNCHANGED <<tools, conv, reqs, epoch, avail, executed, admitted, coveredRan, pending, pendingTool, nextId>>
 
 \* A server or custom tool goes down or comes back. fx tells the model in a
 \* note at the end of the conversation.
@@ -210,7 +204,7 @@ CatalogChange(e) ==
     /\ menu' = IF Bug = "live_menu"
                    THEN IF avail[e] THEN menu \ {e} ELSE menu \cup {e}
                    ELSE menu
-    /\ UNCHANGED <<tools, reqs, epoch, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+    /\ UNCHANGED <<tools, reqs, epoch, executed, admitted, coveredRan, pending, pendingTool, nextId>>
 
 \* Compaction replaces the conversation with a summary. The conversation
 \* keeps its menu: compaction is not a new conversation. The notes went with
@@ -224,7 +218,7 @@ Compact ==
                 THEN << >>
                 ELSE << [k |-> "state", up |-> avail] >>
     /\ epoch' = epoch + 1
-    /\ UNCHANGED <<tools, reqs, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+    /\ UNCHANGED <<tools, reqs, avail, executed, admitted, coveredRan, pending, pendingTool, nextId>>
 
 \* The run's bound is spent and nothing is in flight: the behavior ends.
 Done ==
@@ -291,9 +285,5 @@ RunWorksWhenAllowed ==
 \* A call that a configured deny covers never runs, unless the session is in
 \* full access, which the policy documents as bypassing configured rules.
 ConfiguredDenyWins == ~coveredRan
-
-\* A hook's ask never reaches full access: the call falls through to the
-\* configured rules and the prompt (tool_admission.zig:1574-1582).
-HookAskNeverFullAccess == ~askFull
 
 =============================================================================

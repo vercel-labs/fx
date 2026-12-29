@@ -5620,7 +5620,7 @@ pub fn Runtime(comptime App: type) type {
         /// closes run (`dropHosted`, `closeFirstInstance`), before a new agent
         /// can take its address: a clipboard read it started finishes without
         /// it, so its answer is dropped and no view waits on it any more
-        /// (`tests/tla/subagent/ViewWaits.tla` HeldOnlyWhileOpen).
+        /// (`tests/tla/subagent/ViewWaits.tla` ShownOnlyWhileWaiting).
         /// `screen_id` is the agent's own, taken before its teardown reset it.
         fn forgetAgent(app: *App, agent: *AppAgent, screen_id: u64) void {
             if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
