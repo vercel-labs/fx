@@ -87,7 +87,7 @@ pub const TurnFinalizationGuard = struct {
     failure: ?types.ModelFailureDiagnostic = null,
     /// True once any step of this turn succeeded after an automatic retry.
     recovered_from_retry: bool = false,
-    refusal_fallback: bool = false,
+    refusal_fallback: types.OpusFallback = .{},
     /// Every message the turn answers is a monitor's event: the prompt that
     /// opened it (`noteOpeningPrompt`) and each message that joined it
     /// (`noteJoined`). One message from the person or another agent makes

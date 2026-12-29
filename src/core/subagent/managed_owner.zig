@@ -1969,7 +1969,7 @@ const OneOutcome = struct {
     /// began.
     unrun_messages: ?usize = null,
     recovered_from_retry: bool = false,
-    refusal_fallback: bool = false,
+    refusal_fallback: types.OpusFallback = .{},
 
     fn deinit(self: OneOutcome, alloc: Allocator) void {
         alloc.free(self.work_id);

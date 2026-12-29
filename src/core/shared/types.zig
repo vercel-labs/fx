@@ -273,6 +273,7 @@ pub const TurnPresentationOutcome = enum {
     paused,
 };
 
+pub const OpusFallback = recovery.OpusFallback;
 pub const TurnFinished = struct {
     turn_id: u64,
     outcome: TurnPresentationOutcome,
@@ -285,7 +286,7 @@ pub const TurnFinished = struct {
     failure: ?ModelFailureDiagnostic = null,
     /// True when a completed turn recovered from at least one automatic retry.
     recovered_from_retry: bool = false,
-    refusal_fallback: bool = false,
+    refusal_fallback: OpusFallback = .{},
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the

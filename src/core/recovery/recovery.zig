@@ -104,7 +104,7 @@ pub const Start = struct {
     /// Optional per-request salt mixed into the jitter seed so concurrent
     /// requests started in the same millisecond spread out their retries.
     seed_salt: u64 = 0,
-    fallback_used: bool = false,
+    fallback_switches: u8 = 0,
 };
 
 pub const Failure = struct {
@@ -124,6 +124,8 @@ pub const Failure = struct {
     /// none does. Sending again without them is then a real option.
     updates_refused: bool = false,
     refusal: Refusal = .none,
+    refusal_from: u2 = 0,
+    refusal_to: u2 = 0,
     /// fx's own words for what failed, such as a custom connection that sent
     /// no first response within its bound. The status line shows them in
     /// place of the kind's name until the next failure. Borrowed for the
@@ -192,7 +194,7 @@ pub const Send = packed struct {
     /// Leave out the request's effort update messages and name the turn's
     /// own effort instead.
     no_effort_updates: bool = false,
-    use_fallback: bool = false,
+    fallback_switches: u2 = 0,
 };
 
 /// `crash_loop`: a start found the turn at the guard. Nothing was sent or
@@ -289,7 +291,9 @@ pub const State = struct {
     /// The rest of this request goes without its effort update messages. A
     /// new process builds the request again, with them.
     no_effort_updates: bool = false,
-    fallback_used: bool = false,
+    fallback_switches: u8 = 0,
+    fallback_from: u2 = 0,
+    fallback_to: u2 = 0,
     refusal_retry: bool = false,
     flowing: bool = false,
     retry_label: RetryLabel = .after_failure,
@@ -394,9 +398,23 @@ pub fn crashesAfter(before: u8, stop: Stop) u8 {
 /// Resends of a blocked reply in a row before the request needs the user
 /// (`tests/tla/recovery/Recovery.tla` FilterBounded).
 const content_filter_resends: u8 = 3;
-const refusal_resends: u8 = 2;
-pub const refusal_fallback_notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn.";
-pub const refusal_fallback_status = "Opus 5.6 refused · trying Opus 5.5";
+const refusal_resends: u8 = 1;
+const max_refusal_fallbacks: u8 = opus_chain.len - 1;
+pub const OpusFallback = packed struct(u8) { from: u2 = 0, to: u2 = 0, active: bool = false, _pad: u3 = 0 };
+pub const opus_chain = [_]struct { id: []const u8, label: []const u8 }{ .{ .id = "anthropic/claude-opus-5.6", .label = "Opus 5.6" }, .{ .id = "anthropic/claude-opus-5.5", .label = "Opus 5.5" }, .{ .id = "anthropic/claude-opus-5", .label = "Opus 5" }, .{ .id = "anthropic/claude-opus-4.8", .label = "Opus 4.8" } };
+pub fn opusChainIndex(model: []const u8) ?u2 {
+    for (opus_chain, 0..) |entry, i| if (std.mem.eql(u8, entry.id, model)) return @intCast(i);
+    return null;
+}
+pub fn refusalFallbackNotice(buf: *[64]u8, fb: OpusFallback) ?[]const u8 {
+    if (!fb.active) return null;
+    const t = textOf("{s} refused this. fx uses {s} for this turn.", .{ opus_chain[fb.from].label, opus_chain[fb.to].label });
+    @memcpy(buf[0..t.len], t.slice());
+    return buf[0..t.len];
+}
+pub fn isRefusalFallbackStatus(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "Opus ") and std.mem.find(u8, text, " refused · trying Opus ") != null;
+}
 /// How long a wait for a sign-in lasts before the module resends by itself.
 /// Long, so a login that stays bad costs one refused request every few
 /// minutes (`tests/tla/recovery/RecoveryTimed.tla` PollBounded, PollWaits).
@@ -438,6 +456,7 @@ fn onStart(state: *State, start: Start, now_ms: u64) Plan {
     if (start.resume_from) |bytes| {
         if (decode(bytes)) |saved| return resumeFrom(state, saved, start, now_ms);
     }
+    const sw: u2 = @intCast(@min(start.fallback_switches, max_refusal_fallbacks));
     state.* = .{
         .phase = .sending,
         .attempt = 1,
@@ -445,10 +464,10 @@ fn onStart(state: *State, start: Start, now_ms: u64) Plan {
         .started_ms = now_ms,
         .stage_started_ms = now_ms,
         .fast = start.fast,
-        .fallback_used = start.fallback_used,
+        .fallback_switches = sw,
         .retry_budget_ms = start.retry_budget_ms,
     };
-    return .{ .save = encode(state, now_ms), .send = .{ .use_fallback = start.fallback_used } };
+    return .{ .save = encode(state, now_ms), .send = .{ .fallback_switches = sw } };
 }
 
 /// A record left by SIGHUP or SIGTERM resumes without a question, and so does
@@ -542,7 +561,7 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
             askSignIn(state, failure.cause_text, now_ms),
         .quota => askUser(state, .quota, now_ms),
         .daily_limit => askDailyLimit(state, failure.retry_after_ms, now_ms),
-        .content_filter => resendAfterContentFilter(state, failure.refusal, now_ms),
+        .content_filter => resendAfterContentFilter(state, failure, now_ms),
         .not_sent => if (polled and !signed_in)
             waitForSignInAgain(state, now_ms)
         else
@@ -718,7 +737,7 @@ fn answerWait(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
 /// decides whether the send uses Fast.
 fn fastAgainForPick(state: *State) void {
     state.flags.no_fast = false;
-    state.fallback_used = false;
+    state.fallback_switches = 0;
 }
 
 fn onUserCancel(state: *State) Plan {
@@ -781,7 +800,7 @@ fn sendNow(state: *State, now_ms: u64, extra: Send) Plan {
         .compact_first = extra.compact_first,
         .no_fast = state.flags.no_fast,
         .no_effort_updates = state.no_effort_updates,
-        .use_fallback = state.fallback_used,
+        .fallback_switches = @intCast(@min(state.fallback_switches, 3)),
     };
     return .{
         .save = encode(state, now_ms),
@@ -798,7 +817,7 @@ fn sendPlanned(state: *State, now_ms: u64) Plan {
     state.flowing = false;
     state.stage = .none;
     state.stage_started_ms = now_ms;
-    return .{ .save = encode(state, now_ms), .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates, .use_fallback = state.fallback_used } };
+    return .{ .save = encode(state, now_ms), .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates, .fallback_switches = @intCast(@min(state.fallback_switches, 3)) } };
 }
 
 /// A transient failure waits before the next send, unless a budgeted host
@@ -1000,13 +1019,13 @@ fn poll(state: *State, now_ms: u64) Plan {
     state.attempt +|= 1;
     return .{
         .save = encode(state, now_ms),
-        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates, .use_fallback = state.fallback_used },
+        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates, .fallback_switches = @intCast(@min(state.fallback_switches, 3)) },
         .status = show(state, signInStatus(state, now_ms)),
     };
 }
 
 pub fn needsRefusalFallback(state: *const State) bool {
-    return !state.fallback_used and state.streak_kind == .content_filter and state.streak >= refusal_resends;
+    return state.fallback_switches < max_refusal_fallbacks and (state.fallback_switches > 0 or (state.streak_kind == .content_filter and state.streak >= refusal_resends));
 }
 /// The filter does not block every try, so the module resends a blocked
 /// request unchanged at once, as a user's Enter would, up to
@@ -1016,11 +1035,17 @@ pub fn needsRefusalFallback(state: *const State) bool {
 /// toward a streak starts it over, offline leaves it as it was, and the
 /// user's answer starts it over too, so the blocks after it get the resends
 /// again (`tests/tla/recovery/Recovery.tla` FilterBounded).
-fn resendAfterContentFilter(state: *State, refusal: Failure.Refusal, now_ms: u64) Plan {
+fn resendAfterContentFilter(state: *State, failure: Failure, now_ms: u64) Plan {
     noteStreak(state, .content_filter);
-    if (if (refusal == .none) state.streak > content_filter_resends else refusal == .stop or state.fallback_used or (state.streak > refusal_resends and refusal != .fallback)) return askUser(state, .content_filter, now_ms);
-    if (refusal == .fallback and state.streak > refusal_resends) state.fallback_used = true;
-    state.refusal_retry = refusal != .none;
+    const r = failure.refusal;
+    const want_switch = r != .none and (state.fallback_switches > 0 or state.streak > refusal_resends);
+    if (if (r == .none) state.streak > content_filter_resends else r == .stop or (want_switch and (r != .fallback or state.fallback_switches >= max_refusal_fallbacks))) return askUser(state, .content_filter, now_ms);
+    if (want_switch) {
+        state.fallback_switches += 1;
+        state.fallback_from = failure.refusal_from;
+        state.fallback_to = failure.refusal_to;
+    }
+    state.refusal_retry = r != .none;
     noteCause(state, .content_filter, null);
     state.retry_label = .after_content_filter;
     return sendNow(state, now_ms, .{});
@@ -1197,7 +1222,7 @@ fn retryingStatus(state: *const State, now_ms: u64) Status {
         // 34 columns, so it needs no short form.
         .without_effort_updates => constText("Retrying without the effort change"),
         // 46 columns, so it needs no short form.
-        .after_content_filter => if (state.fallback_used and state.refusal_retry) constText(refusal_fallback_status) else textOf(content_filter_name ++ " · retrying ({d}/{d})", .{ state.streak, if (state.refusal_retry) refusal_resends else content_filter_resends }),
+        .after_content_filter => if (state.fallback_switches > 0 and state.refusal_retry) textOf("{s} refused · trying {s}", .{ opus_chain[state.fallback_from].label, opus_chain[state.fallback_to].label }) else textOf(content_filter_name ++ " · retrying ({d}/{d})", .{ state.streak, if (state.refusal_retry) refusal_resends else content_filter_resends }),
         .after_failure => if (state.cause == .server and state.flags.no_fast)
             textOf("Gateway error · retrying without Fast (try {d})", .{state.attempt})
         else
@@ -2919,61 +2944,70 @@ test "a resumed request keeps its run of blocks" {
     try testing.expectEqualStrings("Blocked by the content filter · retrying (2/3)", resend.status.?.text.slice());
 }
 
-test "refusal fallback counts two resends, switches once, and respects stop and resume" {
-    const cases = [_]struct { seq: []const Failure.Refusal, sends: usize, fb: bool }{
-        .{ .seq = &.{ .fallback, .fallback, .fallback, .fallback }, .sends = 4, .fb = true },
-        .{ .seq = &.{ .retry_only, .retry_only, .retry_only }, .sends = 3, .fb = false },
-        .{ .seq = &.{.stop}, .sends = 1, .fb = false },
-        .{ .seq = &.{ .retry_only, .retry_only, .stop }, .sends = 3, .fb = false },
-        .{ .seq = &.{ .none, .none, .none, .none }, .sends = 4, .fb = false },
+test "refusal fallback counts one resend, cascades up to three, and respects stop and resume" {
+    const cases = [_]struct { seq: []const Failure.Refusal, sends: usize, sw: u8 }{
+        .{ .seq = &.{ .fallback, .fallback, .fallback, .fallback, .fallback }, .sends = 5, .sw = 3 },
+        .{ .seq = &.{ .retry_only, .retry_only }, .sends = 2, .sw = 0 },
+        .{ .seq = &.{.stop}, .sends = 1, .sw = 0 },
+        .{ .seq = &.{ .retry_only, .stop }, .sends = 2, .sw = 0 },
+        .{ .seq = &.{ .none, .none, .none, .none }, .sends = 4, .sw = 0 },
     };
     for (cases) |c| {
         var s: State = .{};
-        try testing.expect(!step(&s, .{ .start = .{} }, 0).send.?.use_fallback);
+        try testing.expectEqual(@as(u2, 0), step(&s, .{ .start = .{} }, 0).send.?.fallback_switches);
         var sends: usize = 1;
-        var fb = false;
+        var sw: u8 = 0;
         for (c.seq, 0..) |ref, i| {
-            try testing.expectEqual(i >= 2 and !fb, needsRefusalFallback(&s));
-            const p = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = ref } }, (i + 1) * 500);
+            try testing.expectEqual(sw < max_refusal_fallbacks and (sw > 0 or i >= 1), needsRefusalFallback(&s));
+            const from: u2 = @intCast(@min(sw, 3));
+            const to: u2 = @intCast(@min(sw + 1, 3));
+            const p = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = ref, .refusal_from = from, .refusal_to = to } }, (i + 1) * 500);
             if (p.send) |send| {
                 try testing.expect(p.save != null and decode(p.save.?) != null);
                 sends += 1;
-                fb = fb or send.use_fallback;
-                if (ref == .fallback) try testing.expectEqualStrings(if (i == 0) "Blocked by the content filter · retrying (1/2)" else if (i == 1) "Blocked by the content filter · retrying (2/2)" else "Opus 5.6 refused · trying Opus 5.5", p.status.?.text.slice());
+                sw = send.fallback_switches;
+                if (ref == .fallback) {
+                    const want = switch (i) {
+                        0 => "Blocked by the content filter · retrying (1/1)",
+                        1 => "Opus 5.6 refused · trying Opus 5.5",
+                        2 => "Opus 5.5 refused · trying Opus 5",
+                        else => "Opus 5 refused · trying Opus 4.8",
+                    };
+                    try testing.expectEqualStrings(want, p.status.?.text.slice());
+                }
             } else try testing.expectEqual(Status.Need.content_filter, p.status.?.need.?);
         }
-        try testing.expect(sends == c.sends and fb == c.fb and s.phase == .need_user);
+        try testing.expect(sends == c.sends and sw == c.sw and s.phase == .need_user);
     }
     var s: State = .{};
     _ = step(&s, .{ .start = .{} }, 0);
     _ = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, 100);
     _ = fail(&s, .offline, 200);
     var t = tickUntilSend(&s, 200).at_ms;
-    _ = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, t + 10);
     try testing.expect(needsRefusalFallback(&s));
     _ = fail(&s, .server, t + 20);
     t = tickUntilSend(&s, t + 20).at_ms;
     try testing.expect(!needsRefusalFallback(&s));
-    try testing.expect(step(&s, .{ .start = .{ .fallback_used = true } }, t + 30).send.?.use_fallback);
+    try testing.expectEqual(@as(u2, 3), step(&s, .{ .start = .{ .fallback_switches = 3 } }, t + 30).send.?.fallback_switches);
     try testing.expectEqual(Status.Need.content_filter, step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .fallback } }, t + 40).status.?.need.?);
-    try testing.expect(step(&s, .user_continue, t + 50).send.?.use_fallback);
+    try testing.expectEqual(@as(u2, 3), step(&s, .user_continue, t + 50).send.?.fallback_switches);
     _ = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .stop } }, t + 60);
-    try testing.expect(!step(&s, .model_picked, t + 70).send.?.use_fallback);
+    try testing.expectEqual(@as(u2, 0), step(&s, .model_picked, t + 70).send.?.fallback_switches);
     const rec = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, t + 80).save.?;
     var r: State = .{};
-    try testing.expect(rec.len == 32 and !step(&r, .{ .start = .{ .resume_from = rec, .fallback_used = true } }, 10).send.?.use_fallback);
-    // Polled model pick + transient failure clears fallback_used, and `.none` after fallback omits fallback status.
+    try testing.expect(rec.len == 32 and step(&r, .{ .start = .{ .resume_from = rec, .fallback_switches = 2 } }, 10).send.?.fallback_switches == 0);
+    // Polled model pick + transient failure clears fallback_switches, and `.none` after fallback omits fallback status.
     var pstate: State = .{};
-    _ = step(&pstate, .{ .start = .{ .fallback_used = true } }, 0);
+    _ = step(&pstate, .{ .start = .{ .fallback_switches = 2 } }, 0);
     _ = fail(&pstate, .sign_in, 1_000);
-    try testing.expect(step(&pstate, .tick, 1_000 + sign_in_poll_ms).send.?.use_fallback);
+    try testing.expectEqual(@as(u2, 2), step(&pstate, .tick, 1_000 + sign_in_poll_ms).send.?.fallback_switches);
     _ = step(&pstate, .model_picked, 1_500 + sign_in_poll_ms);
     _ = fail(&pstate, .server, 2_000 + sign_in_poll_ms);
-    try testing.expect(!tickUntilSend(&pstate, 2_000 + sign_in_poll_ms).plan.send.?.use_fallback);
+    try testing.expectEqual(@as(u2, 0), tickUntilSend(&pstate, 2_000 + sign_in_poll_ms).plan.send.?.fallback_switches);
     var nstate: State = .{};
-    _ = step(&nstate, .{ .start = .{ .fallback_used = true } }, 0);
+    _ = step(&nstate, .{ .start = .{ .fallback_switches = 1 } }, 0);
     const none_plan = step(&nstate, .{ .failed = .{ .kind = .content_filter, .refusal = .none } }, 100);
-    try testing.expect(none_plan.send.?.use_fallback and !std.mem.eql(u8, none_plan.status.?.text.slice(), refusal_fallback_status));
+    try testing.expect(none_plan.send.?.fallback_switches == 1 and !isRefusalFallbackStatus(none_plan.status.?.text.slice()));
 }
 
 // Simulation: random hosts that follow fx's side of the contract, with
@@ -3242,8 +3276,7 @@ test "simulation: refusal fallback invariants hold across seeded sequences" {
         var s: State = .{};
         var now: u64 = 1_000;
         var saved = step(&s, .{ .start = .{} }, now).save.?;
-        var fb = false;
-        var sw: usize = 0;
+        var sw: u8 = 0;
         var none_run: usize = 0;
         for (0..32) |_| {
             const was_send = s.phase == .sending;
@@ -3269,10 +3302,9 @@ test "simulation: refusal fallback invariants hold across seeded sequences" {
             }
             if (ev == .closing) {
                 s = .{};
-                fb = false;
                 sw = 0;
                 now += 5_000;
-                p = step(&s, .{ .start = .{ .resume_from = saved, .fallback_used = fb } }, now);
+                p = step(&s, .{ .start = .{ .resume_from = saved, .fallback_switches = sw } }, now);
                 if (p.save) |rec| {
                     try testing.expect(rec.len == 32 and decode(rec) != null);
                     saved = rec;
@@ -3280,24 +3312,23 @@ test "simulation: refusal fallback invariants hold across seeded sequences" {
             }
             if (p.status) |st| try testing.expect(columns(st.short.slice()) <= 46 and std.mem.findScalar(u8, st.text.slice(), '_') == null);
             if (ev == .failed and was_send and ev.failed.kind == .content_filter and !was_polled_pick) {
-                if (ev.failed.refusal == .none) if (p.status) |st| try testing.expect(!std.mem.eql(u8, st.text.slice(), refusal_fallback_status));
-                if (ev.failed.refusal == .stop or (ev.failed.refusal != .none and fb)) try testing.expect(p.send == null);
+                if (ev.failed.refusal == .none) if (p.status) |st| try testing.expect(!isRefusalFallbackStatus(st.text.slice()));
+                if (ev.failed.refusal == .stop or (ev.failed.refusal != .none and sw >= max_refusal_fallbacks)) try testing.expect(p.send == null);
                 none_run = if (ev.failed.refusal == .none) none_run + 1 else 0;
                 if (none_run > content_filter_resends) try testing.expect(p.send == null);
             } else if (ev == .failed and was_send and ev.failed.kind != .offline) none_run = 0;
             if ((ev == .model_picked and was_need) or (ev == .failed and was_send and was_polled_pick)) {
-                fb = false;
                 sw = 0;
                 none_run = 0;
             } else if (ev == .user_continue and was_need) none_run = 0;
             if (p.send) |send| {
-                try testing.expect(p.save != null and (!fb or send.use_fallback));
-                if (!fb and send.use_fallback) {
+                try testing.expect(p.save != null and send.fallback_switches >= sw);
+                if (send.fallback_switches > sw) {
                     try testing.expect(ev == .failed and ev.failed.kind == .content_filter and ev.failed.refusal == .fallback);
-                    sw += 1;
+                    try testing.expectEqual(sw + 1, send.fallback_switches);
                 }
-                fb = fb or send.use_fallback;
-                try testing.expect(sw <= 1);
+                sw = send.fallback_switches;
+                try testing.expect(sw <= max_refusal_fallbacks);
             }
             if (p.finish != null) break;
         }
