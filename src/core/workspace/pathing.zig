@@ -99,29 +99,43 @@ pub fn directoryIdentity(
     return fileIdentity(try descriptorDevice(dir.handle), stat);
 }
 
+pub const FileStamp = struct { identity: file_mutation_contract.FileIdentity, size: u64, mtime_ns: i96, ctime_ns: i96 };
+const StampChange = enum { missing, identity, size, mtime, ctime };
+pub fn stampChanged(before: FileStamp, after: ?FileStamp) ?StampChange {
+    const cur = after orelse return .missing;
+    if (!std.meta.eql(cur.identity, before.identity)) return .identity;
+    return if (cur.size != before.size) .size else if (cur.mtime_ns != before.mtime_ns) .mtime else if (cur.ctime_ns != before.ctime_ns) .ctime else null;
+}
+pub fn pathStampNoFollow(path: []const u8) std.Io.Dir.StatFileError!FileStamp {
+    return pathStampImpl(path, false);
+}
+fn fileStamp(device: u64, stat: std.Io.File.Stat) FileStamp {
+    return .{ .identity = fileIdentity(device, stat), .size = stat.size, .mtime_ns = stat.mtime.nanoseconds, .ctime_ns = stat.ctime.nanoseconds };
+}
+
 /// The identity of the file that `path` names, through any symlinks. Its device, inode, and
 /// kind come from one stat, so they describe one file, and the path is never opened.
 pub fn pathIdentity(path: []const u8) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
-    return pathIdentityImpl(path, true);
+    return (try pathStampImpl(path, true)).identity;
 }
 
 pub fn pathIdentityNoFollow(path: []const u8) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
-    return pathIdentityImpl(path, false);
+    return (try pathStampImpl(path, false)).identity;
 }
 
-fn pathIdentityImpl(path: []const u8, follow: bool) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
+fn pathStampImpl(path: []const u8, follow: bool) std.Io.Dir.StatFileError!FileStamp {
     const io = io_mod.getIo();
     const cwd = std.Io.Dir.cwd();
     switch (builtin_mod.target.os.tag) {
         .linux => {
             const statx = try io_mod.linuxStatx(io, cwd.handle, path, follow);
-            return fileIdentity(linuxDevice(statx.dev_major, statx.dev_minor), try std.Io.Threaded.statFromLinux(&statx));
+            return fileStamp(linuxDevice(statx.dev_major, statx.dev_minor), try std.Io.Threaded.statFromLinux(&statx));
         },
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
             const native = try io_mod.posixStat(io, cwd.handle, path, follow);
-            return fileIdentity(darwinDevice(native.dev), std.Io.Threaded.statFromPosix(&native));
+            return fileStamp(darwinDevice(native.dev), std.Io.Threaded.statFromPosix(&native));
         },
-        else => return fileIdentity(0, try io_mod.statFile(cwd, path, .{ .follow_symlinks = follow })),
+        else => return fileStamp(0, try io_mod.statFile(cwd, path, .{ .follow_symlinks = follow })),
     }
 }
 
@@ -2915,4 +2929,160 @@ test "bounded resolver applies .. in an intermediate symlink's target after the 
             resolveFileMutationTargetBounded(workspace, "escape/target.txt", mode, &primary, &secondary, &components),
         );
     }
+}
+
+test "stampChanged detects every field change and preserves priority order" {
+    const base: FileStamp = .{
+        .identity = .{ .device = 1, .inode = 2, .kind = .file },
+        .size = 10,
+        .mtime_ns = 100,
+        .ctime_ns = 200,
+    };
+    try std.testing.expectEqual(@as(?StampChange, null), stampChanged(base, base));
+    try std.testing.expectEqual(@as(?StampChange, .missing), stampChanged(base, null));
+
+    var dev = base;
+    dev.identity.device = 9;
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(base, dev));
+    var ino = base;
+    ino.identity.inode = 9;
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(base, ino));
+    var kind = base;
+    kind.identity.kind = .sym_link;
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(base, kind));
+
+    var sz = base;
+    sz.size = 11;
+    try std.testing.expectEqual(@as(?StampChange, .size), stampChanged(base, sz));
+    var mt = base;
+    mt.mtime_ns = 101;
+    try std.testing.expectEqual(@as(?StampChange, .mtime), stampChanged(base, mt));
+    var ct = base;
+    ct.ctime_ns = 201;
+    try std.testing.expectEqual(@as(?StampChange, .ctime), stampChanged(base, ct));
+
+    // Priority: identity > size > mtime > ctime.
+    const all_diff: FileStamp = .{
+        .identity = .{ .device = 2, .inode = 3, .kind = .directory },
+        .size = 20,
+        .mtime_ns = 101,
+        .ctime_ns = 201,
+    };
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(base, all_diff));
+    var sz_mt_ct = base;
+    sz_mt_ct.size = 20;
+    sz_mt_ct.mtime_ns = 101;
+    sz_mt_ct.ctime_ns = 201;
+    try std.testing.expectEqual(@as(?StampChange, .size), stampChanged(base, sz_mt_ct));
+    var mt_ct = base;
+    mt_ct.mtime_ns = 101;
+    mt_ct.ctime_ns = 201;
+    try std.testing.expectEqual(@as(?StampChange, .mtime), stampChanged(base, mt_ct));
+}
+
+test "pathStampNoFollow reflects in-place overwrite and atomic rename" {
+    if (comptime builtin_mod.target.os.tag == .wasi) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestFile(tmp.dir, "target.txt", "OLD_CONTENT\n");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const target = try std.Io.Dir.path.join(arena, &.{ root, "target.txt" });
+
+    const s0 = try pathStampNoFollow(target);
+    try std.testing.expectEqual(@as(?StampChange, null), stampChanged(s0, try pathStampNoFollow(target)));
+
+    try writeTestFile(tmp.dir, "target.txt", "NEW_INPLACE_LONGER\n");
+    const s1 = try pathStampNoFollow(target);
+    try std.testing.expectEqual(@as(?StampChange, .size), stampChanged(s0, s1));
+
+    try writeTestFile(tmp.dir, "tmp.txt", "NEW_RENAME_LONGER\n");
+    try tmp.dir.rename("tmp.txt", tmp.dir, "target.txt", io_mod.getIo());
+    const s2 = try pathStampNoFollow(target);
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(s1, s2));
+}
+
+test "stale_read_stamp saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").stale_read_stamp, 256);
+}
+
+test "stale_read_stamp preserves equality and priority invariants on fuzzed bytes" {
+    const Ctx = struct {
+        const buffer_bytes = 256;
+
+        fn readInt(comptime T: type, data: []const u8, pos: *usize) T {
+            const U = if (T == i96) u96 else u64;
+            const n = @divExact(@bitSizeOf(T), 8);
+            var acc: U = 0;
+            for (0..n) |i| {
+                const byte: U = if (pos.* < data.len) blk: {
+                    const v = data[pos.*];
+                    pos.* += 1;
+                    break :blk v;
+                } else 0;
+                acc |= byte << @intCast(i * 8);
+            }
+            return @bitCast(acc);
+        }
+
+        fn readStamp(data: []const u8, pos: *usize) FileStamp {
+            const kinds = std.enums.values(std.Io.File.Kind);
+            const kind_byte = if (pos.* < data.len) blk: {
+                const v = data[pos.*];
+                pos.* += 1;
+                break :blk v;
+            } else 0;
+            return .{
+                .identity = .{
+                    .device = readInt(u64, data, pos),
+                    .inode = readInt(u64, data, pos),
+                    .kind = kinds[kind_byte % kinds.len],
+                },
+                .size = readInt(u64, data, pos),
+                .mtime_ns = readInt(i96, data, pos),
+                .ctime_ns = readInt(i96, data, pos),
+            };
+        }
+
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [buffer_bytes]u8 = undefined;
+            const len = smith.slice(&buf);
+            const data = buf[0..len];
+            var pos: usize = 0;
+            const missing = pos < data.len and (data[pos] & 1) != 0;
+            if (pos < data.len) pos += 1;
+            const before = readStamp(data, &pos);
+            const after = readStamp(data, &pos);
+            try std.testing.expectEqual(@as(?StampChange, null), stampChanged(before, before));
+            try std.testing.expectEqual(@as(?StampChange, .missing), stampChanged(before, null));
+            if (missing) return;
+            const got = stampChanged(before, after);
+            try std.testing.expectEqual(got, stampChanged(before, after));
+            try std.testing.expectEqual(got, stampChanged(after, before));
+            const same_id = before.identity.device == after.identity.device and
+                before.identity.inode == after.identity.inode and
+                before.identity.kind == after.identity.kind;
+            const expected: ?StampChange = if (!same_id)
+                .identity
+            else if (before.size != after.size)
+                .size
+            else if (before.mtime_ns != after.mtime_ns)
+                .mtime
+            else if (before.ctime_ns != after.ctime_ns)
+                .ctime
+            else
+                null;
+            try std.testing.expectEqual(expected, got);
+        }
+    };
+    try std.testing.fuzz({}, Ctx.run, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x01",
+            "\x00",
+            "\x00\x01\x02\x03\x04\x05\x06\x07\x08",
+        }) ++ @import("fuzz_corpus").stale_read_stamp.*),
+    });
 }

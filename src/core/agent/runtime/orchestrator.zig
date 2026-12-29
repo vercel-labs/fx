@@ -39,6 +39,7 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
+const collections = @import("../../shared/collections.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_depth = @import("../../shared/json_depth.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
@@ -15365,9 +15366,43 @@ const PendingCallScope = struct {
     saved_observer: @FieldType(runtime_tool_batch.StepBatchState, "observer") = null,
     observer_emitted: usize = 0,
     hook_replaced_bits: u64 = 0,
+    read_stamps: collections.List(ReadStamp) = .empty,
+    const ReadStamp = struct { call_index: usize, path: []const u8, stamp: pathing.FileStamp }; // `path` owned by `arena`
 
     fn slotCall(self: *const PendingCallScope, slot: *const PendingCallSlot) ToolCall {
         return self.effective_calls[slot.call_index];
+    }
+    noinline fn recordReadStamp(self: *PendingCallScope, scratch: Allocator, call_index: usize, call: ToolCall) Allocator.Error!void {
+        if (comptime build_options.libfx or host_target.is_wasm) return;
+        if ((self.deps.tool_registry.lookup(call.name) orelse return).executor_kind != .read_file) return;
+        const val = std.json.parseFromSliceLeaky(std.json.Value, scratch, call.arguments_json, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+        const raw = if (val == .object) tool_args.requiredStringArg(val.object, "path") catch return else return;
+        const resolved = pathing.resolveWorkspaceOrExternalPath(scratch, self.config.workspace_root, raw) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+        const stamp = pathing.pathStampNoFollow(resolved) catch return;
+        try self.read_stamps.append(self.arena, .{ .call_index = call_index, .path = try self.arena.dupe(u8, resolved), .stamp = stamp });
+    }
+    noinline fn checkStaleReads(self: *PendingCallScope, limit: usize, match_path: ?[]const u8, match_id: ?file_mutation_contract.FileIdentity) void {
+        if (comptime build_options.libfx or host_target.is_wasm) return;
+        var i: usize = 0;
+        while (i < self.read_stamps.items.len) {
+            const s = self.read_stamps.items[i];
+            const hit = if (match_path) |p| std.mem.eql(u8, s.path, p) or (match_id != null and std.meta.eql(match_id.?, s.stamp.identity)) else s.call_index < limit;
+            if (!hit) i += 1 else if (self.read_stamps.swapRemove(i).call_index < self.effective_calls.len) if (pathing.stampChanged(s.stamp, pathing.pathStampNoFollow(s.path) catch null)) |reason| {
+                const call_id = self.effective_calls[s.call_index].id;
+                for (self.within_turn_suffix.items[self.step_results_base..]) |*msg| if (msg.role == .tool and std.mem.eql(u8, msg.tool_call_id orelse "", call_id) and msg.tool_result_status == .success) {
+                    msg.content = types.stale_concurrent_read_tool_result_output;
+                    msg.tool_result_status = .failure;
+                    msg.tool_result_memory = null;
+                    if (s.call_index < 64) self.hook_replaced_bits |= @as(u64, 1) << @intCast(s.call_index);
+                    debug_trace.eventf("tool", "stale_concurrent_read", self.step_ctx, "call_id={s} reason={t}", .{ call_id, reason });
+                    break;
+                };
+            };
+        }
+    }
+    noinline fn retireReadStampsForMutation(self: *PendingCallScope, target_path: []const u8, target_id: ?file_mutation_contract.FileIdentity) void {
+        if (comptime build_options.libfx or host_target.is_wasm) return;
+        self.checkStaleReads(0, target_path, target_id);
     }
 
     noinline fn push(self: *PendingCallScope, slot: *PendingCallSlot) void {
@@ -15381,6 +15416,7 @@ const PendingCallScope = struct {
     }
 
     noinline fn flushObserverEvents(self: *PendingCallScope) void {
+        if (self.read_stamps.items.len > 0) self.checkStaleReads(if (self.len > 0) self.slots[0].call_index else self.effective_calls.len, null, null);
         const saved = self.saved_observer orelse return;
         const limit = if (self.len > 0) self.slots[0].call_index else self.effective_calls.len;
         const slice = self.within_turn_suffix.items[self.step_results_base..];
@@ -15390,7 +15426,7 @@ const PendingCallScope = struct {
             const ci = self.callIndexOf(msg.tool_call_id orelse "");
             if (ci >= limit) break;
             if (ci < self.effective_calls.len) {
-                const replaced = if (ci < 64) (self.hook_replaced_bits & (@as(u64, 1) << @intCast(ci))) != 0 else false;
+                const replaced = if (ci < 64) (self.hook_replaced_bits & (@as(u64, 1) << @intCast(ci))) != 0 else (msg.tool_result_status == .failure and std.mem.eql(u8, msg.content orelse "", types.stale_concurrent_read_tool_result_output));
                 saved.emit(.{ .tool_result = .{ .call = self.effective_calls[ci], .output = msg.content orelse "", .status = msg.tool_result_status orelse .success, .hook_replaced = replaced } });
             }
         }
@@ -15606,7 +15642,10 @@ const PendingCallScope = struct {
     }
 
     noinline fn cancelAndPrepend(self: *PendingCallScope, later: []const ToolCall) ![]const ToolCall {
-        if (self.len == 0) return later;
+        if (self.len == 0) {
+            if (self.read_stamps.items.len > 0) self.checkStaleReads(self.effective_calls.len, null, null);
+            return later;
+        }
         var out = try self.arena.alloc(ToolCall, self.len + later.len);
         var n: usize = 0;
         for (self.slots[0..self.len]) |s| if (s.finished == null) {
@@ -15614,6 +15653,7 @@ const PendingCallScope = struct {
             n += 1;
         };
         self.cancelAllAndJoin();
+        if (self.read_stamps.items.len > 0) self.checkStaleReads(self.effective_calls.len, null, null);
         @memcpy(out[n .. n + later.len], later);
         return out[0 .. n + later.len];
     }
@@ -20931,6 +20971,7 @@ fn processQueuedPromptLoop(
                     // Keep parallel attempt copies on a batch-scoped arena so
                     // large results (such as tool images) are released when the
                     // batch scope exits instead of lingering on the turn arena.
+                    if (parallel_group.kind == .read_only and pending_scope.len > 0) for (executable_calls.items) |c| try pending_scope.recordReadStamp(tool_call_arena, pending_scope.callIndexOf(c.id), c);
                     parallel_scope.parallel_run_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
                     const parallel_run_alloc = parallel_scope.parallel_run_arena.?.allocator();
                     if (comptime host_target.is_wasm) {
@@ -22220,6 +22261,8 @@ fn processQueuedPromptLoop(
             }
 
             if (pending_scope.len > 0 and try pending_scope.syncForCall(call_allocator, execution_call, true, &steering_yielded, finalization, &job, partial_assistant, &interrupted_persisted, stop_state, &finish_trace, effective_tool_calls[tool_call_index..])) return;
+            if (pending_scope.read_stamps.items.len > 0 and execution_authority == .file_mutation) pending_scope.retireReadStampsForMutation(execution_authority.file_mutation.policy_targets.canonical_target_path, if (execution_authority.file_mutation.policy_targets.items.len > 0) execution_authority.file_mutation.policy_targets.items[0].expected_identity else null);
+            if (pending_scope.len > 0) try pending_scope.recordReadStamp(tool_call_arena, tool_call_index, tool_call);
             debug_trace.eventf("tool", "before_tool_execution", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
             debug_trace.eventf("tool", "execution_start", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
             recordToolActivity(deps, tool_call, .started, step_ctx);
