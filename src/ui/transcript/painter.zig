@@ -1317,6 +1317,13 @@ fn resolveResizeHistoryTarget(
 ) !?u32 {
     if (comptime !@hasField(@TypeOf(self.*), "resize_history_row_delta")) return null;
     const row_delta = self.resize_history_row_delta orelse return null;
+    const reset_pending = if (comptime @hasField(@TypeOf(self.*), "terminal_reset_pending"))
+        self.terminal_reset_pending
+    else
+        false;
+    if (comptime @hasField(@TypeOf(self.*), "transcript_commit_state")) {
+        if (reset_pending and self.transcript_commit_state == .invalid) return null;
+    }
 
     var committed_offset: u32 = 0;
     var exact_measured_target: ?u32 = null;
@@ -1490,7 +1497,7 @@ fn resolveResizeHistoryTarget(
             {
                 prepared.measured_history_origin_consumed = true;
                 const total_visual_rows = prepared.sourceTotalVisualRows();
-                if (origin.source_visual_offset <= total_visual_rows) {
+                if (origin.source_visual_offset < total_visual_rows) {
                     trace_origin_action = "restore";
                     debug_trace.logf(
                         "resize",
@@ -1548,7 +1555,7 @@ fn resolveResizeHistoryTarget(
             committed_offset,
         },
     );
-    const target = preserveWelcomeReplayBoundary(
+    var target = preserveWelcomeReplayBoundary(
         measured_target,
         row_delta,
         source.welcome_boundary,
@@ -1560,9 +1567,16 @@ fn resolveResizeHistoryTarget(
     // viewport past the tail start and leave the screen blank.
     if (source.finality.assistant_tail_start) |tail_start| {
         const tail_visual_offset = visualRowsBeforeFlowOffset(prepared, tail_start);
-        return @min(target, tail_visual_offset);
+        target = @min(target, tail_visual_offset);
     }
-    return target;
+    const total_visual_rows = prepared.sourceTotalVisualRows();
+    const overshoot = total_visual_rows > 0 and target >= total_visual_rows;
+    if (overshoot) target = total_visual_rows - 1;
+    if ((overshoot and reset_pending) or target != measured_target) {
+        start_flow_offset.* = null;
+        if (prepared.measured_history_origin) |*origin| origin.endpoint = null;
+    }
+    return if (overshoot and reset_pending) null else target;
 }
 
 pub fn visualRowsBeforeFlowOffset(
@@ -1802,16 +1816,16 @@ fn prepareTranscriptSurfacePaintInternal(
                     viewport_selection_snapshot.partial_skip_rows,
                 },
             );
+            if (measured_start_flow_offset) |flow_offset| {
+                prepared.projection_start_flow_offset = flow_offset;
+                try replacePreparedProjectionResumeBytesForFlowOffset(
+                    alloc,
+                    &prepared,
+                    self.layout.cols,
+                    flow_offset,
+                );
+            }
         }
-    }
-    if (measured_start_flow_offset) |flow_offset| {
-        prepared.projection_start_flow_offset = flow_offset;
-        try replacePreparedProjectionResumeBytesForFlowOffset(
-            alloc,
-            &prepared,
-            self.layout.cols,
-            flow_offset,
-        );
     }
     if (comptime @hasDecl(@TypeOf(self.*), "stableTranscriptProjectionForFlow")) {
         if (!viewport_selection_snapshot.split_active and
@@ -4946,4 +4960,573 @@ fn prepareTranscriptDocumentAppendForTest(
         },
         true,
     );
+}
+
+const ResizeHistoryTargetTestHost = struct {
+    const State = enum { invalid, stable, recovering };
+    layout: types.Layout,
+    committed_frame_layout: struct {
+        terminal_cols: u16,
+        terminal_rows: u16,
+    },
+    resize_history_row_delta: ?i32 = null,
+    terminal_reset_pending: bool = false,
+    transcript_commit_state: State = .invalid,
+    stable_selection: ?ViewportSelection = null,
+    stable_visual_offset: u32 = 0,
+    stable_origin: ?MeasuredHistoryOrigin = null,
+    origin_projection: ?MeasuredHistoryOriginProjection = null,
+    recovery_accepted_visual_offset: ?u32 = null,
+    recovery_source_cols: u16 = 0,
+    recovery_flow_matches: bool = true,
+
+    const StableProjection = struct {
+        selection: ViewportSelection,
+        visual_offset: u32,
+        measured_history_origin: ?MeasuredHistoryOrigin = null,
+    };
+
+    const MeasuredProjection = union(enum) {
+        stable,
+        recovering: struct {
+            accepted_visual_offset: u32,
+            source_cols: u16,
+        },
+    };
+
+    pub fn measuredHistoryOriginForFlow(self: *const ResizeHistoryTargetTestHost, _: []const u8) ?MeasuredHistoryOriginProjection {
+        return self.origin_projection;
+    }
+
+    pub fn measuredResizeProjectionForFlow(self: *const ResizeHistoryTargetTestHost, _: []const u8) ?MeasuredProjection {
+        return switch (self.transcript_commit_state) {
+            .invalid => null,
+            .stable => if (self.stable_selection != null) .stable else null,
+            .recovering => if (self.recovery_flow_matches and self.recovery_source_cols > 0)
+                if (self.recovery_accepted_visual_offset) |offset|
+                    .{ .recovering = .{
+                        .accepted_visual_offset = offset,
+                        .source_cols = self.recovery_source_cols,
+                    } }
+                else
+                    null
+            else
+                null,
+        };
+    }
+
+    pub fn stableTranscriptProjectionForFlow(self: *const ResizeHistoryTargetTestHost, _: []const u8) ?StableProjection {
+        if (self.transcript_commit_state != .stable) return null;
+        const selection = self.stable_selection orelse return null;
+        return .{
+            .selection = selection,
+            .visual_offset = self.stable_visual_offset,
+            .measured_history_origin = self.stable_origin,
+        };
+    }
+};
+
+fn testInitPreparedForResizeHistory(batch: *const TestTranscriptBatch) PreparedTranscriptSurfacePaint {
+    return .{
+        .bytes = batch.transcript_bytes,
+        .source_visible_lines = batch.lines,
+        .source_line_visual_rows = batch.line_visual_rows,
+        .selection = .{
+            .top_row = 1,
+            .bottom_row = 8,
+            .start_line = 0,
+            .partial_skip_rows = 0,
+            .line_count = batch.lines.len,
+        },
+        .total_lines = batch.lines.len,
+        .transcript_ends_with_newline = batch.ends_with_newline,
+    };
+}
+
+fn testEmptyResizeHistorySource(bytes: []u8, cols: u16) TranscriptPreparationSource {
+    return .{
+        .bytes = bytes,
+        .preview = .{ .natural_visual_rows = 1 },
+        .tail_kind = null,
+        .replaceable_last_line = false,
+        .replaceable_start = 0,
+        .replaceable_row = 1,
+        .welcome_cut_line = null,
+        .welcome_boundary = null,
+        .cols = cols,
+    };
+}
+
+fn testBuildNumberedFlow(alloc: Allocator, line_count: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    for (0..line_count) |index| {
+        try out.writer.print("row {d:0>3}\n", .{index});
+    }
+    return out.toOwnedSlice();
+}
+
+test "resize history target bounds overshoot by reset state and zero-delta restore" {
+    const alloc = std.testing.allocator;
+    const flow = try testBuildNumberedFlow(alloc, 37);
+    defer alloc.free(flow);
+    var batch = try transcriptTestBatch(alloc, flow, 24);
+    defer batch.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 37), batch.lines.len);
+
+    const source = testEmptyResizeHistorySource(batch.transcript_bytes, 24);
+    const stable_sel = ViewportSelection{
+        .top_row = 1,
+        .bottom_row = 8,
+        .start_line = 0,
+        .partial_skip_rows = 0,
+        .line_count = batch.lines.len,
+    };
+
+    // Overshoot during pending reset returns null so the caller uses the full
+    // natural viewport (start_line 29, 0 unused rows for 37 rows / 8 visible).
+    {
+        var host = ResizeHistoryTargetTestHost{
+            .layout = testLayout(24, 12, 8),
+            .committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 40 },
+            .resize_history_row_delta = 80,
+            .terminal_reset_pending = true,
+            .transcript_commit_state = .stable,
+            .stable_selection = stable_sel,
+        };
+        var prepared = testInitPreparedForResizeHistory(&batch);
+        defer prepared.deinit(alloc);
+        var start_flow_offset: ?usize = null;
+        try std.testing.expectEqual(
+            @as(?u32, null),
+            try resolveResizeHistoryTarget(&host, alloc, &prepared, batch.transcript_bytes, &source, &start_flow_offset),
+        );
+    }
+
+    // Overshoot during light resize clamps to the final visual row (36).
+}
+
+test "resize history target clamps light-resize overshoot to final visual row" {
+    const alloc = std.testing.allocator;
+    const flow = try testBuildNumberedFlow(alloc, 37);
+    defer alloc.free(flow);
+    var batch = try transcriptTestBatch(alloc, flow, 24);
+    defer batch.deinit(alloc);
+    var source = testEmptyResizeHistorySource(batch.transcript_bytes, 24);
+    const stable_sel = ViewportSelection{
+        .top_row = 1,
+        .bottom_row = 8,
+        .start_line = 0,
+        .partial_skip_rows = 0,
+        .line_count = batch.lines.len,
+    };
+
+    {
+        var host = ResizeHistoryTargetTestHost{
+            .layout = testLayout(24, 12, 8),
+            .committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 40 },
+            .resize_history_row_delta = 80,
+            .terminal_reset_pending = false,
+            .transcript_commit_state = .stable,
+            .stable_selection = stable_sel,
+        };
+        var prepared = testInitPreparedForResizeHistory(&batch);
+        defer prepared.deinit(alloc);
+        var start_flow_offset: ?usize = null;
+        try std.testing.expectEqual(
+            @as(?u32, 36),
+            try resolveResizeHistoryTarget(&host, alloc, &prepared, batch.transcript_bytes, &source, &start_flow_offset),
+        );
+    }
+
+    // Exact boundary (target == total_visual_rows) behaves as overshoot;
+    // empty trailing assistant tail nomination (tail_start == bytes.len) does too.
+    for ([_]?usize{ null, batch.transcript_bytes.len }) |tail_start| {
+        source.finality.assistant_tail_start = tail_start;
+        for ([_]bool{ true, false }) |reset_pending| {
+            var host = ResizeHistoryTargetTestHost{
+                .layout = testLayout(24, 12, 8),
+                .committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 40 },
+                .resize_history_row_delta = 37,
+                .terminal_reset_pending = reset_pending,
+                .transcript_commit_state = .stable,
+                .stable_selection = stable_sel,
+            };
+            var prepared = testInitPreparedForResizeHistory(&batch);
+            defer prepared.deinit(alloc);
+            var start_flow_offset: ?usize = null;
+            const expected: ?u32 = if (reset_pending) null else 36;
+            try std.testing.expectEqual(
+                expected,
+                try resolveResizeHistoryTarget(&host, alloc, &prepared, batch.transcript_bytes, &source, &start_flow_offset),
+            );
+        }
+    }
+    source.finality.assistant_tail_start = null;
+
+    // Zero-delta restore whose stored origin sits at total_visual_rows rebases
+    // to null instead of returning an all-blank offset.
+}
+
+test "resize history target zero-delta restore rebases at end and zero visual rows" {
+    const alloc = std.testing.allocator;
+    const flow = try testBuildNumberedFlow(alloc, 37);
+    defer alloc.free(flow);
+    var batch = try transcriptTestBatch(alloc, flow, 24);
+    defer batch.deinit(alloc);
+    const source = testEmptyResizeHistorySource(batch.transcript_bytes, 24);
+    const stable_sel = ViewportSelection{
+        .top_row = 1,
+        .bottom_row = 8,
+        .start_line = 0,
+        .partial_skip_rows = 0,
+        .line_count = batch.lines.len,
+    };
+
+    {
+        var host = ResizeHistoryTargetTestHost{
+            .layout = testLayout(80, 12, 8),
+            .committed_frame_layout = .{ .terminal_cols = 40, .terminal_rows = 12 },
+            .resize_history_row_delta = 0,
+            .terminal_reset_pending = false,
+            .transcript_commit_state = .stable,
+            .stable_selection = stable_sel,
+            .origin_projection = .{
+                .origin = .{ .source_cols = 80, .source_visual_offset = 37 },
+                .current_cols = 40,
+            },
+        };
+        var prepared = testInitPreparedForResizeHistory(&batch);
+        defer prepared.deinit(alloc);
+        var start_flow_offset: ?usize = null;
+        try std.testing.expectEqual(
+            @as(?u32, null),
+            try resolveResizeHistoryTarget(&host, alloc, &prepared, batch.transcript_bytes, &source, &start_flow_offset),
+        );
+        try std.testing.expect(prepared.measured_history_origin_consumed);
+    }
+
+    // Synthetic zero visual rows must not panic, underflow, or restore offset 0.
+}
+
+test "resize history target handles synthetic zero visual rows without restoring zero" {
+    const alloc = std.testing.allocator;
+    {
+        var single = try transcriptTestBatch(alloc, "x", 24);
+        defer single.deinit(alloc);
+        single.line_visual_rows[0] = 0;
+        var zero_source = testEmptyResizeHistorySource(single.transcript_bytes, 24);
+        var restore_host = ResizeHistoryTargetTestHost{
+            .layout = testLayout(80, 12, 8),
+            .committed_frame_layout = .{ .terminal_cols = 40, .terminal_rows = 12 },
+            .resize_history_row_delta = 0,
+            .transcript_commit_state = .stable,
+            .origin_projection = .{
+                .origin = .{ .source_cols = 80, .source_visual_offset = 0 },
+                .current_cols = 40,
+            },
+        };
+        var prepared = testInitPreparedForResizeHistory(&single);
+        defer prepared.deinit(alloc);
+        var start_flow_offset: ?usize = null;
+        try std.testing.expectEqual(
+            @as(?u32, null),
+            try resolveResizeHistoryTarget(&restore_host, alloc, &prepared, single.transcript_bytes, &zero_source, &start_flow_offset),
+        );
+
+        for ([_]bool{ false, true }) |reset_pending| {
+            var delta_host = ResizeHistoryTargetTestHost{
+                .layout = testLayout(24, 12, 8),
+                .committed_frame_layout = .{ .terminal_cols = 24, .terminal_rows = 12 },
+                .resize_history_row_delta = 5,
+                .terminal_reset_pending = reset_pending,
+                .transcript_commit_state = .stable,
+            };
+            var prepared_delta = testInitPreparedForResizeHistory(&single);
+            defer prepared_delta.deinit(alloc);
+            var delta_flow_offset: ?usize = null;
+            _ = try resolveResizeHistoryTarget(&delta_host, alloc, &prepared_delta, single.transcript_bytes, &zero_source, &delta_flow_offset);
+        }
+    }
+}
+
+test "resize history target clears measured endpoint when welcome bump overshoots on reset" {
+    const alloc = std.testing.allocator;
+    // A 45-column line splits at 24 cols into [0..24) (2 rows at 16) and
+    // [24..45) (2 rows at 16), while continuous 16-col wrapping takes 3 rows.
+    // row_delta = 3 lands at col 40 inside row 2 (measured_target = total - 1).
+    const line = text_utils.repeat("w", 45);
+    var batch = try transcriptTestBatch(alloc, line, 16);
+    defer batch.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 3), batch.line_visual_rows[0]);
+
+    var source = testEmptyResizeHistorySource(batch.transcript_bytes, 16);
+    source.welcome_boundary = .{ .full_cut_line = 1, .tail_replay_line = 0 };
+
+    var host = ResizeHistoryTargetTestHost{
+        .layout = testLayout(16, 10, 6),
+        .committed_frame_layout = .{ .terminal_cols = 24, .terminal_rows = 10 },
+        .resize_history_row_delta = 3,
+        .terminal_reset_pending = true,
+        .transcript_commit_state = .stable,
+        .stable_selection = .{
+            .top_row = 1,
+            .bottom_row = 6,
+            .start_line = 0,
+            .partial_skip_rows = 0,
+            .line_count = 1,
+        },
+        .stable_visual_offset = 0,
+    };
+    var prepared = testInitPreparedForResizeHistory(&batch);
+    defer prepared.deinit(alloc);
+    var start_flow_offset: ?usize = null;
+    const target = try resolveResizeHistoryTarget(
+        &host,
+        alloc,
+        &prepared,
+        batch.transcript_bytes,
+        &source,
+        &start_flow_offset,
+    );
+    try std.testing.expectEqual(@as(?u32, null), target);
+    try std.testing.expectEqual(@as(?usize, null), start_flow_offset);
+    try std.testing.expectEqual(@as(?MeasuredHistoryEndpoint, null), prepared.measured_history_origin.?.endpoint);
+}
+
+test "resize history target fuzz invariants with fixed seed" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(20261229);
+    const rng = prng.random();
+
+    const BoundaryCase = struct {
+        line_count: usize,
+        long_line: bool,
+        zero_visual_rows: bool,
+        row_delta: i32,
+        reset_pending: bool,
+        anchor_state: ResizeHistoryTargetTestHost.State,
+        empty_view: bool,
+        use_tail: bool,
+        tail_at_end: bool,
+        use_welcome: bool,
+        source_cols: u16,
+        target_cols: u16,
+    };
+    const boundaries = [_]BoundaryCase{
+        .{ .line_count = 1, .long_line = false, .zero_visual_rows = true, .row_delta = 0, .reset_pending = false, .anchor_state = .stable, .empty_view = true, .use_tail = false, .tail_at_end = false, .use_welcome = false, .source_cols = 40, .target_cols = 80 },
+        .{ .line_count = 1, .long_line = false, .zero_visual_rows = true, .row_delta = 200, .reset_pending = true, .anchor_state = .stable, .empty_view = true, .use_tail = false, .tail_at_end = false, .use_welcome = false, .source_cols = 40, .target_cols = 20 },
+        .{ .line_count = 37, .long_line = false, .zero_visual_rows = false, .row_delta = 200, .reset_pending = true, .anchor_state = .stable, .empty_view = false, .use_tail = false, .tail_at_end = false, .use_welcome = false, .source_cols = 80, .target_cols = 24 },
+        .{ .line_count = 37, .long_line = false, .zero_visual_rows = false, .row_delta = 37, .reset_pending = false, .anchor_state = .stable, .empty_view = false, .use_tail = true, .tail_at_end = true, .use_welcome = false, .source_cols = 80, .target_cols = 24 },
+        .{ .line_count = 1, .long_line = true, .zero_visual_rows = false, .row_delta = 2, .reset_pending = true, .anchor_state = .stable, .empty_view = false, .use_tail = false, .tail_at_end = false, .use_welcome = true, .source_cols = 24, .target_cols = 16 },
+        .{ .line_count = 12, .long_line = false, .zero_visual_rows = false, .row_delta = 10, .reset_pending = true, .anchor_state = .invalid, .empty_view = false, .use_tail = false, .tail_at_end = false, .use_welcome = false, .source_cols = 80, .target_cols = 40 },
+        .{ .line_count = 200, .long_line = false, .zero_visual_rows = false, .row_delta = -50, .reset_pending = false, .anchor_state = .recovering, .empty_view = true, .use_tail = false, .tail_at_end = false, .use_welcome = true, .source_cols = 60, .target_cols = 40 },
+    };
+
+    const total_runs = boundaries.len + 1000;
+    for (0..total_runs) |run_index| {
+        const is_boundary = run_index < boundaries.len;
+        const zero_visual_rows = if (is_boundary) boundaries[run_index].zero_visual_rows else rng.intRangeAtMost(u8, 0, 39) == 0;
+        const long_line = if (is_boundary) boundaries[run_index].long_line else rng.boolean();
+        const source_cols: u16 = if (is_boundary) boundaries[run_index].source_cols else rng.intRangeAtMost(u16, 12, 60);
+        const target_cols: u16 = if (is_boundary) boundaries[run_index].target_cols else rng.intRangeAtMost(u16, 8, 60);
+        const line_count: usize = if (is_boundary)
+            boundaries[run_index].line_count
+        else if (zero_visual_rows)
+            1
+        else if (long_line)
+            rng.intRangeAtMost(usize, 1, 24)
+        else
+            rng.intRangeAtMost(usize, 1, 200);
+
+        var flow_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer flow_buf.deinit();
+        if (long_line and !zero_visual_rows) {
+            const first_len = rng.intRangeAtMost(usize, 20, 65);
+            for (0..first_len) |i| try flow_buf.writer.writeByte(@intCast('a' + (i % 26)));
+            if (line_count > 1) {
+                try flow_buf.writer.writeByte('\n');
+                for (1..line_count) |i| {
+                    if (i + 1 == line_count and rng.boolean()) {
+                        try flow_buf.writer.print("l{d:0>3}", .{i});
+                    } else {
+                        try flow_buf.writer.print("l{d:0>3}\n", .{i});
+                    }
+                }
+            }
+        } else {
+            for (0..line_count) |i| {
+                if (i + 1 == line_count and rng.boolean()) {
+                    try flow_buf.writer.print("r{d:0>3}", .{i});
+                } else {
+                    try flow_buf.writer.print("r{d:0>3}\n", .{i});
+                }
+            }
+        }
+
+        var batch = try transcriptTestBatch(alloc, flow_buf.written(), target_cols);
+        defer batch.deinit(alloc);
+        if (zero_visual_rows) {
+            for (batch.line_visual_rows) |*vr| vr.* = 0;
+        }
+        const total_visual_rows = totalVisualRows(batch.line_visual_rows);
+
+        const row_delta: i32 = if (is_boundary) boundaries[run_index].row_delta else rng.intRangeAtMost(i32, -50, 200);
+        const reset_pending = if (is_boundary) boundaries[run_index].reset_pending else rng.boolean();
+        const anchor_state: ResizeHistoryTargetTestHost.State = if (is_boundary)
+            boundaries[run_index].anchor_state
+        else switch (rng.intRangeAtMost(u8, 0, 2)) {
+            0 => .invalid,
+            1 => .stable,
+            else => .recovering,
+        };
+        const empty_view = if (is_boundary) boundaries[run_index].empty_view else rng.intRangeAtMost(u8, 0, 4) == 0;
+        const committed_offset: u32 = if (empty_view)
+            total_visual_rows
+        else if (total_visual_rows == 0)
+            0
+        else
+            rng.intRangeAtMost(u32, 0, total_visual_rows);
+
+        var source = testEmptyResizeHistorySource(batch.transcript_bytes, target_cols);
+        const use_welcome = if (is_boundary) boundaries[run_index].use_welcome else rng.boolean();
+        if (use_welcome and batch.lines.len > 0) {
+            const full_cut = rng.intRangeAtMost(usize, 1, batch.lines.len);
+            const tail_replay = rng.intRangeAtMost(usize, 0, full_cut);
+            source.welcome_boundary = .{ .full_cut_line = full_cut, .tail_replay_line = tail_replay };
+        }
+        const use_tail = if (is_boundary) boundaries[run_index].use_tail else rng.boolean();
+        if (use_tail) {
+            const tail_at_end = if (is_boundary) boundaries[run_index].tail_at_end else rng.intRangeAtMost(u8, 0, 3) == 0;
+            source.finality.assistant_tail_start = if (tail_at_end)
+                batch.transcript_bytes.len
+            else
+                rng.intRangeAtMost(usize, 0, batch.transcript_bytes.len);
+        }
+
+        var stable_sel = ViewportSelection{
+            .top_row = 1,
+            .bottom_row = 8,
+            .start_line = 0,
+            .partial_skip_rows = 0,
+            .line_count = batch.lines.len,
+        };
+        setSelectionVisualOffset(&stable_sel, batch.line_visual_rows, committed_offset);
+        const restore_offset: u32 = if (total_visual_rows == 0) 0 else rng.intRangeAtMost(u32, 0, total_visual_rows + 4);
+        const use_origin = rng.boolean() or (is_boundary and row_delta == 0);
+
+        var host = ResizeHistoryTargetTestHost{
+            .layout = testLayout(target_cols, 12, 8),
+            .committed_frame_layout = .{ .terminal_cols = source_cols, .terminal_rows = 12 },
+            .resize_history_row_delta = row_delta,
+            .terminal_reset_pending = reset_pending,
+            .transcript_commit_state = anchor_state,
+            .stable_selection = if (anchor_state == .stable) stable_sel else null,
+            .stable_visual_offset = committed_offset,
+            .origin_projection = if (use_origin) .{
+                .origin = .{ .source_cols = target_cols, .source_visual_offset = restore_offset },
+                .current_cols = target_cols -| 4,
+            } else null,
+            .recovery_accepted_visual_offset = if (anchor_state == .recovering) committed_offset else null,
+            .recovery_source_cols = source_cols,
+        };
+
+        var prepared = testInitPreparedForResizeHistory(&batch);
+        defer prepared.deinit(alloc);
+        var start_flow_offset: ?usize = null;
+        const result = try resolveResizeHistoryTarget(
+            &host,
+            alloc,
+            &prepared,
+            batch.transcript_bytes,
+            &source,
+            &start_flow_offset,
+        );
+
+        if (reset_pending and anchor_state == .invalid) {
+            try std.testing.expectEqual(@as(?u32, null), result);
+            try std.testing.expectEqual(@as(?usize, null), start_flow_offset);
+            continue;
+        }
+        if (result == null) {
+            try std.testing.expectEqual(@as(?usize, null), start_flow_offset);
+            if (row_delta > 0) {
+                if (prepared.measured_history_origin) |origin| {
+                    try std.testing.expectEqual(@as(?MeasuredHistoryEndpoint, null), origin.endpoint);
+                }
+            }
+            continue;
+        }
+
+        const target = result.?;
+        if (total_visual_rows > 0) {
+            try std.testing.expect(target < total_visual_rows);
+        }
+        if (start_flow_offset) |flow_offset| {
+            const projection = visualProjectionForFlowOffset(
+                prepared.batch(),
+                prepared.sourceVisualRows(),
+                target_cols,
+                flow_offset,
+            ) orelse return error.TestExpectedFlowProjection;
+            try std.testing.expect(!projection.exact);
+            try std.testing.expectEqual(target, projection.visual_offset);
+            if (source.welcome_boundary != null and
+                source.finality.assistant_tail_start == null and
+                row_delta > 0)
+            {
+                try std.testing.expectEqual(
+                    target,
+                    preserveWelcomeReplayBoundary(target, row_delta, source.welcome_boundary, prepared.sourceVisualRows()),
+                );
+            }
+            if (source.finality.assistant_tail_start) |tail_start| {
+                try std.testing.expect(target <= visualRowsBeforeFlowOffset(&prepared, tail_start));
+            }
+        }
+
+        // Cross-check against an unclamped, non-reset run to confirm
+        // overshoot under reset_pending returned null and endpoint cleared on change.
+        if (row_delta != 0 or host.origin_projection == null or
+            host.layout.cols != host.origin_projection.?.origin.source_cols or
+            host.layout.cols <= host.origin_projection.?.current_cols)
+        {
+            var base_source = source;
+            base_source.welcome_boundary = null;
+            base_source.finality.assistant_tail_start = null;
+            var base_host = host;
+            base_host.terminal_reset_pending = false;
+            var base_prepared = testInitPreparedForResizeHistory(&batch);
+            defer base_prepared.deinit(alloc);
+            var base_flow_offset: ?usize = null;
+            const base_result = try resolveResizeHistoryTarget(
+                &base_host,
+                alloc,
+                &base_prepared,
+                batch.transcript_bytes,
+                &base_source,
+                &base_flow_offset,
+            );
+            if (base_result) |base_target| {
+                var raw_target = preserveWelcomeReplayBoundary(
+                    base_target,
+                    row_delta,
+                    source.welcome_boundary,
+                    prepared.sourceVisualRows(),
+                );
+                if (source.finality.assistant_tail_start) |tail_start| {
+                    raw_target = @min(raw_target, visualRowsBeforeFlowOffset(&prepared, tail_start));
+                }
+                if (reset_pending and total_visual_rows > 0 and raw_target >= total_visual_rows) {
+                    return error.TestExpectedNullOnResetOvershoot;
+                }
+                if (target != base_target and base_flow_offset != null) {
+                    try std.testing.expectEqual(@as(?usize, null), start_flow_offset);
+                    if (prepared.measured_history_origin) |origin| {
+                        try std.testing.expectEqual(@as(?MeasuredHistoryEndpoint, null), origin.endpoint);
+                    }
+                }
+            }
+        }
+    }
 }
