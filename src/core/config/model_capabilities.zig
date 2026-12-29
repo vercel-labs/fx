@@ -52,6 +52,7 @@ pub const ResolvedProviderOptions = struct {
     /// tool calls and tool results in its history: the Gateway request
     /// writes them as text.
     tool_history_as_text: bool = false,
+    omit_reasoning_summary: bool = false,
 };
 
 /// A session's AI Gateway provider routing: the `provider_order` and
