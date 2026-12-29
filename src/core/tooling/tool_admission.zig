@@ -4555,8 +4555,10 @@ fn explicitTtyShell(
 
 /// The command identity in a session permission key. A local command keeps
 /// the key it had before placements existed, so saved session rules still
-/// match it. The placement is the outermost prefix.
-fn commandStateIdentity(
+/// match it. The placement is the outermost prefix. The returned slice and any
+/// intermediate wrapper bytes live in `arena`; callers must pass an arena
+/// allocator.
+pub fn commandStateIdentity(
     arena: Allocator,
     command: command_admission.CommandContext,
 ) ![]const u8 {
@@ -4574,12 +4576,22 @@ fn commandStateIdentity(
             command.command,
         ),
     };
+    return wrapPlacementIdentity(arena, &command, identity);
+}
+
+/// Wraps `identity` with `command`'s placement prefix when non-local; returned
+/// bytes live in `arena`.
+noinline fn wrapPlacementIdentity(
+    arena: Allocator,
+    command: *const command_admission.CommandContext,
+    identity: []const u8,
+) ![]const u8 {
     if (command.placement == .local) return identity;
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
         command.placement_profile,
-        placementDestination(command),
+        placementDestination(command.*),
         identity,
     );
 }
@@ -4612,29 +4624,55 @@ fn commandStateMode(
     };
 }
 
-pub fn commandStateKeyForContext(
+noinline fn commandKeyWithIdentity(
     arena: Allocator,
-    command: command_admission.CommandContext,
+    command: *const command_admission.CommandContext,
+    identity: []const u8,
+    mode: []const u8,
 ) !session_permission_state.RuleKey {
-    const command_identity = try commandStateIdentity(arena, command);
-    const mode = try commandStateMode(arena, command);
     return session_permission_state.commandKeyV2(
         arena,
-        command_identity,
+        identity,
         command.resolved_cwd,
         mode,
         @tagName(command.target_os),
     );
 }
 
-/// `command` keyed by the command text alone, as a captured run with no
-/// profile or shell: how fx keyed a captured run in a clean or user profile
-/// before saved rules named the profile, and the key a remembered deny saves
-/// under now, for a captured run and for a terminal run alike, so it refuses
-/// the command in every profile, with any shell, captured or in a terminal
-/// (`PreparedPermissionStateAction.deny_key`). Null when the run's key never
-/// named a profile or shell. A rule under this key cannot tell which profile,
-/// shell, or mode it was given for, so only its deny decides (`RULES.md` H2).
+pub fn commandStateKeyForContext(
+    arena: Allocator,
+    command: command_admission.CommandContext,
+) !session_permission_state.RuleKey {
+    const command_identity = try commandStateIdentity(arena, command);
+    const mode = try commandStateMode(arena, command);
+    return commandKeyWithIdentity(arena, &command, command_identity, mode);
+}
+
+/// Cross-profile saved deny key with `@fx-any-env:` inside placement and an
+/// `"any-env:"` mode prefix. `unprofiled` must come from
+/// `unprofiledCommandContext` (`execution_mode == .captured`); bytes live in `arena`.
+noinline fn unprofiledCommandDenyKey(
+    arena: Allocator,
+    unprofiled: *const command_admission.CommandContext,
+) !session_permission_state.RuleKey {
+    const base = try command_environment.anyEnvironmentPermissionCommandIdentity(
+        arena,
+        unprofiled.command,
+    );
+    const identity = try wrapPlacementIdentity(arena, unprofiled, base);
+    const mode: []const u8 = if (comptime experiment_build.included)
+        try std.mem.concat(arena, u8, &.{ "any-env:", try commandStateMode(arena, unprofiled.*) })
+    else
+        "any-env:foreground";
+    return commandKeyWithIdentity(arena, unprofiled, identity, mode);
+}
+
+/// Read-only legacy context for `command`, keyed by command text alone as a
+/// captured run with no profile or shell. Stays unguarded for `.clean` and
+/// `.user` so pre-existing legacy denies saved before keys named the profile
+/// remain enforced, and returns null for `.legacy` and `.workspace_clean`
+/// matching prior behavior (`RULES.md` H2). New remembered denies write under
+/// `unprofiledCommandDenyKey` instead.
 fn unprofiledCommandContext(command: command_admission.CommandContext) ?command_admission.CommandContext {
     return switch (command.environment) {
         .clean, .user => blk: {
@@ -4678,29 +4716,37 @@ fn savedRunDenyKeys(
         var plain = command;
         plain.monitor_kind = .none;
         plain.monitor_every = null;
-        try appendCommandDenyKeys(arena, &keys, plain);
+        try appendCommandDenyKeys(arena, &keys, &plain);
     }
-    try appendCommandDenyKeys(arena, &keys, command);
+    try appendCommandDenyKeys(arena, &keys, &command);
     return keys.items;
 }
 
-fn appendCommandDenyKeys(
+noinline fn appendCommandDenyKeys(
     arena: Allocator,
     keys: *std.ArrayList(session_permission_state.RuleKey),
-    command: command_admission.CommandContext,
+    command: *const command_admission.CommandContext,
 ) Allocator.Error!void {
-    try appendCommandDenyKey(arena, keys, command);
-    if (unprofiledCommandContext(command)) |unprofiled| try appendCommandDenyKey(arena, keys, unprofiled);
+    try appendCommandDenyKey(arena, keys, command, false);
+    if (unprofiledCommandContext(command.*)) |unprofiled| {
+        try appendCommandDenyKey(arena, keys, &unprofiled, true);
+        try appendCommandDenyKey(arena, keys, &unprofiled, false);
+    }
 }
 
-fn appendCommandDenyKey(
+noinline fn appendCommandDenyKey(
     arena: Allocator,
     keys: *std.ArrayList(session_permission_state.RuleKey),
-    command: command_admission.CommandContext,
+    command: *const command_admission.CommandContext,
+    any_env: bool,
 ) Allocator.Error!void {
-    const key = commandStateKeyForContext(arena, command) catch |err| switch (err) {
+    const result = if (any_env)
+        unprofiledCommandDenyKey(arena, command)
+    else
+        commandStateKeyForContext(arena, command.*);
+    const key = result catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        else => return,
+        error.InvalidPermissionIdentity => return,
     };
     try keys.append(arena, key);
 }
@@ -4967,8 +5013,8 @@ pub fn preparePermissionStateAction(
             const command = try runCommandContext(input, arena, call);
             var deny_key_kind: []const u8 = "exact";
             if (unprofiledCommandContext(command)) |unprofiled| {
-                deny_key = try commandStateKeyForContext(arena, unprofiled);
-                deny_key_kind = "legacy";
+                deny_key = try unprofiledCommandDenyKey(arena, &unprofiled);
+                deny_key_kind = "any_env";
             }
             debug_trace.logf(
                 "permission",
@@ -20884,5 +20930,320 @@ test "an unreadable permission target is a failed tool call, never allowed" {
         const failure = outcome.tool_failure orelse return error.TestExpectedToolFailure;
         try std.testing.expect(outcome.execution_authority == null);
         if (builtin.target.os.tag == .macos) try std.testing.expect(std.mem.find(u8, failure, "cloud") != null);
+    }
+}
+
+const PermIdSandboxFixture = struct {
+    tmp: std.testing.TmpDir,
+    policy: *sandbox_policy.Policy,
+    worker: WorkerRuntime = .{},
+    tools: [2]tool_dispatch.Tool = .{ test_builtin_tools.shell, test_builtin_tools.monitor },
+    input: Input = undefined,
+    shell: []const u8 = "",
+
+    fn init(self: *PermIdSandboxFixture, alloc: Allocator, arena: Allocator) !void {
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .policy = undefined };
+        errdefer self.tmp.cleanup();
+        const fx_home = try sandboxTestHome(arena, self.tmp.dir, true);
+        const cfg = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+        self.policy = try loadSandboxTestPolicy(alloc, self.tmp.dir, fx_home, cfg);
+        errdefer self.policy.destroy();
+        self.input = testInputWithClassifier(&self.worker, permission_auto_classifier.Classifier.disabled());
+        self.input.sandbox_policy = self.policy;
+        self.input.tool_registry = .{ .tools = &self.tools };
+        const probe = runCommandContext(self.input, arena, try permIdCall(arena, "shell", "p", "ls", "")) catch |err|
+            switch (err) {
+                error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
+                else => return err,
+            };
+        self.shell = probe.environment.user;
+    }
+
+    fn deinit(self: *PermIdSandboxFixture, alloc: Allocator) void {
+        self.worker.deinit(alloc);
+        self.policy.destroy();
+        self.tmp.cleanup();
+    }
+};
+
+fn permIdBashRule(pattern: []const u8, action: types.PermissionAction) types.PermissionRule {
+    return .{ .permission = @constCast("bash"), .pattern = @constCast(pattern), .action = action };
+}
+
+fn permIdCall(arena: Allocator, name: []const u8, id: []const u8, cmd: []const u8, extra: []const u8) !ToolCall {
+    const act: []const u8 = if (std.mem.eql(u8, name, "monitor")) "start" else "run";
+    return .{
+        .id = id,
+        .name = name,
+        .arguments_json = try arena.print(
+            "{{\"action\":\"{s}\",\"command\":{f}{s}}}",
+            .{ act, std.json.fmt(cmd, .{}), extra },
+        ),
+    };
+}
+
+fn permIdExpectDenied(
+    alloc: Allocator,
+    arena: Allocator,
+    key: session_permission_state.RuleKey,
+    ctx: command_admission.CommandContext,
+    want: bool,
+) !void {
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = key,
+        .display_identity = "perm-id-test",
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    var st = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+    defer st.deinit(alloc);
+    try std.testing.expectEqual(want, try savedRunDeny(arena, st, ctx));
+}
+
+fn permIdKeyField(canonical: []const u8, index: usize) ![]const u8 {
+    var off: usize = 0;
+    for (0..index + 1) |i| {
+        if (off + 8 > canonical.len) return error.TestUnexpectedResult;
+        const len = std.math.cast(usize, std.mem.readInt(u64, canonical[off..][0..8], .big)) orelse
+            return error.TestUnexpectedResult;
+        off += 8;
+        if (off + len > canonical.len) return error.TestUnexpectedResult;
+        if (i == index) return canonical[off .. off + len];
+        off += len;
+    }
+    unreachable;
+}
+
+fn permIdPrintTrace(trace: *debug_trace.TestTraceFile, alloc: Allocator) void {
+    const text = trace.read(alloc, 64 * 1024) catch return;
+    defer alloc.free(text);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (std.mem.find(u8, line, "perm_identity.") != null) std.debug.print("trace: {s}\n", .{line});
+    }
+}
+
+test "permission identity: workspace_clean admission resists reserved prefix spoofing" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    var clean_shell = test_builtin_tools.shell;
+    clean_shell.captured_command_host = .workspace_clean;
+    const tools = [_]tool_dispatch.Tool{clean_shell};
+    input.tool_registry = .{ .tools = &tools };
+
+    var trace = try debug_trace.TestTraceFile.start(alloc, "perm-id-ws.log", "permission");
+    defer trace.deinit(alloc);
+    errdefer permIdPrintTrace(&trace, alloc);
+
+    const cmds = [_][]const u8{
+        "echo hi",
+        "@fx-placement:remote:prj_1:echo hi",
+        "@fx-shell-mode:tty:echo hi",
+        "@fx-terminal-env:user:8:/bin/zsh::echo hi",
+        "@fx-workspace-clean:echo hi",
+    };
+    var r_allow = [_]types.PermissionRule{permIdBashRule("echo hi", .allow)};
+    var r_deny_fx = [_]types.PermissionRule{permIdBashRule("@fx-*", .deny)};
+    var r_deny_echo = [_]types.PermissionRule{permIdBashRule("echo hi", .deny)};
+    for (cmds, 0..) |cmd, idx| {
+        const spoof = idx > 0;
+        const call = try permIdCall(arena, "shell", "ws", cmd, "");
+        const target = try permissionTargetForCall(input, arena, call);
+        const want_id = try std.mem.concat(arena, u8, &.{ "@fx-workspace-clean:", cmd });
+        try std.testing.expect(std.mem.endsWith(u8, target, want_id));
+        const checks = [_]struct { rules: []types.PermissionRule, want: ToolPermissionDecision }{
+            .{ .rules = &r_allow, .want = if (spoof) .permission_required else .once },
+            .{ .rules = &r_deny_fx, .want = if (spoof) .policy_denied else .permission_required },
+            .{ .rules = &r_deny_echo, .want = if (spoof) .permission_required else .policy_denied },
+        };
+        for (checks) |ck| {
+            input.permission_rules = .{ .rules = ck.rules };
+            const out = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+            try std.testing.expectEqual(ck.want, out.decision);
+        }
+    }
+
+    const tty_call = try permIdCall(arena, "shell", "wt", cmds[1], ",\"tty\":true");
+    const tty_target = try permissionTargetForCall(input, arena, tty_call);
+    const tty_id = try std.mem.concat(arena, u8, &.{ "@fx-shell-mode:tty:@fx-workspace-clean:", cmds[1] });
+    try std.testing.expect(std.mem.endsWith(u8, tty_target, tty_id));
+    try std.testing.expectEqualStrings(cmds[1], command_environment.commandFromPermissionIdentity(tty_id));
+    try std.testing.expectEqual(@as(?[]const u8, null), command_environment.shellPathFromPermissionIdentity(tty_id));
+
+    const colon_grant = "@fx-workspace-clean:echo a::b";
+    const matched = permissions.patternForSessionGrantMatch("run_command", colon_grant);
+    try std.testing.expectEqualStrings(colon_grant, matched);
+    const grants = [_]types.PermissionGrant{.{
+        .tool_name = @constCast("bash"),
+        .target_path = @constCast(colon_grant),
+        .shell_epoch = shell_snapshot.processOwner().approvalEpoch(),
+    }};
+    try std.testing.expect(permissions.sessionGrantAllowed(&grants, "run_command", colon_grant));
+    try std.testing.expect(!permissions.sessionGrantAllowed(&grants, "run_command", "echo a::b"));
+
+    const text = try trace.finish(alloc, 64 * 1024);
+    defer alloc.free(text);
+    const ws_ev = "event=perm_identity.target v=1 env=workspace_clean explicit=true";
+    try std.testing.expect(std.mem.find(u8, text, ws_ev) != null);
+    try std.testing.expect(std.mem.find(u8, text, "explicit=false") == null);
+}
+
+test "permission identity: remembered deny_key stays disjoint from profiled, remote, monitor, and legacy keys" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: PermIdSandboxFixture = undefined;
+    try fx.init(alloc, arena);
+    defer fx.deinit(alloc);
+    const input = fx.input;
+
+    var trace = try debug_trace.TestTraceFile.start(alloc, "perm-id-deny.log", "permission");
+    defer trace.deinit(alloc);
+    errdefer permIdPrintTrace(&trace, alloc);
+
+    const vu = try permIdCall(arena, "shell", "vu", "ls", ",\"profile\":\"user\"");
+    const vc = try permIdCall(arena, "shell", "vc", "ls", ",\"profile\":\"clean\"");
+    const vr = try permIdCall(arena, "shell", "vr", "ls", ",\"profile\":\"user\",\"runner\":\"remote\"");
+    const ms = try permIdCall(arena, "monitor", "ms", "ls", "");
+    const m5 = try permIdCall(arena, "monitor", "m5", "ls", ",\"every\":\"5m\"");
+    const sp_u = try arena.print("@fx-terminal-env:user:{d}:{s}::ls", .{ fx.shell.len, fx.shell });
+    const sp_c = try arena.print("@fx-terminal-env:clean:{d}:{s}::ls", .{ fx.shell.len, fx.shell });
+    const sp_r = try std.mem.concat(arena, u8, &.{ "@fx-placement:remote:provider:", sp_u });
+    const sp_rp = "@fx-placement:remote:provider:ls";
+    const Pair = struct { spoof: ToolCall, victim: ToolCall };
+    for ([_]Pair{
+        .{ .spoof = try permIdCall(arena, "shell", "su", sp_u, ",\"profile\":\"user\""), .victim = vu },
+        .{ .spoof = try permIdCall(arena, "shell", "sc", sp_c, ",\"profile\":\"clean\""), .victim = vc },
+        .{ .spoof = try permIdCall(arena, "shell", "st", sp_u, ",\"tty\":true"), .victim = vu },
+        .{ .spoof = try permIdCall(arena, "shell", "sr", sp_r, ",\"profile\":\"user\""), .victim = vr },
+        .{ .spoof = try permIdCall(arena, "shell", "srp", sp_rp, ",\"profile\":\"user\""), .victim = vr },
+        .{ .spoof = try permIdCall(arena, "monitor", "sms", sp_u, ""), .victim = ms },
+        .{ .spoof = try permIdCall(arena, "monitor", "sm5", sp_u, ",\"every\":\"5m\""), .victim = m5 },
+    }) |p| {
+        const sp = try preparePermissionStateAction(input, arena, p.spoof);
+        const vp = try preparePermissionStateAction(input, arena, p.victim);
+        const sp_ctx = try runCommandContext(input, arena, p.spoof);
+        const vp_ctx = try runCommandContext(input, arena, p.victim);
+        try std.testing.expect(!sp.deny_key.eql(vp.key) and !sp.deny_key.eql(vp.deny_key));
+        try permIdExpectDenied(alloc, arena, sp.deny_key, vp_ctx, false);
+        try permIdExpectDenied(alloc, arena, sp.deny_key, sp_ctx, true);
+        try permIdExpectDenied(alloc, arena, vp.deny_key, sp_ctx, false);
+    }
+
+    const ms_prep = try preparePermissionStateAction(input, arena, ms);
+    const m5_prep = try preparePermissionStateAction(input, arena, m5);
+    const m5_mode = try permIdKeyField(m5_prep.deny_key.canonical, 3);
+    try std.testing.expectEqualStrings("any-env:monitor-stream", try permIdKeyField(ms_prep.deny_key.canonical, 3));
+    try std.testing.expectEqualStrings("any-env:monitor-scheduled:5m", m5_mode);
+
+    const ls_prep = try preparePermissionStateAction(input, arena, vu);
+    const lt_call = try permIdCall(arena, "shell", "lt", "ls", ",\"tty\":true");
+    const lt_prep = try preparePermissionStateAction(input, arena, lt_call);
+    try std.testing.expectEqualStrings(ls_prep.deny_key.canonical, lt_prep.deny_key.canonical);
+    const la_call = try permIdCall(arena, "shell", "la", "@fx-any-env:ls", "");
+    try permIdExpectDenied(alloc, arena, ls_prep.deny_key, try runCommandContext(input, arena, vu), true);
+    try permIdExpectDenied(alloc, arena, ls_prep.deny_key, try runCommandContext(input, arena, vc), true);
+    try permIdExpectDenied(alloc, arena, ls_prep.deny_key, try runCommandContext(input, arena, la_call), false);
+
+    const rem_prep = try preparePermissionStateAction(input, arena, vr);
+    const rla = try permIdCall(arena, "shell", "rla", "@fx-any-env:ls", ",\"runner\":\"remote\"");
+    const lra = try permIdCall(arena, "shell", "lra", "@fx-placement:remote:provider:@fx-any-env:ls", "");
+    try permIdExpectDenied(alloc, arena, rem_prep.deny_key, try runCommandContext(input, arena, rla), false);
+    try permIdExpectDenied(alloc, arena, rem_prep.deny_key, try runCommandContext(input, arena, lra), false);
+
+    for ([_][]const u8{ "ls", "@fx-any-env:ls" }) |cmd| {
+        const ctx = try runCommandContext(input, arena, try permIdCall(arena, "shell", "lc", cmd, ""));
+        const os_tag = @tagName(ctx.target_os);
+        const leg = try session_permission_state.commandKeyV2(arena, cmd, ctx.resolved_cwd, "foreground", os_tag);
+        try permIdExpectDenied(alloc, arena, leg, ctx, true);
+    }
+
+    const max_id_bytes: usize = 4096;
+    const base_call = try permIdCall(arena, "shell", "b", "x", "");
+    const base_len = (try preparePermissionStateAction(input, arena, base_call)).key.canonical.len;
+    const long_cmd = try arena.alloc(u8, 1 + (max_id_bytes - base_len));
+    @memset(long_cmd, 'x');
+    const long_call = try permIdCall(arena, "shell", "lx", long_cmd, "");
+    const long_prep = try preparePermissionStateAction(input, arena, long_call);
+    try std.testing.expectEqual(max_id_bytes, long_prep.key.canonical.len);
+    try std.testing.expect(long_prep.deny_key.canonical.len < long_prep.key.canonical.len);
+    const long_ctx = try runCommandContext(input, arena, long_call);
+    const long_unprofiled = unprofiledCommandContext(long_ctx).?;
+    try std.testing.expect((try unprofiledCommandDenyKey(arena, &long_unprofiled)).eql(long_prep.deny_key));
+
+    const text = try trace.finish(alloc, 64 * 1024);
+    defer alloc.free(text);
+    for ([_][]const u8{ "env=user placement=local", "env=clean placement=local", "env=user placement=remote" }) |mid| {
+        const needle = try arena.print("event=perm_identity.deny_key v=1 {s} kind=any_env", .{mid});
+        try std.testing.expect(std.mem.find(u8, text, needle) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, text, "kind=legacy") == null);
+}
+
+test "permission identity: seeded fuzz of deny_key non-collision" {
+    const alloc = std.testing.allocator;
+    var setup_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer setup_arena_state.deinit();
+    var fx: PermIdSandboxFixture = undefined;
+    try fx.init(alloc, setup_arena_state.allocator());
+    defer fx.deinit(alloc);
+
+    var prng: std.Random.DefaultPrng = .init(0x7a31_4c03);
+    const rng = prng.random();
+    const everies = [_]?[]const u8{ null, "5m", "2:5m", "any-env:5m" };
+    const cmds = [_][]const u8{ "ls", "pwd", "echo a::b", "@fx-any-env:ls", "@fx-workspace-clean:ls" };
+    var iter_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer iter_arena_state.deinit();
+    for (0..512) |iter| {
+        errdefer std.debug.print("seed=0x7a314c03 iter={d}\n", .{iter});
+        _ = iter_arena_state.reset(.retain_capacity);
+        const arena = iter_arena_state.allocator();
+        const is_mon = rng.boolean();
+        const is_remote = rng.boolean();
+        const is_tty = !is_mon and !is_remote and rng.boolean();
+        const v_cmd = cmds[rng.uintLessThan(usize, cmds.len)];
+        const prof = if (rng.boolean()) "user" else "clean";
+        const name: []const u8 = if (is_mon) "monitor" else "shell";
+        const ev = everies[rng.uintLessThan(usize, everies.len)];
+        const tty_opt: []const u8 = if (is_tty) ",\"tty\":true" else "";
+        const rem_opt: []const u8 = if (is_remote) ",\"runner\":\"remote\"" else "";
+        const extra = if (is_mon)
+            (if (ev) |e| try arena.print(",\"every\":{f}", .{std.json.fmt(e, .{})}) else "")
+        else
+            try arena.print(",\"profile\":\"{s}\"{s}{s}", .{ prof, tty_opt, rem_opt });
+        const v_call = try permIdCall(arena, name, "v", v_cmd, extra);
+        const v_ctx = try runCommandContext(fx.input, arena, v_call);
+        const v_prep = try preparePermissionStateAction(fx.input, arena, v_call);
+        const v_id = try commandStateIdentity(arena, v_ctx);
+        const s_cmd = switch (rng.uintLessThan(u8, 4)) {
+            0 => v_id,
+            1 => try std.mem.concat(arena, u8, &.{ "@fx-any-env:", v_cmd }),
+            2 => try std.mem.concat(arena, u8, &.{ "@fx-placement:remote:provider:", v_id }),
+            else => try std.mem.concat(arena, u8, &.{ "@fx-placement:remote:provider:", v_cmd }),
+        };
+        if (!std.mem.eql(u8, s_cmd, v_cmd)) {
+            const s_extra: []const u8 = if (is_mon) extra else if (rng.boolean()) ",\"tty\":true" else "";
+            const s_call = try permIdCall(arena, name, "s", s_cmd, s_extra);
+            const s_ctx = try runCommandContext(fx.input, arena, s_call);
+            const s_prep = try preparePermissionStateAction(fx.input, arena, s_call);
+            try std.testing.expect(!s_prep.deny_key.eql(v_prep.key) and !s_prep.deny_key.eql(v_prep.deny_key));
+            try permIdExpectDenied(alloc, arena, s_prep.deny_key, v_ctx, false);
+            try permIdExpectDenied(alloc, arena, v_prep.deny_key, s_ctx, false);
+        }
+        const rev_cmd = try std.mem.concat(arena, u8, &.{ "@fx-any-env:", v_cmd });
+        const rev_ctx = try runCommandContext(fx.input, arena, try permIdCall(arena, name, "r", rev_cmd, extra));
+        try permIdExpectDenied(alloc, arena, v_prep.deny_key, rev_ctx, false);
+        var leg_ctx = v_ctx;
+        leg_ctx.environment = .legacy;
+        leg_ctx.execution_mode = .captured;
+        try permIdExpectDenied(alloc, arena, try commandStateKeyForContext(arena, leg_ctx), v_ctx, true);
     }
 }

@@ -1931,6 +1931,12 @@
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "command_permission_identity",
+      "module": "fx",
+      "test": "command_permission_identity: fuzz parse and round-trip",
+      "iterations": 200000
     }
   ]
 }

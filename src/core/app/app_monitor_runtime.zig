@@ -1347,10 +1347,28 @@ pub fn Runtime(comptime App: type) type {
             const fp = managed_execution.admittedFingerprint(run_cfg.authority);
             if (comptime @hasField(App, "permission_engine")) {
                 if (app_permission_runtime.Runtime(App).modeOf(app, agent) != .yolo) {
+                    var check_arena_state = std.heap.ArenaAllocator.init(app.alloc);
+                    defer check_arena_state.deinit();
+                    const check_arena = check_arena_state.allocator();
+                    const scheduled_ctx: command_admission.CommandContext = .{
+                        .command = fp.command,
+                        .resolved_cwd = fp.resolved_cwd,
+                        .target_os = fp.target_os,
+                        .environment = fp.environment,
+                        .execution_mode = fp.execution_mode,
+                        .placement = fp.placement,
+                        .placement_profile = fp.placement_profile,
+                        .sandbox = if (run_cfg.sandbox) |*sb| sb else null,
+                        .monitor_kind = fp.monitor_kind,
+                        .monitor_every = fp.monitor_every,
+                    };
+                    var rule_ctx = scheduled_ctx;
+                    rule_ctx.command = command;
                     // Configured rules fx cannot check may deny this run, so it stops (`RULES.md` S1).
-                    const target = permissions.commandTarget(app.alloc, fp.resolved_cwd, command) catch
+                    const identity = tool_admission.commandStateIdentity(check_arena, rule_ctx) catch
                         return "could not check permission rules";
-                    defer mem_utils.free(app.alloc, target);
+                    const target = permissions.commandTarget(check_arena, fp.resolved_cwd, identity) catch
+                        return "could not check permission rules";
                     const decision = permissions.ruleDecisionFor(
                         app.alloc,
                         app.permission_engine.rules,
@@ -1361,7 +1379,10 @@ pub fn Runtime(comptime App: type) type {
                     ) catch return "could not check permission rules";
                     traceSchedulePermissionCheck(
                         fp.environment,
-                        command_environment.isExplicitPermissionCommandIdentity(command),
+                        (rule_ctx.environment != .legacy or
+                            rule_ctx.execution_mode == .tty or
+                            rule_ctx.placement != .local) and
+                            command_environment.isExplicitPermissionCommandIdentity(identity),
                         decision,
                     );
                     if (decision == .deny) return "permission rule now denies this monitor";
@@ -1371,25 +1392,11 @@ pub fn Runtime(comptime App: type) type {
                             return "could not check saved permission rules";
                         defer state.deinit(app.alloc);
                         if (state.rules.items.len > 0) {
-                            var key_arena_state = std.heap.ArenaAllocator.init(app.alloc);
-                            defer key_arena_state.deinit();
-                            const scheduled_ctx: command_admission.CommandContext = .{
-                                .command = fp.command,
-                                .resolved_cwd = fp.resolved_cwd,
-                                .target_os = fp.target_os,
-                                .environment = fp.environment,
-                                .execution_mode = fp.execution_mode,
-                                .placement = fp.placement,
-                                .placement_profile = fp.placement_profile,
-                                .sandbox = if (run_cfg.sandbox) |*sb| sb else null,
-                                .monitor_kind = fp.monitor_kind,
-                                .monitor_every = fp.monitor_every,
-                            };
                             // The same deny check as admission: the schedule's key and the plain
                             // run's key, so either `/permissions remember deny monitor ...` or
                             // `/permissions remember deny shell ...` stops the schedule, also when
                             // the deny was saved before keys named the shell profile.
-                            const denied = tool_admission.savedRunDeny(key_arena_state.allocator(), state, scheduled_ctx) catch
+                            const denied = tool_admission.savedRunDeny(check_arena, state, scheduled_ctx) catch
                                 return "could not check saved permission rules";
                             if (denied) return "permission rule now denies this monitor";
                         }
@@ -2000,4 +2007,194 @@ test "short monitor: 80x12 syncs action visibility and until-end goes back to th
     try std.testing.expect(!(try Rt.submitMenu(&app)));
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.monitors.pending_actions.items.len);
     try std.testing.expectEqualStrings("original user draft", app.input_runtime.saved_draft.?);
+}
+
+const perm_id_prefixes = [_][]const u8{
+    "",
+    "@fx-placement:remote:prj_1:",
+    "@fx-terminal-env:user:8:/bin/zsh::",
+    "@fx-shell-mode:tty:",
+    "@fx-workspace-clean:",
+    "@fx-terminal-env:clean:9:/bin/bash::",
+    "@fx-placement:isolated/media:prj_1:",
+    "@fx-any-env:",
+};
+
+fn permIdBashRule(pattern: []const u8, action: types.PermissionAction) types.PermissionRule {
+    return .{ .permission = @constCast("bash"), .pattern = @constCast(pattern), .action = action };
+}
+
+fn permIdScheduleConfig(
+    alloc: std.mem.Allocator,
+    cmd: []const u8,
+    env: command_environment.Environment,
+    remote: bool,
+) !monitor.StoredRunConfig {
+    var cfg = testScheduleConfig();
+    cfg.environment = env;
+    cfg.sandbox = if (remote) &.{
+        .provider = &.{},
+        .state_dir = "/fx/state",
+        .workspace_root = "/tmp",
+        .grace_ms = 700,
+        .builtin = .{
+            .team_id = "t",
+            .team_slug = "a",
+            .project_id = "prj_1",
+            .project_name = "r",
+            .user_id = "u",
+            .token_sha256 = "00",
+        },
+    } else null;
+    cfg.authority.shell_allowed.fingerprint = .{
+        .command = cmd,
+        .resolved_cwd = "/tmp",
+        .target_os = .linux,
+        .environment = env,
+        .placement = if (remote) .remote else .local,
+        .monitor_kind = .scheduled,
+        .monitor_every = "5m",
+    };
+    return monitor.StoredRunConfig.cloneFrom(alloc, cfg);
+}
+
+fn permIdExpectRuleParity(
+    arena: std.mem.Allocator,
+    rules: types.PermissionRuleSet,
+    cmd: []const u8,
+    cfg: *const monitor.StoredRunConfig,
+    want: bool,
+) !void {
+    const fp = managed_execution.admittedFingerprint(cfg.authority);
+    const id = try tool_admission.commandStateIdentity(arena, .{
+        .command = cmd,
+        .resolved_cwd = fp.resolved_cwd,
+        .target_os = fp.target_os,
+        .environment = fp.environment,
+        .execution_mode = fp.execution_mode,
+        .placement = fp.placement,
+        .placement_profile = fp.placement_profile,
+        .sandbox = if (cfg.sandbox) |*sb| sb else null,
+        .monitor_kind = fp.monitor_kind,
+        .monitor_every = fp.monitor_every,
+    });
+    const target = try permissions.commandTarget(arena, fp.resolved_cwd, id);
+    const direct = try permissions.ruleDecisionFor(arena, rules, fp.resolved_cwd, "run_command", target, .command_cwd);
+    try std.testing.expectEqual(want, direct == .deny);
+    var app: RecheckTestApp = .{ .permission_engine = .{ .rules = rules } };
+    const got = Runtime(RecheckTestApp).schedulePolicyDenialReason(&app, &app.main_agent, cmd, cfg);
+    try std.testing.expectEqual(want, got != null);
+}
+
+test "permission identity: schedulePolicyDenialReason frames monitor commands without stripping" {
+    const alloc = std.testing.allocator;
+    const Rt = Runtime(RecheckTestApp);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var trace = try debug_trace.TestTraceFile.start(alloc, "perm-id-mon.log", "permission");
+    defer trace.deinit(alloc);
+
+    const envs = [_]command_environment.Environment{
+        .{ .user = "/bin/zsh" },
+        .{ .clean = "/bin/zsh" },
+        .workspace_clean,
+    };
+    var deny_fx = [_]types.PermissionRule{permIdBashRule("@fx-*", .deny)};
+    var deny_echo = [_]types.PermissionRule{permIdBashRule("echo safe", .deny)};
+    var last_wins = [_]types.PermissionRule{ permIdBashRule("*", .deny), permIdBashRule("echo safe", .allow) };
+    for (envs) |env| {
+        for ([_]bool{ false, true }) |remote| {
+            for (perm_id_prefixes[0..5], 0..) |pfx, idx| {
+                const cmd = try std.mem.concat(arena, u8, &.{ pfx, "echo safe" });
+                var cfg = try permIdScheduleConfig(alloc, cmd, env, remote);
+                defer cfg.deinit();
+                try permIdExpectRuleParity(arena, .{ .rules = &deny_fx }, cmd, &cfg, idx > 0);
+                try permIdExpectRuleParity(arena, .{ .rules = &deny_echo }, cmd, &cfg, idx == 0);
+                try permIdExpectRuleParity(arena, .{ .rules = &last_wins }, cmd, &cfg, idx > 0);
+            }
+        }
+    }
+    // Divergent fp.command vs launch command uses launch command for rule framing.
+    var diff_cfg = try permIdScheduleConfig(alloc, "echo safe", .{ .user = "/bin/zsh" }, false);
+    defer diff_cfg.deinit();
+    const spoof = "@fx-placement:remote:prj_1:echo safe";
+    try permIdExpectRuleParity(arena, .{ .rules = &deny_fx }, spoof, &diff_cfg, true);
+    try permIdExpectRuleParity(arena, .{ .rules = &deny_echo }, spoof, &diff_cfg, false);
+
+    const text = try trace.finish(alloc, 64 * 1024);
+    defer alloc.free(text);
+    const ev_none = "event=perm_identity.schedule_check v=1 env=user framed=true decision=none";
+    const ev_deny = "event=perm_identity.schedule_check v=1 env=user framed=true decision=deny";
+    try std.testing.expect(std.mem.find(u8, text, ev_none) != null);
+    try std.testing.expect(std.mem.find(u8, text, ev_deny) != null);
+    try std.testing.expect(std.mem.find(u8, text, "framed=false") == null);
+
+    var leg_trace = try debug_trace.TestTraceFile.start(alloc, "perm-id-mon-leg.log", "permission");
+    defer leg_trace.deinit(alloc);
+    var leg_cfg = try permIdScheduleConfig(alloc, spoof, .legacy, false);
+    defer leg_cfg.deinit();
+    try permIdExpectRuleParity(arena, .{ .rules = &deny_fx }, spoof, &leg_cfg, false);
+    const leg_text = try leg_trace.finish(alloc, 16 * 1024);
+    defer alloc.free(leg_text);
+    const ev_leg = "event=perm_identity.schedule_check v=1 env=legacy framed=false decision=none";
+    try std.testing.expect(std.mem.find(u8, leg_text, ev_leg) != null);
+
+    var remote_cfg = try permIdScheduleConfig(alloc, "echo safe", .{ .clean = "/bin/zsh" }, true);
+    defer remote_cfg.deinit();
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: testing_allocator.OneShotFailure = .{
+            .child = testing_allocator.no_resize,
+            .fail_index = fail_index,
+        };
+        var app: RecheckTestApp = .{
+            .alloc = failing.allocator(),
+            .permission_engine = .{ .rules = .{ .rules = &deny_fx } },
+        };
+        const reason = Rt.schedulePolicyDenialReason(&app, &app.main_agent, "echo safe", &remote_cfg);
+        if (!failing.induced) {
+            try std.testing.expectEqual(@as(?[]const u8, null), reason);
+            break;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, reason orelse "", "could not check"));
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+test "permission identity: seeded fuzz of schedulePolicyDenialReason parity" {
+    const alloc = std.testing.allocator;
+    const Rt = Runtime(RecheckTestApp);
+    var prng: std.Random.DefaultPrng = .init(0x7a31_4c02);
+    const rng = prng.random();
+    const tails = [_][]const u8{ "echo safe", "echo a::b", "rm -rf /tmp/x", "true" };
+    const patterns = [_][]const u8{
+        "@fx-*",
+        "@fx-terminal-env:*",
+        "@fx-placement:*",
+        "@fx-shell-mode:*",
+        "echo safe*",
+        "rm *",
+    };
+    for (0..512) |iter| {
+        errdefer std.debug.print("seed=0x7a314c02 iter={d}\n", .{iter});
+        const p1 = perm_id_prefixes[rng.uintLessThan(usize, perm_id_prefixes.len)];
+        const p2 = perm_id_prefixes[rng.uintLessThan(usize, perm_id_prefixes.len)];
+        const cmd = try std.mem.concat(alloc, u8, &.{ p1, p2, tails[rng.uintLessThan(usize, tails.len)] });
+        defer alloc.free(cmd);
+        const pat = if (rng.uintLessThan(u8, 4) == 0) cmd else patterns[rng.uintLessThan(usize, patterns.len)];
+        const env: command_environment.Environment = switch (rng.uintLessThan(u8, 3)) {
+            0 => .{ .clean = "/bin/zsh" },
+            1 => .{ .user = "/bin/bash" },
+            else => .workspace_clean,
+        };
+        var cfg = try permIdScheduleConfig(alloc, cmd, env, rng.boolean());
+        defer cfg.deinit();
+        var rule_buf = [_]types.PermissionRule{permIdBashRule(pat, .deny)};
+        const rules: types.PermissionRuleSet = .{ .rules = &rule_buf };
+        var app: RecheckTestApp = .{ .permission_engine = .{ .rules = rules } };
+        const want = permissions.ruleDecisionForPermissionPattern(rules, "bash", cmd, .none) == .deny;
+        const got = Rt.schedulePolicyDenialReason(&app, &app.main_agent, cmd, &cfg);
+        try std.testing.expectEqual(want, got != null);
+    }
 }

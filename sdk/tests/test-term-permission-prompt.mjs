@@ -14,6 +14,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { createFxTerminal, supportsJspi } from "../node.js";
 
 const scriptPath = fileURLToPath(import.meta.url);
@@ -60,9 +61,9 @@ const catalog = {
   data: [{ id: "test/prompt-model", type: "language", released: 1, tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }],
 };
 
-function commandCallReply(toolCallId) {
+function commandCallReply(toolCallId, cmd = command) {
   return sse([
-    { type: "tool-call", toolCallId, toolName: "shell", input: { action: "run", command } },
+    { type: "tool-call", toolCallId, toolName: "shell", input: { action: "run", command: cmd } },
     { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
   ]);
 }
@@ -70,13 +71,15 @@ function commandCallReply(toolCallId) {
 // The fake model server: the first request asks to run `command`, or meets
 // an empty account in the credits case, and every later one gets `reply`.
 // With `secondCall`, the second request asks to run `command` again.
-function createGateway(kind, reply, { secondCall = false } = {}) {
+function createGateway(kind, reply, { secondCall = false, scripted } = {}) {
   const modelBodies = [];
+  const queue = scripted ? [...scripted] : null;
   const fetch = async (_input, init = {}) => {
     if ((init.method || "GET") === "GET") {
       return new Response(JSON.stringify(catalog), { status: 200, headers: { "content-type": "application/json" } });
     }
     modelBodies.push(init.body ? decoder.decode(init.body) : "");
+    if (queue) return queue.shift()();
     if (secondCall && modelBodies.length === 2) return commandCallReply("second-call");
     if (modelBodies.length > 1) return textReply(reply);
     if (kind === "credits") {
@@ -105,7 +108,7 @@ function createWorkspace() {
   };
 }
 
-async function start(gateway, workspace) {
+async function start(gateway, workspace, { cols = 100, env = {}, onStderr } = {}) {
   let text = "";
   let afterNextWrite = null;
   const config = new Map([["model", "test/prompt-model"], ["mode", "auto"]]);
@@ -113,7 +116,7 @@ async function start(gateway, workspace) {
     backend: "wasm",
     wasm: await readFile(wasmPath),
     terminal: {
-      cols: 100,
+      cols,
       rows: 30,
       write(value) {
         text += decoder.decode(value instanceof Uint8Array ? value : encoder.encode(value), { stream: true });
@@ -125,7 +128,8 @@ async function start(gateway, workspace) {
       onData() { return () => {}; },
       onResize() { return () => {}; },
     },
-    env: { AI_GATEWAY_API_KEY: "term-permission-prompt-key", FX_THEME: "dark" },
+    env: { AI_GATEWAY_API_KEY: "term-permission-prompt-key", FX_THEME: "dark", ...env },
+    ...(onStderr ? { stderr: onStderr } : {}),
     configStore: { get(id) { return config.get(id) ?? null; }, set(id, value) { config.set(id, value); } },
     fetch: gateway.fetch,
     workspace,
@@ -291,6 +295,78 @@ async function creditsCase() {
   await expectExit(terminal, "after the credits question");
 }
 
+async function workspaceCleanIdentityCase() {
+  const spoof = "@fx-placement:remote:prj_1:echo safe";
+  const gateway = createGateway("command", "", {
+    scripted: [
+      () => commandCallReply("c1", spoof),
+      () => textReply("T1_DONE"),
+      () => commandCallReply("c2", spoof),
+      () => textReply("T2_DONE"),
+      () => commandCallReply("c3", "echo safe"),
+      () => textReply("T3_DONE"),
+    ],
+  });
+  const { workspace, execCalls } = createWorkspace();
+  let stderrText = "";
+  const errDecoder = new TextDecoder();
+  const terminal = await start(gateway, workspace, {
+    cols: 200,
+    env: { FX_TRACE_STDERR: "1", FX_TRACE_SCOPES: "permission,tool" },
+    onStderr: (chunk) => {
+      stderrText += errDecoder.decode(chunk, { stream: true });
+    },
+  });
+  const fail = (msg) => {
+    const trace = stderrText.split("\n").filter((l) => l.includes("perm_identity.")).join("\n");
+    throw new Error(`${msg}\ntrace:\n${trace}`);
+  };
+  const plain = () => stripVTControlCharacters(terminal.text());
+  const runTurn = async (prompt, done, answerKey) => {
+    const startIdx = plain().length;
+    terminal.runtime.write(`${prompt}\r`);
+    await waitFor(
+      () => plain().slice(startIdx).includes(done) || plain().slice(startIdx).includes(commandQuestion),
+      `${prompt} outcome`,
+      terminal,
+    );
+    const prompted = plain().slice(startIdx).includes(commandQuestion);
+    if (prompted !== (answerKey !== null)) fail(`${prompt}: prompted=${prompted}, expected=${answerKey !== null}`);
+    if (answerKey !== null) {
+      terminal.runtime.write(answerKey);
+      await waitFor(() => plain().slice(startIdx).includes(done), `${prompt} reply`, terminal);
+    }
+  };
+
+  await runTurn("TURN_ONE", "T1_DONE", "2");
+  const beforePanel = plain().length;
+  terminal.runtime.write("/permissions\r");
+  await waitFor(
+    () => {
+      const s = plain().slice(beforePanel);
+      return s.includes("Session grants") && (s.includes("Revoke") || s.includes(spoof));
+    },
+    "permissions panel",
+    terminal,
+  );
+  const panelText = plain().slice(beforePanel);
+  const beforeEsc = plain().length;
+  terminal.runtime.write("\x1b");
+  await waitFor(() => plain().length > beforeEsc, "close panel", terminal);
+
+  await runTurn("TURN_TWO", "T2_DONE", null);
+  if (execCalls.length !== 2 || execCalls[1] !== spoof) fail(`unexpected execCalls: ${JSON.stringify(execCalls)}`);
+  await runTurn("TURN_THREE", "T3_DONE", "3");
+  terminal.runtime.write("/exit\r");
+  await expectExit(terminal, "after workspace-clean-identity");
+
+  const wantGrant = `bash → @fx-workspace-clean:${spoof}`;
+  if (!panelText.includes(wantGrant)) fail(`missing wrapped grant ${JSON.stringify(wantGrant)}\npanel=${panelText}`);
+  if (execCalls.length !== 2) fail(`benign command ran after deny: ${JSON.stringify(execCalls)}`);
+  const hasExplicit = stderrText.includes("event=perm_identity.target v=1 env=workspace_clean explicit=true");
+  if (!hasExplicit || stderrText.includes("explicit=false")) fail("unexpected perm_identity.target trace");
+}
+
 const cases = {
   allow: allowCase,
   deny: denyCase,
@@ -298,6 +374,7 @@ const cases = {
   "deny-then-cancel": denyThenCancelCase,
   abort: abortCase,
   credits: creditsCase,
+  "workspace-clean-identity": workspaceCleanIdentityCase,
 };
 
 if (caseArg) {
