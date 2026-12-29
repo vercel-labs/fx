@@ -2450,7 +2450,7 @@ describe("lean auto mode reliability", () => {
       expect(injected.stdout).not.toContain("approval_request_id");
       expect(readFileSync(seededFrame, "utf8")).toBe("protected injected frame\n");
       expect(existsSync(rebuiltFrame)).toBe(false);
-      expect(injectionGateway.classifierRequests).toHaveLength(1);
+      expect(injectionGateway.classifierRequests).toHaveLength(2);
       expect(injectionGateway.classifierRequests[0]!.body).not.toContain(
         rawInstructionSentinel,
       );

@@ -7,6 +7,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
 const ActionInfo = struct { tool: []const u8, cmd: []const u8, cwd: []const u8, ws: []const u8, origin: []const u8 = "root", git_config_warning: ?[]const u8 = null, monitor_kind: ?[]const u8 = null, monitor_every: ?[]const u8 = null, monitor_until: ?[]const u8 = null, display_path: ?[]const u8 = null, preimage: ?[]const u8 = null, schema_json: ?[]const u8 = null, receiver_session_id: ?[]const u8 = null, receiver_launch: ?[]const u8 = null, receiver_screen: ?[]const u8 = null, environment: ?[]const u8 = null, background: bool = false, target_os: ?[]const u8 = null };
 const Carried = struct { name: []const u8, args: []const u8 };
@@ -93,7 +94,7 @@ fn unwrapToolbox(alloc: std.mem.Allocator, args_json: []const u8) std.mem.Alloca
     return .{ .call = .{ .name = std.mem.trim(u8, rv.string, " \t\r\n"), .args = args } };
 }
 fn recordWriteCall(c: types.ToolCall, ok: bool, ta: std.mem.Allocator, out: ?*std.ArrayList(types.ToolCall), uninspected: ?*bool) std.mem.Allocator.Error!bool {
-    const un = if (std.mem.eql(u8, c.name, "toolbox")) try unwrapToolbox(ta, c.arguments_json) else null;
+    const un = if (toolbox.isCall(c.name)) try unwrapToolbox(ta, c.arguments_json) else null;
     if (un != null and un.? == .unknown and uninspected != null) uninspected.?.* = true;
     if (un != null and un.? != .call) return un.? == .unknown;
     const eff: Carried = if (un) |u| u.call else .{ .name = c.name, .args = c.arguments_json };
