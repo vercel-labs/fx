@@ -33164,3 +33164,192 @@ describe("imitated turns", () => {
     }
   }, TIMEOUT);
 });
+
+describe("automatic retry for temporary ACP sign-in refresh errors", () => {
+  type RetryKind = "token_503" | "account_check_503" | "launch_expired" | "unauthenticated" | "invalid_grant" | "cancel" | "eof" | "mid_401_503";
+  const CAUSE = "Waiting for the sign-in server";
+  const REPLY_TEXT = "ACP_RETRY_OK";
+  const SECRETS = ["expired-access-token", "old-access-token", "acct-access-token", "rotated-access-token", "seeded-refresh-token", "acct-refresh-token", "rotated-refresh-token"] as const;
+
+  const mulberry32 = (seed: number) => {
+    let a = seed >>> 0;
+    return () => { a = (a + 0x6d2b79f5) >>> 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  };
+  const recoveryUpdates = (messages: readonly any[]) =>
+    messages.flatMap((m) => (m?.params?.update?._meta?.fx && "modelResponseRecovery" in m.params.update._meta.fx ? [m.params.update._meta.fx.modelResponseRecovery] : []));
+  const assertNoSecrets = (texts: readonly string[], diag: string) => {
+    for (const secret of SECRETS) for (const text of texts) expect(text, diag).not.toContain(secret);
+  };
+  const writePrivateJson = (path: string, data: unknown) => { writeFileSync(path, JSON.stringify(data) + "\n", { mode: 0o600 }); chmodSync(path, 0o600); };
+
+  function startRetryIssuer(kind: RetryKind) {
+    let tokenCalls = 0, promptTokenCalls = 0, deviceCalls = 0, outageChecks = 0, promptStarted = false;
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch(request) {
+        const base = `http://127.0.0.1:${server.port}`;
+        const path = new URL(request.url).pathname;
+        if (path === "/.well-known/openid-configuration") {
+          return Response.json({
+            issuer: base, device_authorization_endpoint: `${base}/oauth/device`, token_endpoint: `${base}/oauth/token`, revocation_endpoint: `${base}/oauth/revoke`,
+            ...(kind === "account_check_503" ? { userinfo_endpoint: `${base}/userinfo` } : {}),
+          });
+        }
+        if (path === "/oauth/device") { deviceCalls += 1; return new Response("unexpected", { status: 500 }); }
+        if (path === "/userinfo") { outageChecks += 1; return outageChecks === 1 ? new Response("unavailable", { status: 503 }) : Response.json({ sub: "acct_fixture" }); }
+        if (path === "/oauth/token") {
+          tokenCalls += 1;
+          if (promptStarted) promptTokenCalls += 1;
+          if (kind === "invalid_grant") return Response.json({ error: "invalid_grant" }, { status: 400 });
+          if (kind === "cancel" || kind === "eof" || (kind === "launch_expired" ? (!promptStarted || promptTokenCalls <= 1) : tokenCalls <= 2)) {
+            return new Response("unavailable", { status: 503 });
+          }
+          return Response.json({ access_token: "rotated-access-token", refresh_token: "rotated-refresh-token", expires_in: 3600, scope: "openid offline_access use:ai-gateway", token_type: "Bearer" });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    return {
+      url: `http://127.0.0.1:${server.port}`,
+      tokenCalls: () => tokenCalls, promptTokenCalls: () => promptTokenCalls, deviceCalls: () => deviceCalls, outageChecks: () => outageChecks,
+      beginPrompt: () => { promptStarted = true; }, stop: () => server.stop(true),
+    };
+  }
+
+  async function runScenario(kind: RetryKind, label: string): Promise<void> {
+    const root = createIsolatedRoot("fx-acp-retry-");
+    const fxDir = join(root.home, ".fx");
+    for (const dir of [root.root, root.home, fxDir, root.workspace]) chmodSync(dir, 0o700);
+    writePrivateJson(join(fxDir, "settings.json"), { session_titles: false });
+    const tracePath = join(root.home, "trace.log");
+    writeFileSync(tracePath, "", { mode: 0o600 });
+    chmodSync(tracePath, 0o600);
+    const authFile = join(fxDir, "auth.json");
+    const issuer = startRetryIssuer(kind);
+    const accepted = kind === "account_check_503" ? "acct-access-token" : "rotated-access-token";
+    const gateway = startDynamicFakeGateway(() => (bearer(gateway.requests.at(-1)!.headers) === accepted ? finalText(REPLY_TEXT) : unauthorized()));
+    const expiresAfterSetup = kind === "token_503" || kind === "account_check_503" || kind === "invalid_grant" || kind === "cancel" || kind === "eof";
+    const deadline = Date.now() + 1_500;
+    if (kind === "launch_expired") writeFxLogin(root.home, issuer.url, "expired-access-token", { expiresAtMs: Date.now() - 60_000 });
+    else if (kind === "mid_401_503") writeFxLogin(root.home, issuer.url, "old-access-token", { expiresAtMs: Date.now() + 3_600_000 });
+    else if (expiresAfterSetup) writeFxLogin(root.home, issuer.url, "old-access-token", { expiresAtMs: deadline + 60_000 });
+    let client: AcpClient | undefined;
+    const diag = (extra = "") => `${label} token=${issuer.tokenCalls()} promptTok=${issuer.promptTokenCalls()} checks=${issuer.outageChecks()} gw=${gateway.requests.length} trace=${tracePath}${extra ? " " + extra : ""}\nstderr=${client?.stderr ?? ""}`;
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        env: {
+          ...fakeGatewayEnv(root, gateway),
+          AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, VERCEL_TOKEN: undefined,
+          FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1", FX_E2E_DISABLE_DOTENV: "1",
+          FX_OAUTH_CLIENT_ID: "test-client", FX_TEST_OAUTH_ISSUER_URL: issuer.url,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "auth,acp,prompt",
+          ...(kind === "mid_401_503" ? { FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" } : {}),
+        },
+      });
+      const init = await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1) as any;
+      expect(init.error, diag(`init=${JSON.stringify(init)}`)).toBeUndefined();
+      if (kind === "launch_expired" || kind === "unauthenticated") expect(gateway.modelRequests, diag()).toHaveLength(0);
+      const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+      if (kind === "unauthenticated") {
+        expect(created.error?.code, diag(`new=${JSON.stringify(created)}`)).toBe(-32000);
+        writeFxLogin(root.home, issuer.url, "rotated-access-token", { expiresAtMs: Date.now() + 3_600_000 });
+        const signedIn = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 3) as any;
+        expect(signedIn.error, diag(`signedIn=${JSON.stringify(signedIn)}`)).toBeUndefined();
+        await waitForCondition("first sign-in catalog load", () => gateway.modelRequests.length >= 1, 5_000);
+        expect(issuer.tokenCalls(), diag()).toBe(0);
+      } else {
+        expect(created.error, diag(`new=${JSON.stringify(created)}`)).toBeUndefined();
+        if (expiresAfterSetup) {
+          expect(issuer.tokenCalls(), diag("setup refreshed early")).toBe(0);
+          await waitForCondition("refresh deadline", () => Date.now() > deadline, 5_000);
+          if (kind === "account_check_503") {
+            writeFxLogin(root.home, issuer.url, "acct-access-token", { refreshToken: "acct-refresh-token", expiresAtMs: Date.now() + 3_600_000, fxAccount: null });
+            for (const dir of ["logins", "credentials"]) { mkdirSync(join(fxDir, dir), { recursive: true, mode: 0o700 }); chmodSync(join(fxDir, dir), 0o700); }
+            writePrivateJson(join(fxDir, "logins/team_b.json"), { version: 2, team_id: "team_b", team_slug: "team-b", old_record_account: "acct_fixture", credential: "_auth" });
+            writePrivateJson(join(fxDir, "logins.json"), { version: 2, last: "team_b", keys: ["team_b"] });
+          } else writeFxLogin(root.home, issuer.url, "expired-access-token", { expiresAtMs: Date.now() - 60_000 });
+        }
+        issuer.beginPrompt();
+        if (kind === "cancel" || kind === "eof") {
+          const promptId = 9001, seen: any[] = [];
+          sendPrompt(client, promptId, "hello");
+          while (true) {
+            const msg = await client.readLine(10_000) as any;
+            if (msg.id === promptId) throw new Error(`prompt ended before recovery: ${JSON.stringify(msg)} ${diag()}`);
+            seen.push(msg);
+            const rec = msg?.params?.update?._meta?.fx?.modelResponseRecovery;
+            if (rec && typeof rec === "object" && String(rec.message ?? "").includes(CAUSE)) break;
+          }
+          const callsAtStop = issuer.tokenCalls();
+          expect(callsAtStop, diag()).toBeGreaterThanOrEqual(1);
+          if (kind === "eof") {
+            const closedAt = Date.now();
+            client.endStdin();
+            expect(await client.waitForExit(3_000), diag()).toBe(0);
+            expect(Date.now() - closedAt, diag()).toBeLessThan(3_000);
+          } else {
+            client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+            let reply: any = null;
+            while (reply === null) {
+              const msg = await client.readLine(10_000) as any;
+              if (msg.id === promptId) reply = msg; else seen.push(msg);
+            }
+            expect(reply.result?.stopReason, diag(`reply=${JSON.stringify(reply)}`)).toBe("cancelled");
+            expect(recoveryUpdates(seen).at(-1), diag()).toBeNull();
+            expect(issuer.tokenCalls(), diag(`atCancel=${callsAtStop}`)).toBe(callsAtStop);
+          }
+          expect(gateway.requests, diag()).toHaveLength(0);
+          expect(existsSync(authFile), diag()).toBe(true);
+        } else {
+          const { promptResult, messages } = await runPrompt(client, "hello", TIMEOUT);
+          const recs = recoveryUpdates(messages);
+          const fullDiag = diag(`recs=${JSON.stringify(recs)} res=${JSON.stringify(promptResult)}`);
+          if (kind === "invalid_grant") {
+            expect(promptResult.error, fullDiag).toBeDefined();
+            expect(recs, fullDiag).toEqual([]);
+            expect(issuer.tokenCalls(), fullDiag).toBe(1);
+            expect(gateway.requests, fullDiag).toHaveLength(0);
+          } else {
+            expect(promptResult.result?.stopReason, fullDiag).toBe("end_turn");
+            const waitIdx = recs.findIndex((r) => r?.state === "waiting" && String(r.message ?? "").includes(CAUSE));
+            const retryIdx = recs.findIndex((r) => r?.state === "retrying" && String(r.message ?? "").includes(CAUSE));
+            expect(waitIdx, fullDiag).toBeGreaterThanOrEqual(0);
+            expect(retryIdx, fullDiag).toBeGreaterThan(waitIdx);
+            expect(recs.lastIndexOf(null), fullDiag).toBeGreaterThan(retryIdx);
+            if (kind !== "mid_401_503") expect(recs.at(-1), fullDiag).toBeNull();
+            expect(JSON.stringify(messages), fullDiag).toContain(REPLY_TEXT);
+            if (kind === "token_503" || kind === "mid_401_503") expect(issuer.tokenCalls(), fullDiag).toBe(3);
+            if (kind === "account_check_503") { expect(issuer.tokenCalls(), fullDiag).toBe(0); expect(issuer.outageChecks(), fullDiag).toBe(2); }
+            if (kind === "launch_expired") { expect(issuer.tokenCalls() - issuer.promptTokenCalls(), fullDiag).toBeGreaterThanOrEqual(1); expect(issuer.promptTokenCalls(), fullDiag).toBe(2); }
+            expect(gateway.requests.map((r) => bearer(r.headers)), fullDiag).toEqual(kind === "mid_401_503" ? ["old-access-token", "rotated-access-token"] : [accepted]);
+          }
+        }
+      }
+      expect(issuer.deviceCalls(), diag()).toBe(0);
+      assertNoSecrets([client.rawLines.join("\n"), client.stderr, readFileSync(tracePath, "utf8")], diag());
+    } finally {
+      await client?.close(); gateway.stop(); issuer.stop(); rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  for (const kind of ["token_503", "account_check_503"] as const) {
+    test(`retries temporary before-turn ${kind} and clears recovery status`, () => runScenario(kind, kind), TIMEOUT);
+  }
+  test("defers launch-expired initialize 503 to session/prompt without dropping awaiting_first_sign_in", async () => {
+    await runScenario("unauthenticated", "unauthenticated");
+    await runScenario("launch_expired", "launch_expired");
+  }, TIMEOUT);
+  test("session/cancel stops refresh backoff cleanly and clears recovery status", () => runScenario("cancel", "cancel"), TIMEOUT);
+  test("EOF during refresh backoff exits cleanly without leaking auth", () => runScenario("eof", "eof"), TIMEOUT);
+  test("terminal 400 invalid_grant fails in one shot without recovery updates", () => runScenario("invalid_grant", "invalid_grant"), TIMEOUT);
+  test("mid-turn 401 refresh 503 retries past FX_TEST_RECOVERY_RETRY_BUDGET_MS", () => runScenario("mid_401_503", "mid_401_503"), TIMEOUT);
+  test("seeded randomized ACP retry scenarios match exact outcomes", async () => {
+    const SEED = 20261229, rng = mulberry32(SEED);
+    const shuffled: Array<[string, RetryKind]> = [["503_recover", "token_503"], ["invalid_grant", "invalid_grant"], ["cancel", "cancel"], ["eof", "eof"]];
+    for (let i = shuffled.length - 1; i > 0; i -= 1) { const j = Math.floor(rng() * (i + 1)); [shuffled[i], shuffled[j]] = [shuffled[j]!, shuffled[i]!]; }
+    for (let i = 0; i < shuffled.length; i += 1) await runScenario(shuffled[i]![1], `seed=${SEED} iter=${i} ${shuffled[i]![0]}`);
+  }, 60_000);
+});

@@ -515,7 +515,7 @@ fn startV2Session(
         null
     else
         server.prepareCredentialForProvider(state, plan.provider) catch |err|
-            return state.writer.writeError(alloc, msg.id, server.signInRequiredError(alloc, err, plan.provider) orelse return err);
+            if (server.isTemporaryPreparationError(err)) null else return state.writer.writeError(alloc, msg.id, server.signInRequiredError(alloc, err, plan.provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
     try server.settleStartupCredentialForSessionStart(state, plan.waitsForTeam());
     // The new session replaces the active one, so its prompt ends first and
@@ -683,7 +683,7 @@ fn writeNewSessionResponse(
 fn settleBeforeSetupReply(state: *server.ServerState, provider: model_provider.ProviderId) !void {
     if (state.client_config_option_updates) return;
     if (!server.startupCredentialCovers(state, provider)) return;
-    try server.settleStartupCredential(state);
+    server.settleStartupCredential(state) catch |err| try server.deferTemporaryStartup(state, err);
 }
 
 /// Before a setup reply. A client that applies `config_option_update` gets
@@ -1020,12 +1020,12 @@ fn handleRestoreSession(
     defer run_pair.deinit(alloc);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;
-    try settleBeforeSetupReply(state, effective_provider);
     // The launch credential read, while it runs, is this session's sign-in:
     // the session opens now, and its first prompt waits for the read.
     var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err|
-        return state.writer.writeError(alloc, msg.id, server.signInRequiredError(alloc, err, effective_provider) orelse return err);
+        if (server.isTemporaryPreparationError(err)) null else return state.writer.writeError(alloc, msg.id, server.signInRequiredError(alloc, err, effective_provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
+    if (staged_credential == null) try server.settleStartupCredentialForSessionStart(state, false);
     const model_copy = try alloc.dupe(u8, effective_model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
