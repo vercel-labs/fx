@@ -336,7 +336,10 @@ OnFail(kind) ==
                /\ askedSignIn' = FALSE
                /\ budgetUsed' = nextBudget
                /\ capUsed' = nextCap
-               /\ UNCHANGED fallbackVars
+               /\ IF PickAnswers
+                     THEN fbState' = "off" /\ fbSwitches' = 0
+                     ELSE UNCHANGED <<fbState, fbSwitches>>
+               /\ UNCHANGED <<chosenChanged, toolRuns>>
                /\ IF Bug = "hot_retry"
                      \* Planted defect: resend at once, without waiting.
                      THEN SendNow(FALSE)
