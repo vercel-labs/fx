@@ -106,7 +106,6 @@ pub fn suggestPermittedSiblings(
 
     const listed = try indexer.listImmediateFiles(scratch, ctx.scratch_allocator, canonical_workspace, parsed.parent_rel, .{
         .max_entries = max_immediate_entries,
-        .include_hidden = false,
     });
     if (listed.incomplete or listed.directory_excluded or listed.names.len == 0) return &.{};
 

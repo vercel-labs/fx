@@ -9,7 +9,7 @@ const max_git_metadata_bytes = repo_root.max_metadata_bytes;
 const max_encoded_workspace_bytes: usize = std.Io.Dir.max_path_bytes * 4;
 const max_encoded_branch_bytes: usize = 512;
 
-pub const Snapshot = struct {
+const Snapshot = struct {
     workspace_label: []const u8 = "",
     git_branch: ?[]const u8 = null,
 };

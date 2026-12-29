@@ -15,7 +15,7 @@ pub const env_name = "FX_GATEWAY_BASE_URL";
 /// The most bytes of the value the warning shows before `…`.
 const max_shown_bytes = 200;
 
-pub const Refusal = enum {
+const Refusal = enum {
     invalid_url,
     not_http,
     has_credentials,
@@ -33,7 +33,7 @@ pub const Refusal = enum {
     }
 };
 
-pub const Decision = union(enum) {
+const Decision = union(enum) {
     unset,
     accepted: []const u8,
     refused: Refusal,

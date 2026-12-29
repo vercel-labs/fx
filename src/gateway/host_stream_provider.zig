@@ -61,7 +61,7 @@ pub const ProviderContext = struct {
     transport: Transport,
 };
 
-pub const Endpoint = union(enum) {
+const Endpoint = union(enum) {
     fixed: []const u8,
     resolve: *const fn () []const u8,
 

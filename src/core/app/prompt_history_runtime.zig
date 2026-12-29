@@ -11,19 +11,8 @@ const InitializeOutcome = enum {
     unavailable,
 };
 
-const RecordOutcome = enum {
-    appended,
-    duplicate,
-    record_too_large,
-    skipped_disabled,
-    skipped_unavailable,
-    warning,
-    trace_only,
-};
-
 pub const PromptHistoryRuntime = struct {
     enabled: bool = true,
-    loaded_count: usize = 0,
     store: ?prompt_history_store.Store = null,
     provider: ?prompt_history_provider.Provider = null,
     append_warning_active: bool = false,
@@ -38,7 +27,6 @@ pub const PromptHistoryRuntime = struct {
         store_allowed: bool,
     ) !InitializeOutcome {
         self.enabled = enabled;
-        self.loaded_count = 0;
         self.append_warning_active = false;
         self.last_append_error = null;
         self.writes_available = false;
@@ -70,7 +58,6 @@ pub const PromptHistoryRuntime = struct {
         provider: prompt_history_provider.Provider,
     ) InitializeOutcome {
         self.enabled = enabled;
-        self.loaded_count = 0;
         self.append_warning_active = false;
         self.last_append_error = null;
         self.provider = provider;
@@ -90,34 +77,30 @@ pub const PromptHistoryRuntime = struct {
         limit: usize,
     ) ![]prompt_history_store.LoadedPromptHistoryEntry {
         if (!self.enabled) {
-            self.loaded_count = 0;
             return alloc.alloc(prompt_history_store.LoadedPromptHistoryEntry, 0);
         }
-        const entries = if (self.provider) |provider|
+        return if (self.provider) |provider|
             try provider.loadRecent(alloc, workspace_root, limit)
         else if (self.store) |*store|
             try store.loadRecentForWorkspace(alloc, workspace_root, limit)
-        else blk: {
-            self.loaded_count = 0;
-            break :blk try alloc.alloc(prompt_history_store.LoadedPromptHistoryEntry, 0);
-        };
-        self.loaded_count = entries.len;
-        return entries;
+        else
+            try alloc.alloc(prompt_history_store.LoadedPromptHistoryEntry, 0);
     }
 
+    /// Records an accepted prompt. Returns `true` when an append warning
+    /// should be shown to the user.
     pub fn recordAccepted(
         self: *PromptHistoryRuntime,
         alloc: Allocator,
         timestamp_ms: i64,
         workspace_root: []const u8,
         text: []const u8,
-    ) RecordOutcome {
-        if (!self.enabled) return .skipped_disabled;
+    ) bool {
+        if (!self.enabled) return false;
         if ((self.provider == null and self.store == null) or !self.writes_available) {
             // A failure that stopped writes still owes its warning until it
             // is shown.
-            if (self.last_append_error != null and !self.append_warning_active) return .warning;
-            return .skipped_unavailable;
+            return self.last_append_error != null and !self.append_warning_active;
         }
 
         const outcome = (if (self.provider) |provider|
@@ -133,38 +116,30 @@ pub const PromptHistoryRuntime = struct {
             if (err == error.PromptHistoryLockUnsupported) {
                 self.writes_available = false;
             }
-            if (!self.append_warning_active) return .warning;
-            return .trace_only;
+            return !self.append_warning_active;
         };
 
         self.append_warning_active = false;
         self.last_append_error = null;
-        return switch (outcome) {
-            .appended => .appended,
-            .duplicate => .duplicate,
-            .record_too_large => .record_too_large,
-            .compaction_stale => blk: {
-                debug_trace.logf(
-                    "prompt_history",
-                    "compaction stale after append",
-                    .{},
-                );
-                break :blk .appended;
-            },
-            .compaction_indeterminate => blk: {
-                debug_trace.logf(
-                    "prompt_history",
-                    "compaction indeterminate after append",
-                    .{},
-                );
-                break :blk .appended;
-            },
-        };
+        switch (outcome) {
+            .appended, .duplicate, .record_too_large => {},
+            .compaction_stale => debug_trace.logf(
+                "prompt_history",
+                "compaction stale after append",
+                .{},
+            ),
+            .compaction_indeterminate => debug_trace.logf(
+                "prompt_history",
+                "compaction indeterminate after append",
+                .{},
+            ),
+        }
+        return false;
     }
 
-    /// Call after the `.warning` notice is shown, so later failures in the
+    /// Call after the append warning notice is shown, so later failures in the
     /// same interval stay quiet. A notice that was not shown keeps the next
-    /// failure a `.warning`.
+    /// failure returning `true`.
     pub fn noteAppendWarningShown(self: *PromptHistoryRuntime) void {
         self.append_warning_active = true;
     }
@@ -181,7 +156,6 @@ pub const PromptHistoryRuntime = struct {
         } else {
             try self.store.?.clearWorkspace(alloc, workspace_root);
         }
-        self.loaded_count = 0;
     }
 
     pub fn disable(self: *PromptHistoryRuntime) void {
@@ -249,7 +223,7 @@ test "runtime loads enabled history and tracks loaded count" {
     );
     const entries = try runtime.loadRecent(alloc, "/tmp/workspace", 100);
     defer prompt_history_store.freeLoadedEntries(alloc, entries);
-    try std.testing.expectEqual(@as(usize, 2), runtime.loaded_count);
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
     try std.testing.expectEqualStrings("one", entries[0].text);
     try std.testing.expectEqualStrings("two", entries[1].text);
 }
@@ -267,16 +241,12 @@ test "runtime disabled or unavailable history performs no disk load or append" {
         InitializeOutcome.unavailable,
         try runtime.initialize(alloc, home, true, false),
     );
-    try std.testing.expectEqual(
-        RecordOutcome.skipped_unavailable,
-        runtime.recordAccepted(alloc, 1, "/tmp/workspace", "prompt"),
-    );
+    try std.testing.expect(!runtime.recordAccepted(alloc, 1, "/tmp/workspace", "prompt"));
+    try std.testing.expectEqual(@as(?anyerror, null), runtime.lastAppendError());
 
     runtime.enabled = false;
-    try std.testing.expectEqual(
-        RecordOutcome.skipped_disabled,
-        runtime.recordAccepted(alloc, 2, "/tmp/workspace", "prompt"),
-    );
+    try std.testing.expect(!runtime.recordAccepted(alloc, 2, "/tmp/workspace", "prompt"));
+    try std.testing.expectEqual(@as(?anyerror, null), runtime.lastAppendError());
 }
 
 const BusyLockState = struct {
@@ -315,35 +285,22 @@ test "runtime emits one append warning per failure interval and resets after suc
         .sleep_ms = BusyLockState.sleep,
     });
 
-    try std.testing.expectEqual(
-        RecordOutcome.warning,
-        runtime.recordAccepted(alloc, 1, "/tmp/workspace", "one"),
-    );
-    try std.testing.expectEqual(
-        RecordOutcome.warning,
-        runtime.recordAccepted(alloc, 2, "/tmp/workspace", "one again"),
-    );
+    try std.testing.expect(runtime.recordAccepted(alloc, 1, "/tmp/workspace", "one"));
+    try std.testing.expect(runtime.recordAccepted(alloc, 2, "/tmp/workspace", "one again"));
     runtime.noteAppendWarningShown();
-    try std.testing.expectEqual(
-        RecordOutcome.trace_only,
-        runtime.recordAccepted(alloc, 2, "/tmp/workspace", "two"),
-    );
+    try std.testing.expect(!runtime.recordAccepted(alloc, 2, "/tmp/workspace", "two"));
+    try std.testing.expect(runtime.lastAppendError() != null);
 
     runtime.clearStoreTestControls();
-    try std.testing.expectEqual(
-        RecordOutcome.appended,
-        runtime.recordAccepted(alloc, 3, "/tmp/workspace", "three"),
-    );
+    try std.testing.expect(!runtime.recordAccepted(alloc, 3, "/tmp/workspace", "three"));
+    try std.testing.expectEqual(@as(?anyerror, null), runtime.lastAppendError());
     runtime.setStoreLockOpsForTest(.{
         .ctx = &state,
         .try_lock = BusyLockState.busy,
         .now_ms = BusyLockState.now,
         .sleep_ms = BusyLockState.sleep,
     });
-    try std.testing.expectEqual(
-        RecordOutcome.warning,
-        runtime.recordAccepted(alloc, 4, "/tmp/workspace", "four"),
-    );
+    try std.testing.expect(runtime.recordAccepted(alloc, 4, "/tmp/workspace", "four"));
 }
 
 fn lockUnsupported(_: ?*anyopaque, _: std.Io.File) anyerror!bool {
@@ -362,23 +319,15 @@ test "runtime keeps the unsupported-lock warning until it is shown, then stops w
     _ = try runtime.initialize(alloc, home, true, true);
     runtime.setStoreLockOpsForTest(.{ .try_lock = lockUnsupported });
 
-    try std.testing.expectEqual(
-        RecordOutcome.warning,
-        runtime.recordAccepted(alloc, 1, "/tmp/workspace", "one"),
-    );
-    try std.testing.expectEqual(
-        RecordOutcome.warning,
-        runtime.recordAccepted(alloc, 2, "/tmp/workspace", "two"),
-    );
+    try std.testing.expect(runtime.recordAccepted(alloc, 1, "/tmp/workspace", "one"));
+    try std.testing.expect(runtime.recordAccepted(alloc, 2, "/tmp/workspace", "two"));
     try std.testing.expectEqual(
         @as(?anyerror, error.PromptHistoryLockUnsupported),
         runtime.lastAppendError(),
     );
+    try std.testing.expect(!runtime.writes_available);
     runtime.noteAppendWarningShown();
-    try std.testing.expectEqual(
-        RecordOutcome.skipped_unavailable,
-        runtime.recordAccepted(alloc, 3, "/tmp/workspace", "three"),
-    );
+    try std.testing.expect(!runtime.recordAccepted(alloc, 3, "/tmp/workspace", "three"));
 }
 
 test "runtime clear remains available while recording is disabled" {
@@ -391,10 +340,7 @@ test "runtime clear remains available while recording is disabled" {
     var runtime = PromptHistoryRuntime{};
     defer runtime.deinit(alloc);
     _ = try runtime.initialize(alloc, home, true, true);
-    try std.testing.expectEqual(
-        RecordOutcome.appended,
-        runtime.recordAccepted(alloc, 1, "/tmp/workspace", "saved"),
-    );
+    try std.testing.expect(!runtime.recordAccepted(alloc, 1, "/tmp/workspace", "saved"));
     runtime.enabled = false;
     try runtime.clearWorkspace(alloc, "/tmp/workspace");
     const entries = try runtime.loadRecentIncludingDisabledForTest(

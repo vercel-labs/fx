@@ -17,7 +17,7 @@ const header_rows: u16 = 1;
 const roomy_top_gap_rows: u16 = 1;
 const item_rows: u16 = 1;
 const status_gap_rows: u16 = 1;
-pub const max_visible_items: u16 = 20;
+const max_visible_items: u16 = 20;
 pub const max_inline_rows: u16 = header_rows + roomy_top_gap_rows + max_visible_items + status_gap_rows + 1;
 
 /// A grouped list adds three rows: the Token Pass heading, the gap before
@@ -754,7 +754,6 @@ test "model menu renders provider tabs and compact model facts" {
                 .supports_tool_use = true,
                 .supports_vision = true,
                 .supports_file_input = true,
-                .supports_web_search = true,
                 .supports_fast_mode = true,
                 .supports_ultrafast_mode = true,
                 .context_window = 1_000_000,
@@ -1880,10 +1879,10 @@ test "prepareModelMenu matches itemAt across queries, provider tabs, scrolling, 
         try std.testing.expectEqual(projection.filteredItemCount() > 0, prepared.hasItems());
         try std.testing.expectEqual(hasOtherProvider(projection), prepared.canTab());
 
-        // Verify every visible slot matches projection.itemAt() in exact rank order.
+        // Verify every visible slot matches modelMenuItemAt() in exact rank order.
         for (0..prepared.visible_len) |offset| {
             const display_index = prepared.visible_start + offset;
-            const expected_item = projection.itemAt(display_index).?;
+            const expected_item = model_cache_runtime.modelMenuItemAt(projection.items, projection.providerFilter(), projection.query, projection.shows_display_names, display_index).?;
             const actual_item = prepared.visibleItemAt(display_index).?;
             try std.testing.expectEqualStrings(expected_item.id, actual_item.id);
         }
