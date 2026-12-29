@@ -123,6 +123,11 @@ pub const FolderRelaunch = session_persistence.FolderRelaunch;
 pub fn initPersistence(storage: *Persistence) void {
     Persistence.initInto(storage);
     if (comptime host_target.is_wasm) storage.js_host_store = host_js_store;
+    traceAuthority("instance_init_persistence");
+}
+
+pub noinline fn traceAuthority(step: []const u8) void {
+    debug_trace.eventf("authority", "transition", .{}, "v=1 contract=authority_visibility step={s}", .{step});
 }
 
 /// The wasm host's snapshot store, for the terminal app's sessions.
@@ -895,11 +900,7 @@ pub fn Runtime(comptime App: type) type {
                     .ultrafast_mode = configured_ultrafast_mode,
                 },
             );
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                agent.session_persistence.workspace_preferences.?,
-            );
+            try replaceSessionPreferences(app, agent, agent.session_persistence.workspace_preferences.?);
             agent.session_persistence.fast_mode_model_bound = fast_mode_model_bound;
             if (agent.session_persistence.process_model_override) |model| {
                 app.alloc.free(model);
@@ -1090,17 +1091,12 @@ pub fn Runtime(comptime App: type) type {
         /// Saves the launch's provider and model into `agent`'s open session,
         /// once its catalog let the session keep them (`settleLaunchPair`).
         fn saveLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            if (agent.session_persistence.session_preferences == null) return;
             // A later instance runs its preferences' model, which the launch's
             // `--model`, `--provider`, or `FX_MODEL` set already
             // (`applyProcessModelOverride`), so only its saved session takes
             // the pair.
-            if (!isLaterInstance(app, agent)) {
-                const model = app.alloc.dupe(u8, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
-                app.alloc.free(preferences.model);
-                preferences.provider = pair.provider;
-                preferences.model = model;
-            }
+            if (!isLaterInstance(app, agent)) provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, pair.provider, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
             commitJsHostSnapshot(app, agent, "preferences", .keep);
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
@@ -1116,17 +1112,15 @@ pub fn Runtime(comptime App: type) type {
         /// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
         pub fn saveStartModel(app: *App, agent: *AppAgent, model: []const u8) void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const owned = app.alloc.dupe(u8, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
+            provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, null, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            const saved_prefs = agent.session_persistence.session_preferences orelse return;
             commitJsHostSnapshot(app, agent, "preferences", .keep);
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;
             var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
             defer saved.deinit(app.alloc);
-            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = preferences.provider, .model = model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
+            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = saved_prefs.provider, .model = saved_prefs.model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
         /// Saves `preferences` into `agent`'s open session.
@@ -1147,11 +1141,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn applyProcessModelOverride(app: *App, agent: *AppAgent) !void {
             const model = agent.session_persistence.process_model_override orelse return;
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const owned = try app.alloc.dupe(u8, model);
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
-            if (agent.session_persistence.process_provider_override) |provider| preferences.provider = provider;
+            try provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, agent.session_persistence.process_provider_override, model);
         }
 
         /// The v2 store's notice that converting a v1 session is slow, as a
@@ -1450,14 +1440,10 @@ pub fn Runtime(comptime App: type) type {
             // A session that carries the preferences of the one before has
             // the launch's flags in them already, with any change made since.
             if (carried == null) try takeLaunchChoices(app.alloc, &preferences, agent.session_persistence.launch_choices);
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                preferences,
-            );
+            try replaceSessionPreferences(app, agent, preferences);
             var permission_state = try agent.session.snapshotPermissionState(app.alloc);
             defer permission_state.deinit(app.alloc);
-            agent.session_persistence.v2 = session_adapter.Session.create(app.alloc, v2_store, app.workspace_root, .app, .{
+            const v2 = session_adapter.Session.create(app.alloc, v2_store, app.workspace_root, .app, .{
                 .preferences = preferences,
                 .language = agent.session.languageSnapshot(),
                 .permission_state = permission_state,
@@ -1465,6 +1451,7 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             agent.session_persistence.history_ran_here = true;
         }
 
@@ -1485,11 +1472,7 @@ pub fn Runtime(comptime App: type) type {
                 return error.SessionPreferencesUnavailable;
             // Borrows the launch's model; both copies below own theirs.
             const preferences = if (carried == null) seed.withRunChoices(agent.session_persistence.launch_choices) else seed;
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                preferences,
-            );
+            try replaceSessionPreferences(app, agent, preferences);
             var state = try freshState(app, agent, preferences);
             errdefer state.deinit(app.alloc);
             if (agent.session_persistence.js_host_session) |*owner| owner.deinit(app.alloc);
@@ -2031,11 +2014,7 @@ pub fn Runtime(comptime App: type) type {
         /// sessions. The session saves the pair it carried
         /// (`commitRuntimePreferences`).
         fn keepRunPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) !void {
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const owned = try app.alloc.dupe(u8, pair.model);
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
-            preferences.provider = pair.provider;
+            try provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, pair.provider, pair.model);
         }
 
         fn releaseLiveSessionTransitionHold(app: *App, agent: *AppAgent) void {
@@ -3198,7 +3177,7 @@ pub fn Runtime(comptime App: type) type {
             defer resumed.deinit(std.heap.c_allocator);
             const v2 = task.takeSession();
             closeWritableSession(app, agent);
-            agent.session_persistence.v2 = v2;
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             agent.session_persistence.history_ran_here = task.ran_only_here and !task.request.fork;
             errdefer closeWritableSession(app, agent);
             syncTranscriptWindowSaveMode(app, agent);
@@ -3495,7 +3474,7 @@ pub fn Runtime(comptime App: type) type {
             defer if (resume_model) |model| app.alloc.free(model);
 
             closeWritableSession(app, agent);
-            agent.session_persistence.v2 = v2;
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             v2_owned = false;
             errdefer closeWritableSession(app, agent);
             // Before the replay: the resume projection copies the window's
@@ -4422,13 +4401,14 @@ pub fn Runtime(comptime App: type) type {
             errdefer if (v2_owned) v2.close();
             var resumed = try v2.durableState(app.alloc, app.workspace_root);
             defer resumed.deinit(app.alloc);
-            agent.session_persistence.v2 = v2;
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             // A subagent captures its own turns as the first agent does (D98).
             agent.session_persistence.workspace_capture = app.main_agent.session_persistence.workspace_capture;
             v2_owned = false;
             errdefer {
                 clearAcceptedInputHooks(agent);
-                agent.session_persistence.v2 = null;
+                publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, null, "session_unpublish");
+                traceAuthority("session_close_begin");
                 v2.close();
             }
             try restoreChildState(app, agent, resumed.state);
@@ -4458,11 +4438,7 @@ pub fn Runtime(comptime App: type) type {
                 state.permission_state,
             );
             updateStaleShellHandles(app, agent, state.history);
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                state.preferences,
-            );
+            try replaceSessionPreferences(app, agent, state.preferences);
             agent.effort = state.preferences.effort;
             // Its own fast mode from its saved preferences, which started from
             // main's. The child is in context, so this is its own slot.
@@ -4513,11 +4489,7 @@ pub fn Runtime(comptime App: type) type {
                 if (agent.session_persistence.process_provider_override == null) pair.provider = state.preferences.provider;
             }
             const preferences = state.preferences.withRunChoices(choices);
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                preferences,
-            );
+            try replaceSessionPreferences(app, agent, preferences);
             try restoreRuntimePreferences(app, agent, preferences, resume_model);
             // The session's pair with the launch's flags, never the run's
             // model `restoreRuntimePreferences` laid over a later instance's.
@@ -5684,6 +5656,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (result.settings_error == null and !subagent) {
                 applyPreferencePatch(
+                    null,
                     app.alloc,
                     &agent.session_persistence.workspace_preferences,
                     patch,
@@ -6424,6 +6397,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn subagentHost(app: *App) ?*subagent_tool_host.Runtime {
+            if (!@import("app_agents_runtime.zig").Runtime(App).firstOpen(app)) return null;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
             return app.main_agent.session_persistence.subagent_host;
         }
@@ -6454,13 +6428,31 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "toolbox_behind")) host.authority_resolver.toolbox_behind = &app.toolbox_behind;
         }
 
+        fn publishAuthority(app: *App, write_mutex: anytype, slot: anytype, value: anytype, step: ?[]const u8) void {
+            const has = comptime @hasField(App, "permission_state") and @typeInfo(@FieldType(App, "permission_state")) == .@"struct" and @hasField(@FieldType(App, "permission_state"), "authority_mutex");
+            if (comptime !has and (!builtin.is_test or @hasField(App, "child_agents") or @hasDecl(App, "runSubagentChild"))) @compileError("App requires permission_state.authority_mutex");
+            if (comptime @TypeOf(write_mutex) != @TypeOf(null)) write_mutex.lockUncancelable(io_mod.getIo());
+            if (comptime has) app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+            const changed = slot.* != value;
+            slot.* = value;
+            if (comptime has) app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            if (comptime @TypeOf(write_mutex) != @TypeOf(null)) write_mutex.unlock(io_mod.getIo());
+            if (changed) if (step) |s| traceAuthority(s);
+        }
+
+        fn clearMainOpen(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "instances") or !@hasField(App, "main_agent") or !@hasField(@FieldType(App, "instances"), "first_open")) return;
+            if (agent == &app.main_agent and app.instances.first_open) publishAuthority(app, null, &app.instances.first_open, false, null);
+        }
+
         /// Stops the subagent host, joining its child threads, before the
         /// session they append to can close (`tests/tla/session_manager/Wiring.tla`
         /// ParentOutlivesChildren).
         fn disableSubagentHost(app: *App, agent: *AppAgent) void {
             if (agent.session_persistence.subagent_host) |host| {
+                publishAuthority(app, null, &agent.session_persistence.subagent_host, null, "host_unpublish");
+                traceAuthority("host_close_begin");
                 host.deinit();
-                agent.session_persistence.subagent_host = null;
             }
             if (agent.session_persistence.v2_children) |children| {
                 children.deinit();
@@ -6555,6 +6547,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.switch_deferred_save_failure = null;
             }
             closeWritableSession(app, agent);
+            clearMainOpen(app, agent);
             agent.session_persistence.deinit(app.alloc);
             closeTraceChat(agent);
         }
@@ -6579,6 +6572,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.switch_deferred_save_failure = null;
             }
             closeWritableSession(app, agent);
+            clearMainOpen(app, agent);
             agent.session_persistence.deinitForProcessExit(app.alloc);
             finishCaptureMaintenance(app, agent);
         }
@@ -9021,8 +9015,9 @@ pub fn Runtime(comptime App: type) type {
             }
             app_lifecycle.CloseTrace.begin("subagent_host_close");
             disableSubagentHost(app, agent);
+            publishAuthority(app, null, &agent.session_persistence.v2, null, "session_unpublish");
+            traceAuthority("session_close_begin");
             v2.close();
-            agent.session_persistence.v2 = null;
             agent.session_persistence.history_ran_here = false;
             return handoff;
         }
@@ -9036,7 +9031,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             children.* = subagent_child_state.V2Children.init(app.alloc, v2, app.workspace_root);
-            agent.session_persistence.subagent_host = subagent_tool_host.Runtime.create(
+            const host = subagent_tool_host.Runtime.create(
                 app.alloc,
                 children,
                 subagentAuthorityResolver(app),
@@ -9056,18 +9051,21 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             agent.session_persistence.v2_children = children;
-            bindToolboxBehind(app, agent.session_persistence.subagent_host.?);
+            bindToolboxBehind(app, host);
             // The person answers every agent's prompts in the terminal, so a
             // child's change that only a person may allow can reach them.
-            agent.session_persistence.subagent_host.?.managed.person_at_root = true;
+            host.managed.person_at_root = true;
             // Its children report to this agent, through the main loop.
             if (comptime @hasDecl(App, "postSubagentReport")) {
-                const host = agent.session_persistence.subagent_host.?;
                 host.report_sink = .{ .context = app, .post_fn = App.postSubagentReport, .mail_waiting_fn = App.subagentMailWaiting };
                 // A subagent's own host can message the subagent's parent,
                 // and its children are as deep as fx nests.
                 host.owner_has_parent = agent.role == .subagent;
                 host.authority_resolver.children_nest = agent.role != .subagent;
+            }
+            traceAuthority("host_configured");
+            publishAuthority(app, null, &agent.session_persistence.subagent_host, host, "host_publish");
+            if (comptime @hasDecl(App, "postSubagentReport")) {
                 if (comptime runtime_profile.allows(App, .auto_upgrade)) {
                     // Saves the continuations before the reports below, so
                     // the fold skips the works they replace. Their slots start
@@ -9189,7 +9187,7 @@ pub fn Runtime(comptime App: type) type {
         /// one, or null. Call under the authority lock, which guards the list
         /// of hosted agents.
         fn instanceWithSession(app: *App, root_id: []const u8) ?*AppAgent {
-            if (app.main_agent.session_persistence.v2) |v2| if (std.mem.eql(u8, v2.id(), root_id)) return &app.main_agent;
+            if (@import("app_agents_runtime.zig").Runtime(App).firstOpen(app)) if (app.main_agent.session_persistence.v2) |v2| if (std.mem.eql(u8, v2.id(), root_id)) return &app.main_agent;
             if (comptime @hasField(App, "child_agents")) {
                 for (app.child_agents.items) |child| {
                     if (child.agent.role != .instance) continue;
@@ -9612,12 +9610,17 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.fast_mode_model_bound;
         }
 
+        fn replaceSessionPreferences(app: *App, agent: *AppAgent, source: session_codec.DurableSessionPreferences) !void {
+            provider_runtime.publishPreferences(app, app.alloc, &agent.session_persistence.session_preferences, try source.dupe(app.alloc));
+        }
+
         fn applySessionPreferencePatch(
             app: *App,
             agent: *AppAgent,
             patch: SessionPreferencePatch,
         ) !void {
             try applyPreferencePatch(
+                app,
                 app.alloc,
                 &agent.session_persistence.session_preferences,
                 patch,
@@ -9828,21 +9831,18 @@ test "restored fast mode remains bound only for the configured model selection" 
 }
 
 fn applyPreferencePatch(
+    app: anytype,
     alloc: Allocator,
     target: *?session_codec.DurableSessionPreferences,
     patch: SessionPreferencePatch,
 ) !void {
     var current = target.* orelse return error.SessionPreferencesUnavailable;
     if (patch.provider) |provider| current.provider = provider;
-    if (patch.model) |model| {
-        const replacement = try alloc.dupe(u8, model);
-        alloc.free(current.model);
-        current.model = replacement;
-    }
+    if (patch.model) |model| current.model = try alloc.dupe(u8, model);
     if (patch.effort) |effort| current.effort = effort;
     if (patch.fast_mode) |fast_mode| current.fast_mode = fast_mode;
     if (patch.ultrafast_mode) |ultrafast_mode| current.ultrafast_mode = ultrafast_mode;
-    target.* = current;
+    provider_runtime.publishPreferences(app, alloc, target, current);
 }
 
 const TestHome = struct {

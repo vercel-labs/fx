@@ -20,6 +20,8 @@ const user_message_card = @import("assistant/user_message_card.zig");
 
 pub const welcome_message_reserved_rows: u16 = 2;
 
+// Direct reads of these style globals are main-thread-only; off-UI callers
+// must read them via `currentStyles()`.
 pub var is_light: bool = false;
 pub var divider_style: []const u8 = shared_theme.fx_dark.divider_style;
 pub var hint_style: []const u8 = shared_theme.fx_dark.hint_style;
@@ -35,7 +37,7 @@ pub var red_style: []const u8 = shared_theme.fx_dark.red_style;
 /// A failed tool call's ✗ and the words that say it failed: the red of a
 /// named theme that sets its own, and dim under fx's themes, where a failure
 /// the model works past stays quiet.
-pub var failure_style: []const u8 = shared_theme.fx_dark.dim_style;
+var failure_style: []const u8 = shared_theme.fx_dark.dim_style;
 pub var diff_added_style: []const u8 = shared_theme.fx_dark.diff_added_style;
 pub var diff_removed_style: []const u8 = shared_theme.fx_dark.diff_removed_style;
 pub var diff_added_marker_style: []const u8 = "";
@@ -47,6 +49,36 @@ pub var permission_auto_style: []const u8 = shared_theme.fx_dark.permission_auto
 pub var accent_style: []const u8 = shared_theme.fx_dark.accent_style;
 pub var diff_added_word_style: []const u8 = shared_theme.fx_dark.diff_added_word_style;
 pub var diff_removed_word_style: []const u8 = shared_theme.fx_dark.diff_removed_word_style;
+
+pub const ActiveStyles = struct {
+    is_light: bool,
+    statusline_style: []const u8,
+    dim_style: []const u8,
+    failure_style: []const u8,
+    diff_added_style: []const u8,
+    diff_removed_style: []const u8,
+    diff_added_marker_style: []const u8,
+    diff_removed_marker_style: []const u8,
+    diff_added_word_style: []const u8,
+    diff_removed_word_style: []const u8,
+};
+
+var styles_mutex: std.Io.Mutex = .init;
+var styles_trace: shared_theme.SyncTrace = .{ .mutex = &styles_mutex };
+
+pub noinline fn currentStyles() ActiveStyles {
+    const snap = blk: {
+        var guard = styles_trace.lock(&styles_mutex);
+        defer guard.unlock();
+        var out: ActiveStyles = undefined;
+        inline for (@typeInfo(ActiveStyles).@"struct".field_names) |name| {
+            @field(out, name) = @field(@This(), name);
+        }
+        break :blk .{ .styles = out, .tok = styles_trace.readGen(&guard) };
+    };
+    styles_trace.emitRead("theme.styles.read", snap.tok, snap.styles.is_light);
+    return snap.styles;
+}
 var active_terminal_background: ?TerminalRgb = null;
 
 var truecolor_enabled: bool = true;
@@ -115,43 +147,42 @@ pub fn initTheme(light: bool, terminal_bg: ?TerminalRgb) void {
 
 pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     shared_theme.activate(theme);
-    is_light = theme.light;
     active_terminal_background = terminal_bg;
-    assistant_presentation.applyTheme(theme);
-    divider_style = theme.divider_style;
-    hint_style = theme.hint_style;
-    statusline_style = theme.statusline_style;
-    tag_style = theme.tag_style;
-    subtitle_style = theme.subtitle_style;
-    system_notice_label_style = theme.system_notice_label_style;
-    system_notice_text_style = theme.system_notice_text_style;
-    dim_style = theme.dim_style;
-    warning_style = theme.warning_style;
-    green_style = theme.green_style;
-    red_style = theme.red_style;
-    failure_style = failureStyle(theme, shared_theme.sourceName() != null);
-    diff_added_style = theme.diff_added_style;
-    diff_removed_style = theme.diff_removed_style;
-    approval_button_inactive_style = theme.approval_button_inactive_style;
-    selected_completion_style = theme.selected_completion_style;
-    permission_auto_style = theme.permission_auto_style;
-    accent_style = theme.accent_style;
-    diff_added_word_style = theme.diff_added_word_style;
-    diff_removed_word_style = theme.diff_removed_word_style;
-
+    const next_failure = failureStyle(theme, shared_theme.sourceName() != null);
     // Terminal-following defaults keep diff markers monochrome. An explicit
     // light/dark pin or named theme enables its green/red marker colors.
     const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null;
-    if (!theme_selected) {
-        diff_added_marker_style = "";
-        diff_removed_marker_style = "";
-    } else if (truecolor_enabled) {
-        diff_added_marker_style = theme.diff_added_marker_truecolor;
-        diff_removed_marker_style = theme.diff_removed_marker_truecolor;
-    } else {
-        diff_added_marker_style = theme.diff_added_marker_fallback;
-        diff_removed_marker_style = theme.diff_removed_marker_fallback;
-    }
+    const next_added_marker = if (!theme_selected) "" else if (truecolor_enabled) theme.diff_added_marker_truecolor else theme.diff_added_marker_fallback;
+    const next_removed_marker = if (!theme_selected) "" else if (truecolor_enabled) theme.diff_removed_marker_truecolor else theme.diff_removed_marker_fallback;
+    const tok = blk: {
+        var guard = styles_trace.lock(&styles_mutex);
+        defer guard.unlock();
+        is_light = theme.light;
+        divider_style = theme.divider_style;
+        hint_style = theme.hint_style;
+        statusline_style = theme.statusline_style;
+        tag_style = theme.tag_style;
+        subtitle_style = theme.subtitle_style;
+        system_notice_label_style = theme.system_notice_label_style;
+        system_notice_text_style = theme.system_notice_text_style;
+        dim_style = theme.dim_style;
+        warning_style = theme.warning_style;
+        green_style = theme.green_style;
+        red_style = theme.red_style;
+        failure_style = next_failure;
+        diff_added_style = theme.diff_added_style;
+        diff_removed_style = theme.diff_removed_style;
+        diff_added_marker_style = next_added_marker;
+        diff_removed_marker_style = next_removed_marker;
+        approval_button_inactive_style = theme.approval_button_inactive_style;
+        selected_completion_style = theme.selected_completion_style;
+        permission_auto_style = theme.permission_auto_style;
+        accent_style = theme.accent_style;
+        diff_added_word_style = theme.diff_added_word_style;
+        diff_removed_word_style = theme.diff_removed_word_style;
+        break :blk styles_trace.nextWrite(&guard);
+    };
+    styles_trace.emitWrite("theme.styles.publish", tok, theme.light);
 
     const shown_background = shownBackground(theme);
     shared_theme.noteShownBackground(if (shown_background != null) theme.light else null);
@@ -544,6 +575,7 @@ fn appendSessionStatusSegments(
     model_supports_effort: bool,
     fast_indicator_active: bool,
     statusline: StatuslineItems,
+    status_style: []const u8,
 ) void {
     var model_buf: [96]u8 = undefined;
     var routed_model_buf: [96]u8 = undefined;
@@ -554,7 +586,7 @@ fn appendSessionStatusSegments(
     }
     if (statusline.ultrafast_indicator_active) {
         var marker_buf: [64]u8 = undefined;
-        const marker = std.mem.print(&marker_buf, "{s}{s}{s}", .{ ultrafastMarkerStyle(), fast_marker, statusline_style }) catch fast_marker;
+        const marker = std.mem.print(&marker_buf, "{s}{s}{s}", .{ ultrafastMarkerStyle(), fast_marker, status_style }) catch fast_marker;
         appendStatusSegment(out, end, marker);
     } else if (fast_indicator_active) {
         appendStatusSegment(out, end, fast_marker);
@@ -588,23 +620,24 @@ pub fn buildSessionStatusLine(
     width: u16,
     out: []u8,
 ) []const u8 {
+    const status_style = currentStyles().statusline_style;
     var end: usize = 0;
     const status_limit = @min(@as(usize, width), out.len);
-    appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, false, statusline);
+    appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, false, statusline, status_style);
     if (width == 0) return "";
     // A cut leaves out the sequences of the first character it leaves out,
     // so the Ultrafast marker's color does not open with nothing after it.
     // A cut right after the marker leaves out the status style that the
     // marker ends with, too, so the line ends with it again.
     const kept = display_width.cutPrefixIgnoringAnsi(out[0..end], width);
-    if (kept.len == end or statusline_style.len == 0) return kept;
+    if (kept.len == end or status_style.len == 0) return kept;
     const last_escape = std.mem.findScalarLast(u8, kept, 0x1b) orelse return kept;
-    if (std.mem.findLast(u8, kept, statusline_style)) |at| {
-        if (last_escape >= at and last_escape < at + statusline_style.len) return kept;
+    if (std.mem.findLast(u8, kept, status_style)) |at| {
+        if (last_escape >= at and last_escape < at + status_style.len) return kept;
     }
-    if (kept.len + statusline_style.len > out.len) return kept;
-    @memcpy(out[kept.len..][0..statusline_style.len], statusline_style);
-    return out[0 .. kept.len + statusline_style.len];
+    if (kept.len + status_style.len > out.len) return kept;
+    @memcpy(out[kept.len..][0..status_style.len], status_style);
+    return out[0 .. kept.len + status_style.len];
 }
 
 /// Builds the hint line from the segments that suit `width` columns. It is not
@@ -636,7 +669,7 @@ pub fn buildHintLine(
     if (leadingPermissionModeFits(status_limit, permission_label, model_label)) {
         appendStatusSegment(out, &end, permission_label);
     }
-    appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, fast_indicator_active, statusline);
+    appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, fast_indicator_active, statusline, statusline_style);
     return out[0..end];
 }
 
@@ -867,8 +900,14 @@ test "themeNeedsUpdate compares the active terminal background" {
 
 test "initTheme selects the light inline code foreground" {
     const alloc = std.testing.allocator;
-    assistant_presentation.applyTheme(shared_theme.builtin(false));
-    defer initTheme(false, null);
+    const saved_theme = shared_theme.current();
+    const saved_source = shared_theme.currentSource();
+    const saved_bg = activeTerminalBackground();
+    defer {
+        shared_theme.restoreSource(saved_source);
+        applyTheme(saved_theme, saved_bg);
+    }
+    shared_theme.activate(shared_theme.builtin(false));
 
     initTheme(true, null);
 
@@ -1352,4 +1391,76 @@ test "buildSessionStatusLine cuts at the Ultrafast marker without leaving its co
         try grid.feed(line);
         try std.testing.expect(grid.current_style.fg.eql(case.fg));
     }
+}
+
+test "concurrent applyTheme keeps theme, styles, and status line coherent" {
+    const TS = shared_theme.TestSync;
+    const saved_theme = shared_theme.current();
+    const saved_source = shared_theme.currentSource();
+    const saved_bg = activeTerminalBackground();
+    const saved_tc = truecolorIsEnabled();
+    defer {
+        shared_theme.restoreSource(saved_source);
+        setTruecolorSupport(saved_tc);
+        applyTheme(saved_theme, saved_bg);
+        TS.resetTrace();
+    }
+    TS.resetTrace();
+
+    var pair = [2]shared_theme.Theme{ TS.makeTheme(shared_theme.Theme, 0, 0), TS.makeTheme(shared_theme.Theme, 1, 0) };
+    pair[0].statusline_style = "\x1b[31m";
+    pair[1].statusline_style = "\x1b[38;2;200;100;50;48;2;10;20;30;1;3;000m";
+    shared_theme.setSource("probe", .none);
+    setTruecolorSupport(false);
+
+    const items: StatuslineItems = .{ .ultrafast_indicator_active = true, .session_title = "x" };
+    var narrow_bufs: [2][36]u8 = undefined;
+    var wide_bufs: [2][128]u8 = undefined;
+    var want_styles: [2]ActiveStyles = undefined;
+    var want_lines: [2][2][]const u8 = undefined;
+    for (pair, 0..) |theme, i| {
+        applyTheme(theme, null);
+        want_styles[i] = currentStyles();
+        want_lines[i] = .{
+            buildSessionStatusLine("m", .auto, false, items, 6, &narrow_bufs[i]),
+            buildSessionStatusLine("m", .auto, false, items, 6, &wide_bufs[i]),
+        };
+    }
+    try std.testing.expect(!std.meta.eql(want_styles[0], want_styles[1]));
+    try std.testing.expect(want_lines[0][0].len == 27 and want_lines[1][1].len == 62);
+    try std.testing.expectEqualStrings("m \xc2\xb7 x", want_lines[1][0]);
+
+    const Hooks = struct {
+        fn apply(t: shared_theme.Theme) void {
+            applyTheme(t, null);
+        }
+        fn pairBit(comptime T: type, value: T, opts: [2]T) u8 {
+            return if (std.meta.eql(value, opts[0])) 1 else if (std.meta.eql(value, opts[1])) 2 else 0;
+        }
+        fn step(ctx: anytype) u8 {
+            const t_bit = pairBit(shared_theme.Theme, shared_theme.current(), ctx.pair);
+            const s_bit = pairBit(ActiveStyles, currentStyles(), ctx.styles);
+            if (t_bit == 0 or s_bit == 0) return 0;
+            var narrow: [36]u8 = undefined;
+            var wide: [128]u8 = undefined;
+            for ([2][]u8{ &narrow, &wide }, 0..) |buf, i| {
+                const line = buildSessionStatusLine("m", .auto, false, ctx.items, 6, buf);
+                const in_buf = @intFromPtr(line.ptr) >= @intFromPtr(buf.ptr) and
+                    @intFromPtr(line.ptr) + line.len <= @intFromPtr(buf.ptr) + buf.len;
+                const ok = std.mem.eql(u8, line, ctx.lines[0][i]) or std.mem.eql(u8, line, ctx.lines[1][i]);
+                if (!in_buf or !ok) return 0;
+            }
+            return t_bit | (s_bit << 2);
+        }
+    };
+    const ctx = .{ .pair = pair, .styles = want_styles, .items = items, .lines = want_lines };
+    try TS.runFlips(&pair, &Hooks.apply, null, ctx, 0b1111, Hooks.step);
+    try TS.verifyTrace(
+        &pair,
+        &Hooks.apply,
+        currentStyles,
+        16,
+        "event=theme.styles.publish ",
+        "event=theme.styles.read ",
+    );
 }
