@@ -197,7 +197,7 @@ All untrusted values crossing the native boundary are bounded before allocation 
 | Gateway error body | 1 MiB |
 | One output drain | 1 MiB |
 | Active runtimes | 64 per process |
-| ACP tool result | 64 KiB text; 8 MiB tagged rich result |
+| ACP tool result | 64 KiB text (truncated over 64 KiB up to 8 MiB frame); 8 MiB tagged rich result |
 | ACP history | 100 turns |
 | Agent steps | 64 |
 

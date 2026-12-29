@@ -613,7 +613,7 @@ function createRuntime(options) {
       const output = encoder.encode(result.content);
       bytes(statusPtr, 1)[0] = (result.isError ? 1 : 0) + (result.rich ? 2 : 0);
       if (output.length > outputCap) {
-        if (!result.rich || output.length > 8 * 1024 * 1024) return -3;
+        if (output.length > 8 * 1024 * 1024) return -3;
         pendingHostToolResult = output;
         return output.length;
       }

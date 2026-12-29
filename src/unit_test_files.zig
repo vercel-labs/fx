@@ -310,6 +310,7 @@ test {
     _ = @import("core/hosts/host.zig");
     _ = @import("core/hosts/host_attachments.zig");
     _ = @import("core/hosts/js_host_clipboard.zig");
+    _ = @import("core/hosts/js_host_tools.zig");
     _ = @import("core/hosts/js_host_url_opener.zig");
     _ = @import("core/hosts/js_host_workspace.zig");
     _ = @import("core/hosts/native.zig");

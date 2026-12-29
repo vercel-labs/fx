@@ -275,7 +275,7 @@ const agent = createFxAgent({
 | `sessionId` | The session the call belongs to |
 | `context` | A copy of the JSON passed as `context` to `agent.session()`, taken when you call it |
 
-Return a string to send it as is, or any other value to send it as JSON. A thrown error reaches the model as a failed tool result. To return images, return `{ type: "libfx.tool-result", text, images }`, with base64 image data.
+Return a string to send it as is, or any other value to send it as JSON. A thrown error reaches the model as a failed tool result. To return images, return `{ type: "libfx.tool-result", text, images }`, with base64 image data. Plain-text results (including JSON-serialized non-typed values and thrown error messages) longer than 64 KiB of UTF-8 are truncated at a UTF-8 boundary with a truncation marker instead of failing, and a result containing a NUL byte or invalid UTF-8 is replaced with an omission notice. A response that exceeds the 8 MiB frame limit still fails as a tool error.
 
 When the model writes a number, integer, boolean, array, or object argument as JSON text, such as `"40"` for a field that `inputSchema` types as an integer, `execute` receives it as that type. Every other value arrives as the model wrote it.
 
