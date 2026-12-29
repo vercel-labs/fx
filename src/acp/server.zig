@@ -820,12 +820,11 @@ noinline fn clearActiveSessionBinding(alloc: Allocator, active: *ActiveSessionSt
 }
 
 noinline fn isTerminalCredentialError(err: anyerror) bool {
-    return switch (err) {
-        error.ProviderCredentialUnavailable, error.StartupCredentialMissing, error.GoogleSessionDamaged => true,
-        else => switch (auth_runtime.classifyCredentialFailure(.fx_login, err).reason) {
-            .invalid_credential, .authority_changed => true,
-            else => false,
-        },
+    if (err == error.ProviderCredentialUnavailable or err == error.StartupCredentialMissing or
+        auth_runtime.isGoogleSessionDamagedError(err)) return true;
+    return switch (auth_runtime.classifyCredentialFailure(.fx_login, err).reason) {
+        .invalid_credential, .authority_changed => true,
+        else => false,
     };
 }
 
@@ -845,8 +844,17 @@ noinline fn clearServerCredentialLocked(
     state: *ServerState,
     provider: model_provider.ProviderId,
     clear_state: bool,
-    clear_active: bool,
+    clear_active_in: bool,
 ) void {
+    var clear_active = clear_active_in;
+    if (clear_state) if (state.active_session) |*active| {
+        const alias_key = state.api_key.len > 0 and active.api_key.len > 0 and active.api_key.ptr == state.api_key.ptr;
+        const alias_acct = if (state.account_id) |sa|
+            (if (active.account_id) |aa| aa.ptr == sa.ptr else false)
+        else
+            false;
+        if (alias_key or alias_acct) clear_active = true;
+    };
     const prev_source = state.credential_source;
     const prev_key = state.api_key;
     var prev_team = state.gateway_team;
@@ -867,7 +875,7 @@ noinline fn clearServerCredentialLocked(
         if (active.bound_source == null and active.credential_source != null and (active.account_id == null or same_owner)) {
             active.bound_source = active.credential_source;
             if (same_owner) {
-                if (active.account_id != null) {
+                if (active.account_id != null and prev_account != null) {
                     active.bound_account_id = prev_account;
                     prev_account = null;
                 }
@@ -880,9 +888,15 @@ noinline fn clearServerCredentialLocked(
         active.credential_refresh_after_ms = null;
         active.account_id = null;
         if (had_active) active.session_rt.invalidateCacheWarming("credential_changed", true);
-        pointWebSearchAtSession(state);
-    } else if (had_state and state.active_session == null) {
-        configureWebSearch(state, &.{}, null, null, "");
+        if (clear_state) pointWebSearchAtSession(state) else configureWebSearch(state, &.{}, null, null, active.model);
+    } else if (had_state) {
+        if (state.active_session) |*active| {
+            if (active.credential_source == null or active.credential_source == prev_source) {
+                configureWebSearch(state, &.{}, null, null, active.model);
+            }
+        } else {
+            configureWebSearch(state, &.{}, null, null, "");
+        }
     }
     if (clear_state) {
         if (prev_key.len > 0) secret.zeroAndFree(state.alloc, prev_key);
@@ -922,6 +936,7 @@ noinline fn rejectIfAuthorityChangedLocked(
 ) bool {
     const active = if (state.active_session) |*session| session else return false;
     const expected_source = active.credential_source orelse active.bound_source orelse return false;
+    if (!credentialMatchesProvider(expected_source, provider)) return false;
     if (!credentials.sourceRefreshable(expected_source)) return false;
     const expected_account = if (active.credential_source != null) active.account_id else active.bound_account_id;
     const expected_team = if (active.credential_source != null) state.gateway_team else active.bound_gateway_team;
@@ -1022,7 +1037,12 @@ pub noinline fn selectCredentialForProvider(
         prepared.gatewayTeam(),
     ) and std.mem.eql(u8, state.api_key, prepared.token) and
         state.credential_refresh_after_ms == prepared.refresh_after_ms and
-        (state.active_session == null or state.active_session.?.bound_source == null))
+        (if (state.active_session) |*active|
+            active.bound_source == null and
+                active.credential_source == prepared.source and
+                active.api_key.ptr == state.api_key.ptr
+        else
+            true))
     {
         traceAdmit(provider, "revalidated_unchanged");
         return true;
@@ -1086,10 +1106,32 @@ pub noinline fn prepareChildCredentialForRoute(
 ) RouteCredentialError!?credentials.Credential {
     if (hostDecision(state.cfg, provider)) |decision| return decision.credential();
     if (credentialFits(&copy, provider, io_mod.milliTimestamp(), false)) return null;
-    var prepared = try makeCredentialForRoute(state, alloc, transport, provider, copy.source);
-    if (copy.source == prepared.source and credentials.sourceRefreshable(prepared.source) and
-        !refreshableAuthorityMatches(prepared.source, copy.account_id, copy.gateway_team, true, &prepared))
-    {
+    var route_source = copy.source;
+    var check_bound = false;
+    if (copy.source == null) {
+        lockAuthority(state);
+        defer unlockAuthority(state);
+        if (state.active_session) |*active| if (active.bound_source) |bs| {
+            if (credentialMatchesProvider(bs, provider) and credentials.sourceRefreshable(bs)) {
+                route_source = bs;
+                check_bound = true;
+            }
+        };
+    }
+    var prepared = try makeCredentialForRoute(state, alloc, transport, provider, route_source);
+    const rejected = if (check_bound) blk: {
+        lockAuthority(state);
+        defer unlockAuthority(state);
+        const active = if (state.active_session) |*session| session else break :blk false;
+        const bs = active.bound_source orelse break :blk false;
+        break :blk credentialMatchesProvider(bs, provider) and credentials.sourceRefreshable(bs) and
+            !refreshableAuthorityMatches(bs, active.bound_account_id, active.bound_gateway_team, bs == .fx_login, &prepared);
+    } else if (copy.source) |src|
+        credentialMatchesProvider(src, provider) and credentials.sourceRefreshable(src) and
+            !refreshableAuthorityMatches(src, copy.account_id, copy.gateway_team, src == .fx_login, &prepared)
+    else
+        false;
+    if (rejected) {
         const source = prepared.source;
         deinitCredential(alloc, &prepared);
         auth_runtime.invalidateRequestPathCredentialVerification(source);
@@ -5344,11 +5386,18 @@ pub fn missingSignInError(alloc: Allocator, provider: model_provider.ProviderId)
 /// `missingSignInError`, or a Google sign-in that must be made again, when
 /// `err` says the route has no usable sign-in; null for any other error.
 pub noinline fn signInRequiredError(alloc: Allocator, err: anyerror, provider: model_provider.ProviderId) ?jsonrpc.RpcError {
+    if (auth_runtime.isGoogleSessionDamagedError(err)) {
+        return .{ .code = ErrorCode.authentication_required, .message = credentials.google_session_damaged_message };
+    }
     const message = switch (err) {
         error.ProviderCredentialUnavailable,
         error.StartupCredentialMissing,
         error.CredentialRefreshUnavailable,
         error.CredentialRefreshRejected,
+        error.InvalidGrant,
+        error.ExpiredToken,
+        error.InvalidClient,
+        error.NoRefreshToken,
         => return missingSignInError(alloc, provider),
         error.CredentialAuthorityChanged,
         error.ChatGptAccountChanged,
@@ -5359,7 +5408,6 @@ pub noinline fn signInRequiredError(alloc: Allocator, err: anyerror, provider: m
         error.GoogleSignInRequired => credentials.google_sign_in_required_message,
         // The account signed out with no account active: choosing one is a sign-in.
         error.GoogleNoActiveAccount => credentials.no_active_google_account_message,
-        error.GoogleSessionDamaged => credentials.google_session_damaged_message,
         // An older fx changed the fx login this one shares, and fx could not
         // check it is still the person's account: a sign-in confirms it.
         error.OldFxLoginChanged => credentials.older_fx_changed_login_message,
@@ -5414,9 +5462,17 @@ fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
         return state.writer.writeResponse(alloc, msg.id, "{}");
     defer deinitCredential(state.alloc, &credential);
     if (!adoptFirstSignIn(state, state.provider, &credential)) {
-        lockAuthority(state);
-        defer unlockAuthority(state);
-        adoptServerCredential(state, &credential);
+        const rejected = blk: {
+            lockAuthority(state);
+            defer unlockAuthority(state);
+            if (rejectIfAuthorityChangedLocked(state, state.provider, &credential)) break :blk true;
+            adoptServerCredential(state, &credential);
+            break :blk false;
+        };
+        if (rejected) {
+            const rpc_err = signInRequiredError(alloc, error.CredentialAuthorityChanged, state.provider).?;
+            return state.writer.writeError(alloc, msg.id, rpc_err);
+        }
     }
     return state.writer.writeResponse(alloc, msg.id, "{}");
 }
@@ -11044,10 +11100,14 @@ test "ACP answers every missing or expired sign-in with auth_required, and no ot
         .{ .err = error.GoogleSessionDamaged, .message = credentials.google_session_damaged_message },
         .{ .err = error.GoogleNoActiveAccount, .message = credentials.no_active_google_account_message },
         .{ .err = error.CredentialRefreshUnavailable, .message = credentials.missing_chatgpt_credential_message },
+        .{ .err = error.CredentialRefreshRejected, .message = credentials.missing_chatgpt_credential_message },
+        .{ .err = error.InvalidGrant, .message = credentials.missing_chatgpt_credential_message },
+        .{ .err = error.InvalidGoogleSession, .message = credentials.google_session_damaged_message },
         .{ .err = error.CredentialAuthorityChanged, .message = changed },
         .{ .err = error.ChatGptAccountChanged, .message = changed },
         .{ .err = error.GoogleAccountChanged, .message = changed },
         .{ .err = error.GrokAccountChanged, .message = changed },
+        .{ .err = error.SessionChanged, .message = changed },
     };
     for (cases) |case| {
         const answer = signInRequiredError(std.testing.allocator, case.err, .codex) orelse
@@ -11059,11 +11119,10 @@ test "ACP answers every missing or expired sign-in with auth_required, and no ot
     try std.testing.expect(signInRequiredError(std.testing.allocator, error.OutOfMemory, .gateway) == null);
 }
 
-fn makeTestSession(a: Allocator, p: model_provider.ProviderId, sink: session_sink.SessionSink) !ActiveSessionState {
+fn makeTestSession(a: Allocator, p: model_provider.ProviderId) !ActiveSessionState {
     return .{
-        .session_id = try a.dupe(u8, if (p == .gateway) "s-warm" else "s1"),
-        .sink = sink,
-        .model = try a.dupe(u8, if (p == .gateway) "anthropic/claude-opus-5.5" else "gpt-5.6-sol"),
+        .session_id = try a.dupe(u8, "s1"),
+        .model = try a.dupe(u8, "gpt-5.6-sol"),
         .provider = p,
         .mode = "default",
         .workspace_root = "/tmp",
@@ -11072,19 +11131,18 @@ fn makeTestSession(a: Allocator, p: model_provider.ProviderId, sink: session_sin
         .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
-        .session_rt = session_runtime.SessionRuntime.init(10),
+        .session_rt = session_runtime.SessionRuntime.init(4),
         .cancel_flag = .init(false),
     };
 }
 
-fn writeAcpSub(dir: std.Io.Dir, codex: bool, b: u1) !void {
+fn writeAcpSub(dir: std.Io.Dir, codex: bool, b: u1, tok: []const u8) !void {
     const jwt = [2][]const u8{
         "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1hIn19",
         "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1iIn19",
     };
     var ab: [200]u8 = undefined;
     var jb: [512]u8 = undefined;
-    const tok = if (b == 1) "tok-b" else "tok-a";
     const at = if (codex) try std.mem.print(&ab, "h.{s}.{s}", .{ jwt[b], tok }) else tok;
     const fmt = "{{\"version\":1,\"access_token\":\"{s}\",\"refresh_token\":\"rt\"," ++
         "\"expires_at_ms\":4102444800000,\"account_id\":\"{s}\"}}";
@@ -11101,8 +11159,11 @@ test "ACP admission revalidates and clears stale credentials" {
         fn run(tr: *debug_trace.TestTraceFile, cur: *usize, no: []const u8, yes: []const []const u8) !void {
             const b = try tr.read(t.allocator, 65536);
             defer t.allocator.free(b);
-            try t.expect(std.mem.find(u8, b[cur.*..], no) == null);
-            for (yes) |s| try t.expect(std.mem.find(u8, b[cur.*..], s) != null);
+            const slice = b[cur.*..];
+            for ([_][]const u8{ no, "verified_recently", "tok-a", "tok-b" }) |bad| {
+                try t.expect(std.mem.find(u8, slice, bad) == null);
+            }
+            for (yes) |s| try t.expect(std.mem.find(u8, slice, s) != null);
             cur.* = b.len;
         }
     }.run;
@@ -11134,7 +11195,7 @@ test "ACP admission revalidates and clears stale credentials" {
         .{ .p = .codex, .s = .chatgpt_subscription, .f = ".fx/chatgpt-auth.json" },
         .{ .p = .grok, .s = .grok_subscription, .f = ".fx/grok-auth.json" },
     }) |r| {
-        try writeAcpSub(home.tmp.dir, r.p == .codex, 0);
+        try writeAcpSub(home.tmp.dir, r.p == .codex, 0, "tok-a");
         try t.expect(try sel(&st, r.p));
         st.web_search_runtime.configure(.{
             .api_key = st.api_key,
@@ -11152,29 +11213,56 @@ test "ACP admission revalidates and clears stale credentials" {
         try t.expect(st.api_key.ptr == ptr and !(try sel(&st, r.p)));
         try t.expect(st.api_key.len == 0 and st.credential_source == null);
         try t.expectEqual(@as(usize, 0), st.web_search_runtime.api_key_text.len);
-        try chk(&tr, &cur, "outcome=reused_live", &.{ "outcome=missing", "outcome=cleared" });
+        try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=missing", "outcome=cleared" });
     }
-    try writeAcpSub(home.tmp.dir, true, 0);
+    try writeAcpSub(home.tmp.dir, true, 0, "tok-a");
     try t.expect(try sel(&st, .codex));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=adopted" });
     try home.tmp.dir.deleteFile(io, ".fx/chatgpt-auth.json");
     const rr = refreshModelCredential(@ptrCast(&st), a, .chatgpt_subscription, .if_needed, "acct-a", null);
     try t.expectError(unavail, rr);
     try t.expectEqual(@as(usize, 0), st.api_key.len);
-    try chk(&tr, &cur, "outcome=skipped_verified", &.{"outcome=unavailable"});
-    st.active_session = try makeTestSession(a, .codex, .none);
-    try writeAcpSub(home.tmp.dir, true, 0);
+    try chk(&tr, &cur, "outcome=skipped_verified", &.{ "event=auth.refresh.v1", "outcome=unavailable" });
+
+    st.active_session = try makeTestSession(a, .codex);
+    try writeAcpSub(home.tmp.dir, true, 0, "tok-a");
     try t.expect(try sel(&st, .codex));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=adopted" });
     const sw_ptr = st.api_key.ptr;
     const sw_exp = st.credential_refresh_after_ms;
     var cp_b: CredentialInUse = .{ .source = .chatgpt_subscription, .token = st.api_key, .refresh_after_ms = sw_exp };
     cp_b.account_id = "acct-a";
-    try writeAcpSub(home.tmp.dir, true, 1);
+    try writeAcpSub(home.tmp.dir, true, 1, "tok-b");
     try t.expectError(chg_err, prepareChildCredentialForRoute(&st, a, trp, .codex, cp_b));
     try t.expect(st.api_key.ptr == sw_ptr);
+    try chk(&tr, &cur, "outcome=reused_live", &.{});
     try t.expectError(chg_err, sel(&st, .codex));
     try t.expectEqual(@as(usize, 0), st.api_key.len);
+    try chk(&tr, &cur, "outcome=reused_live", &.{
+        "event=auth.admit.v1",
+        "outcome=cleared",
+        "outcome=authority_changed",
+    });
     try t.expectError(chg_err, sel(&st, .codex));
-    try chk(&tr, &cur, "outcome=reused_live", &.{"outcome=authority_changed"});
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=authority_changed" });
+
+    try writeAcpSub(home.tmp.dir, true, 0, "tok-a");
+    try t.expect(try sel(&st, .codex));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=adopted" });
+    try home.tmp.dir.deleteFile(io, ".fx/chatgpt-auth.json");
+    try t.expect(!(try sel(&st, .codex)));
+    try t.expect(st.api_key.len == 0 and st.active_session.?.bound_source == .chatgpt_subscription);
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=missing", "outcome=cleared" });
+    try writeAcpSub(home.tmp.dir, true, 1, "tok-b");
+    try t.expectError(chg_err, sel(&st, .codex));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=authority_changed" });
+    const cp_null: CredentialInUse = .{ .source = null, .token = &.{}, .refresh_after_ms = null };
+    try t.expectError(chg_err, prepareChildCredentialForRoute(&st, a, trp, .codex, cp_null));
+    try chk(&tr, &cur, "outcome=reused_live", &.{});
+    try writeAcpSub(home.tmp.dir, true, 0, "tok-a2");
+    try t.expect(try sel(&st, .codex));
+    try t.expect(std.mem.endsWith(u8, st.api_key, ".tok-a2"));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=adopted" });
 }
 
 test "cache warming stop: ACP credential and config commits stop stale warming" {

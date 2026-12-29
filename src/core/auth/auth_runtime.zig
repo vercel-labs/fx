@@ -301,12 +301,17 @@ pub const FailureSnapshot = struct {
 /// already recovers from.
 const request_path_verified_window_ms: u32 = 30_000;
 const credential_source_count = @typeInfo(credentials.Source).@"enum".field_names.len;
-comptime {
-    const info = @typeInfo(credentials.Source).@"enum";
-    if (info.mode != .exhaustive) @compileError("CredentialSource must be exhaustive");
+fn assertDenseEnum(comptime E: type) void {
+    const info = @typeInfo(E).@"enum";
+    if (info.mode != .exhaustive) @compileError(@typeName(E) ++ " must be exhaustive");
     for (info.field_values, 0..) |value, index| {
-        if (value != index) @compileError("CredentialSource tags must be dense");
+        if (value != index) @compileError(@typeName(E) ++ " tags must be dense");
     }
+}
+
+comptime {
+    assertDenseEnum(credentials.Source);
+    assertDenseEnum(CredentialRefreshMode);
 }
 // u32 keeps each slot atomic on wasm32; 0 means unverified and wrapping subtraction handles the ~49.7 day wrap.
 var request_path_verified_ms: [credential_source_count]std.atomic.Value(u32) = @splat(.init(0));
@@ -370,11 +375,12 @@ noinline fn requestPathCredentialVerifiedRecentlyAt(source: credentials.Source, 
     return hit;
 }
 
-/// True when a Keychain-backed refreshable source was verified within the skip
-/// window. File-only sources always return false. Keychain-backed sources use
-/// this stamp for defensive `.if_needed` reloads and `session/new` or
-/// `session/load` setup reuse (`prepareCredentialForProvider`); prompt
-/// admission, explicit `authenticate`, and forced refreshes do not.
+/// True when `.fx_login` or `.google_subscription` was verified within the 30 s
+/// skip window (regardless of storage backend). `.chatgpt_subscription`,
+/// `.grok_subscription`, and non-refreshable sources always return false.
+/// `prepareCredentialForProvider` consults this stamp for `session/new` and
+/// `session/load` setup reuse; prompt admission, explicit `authenticate`, and
+/// forced refreshes do not.
 pub fn requestPathCredentialVerifiedRecently(source: credentials.Source) bool {
     return requestPathCredentialVerifiedRecentlyAt(source, stampNowMs());
 }
@@ -385,7 +391,10 @@ pub fn requestPathCredentialVerifiedRecently(source: credentials.Source) bool {
 /// With `.force` the saved fx, Codex, or Grok login then rotates only while
 /// it still holds that token, so a login another fx already refreshed is used
 /// as it is (`oauth.rejectedLoginRotates`). With `.stored` a saved login that
-/// still holds it is returned as none.
+/// still holds it is returned as none. Returns `error.CredentialRefreshUnavailable`
+/// when missing for `sourceRefreshable(source) and mode != .stored`, invalidates
+/// the verification stamp on missing/non-cancel errors, and does not write the
+/// stamp itself (request-path callers use `refreshRequestPathCredential`).
 pub noinline fn refreshCredentialForAccount(
     transport: oauth_transport.Provider,
     alloc: Allocator,
@@ -5497,6 +5506,7 @@ pub const Runtime = struct {
             break :blk source;
         };
         if (previous) |source| invalidateRequestPathCredentialVerification(source);
+        self.cancelPromptCredentialRefresh();
         self.configured_for = null;
         self.credential_failure = null;
     }
@@ -8926,10 +8936,9 @@ fn chkTrace(bytes: []const u8, forbid: []const []const u8, need: []const []const
     for (need) |s| try std.testing.expect(std.mem.find(u8, bytes, s) != null);
 }
 
-const sub_jwt = [2][]const u8{
-    "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1hIn19",
-    "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1iIn19",
-};
+const sub_jwt_a = "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1hIn19";
+const sub_jwt_b = "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1iIn19";
+const sub_jwt = [2][]const u8{ sub_jwt_a, sub_jwt_b };
 
 fn seedAuth(h: *stored_login_testing.StoredLoginHome, src: credentials.Source, b: u1, dk: []const u8) !void {
     const tok = if (b == 1) "secret-tok-b" else "secret-tok-a";
@@ -8976,17 +8985,20 @@ test "auth runtime stamp and refresh revalidation" {
     invalidateRequestPathCredentialVerification(.fx_login);
     try t.expect(!hit(.fx_login, 150) and hit(.google_subscription, 150));
     const bounds = [_][3]u32{
-        .{ 100, 30_099, 1 }, .{ 100, 30_100, 0 },    .{ 0, 0, 1 },                .{ 0, 29_999, 1 },
-        .{ 0, 30_001, 0 },   .{ 0xFFFF_FFFE, 0, 1 }, .{ 0xFFFF_FFFE, 29_997, 1 }, .{ 0xFFFF_FFFE, 29_998, 0 },
+        .{ 100, 30_099, 1 },         .{ 100, 30_100, 0 },    .{ 0, 0, 1 },           .{ 0, 29_999, 1 },
+        .{ 0, 30_000, 1 },           .{ 0, 30_001, 0 },      .{ 0xFFFF_FFFE, 0, 1 }, .{ 0xFFFF_FFFE, 29_997, 1 },
+        .{ 0xFFFF_FFFE, 29_998, 0 }, .{ 0xFFFF_8AD1, 0, 0 }, .{ 1, 0, 1 },           .{ 100, 95, 0 },
     };
     for (bounds) |b| {
         resetStamps();
         note(.fx_login, b[0]);
         try t.expectEqual(b[2] == 1, hit(.fx_login, b[1]));
     }
-    note(.chatgpt_subscription, 100);
-    note(.grok_subscription, 100);
-    try t.expect(!hit(.chatgpt_subscription, 101) and !hit(.grok_subscription, 101));
+    for ([_]credentials.Source{ .chatgpt_subscription, .grok_subscription }) |s| {
+        note(s, 100);
+        try t.expectEqual(@as(u32, 0), request_path_verified_ms[@backingInt(s)].load(.seq_cst));
+        try t.expect(!hit(s, 101));
+    }
     var rt: Runtime = .{};
     defer rt.deinit(a);
     var lf: LogoutFixture = .{ .existing = .empty };
@@ -9015,11 +9027,19 @@ test "auth runtime stamp and refresh revalidation" {
     const bytes = try trace.finish(a, 65536);
     defer a.free(bytes);
     const no = [_][]const u8{
-        "chatgpt_subscription outcome=hit", "outcome=ignored", "outcome=missing_ignored", "outcome=skipped_verified",
+        "chatgpt_subscription outcome=hit",
+        "chatgpt_subscription outcome=stored",
+        "grok_subscription outcome=stored",
+        "outcome=ignored",
+        "outcome=missing_ignored",
+        "outcome=skipped_verified",
     };
     try chkTrace(bytes, &no, &.{
-        "chatgpt_subscription outcome=bypassed",                 "invalidate source=fx_login outcome=cleared",
-        "invalidate source=google_subscription outcome=cleared", "event=auth.refresh.v1",
+        "chatgpt_subscription outcome=bypassed",
+        "grok_subscription outcome=bypassed",
+        "invalidate source=fx_login outcome=cleared",
+        "invalidate source=google_subscription outcome=cleared",
+        "event=auth.refresh.v1",
         "outcome=unavailable",
     });
 }
@@ -9053,11 +9073,12 @@ test "auth runtime fuzz randomized stamp and refresh transitions" {
     for (0..400) |_| {
         const i = rng.uintLessThan(usize, 4);
         const s = reval_srcs[i];
-        const kc = sourceUsesVerificationStamp(s);
+        const kc = s == .fx_login or s == .google_subscription;
+        const norm: u32 = if (now == 0) 1 else now;
         const op = rng.uintLessThan(u8, 7);
         if (op == 0) {
             noteRequestPathCredentialVerifiedAt(s, now);
-            if (kc) ts[i] = normalizeStamp(now);
+            if (kc) ts[i] = norm;
         } else if (op == 1) now +%= deltas[rng.uintLessThan(usize, deltas.len)] else if (op == 2 or op == 3) {
             if (op == 2) invalidateRequestPathCredentialVerification(s);
             if (op == 2) ts[i] = null;
@@ -9075,27 +9096,39 @@ test "auth runtime fuzz randomized stamp and refresh transitions" {
             st[i] = @as(u8, b) + 1;
         } else if (op == 6) {
             const m = modes[rng.uintLessThan(usize, 4)];
-            const norm = normalizeStamp(now);
             const fresh = kc and ts[i] != null and norm -% ts[i].? < 30_000;
             const r_in: ?[]const u8 = if (s == .fx_login) null else "acct-a";
             const res = refreshRequestPathCredentialAt(tr.provider(), a, s, m, r_in, null, now);
             const chg = if (s == .google_subscription) error.GoogleAccountChanged else error.ChatGptAccountChanged;
             const f_fail = m == .force and st[i] != 0 and (s != .google_subscription or st[i] == 1);
             const f_err = if (s == .google_subscription) error.GoogleClientNotConfigured else error.OAuthRequestFailed;
-            if ((m == .if_needed and fresh) or (m == .stored and st[i] == 0)) {
+            const codex_tok_a = "h." ++ sub_jwt_a ++ ".secret-tok-a";
+            var need: []const []const u8 = &.{};
+            if (m == .if_needed and fresh) {
+                try t.expect((try res) == null);
+                need = &.{ "event=auth.refresh.v1", "outcome=skipped_verified" };
+            } else if (m == .stored and st[i] == 0) {
                 try t.expect((try res) == null);
             } else if (st[i] == 1 and !f_fail) {
                 var cred = (try res).?;
-                cred.deinit(a);
+                defer cred.deinit(a);
+                const want_tok: []const u8 = if (s == .chatgpt_subscription) codex_tok_a else "secret-tok-a";
+                try t.expectEqualStrings(want_tok, cred.token);
+                if (r_in) |exp_acct| try t.expectEqualStrings(exp_acct, cred.accountId().?);
                 if (m != .stored and kc) ts[i] = norm;
+                need = &.{ "event=auth.refresh.v1", "outcome=loaded" };
             } else {
                 const we = if (st[i] == 0) error.CredentialRefreshUnavailable else if (f_fail) f_err else chg;
                 try t.expectError(we, res);
                 if (m != .stored) ts[i] = null;
+                need = if (st[i] == 0)
+                    &.{ "event=auth.refresh.v1", "outcome=unavailable" }
+                else
+                    &.{ "event=auth.refresh.v1", "outcome=failed" };
             }
             const full = try trace.read(a, 1024 * 1024);
             defer a.free(full);
-            try chkTrace(full[cur..], bad[@intFromBool(kc and m == .if_needed and fresh)..], &.{});
+            try chkTrace(full[cur..], bad[@intFromBool(kc and m == .if_needed and fresh)..], need);
             cur = full.len;
         }
     }

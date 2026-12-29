@@ -10733,9 +10733,12 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
         // The client switched the session to Grok, which signed in.
         secret.zeroAndFree(alloc, state.api_key);
         state.api_key = try alloc.dupe(u8, "live-grok-token");
+        if (state.account_id) |prev| alloc.free(prev);
+        state.account_id = try alloc.dupe(u8, "acct_fixture");
         state.credential_source = .grok_subscription;
         state.credential_refresh_after_ms = case.live_refresh_after_ms;
         active.api_key = state.api_key;
+        active.account_id = state.account_id;
         active.credential_source = .grok_subscription;
         active.credential_refresh_after_ms = case.live_refresh_after_ms;
     } else if (parent_provider != .gateway) {
@@ -10848,7 +10851,7 @@ test "a subagent never sends its copy of the Gateway key on a Grok route that th
     try std.testing.expectEqualStrings("stored-access", grok.secret());
 }
 
-test "a subagent signs in again when its copy of the Grok login is due for a refresh, and keeps the copy before then" {
+test "a subagent signs in again when its copy of the Grok login is due for a refresh, and revalidates before then" {
     // A refresh time long past: the copy is due, so the child reads the stored login.
     const refreshed = try runAcpRoutedChildForTest(.{
         .parent_provider = .grok,

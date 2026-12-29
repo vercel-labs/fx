@@ -466,16 +466,30 @@ function writeAtomicFxJson(home: string, name: string, data: unknown): void {
 }
 
 function writeSeededAcpGoogleLogin(
-  home: string, accessToken: string, subject = "10769150350006150715113082367", expiresAtS = 4_102_444_800,
-): void {
+  home: string,
+  accessToken: string,
+  subject = "10769150350006150715113082367",
+  expiresAtS = 4_102_444_800,
+): string {
   const d = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }).d!;
   writeAtomicFxJson(home, "google-auth.json", {
-    schema_version: 1, active_account_sub: subject, accounts: { [subject]: {
-      subject, email: "user@example.com", client_id: "test-client-id", refresh_token: "1//expired-refresh",
-      refresh_token_expires_at_s: expiresAtS, access_token: accessToken, access_token_expires_at_s: expiresAtS,
-      dpop_private_key: d, granted_scopes: ["https://www.googleapis.com/auth/generative-language.peruserquota"],
-    } },
+    schema_version: 1,
+    active_account_sub: subject,
+    accounts: {
+      [subject]: {
+        subject,
+        email: "user@example.com",
+        client_id: "test-client-id",
+        refresh_token: "1//expired-refresh",
+        refresh_token_expires_at_s: expiresAtS,
+        access_token: accessToken,
+        access_token_expires_at_s: expiresAtS,
+        dpop_private_key: d,
+        granted_scopes: ["https://www.googleapis.com/auth/generative-language.peruserquota"],
+      },
+    },
   });
+  return d;
 }
 
 function writeSeededAcpChatGptLogin(home: string, accessToken: string, accountId = "acct_acp_e2e"): void {
@@ -33231,32 +33245,72 @@ describe("ACP auth revalidation across logout and account swap", () => {
       FX_TEST_GOOGLE_TOKEN_URL: f.baseUrl && `${f.baseUrl}/token`,
       FX_TEST_GOOGLE_CLIENT_ID: "test-client-id", FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
     };
-    const write = (isB: boolean, tag: string) => {
+    const write = (isB: boolean, tag: string): string => {
       const acct = isB ? "acct_acp_b" : "acct_acp_a";
-      const tok = p === "codex" ? acpChatGptAccessToken(acct, tag) : p === "grok" ? `grok-${tag}` : `ya29.${tag}`;
+      const tok = p === "codex"
+        ? acpChatGptAccessToken(acct, tag)
+        : p === "grok"
+          ? `grok-${tag}`
+          : `ya29.${tag}`;
       secrets.add(tok);
-      (p === "codex" ? writeSeededAcpChatGptLogin : p === "grok" ? writeSeededAcpGrokLogin
-        : writeSeededAcpGoogleLogin)(root.home, tok, acct);
+      if (p === "codex") {
+        writeSeededAcpChatGptLogin(root.home, tok, acct);
+      } else if (p === "grok") {
+        writeSeededAcpGrokLogin(root.home, tok, acct);
+      } else {
+        secrets.add(writeSeededAcpGoogleLogin(root.home, tok, acct));
+      }
       return tok;
     };
+    const scanSecrets = (path: string, label: string): void => {
+      if (!existsSync(path)) return;
+      const raw = readFileSync(path, "utf8");
+      for (const secret of secrets) {
+        expect(raw, `${p} ${label} leaked secret`).not.toContain(secret);
+      }
+    };
     const tok0 = write(false, "a1");
-    const c = await AcpClient.create({ cwd: root.workspace, args: ["acp", "--provider", p],
-      env: { ...env, FX_TRACE_LOG: trace } });
+    const c = await AcpClient.create({
+      cwd: root.workspace,
+      args: ["acp", "--provider", p],
+      env: { ...env, FX_TRACE_LOG: trace },
+    });
     let id = 10;
-    const send = (t: string) => (sendPrompt(c, ++id, t), id);
-    const logout = async () => {
-      const out = await runFx(["logout", p], { cwd: root.workspace, env: { ...env, FX_TRACE_LOG: `${trace}.lo` } });
+    const send = (t: string): number => {
+      id += 1;
+      sendPrompt(c, id, t);
+      return id;
+    };
+    const logoutTrace = `${trace}.lo`;
+    const logout = async (): Promise<void> => {
+      const out = await runFx(["logout", p], { cwd: root.workspace, env: { ...env, FX_TRACE_LOG: logoutTrace } });
       expect(out.code, `${p} logout: ${out.stderr}`).toBe(0);
+      expect(out.stderr, `${p} logout stderr`).toBe("");
       expect(existsSync(join(root.home, ".fx", files[p]))).toBe(false);
+      scanSecrets(logoutTrace, "logout trace");
     };
     try {
       expect(((await c.request("initialize", { protocolVersion: 1 }, 1)) as any).error).toBeFalsy();
       expect(((await c.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any).error).toBeFalsy();
-      await fn({ client: c, requests: f.requests, trace, tok0, write, logout, send,
-        ask: (t: string) => readResponse(c, send(t), TIMEOUT) });
-      const raw = existsSync(trace) ? readFileSync(trace, "utf8") : "";
-      for (const s of secrets) expect(raw, `${p} leaked secret`).not.toContain(s);
-    } finally { await c.close(); f.stop(); rmSync(root.root, { recursive: true, force: true }); }
+      await fn({
+        client: c,
+        requests: f.requests,
+        trace,
+        tok0,
+        write,
+        logout,
+        send,
+        ask: (t: string) => readResponse(c, send(t), TIMEOUT),
+      });
+      await c.close();
+      expect(c.stderr, `${p} acp stderr`).toBe("");
+      scanSecrets(trace, "acp trace");
+      scanSecrets(logoutTrace, "logout trace");
+    } finally {
+      if (c.isRunning()) await c.close();
+      f.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
   }
 
   for (const p of ["codex", "grok", "google"] as const) {
@@ -33269,61 +33323,104 @@ describe("ACP auth revalidation across logout and account swap", () => {
       const miss = ["event=auth.admit.v1", "outcome=missing", "outcome=cleared"];
       cur = refused(s, cur, await s.ask("out"), 1, miss, MISSING[p], `${p} logout`);
       if (p === "google") return;
+      const chg = ["event=auth.admit.v1", "outcome=authority_changed"];
+      s.write(true, "b0");
+      cur = refused(s, cur, await s.ask("out-b"), 1, chg, CHANGED, `${p} logout->swap`);
       const tokA2 = s.write(false, "a2");
       expect((await s.ask("in")).result?.stopReason).toBe("end_turn");
       expect(s.requests[1]!.authorization).toBe(`Bearer ${tokA2}`);
       cur = parseTrace(s.trace).length;
       s.write(true, "b1");
-      const chg = ["event=auth.admit.v1", "outcome=authority_changed"];
-      cur = refused(s, cur, await s.ask("s1"), 2, chg, CHANGED, `${p} swap1`);
+      cur = refused(s, cur, await s.ask("s1"), 2, [...chg, "outcome=cleared"], CHANGED, `${p} swap1`);
       refused(s, cur, await s.ask("s2"), 2, chg, CHANGED, `${p} swap2`);
     }), TIMEOUT);
   }
 
   test("ACP auth revalidation stops mid-turn tool continuation after codex logout", () => {
     let calls = 0;
+    const route = () => {
+      calls += 1;
+      if (calls === 1) return codexToolCall("c1", "shell", { action: "run", command: "echo hi" });
+      return codexFinalText("MUST_NOT_RUN");
+    };
     return withAuth("codex", async ({ client: c, ...s }) => {
       await c.request("session/set_mode", { modeId: "ask" }, 3);
       c.setHoldPermissionRequests(true);
       const rid = s.send("run echo");
       let perm: any;
-      while ((perm = await c.readLine(TIMEOUT)).method !== "session/request_permission") {}
+      while (true) {
+        perm = await c.readLine(TIMEOUT);
+        if (perm.method === "session/request_permission" || perm.id === rid) break;
+      }
+      expect(perm.method, `early rpc=${JSON.stringify(perm)}`).toBe("session/request_permission");
       const cur = parseTrace(s.trace).length;
       await s.logout();
       c.send({ jsonrpc: "2.0", id: perm.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
-      const need = ["event=auth.refresh.v1", "outcome=unavailable", "event=auth.preflight.v1",
-        "outcome=refused_unavailable"];
+      const need = [
+        "event=auth.refresh.v1",
+        "outcome=unavailable",
+        "event=auth.preflight.v1",
+        "outcome=refused_unavailable",
+      ];
       refused(s, cur, await readResponse(c, rid, TIMEOUT), 1, need, MISSING.codex, "mid-turn");
-    }, () => (++calls === 1
-      ? codexToolCall("c1", "shell", { action: "run", command: "echo hi" }) : codexFinalText("MUST_NOT_RUN")));
+    }, route);
   }, TIMEOUT);
 
   test("ACP auth revalidation fixed-seed fuzz across codex and grok", async () => {
-    const SEED = 0x2026_ac91;
+    const SEED = 0x2026_ac21;
+    const ops = ["prompt", "prompt", "logout", "swap_b", "login_a"] as const;
     const rng = seededRandom(SEED);
-    for (const p of ["codex", "grok"] as const) await withAuth(p, async (s) => {
-      let m: "a" | "b" | "out" = "a";
-      let tok = s.tok0;
-      const bad = new Set<string>();
-      for (let i = 0, g = 1; i < 12; i += 1) {
-        const op = Math.floor(rng() * 4);
-        if (op === 1 && m !== "out") { bad.add(tok); await s.logout(); m = "out"; continue; }
-        if (op === 2) { bad.add(tok); tok = s.write(true, `b${++g}`); bad.add(tok); m = "b"; continue; }
-        if (op === 3) { tok = s.write(false, `a${++g}`); m = "a"; continue; }
-        const [n, cur, r] = [s.requests.length, parseTrace(s.trace).length, await s.ask(`p-${i}`)];
-        const ctx = `seed=0x${SEED.toString(16)} ${p}#${i} m=${m}`;
-        expect(s.client.isRunning(), ctx).toBe(true);
-        if (m === "a") {
-          chk(s.trace, cur, ["outcome=skipped_verified", "outcome=missing_ignored"], [], ctx);
-          expect(r.result?.stopReason, ctx).toBe("end_turn");
-          expect(s.requests.at(-1)!.authorization, ctx).toBe(`Bearer ${tok}`);
-        } else {
-          const need = ["event=auth.admit.v1", m === "out" ? "outcome=missing" : "outcome=authority_changed"];
-          refused(s, cur, r, n, need, m === "out" ? MISSING[p] : CHANGED, ctx);
+    for (const p of ["codex", "grok"] as const) {
+      await withAuth(p, async (s) => {
+        let m: "a" | "b" | "out" = "a";
+        let tok = s.tok0;
+        const bad = new Set<string>();
+        for (let i = 0, g = 1; i < 20; i += 1) {
+          const op = ops[Math.floor(rng() * ops.length)]!;
+          if (op === "logout") {
+            if (m !== "out") {
+              bad.add(tok);
+              await s.logout();
+              m = "out";
+            }
+            continue;
+          }
+          if (op === "swap_b") {
+            bad.add(tok);
+            g += 1;
+            tok = s.write(true, `b${g}`);
+            bad.add(tok);
+            m = "b";
+            continue;
+          }
+          if (op === "login_a") {
+            g += 1;
+            tok = s.write(false, `a${g}`);
+            m = "a";
+            continue;
+          }
+          const n = s.requests.length;
+          const cur = parseTrace(s.trace).length;
+          const r = await s.ask(`p-${i}`);
+          const ctx = `seed=0x${SEED.toString(16)} ${p}#${i} m=${m} resp=${JSON.stringify(r)}`;
+          expect(s.client.isRunning(), ctx).toBe(true);
+          if (m === "a") {
+            const slice = parseTrace(s.trace).slice(cur).map((e) => e.raw).join("\n");
+            chk(s.trace, cur, FORBID, ["event=auth.admit.v1"], ctx);
+            const admitted = slice.includes("outcome=adopted") || slice.includes("outcome=revalidated_unchanged");
+            expect(admitted, `${ctx} missing adopted/revalidated_unchanged\n${traceTail(s.trace)}`).toBe(true);
+            expect(r.result?.stopReason, ctx).toBe("end_turn");
+            expect(s.requests, ctx).toHaveLength(n + 1);
+            expect(s.requests.at(-1)!.authorization, ctx).toBe(`Bearer ${tok}`);
+          } else {
+            const need = ["event=auth.admit.v1", m === "out" ? "outcome=missing" : "outcome=authority_changed"];
+            refused(s, cur, r, n, need, m === "out" ? MISSING[p] : CHANGED, ctx);
+          }
+          for (const q of s.requests.slice(n)) {
+            expect(bad.has((q.authorization ?? "").replace(/^Bearer /, "")), ctx).toBe(false);
+          }
         }
-        for (const q of s.requests.slice(n))
-          expect(bad.has((q.authorization ?? "").replace(/^Bearer /, "")), ctx).toBe(false);
-      }
-    });
-  }, TIMEOUT);
+      });
+    }
+  }, 60_000);
 });
