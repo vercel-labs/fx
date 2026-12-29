@@ -11,6 +11,7 @@
   "sandbox-provider.test.ts",
   "session-usage-sync.test.ts",
   "sessions.test.ts",
+  "subagent-retry-budget.test.ts",
   "tmux-helpers.test.ts",
   "tui-auth-source-selection.test.ts",
   "tui-cache-warming-stop.test.ts",
