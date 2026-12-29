@@ -15,8 +15,6 @@ pub const max_direct_pipeline_stages = 8;
 pub const git_config_null_byte_warning = safe_git.repo_config_null_byte_warning;
 pub const repoConfigHasNullByte = safe_git.repoConfigHasNullByte;
 
-pub const GitRefusal = safe_git.Refusal;
-
 var git_prepared_for_test: if (@import("builtin").is_test) ?safe_git.Prepared else void = if (@import("builtin").is_test) null else {};
 
 pub fn setGitPreparedForTest(prepared: ?safe_git.Prepared) void {
@@ -333,7 +331,7 @@ fn nextWord(toks: []const command_lex.ArgvToken, i: *usize) ?command_lex.ArgvTok
     while (i.* < toks.len) {
         const t = toks[i.*];
         i.* += 1;
-        if (!t.quoted and command_lex.redirection_kind(t.value) != null) i.* = @min(i.* + 1, toks.len) else if (!(!t.quoted and boundedDecimal(t.raw, 99) and i.* < toks.len and t.end == toks[i.*].start and !toks[i.*].quoted and command_lex.redirection_kind(toks[i.*].value) != null)) return t;
+        if (!t.quoted and command_lex.redirection_kind(t.value)) i.* = @min(i.* + 1, toks.len) else if (!(!t.quoted and boundedDecimal(t.raw, 99) and i.* < toks.len and t.end == toks[i.*].start and !toks[i.*].quoted and command_lex.redirection_kind(toks[i.*].value))) return t;
     }
     return null;
 }
@@ -482,23 +480,13 @@ fn unescapeBacktick(arena: std.mem.Allocator, body: []const u8, dq: bool) std.me
     return out.items;
 }
 
-const PrintfFormatLanguage = enum {
-    portable_literal_newline_percent_string,
-};
-
 const PrintfPolicy = struct {
     executable: []const u8,
-    format_language: PrintfFormatLanguage = .portable_literal_newline_percent_string,
-};
-
-const LsSymlinkSemantics = enum {
-    platform_default,
 };
 
 const LsPolicy = struct {
     executable: []const u8,
     forced_argv: []const []const u8,
-    symlink_semantics: LsSymlinkSemantics = .platform_default,
 };
 
 pub const ApprovalReason = enum {
@@ -758,7 +746,7 @@ fn parseStage(
 fn isOperatorToken(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
     return command_lex.isListOperator(token.value) or
-        command_lex.redirection_kind(token.value) != null;
+        command_lex.redirection_kind(token.value);
 }
 
 fn planFamily(
@@ -1788,15 +1776,10 @@ test "planner target policies use reviewed absolute executables and argv" {
     for ([_]std.Target.Os.Tag{ .macos, .linux }) |target_os| {
         const printf_policy = printfPolicy(target_os);
         try std.testing.expectEqualStrings("/usr/bin/printf", printf_policy.executable);
-        try std.testing.expectEqual(
-            PrintfFormatLanguage.portable_literal_newline_percent_string,
-            printf_policy.format_language,
-        );
 
         const ls_policy = lsPolicy(target_os);
         try std.testing.expectEqualStrings("/bin/ls", ls_policy.executable);
         try std.testing.expectEqualSlices([]const u8, &.{"-q"}, ls_policy.forced_argv);
-        try std.testing.expectEqual(LsSymlinkSemantics.platform_default, ls_policy.symlink_semantics);
 
         const commands = [_][]const u8{
             "printf x",

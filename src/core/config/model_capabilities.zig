@@ -159,9 +159,6 @@ pub const GatewayMetadata = struct {
     refuses_tools: bool = false,
     supports_vision: bool = false,
     supports_file_input: bool = false,
-    supports_web_search: bool = false,
-    supports_explicit_caching: bool = false,
-    supports_implicit_caching: bool = false,
     context_window: ?u32 = null,
     max_output_tokens: ?u32 = null,
 };
@@ -186,9 +183,6 @@ pub const Capabilities = struct {
     supports_vision: bool = false,
     supports_file_input: bool = false,
     image_input_support: ImageInputSupport = .unknown,
-    supports_web_search: bool = false,
-    supports_explicit_caching: bool = false,
-    supports_implicit_caching: bool = false,
     /// True for AI Gateway models verified to accept the higher long-decode
     /// full-window output bound when `max_output_tokens >= context_window` and
     /// `context_window >= full_window_long_decode_min_context_tokens`. Set by
@@ -244,9 +238,6 @@ pub fn mergeCapabilities(capabilities_value: Capabilities, gateway_metadata: ?Ga
             .vision = metadata.supports_vision,
             .file_input = metadata.supports_file_input,
         } });
-        capabilities.supports_web_search = metadata.supports_web_search;
-        capabilities.supports_explicit_caching = metadata.supports_explicit_caching;
-        capabilities.supports_implicit_caching = metadata.supports_implicit_caching;
         if (metadata.context_window) |window| capabilities.context_window = window;
         if (metadata.max_output_tokens) |tokens| capabilities.max_output_tokens = tokens;
     }
@@ -633,11 +624,6 @@ pub fn reasoningEffortIndex(capabilities: Capabilities, effort: types.ReasoningE
 pub fn reasoningEffortAtIndex(capabilities: Capabilities, index: usize) types.ReasoningEffort {
     if (index == 0 or capabilities.reasoning_efforts.len == 0) return .auto;
     return capabilities.reasoning_efforts.values[(index - 1) % capabilities.reasoning_efforts.len];
-}
-
-fn reasoningEffortLabelAtIndex(capabilities: *const Capabilities, index: usize) []const u8 {
-    if (index == 0 or capabilities.reasoning_efforts.len == 0) return "default";
-    return capabilities.reasoning_efforts.values[(index - 1) % capabilities.reasoning_efforts.len].displayLabel();
 }
 
 pub fn reasoningEffortOptionCount(capabilities: Capabilities) usize {
@@ -1084,9 +1070,6 @@ test "mergeCapabilities preserves provider controls and supplied fallback policy
         .supports_tool_use = true,
         .supports_vision = true,
         .supports_file_input = true,
-        .supports_web_search = true,
-        .supports_explicit_caching = true,
-        .supports_implicit_caching = true,
         .context_window = 300_000,
         .max_output_tokens = 32_000,
     });
@@ -1099,9 +1082,6 @@ test "mergeCapabilities preserves provider controls and supplied fallback policy
     try std.testing.expect(capabilities.supports_tool_use);
     try std.testing.expect(capabilities.supports_vision);
     try std.testing.expect(capabilities.supports_file_input);
-    try std.testing.expect(capabilities.supports_web_search);
-    try std.testing.expect(capabilities.supports_explicit_caching);
-    try std.testing.expect(capabilities.supports_implicit_caching);
     try std.testing.expectEqual(@as(?u32, 300_000), capabilities.context_window);
     try std.testing.expectEqual(@as(?u32, 32_000), capabilities.max_output_tokens);
 }
@@ -1136,8 +1116,8 @@ test "reasoning effort picker helpers prepend default and preserve Gateway order
 
     try std.testing.expectEqual(@as(usize, 3), reasoningEffortOptionCount(capabilities));
     try std.testing.expect(reasoningEffortAtIndex(capabilities, 0).isDefault());
-    try std.testing.expectEqualStrings("future-tier", reasoningEffortLabelAtIndex(&capabilities, 1));
-    try std.testing.expectEqualStrings("high", reasoningEffortLabelAtIndex(&capabilities, 2));
+    try std.testing.expectEqualStrings("future-tier", reasoningEffortAtIndex(capabilities, 1).displayLabel());
+    try std.testing.expectEqualStrings("high", reasoningEffortAtIndex(capabilities, 2).displayLabel());
     try std.testing.expectEqual(@as(usize, 1), reasoningEffortIndex(capabilities, types.ReasoningEffort.literal("future-tier")));
     try std.testing.expectEqual(@as(usize, 0), reasoningEffortIndex(capabilities, types.ReasoningEffort.literal("stale")));
 }

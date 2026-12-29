@@ -1328,22 +1328,22 @@ describe("effect-aware command permissions", () => {
       const runningRow = "├ Running ./tst110-stream.sh";
       await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      // While command 2 runs and command 3 awaits serial execution, command 3
-      // is shown once as its pending row (not double-counted as `· preparing 1 call`
-      // in the header, UI-4.1 / UI-4.14).
-      expect(running).toContain([
-        "● Ran commands",
-        "├ Ran ./tst110-fast.sh",
-        runningRow,
-        "└ Writing a command: ./tst110-failed.sh",
-      ].join("\n"));
+      // All 3 commands start concurrently, so none sits as `Writing a command:` or
+      // `· preparing `; the faster siblings may still be running or already finished.
+      expect(running).toMatch(
+        /● (?:Running|Ran) commands(?: ✗ · 1 failed)?\n├ (?:Running|Ran) \.\/tst110-fast\.sh\n├ Running \.\/tst110-stream\.sh\n└ (?:Running \.\/tst110-failed\.sh|Exited 7 \.\/tst110-failed\.sh · TST110_FAILED_STDERR)/,
+      );
+      expect(running).not.toContain("Writing a command:");
       expect(running).not.toContain("· preparing ");
       expectNoOutputRows(running);
 
       // The last command failed, so the group ends in ✗ · 1 failed, and each
       // command keeps its own row in call order while full output stays in Ctrl-O.
       const header = "● Ran commands ✗ · 1 failed";
-      await activeSession.waitForText(header, TIMEOUT);
+      await activeSession.waitForPane(
+        (p) => p.includes(header) && p.includes("├ Ran ./tst110-stream.sh"),
+        TIMEOUT,
+      );
       const completed = await activeSession.captureFullScrollback();
       expect(completed).toContain([
         "├ Ran ./tst110-fast.sh",

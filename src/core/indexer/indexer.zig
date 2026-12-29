@@ -18,14 +18,11 @@ const ignore = @import("ignore.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Kind = scan_mod.Kind;
 pub const Entry = scan_mod.Entry;
 pub const FileFilter = scan_mod.FileFilter;
 pub const StopClock = scan_mod.StopClock;
 pub const ScanResult = scan_mod.Result;
 pub const ScanError = scan_mod.Error;
-pub const ImmediateOptions = scan_mod.ImmediateOptions;
-pub const ImmediateFiles = scan_mod.ImmediateFiles;
 pub const default_skipped_names = scan_mod.default_skipped_names;
 pub const default_max_visited_files = scan_mod.default_max_visited_files;
 /// The environment variables that locate git config. A saved listing is valid
@@ -43,7 +40,6 @@ pub const scan = scan_mod.scan;
 pub const listImmediateFiles = scan_mod.listImmediateFiles;
 
 pub const Tree = tree_mod.Tree;
-pub const FolderStamp = tree_mod.FolderStamp;
 /// Whether a tree from `scan` or a snapshot still describes its root under
 /// the same skipped names, checked through its folder and source stamps
 /// without reading any folder. With a subtree, only folders at or below it
@@ -51,7 +47,6 @@ pub const FolderStamp = tree_mod.FolderStamp;
 /// never trusted, so a change in the same clock tick always forces a scan.
 pub const isCurrent = tree_mod.isCurrent;
 
-pub const Snapshot = snapshot_mod.Snapshot;
 /// Loads the saved trees for exactly `roots` from the absolute path the
 /// caller chose, or null when missing or not admissible.
 pub const loadSnapshot = snapshot_mod.load;

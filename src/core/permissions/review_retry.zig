@@ -253,7 +253,7 @@ pub const Retry = struct {
 
     /// A status line the module planned, and the try count a host reports
     /// beside it.
-    pub const Planned = struct {
+    const Planned = struct {
         status: Status,
         /// Sends of the review so far, as the module counts the tries its
         /// text names (`recovery.currentTry`): during the wait for try N,
@@ -264,7 +264,7 @@ pub const Retry = struct {
         attempt: u16,
     };
 
-    pub const Next = enum {
+    const Next = enum {
         /// Wait, asking `due`, then send again.
         wait,
         /// The review ends without a decision.

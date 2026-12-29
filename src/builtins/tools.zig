@@ -76,7 +76,7 @@ comptime {
 }
 
 const shell_base_description =
-    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call.";
+    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. All calls in one step run in parallel; for order, chain with && or use a later step.";
 const shell_file_tools_sentence =
     " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.";
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
@@ -304,7 +304,6 @@ pub const toolbox = ToolSpec{
     .validate = toolbox_impl.validate,
     .call = toolbox_impl.call,
     .reads_only_fn = toolbox_impl.readsOnly,
-    .irreversible_fn = toolbox_impl.isIrreversible,
 };
 const toolbox_description =
     "Open, run, or search the skills, MCP servers, and tools in the toolbox list. Pass exactly one of open, run, or search.";
@@ -372,7 +371,6 @@ pub const glob_files = ToolSpec{
     .validate = glob_files_impl.validate,
     .call = glob_files_impl.call,
     .reads_only_fn = glob_files_impl.readsOnly,
-    .irreversible_fn = glob_files_impl.isIrreversible,
 };
 
 pub const grep_files = ToolSpec{
@@ -396,7 +394,6 @@ pub const grep_files = ToolSpec{
     .validate = grep_files_impl.validate,
     .call = grep_files_impl.call,
     .reads_only_fn = grep_files_impl.readsOnly,
-    .irreversible_fn = grep_files_impl.isIrreversible,
 };
 
 pub const read_file = ToolSpec{
@@ -420,7 +417,6 @@ pub const read_file = ToolSpec{
     .validate = read_file_impl.validate,
     .call = read_file_impl.call,
     .reads_only_fn = read_file_impl.readsOnly,
-    .irreversible_fn = read_file_impl.isIrreversible,
 };
 
 pub const write_file = ToolSpec{
@@ -444,7 +440,6 @@ pub const write_file = ToolSpec{
     .call = write_file_impl.call,
     .take_file_mutation_input_fn = write_file_impl.takeFileMutationInput,
     .reads_only_fn = write_file_impl.readsOnly,
-    .irreversible_fn = write_file_impl.isIrreversible,
 };
 
 pub const edit_file = ToolSpec{
@@ -468,7 +463,6 @@ pub const edit_file = ToolSpec{
     .call = edit_file_impl.call,
     .take_file_mutation_input_fn = edit_file_impl.takeFileMutationInput,
     .reads_only_fn = edit_file_impl.readsOnly,
-    .irreversible_fn = edit_file_impl.isIrreversible,
 };
 
 pub const web_fetch = ToolSpec{
@@ -491,7 +485,6 @@ pub const web_fetch = ToolSpec{
     .validate = web_fetch_impl.validate,
     .call = web_fetch_impl.call,
     .reads_only_fn = web_fetch_impl.readsOnly,
-    .irreversible_fn = web_fetch_impl.isIrreversible,
 };
 
 fn writeWebSearchGatewayAdvertisement(
@@ -534,7 +527,6 @@ pub const web_search = ToolSpec{
     .validate = web_search_impl.validate,
     .call = web_search_impl.call,
     .reads_only_fn = web_search_impl.readsOnly,
-    .irreversible_fn = web_search_impl.isIrreversible,
 };
 
 pub const shell = ToolSpec{
@@ -561,10 +553,10 @@ pub const shell = ToolSpec{
     .captured_command_action = "run",
     .captured_command_fn = shell_impl.isCapturedCommand,
     .infer_action_fn = shell_impl.inferAction,
+    .pending_conflict_fn = shell_impl.pendingConflict,
     .input_rules = shell_impl.input_rules,
     .process_local_fn = shell_impl.isProcessLocal,
     .reads_only_fn = shell_impl.readsOnly,
-    .irreversible_fn = shell_impl.isIrreversible,
 };
 
 const shell_process_only = blk: {
@@ -577,10 +569,6 @@ const shell_process_only = blk: {
     };
     break :blk spec;
 };
-
-fn shellProcessOnlySpec() ToolSpec {
-    return shell_process_only;
-}
 
 const monitor_description =
     "Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. For start, pass command (stream), every + command (runs on a schedule, waking only when output or exit code changes; 60s per run), or every + prompt (reminder). Pass until on commands to stop on the first matching line; every monitor ends after at most 100 events. One-off commands belong to shell. Stream events wait for a complete line or command exit. After resuming, list monitors before starting one to avoid duplicates.";
@@ -617,10 +605,10 @@ pub const monitor = blk: {
     spec.captured_command_action = "start";
     spec.captured_command_fn = monitor_impl.isCapturedCommand;
     spec.infer_action_fn = null;
+    spec.pending_conflict_fn = null;
     spec.input_rules = .{};
     spec.process_local_fn = monitor_impl.isProcessLocal;
     spec.reads_only_fn = monitor_impl.readsOnly;
-    spec.irreversible_fn = monitor_impl.isIrreversible;
     break :blk spec;
 };
 
@@ -696,7 +684,6 @@ pub const install_skill = ToolSpec{
     .validate = install_skill_impl.validate,
     .call = install_skill_impl.call,
     .reads_only_fn = install_skill_impl.readsOnly,
-    .irreversible_fn = install_skill_impl.isIrreversible,
     .run_command_compatibility = .{
         .matches = install_skill_impl.matchesRunCommand,
         .execute = install_skill_impl.executeRunCommand,
@@ -724,7 +711,6 @@ pub const subagent = ToolSpec{
     .call = subagent_impl.call,
     .runtime_provider = .subagent,
     .reads_only_fn = subagent_impl.readsOnly,
-    .irreversible_fn = subagent_impl.isIrreversible,
 };
 
 pub const ask_user_question = ToolSpec{
@@ -750,7 +736,6 @@ pub const ask_user_question = ToolSpec{
     .runtime_provider = .subagent,
     .cancel_if_requested_after_call = true,
     .reads_only_fn = ask_user_question_impl.readsOnly,
-    .irreversible_fn = ask_user_question_impl.isIrreversible,
 };
 
 pub const vision = ToolSpec{
@@ -775,7 +760,6 @@ pub const vision = ToolSpec{
     .call = vision_impl.call,
     .runtime_provider = .vision,
     .reads_only_fn = vision_impl.readsOnly,
-    .irreversible_fn = vision_impl.isIrreversible,
 };
 
 const read_tool_result_properties = [_]model_tool_schema.Property{
@@ -815,7 +799,6 @@ pub const read_tool_result = ToolSpec{
     .validate = read_tool_result_impl.validate,
     .call = read_tool_result_impl.call,
     .reads_only_fn = read_tool_result_impl.readsOnly,
-    .irreversible_fn = read_tool_result_impl.isIrreversible,
 };
 
 pub const all = [_]tool_dispatch.Tool{
@@ -863,7 +846,6 @@ fn nameOnlyNamed(name: []const u8) tool_dispatch.Tool {
         .decode = unavailableDecode,
         .call = unavailableCall,
         .reads_only_fn = unavailableReadsOnly,
-        .irreversible_fn = unavailableIrreversible,
     };
 }
 
@@ -883,10 +865,6 @@ fn unsupported(ctx: tool_dispatch.DispatchContext) error{OutOfMemory}![]u8 {
 
 fn unavailableReadsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
-}
-
-fn unavailableIrreversible(_: tool_dispatch.ToolInput) bool {
-    return true;
 }
 
 test "without the tools' code, the registry keeps every tool's name and answers Unsupported tool" {
@@ -921,7 +899,7 @@ test "the answer for a tool kept only by name writes the name as visible text" {
     try std.testing.expectEqualStrings("Unsupported tool: sh&#x1b;[2J&#x07;&#x00;ell", text);
 }
 
-pub const advertisement_order = [_][]const u8{
+const advertisement_order = [_][]const u8{
     "read_file",
     "glob_files",
     "grep_files",
@@ -936,45 +914,17 @@ pub const advertisement_order = [_][]const u8{
     "web_search",
 };
 
-pub const read_only_tool_names = [_][]const u8{
+const read_only_tool_names = [_][]const u8{
     "read_file",
     "glob_files",
     "grep_files",
 };
-
-fn isReadOnlyToolName(name: []const u8) bool {
-    for (read_only_tool_names) |tool_name| {
-        if (std.mem.eql(u8, tool_name, name)) return true;
-    }
-    return false;
-}
 
 pub const advertisement_set = tool_set_contract.ToolSet{
     .registry = registry,
     .order = advertisement_order[0..],
     .read_only_tool_names = read_only_tool_names[0..],
 };
-
-pub fn lookup(name: []const u8) ?ToolSpec {
-    const spec = registry.lookup(name) orelse return null;
-    return spec.*;
-}
-
-pub fn toolLabelValue(spec: ToolSpec, args: std.json.ObjectMap) ?[]const u8 {
-    return tool_specs.toolLabelValue(spec, args);
-}
-
-pub fn toolActivityKind(tool_name: []const u8) types.ToolActivityKind {
-    return tool_dispatch.toolActivityKind(registry, tool_name);
-}
-
-pub fn toolRequiresApproval(tool_name: []const u8) bool {
-    return if (lookup(tool_name)) |spec| spec.requires_approval else false;
-}
-
-pub fn toolHasPermissionContract(tool_name: []const u8) bool {
-    return lookup(tool_name) != null;
-}
 
 test "built-in model-facing tool contract stays byte exact" {
     const alloc = std.testing.allocator;
@@ -986,7 +936,7 @@ test "built-in model-facing tool contract stays byte exact" {
             tool.description,
             tool.model_schema.description,
         );
-        const schema_json = try tool_specs.toolGatewaySchemaJson(alloc, tool);
+        const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, tool.model_schema);
         defer alloc.free(schema_json);
         hasher.update(schema_json);
         hasher.update("\x00");
@@ -995,9 +945,9 @@ test "built-in model-facing tool contract stays byte exact" {
         hasher.update(name);
         hasher.update("\x00");
     }
-    const process_only_json = try tool_specs.toolGatewaySchemaJson(
+    const process_only_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(
         alloc,
-        shellProcessOnlySpec(),
+        shell_process_only.model_schema,
     );
     defer alloc.free(process_only_json);
     hasher.update(process_only_json);
@@ -1005,9 +955,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "3e32bedff5220f738fe81b0af1db8c28cc706dd27e9cd919bffbb7ecde05112b"
+            "6168d60c624b6290c191dcf94d28e2e146e7c9fe29c8e350996f0132cca96ff8"
         else
-            "d7049ab41b783459d05e3ef99a2cb27f2bb5c13eb87e81185943611cc1c6dcd4",
+            "bcef6a012ba8128f9e0b39b0b206ef9b9165e2d5dc42751560f4909ad5ea42bc",
         &actual_hex,
     );
 }
@@ -1017,11 +967,11 @@ test "shell runner variants add exactly the runner property to their off variant
     const member = "\"runner\":{\"type\":\"string\",\"enum\":[\"local\",\"remote\"],\"description\":\"For run: local (this machine, default) or remote (the user's sandbox).\"}";
     inline for (.{
         .{ .off = shell, .on = shellSpecFor(.{ .runner = true }) },
-        .{ .off = shellProcessOnlySpec(), .on = shellSpecFor(.{ .process_only = true, .runner = true }) },
+        .{ .off = shell_process_only, .on = shellSpecFor(.{ .process_only = true, .runner = true }) },
     }) |case| {
-        const off_json = try tool_specs.toolGatewaySchemaJson(alloc, case.off);
+        const off_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, case.off.model_schema);
         defer alloc.free(off_json);
-        const on_json = try tool_specs.toolGatewaySchemaJson(alloc, case.on);
+        const on_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, case.on.model_schema);
         defer alloc.free(on_json);
 
         const at = std.mem.find(u8, on_json, ",\"runner\":") orelse return error.TestUnexpectedResult;
@@ -1049,7 +999,7 @@ test "shell runner variants list the runner field in the run contract only" {
     const full = packed_schemas.shell_runner;
     for (actions) |action| {
         for (shell_impl.actionFieldContractFor(action, true).allowed) |name| {
-            try std.testing.expect(full.hasProperty(name));
+            try std.testing.expect(schemaPropertyIndex(full, name) != null);
         }
     }
     // The process-only form has a subset of the fields, and none of the terminal ones.
@@ -1060,11 +1010,14 @@ test "shell runner variants list the runner field in the run contract only" {
         try std.testing.expect(named);
     }
     for ([_][]const u8{ "shell", "tty", "reload", "chars" }) |name| {
-        try std.testing.expect(!process.hasProperty(name));
+        try std.testing.expect(schemaPropertyIndex(process, name) == null);
     }
     for ([_]model_tool_schema.ObjectSchema{ full, process }) |schema| {
-        const runner_idx = schema.propertyIndex("runner") orelse return error.TestExpectedEqual;
-        try std.testing.expect(std.mem.startsWith(u8, schema.propertyDescription(runner_idx), "For run:"));
+        const runner_idx = schemaPropertyIndex(schema, "runner") orelse return error.TestExpectedEqual;
+        const pool = schema.pool.?;
+        const desc_span = pool.properties[pool.objects[schema.object_index].props_start + runner_idx].description;
+        const desc: []const u8 = if (desc_span.len == 0) "" else pool.blob[desc_span.off..][0..desc_span.len];
+        try std.testing.expect(std.mem.startsWith(u8, desc, "For run:"));
     }
 }
 
@@ -1073,29 +1026,20 @@ test "built-in tool descriptions fit the model-facing description cap" {
     // would silently lose the end of the text.
     inline for (all) |tool| {
         try std.testing.expect(tool.description.len <= model_tool_schema.description_max_bytes);
-        const count = tool.model_schema.input_schema.propertyCount();
-        for (0..count) |i| {
-            try std.testing.expect(tool.model_schema.input_schema.propertyDescription(i).len <= model_tool_schema.description_max_bytes);
+        if (tool.model_schema.input_schema.pool) |pool| {
+            const obj = pool.objects[tool.model_schema.input_schema.object_index];
+            for (pool.properties[obj.props_start..][0..obj.props_len]) |prop| {
+                try std.testing.expect(prop.description.len <= model_tool_schema.description_max_bytes);
+            }
         }
     }
 }
 
-test "registry classifies every built-in progress label" {
-    inline for (all) |tool| {
-        var started_buf: [96]u8 = undefined;
-        const started = try std.mem.print(&started_buf, "{s} value", .{tool.action_label});
-        try std.testing.expectEqual(
-            tool_dispatch.ProgressLabelKind.started,
-            tool_dispatch.classifyProgressLabel(registry, started),
-        );
-
-        var completed_buf: [96]u8 = undefined;
-        const completed = try std.mem.print(&completed_buf, "{s} value", .{tool.completed_action_label});
-        try std.testing.expectEqual(
-            tool_dispatch.ProgressLabelKind.completed,
-            tool_dispatch.classifyProgressLabel(registry, completed),
-        );
+fn schemaPropertyIndex(schema: model_tool_schema.ObjectSchema, name: []const u8) ?usize {
+    for (0..schema.propertyCount()) |i| {
+        if (std.mem.eql(u8, schema.propertyName(i), name)) return i;
     }
+    return null;
 }
 
 fn nameInSet(names: []const []const u8, wanted: []const u8) bool {
@@ -1140,13 +1084,13 @@ test "built-in tools register exact active local order" {
         "semantic_search",
         "open_file",
     }) |removed| {
-        try std.testing.expect(lookup(removed) == null);
+        try std.testing.expect(registry.lookup(removed) == null);
     }
 }
 
 test "shell advertises only run interact and stop" {
     const alloc = std.testing.allocator;
-    const schema_json = try tool_specs.toolGatewaySchemaJson(alloc, shell);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, shell.model_schema);
     defer alloc.free(schema_json);
     for ([_][]const u8{ "run", "interact", "stop" }) |action| {
         const needle = try alloc.print("\"{s}\"", .{action});
@@ -1192,7 +1136,7 @@ test "shell advertises only run interact and stop" {
 }
 
 test "shell yield_time_ms schema documents the 10000 ms solo non-tty run floor" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, shell);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, shell.model_schema);
     defer std.testing.allocator.free(schema_json);
     try std.testing.expect(std.mem.find(u8, schema_json, "10000 ms") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "solo non-tty run") != null);
@@ -1210,7 +1154,7 @@ test "shell schema fields match the runtime action contract" {
     const schema = packed_schemas.shell;
     for (actions) |action| {
         for (shell_impl.actionFieldContract(action).allowed) |name| {
-            try std.testing.expect(schema.hasProperty(name));
+            try std.testing.expect(schemaPropertyIndex(schema, name) != null);
         }
     }
     // Each field's description opens with "For <action>" naming an action
@@ -1226,18 +1170,18 @@ test "shell schema fields match the runtime action contract" {
 
     const process_schema = packed_schemas.shell_process_only;
     for (shell_process_properties) |property| {
-        try std.testing.expect(schema.hasProperty(property.name));
+        try std.testing.expect(schemaPropertyIndex(schema, property.name) != null);
     }
     for ([_][]const u8{ "shell", "tty", "reload", "chars" }) |name| {
-        try std.testing.expect(!process_schema.hasProperty(name));
+        try std.testing.expect(schemaPropertyIndex(process_schema, name) == null);
     }
 }
 
 test "process-only shell retains observation without tty input" {
     const alloc = std.testing.allocator;
-    const schema_json = try tool_specs.toolGatewaySchemaJson(
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(
         alloc,
-        shellProcessOnlySpec(),
+        shell_process_only.model_schema,
     );
     defer alloc.free(schema_json);
     for ([_][]const u8{ "\"run\"", "\"interact\"", "\"stop\"" }) |action| {
@@ -1248,29 +1192,28 @@ test "process-only shell retains observation without tty input" {
     }
     // The description names no field this schema lacks.
     for ([_][]const u8{ "tty", "chars" }) |field| {
-        try std.testing.expect(std.mem.find(u8, shellProcessOnlySpec().description, field) == null);
+        try std.testing.expect(std.mem.find(u8, shell_process_only.description, field) == null);
     }
 }
 
 test "built-in tool lookup and metadata use registered defaults" {
-    const spec = lookup("shell") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(tool_specs.ExecutorKind.terminal, spec.executor_kind);
-    try std.testing.expectEqual(types.ToolActivityKind.command, toolActivityKind("shell"));
-    try std.testing.expect(toolRequiresApproval("shell"));
-    try std.testing.expect(toolHasPermissionContract("shell"));
+    const spec = registry.lookup("shell") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(tool_dispatch.ExecutorKind.terminal, spec.executor_kind);
+    try std.testing.expectEqual(types.ToolActivityKind.command, spec.activity_kind);
+    try std.testing.expect(spec.requires_approval);
     // toolbox opens skills and searches; these aren't tools.
-    try std.testing.expect(lookup("capability_search") == null);
-    try std.testing.expect(lookup("skill") == null);
-    try std.testing.expect(lookup("mcp_select_tool") == null);
-    try std.testing.expect(lookup("memory") == null);
-    try std.testing.expect(lookup("skill_search") == null);
-    try std.testing.expect(lookup("mcp_search_tools") == null);
-    try std.testing.expect(lookup("run_command") == null);
-    try std.testing.expect(lookup("missing_tool") == null);
+    try std.testing.expect(registry.lookup("capability_search") == null);
+    try std.testing.expect(registry.lookup("skill") == null);
+    try std.testing.expect(registry.lookup("mcp_select_tool") == null);
+    try std.testing.expect(registry.lookup("memory") == null);
+    try std.testing.expect(registry.lookup("skill_search") == null);
+    try std.testing.expect(registry.lookup("mcp_search_tools") == null);
+    try std.testing.expect(registry.lookup("run_command") == null);
+    try std.testing.expect(registry.lookup("missing_tool") == null);
 }
 
 test "built-in glob_files owns product metadata schema and callbacks" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, glob_files);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, glob_files.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("glob_files", glob_files.name);
@@ -1294,11 +1237,10 @@ test "built-in glob_files owns product metadata schema and callbacks" {
     try std.testing.expect(glob_files.validate.? == glob_files_impl.validate);
     try std.testing.expect(glob_files.call == glob_files_impl.call);
     try std.testing.expect(glob_files.reads_only_fn == glob_files_impl.readsOnly);
-    try std.testing.expect(glob_files.irreversible_fn == glob_files_impl.isIrreversible);
 }
 
 test "built-in grep_files owns product metadata schema and callbacks" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, grep_files);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, grep_files.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("grep_files", grep_files.name);
@@ -1328,11 +1270,10 @@ test "built-in grep_files owns product metadata schema and callbacks" {
     try std.testing.expect(grep_files.validate.? == grep_files_impl.validate);
     try std.testing.expect(grep_files.call == grep_files_impl.call);
     try std.testing.expect(grep_files.reads_only_fn == grep_files_impl.readsOnly);
-    try std.testing.expect(grep_files.irreversible_fn == grep_files_impl.isIrreversible);
 }
 
 test "built-in read_file owns product metadata schema and callbacks" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, read_file);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, read_file.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("read_file", read_file.name);
@@ -1355,11 +1296,10 @@ test "built-in read_file owns product metadata schema and callbacks" {
     try std.testing.expect(read_file.validate.? == read_file_impl.validate);
     try std.testing.expect(read_file.call == read_file_impl.call);
     try std.testing.expect(read_file.reads_only_fn == read_file_impl.readsOnly);
-    try std.testing.expect(read_file.irreversible_fn == read_file_impl.isIrreversible);
 }
 
 test "built-in write_file owns product metadata schema and callbacks" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, write_file);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, write_file.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("write_file", write_file.name);
@@ -1382,11 +1322,10 @@ test "built-in write_file owns product metadata schema and callbacks" {
     try std.testing.expect(write_file.call == write_file_impl.call);
     try std.testing.expect(write_file.take_file_mutation_input_fn.? == write_file_impl.takeFileMutationInput);
     try std.testing.expect(write_file.reads_only_fn == write_file_impl.readsOnly);
-    try std.testing.expect(write_file.irreversible_fn == write_file_impl.isIrreversible);
 }
 
 test "built-in edit_file owns product metadata schema and callbacks" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, edit_file);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, edit_file.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("edit_file", edit_file.name);
@@ -1410,11 +1349,10 @@ test "built-in edit_file owns product metadata schema and callbacks" {
     try std.testing.expect(edit_file.call == edit_file_impl.call);
     try std.testing.expect(edit_file.take_file_mutation_input_fn.? == edit_file_impl.takeFileMutationInput);
     try std.testing.expect(edit_file.reads_only_fn == edit_file_impl.readsOnly);
-    try std.testing.expect(edit_file.irreversible_fn == edit_file_impl.isIrreversible);
 }
 
 test "built-in web_fetch owns product metadata and schema" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, web_fetch);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, web_fetch.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("web_fetch", web_fetch.name);
@@ -1438,7 +1376,7 @@ test "built-in web_fetch owns product metadata and schema" {
 }
 
 test "built-in web_search is registered in default production tools" {
-    try std.testing.expect(lookup("web_search") != null);
+    try std.testing.expect(registry.lookup("web_search") != null);
 }
 
 test "built-in web_search owns its Gateway provider advertisement" {
@@ -1458,7 +1396,7 @@ test "built-in web_search owns its Gateway provider advertisement" {
 }
 
 fn expectWebSearchSchemaContains(needle: []const u8) !void {
-    const json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, web_search);
+    const json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, web_search.model_schema);
     defer std.testing.allocator.free(json);
     try std.testing.expect(std.mem.find(u8, json, needle) != null);
 }
@@ -1492,7 +1430,7 @@ test "built-in provider advertisements declare provider execution" {
 }
 
 test "built-in subagent owns product metadata schema and callbacks" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, subagent);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, subagent.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("subagent", subagent.name);
@@ -1538,7 +1476,6 @@ test "built-in subagent owns product metadata schema and callbacks" {
     try std.testing.expect(subagent.validate.? == subagent_impl.validate);
     try std.testing.expect(subagent.call == subagent_impl.call);
     try std.testing.expect(subagent.reads_only_fn == subagent_impl.readsOnly);
-    try std.testing.expect(subagent.irreversible_fn == subagent_impl.isIrreversible);
 }
 
 test "subagent schema fields match the decoder's action fields" {
@@ -1588,7 +1525,7 @@ test "built-in install_skill registers run_command compatibility" {
 }
 
 test "built-in install_skill owns product metadata and schema" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, install_skill);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, install_skill.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("install_skill", install_skill.name);
@@ -1608,7 +1545,7 @@ test "built-in install_skill owns product metadata and schema" {
 }
 
 test "built-in ask_user_question owns product metadata schema and callbacks" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, ask_user_question);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, ask_user_question.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("ask_user_question", ask_user_question.name);
@@ -1640,7 +1577,6 @@ test "built-in ask_user_question owns product metadata schema and callbacks" {
     try std.testing.expect(ask_user_question.validate.? == ask_user_question_impl.validate);
     try std.testing.expect(ask_user_question.call == ask_user_question_impl.call);
     try std.testing.expect(ask_user_question.reads_only_fn == ask_user_question_impl.readsOnly);
-    try std.testing.expect(ask_user_question.irreversible_fn == ask_user_question_impl.isIrreversible);
 }
 
 const AskDispatchFixture = struct {
@@ -1661,7 +1597,7 @@ const AskDispatchFixture = struct {
 
 test "built-in ask_user_question dispatch uses live interactive callback" {
     var fixture = AskDispatchFixture{};
-    var result = try tool_dispatch.dispatchToolCall(.{
+    var result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = std.testing.allocator,
         .ask_question_ctx = &fixture,
         .ask_question_batch = AskDispatchFixture.request,
@@ -1686,7 +1622,7 @@ test "built-in ask_user_question with no one to answer fails before parsing and 
         "{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}],\"multiSelect\":true}",
         "{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}],\"permission_request_id\":\"p1\"}",
     }) |arguments_json| {
-        var result = try tool_dispatch.dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
+        var result = try tool_dispatch.dispatchAuthorizedToolCall(.{ .allocator = std.testing.allocator }, registry, .{
             .id = "ask_1",
             .name = "ask_user_question",
             .arguments_json = arguments_json,
@@ -1699,7 +1635,7 @@ test "built-in ask_user_question with no one to answer fails before parsing and 
 }
 
 test "built-in vision owns product metadata schema and callbacks" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, vision);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, vision.model_schema);
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("vision", vision.name);
@@ -1726,7 +1662,6 @@ test "built-in vision owns product metadata schema and callbacks" {
     try std.testing.expect(vision.validate.? == vision_impl.validate);
     try std.testing.expect(vision.call == vision_impl.call);
     try std.testing.expect(vision.reads_only_fn == vision_impl.readsOnly);
-    try std.testing.expect(vision.irreversible_fn == vision_impl.isIrreversible);
 }
 
 test "built-in vision dispatch uses supplied runtime provider" {
@@ -1772,7 +1707,7 @@ test "built-in vision dispatch uses supplied runtime provider" {
 }
 
 test "built-in read_tool_result owns product metadata schema and callbacks" {
-    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, read_tool_result);
+    const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, read_tool_result.model_schema);
     defer std.testing.allocator.free(schema_json);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, schema_json, .{});
     defer parsed.deinit();
@@ -1819,7 +1754,6 @@ test "built-in read_tool_result owns product metadata schema and callbacks" {
     try std.testing.expect(read_tool_result.validate.? == read_tool_result_impl.validate);
     try std.testing.expect(read_tool_result.call == read_tool_result_impl.call);
     try std.testing.expect(read_tool_result.reads_only_fn == read_tool_result_impl.readsOnly);
-    try std.testing.expect(read_tool_result.irreversible_fn == read_tool_result_impl.isIrreversible);
 }
 
 test "built-in write and edit tools register canonical mutation input ownership" {
@@ -1884,10 +1818,7 @@ test "built-in read-only tool set matches plan inspection tools" {
     try std.testing.expectEqual(expected_names.len, read_only_tool_names.len);
     for (expected_names, read_only_tool_names) |expected, name| {
         try std.testing.expectEqualStrings(expected, name);
-        try std.testing.expect(isReadOnlyToolName(name));
     }
-    try std.testing.expect(!isReadOnlyToolName("write_file"));
-    try std.testing.expect(!isReadOnlyToolName("run_command"));
 }
 
 test "built-in subagent registry order follows install_skill" {
@@ -2009,11 +1940,11 @@ test "each tool that lists its fields advertises exactly them, and read_file and
         try std.testing.expectEqual(pair[1].len, pair[0].properties.len);
         for (pair[1], pair[0].properties) |name, property| try std.testing.expectEqualStrings(name, property.name);
     }
-    const read_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, read_file);
+    const read_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, read_file.model_schema);
     defer std.testing.allocator.free(read_json);
     try std.testing.expect(std.mem.find(u8, read_json, "\"start_line\":{\"type\":\"integer\",\"minimum\":1,") != null);
     try std.testing.expect(std.mem.find(u8, read_json, "\"line_count\":{\"type\":\"integer\",\"minimum\":1") != null);
-    const grep_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, grep_files);
+    const grep_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(std.testing.allocator, grep_files.model_schema);
     defer std.testing.allocator.free(grep_json);
     try std.testing.expect(std.mem.find(u8, grep_json, "\"context_lines\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":5,") != null);
     try std.testing.expect(std.mem.find(u8, grep_json, "\"head_limit\":{\"type\":\"integer\",\"minimum\":1,") != null);

@@ -5,10 +5,10 @@
 //! beyond the reader it is handed. Tool selection, history checks, and limits
 //! follow the Chat Completions codec (`chat_completions_protocol.zig`).
 const std = @import("std");
-const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
+const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const error_codes = @import("error_codes.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -26,7 +26,7 @@ const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Options = struct {
+const Options = struct {
     tool_choice_mode: configured_provider.ToolChoiceMode = .omit,
     /// Borrowed during serialization; the configured authority binding.
     provider: ?*const model_provider.ProviderId = null,
@@ -35,7 +35,7 @@ pub const Options = struct {
     effort_fields: ?request_fragment.Fragment = null,
 };
 
-pub const Error = error{
+const Error = error{
     OutOfMemory,
     InvalidProviderPrompt,
     InvalidModel,
@@ -60,7 +60,6 @@ pub const Error = error{
     InvalidEvent,
     /// Event data that is not JSON at all, as if damaged on the way.
     MalformedMessagesEvent,
-    ConflictingIdentity,
     InvalidFinishReason,
     InconsistentFinishReason,
     IncompleteStream,
@@ -82,10 +81,7 @@ pub const Error = error{
 /// accepted by every thinking-capable Anthropic model while leaving room for
 /// always-on thinking.
 const default_max_tokens: u32 = 16_384;
-const max_selected_tools = function_tools.max_selected_tools;
 const max_name_bytes = function_tools.max_name_bytes;
-const max_history_arguments_bytes = 1024 * 1024;
-const max_json_depth = json_depth.max_depth;
 const max_error_detail_bytes = 64 * 1024;
 
 fn validate_request(request: stream_provider.RequestData, effort_declared: bool) Error!void {
@@ -117,47 +113,17 @@ fn validate_request(request: stream_provider.RequestData, effort_declared: bool)
     }
 }
 
-fn check_json_depth(text: []const u8) Error!void {
+fn check_json_depth(text: []const u8) error{JsonTooDeep}!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
-fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
-    try check_json_depth(text);
-    if (try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, text) != .valid) return error.InvalidToolArguments;
-}
-
-fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
-    var pending: collections.StringArrayMap([]const u8) = .empty;
-    defer pending.deinit(alloc);
-    for (messages) |message| {
-        if (message.role == .tool) {
-            const id = message.tool_call_id orelse return error.InvalidToolCallId;
-            const name = pending.get(id) orelse return error.InvalidToolHistory;
-            if (message.tool_name) |tool_name| if (!std.mem.eql(u8, tool_name, name)) return error.InvalidToolHistory;
-            _ = pending.remove(id);
-            continue;
-        }
-        if (pending.count() != 0) return error.InvalidToolHistory;
-        if (message.tool_calls.len > max_selected_tools) return error.TooManyTools;
-        for (message.tool_calls) |call| {
-            if (call.provenance != .fx_local or call.provider_result != null) return error.UnsupportedToolProvenance;
-            if (call.id.len == 0 or call.final_identity != .valid) return error.InvalidToolCallId;
-            try function_tools.validate_name(call.name);
-            if (call.arguments_json.len > max_history_arguments_bytes) return error.ArgumentsTooLarge;
-            // `tool_use.input` is a JSON object, not text.
-            try validate_arguments(alloc, call.arguments_json);
-            const entry = try pending.getOrPut(alloc, call.id);
-            if (entry.found_existing) return error.InvalidToolHistory;
-            entry.value_ptr.* = call.name;
-        }
-    }
-    if (pending.count() != 0) return error.InvalidToolHistory;
-}
-
-/// Parses one assistant message's replay: the JSON array of thinking blocks
-/// `Reducer.provider_state` wrote, in the reply's order. Anything else is
-/// refused rather than sent, because the server checks each block's signature.
-fn parse_replay(alloc: Allocator, raw: []const u8) Error!std.json.Parsed(std.json.Value) {
+/// Parses one assistant message's JSON array replay, rejecting empty arrays and
+/// validating each entry with `validate_item`.
+pub fn parse_replay_array(
+    alloc: Allocator,
+    raw: []const u8,
+    comptime validate_item: fn (std.json.Value) error{InvalidProviderState}!void,
+) error{ OutOfMemory, ReplayTooLarge, JsonTooDeep, InvalidProviderState }!std.json.Parsed(std.json.Value) {
     if (raw.len > types.ProviderReplay.max_bytes) return error.ReplayTooLarge;
     try check_json_depth(raw);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
@@ -166,11 +132,18 @@ fn parse_replay(alloc: Allocator, raw: []const u8) Error!std.json.Parsed(std.jso
     };
     errdefer parsed.deinit();
     if (parsed.value != .array or parsed.value.array.items.len == 0) return error.InvalidProviderState;
-    for (parsed.value.array.items) |block| try validate_replay_block(block);
+    for (parsed.value.array.items) |item| try validate_item(item);
     return parsed;
 }
 
-fn validate_replay_block(block: std.json.Value) Error!void {
+/// Parses one assistant message's replay: the JSON array of thinking blocks
+/// `Reducer.provider_state` wrote, in the reply's order. Anything else is
+/// refused rather than sent, because the server checks each block's signature.
+fn parse_replay(alloc: Allocator, raw: []const u8) Error!std.json.Parsed(std.json.Value) {
+    return parse_replay_array(alloc, raw, validate_replay_block);
+}
+
+fn validate_replay_block(block: std.json.Value) error{InvalidProviderState}!void {
     if (block != .object) return error.InvalidProviderState;
     const fields = block.object;
     const kind = fields.get("type") orelse return error.InvalidProviderState;
@@ -213,7 +186,7 @@ pub fn build_request(alloc: Allocator, input: stream_provider.RequestData, optio
     defer if (projected) |messages| alloc.free(messages);
     var request = input;
     request.messages = projected orelse input.messages;
-    try validate_history(alloc, request.messages);
+    try chat_completions_protocol.validate_history(alloc, request.messages);
     // A structured reply's forced tool is the only tool the request sends.
     var functions: std.ArrayList(function_tools.Function) = if (request.response_format == null)
         try function_tools.select_functions(alloc, request.tools, request.tool_choice, request.vision_mode)
@@ -478,7 +451,7 @@ pub const Limits = struct {
 
 /// What one event adds for presentation. Slices borrow reducer storage until
 /// the next accept, finish, or deinit.
-const Deltas = struct {
+pub const Deltas = struct {
     content: ?[]const u8 = null,
     reasoning_started: bool = false,
     reasoning: ?[]const u8 = null,
@@ -540,7 +513,7 @@ const Thinking = struct {
     signature: std.ArrayList(u8) = .empty,
 };
 
-const Stop = struct {
+pub const Stop = struct {
     reason: types.ProviderFinishReason,
     raw: types.ProviderFinishRaw,
 };
@@ -1040,7 +1013,7 @@ fn non_null(fields: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     return if (value == .null) null else value;
 }
 
-fn integer(value: std.json.Value) Error!i64 {
+pub fn integer(value: std.json.Value) error{InvalidEvent}!i64 {
     return switch (value) {
         .integer => value.integer,
         .number_string => std.fmt.parseInt(i64, value.number_string, 10) catch error.InvalidEvent,
@@ -1067,7 +1040,7 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
     try destination.appendSlice(alloc, text);
 }
 
-fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
+pub fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) error{Cancelled}!void {
     if (deltas.tool_started) |tool| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });

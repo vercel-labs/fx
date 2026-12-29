@@ -201,10 +201,6 @@ pub const Event = union(enum) {
     refresh_due,
     /// That refresh ended, or a sign-in or sign-out replaced it.
     refresh_ended,
-    /// The tool list subscription is acknowledged: the server will send these.
-    listening: subscription.Filter,
-    /// It ended for good.
-    listen_ended: subscription.End,
     /// A 2025 server asks the user something: read `params` with
     /// `elicitation.parse` and answer with `answerElicitation`. `params` stays
     /// valid until the slot is used again. `required`: listed in a call's
@@ -223,7 +219,6 @@ pub const Event = union(enum) {
     /// The sign-in credential to keep changed; write it with
     /// `saveCredential`.
     credential,
-    timeout,
 };
 
 pub const Error = http.Error || process.Error || std.mem.Allocator.Error || wire.EncodeError || std.Io.Writer.Error || auth_client.Error ||
@@ -521,7 +516,7 @@ pub const Server = struct {
     }
 
     /// Starts era detection. Over HTTP the endpoint is the "process".
-    pub fn detect(r: *Server) Error!void {
+    fn detect(r: *Server) Error!void {
         try r.stepEra(.process_started);
         try r.stepEra(.detect_requested);
     }
@@ -825,31 +820,6 @@ pub const Server = struct {
             .timeout => return,
             else => {},
         };
-    }
-
-    /// The next thing that happened, waiting at most `timeout_ms`.
-    pub fn next(r: *Server, timeout_ms: u32) Error!Event {
-        r.held_answer = null;
-        const deadline = r.now() + timeout_ms;
-        while (true) {
-            if (r.take()) |event| return event;
-            const wait: u32 = @intCast(@max(0, @min(deadline, r.dueMs() orelse deadline) - r.now()));
-            const timed_out = if (r.stdio) blk: {
-                const incoming = try r.proc.next(wait);
-                if (incoming == .timeout) break :blk true;
-                try r.onProcess(incoming);
-                break :blk false;
-            } else blk: {
-                const incoming = try r.client.next(wait);
-                if (incoming == .timeout) break :blk true;
-                try r.onHttp(incoming);
-                break :blk false;
-            };
-            if (timed_out) {
-                try r.fireTimers();
-                if (r.event_count == 0 and r.now() >= deadline) return .timeout;
-            }
-        }
     }
 
     /// The next thing that happened, without waiting; null for nothing. The
@@ -1999,7 +1969,7 @@ pub const Server = struct {
                         else => .result,
                     } else .result,
                     .lost => .lost,
-                    .failed, .none => if (l.needs_auth) .needs_auth else if (l.unrenewed) .auth_unavailable else if (l.malformed) .malformed else .http_failure,
+                    .failed => if (l.needs_auth) .needs_auth else if (l.unrenewed) .auth_unavailable else if (l.malformed) .malformed else .http_failure,
                     .cancelled => if (l.malformed) .malformed else .cancelled,
                 },
                 // Only a lost stream leaves the call maybe run, and a server that answered
@@ -2475,8 +2445,7 @@ pub const Server = struct {
         for (out.effects()) |effect| switch (effect) {
             // The tool list is refreshed when the host next needs it.
             .deliver => |d| if (d.kind == .tools) try r.stepCatalog(.invalidated),
-            .acknowledged => |a| r.emit(.{ .listening = a.filter }),
-            .ended => |e| r.emit(.{ .listen_ended = e.end }),
+            .acknowledged, .ended => {},
             // On 2026 HTTP the stream closes; on stdio
             // notifications/cancelled goes out.
             .cancel_listen => |id| if (r.logicalFor(id)) |l| {

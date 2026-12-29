@@ -11,7 +11,7 @@ const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Input = struct {
+const Input = struct {
     source: []u8,
     skill: ?[]u8,
 
@@ -135,10 +135,6 @@ fn formatNoMatchOutput(alloc: Allocator, source: []const u8) ![]u8 {
 }
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
