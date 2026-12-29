@@ -407,12 +407,14 @@ pub const Mutation = struct {
             .macos_keychain => try publishAndVerifyKeychain(alloc, self.stamped(), text),
             .profile_file => try io_mod.durableReplaceVerified(alloc, &self.fx_dir, auth_file_name, text),
         }
+        session_presence.bumpAuthStamp(false);
     }
 
     pub fn delete(self: *Mutation, alloc: Allocator) !DeleteOutcome {
         switch (self.backend) {
             .macos_keychain => {
                 const deleted = try self.stamped().delete(alloc);
+                if (deleted) session_presence.bumpAuthStamp(false);
                 return if (deleted) .deleted else .missing;
             },
             .profile_file => {
@@ -420,6 +422,7 @@ pub const Mutation = struct {
                     error.FileNotFound => return .missing,
                     else => return err,
                 };
+                session_presence.bumpAuthStamp(false);
                 io_mod.syncVerifiedDir(self.fx_dir.dir) catch return .deleted_not_durable;
                 return .deleted;
             },

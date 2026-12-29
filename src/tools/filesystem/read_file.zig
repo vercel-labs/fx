@@ -161,28 +161,37 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
             return .{ .failure = try ctx.allocator.dupe(u8, core_types.target_changed_tool_result_output) };
         }
     }
-    const truncated_by_size = stat.size > max_snapshot_file_bytes;
-    const read_len: usize = @intCast(@min(stat.size, max_snapshot_file_bytes));
-    const content = try arena.alloc(u8, read_len);
     var read_buf: [8192]u8 = undefined;
     var reader = file.reader(zio, &read_buf);
-    const actual_len = readIntoBuffer(&reader.interface, content) catch |err| {
-        return readFileFailure(ctx.allocator, err, target);
-    };
-    const raw = content[0..actual_len];
-    const snapshot_covers_full_file = !truncated_by_size and actual_len == stat.size;
+    var stream_buf: std.ArrayList(u8) = .empty;
+    var raw: []u8 = &.{};
+    var snapshot_covers_full_file = true;
+    if (stat.size > 0) {
+        const content = try arena.alloc(u8, @intCast(@min(stat.size, max_snapshot_file_bytes)));
+        const actual_len = readIntoBuffer(&reader.interface, content) catch |err| return readFileFailure(ctx.allocator, err, target);
+        raw = content[0..actual_len];
+        snapshot_covers_full_file = stat.size <= max_snapshot_file_bytes and actual_len == stat.size;
+    } else {
+        snapshot_covers_full_file = readStreamingBounded(arena, &reader.interface, max_snapshot_file_bytes, ctx.cancel_flag, &stream_buf) catch |err| {
+            if (err == error.Cancelled) return error.Cancelled;
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return readFileFailure(ctx.allocator, err, target);
+        };
+        raw = stream_buf.items;
+    }
+    const reported_size: u64 = if (stat.size == 0) raw.len else stat.size;
     const text = trimIncompletePrefix(raw, !snapshot_covers_full_file);
     const rel = try pathing.workspaceRelativePath(arena, ctx.workspace_root, target);
 
     if (!text_utils.isModelSafeText(text)) {
-        if (try imageToolResult(ctx, arena, rel, raw, stat.size, !snapshot_covers_full_file)) |result| return result;
+        if (try imageToolResult(ctx, arena, rel, raw, reported_size, !snapshot_covers_full_file)) |result| return result;
         tool_dispatch.reportToolResultMemory(ctx, .{
             .model_view_covers_full_file = false,
         });
         return .{ .success = try fmt_rt.allocPrint(
             ctx.allocator,
             "<path>{s}</path>\n<content>binary or non-utf8 file omitted ({d} bytes)</content>",
-            .{ rel, stat.size },
+            .{ rel, reported_size },
         ) };
     }
 
@@ -242,6 +251,25 @@ fn readFileFailure(alloc: Allocator, err: anyerror, path: []const u8) tool_dispa
 /// Fills `buffer` from `reader` and returns the byte count, which is less than
 /// `buffer.len` only when the stream ended. `readSliceShort` keeps reading
 /// until the buffer is full or the stream ends, so one call is enough.
+/// Reads a zero-size regular file into `out` up to `max_bytes`, probing 1 byte
+/// for truncation. Returns true when EOF was reached within `max_bytes`.
+noinline fn readStreamingBounded(alloc: Allocator, reader: *std.Io.Reader, max_bytes: usize, cancel_flag: ?*std.atomic.Value(bool), out: *std.ArrayList(u8)) !bool {
+    const probe_limit = max_bytes + 1;
+    while (out.items.len < probe_limit) {
+        if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+        const step = @min(probe_limit - out.items.len, 8192);
+        try out.ensureUnusedCapacity(alloc, step);
+        const n = try reader.readSliceShort(out.unusedCapacitySlice()[0..step]);
+        out.items.len += n;
+        if (n < step) break;
+    }
+    if (out.items.len > max_bytes) {
+        out.items.len = max_bytes;
+        return false;
+    }
+    return true;
+}
+
 fn readIntoBuffer(reader: *std.Io.Reader, buffer: []u8) !usize {
     return reader.readSliceShort(buffer);
 }
@@ -466,7 +494,12 @@ fn formatReadOutput(
     if (records.len > 0) {
         writeRecords(&out.writer, records) catch return error.OutOfMemory;
     } else if (scan.total_lines > 0 and input.start_line > scan.total_lines) {
-        fmt_rt.print(&out.writer, "... [start_line {d} is beyond end of file; total lines {d}]\n", .{ input.start_line, scan.total_lines }) catch return error.OutOfMemory;
+        if (!snapshot_covers_full_file) {
+            const end_line = input.start_line +| (@max(input.line_count, 1) - 1);
+            fmt_rt.print(&out.writer, "... [fx read only the first 10 MiB; start_line {d} is past it. Use shell with `sed -n '{d},{d}p'` to read later lines.]\n", .{ input.start_line, input.start_line, end_line }) catch return error.OutOfMemory;
+        } else {
+            fmt_rt.print(&out.writer, "... [start_line {d} is beyond end of file; total lines {d}]\n", .{ input.start_line, scan.total_lines }) catch return error.OutOfMemory;
+        }
     }
 
     const include_sentinel = !modelViewCoversFullFile(input, scan, records.len) or !snapshot_covers_full_file;
@@ -1747,4 +1780,99 @@ test "read_file prefix trimming, UTF-8 line clipping, and formatting stay valid 
 
 test "every saved input of the read_file_clip_format fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").read_file_clip_format, read_file_clip_format_buffer_bytes);
+}
+
+test "readStreamingBounded handles empty, short, exact cap, overflow, and cancel" {
+    const alloc = std.testing.allocator;
+    const Case = struct { data: []const u8, cap: usize, full: bool, want: []const u8 };
+    for ([_]Case{
+        .{ .data = "", .cap = 16, .full = true, .want = "" },
+        .{ .data = "max 100000\n", .cap = 64, .full = true, .want = "max 100000\n" },
+        .{ .data = "abcdefgh", .cap = 8, .full = true, .want = "abcdefgh" },
+        .{ .data = "abcdefghi", .cap = 8, .full = false, .want = "abcdefgh" },
+    }) |c| {
+        var r = std.Io.Reader.fixed(c.data);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try std.testing.expectEqual(c.full, try readStreamingBounded(alloc, &r, c.cap, null, &out));
+        try std.testing.expectEqualStrings(c.want, out.items);
+    }
+    var cancel = std.atomic.Value(bool).init(true);
+    var r = std.Io.Reader.fixed("abcdefgh");
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try std.testing.expectError(error.Cancelled, readStreamingBounded(alloc, &r, 8, &cancel, &out));
+}
+
+test "read_file past 10 MiB cap avoids EOF and total lines and suggests sed -n" {
+    const alloc = std.testing.allocator;
+    var path_buf = "big.csv".*;
+    const input: Input = .{ .path = &path_buf, .start_line = 54877, .line_count = 100 };
+    const out = try formatReadOutput(alloc, "big.csv", &input, &.{}, .{ .total_lines = 54876, .display_truncated = false, .content_truncated = false }, false, 2000);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "fx read only the first 10 MiB") != null);
+    try std.testing.expect(std.mem.find(u8, out, "start_line 54877") != null);
+    try std.testing.expect(std.mem.find(u8, out, "sed -n '54877,54976p'") != null);
+    try std.testing.expect(std.mem.find(u8, out, "end of file") == null);
+    try std.testing.expect(std.mem.find(u8, out, "EOF") == null);
+    try std.testing.expect(std.mem.find(u8, out, "total lines") == null);
+    try std.testing.expect(std.mem.find(u8, out, "54876") == null);
+
+    // Real file larger than 10 MiB
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try alloc.alloc(u8, max_snapshot_file_bytes + 32);
+    defer alloc.free(bytes);
+    @memset(bytes, 'a');
+    var i: usize = 1023;
+    while (i < bytes.len) : (i += 1024) bytes[i] = '\n';
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "huge.txt", .{});
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), bytes);
+    }
+    const path = try tmpPath(alloc, tmp, "huge.txt");
+    defer alloc.free(path);
+    const args = try alloc.print("{{\"path\":\"{s}\",\"start_line\":20000,\"line_count\":50}}", .{path});
+    defer alloc.free(args);
+    const res = try dispatchReadFile(alloc, args);
+    defer res.deinit(alloc);
+    try std.testing.expectEqual(.success, res.status);
+    try std.testing.expect(std.mem.find(u8, res.body, "fx read only the first 10 MiB") != null);
+    try std.testing.expect(std.mem.find(u8, res.body, "sed -n '20000,20049p'") != null);
+    try std.testing.expect(std.mem.find(u8, res.body, "end of file") == null);
+    try std.testing.expect(std.mem.find(u8, res.body, "total lines") == null);
+}
+
+const read_streaming_bounded_buffer_bytes = 512;
+
+fn fuzzReadStreamingBounded(_: void, smith: *std.testing.Smith) !void {
+    var buf: [read_streaming_bounded_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buf);
+    if (len == 0) return;
+    const cap: usize = buf[0];
+    const data = buf[1..len];
+    var r = std.Io.Reader.fixed(data);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    const full = try readStreamingBounded(std.testing.allocator, &r, cap, null, &out);
+    try std.testing.expectEqual(data.len <= cap, full);
+    try std.testing.expectEqual(@min(data.len, cap), out.items.len);
+    try std.testing.expectEqualStrings(data[0..@min(data.len, cap)], out.items);
+}
+
+test "read_file_streaming_bounded saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").read_file_streaming_bounded, read_streaming_bounded_buffer_bytes);
+}
+
+test "read_file_streaming_bounded matches exact prefix and covers_full flag on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzReadStreamingBounded, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            &.{0},
+            &.{ 0, 'x' },
+            &.{ 4, 'a', 'b', 'c', 'd' },
+            &.{ 4, 'a', 'b', 'c', 'd', 'e' },
+            &.{ 255, 'm', 'a', 'x', '\n' },
+        }) ++ @import("fuzz_corpus").read_file_streaming_bounded.*),
+    });
 }

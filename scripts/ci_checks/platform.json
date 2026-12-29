@@ -200,6 +200,7 @@
         "tests/e2e/tui-resume-history-fill.test.ts",
         "tests/e2e/tui-resume.test.ts",
         "tests/e2e/tui-slash-extra.test.ts",
+        "tests/e2e/tui-startup.test.ts",
         "tests/e2e/tui-terminal-tool.test.ts",
         "tests/e2e/tui-tool-story.test.ts",
         "tests/e2e/tui-wait-wakeups.test.ts",
