@@ -1,5 +1,6 @@
 const std = @import("std");
 const managed_execution = @import("../execution/managed_execution.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const action_executor = @import("action_executor.zig");
 const client = @import("client.zig");
 const contracts = @import("contracts.zig");
@@ -9,6 +10,7 @@ const store = @import("store.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 
 const Allocator = std.mem.Allocator;
+const timeout_settle_ms: u64 = 2_000;
 
 pub const Context = struct {
     alloc: Allocator,
@@ -77,6 +79,7 @@ pub fn inspectInput(ctx: Context, session_id: []const u8) !InputReview {
         // Input can no longer reach a session that has ended.
         .exited, .lost, .closed => return error.TerminalSessionEnded,
     }
+    if (value.session.timed_out) return error.TerminalSessionEnded;
     const command = value.command orelse return error.TerminalCommandUnavailable;
     const owned_id = try ctx.alloc.dupe(u8, session_id);
     errdefer ctx.alloc.free(owned_id);
@@ -125,7 +128,7 @@ pub fn refresh(
     });
 }
 
-pub fn observe(
+pub noinline fn observe(
     ctx: Context,
     session_id: []const u8,
     current_state: managed_execution.SnapshotState,
@@ -166,11 +169,37 @@ pub fn observe(
         }
     }
 
-    const target = facts.output_cursor;
+    var target = facts.output_cursor;
     var observed_state = snapshotState(facts, null);
+    var timed_out = facts.timed_out;
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(ctx.alloc);
-    while (contracts.compare_raw_cursors(cursor, target) == .lt) {
+    while (true) {
+        if (contracts.compare_raw_cursors(cursor, target) != .lt) {
+            if (current_state != .running or !timed_out or observed_state != .running) break;
+            var settled = false;
+            if (ctx.cancel_flag == null or !ctx.cancel_flag.?.load(.acquire)) {
+                var waited = try execute(ctx, .{ .wait = .{ .session_id = session_id, .return_when = .exit, .safety_ceiling_ms = timeout_settle_ms, .authority = authority.view() } });
+                defer waited.deinit(ctx.alloc);
+                switch (waited.view()) {
+                    .failure => |f| observed_state = resolveTimedOutWait(null, f.code),
+                    .success => |s| {
+                        const w = if (s == .wait) s.wait else return error.InvalidTerminalResult;
+                        timed_out = timed_out or w.session.timed_out;
+                        observed_state = snapshotState(w.session, w.outcome);
+                        settled = observed_state != .running;
+                        if (w.session.raw_gap) |g| if (contracts.compare_raw_cursors(cursor, g.available_from) == .lt) {
+                            cursor = g.available_from;
+                            output_incomplete = true;
+                        };
+                        target = w.session.output_cursor;
+                    },
+                }
+            }
+            observed_state = resolveTimedOutWait(observed_state, null);
+            debug_trace.logf("terminal", "event=tty_timeout_settle id={s} settled={} state={t}", .{ session_id, settled, std.meta.activeTag(observed_state) });
+            continue;
+        }
         const page = blk: {
             var read = try execute(ctx, .{ .read = .{
                 .session_id = session_id,
@@ -188,13 +217,15 @@ pub fn observe(
             try raw.appendSlice(ctx.alloc, result.output);
             break :blk .{
                 .state = snapshotState(result.session, null),
+                .timed_out = result.session.timed_out,
                 .next = if (result.raw_range) |range|
                     range.end
                 else
                     result.session.output_cursor,
             };
         };
-        observed_state = page.state;
+        observed_state = reconcileObservedState(observed_state, page.state);
+        timed_out = timed_out or page.timed_out;
         if (contracts.compare_raw_cursors(page.next, cursor) != .gt) {
             return error.TerminalReadDidNotAdvance;
         }
@@ -206,6 +237,7 @@ pub fn observe(
         session_id,
         observed_state,
         authority.view(),
+        &timed_out,
     );
 
     const replay_output = try raw.toOwnedSlice(ctx.alloc);
@@ -215,7 +247,7 @@ pub fn observe(
     else
         try ctx.alloc.dupe(u8, replay_output);
     return .{
-        .state = reconcileObservedState(current_state, observed_state),
+        .state = finalizeObservedState(current_state, observed_state, timed_out),
         .output = projected_output,
         .replay_output = replay_output,
         .next_cursor = .{
@@ -223,7 +255,7 @@ pub fn observe(
             .offset = cursor.offset,
         },
         .output_incomplete = output_incomplete,
-        .timed_out = facts.timed_out,
+        .timed_out = timed_out,
     };
 }
 
@@ -312,11 +344,12 @@ pub fn syncOwned(ctx: Context, requested_session_id: []const u8) !SyncOutcome {
     return outcome;
 }
 
-fn resolveCompletedStatus(
+noinline fn resolveCompletedStatus(
     ctx: Context,
     session_id: []const u8,
     state: managed_execution.SnapshotState,
     authority: contracts.AuthorityClaim,
+    timed_out: *bool,
 ) !managed_execution.SnapshotState {
     const status = switch (state) {
         .completed => |value| value,
@@ -334,10 +367,23 @@ fn resolveCompletedStatus(
     return switch (waited.view()) {
         .failure => state,
         .success => |success| switch (success) {
-            .wait => |value| snapshotState(value.session, value.outcome),
+            .wait => |value| blk: {
+                timed_out.* = timed_out.* or value.session.timed_out;
+                break :blk snapshotState(value.session, value.outcome);
+            },
             else => error.InvalidTerminalResult,
         },
     };
+}
+
+pub fn resolveTimedOutWait(state: ?managed_execution.SnapshotState, failure: ?contracts.StructuredErrorCode) managed_execution.SnapshotState {
+    if (state) |v| return if (v == .running) .{ .stopped = null } else v;
+    return if (failure == .session_lost or failure == .session_not_found) .lost else .{ .stopped = null };
+}
+
+pub fn finalizeObservedState(current: managed_execution.SnapshotState, observed: managed_execution.SnapshotState, timed_out: bool) managed_execution.SnapshotState {
+    const m = reconcileObservedState(current, observed);
+    return if (timed_out and m == .running) .{ .stopped = null } else m;
 }
 
 pub fn snapshotState(
@@ -434,7 +480,7 @@ fn renderScreenText(
     return out.toOwnedSlice();
 }
 
-fn execute(ctx: Context, request: contracts.ActionRequest) !contracts.OwnedResult {
+noinline fn execute(ctx: Context, request: contracts.ActionRequest) !contracts.OwnedResult {
     return action_executor.execute(.{
         .alloc = ctx.alloc,
         .lifecycle_allocator = ctx.lifecycle_allocator,
@@ -554,4 +600,52 @@ test "observed status refines only an unknown completed state" {
             .{ .completed = .{ .exit_code = 0 } },
         ),
     );
+}
+
+test "resolveTimedOutWait preserves terminal outcomes and maps unresolved waits" {
+    const S = managed_execution.SnapshotState;
+    try std.testing.expectEqual(S{ .completed = .{ .signal = 9 } }, resolveTimedOutWait(.{ .completed = .{ .signal = 9 } }, null));
+    try std.testing.expectEqual(S{ .completed = .{ .exit_code = 124 } }, resolveTimedOutWait(.{ .completed = .{ .exit_code = 124 } }, null));
+    try std.testing.expectEqual(S{ .completed = .finished }, resolveTimedOutWait(.{ .completed = .finished }, null));
+    try std.testing.expectEqual(S{ .stopped = .{ .signal = 15 } }, resolveTimedOutWait(.{ .stopped = .{ .signal = 15 } }, null));
+    try std.testing.expectEqual(S.lost, resolveTimedOutWait(.lost, null));
+    try std.testing.expectEqual(S{ .stopped = null }, resolveTimedOutWait(.running, null));
+    try std.testing.expectEqual(S{ .stopped = null }, resolveTimedOutWait(null, null));
+
+    for (std.enums.values(contracts.StructuredErrorCode)) |code| {
+        const expected: S = switch (code) {
+            .session_lost, .session_not_found => .lost,
+            else => .{ .stopped = null },
+        };
+        try std.testing.expectEqual(expected, resolveTimedOutWait(null, code));
+    }
+
+    const outcomes = [_]contracts.ReturnOutcome{ .started, .condition_met, .safety_ceiling, .cancelled, .{ .exited = 7 }, .{ .signal = 9 } };
+    for (std.enums.values(contracts.Lifecycle)) |lifecycle| {
+        for (outcomes) |outcome| {
+            const snap = snapshotState(.{
+                .session_id = "t",
+                .lifecycle = lifecycle,
+                .attention = .{},
+                .backend = .native,
+                .timed_out = true,
+                .output_cursor = .{ .segment = 0, .offset = 0 },
+                .screen_recovery = .{ .unavailable = .missing },
+            }, outcome);
+            const resolved = resolveTimedOutWait(snap, null);
+            try std.testing.expect(resolved != .running);
+            if (snap != .running) try std.testing.expectEqual(snap, resolved);
+        }
+    }
+}
+
+test "finalizeObservedState never leaves a timed-out session running" {
+    const S = managed_execution.SnapshotState;
+    try std.testing.expectEqual(S.running, finalizeObservedState(.running, .running, false));
+    try std.testing.expectEqual(S{ .stopped = null }, finalizeObservedState(.running, .running, true));
+    try std.testing.expectEqual(S{ .completed = .{ .signal = 9 } }, finalizeObservedState(.running, .{ .completed = .{ .signal = 9 } }, true));
+    try std.testing.expectEqual(S{ .completed = .{ .exit_code = 1 } }, finalizeObservedState(.{ .completed = .finished }, .{ .completed = .{ .exit_code = 1 } }, true));
+    try std.testing.expectEqual(S{ .completed = .{ .signal = 9 } }, finalizeObservedState(.{ .completed = .{ .signal = 9 } }, .{ .completed = .finished }, true));
+    try std.testing.expectEqual(S.lost, finalizeObservedState(.lost, .{ .completed = .{ .exit_code = 0 } }, true));
+    try std.testing.expectEqual(S{ .stopped = null }, finalizeObservedState(.{ .stopped = null }, .{ .completed = .{ .exit_code = 0 } }, true));
 }

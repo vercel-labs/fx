@@ -1955,6 +1955,12 @@
       "module": "fx",
       "test": "deferred_wait_pending preserves active_waiter and ceiling invariants on fuzzed sequences",
       "iterations": 200000
+    },
+    {
+      "name": "tty_timeout_observe",
+      "module": "fx",
+      "test": "tty_timeout_observe preserves timed-out terminal state and failure parity on fuzzed sequences",
+      "iterations": 200000
     }
   ]
 }

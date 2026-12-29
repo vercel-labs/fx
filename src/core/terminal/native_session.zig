@@ -3987,8 +3987,10 @@ fn closeAction(
     }
 
     session.mutex.lockUncancelable(zio);
+    const abandon_output = still_live or session.lifecycle == .lost;
     session.lifecycle = .closed;
     session.mutex.unlock(zio);
+    if (abandon_output) session.output_stop.store(true, .release);
     session.sendEndNoticeIfEnded();
     session.finalizeBackend();
     session.settleKeptLauncher();

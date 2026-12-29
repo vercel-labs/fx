@@ -2435,7 +2435,7 @@ fn callTtyRun(
         null,
     ) catch |err| return runtimeFailure(ctx, err);
     defer observed.deinit(ctx.allocator);
-    finalizeCompletedTty(ctx, started.session.session_id, observed.state) catch |err|
+    finalizeCompletedTty(ctx, started.session.session_id, observed.state, observed.timed_out) catch |err|
         return runtimeFailure(ctx, err);
     var prepared = runtime.registerTty(ctx.allocator, .{
         .execution_id = started.session.session_id,
@@ -2504,6 +2504,7 @@ fn callTtyInteract(
         if (ready_result.session.lifecycle != .running) {
             return runtimeFailure(ctx, error.TerminalNotReady);
         }
+        if (ready_result.session.timed_out) return runtimeFailure(ctx, error.ExecutionTerminal);
 
         var acquired = executeAuthorizedTerminal(ctx, session_id, .{ .write = .{
             .session_id = session_id,
@@ -2579,7 +2580,7 @@ fn callTtyInteract(
     if (runtime.externalWaitPreempted(session_id, waiter_id)) {
         return runtimeFailure(ctx, error.WaitPreempted);
     }
-    finalizeCompletedTty(ctx, session_id, observed.state) catch |err|
+    finalizeCompletedTty(ctx, session_id, observed.state, observed.timed_out) catch |err|
         return runtimeFailure(ctx, err);
     var prepared = runtime.updateTty(ctx.allocator, .{
         .execution_id = session_id,
@@ -2642,7 +2643,7 @@ fn callTtyStop(
     var observed = terminal_managed_observer.observe(
         ttyObserverContext(ctx, runtime) orelse return unavailable(ctx),
         session_id,
-        terminal_managed_observer.snapshotState(wait_result.session, wait_result.outcome),
+        .{ .stopped = stopped_status },
         runtime.ttyCursorFor(session_id),
     ) catch |err| return runtimeFailure(ctx, err);
     defer observed.deinit(ctx.allocator);
@@ -2930,14 +2931,16 @@ const LeaseReleaseRun = struct {
     }
 };
 
-fn finalizeCompletedTty(
+noinline fn finalizeCompletedTty(
     ctx: tool_dispatch.DispatchContext,
     session_id: []const u8,
     state: managed_execution.SnapshotState,
+    force_if_ended: bool,
 ) !void {
     switch (state) {
         .completed => {},
-        .running, .stopped, .lost => return,
+        .running => return,
+        .stopped, .lost => return if (force_if_ended) closeTtyBestEffort(ctx, session_id) else {},
     }
     var closed = try executeAuthorizedTerminal(ctx, session_id, .{ .close = .{
         .session_id = session_id,
@@ -3043,7 +3046,7 @@ fn finishPreparedWithAccepted(
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch
         return runtimeFailure(ctx, error.ResultCommitFailed);
     if (steering_yield.yielded) tool_dispatch.reportYieldedForSteering(ctx);
-    return .{ .success = body };
+    return if (snapshotFailed(prepared.snapshot)) .{ .failure = body } else .{ .success = body };
 }
 
 fn ensureOwnedTtyIndexed(
@@ -3112,7 +3115,7 @@ fn finishTerminalTtyStop(
     session_id: []const u8,
     state: managed_execution.SnapshotState,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    finalizeCompletedTty(ctx, session_id, state) catch |err|
+    finalizeCompletedTty(ctx, session_id, state, state != .completed) catch |err|
         return runtimeFailure(ctx, err);
     var prepared = runtime.updateTty(ctx.allocator, .{
         .execution_id = session_id,
@@ -3773,7 +3776,7 @@ fn snapshotStateName(state: managed_execution.SnapshotState) []const u8 {
 }
 
 fn snapshotFailed(snapshot: managed_execution.Snapshot) bool {
-    if (snapshot.output_incomplete) return true;
+    if (snapshot.output_incomplete or timedOutByHost(snapshot)) return true;
     return switch (snapshot.state) {
         .running => false,
         .completed => |status| switch (status) {
@@ -3801,6 +3804,63 @@ test "shell stop fails closed only for lost or indeterminate outcomes" {
     try std.testing.expect(stop_result_failed(.{ .stopped = .indeterminate }));
     try std.testing.expect(!stop_result_failed(.{ .stopped = .{ .signal = 9 } }));
     try std.testing.expect(!stop_result_failed(.{ .completed = .{ .exit_code = 0 } }));
+}
+
+test "snapshotFailed classifies exit codes, signals, incomplete output, and host timeouts" {
+    const base: managed_execution.Snapshot = .{
+        .execution_id = @constCast("s"),
+        .command = @constCast("c"),
+        .cwd = @constCast("/tmp"),
+        .retained = false,
+        .state = .{ .completed = .{ .exit_code = 0 } },
+        .output_delta = @constCast(""),
+        .output_truncated = false,
+    };
+    const cases = [_]struct { state: managed_execution.SnapshotState, incomplete: bool = false, err: ?[]const u8 = null, want: bool }{
+        .{ .state = .{ .completed = .{ .exit_code = 0 } }, .want = false },
+        .{ .state = .{ .completed = .{ .exit_code = 124 } }, .want = true },
+        .{ .state = .{ .completed = .{ .exit_code = 1 } }, .want = true },
+        .{ .state = .{ .completed = .{ .signal = 9 } }, .want = true },
+        .{ .state = .{ .completed = .indeterminate }, .want = true },
+        .{ .state = .{ .completed = .finished }, .want = false },
+        .{ .state = .{ .completed = .finished }, .err = "TimeoutExpired", .want = true },
+        .{ .state = .running, .want = false },
+        .{ .state = .running, .err = "TimeoutExpired", .want = true },
+        .{ .state = .running, .incomplete = true, .want = true },
+        .{ .state = .{ .stopped = null }, .want = true },
+        .{ .state = .lost, .want = true },
+    };
+    for (cases) |c| {
+        var snap = base;
+        snap.state = c.state;
+        snap.output_incomplete = c.incomplete;
+        snap.error_name = if (c.err) |e| @constCast(e) else null;
+        try std.testing.expectEqual(c.want, snapshotFailed(snap));
+    }
+}
+
+test "finishPreparedWithAccepted reflects snapshotFailed for terminal and timed-out snapshots" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { id: []const u8, state: managed_execution.SnapshotState, err: ?[]const u8 = null, want_fail: bool }{
+        .{ .id = "acc-124", .state = .{ .completed = .{ .exit_code = 124 } }, .want_fail = true },
+        .{ .id = "acc-0", .state = .{ .completed = .{ .exit_code = 0 } }, .want_fail = false },
+        .{ .id = "acc-to", .state = .{ .completed = .{ .signal = 9 } }, .err = "TimeoutExpired", .want_fail = true },
+        .{ .id = "acc-to-fin", .state = .{ .completed = .finished }, .err = "TimeoutExpired", .want_fail = true },
+        .{ .id = "acc-run", .state = .running, .want_fail = false },
+    };
+    for (cases) |c| {
+        var runtime = managed_execution.Runtime.init(alloc);
+        defer runtime.deinit();
+        var p1 = try runtime.registerTty(alloc, .{ .execution_id = c.id, .command = "sh", .state = .running, .output = "", .max_output_bytes = 256, .published_running = true });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+        var p2 = try runtime.updateTty(alloc, .{ .execution_id = c.id, .command = "", .state = c.state, .error_name = c.err, .output = "", .max_output_bytes = 256, .published_running = true });
+        defer p2.deinit(alloc);
+        var r2 = try finishPreparedWithAccepted(.{ .allocator = alloc }, &runtime, &p2, 9);
+        defer r2.deinit(alloc);
+        try std.testing.expectEqual(c.want_fail, r2 == .failure);
+    }
 }
 
 fn runtimeFailure(
@@ -7149,7 +7209,8 @@ test "ended shell emits full_output_handle after inexact lost snapshot without o
         p2.snapshot.state = .lost;
         var r2 = try finishPreparedWithAccepted(.{ .allocator = alloc }, &runtime, &p2, 3);
         defer r2.deinit(alloc);
-        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        try std.testing.expect(r2 == .failure);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.failure, .{});
         defer parsed2.deinit();
         try std.testing.expectEqualStrings("lost", parsed2.value.object.get("state").?.string);
         try std.testing.expect(parsed2.value.object.get("output_terminal_safe").?.bool);
@@ -9943,6 +10004,150 @@ test "every saved input of the shell_decode fuzz target starts with the length o
     try @import("fuzz_seed").expectSavedSlicesWithin(
         @import("fuzz_corpus").shell_decode,
         shell_decode_buffer_bytes,
+    );
+}
+
+test "tty_timeout_observe preserves timed-out terminal state and failure parity on fuzzed sequences" {
+    const Ctx = struct {
+        const buf_bytes: usize = 128;
+
+        fn facts(lifecycle: terminal_contracts.Lifecycle, timed_out: bool) terminal_contracts.SessionFacts {
+            return .{
+                .session_id = "fz",
+                .lifecycle = lifecycle,
+                .attention = .{},
+                .backend = .native,
+                .timed_out = timed_out,
+                .output_cursor = .{ .segment = 0, .offset = 0 },
+                .screen_recovery = .{ .unavailable = .missing },
+            };
+        }
+
+        fn outcome(tag: u8, val: u8) terminal_contracts.ReturnOutcome {
+            return switch (tag % 6) {
+                0 => .started,
+                1 => .condition_met,
+                2 => .safety_ceiling,
+                3 => .cancelled,
+                4 => .{ .exited = val },
+                else => .{ .signal = @as(u32, (val & 63)) + 1 },
+            };
+        }
+
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [buf_bytes]u8 = undefined;
+            const raw = buf[0..smith.slice(&buf)];
+            if (raw.len < 7) return;
+            const lifecycles = std.enums.values(terminal_contracts.Lifecycle);
+            const errors = std.enums.values(terminal_contracts.StructuredErrorCode);
+
+            const current_state: managed_execution.SnapshotState = switch (raw[0] & 7) {
+                0, 1 => .running,
+                2 => .{ .completed = .finished },
+                3 => .{ .completed = .{ .exit_code = raw[1] } },
+                4 => .{ .completed = .{ .signal = @as(u32, raw[1] & 63) + 1 } },
+                5 => .{ .completed = .indeterminate },
+                6 => .{ .stopped = null },
+                else => .lost,
+            };
+            const init_timed_out = (raw[0] & 8) != 0;
+            const output_incomplete = (raw[0] & 16) != 0;
+            const settle_cancelled = (raw[0] & 32) != 0;
+            const settle_is_failure = (raw[0] & 64) != 0;
+            const wait_timed_out_bit = (raw[0] & 128) != 0;
+
+            var state = terminal_managed_observer.snapshotState(facts(lifecycles[raw[2] % lifecycles.len], init_timed_out), null);
+            var timed_out = init_timed_out;
+            var any_timed_out = init_timed_out;
+
+            for (raw[7..]) |b| {
+                const read_to = (b & 128) != 0;
+                const next = terminal_managed_observer.snapshotState(facts(lifecycles[(b & 127) % lifecycles.len], read_to), null);
+                state = terminal_managed_observer.finalizeObservedState(state, next, false);
+                timed_out = timed_out or read_to;
+                any_timed_out = any_timed_out or read_to;
+            }
+
+            var expected_terminal_settle: ?managed_execution.SnapshotState = null;
+            if (current_state == .running and timed_out and state == .running) {
+                if (settle_cancelled) {
+                    state = .{ .stopped = null };
+                } else if (settle_is_failure) {
+                    const code = errors[raw[3] % errors.len];
+                    state = terminal_managed_observer.resolveTimedOutWait(null, code);
+                } else {
+                    const lc = lifecycles[raw[3] % lifecycles.len];
+                    const out = outcome(raw[4], raw[5]);
+                    timed_out = timed_out or wait_timed_out_bit;
+                    any_timed_out = any_timed_out or wait_timed_out_bit;
+                    const wait_state = terminal_managed_observer.snapshotState(facts(lc, timed_out), out);
+                    if (lc == .exited or lc == .running) switch (out) {
+                        .exited => |c| expected_terminal_settle = .{ .completed = .{ .exit_code = c } },
+                        .signal => |s| expected_terminal_settle = .{ .completed = .{ .signal = s } },
+                        else => {},
+                    };
+                    state = terminal_managed_observer.resolveTimedOutWait(wait_state, null);
+                    const after_trailing = terminal_managed_observer.finalizeObservedState(state, .{ .completed = .finished }, false);
+                    switch (state) {
+                        .completed => |st| if (st == .exit_code or st == .signal) try std.testing.expectEqual(state, after_trailing),
+                        else => {},
+                    }
+                    state = after_trailing;
+                }
+            }
+
+            const final_state = terminal_managed_observer.finalizeObservedState(current_state, state, timed_out);
+            try std.testing.expectEqual(any_timed_out, timed_out);
+            try std.testing.expect(!(timed_out and final_state == .running));
+            if (expected_terminal_settle) |want| try std.testing.expectEqual(want, final_state);
+
+            const alloc = std.testing.allocator;
+            var runtime = managed_execution.Runtime.init(alloc);
+            defer runtime.deinit();
+            var p1 = try runtime.registerTty(alloc, .{ .execution_id = "fz-tty", .command = "sh", .state = .running, .output = "", .max_output_bytes = 256, .published_running = true });
+            defer p1.deinit(alloc);
+            var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+            defer r1.deinit(alloc);
+            var p2 = try runtime.updateTty(alloc, .{ .execution_id = "fz-tty", .command = "", .state = .running, .output = "", .max_output_bytes = 256, .published_running = true });
+            defer p2.deinit(alloc);
+            p2.snapshot.state = final_state;
+            p2.snapshot.output_incomplete = output_incomplete;
+            if (p2.snapshot.error_name) |name| alloc.free(name);
+            p2.snapshot.error_name = if (timed_out) try alloc.dupe(u8, "TimeoutExpired") else null;
+            var r2 = try finishPreparedWithAccepted(.{ .allocator = alloc }, &runtime, &p2, raw[6]);
+            defer r2.deinit(alloc);
+            const expected_failed = output_incomplete or timed_out or switch (final_state) {
+                .running => false,
+                .completed => |st| switch (st) {
+                    .exit_code => |c| c != 0,
+                    .signal, .indeterminate => true,
+                    .finished => false,
+                },
+                .stopped, .lost => true,
+            };
+            try std.testing.expectEqual(expected_failed, snapshotFailed(p2.snapshot));
+            try std.testing.expectEqual(expected_failed, r2 == .failure);
+        }
+    };
+    try std.testing.fuzz({}, Ctx.run, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x08\x00\x01\x02\x05\x08\x09",
+            "\x08\x00\x01\x01\x02\x00\x01",
+            "\x48\x00\x01\x06\x00\x00\x01",
+            "\x28\x00\x01\x01\x00\x00\x00",
+            "\x00\x00\x01\x02\x05\x08\x05\x81",
+            "\x03\x7c\x02\x00\x04\x7c\x09",
+            "\x10\x00\x01\x01\x00\x00\x03",
+            "\x82\x00\x02\x00\x00\x00\x01",
+        }) ++ @import("fuzz_corpus").tty_timeout_observe.*),
+    });
+}
+
+test "every saved input of the tty_timeout_observe fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(
+        @import("fuzz_corpus").tty_timeout_observe,
+        128,
     );
 }
 
