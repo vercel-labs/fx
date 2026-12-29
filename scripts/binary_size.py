@@ -669,7 +669,7 @@ def markdown_report(report: dict[str, object]) -> str:
     lines: list[str] = [
         "# Binary size",
         "",
-        "Release PGSO qualification remains authoritative for shipped ceilings.",
+        "Release split-opt verification remains authoritative for shipped ceilings.",
         "",
         f"Target: `{report['target']}`",
         "",
