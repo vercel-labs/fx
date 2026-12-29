@@ -75,6 +75,27 @@
       },
       "seconds": 421,
       "why": "Real-path regression corpus; the job runs only the cases whose covers match the change."
+    },
+    "async-compaction": {
+      "covers": [
+        "src/core/compactor/",
+        "src/core/agent/runtime/background_compaction.zig",
+        "src/core/agent/runtime/orchestrator.zig",
+        "src/core/agent/runtime/text_completion.zig"
+      ],
+      "own": [
+        "src/core/agent/runtime/tests/background_compaction_flow.zig",
+        "src/core/agent/runtime/tests/background_compaction_fuzz.zig",
+        "tests/e2e/async-compaction-fuzz-helper.ts",
+        "tests/e2e/provider-compaction.test.ts",
+        "tests/e2e/compaction-policy.test.ts",
+        "tests/e2e/tui-compaction-activity.test.ts",
+        "build.zig"
+      ],
+      "jobs": [
+        "async-compaction"
+      ],
+      "why": "Dev-only async background compaction (-Dasync-compaction=true) unit, E2E, and outside-fuzz checks."
     }
   }
 }
