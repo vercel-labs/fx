@@ -91,7 +91,7 @@ pub const TurnReviewCache = struct {
                 if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
                 return;
             },
-            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .control_file, .policy_denied, .permission_required => return,
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => return,
         }
         const exact_id = permissionActionId(call);
         for (self.holds.items) |entry| {
@@ -121,7 +121,7 @@ pub const TurnReviewCache = struct {
                     .detail = .{ .evidence_incomplete = explanation },
                 });
             },
-            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .review_unavailable, .control_file, .policy_denied, .permission_required => unreachable,
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .review_unavailable, .policy_denied, .permission_required => unreachable,
         }
     }
 
@@ -1645,7 +1645,6 @@ pub noinline fn permissionDeniedStatusLabel(reason: types.ToolPermissionDenialRe
         .review_caution => "Safety caution",
         .review_evidence_incomplete => "Review evidence incomplete",
         .review_unavailable => "Review unavailable",
-        .control_file => "Held",
         .policy_denied => "Denied",
         .permission_required => "Permission required",
     };

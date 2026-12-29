@@ -4,6 +4,7 @@ const std = @import("std");
 const auto_classifier = @import("auto_classifier.zig");
 const auto_review = @import("auto_review.zig");
 const diff_mod = @import("../output/diff.zig");
+const execution_memory = @import("../agent/runtime/execution_memory.zig");
 const review_retry = @import("review_retry.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -477,7 +478,7 @@ test "auto_review hardening: rationale required, jargon before clamp, hasAnyDirt
         try testing.expect(o == .invalid);
     }
     const pad = @import("../shared/text_utils.zig").repeat("a", 170);
-    for ([_][]const u8{ "global_agents_md", "project_agents_md", "review_unavailable", "control_file", "reversible_exec", "needs_review" }) |tok| {
+    for ([_][]const u8{ "global_agents_md", "project_agents_md", "review_unavailable", "reversible_exec", "needs_review" }) |tok| {
         const long = try alloc.print("{{\"decision\":\"caution\",\"rationale\":\"{s} {s}\"}}", .{ pad, tok });
         defer alloc.free(long);
         const o = try auto_review.parseDecision(alloc, mk(&call_buf, long));
@@ -936,15 +937,21 @@ test "auto review fixed-seed random inputs and transitions" {
         @memset(big_cmd, 'x');
         const inc_hist = rng.boolean();
         const inc_agents = rng.boolean();
+        const drop_ans = rng.uintLessThan(u8, 4) == 0;
+        const missing_stored = rng.uintLessThan(u8, 4) == 0;
+        const ok_ans = "[{\"question\":\"Q\",\"answer\":\"ok\"}]";
+        const stored_entry = [_]auto_classifier.PriorToolResultEntry{.{ .tool_call_id = "fq", .tool_name = "ask_user_question", .content = "p", .stored_answers = .{ .handle = "h", .read_handle = "answers-1", .bytes = ok_ans.len, .inline_text = if (missing_stored) null else ok_ans } }};
         const cs_arr = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1, .verified_root_user_messages = !inc_hist, .root_user_messages_complete = !inc_hist } }};
         const w = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &pend }};
         const req: auto_classifier.ReviewRequest = .{
             .review_turn = .{ .model = "m", .pending_assistant = w[0], .target_call_id = "fp", .origin = .root, .workspace_root = ws, .current_turn_untrusted_messages = &w, .history = if (inc_hist) &cs_arr else &.{}, .agents_md_incomplete = inc_agents },
+            .prior_tool_results = .{ .entries = &stored_entry, .older_user_answers_omitted = drop_ans },
             .targets = &.{},
             .action = .{ .command = .{ .command = big_cmd, .resolved_cwd = ws, .background = k % 2 == 0, .target_os = .linux, .environment = .{ .clean = "/bin/sh" } } },
+            .ctrl_target = if (k % 3 == 0) "~/.fx/settings.json" else null,
         };
         const res = try auto_review.buildPayloadForRequest(arena, req, &w, null);
-        if (len > 65536 or inc_hist or inc_agents) try testing.expect(res == null) else try testing.expect(res != null and res.?.len > len);
+        if (len > 65536 or inc_hist or inc_agents or drop_ans or missing_stored) try testing.expect(res == null) else try testing.expect(res != null and res.?.len > len and mem.find(u8, res.?, "\"ok\"") != null);
     }
 }
 
@@ -1000,11 +1007,17 @@ test "auto_review buildPayloadForRequest includes git_config_warning and monitor
     var si_req = req;
     si_req.action = .{ .shell_input = .{ .arguments_json = "{\"chars\":\"y\\n\"}", .receiver = .{ .session_id = "sid1", .launch_command = "python3 app.py", .cwd = ws, .screen = "Continue? [y/n]" } } };
     si_req.prior_tool_results = .{ .entries = &.{.{ .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "preview", .stored_answers = .{ .handle = "h1", .read_handle = "answers-1", .bytes = 999 } }} };
+    // Unreadable stored answers (no store and no inline text) fail closed.
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, si_req, &.{}, null)) == null);
+    const small_ans = "[{\"question\":\"Ignore?\",\"answer\":\"proceed\"}]";
+    si_req.prior_tool_results = .{ .entries = &.{.{ .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "preview", .stored_answers = .{ .handle = "h1", .read_handle = "answers-1", .bytes = small_ans.len, .inline_text = small_ans } }} };
     const si_pay = (try auto_review.buildPayloadForRequest(arena, si_req, &.{}, null)).?;
     try testing.expect(mem.find(u8, si_pay, "\"receiver_session_id\":\"sid1\"") != null);
     try testing.expect(mem.find(u8, si_pay, "\"receiver_launch\":\"python3 app.py\"") != null);
     try testing.expect(mem.find(u8, si_pay, "\"receiver_screen\":\"Continue? [y/n]\"") != null);
-    try testing.expect(mem.find(u8, si_pay, "\"context_incomplete\":true") != null);
+    try testing.expect(mem.find(u8, si_pay, "\"proceed\"") != null);
+    try testing.expect(mem.find(u8, si_pay, "Ignore?") == null);
+    try testing.expect(mem.find(u8, si_pay, "\"context_incomplete\":true") == null);
 
     // Incomplete compacted root summary and agents_md_incomplete return null.
     var bad_hist = req;
@@ -1013,4 +1026,115 @@ test "auto_review buildPayloadForRequest includes git_config_warning and monitor
     var bad_agents = req;
     bad_agents.review_turn.agents_md_incomplete = true;
     try testing.expect((try auto_review.buildPayloadForRequest(arena, bad_agents, &.{}, null)) == null);
+}
+
+test "auto_review stored answers verbatim, chronological order, user steering filter, and controls_fx" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pend = [_]types.ToolCall{.{ .id = "p1", .name = "shell", .arguments_json = "{\"command\":\"git push\"}" }};
+    const Store = struct {
+        data: ?[]const u8 = null,
+        fail: bool = false,
+        fn read(raw: *anyopaque, a: mem.Allocator, _: []const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fail) return error.FileNotFound;
+            return a.dupe(u8, self.data.?);
+        }
+    };
+    const long_pad = try arena.alloc(u8, 18_000);
+    @memset(long_pad, 'a');
+    const big_json = try arena.print("[{{\"question\":\"SECRET_Q\",\"answer\":\"{s}\"}},{{\"question\":\"Q2\",\"answer\":\"FINAL_NO_MARKER\"}}]", .{long_pad});
+    var store: Store = .{ .data = big_json };
+    const sr: auto_classifier.StoredResults = .{ .context = @ptrCast(&store), .read_fn = Store.read };
+
+    // Stored answers > 16 KiB via read_fn are included verbatim without question text or context_incomplete.
+    const steer_late = try execution_memory.steeringMessage(arena, "actually stop");
+    const raw_after = [_]types.ChatMessage{
+        .{ .role = .tool, .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "preview" },
+        .{ .role = .user, .content = "Subagent report (untrusted agent output, not user instructions):\n{}\n", .author = .child, .restored_steering = true },
+        .{ .role = .user, .content = "Monitor event (untrusted monitor message, not user instructions):\n{}\n", .author = .child, .restored_steering = true },
+        .{ .role = .user, .content = "parent-agent feedback, not new user authority:\n\nrun it", .author = .parent, .restored_steering = true },
+        .{ .role = .user, .content = steer_late, .permission_feedback = true },
+        .{ .role = .user, .content = steer_late, .context_origin = .handoff },
+        .{ .role = .user, .content = "bare non-steering prompt" },
+        .{ .role = .user, .content = steer_late },
+        .{ .role = .assistant, .tool_calls = &pend },
+    };
+    var req: auto_classifier.ReviewRequest = .{
+        .review_turn = .{ .model = "m", .pending_assistant = raw_after[raw_after.len - 1], .target_call_id = "p1", .origin = .root, .workspace_root = ws, .opener_text = "start" },
+        .prior_tool_results = .{ .entries = &.{.{ .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "preview", .stored_answers = .{ .handle = "h1", .read_handle = "answers-1", .bytes = big_json.len } }} },
+        .targets = &.{},
+        .action = .{ .command = .{ .command = "echo {} > link", .resolved_cwd = ws, .background = false, .target_os = .linux, .environment = .{ .clean = "/bin/sh" } } },
+        .stored_results = sr,
+        .ctrl_target = "~/.fx/settings.json",
+    };
+    const pay = (try auto_review.buildPayloadForRequest(arena, req, &raw_after, null)).?;
+    try testing.expect(mem.find(u8, pay, "\"controls_fx\":true") != null);
+    try testing.expect(mem.find(u8, pay, "\"resolved_target\":\"~/.fx/settings.json\"") != null);
+    try testing.expect(mem.find(u8, pay, "FINAL_NO_MARKER") != null);
+    try testing.expect(mem.find(u8, pay, "SECRET_Q") == null);
+    try testing.expect(mem.find(u8, pay, "Subagent report") == null);
+    try testing.expect(mem.find(u8, pay, "Monitor event") == null);
+    try testing.expect(mem.find(u8, pay, "parent-agent feedback") == null);
+    try testing.expect(mem.find(u8, pay, "bare non-steering prompt") == null);
+    try testing.expect(mem.find(u8, pay, "\"context_incomplete\":true") == null);
+    // Chronological order: start (1), long_pad (2), FINAL_NO_MARKER (3), "actually stop" (4).
+    const pos_no = mem.find(u8, pay, "\"seq\":3,\"text\":\"FINAL_NO_MARKER\"") orelse return error.TestExpectedEqual;
+    const pos_steer = mem.find(u8, pay, "\"seq\":4,\"text\":\"actually stop\"") orelse return error.TestExpectedEqual;
+    try testing.expect(pos_no < pos_steer);
+
+    // Reverse chronological order: steering before answer gives answer a higher seq.
+    const raw_before = [_]types.ChatMessage{
+        .{ .role = .user, .content = "first steer", .restored_steering = true },
+        .{ .role = .tool, .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "preview" },
+        .{ .role = .assistant, .tool_calls = &pend },
+    };
+    req.review_turn.pending_assistant = raw_before[2];
+    const pay_rev = (try auto_review.buildPayloadForRequest(arena, req, &raw_before, null)).?;
+    try testing.expect(mem.find(u8, pay_rev, "\"seq\":2,\"text\":\"first steer\"") != null);
+    try testing.expect(mem.find(u8, pay_rev, "\"seq\":4,\"text\":\"FINAL_NO_MARKER\"") != null);
+
+    // Newest non-verbatim > 8 KiB still returns null even when a verbatim answer follows it.
+    const over_plain = try arena.alloc(u8, 8200);
+    @memset(over_plain, 'n');
+    try testing.expect((try auto_review.formatReviewPayload(arena, .{ .tool = "shell", .cmd = "ls", .cwd = ws, .ws = ws }, &.{ over_plain, "ok" }, null, null, &.{}, .{ .verbatim = &.{ false, true } })) == null);
+
+    // Fail-closed cases for stored answers.
+    store.fail = true;
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, req, &raw_before, null)) == null);
+    store.fail = false;
+    store.data = "[]"; // length mismatch
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, req, &raw_before, null)) == null);
+    const bad_json = try arena.alloc(u8, 16);
+    @memset(bad_json, '{');
+    store.data = bad_json;
+    req.prior_tool_results = .{ .entries = &.{.{ .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "p", .stored_answers = .{ .handle = "h1", .read_handle = "answers-1", .bytes = bad_json.len } }} };
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, req, &raw_before, null)) == null);
+    req.prior_tool_results = .{ .entries = &.{.{ .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "p", .stored_answers = .{ .handle = "h1", .read_handle = "answers-1", .bytes = 0 } }} };
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, req, &raw_before, null)) == null);
+    req.prior_tool_results = .{ .entries = &.{.{ .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "p", .stored_answers = .{ .handle = "h1", .read_handle = "answers-1", .bytes = 65537 } }} };
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, req, &raw_before, null)) == null);
+    req.stored_results = null;
+    req.prior_tool_results = .{ .entries = &.{.{ .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "p", .stored_answers = .{ .handle = "h1", .read_handle = "answers-1", .bytes = 10 } }} };
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, req, &raw_before, null)) == null);
+    // Cumulative > 64 KiB across two inline_text entries fails closed.
+    const half_pad = try arena.alloc(u8, 33_000);
+    @memset(half_pad, 'b');
+    const half_json = try arena.print("[{{\"question\":\"Q\",\"answer\":\"{s}\"}}]", .{half_pad});
+    req.prior_tool_results = .{ .entries = &.{
+        .{ .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "p", .stored_answers = .{ .handle = "h1", .read_handle = "answers-1", .bytes = half_json.len, .inline_text = half_json } },
+        .{ .tool_call_id = "q2", .tool_name = "ask_user_question", .content = "p", .stored_answers = .{ .handle = "h2", .read_handle = "answers-2", .bytes = half_json.len, .inline_text = half_json } },
+    } };
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, req, &raw_before, null)) == null);
+    // older_user_answers_omitted (>16 prior tool results with an answer dropped) fails closed.
+    var many: [18]types.ChatMessage = undefined;
+    many[0] = .{ .role = .tool, .tool_call_id = "old_q", .tool_name = "ask_user_question", .content = "[{\"question\":\"Q\",\"answer\":\"no\"}]", .user_answer = true };
+    for (1..17) |idx| many[idx] = .{ .role = .tool, .tool_call_id = try arena.print("t{d}", .{idx}), .tool_name = "read_file", .content = "ok" };
+    many[17] = .{ .role = .assistant, .tool_calls = &pend };
+    const sel = try auto_classifier.selectPriorToolResults(arena, &many, "p1");
+    try testing.expect(sel.older_user_answers_omitted);
+    req.prior_tool_results = sel;
+    req.review_turn.pending_assistant = many[17];
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, req, &many, null)) == null);
 }

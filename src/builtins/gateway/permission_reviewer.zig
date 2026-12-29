@@ -501,21 +501,37 @@ fn unusedStoredRead(_: *anyopaque, _: Allocator, _: []const u8) anyerror![]u8 {
 test "gateway review offers the read tool only when the review has stored answers" {
     var cancel = std.atomic.Value(bool).init(false);
     var unused: u8 = 0;
+    const ans_json = "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]";
     const entries = [_]permission_auto_classifier.PriorToolResultEntry{.{
         .tool_call_id = "ask",
         .tool_name = "ask_user_question",
-        .content = "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]",
+        .content = ans_json,
         .user_answer = true,
-        .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = 40 },
+        .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = ans_json.len, .inline_text = ans_json },
     }};
     var with_answers = testRequest();
     with_answers.prior_tool_results = .{ .entries = &entries };
-    with_answers.stored_results = .{ .context = @ptrCast(&unused), .read_fn = unusedStoredRead };
     var fake = FakeStream{ .outcomes = &.{.valid} };
     var held = try reviewGatewayConfig(testConfig(&fake, &cancel), std.testing.allocator, with_answers, reviewer_model);
     defer held.deinit(std.testing.allocator);
     try std.testing.expect(!fake.saw_read_tool);
     try std.testing.expect(fake.first_offers_decision);
+
+    const unread_entries = [_]permission_auto_classifier.PriorToolResultEntry{.{
+        .tool_call_id = "ask",
+        .tool_name = "ask_user_question",
+        .content = ans_json,
+        .user_answer = true,
+        .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = 40 },
+    }};
+    var unread = testRequest();
+    unread.prior_tool_results = .{ .entries = &unread_entries };
+    unread.stored_results = .{ .context = @ptrCast(&unused), .read_fn = unusedStoredRead };
+    var unread_fake = FakeStream{ .outcomes = &.{.valid} };
+    var unread_res = try reviewGatewayConfig(testConfig(&unread_fake, &cancel), std.testing.allocator, unread, reviewer_model);
+    defer unread_res.deinit(std.testing.allocator);
+    try std.testing.expect(unread_res == .evidence_incomplete);
+    try std.testing.expect(!unread_fake.first_offers_decision);
 
     var plain = FakeStream{ .outcomes = &.{.valid} };
     var cleared = try reviewGatewayConfig(testConfig(&plain, &cancel), std.testing.allocator, testRequest(), reviewer_model);

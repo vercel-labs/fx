@@ -32,7 +32,8 @@
 (* second review of the same action in the turn.                          *)
 (*                                                                         *)
 (* Design "v4" is auto mode v4:                                           *)
-(*   - "control_file" actions immediately hold (never retry, never ask).  *)
+(*   - "control_file" actions route to safety review (never ask, run only  *)
+(*     after a reviewer clear).                                            *)
 (*   - "explicit_ask" rules ask when answerer = "person", else hold.      *)
 (*   - "ordinary" auto-reviews never ask (even for person or parent).     *)
 (*   - While sending/waiting/refreshing, rowState = "waiting" (not held). *)
@@ -167,12 +168,14 @@ StartControlFile ==
     /\ kind = "control_file"
     /\ IF Design = "v4_mutant_prompts_control"
           THEN /\ phase' = "asking"
+               /\ sends' = sends
                /\ rowState' = "none"
                /\ event' = "ask"
-          ELSE /\ phase' = "held"
-               /\ rowState' = "held"
-               /\ event' = "held"
-    /\ UNCHANGED <<answerer, elapsed, sends, refreshes, permanentSeen, reviews, approvedBy,
+          ELSE /\ phase' = "sending"
+               /\ sends' = 1
+               /\ rowState' = "waiting"
+               /\ event' = "send"
+    /\ UNCHANGED <<answerer, elapsed, refreshes, permanentSeen, reviews, approvedBy,
                    heldUnreviewed, kind, cancelled_by_esc, budgetExhausted>>
 
 StartExplicitAsk ==
@@ -195,7 +198,7 @@ Asks ==
     CASE Design = "today" -> FALSE
       [] Design = "hold_child" -> answerer = "person"
       [] Design = "asks_model" -> TRUE
-      [] Design = "v4_mutant_prompts_unavail" -> answerer \in {"person", "parent"}
+      [] Design = "v4_mutant_prompts_unavail" -> kind = "ordinary" /\ answerer \in {"person", "parent"}
       [] IsV4 /\ Design # "v4_mutant_prompts_unavail" -> FALSE
       [] OTHER -> answerer \in {"person", "parent"}
 
@@ -384,7 +387,7 @@ ParentRefuses ==
 \* (tool_result_errors: "Wait, then try the same action again.").
 TryAgain ==
     /\ phase = "held"
-    /\ kind = "ordinary"
+    /\ kind \in {"ordinary", "control_file"}
     /\ IF reviews < MaxTurnReviews /\ Design \notin {"today", "no_review_again"}
           THEN /\ phase' = "sending"
                /\ elapsed' = 0
@@ -472,10 +475,10 @@ ReviewsAgain == ~heldUnreviewed
 V4NeverAsksOnAutoReview ==
     IsV4 /\ kind = "ordinary" => phase # "asking"
 
-\* Control files hold immediately without retrying, asking, or running.
-V4ControlFileAlwaysHeld ==
+\* Control files go through safety review, never prompt, and run only after clear.
+V4ControlFileNeverAsks ==
     IsV4 /\ kind = "control_file" =>
-        phase \in {"init", "held", "done"} /\ approvedBy = "none"
+        phase # "asking" /\ (phase = "ran" => approvedBy = "clear")
 
 \* While sending, waiting to retry, or refreshing, the row is never "held".
 V4NeverHeldWhileRetrying ==
@@ -485,10 +488,10 @@ V4NeverHeldWhileRetrying ==
 V4WaitingWhileRetrying ==
     IsV4 /\ phase \in {"sending", "waiting", "refreshing"} => rowState = "waiting"
 
-\* For ordinary auto-reviews, rowState = "held" only after Budget,
+\* For reviewed actions, rowState = "held" only after Budget,
 \* permanent failure, or first-Esc skip.
 V4HeldRowOnlyAfterStop ==
-    IsV4 /\ kind = "ordinary" /\ rowState = "held" =>
+    IsV4 /\ kind \in {"ordinary", "control_file"} /\ rowState = "held" =>
         phase = "held" /\ (budgetExhausted \/ permanentSeen \/ cancelled_by_esc)
 
 \* An action runs only after a reviewer clear, or a person's explicit_ask approval.
@@ -504,10 +507,10 @@ V4NoRetryAfterPermanent ==
 \* Interactive auto-reviews keep retrying until Esc or permanent failure (never
 \* held on a transient failure while below the TLC send bound).
 RetriesUntilCancel ==
-    IsV4 /\ kind = "ordinary" /\ answerer = "person" /\ sends < MaxSends /\ phase = "held"
+    IsV4 /\ kind \in {"ordinary", "control_file"} /\ answerer = "person" /\ sends < MaxSends /\ phase = "held"
         => permanentSeen \/ cancelled_by_esc
 
 \* Headless (fx ask) auto-reviews obey Budget within each send sequence.
 V4HeadlessRetriesBounded ==
-    IsV4 /\ kind = "ordinary" /\ answerer = "none" => elapsed <= Budget
+    IsV4 /\ kind \in {"ordinary", "control_file"} /\ answerer = "none" => elapsed <= Budget
 =============================================================================

@@ -498,11 +498,14 @@ fn stricterControlFile(a: file_mutation_contract.ControlFile, b: file_mutation_c
     return if (rank(b) > rank(a)) b else a;
 }
 
-pub fn prepareFileMutationTargets(
+fn prepareFileMutationTargets(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
     input: file_mutation_contract.FileMutationInput,
 ) FileTargetEvaluationError!file_mutation_contract.FileTargetPreparationResult {
+    return prepareFileMutationTargetsWith(alloc, workspace_root, input, false);
+}
+pub fn prepareFileMutationTargetsWith(alloc: std.mem.Allocator, workspace_root: []const u8, input: file_mutation_contract.FileMutationInput, allow_hooks_trust: bool) FileTargetEvaluationError!file_mutation_contract.FileTargetPreparationResult {
     const mode: types.ResolveMode = switch (input) {
         .write => .create,
         .edit => .existing,
@@ -534,10 +537,12 @@ pub fn prepareFileMutationTargets(
     const stored = try control_file_targets.storedSpelling(stored_arena_state.allocator(), bounded.canonical_target_path);
 
     // Every file tool admits its target here, before any permission mode, so full access is checked too.
+    var is_hooks_trust = false;
     if (try namesHooksTrustFile(alloc, bounded.canonical_target_path) or
         (if (stored) |path| try namesHooksTrustFile(alloc, path) else false))
     {
-        return .{ .target_resolution_failure = .hooks_trust_file };
+        if (!allow_hooks_trust) return .{ .target_resolution_failure = .hooks_trust_file };
+        is_hooks_trust = true;
     }
     const root_place = try controlRootPlace(alloc, bounded.canonical_target_path);
     const stored_root_place: ControlRootPlace = if (stored) |path| try controlRootPlace(alloc, path) else .outside;
@@ -584,7 +589,7 @@ pub fn prepareFileMutationTargets(
         traversal,
         drafts,
     );
-    prepared.control_file = control_file;
+    prepared.control_file = if (is_hooks_trust) .person_only else control_file;
     return .{ .prepared = prepared };
 }
 

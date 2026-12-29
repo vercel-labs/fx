@@ -47,6 +47,7 @@ const Config = struct {
     access_scope: ?workspace_access.AccessScope = null,
     advertised_dynamic_tool_names: []const []const u8 = &.{},
     cancel_flag: ?*std.atomic.Value(bool) = null,
+    allow_auto_control: bool = false,
     classifiers: Classifiers,
 };
 
@@ -229,6 +230,7 @@ fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Result {
         var projection = try tool_admission.prepareFileMutationCall(alloc, call, .{
             .tool_registry = config.tool_registry,
             .workspace_root = config.workspace_root,
+            .allow_auto_control = config.allow_auto_control,
         });
         switch (projection) {
             .tool_failure => |reason| {

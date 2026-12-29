@@ -4750,7 +4750,7 @@ noinline fn settleParallelPermissionDenied(
     const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and user_hooks.permissionDenied(arena, parallel_call, permission_outcome.mcp_permission, @tagName(reason));
     if (!hook_retry) try turn_review_cache.remember(arena, parallel_call, permission_outcome.*);
     const denied_output = try permissionDeniedModelOutput(arena, parallel_call.name, reason, permission_outcome.*);
-    status_terminalized.* = try provisional_statuses.finishDeniedCallWithResult(deps, provisional_alloc, arena, turn_id, parallel_call, status_started, if (reason == .control_file) permission_outcome.display_output else null, runtime_tool_admission.permissionDeniedStatusLabel(reason), advertised_dynamic_tool_names, if (reason == .review_caution or reason == .review_unavailable or reason == .control_file) denied_output else null);
+    status_terminalized.* = try provisional_statuses.finishDeniedCallWithResult(deps, provisional_alloc, arena, turn_id, parallel_call, status_started, if (reason == .review_caution or reason == .review_unavailable) permission_outcome.display_output else null, runtime_tool_admission.permissionDeniedStatusLabel(reason), advertised_dynamic_tool_names, if (reason == .review_caution or reason == .review_unavailable) denied_output else null);
     tool_dispatch.traceDeniedWebSearch(step_ctx, parallel_call, reason);
     recordToolActivity(deps, parallel_call, .denied, step_ctx);
     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=permission_denied reason={s} model_output_bytes={d}", .{ parallel_call.id, parallel_call.name, @tagName(reason), denied_output.len });
@@ -13764,12 +13764,11 @@ const PrefetchState = if (!builtin.single_threaded and !build_options.libfx and 
         return null;
     }
     noinline fn runAll(self: *@This(), wait: permission_auto_classifier.WaitStatus, ref: permission_auto_classifier.CredentialRefresher, cancel: *std.atomic.Value(bool), chat: u64) void {
-        var sh: PrefetchShared = .{ .wait = wait, .ref = ref };
-        var ctxs: [16]PrefetchCtx = undefined;
+        var st: struct { sh: PrefetchShared, ctxs: [16]PrefetchCtx = undefined } = .{ .sh = .{ .wait = wait, .ref = ref } };
         var group: std.Io.Group = .init;
         for (0..self.count) |k| {
-            ctxs[k] = .{ .sh = &sh, .slot = &self.slots[k], .bit = @as(u16, 1) << @intCast(k) };
-            group.concurrent(io_mod.getIo(), PrefetchCtx.run, .{ &ctxs[k], cancel, chat }) catch PrefetchCtx.run(&ctxs[k], cancel, chat);
+            st.ctxs[k] = .{ .sh = &st.sh, .slot = &self.slots[k], .bit = @as(u16, 1) << @intCast(k) };
+            group.concurrent(io_mod.getIo(), PrefetchCtx.run, .{ &st.ctxs[k], cancel, chat }) catch PrefetchCtx.run(&st.ctxs[k], cancel, chat);
         }
         group.await(io_mod.getIo()) catch {};
     }
@@ -13843,7 +13842,7 @@ noinline fn buildReviewTurnContext(
         .current_turn_untrusted_messages = current_turn_messages,
         .history = job.history,
         .opener_author = job.author,
-        .opener_text = if (config.origin == .root) job.prompt else null,
+        .opener_text = if (config.origin == .root and job.mail == .none and !session_runtime.isResumePrompt(job.prompt)) job.prompt else null,
         .workspace_root = config.workspace_root,
         .hook_permission = hook_permission,
         .permission_request_hook = user_hooks.permissionRequestHook(),
@@ -13860,17 +13859,17 @@ fn permissionDeniedModelOutput(
     outcome: command_admission.PermissionOutcome,
 ) ![]u8 {
     return switch (reason) {
-        .review_caution, .review_evidence_incomplete, .review_unavailable, .control_file => tool_result_errors.toolReviewHeldJsonWithTarget(
+        .review_caution, .review_evidence_incomplete, .review_unavailable => tool_result_errors.toolReviewHeldJsonWithTarget(
             alloc,
             tool_name,
             reason,
-            if (reason == .control_file) "only you can change this file" else if (outcome.auto_review_result) |result|
+            if (outcome.auto_review_result) |result|
                 result.rationale
             else if (reason == .review_evidence_incomplete)
                 outcome.review_explanation
             else
                 null,
-            if (reason == .control_file) (if (outcome.display_output) |d| if (std.mem.endsWith(u8, d, " · only you can change this file")) d[0 .. d.len - " · only you can change this file".len] else d else null) else null,
+            outcome.display_output,
             outcome.auto_review_failure,
         ),
         .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => tool_result_errors.toolPermissionDeniedJson(
@@ -13896,7 +13895,7 @@ fn activeCredentialLease(
 
 fn reviewFeedbackMemory(reason: types.ToolPermissionDenialReason) ?types.ToolResultMemory {
     return switch (reason) {
-        .review_caution, .review_evidence_incomplete, .review_unavailable, .control_file => .{ .review_feedback = true },
+        .review_caution, .review_evidence_incomplete, .review_unavailable => .{ .review_feedback = true },
         .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => null,
     };
 }
@@ -20187,6 +20186,7 @@ fn processQueuedPromptLoop(
                     .access_scope = config.access_scope,
                     .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                     .cancel_flag = config.cancel_flag,
+                    .allow_auto_control = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null) == .auto,
                     .classifiers = .{
                         .ctx = @ptrCast(&classifier_ctx),
                         .idempotent = prepareNoIdempotentTerminal,
@@ -21641,6 +21641,7 @@ fn processQueuedPromptLoop(
                         .tool_registry = deps.tool_registry,
                         .workspace_root = config.workspace_root,
                         .access_scope = config.access_scope,
+                        .allow_auto_control = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null) == .auto,
                     },
                 ) catch |err| {
                     return settleFailedContextGate(
@@ -22107,10 +22108,10 @@ fn processQueuedPromptLoop(
                     turn_id,
                     execution_call,
                     status_started,
-                    if (reason == .control_file and permission_outcome.display_output != null) permission_outcome.display_output else tool_display_target,
+                    if ((reason == .review_caution or reason == .review_unavailable) and permission_outcome.display_output != null) permission_outcome.display_output else tool_display_target,
                     runtime_tool_admission.permissionDeniedStatusLabel(reason),
                     advertised_dynamic_tool_names,
-                    if (reason == .review_caution or reason == .review_unavailable or reason == .control_file) denied_output else null,
+                    if (reason == .review_caution or reason == .review_unavailable) denied_output else null,
                 );
                 tool_dispatch.traceDeniedWebSearch(step_ctx, tool_call, reason);
                 debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=permission_denied reason={s} model_output_bytes={d}", .{ tool_call.id, tool_call.name, @tagName(reason), denied_output.len });

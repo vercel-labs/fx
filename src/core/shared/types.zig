@@ -4607,7 +4607,6 @@ pub const ToolPermissionDenialReason = enum {
     review_caution,
     review_evidence_incomplete,
     review_unavailable,
-    control_file,
     policy_denied,
     permission_required,
 };

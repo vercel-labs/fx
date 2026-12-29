@@ -25916,7 +25916,7 @@ describe("acp: model-independent", () => {
         return fakeGatewayToolCall("main_delegate", "subagent", {
           request: { action: "message", agent: "writer", message: "Write the MCP config." },
         });
-      }, { classifierDecision: "clear" });
+      }, { classifierDecision: "caution" });
       let client: AcpClient | undefined;
       try {
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
@@ -25930,11 +25930,11 @@ describe("acp: model-independent", () => {
           (message: any) => message.method === "session/request_permission",
         );
         expect(permissions).toHaveLength(0);
-        expect(gateway.classifierRequests).toHaveLength(0);
+        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(gateway.classifierRequests[0]!.body).toContain("controls_fx");
         expect(existsSync(target)).toBe(false);
         expect(childBodies).toHaveLength(2);
-        expect(childBodies[1]!).toContain("control_file");
-        expect(childBodies[1]!).toContain("only you can change this file");
+        expect(childBodies[1]!).toContain("review_caution");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

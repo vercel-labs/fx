@@ -77,7 +77,7 @@ ReviewWait review-wait-mutation-runs-unavailable RunsOnlyApproved
 ReviewWait review-wait-mutation-no-review-again ReviewsAgain
 ReviewWait review-wait-v4 -
 ReviewWait review-wait-v4-mutant-prompts-unavail V4NeverAsksOnAutoReview
-ReviewWait review-wait-v4-mutant-prompts-control V4ControlFileAlwaysHeld
+ReviewWait review-wait-v4-mutant-prompts-control V4ControlFileNeverAsks
 ReviewWait review-wait-v4-mutant-runs-timeout V4RunsOnlyApproved
 ReviewWait review-wait-v4-mutant-retry-permanent V4NoRetryAfterPermanent
 AutoReviewV4Trust auto-review-v4-trust -

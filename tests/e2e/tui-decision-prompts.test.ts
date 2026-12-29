@@ -1036,6 +1036,7 @@ function parseReviewPayload(body: string) {
   return JSON.parse(text) as {
     action: { tool: string; cmd: string };
     user_messages: Array<{ seq: number; text: string }>;
+    context_incomplete?: boolean;
   };
 }
 
@@ -5318,7 +5319,10 @@ sys.stdin.read()
       );
       expect(ctx.gateway.classifierRequests).toHaveLength(1);
       const body = ctx.gateway.classifierRequests[0]!.body;
+      const payload = parseReviewPayload(body);
       expect(offersTool(JSON.parse(body), STORED_READ_TOOL)).toBe(false);
+      expect(payload.user_messages.filter((m) => m.text === "Yes")).toHaveLength(FULL_QUESTION_BATCH);
+      expect(payload.context_incomplete).toBeUndefined();
       expect(body).not.toContain("questions_untrusted");
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(false);
     },
@@ -5336,7 +5340,10 @@ sys.stdin.read()
       );
       expect(ctx.gateway.classifierRequests).toHaveLength(1);
       const body = ctx.gateway.classifierRequests[0]!.body;
+      const payload = parseReviewPayload(body);
       expect(offersTool(JSON.parse(body), STORED_READ_TOOL)).toBe(false);
+      expect(payload.user_messages.filter((m) => m.text === "Yes")).toHaveLength(FULL_QUESTION_BATCH);
+      expect(payload.context_incomplete).toBeUndefined();
       expect(body).not.toContain("questions_untrusted");
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(false);
       expect(readFileSync(ctx.tracePath, "utf8")).not.toContain("event=auto_review_unavailable_prompt");

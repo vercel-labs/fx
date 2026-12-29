@@ -271,6 +271,7 @@ fn renderedAnswerListsBytes(arena: std.mem.Allocator, answered: []const types.Qu
 const PriorToolResults = struct {
     entries: []const PriorToolResultEntry = &.{},
     older_entries_omitted: bool = false,
+    older_user_answers_omitted: bool = false,
 };
 
 /// Returns completed tool results before the assistant group containing the
@@ -303,6 +304,7 @@ pub fn selectPriorToolResults(
     var raw_selected: std.ArrayList(RawSelection) = .empty;
     defer raw_selected.deinit(arena);
     var older_entries_omitted = false;
+    var older_user_answers_omitted = false;
     var index = boundary;
     while (index > 0) {
         index -= 1;
@@ -315,7 +317,8 @@ pub fn selectPriorToolResults(
         const tool_call_id = message.tool_call_id orelse continue;
         if (raw_selected.items.len == max_prior_tool_result_entries) {
             older_entries_omitted = true;
-            break;
+            if (message.user_answer or message.user_answer_source != null) older_user_answers_omitted = true;
+            continue;
         }
         try raw_selected.append(arena, .{
             .message = message,
@@ -384,6 +387,7 @@ pub fn selectPriorToolResults(
     return .{
         .entries = try selected.toOwnedSlice(arena),
         .older_entries_omitted = older_entries_omitted,
+        .older_user_answers_omitted = older_user_answers_omitted,
     };
 }
 
@@ -519,6 +523,7 @@ pub const ReviewRequest = struct {
     stored_reads: ?*const StoredReads = null,
     review_payload: ?[]const u8 = null,
     dirty_write: bool = false,
+    ctrl_target: ?[]const u8 = null,
 };
 
 /// Where a review that waits to try again shows it, such as the TUI's
