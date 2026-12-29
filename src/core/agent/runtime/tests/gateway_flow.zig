@@ -390,6 +390,110 @@ test "a subagent's request is kept warm by its own session's warmer" {
     try std.testing.expectEqualStrings("session-parent", armed.parent_session_id.?);
 }
 
+test "cache warmer does not arm on blocked or cancelled SSE completion" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const blocked: FakeCompletion = .{
+        .finish_reason = .content_filter,
+        .provider_failure_detail = "content_filter: filtered",
+    };
+    const cases = [_]struct {
+        label: []const u8,
+        completions: []const FakeCompletion,
+        cancel_on_retry: bool = false,
+        expect_armed: bool,
+        expect_error: ?anyerror = null,
+    }{
+        .{
+            .label = "stop",
+            .completions = &.{.{ .content = "ok", .finish_reason = .stop }},
+            .expect_armed = true,
+        },
+        .{
+            .label = "length",
+            .completions = &.{.{ .content = "cut", .finish_reason = .length }},
+            .expect_armed = true,
+        },
+        .{
+            .label = "content-filter",
+            .completions = &.{ blocked, blocked, blocked, blocked },
+            .expect_armed = false,
+            .expect_error = error.ModelError,
+        },
+        .{
+            .label = "provider-error",
+            .completions = &.{.{
+                .finish_reason = .provider_error,
+                .provider_failure_cause = .non_retryable,
+                .provider_failure_detail = "cyber_policy: blocked",
+            }},
+            .expect_armed = false,
+            .expect_error = error.ModelError,
+        },
+        .{
+            .label = "interrupted",
+            .completions = &.{.{ .omit_finish = true }},
+            .cancel_on_retry = true,
+            .expect_armed = false,
+        },
+        .{
+            .label = "invalid-completion",
+            .completions = &.{.{ .finish_reason = .tool_calls }},
+            .expect_armed = false,
+            .expect_error = error.ModelError,
+        },
+        .{
+            .label = "cancelled",
+            .completions = &.{.{ .cancel_before_output = true }},
+            .expect_armed = false,
+        },
+    };
+    for (cases) |case| {
+        var trace_file = try debug_trace.TestTraceFile.start(alloc, "warm-sse.trace.log", "cache_warming");
+        defer trace_file.deinit(alloc);
+        var gateway = FakeGateway.init(alloc, case.completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.agent_step_limit = 1;
+        config.gateway_retry_count = 3;
+        if (case.cancel_on_retry) hooks.cancel_on_auto_retry_status = config.cancel_flag;
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.timing = .claude;
+        hooks.cache_warmer = warmer;
+        var lifecycle = test_support.testLifecycleContext(
+            lifecycle_hooks.RuntimeView.empty(),
+            alloc,
+            config.workspace_root,
+        );
+        lifecycle.scope.session_id = "session-warm";
+
+        const result = test_support.runFakePromptWithLifecycle(&gateway, &hooks, config, fixture.job(), lifecycle);
+        if (case.expect_error) |want| {
+            try std.testing.expectError(want, result);
+        } else {
+            try result;
+        }
+        const armed = blk: {
+            warmer.mutex.lockUncancelable(io);
+            defer warmer.mutex.unlock(io);
+            break :blk warmer.state.armed;
+        };
+        const trace = trace_file.finish(alloc, 65_536) catch |err| switch (err) {
+            error.FileNotFound => try alloc.dupe(u8, ""),
+            else => return err,
+        };
+        defer alloc.free(trace);
+        const armed_events = countNeedle(trace, "event=armed");
+        errdefer std.debug.print("failed case={s} armed={} armed_events={d}\n", .{ case.label, armed, armed_events });
+        try std.testing.expectEqual(case.expect_armed, armed);
+        try std.testing.expectEqual(@as(usize, if (case.expect_armed) 1 else 0), armed_events);
+    }
+}
+
 test "terminal assistant completion continues with steering admitted during the response" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{

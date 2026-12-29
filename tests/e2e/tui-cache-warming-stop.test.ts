@@ -178,6 +178,7 @@ function startTeamIssuer() {
 function startWarmingGateway(options: {
   revokedTokens?: Set<string>;
   onSubjectTurn?: (rec: RecordedRequest) => Response | Promise<Response>;
+  onSubjectPing?: (rec: RecordedRequest) => Response | Promise<Response>;
 } = {}) {
   const records: RecordedRequest[] = [];
   const host = startDynamicFakeGateway(async (body) => {
@@ -220,7 +221,7 @@ function startWarmingGateway(options: {
       return unauthorized();
     }
 
-    if (isPing) return warmingReply(true);
+    if (isPing) return options.onSubjectPing ? options.onSubjectPing(rec) : warmingReply(true);
     if (options.onSubjectTurn) return options.onSubjectTurn(rec);
     return warmingReply(false, "SUBJECT_REPLY_DONE");
   }, {
@@ -1787,3 +1788,389 @@ tmuxTest(
   },
   240_000,
 );
+
+const contentFilterSse = (usage?: Record<string, unknown>) =>
+  fakeGatewaySse([
+    {
+      type: "finish",
+      finishReason: { unified: "content-filter", raw: "content_filter" },
+      ...(usage ? { usage } : {}),
+    },
+  ]);
+
+const cyberPolicySse = () =>
+  fakeGatewaySse([
+    {
+      type: "error",
+      error: {
+        code: "cyber_policy",
+        message: "This content was flagged for possible cybersecurity risk.",
+        statusCode: 400,
+      },
+    },
+    { type: "finish", finishReason: { unified: "error" } },
+  ]);
+
+const http400Response = () =>
+  new Response(
+    JSON.stringify({ error: { message: "unsupported parameter", type: "invalid_request_error" } }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  );
+
+const http402Response = () =>
+  new Response(
+    JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." } }),
+    { status: 402, headers: { "content-type": "application/json" } },
+  );
+
+const writeHeavyOkSse = (text: string) =>
+  fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: text },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: {
+        inputTokens: { total: 10_000, noCache: 0, cacheRead: 0, cacheWrite: 10_000 },
+        outputTokens: { total: 5 },
+      },
+    },
+  ]);
+
+const FILTERED_PING_USAGE = {
+  inputTokens: { total: 10_000, noCache: 0, cacheRead: 8_000, cacheWrite: 2_000 },
+  outputTokens: { total: 1 },
+};
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function readWarmingTrace(tracePath: string) {
+  const text = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+  const lines = text.split("\n").filter((line) => line.includes("[cache_warming]"));
+  return {
+    lines,
+    diag: `trace=${tracePath}\n${lines.join("\n") || "<empty>"}`,
+    count: (re: RegExp) => lines.filter((line) => re.test(line)).length,
+  };
+}
+
+function expectFilteredPingTrace(tracePath: string, prefix = "") {
+  const trace = readWarmingTrace(tracePath);
+  const diag = prefix ? `${prefix}\n${trace.diag}` : trace.diag;
+  expect(
+    trace.lines.some(
+      (line) =>
+        /event=ping_answered\b/.test(line) &&
+        /outcome=failed\b/.test(line) &&
+        /read=8000\b/.test(line) &&
+        /write=2000\b/.test(line) &&
+        /err=content-filter\b/.test(line),
+    ),
+    diag,
+  ).toBe(true);
+  expect(trace.count(/event=stopped\b.*reason=failed\b/), diag).toBe(1);
+}
+
+tmuxTest("blocked SSE prompt does not arm or ping cache warmer", async () => {
+  const subjectTtlMs = 1_000;
+  const controlTtlMs = 1_400; // interval 1260ms: 2 pings >= 2.2s, 1 ping >= 1.2s
+  let mode: "content_filter" | "cyber_policy" | "ok_then_ping_filtered" = "content_filter";
+  const gw = startWarmingGateway({
+    onSubjectTurn: () => {
+      if (mode === "content_filter") return contentFilterSse();
+      if (mode === "cyber_policy") return cyberPolicySse();
+      return writeHeavyOkSse("TURN_ONE_OK");
+    },
+    onSubjectPing: () => {
+      if (mode === "ok_then_ping_filtered") return contentFilterSse(FILTERED_PING_USAGE);
+      return warmingReply(true);
+    },
+  });
+  let control: Awaited<ReturnType<typeof startControlClock>> | null = null;
+  const subjectTurns = (start: number) => gw.records.filter((r) => !r.isControl && !r.isPing).slice(start);
+
+  const runCase = async (
+    nextMode: typeof mode,
+    body: (ctx: {
+      session: TmuxSession;
+      tracePath: string;
+      pings: () => RecordedRequest[];
+      turns: () => RecordedRequest[];
+    }) => Promise<void>,
+  ) => {
+    mode = nextMode;
+    const subj = makeWorkspaceHome({ provider: "gateway", models: { gateway: WARM_MODEL } });
+    const tracePath = join(subj.home, `${nextMode}.trace.log`);
+    const pingStart = gw.subjectPings().length;
+    const turnStart = gw.records.filter((r) => !r.isControl && !r.isPing).length;
+    let session: TmuxSession | null = null;
+    try {
+      session = await launchTui(subj.home, subj.workspace, gw, {
+        AI_GATEWAY_API_KEY: SUBJECT_KEY,
+        FX_HOME: subj.fxDir,
+        FX_MODEL: WARM_MODEL,
+        FX_TEST_CACHE_WARMING_TTL_MS: String(subjectTtlMs),
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "cache_warming,agent",
+      });
+      await body({
+        session,
+        tracePath,
+        pings: () => gw.subjectPingsAfter(pingStart),
+        turns: () => subjectTurns(turnStart),
+      });
+    } finally {
+      await session?.kill();
+      cleanupIsolatedTestHome(subj.home);
+    }
+  };
+
+  try {
+    control = await startControlClock(gw, controlTtlMs);
+
+    await runCase("content_filter", async ({ session, tracePath, pings, turns }) => {
+      await session.sendText("BLOCKED_FILTER_PROMPT");
+      await session.waitForPane(
+        (pane) => pane.includes("Blocked by the content filter") && pane.includes("rephrase"),
+        TIMEOUT,
+      );
+      await waitUntil(() => turns().length === 4, `4 content-filter attempts (trace=${tracePath})`, TIMEOUT);
+      await control!.waitForPings(2);
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("Blocked by the content filter"), TIMEOUT);
+      await control!.waitForPings(1);
+      const trace = readWarmingTrace(tracePath);
+      expect(pings(), trace.diag).toHaveLength(0);
+      expect(trace.count(/event=armed\b/), trace.diag).toBe(0);
+    });
+
+    await runCase("cyber_policy", async ({ session, tracePath, pings, turns }) => {
+      await session.sendText("CYBER_POLICY_PROMPT");
+      await session.waitForPane(
+        (pane) => pane.replace(/\s+/g, " ").includes("The provider refused the request") && turnSettled(pane),
+        TIMEOUT,
+      );
+      expect(turns()).toHaveLength(1);
+      await control!.waitForPings(2);
+      const trace = readWarmingTrace(tracePath);
+      expect(pings(), trace.diag).toHaveLength(0);
+      expect(trace.count(/event=armed\b/), trace.diag).toBe(0);
+    });
+
+    await runCase("ok_then_ping_filtered", async ({ session, tracePath, pings }) => {
+      await session.sendText("PING_FILTER_PROMPT");
+      await session.waitForReplyAndTurnEnd("TURN_ONE_OK", TIMEOUT);
+      await waitUntil(() => pings().length >= 1, `first warming ping (trace=${tracePath})`, TIMEOUT);
+      await waitUntil(
+        () => readWarmingTrace(tracePath).count(/event=ping_answered\b/) >= 1,
+        `ping_answered trace (trace=${tracePath})`,
+        TIMEOUT,
+      );
+      await control!.waitForPings(2);
+      expectFilteredPingTrace(tracePath);
+      expect(pings(), readWarmingTrace(tracePath).diag).toHaveLength(1);
+    });
+  } finally {
+    await control?.close();
+    gw.host.stop();
+  }
+}, 90_000);
+
+tmuxTest("cache warmer blocked-prompt timing fuzz with fixed seed", async () => {
+  const outcomes = [
+    "content_filter",
+    "cyber_policy_sse",
+    "http_400",
+    "http_402",
+    "ok_then_ping_filtered",
+    "ok_then_escape",
+  ] as const;
+  type Outcome = (typeof outcomes)[number];
+
+  const rng = mulberry32(0x20261229);
+  const schedule: Outcome[] = [
+    ...outcomes,
+    ...Array.from({ length: 14 }, () => outcomes[Math.floor(rng() * outcomes.length)]!),
+  ];
+  for (let i = schedule.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(rng() * (i + 1));
+    [schedule[i], schedule[j]] = [schedule[j]!, schedule[i]!];
+  }
+
+  // cache_warmer.zig enforces FX_TEST_CACHE_WARMING_TTL_MS >= 500; 1000ms gives 50ms late headroom.
+  const subjectTtlMs = 1_000;
+  const controlTtlMs = 1_200;
+  const ctrlGw = startWarmingGateway();
+  let control: Awaited<ReturnType<typeof startControlClock>> | null = null;
+
+  type Trial = {
+    idx: number;
+    outcome: Outcome;
+    subj: ReturnType<typeof makeWorkspaceHome>;
+    tracePath: string;
+    gw: ReturnType<typeof startWarmingGateway>;
+    session: TmuxSession | null;
+    closeHeld: () => void;
+  };
+
+  const startTrial = async (idx: number, outcome: Outcome): Promise<Trial> => {
+    const subj = makeWorkspaceHome({ provider: "gateway", models: { gateway: WARM_MODEL } });
+    const tracePath = join(subj.home, `fuzz-${idx}-${outcome}.trace.log`);
+    let heldStream: ReturnType<typeof createHeldSseStream> | null = null;
+    const gw = startWarmingGateway({
+      onSubjectTurn: () => {
+        switch (outcome) {
+          case "content_filter":
+            return contentFilterSse();
+          case "cyber_policy_sse":
+            return cyberPolicySse();
+          case "http_400":
+            return http400Response();
+          case "http_402":
+            return http402Response();
+          case "ok_then_ping_filtered":
+            return writeHeavyOkSse(`FUZZ_OK_${idx}`);
+          case "ok_then_escape": {
+            heldStream = createHeldSseStream();
+            heldStream.sendRaw(sseData({ type: "text-delta", id: "answer_1", delta: `FUZZ_PARTIAL_${idx}` }));
+            return heldStream.response;
+          }
+        }
+      },
+      onSubjectPing: () =>
+        outcome === "ok_then_ping_filtered" ? contentFilterSse(FILTERED_PING_USAGE) : warmingReply(true),
+    });
+    const trial: Trial = {
+      idx,
+      outcome,
+      subj,
+      tracePath,
+      gw,
+      session: null,
+      closeHeld: () => heldStream?.close(),
+    };
+    try {
+      trial.session = await launchTui(subj.home, subj.workspace, gw, {
+        AI_GATEWAY_API_KEY: SUBJECT_KEY,
+        FX_HOME: subj.fxDir,
+        FX_MODEL: WARM_MODEL,
+        FX_TEST_CACHE_WARMING_TTL_MS: String(subjectTtlMs),
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "cache_warming,agent",
+      });
+      const session = trial.session;
+      await session.sendText(`FUZZ_PROMPT_${idx}`);
+      switch (outcome) {
+        case "content_filter":
+          await session.waitForPane(
+            (pane) => pane.includes("Blocked by the content filter") && pane.includes("rephrase"),
+            TIMEOUT,
+          );
+          await waitUntil(
+            () => gw.records.filter((r) => !r.isControl && !r.isPing).length === 4,
+            `trial ${idx} content_filter 4 attempts`,
+            TIMEOUT,
+          );
+          break;
+        case "cyber_policy_sse":
+          await session.waitForPane(
+            (pane) => pane.replace(/\s+/g, " ").includes("The provider refused the request") && turnSettled(pane),
+            TIMEOUT,
+          );
+          break;
+        case "http_400":
+          await session.waitForText("rejected this request", TIMEOUT);
+          break;
+        case "http_402":
+          await session.waitForText("Out of credits", TIMEOUT);
+          break;
+        case "ok_then_ping_filtered":
+          await session.waitForReplyAndTurnEnd(`FUZZ_OK_${idx}`, TIMEOUT);
+          await waitUntil(() => gw.subjectPings().length >= 1, `trial ${idx} first ping`, TIMEOUT);
+          await waitUntil(
+            () => readWarmingTrace(tracePath).count(/event=ping_answered\b/) >= 1,
+            `trial ${idx} ping_answered trace`,
+            TIMEOUT,
+          );
+          break;
+        case "ok_then_escape": {
+          await session.waitForText(`FUZZ_PARTIAL_${idx}`, TIMEOUT);
+          await session.sendKeys("Escape");
+          const pane = await session.waitForPane(
+            (p) => p.includes("esc again to interrupt") || turnSettled(p),
+            TIMEOUT,
+          );
+          if (!turnSettled(pane)) {
+            await session.sendKeys("Escape");
+          }
+          await session.waitForPane(turnSettled, TIMEOUT);
+          trial.closeHeld();
+          break;
+        }
+      }
+      return trial;
+    } catch (err) {
+      trial.closeHeld();
+      await trial.session?.kill();
+      gw.host.stop();
+      cleanupIsolatedTestHome(subj.home);
+      throw err;
+    }
+  };
+
+  try {
+    control = await startControlClock(ctrlGw, controlTtlMs);
+    for (let start = 0; start < schedule.length; start += 4) {
+      const slice = schedule.slice(start, start + 4);
+      const trials = await Promise.all(slice.map((outcome, offset) => startTrial(start + offset, outcome)));
+      try {
+        await control.waitForPings(2);
+        const filtered = trials.filter((t) => t.outcome === "content_filter");
+        if (filtered.length > 0) {
+          await Promise.all(
+            filtered.map(async (t) => {
+              await t.session!.sendKeys("Escape");
+              await t.session!.waitForPane((pane) => !pane.includes("Blocked by the content filter"), TIMEOUT);
+            }),
+          );
+          await control.waitForPings(1);
+        }
+        for (const t of trials) {
+          const trace = readWarmingTrace(t.tracePath);
+          const diag = `trial=${t.idx} outcome=${t.outcome} schedule=${schedule.join(",")}\n${trace.diag}`;
+          expect(t.session!.paneStatus().dead, diag).toBe(false);
+          if (t.outcome === "ok_then_ping_filtered") {
+            expect(trace.count(/event=armed\b/), diag).toBe(1);
+            expectFilteredPingTrace(t.tracePath, `trial=${t.idx} outcome=${t.outcome}`);
+            expect(t.gw.subjectPings(), diag).toHaveLength(1);
+          } else {
+            expect(t.gw.subjectPings(), diag).toHaveLength(0);
+            expect(trace.count(/event=armed\b/), diag).toBe(0);
+            expect(trace.count(/event=ping\b/), diag).toBe(0);
+          }
+        }
+      } finally {
+        await Promise.all(
+          trials.map(async (t) => {
+            t.closeHeld();
+            await t.session?.kill();
+            runTeardownSync([
+              ["gateway.stop", () => t.gw.host.stop()],
+              ["cleanup trial", () => cleanupIsolatedTestHome(t.subj.home)],
+            ]);
+          }),
+        );
+      }
+    }
+  } finally {
+    await control?.close();
+    ctrlGw.host.stop();
+  }
+}, 180_000);
