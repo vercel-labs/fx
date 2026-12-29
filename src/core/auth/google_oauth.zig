@@ -178,7 +178,7 @@ const BrowserLoginContext = struct {
         defer callback.deinit();
         defer callback.callback.deinit(alloc);
         callback.respond(if (saved) .ok else .failed) catch |err| {
-            debug_trace.logf("auth", "Google completion response failed err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "Google completion response failed err={t}", .{err});
         };
     }
 
@@ -1343,7 +1343,7 @@ pub fn disconnectAccount(
         if (local.kept != null) pending_revocation.forget(alloc, .google, token);
         break :blk true;
     } else |err| blk: {
-        debug_trace.logf("auth", "Google remote revoke failed err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "Google remote revoke failed err={t}", .{err});
         retry_kept = local.kept != null and pending_revocation.retryable(err);
         if (local.kept != null and !retry_kept) pending_revocation.forget(alloc, .google, token);
         break :blk false;

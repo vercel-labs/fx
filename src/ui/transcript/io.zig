@@ -228,7 +228,7 @@ pub const OwedBytes = struct {
         const held = if (self.held) |*value| value else return;
         var stats: vt_emulator.FeedStats = .{};
         held.grid.feedWithStats(sent, &stats) catch |err| {
-            debug_trace.logf("terminal", "held screen dropped err={s}: fx cannot follow what the terminal holds", .{@errorName(err)});
+            debug_trace.logf("terminal", "held screen dropped err={t}: fx cannot follow what the terminal holds", .{err});
             return self.dropHeld();
         };
         held.rest_scrolls -|= stats.scroll_rows;
@@ -517,8 +517,8 @@ pub fn drainOwedBytes(shell: anytype, metrics: *Metrics) !void {
             }
             if (partial.err != error.WouldBlock) debug_trace.logf(
                 "terminal",
-                "owed bytes drain failed owed={d} err={s}",
-                .{ shell.terminal_owed.totalOwed(), @errorName(partial.err) },
+                "owed bytes drain failed owed={d} err={t}",
+                .{ shell.terminal_owed.totalOwed(), partial.err },
             );
         },
     }
@@ -688,7 +688,7 @@ pub fn waitForRoom(output: std.posix.fd_t, wake: std.posix.fd_t) Room {
             .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
         };
         const outcome = poll_once.pollOnce(&fds, std.math.maxInt(i32)) catch |err| {
-            debug_trace.logf("terminal", "wait for room failed err={s}", .{@errorName(err)});
+            debug_trace.logf("terminal", "wait for room failed err={t}", .{err});
             return .hung_up;
         };
         if (outcome != .ready) continue;

@@ -475,13 +475,13 @@ pub const Registry = struct {
             const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
                 self.mutex.unlock(io_mod.getIo());
                 // RULES D9: say what was left unrefused and why, never the request's text.
-                debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} left={d} err={s}", .{ root_id, counts.accepted, counts.gone, remaining, @errorName(err) });
+                debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} left={d} err={t}", .{ root_id, counts.accepted, counts.gone, remaining, err });
                 break;
             };
             var feedback_owned = true;
             const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned, .parent_unanswered) catch |err| {
                 // RULES D9: the refusal stopped after `counts`; name the rest.
-                debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} err={s}", .{ root_id, counts.accepted, counts.gone, @errorName(err) });
+                debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} err={t}", .{ root_id, counts.accepted, counts.gone, err });
                 break;
             };
             switch (outcome) {
@@ -526,12 +526,12 @@ pub const Registry = struct {
             }
             const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
                 self.mutex.unlock(io_mod.getIo());
-                debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={s}", .{ child_id, counts.accepted, counts.gone, @errorName(err) });
+                debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={t}", .{ child_id, counts.accepted, counts.gone, err });
                 break;
             };
             var feedback_owned = true;
             const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned, .parent_denied) catch |err| {
-                debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={s}", .{ child_id, counts.accepted, counts.gone, @errorName(err) });
+                debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={t}", .{ child_id, counts.accepted, counts.gone, err });
                 break;
             };
             switch (outcome) {

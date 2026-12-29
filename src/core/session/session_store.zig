@@ -965,8 +965,8 @@ fn initWithHome(alloc: Allocator, home: []const u8, workspace_root: []const u8, 
             if (!ensure_layout) return err;
             debug_trace.logf(
                 "session",
-                "event=writable_layout_failed source_error={s} mapped_error=DurableLayoutFailed",
-                .{@errorName(err)},
+                "event=writable_layout_failed source_error={t} mapped_error=DurableLayoutFailed",
+                .{err},
             );
             return error.DurableLayoutFailed;
         },

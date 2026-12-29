@@ -852,9 +852,6 @@ export type FakeGatewayOptions = {
   // `/backend-api/wham/...`, Grok's `/billing` and `/settings`); see
   // usage-fakes.ts. Null falls through to the routes below.
   usage?: (url: URL, request: Request) => Response | null | Promise<Response | null>;
-  // Response for the /v4/ai/evaluation-model endpoint (TypeSafe Jev through
-  // the gateway). Defaults to a clear Jev decision.
-  evaluationResponse?: FakeGatewayResponse;
 };
 
 // Session title generation calls carry this instruction regardless of the
@@ -933,27 +930,8 @@ function serveFakeGateway(
         body: await req.text(),
         headers: new Headers(req.headers),
       });
-      // Mirrors the real AI Gateway evaluation-model envelope: camelCase
-      // usage and confidence under providerMetadata.typesafe.
-      const evaluationResponse = options.evaluationResponse ??
-        Response.json({
-          answers: {
-            decision: {
-              type: "choice",
-              choice: "clear",
-              probabilities: { clear: 0.99, caution: 0.01 },
-            },
-          },
-          rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-          usage: { inputTokens: 100, outputTokens: 10 },
-          warnings: [],
-          providerMetadata: {
-            typesafe: { confidence: { decision: 0.97 } },
-          },
-        });
-      return typeof evaluationResponse === "function"
-        ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
-        : evaluationResponse;
+      // Record and reject stray calls so they never fall through to nextCompletion or return a fake clear.
+      return new Response("not found", { status: 404 });
     }
     if (req.method !== "POST") return new Response("not found", { status: 404 });
     const body = await req.text();

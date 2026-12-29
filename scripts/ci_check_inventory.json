@@ -45,7 +45,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "scripts=(\n  benchmarks/startup.sh\n  scripts/check-agents-boundary.sh\n  scripts/check-architecture-lane.sh\n  scripts/check-architecture-ratchet.sh\n  scripts/check-capability-resolver-boundary.sh\n  scripts/check-child-env-boundary.sh\n  scripts/check-compactor-boundary.sh\n  scripts/check-continuation-boundary.sh\n  scripts/check-declaration-use.sh\n  scripts/check-gateway-routing-boundary.sh\n  scripts/check-hooks-boundary.sh\n  scripts/check-image-fit-boundary.sh\n  scripts/check-indexer-boundary.sh\n  scripts/check-libfx-boundary.sh\n  scripts/check-live-steering-boundary.sh\n  scripts/check-process-door-boundary.sh\n  scripts/check-provider-versions.sh\n  scripts/check-public-surface.sh\n  scripts/check-recovery-boundary.sh\n  scripts/check-request-door-boundary.sh\n  scripts/check-session-log-writer-boundary.sh\n  scripts/check-session-store-boundary.sh\n  scripts/check-session-usage-boundary.sh\n  scripts/check-task-snapshot-boundary.sh\n  scripts/check-team-readiness-boundary.sh\n  scripts/check-thread-start-boundary.sh\n  scripts/check-tmux-door-boundary.sh\n  scripts/check-tool-bridge-boundary.sh\n  scripts/check-toolbox-boundary.sh\n  scripts/check-transcript-derived-boundary.sh\n  scripts/check-transcript-write-boundary.sh\n  scripts/check-turn-settings-boundary.sh\n  scripts/check-unused-imports.sh\n  scripts/check-worker-wait-boundary.sh\n  scripts/ci-diff-base.sh\n  scripts/clean-git.sh\n  scripts/delete-older-caches.sh\n  scripts/detect-ci-need.sh\n  scripts/detect-macos-need.sh\n  scripts/detect-session-compat-need.sh\n  scripts/dev-channel-forward.sh\n  scripts/download-tla2tools.sh\n  scripts/download-verified.sh\n  scripts/pgso/collect-crash-reports.sh\n  scripts/sdk-model-check.sh\n  scripts/sdk-package-size-base.sh\n  scripts/sign-and-notarize-macos.sh\n  scripts/smoke-binary.sh\n  tests/e2e/ci-run-files.sh\n  tests/e2e/session-compat/run.sh\n  tests/tla/acp/check.sh\n  tests/tla/acp_eof/check.sh\n  tests/tla/agent_runtime/check.sh\n  tests/tla/agents/check.sh\n  tests/tla/auth/check.sh\n  tests/tla/cli_hangup/check.sh\n  tests/tla/compaction_progress/check.sh\n  tests/tla/configured_provider/check.sh\n  tests/tla/gateway_charge/check.sh\n  tests/tla/gateway_open/check.sh\n  tests/tla/hooks/check.sh\n  tests/tla/live_steering/check.sh\n  tests/tla/managed_execution/check.sh\n  tests/tla/mcp_call/check.sh\n  tests/tla/recovery/check.sh\n  tests/tla/sdk/check.sh\n  tests/tla/session/check.sh\n  tests/tla/session_title/check.sh\n  tests/tla/session_usage/check.sh\n  tests/tla/shell_command/check.sh\n  tests/tla/subagent/check.sh\n  tests/tla/submit_gate/check.sh\n  tests/tla/talker/check.sh\n  tests/tla/task_snapshot/check.sh\n  tests/tla/team_readiness/check.sh\n  tests/tla/terminal/check.sh\n  tests/tla/terminal_hangup/check.sh\n  tests/tla/transcript_window/check.sh\n  tests/tla/tui_close/check.sh\n  tests/tla/turn_cancel/check.sh\n  tests/tla/web_fetch_dns/check.sh\n)\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\n# -x follows the files a script sources.\nshellcheck -x \"${scripts[@]}\""
+      "run": "scripts=(\n  benchmarks/startup.sh\n  scripts/check-agents-boundary.sh\n  scripts/check-architecture-lane.sh\n  scripts/check-architecture-ratchet.sh\n  scripts/check-capability-resolver-boundary.sh\n  scripts/check-child-env-boundary.sh\n  scripts/check-compactor-boundary.sh\n  scripts/check-continuation-boundary.sh\n  scripts/check-declaration-use.sh\n  scripts/check-gateway-routing-boundary.sh\n  scripts/check-hooks-boundary.sh\n  scripts/check-image-fit-boundary.sh\n  scripts/check-indexer-boundary.sh\n  scripts/check-libfx-boundary.sh\n  scripts/check-live-steering-boundary.sh\n  scripts/check-process-door-boundary.sh\n  scripts/check-provider-versions.sh\n  scripts/check-public-surface.sh\n  scripts/check-recovery-boundary.sh\n  scripts/check-request-door-boundary.sh\n  scripts/check-session-log-writer-boundary.sh\n  scripts/check-session-store-boundary.sh\n  scripts/check-session-usage-boundary.sh\n  scripts/check-task-snapshot-boundary.sh\n  scripts/check-team-readiness-boundary.sh\n  scripts/check-thread-start-boundary.sh\n  scripts/check-tmux-door-boundary.sh\n  scripts/check-tool-bridge-boundary.sh\n  scripts/check-toolbox-boundary.sh\n  scripts/check-transcript-derived-boundary.sh\n  scripts/check-transcript-write-boundary.sh\n  scripts/check-turn-settings-boundary.sh\n  scripts/check-unused-imports.sh\n  scripts/check-worker-wait-boundary.sh\n  scripts/ci-diff-base.sh\n  scripts/clean-git.sh\n  scripts/delete-older-caches.sh\n  scripts/detect-ci-need.sh\n  scripts/detect-macos-need.sh\n  scripts/detect-session-compat-need.sh\n  scripts/dev-channel-forward.sh\n  scripts/download-tla2tools.sh\n  scripts/download-verified.sh\n  scripts/pgso/collect-crash-reports.sh\n  scripts/sdk-model-check.sh\n  scripts/sdk-package-size-base.sh\n  scripts/sign-and-notarize-macos.sh\n  scripts/sign-release.sh\n  scripts/smoke-binary.sh\n  tests/e2e/ci-run-files.sh\n  tests/e2e/session-compat/run.sh\n  tests/tla/acp/check.sh\n  tests/tla/acp_eof/check.sh\n  tests/tla/agent_runtime/check.sh\n  tests/tla/agents/check.sh\n  tests/tla/auth/check.sh\n  tests/tla/cli_hangup/check.sh\n  tests/tla/compaction_progress/check.sh\n  tests/tla/configured_provider/check.sh\n  tests/tla/gateway_charge/check.sh\n  tests/tla/gateway_open/check.sh\n  tests/tla/hooks/check.sh\n  tests/tla/live_steering/check.sh\n  tests/tla/managed_execution/check.sh\n  tests/tla/mcp_call/check.sh\n  tests/tla/recovery/check.sh\n  tests/tla/sdk/check.sh\n  tests/tla/session/check.sh\n  tests/tla/session_title/check.sh\n  tests/tla/session_usage/check.sh\n  tests/tla/shell_command/check.sh\n  tests/tla/subagent/check.sh\n  tests/tla/submit_gate/check.sh\n  tests/tla/talker/check.sh\n  tests/tla/task_snapshot/check.sh\n  tests/tla/team_readiness/check.sh\n  tests/tla/terminal/check.sh\n  tests/tla/terminal_hangup/check.sh\n  tests/tla/transcript_window/check.sh\n  tests/tla/tui_close/check.sh\n  tests/tla/turn_cancel/check.sh\n  tests/tla/web_fetch_dns/check.sh\n)\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\n# -x follows the files a script sources.\nshellcheck -x \"${scripts[@]}\""
     },
     {
       "job": "static",
@@ -581,6 +581,34 @@
     },
     {
       "job": "static",
+      "step": "Check binary-size source hygiene",
+      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "python3 -m scripts.check_binary_size_hygiene"
+    },
+    {
+      "job": "static",
+      "step": "Check binary-size baselines against base commit",
+      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
+      "if": "github.event_name == 'pull_request'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "set -euo pipefail\ngit fetch --quiet --no-tags --depth=2 origin \"$GITHUB_SHA\"\nbase=\"$(git rev-parse --verify \"${GITHUB_SHA}^1^{commit}\")\"\nbase_dir=\"$RUNNER_TEMP/base-size-guard\"\ncleanup() {\n  rm -rf \"$base_dir\"\n}\ntrap cleanup EXIT\nrm -rf \"$base_dir\"\nif ! git cat-file -e \"$base:scripts/check_binary_size_hygiene.py\" 2>/dev/null \\\n  || ! git cat-file -e \"$base:scripts/binary_size_hygiene_baseline.json\" 2>/dev/null; then\n  echo \"Skipping base-commit binary-size baseline check: base commit $base does not yet include check_binary_size_hygiene.\"\n  exit 0\nfi\nmkdir -p \"$base_dir/scripts\"\nfor rel in \\\n  scripts/__init__.py \\\n  scripts/check_binary_size_hygiene.py \\\n  scripts/binary_size_hygiene_baseline.json \\\n  scripts/check_test_sleeps.py \\\n  scripts/child_process.py \\\n  scripts/count_baseline.py \\\n  scripts/zig_facts.py \\\n  scripts/zig_facts.zig \\\n  scripts/zig_imports.py \\\n  scripts/zig_text.py; do\n  git show \"$base:$rel\" > \"$base_dir/$rel\"\ndone\nhas_artifact_base=false\nif git cat-file -e \"$base:scripts/check_split_opt_artifact.py\" 2>/dev/null \\\n  && git cat-file -e \"$base:scripts/split_opt_artifact_baseline.json\" 2>/dev/null; then\n  has_artifact_base=true\n  for rel in \\\n    scripts/check_split_opt_artifact.py \\\n    scripts/split_opt_artifact_baseline.json \\\n    scripts/check_forbidden_symbols.py; do\n    git show \"$base:$rel\" > \"$base_dir/$rel\"\n  done\nfi\nhead_dir=\"$PWD\"\n(\n  CDPATH='' cd -- \"$base_dir\"\n  export PYTHONPATH=\"$base_dir\"\n  python3 -B -m scripts.check_binary_size_hygiene \\\n    --baseline \"$head_dir/scripts/binary_size_hygiene_baseline.json\" \\\n    --check-baseline-against \"$base_dir/scripts/binary_size_hygiene_baseline.json\"\n  if [ \"$has_artifact_base\" = true ]; then\n    python3 -B -m scripts.check_split_opt_artifact \\\n      --baseline \"$head_dir/scripts/split_opt_artifact_baseline.json\" \\\n      --check-baseline-against \"$base_dir/scripts/split_opt_artifact_baseline.json\"\n  fi\n  python3 -B -m scripts.check_binary_size_hygiene \\\n    --root \"$head_dir\" \\\n    --baseline \"$base_dir/scripts/binary_size_hygiene_baseline.json\"\n)"
+    },
+    {
+      "job": "static",
       "step": "Check that no file uses old rule names",
       "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
       "if": "",
@@ -773,7 +801,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable\npython3 -m scripts.check_stable --run zig-out/stable/bin/fx"
+      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip=false --prefix zig-out/stable\nstrip --strip-debug zig-out/stable/bin/fx\npython3 -m scripts.check_stable --run zig-out/stable/bin/fx\npython3 -m scripts.check_forbidden_symbols --binary zig-out/stable/bin/fx --check-binary-symbols --require-symbols --min-simple-panic 20"
     },
     {
       "job": "unit",
@@ -3320,20 +3348,6 @@
         "CI"
       ],
       "run": "set -euo pipefail\nbase=\"$(scripts/ci-diff-base.sh)\"\ngit diff --name-status -z \"$base\" HEAD > \"$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt\""
-    },
-    {
-      "job": "binary-size",
-      "step": "Read the size growth label",
-      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
-      "if": "github.event_name == 'pull_request'",
-      "job_continue_on_error": "",
-      "continue_on_error": "",
-      "working_directory": "",
-      "shell": "",
-      "required_by": [
-        "CI"
-      ],
-      "run": "set -euo pipefail\nlabels=\"$(gh api \"repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels\" --jq '.[].name')\"\nif grep -qxF ci:size-growth <<< \"$labels\"; then\n  echo \"present=true\" >> \"$GITHUB_OUTPUT\"\nelse\n  echo \"present=false\" >> \"$GITHUB_OUTPUT\"\nfi"
     },
     {
       "job": "binary-size",

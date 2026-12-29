@@ -32,7 +32,7 @@ pub const InstructionReadCheck = struct {
         const self: *InstructionReadCheck = @ptrCast(@alignCast(context));
         return self.readAllowed(path) catch |err| {
             // A check that cannot finish leaves the file out, as a refusal does.
-            debug_trace.logf("context", "instruction read check failed err={s}", .{@errorName(err)});
+            debug_trace.logf("context", "instruction read check failed err={t}", .{err});
             return false;
         };
     }

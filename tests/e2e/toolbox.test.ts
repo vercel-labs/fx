@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { cleanupIsolatedTestHome, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
@@ -772,6 +775,522 @@ describe("toolbox", () => {
     expect(result.stdout).toContain("SKILL_SOURCE_FUZZ_DONE");
     expect({ violations, tracePath }).toEqual({ violations: [], tracePath });
   }, 90_000);
+
+  type CloneTraceStage = "entropy" | "resolve" | "open" | "create" | "cleanup";
+
+  type CloneTraceEvent =
+    | { kind: "ready"; owned: boolean; mode: "none" | "0700"; path: string }
+    | { kind: "removed"; owned: boolean; path: string }
+    | { kind: "failed"; stage: CloneTraceStage; err: string; path: string }
+    | { kind: "malformed"; raw: string };
+
+  type CloneGitCall = {
+    argc: number;
+    cmd: string;
+    isLink: boolean;
+    isDir: boolean;
+    isEmpty: boolean;
+    mode: string;
+    url: string;
+    dest: string;
+  };
+
+  const CLONE_TMP_KINDS = [
+    "custom", "nested", "space", "symlink", "chained-symlink",
+    "trailing-slash", "missing", "file", "relative", "unset",
+  ] as const;
+  type CloneTmpKind = (typeof CLONE_TMP_KINDS)[number];
+  type CloneStepSpec = { source: string; expectInvalid?: boolean; expectInstalledRepo?: string };
+
+  const CLONE_LEAF_RE = /^fx-skill-install-[0-9a-f]{32}$/;
+  const CLONE_INVALID_SOURCES = ["git@foo", "git@a/b:c", "git@host:", "git@:r"] as const;
+
+  function parseSkillsCloneTrace(text: string): { events: CloneTraceEvent[]; rawLines: string[] } {
+    const events: CloneTraceEvent[] = [];
+    const rawLines: string[] = [];
+    for (const line of text.split("\n")) {
+      const m = /^-?\d+ \[skills\] clone temp dir /.exec(line);
+      if (!m) continue;
+      rawLines.push(line);
+      const body = line.slice(m[0].length);
+      const pathIdx = body.indexOf(" path=");
+      if (pathIdx >= 0) {
+        const head = body.slice(0, pathIdx);
+        const path = body.slice(pathIdx + 6);
+        const ready = /^ready owned=(true|false) mode=(none|0700)$/.exec(head);
+        if (ready) {
+          events.push({ kind: "ready", owned: ready[1] === "true", mode: ready[2] as "none" | "0700", path });
+          continue;
+        }
+        const removed = /^removed owned=(true|false)$/.exec(head);
+        if (removed) {
+          events.push({ kind: "removed", owned: removed[1] === "true", path });
+          continue;
+        }
+        const failed = /^failed stage=(entropy|resolve|open|create|cleanup) err=(\S+)$/.exec(head);
+        if (failed) {
+          events.push({ kind: "failed", stage: failed[1] as CloneTraceStage, err: failed[2]!, path });
+          continue;
+        }
+      }
+      events.push({ kind: "malformed", raw: line });
+    }
+    return { events, rawLines };
+  }
+
+  const safeFs = <T,>(fn: () => T): T | null => {
+    try { return fn(); } catch { return null; }
+  };
+  const safeLstat = (target: string) => safeFs(() => lstatSync(target));
+  const readOpt = (target: string) => safeFs(() => readFileSync(target, "utf8"));
+  const readdirOpt = (target: string) => safeFs(() => readdirSync(target).sort());
+
+  function isPathAbsent(target: string): boolean {
+    try {
+      lstatSync(target);
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === "ENOENT";
+    }
+  }
+
+  function isValidCloneMode(modeStr: string, parentDir: string | null): boolean {
+    if (!/^[0-7]{3,4}$/.test(modeStr)) return false;
+    const mode = Number.parseInt(modeStr, 8);
+    if (mode === 0o0700) return true;
+    const parentStat = parentDir ? safeLstat(parentDir) : null;
+    return mode === 0o2700 && parentStat !== null && (parentStat.mode & 0o2000) !== 0;
+  }
+
+  function writeFakeCloneGit(binDir: string, gitLogPath: string) {
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(gitLogPath, "");
+    const escapedLog = gitLogPath.replaceAll("'", "'\\''");
+    const mkNested = 'mkdir -p "$dest/.git/objects" && : > "$dest/.git/objects/pack"';
+    const script = [
+      "#!/bin/sh",
+      'cmd="$1 $2 $3"',
+      'url="$4"',
+      'dest="$5"',
+      'is_link=0; [ -L "$dest" ] && is_link=1',
+      'is_dir=0; [ -d "$dest" ] && is_dir=1',
+      'if [ "$is_dir" = "1" ] && out="$(ls -A "$dest" 2>/dev/null)" && [ -z "$out" ]; then',
+      "  is_empty=1",
+      "else",
+      "  is_empty=0",
+      "fi",
+      'if [ "$is_dir" = "1" ] || [ -e "$dest" ] || [ -L "$dest" ]; then',
+      "  if ! mode=\"$(stat -c '%a' \"$dest\" 2>/dev/null)\"; then",
+      "    mode=\"$(stat -f '%Lp' \"$dest\" 2>/dev/null)\" || mode=missing",
+      "  fi",
+      "else",
+      "  mode=missing",
+      "fi",
+      "printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \\",
+      `  "$#" "$cmd" "$is_link" "$is_dir" "$is_empty" "$mode" "$url" "$dest" >> '${escapedLog}'`,
+      'case "$url" in',
+      `  *ok-repo*) ${mkNested}`,
+      "    printf -- '---\\nname: cloned-skill\\ndescription: fixture\\n---\\n\\nbody\\n' > \"$dest/SKILL.md\"",
+      "    exit 0 ;;",
+      '  *rm-fail-repo*) rm -rf "$dest"; exit 1 ;;',
+      `  *) ${mkNested}; printf 'scratch\\n' > "$dest/scratch"; exit 1 ;;`,
+      "esac",
+      "",
+    ].join("\n");
+    writeFileSync(join(binDir, "git"), script, { mode: 0o755 });
+  }
+
+  function readCloneGitCalls(gitLogPath: string): CloneGitCall[] {
+    const raw = readOpt(gitLogPath);
+    if (!raw) return [];
+    const lines = (raw.endsWith("\n") ? raw.slice(0, -1) : raw).split("\n").filter((line) => line.length > 0);
+    return lines.map((line) => {
+      const p = line.split("\t");
+      return {
+        argc: Number(p[0]),
+        cmd: p[1] ?? "",
+        isLink: p[2] === "1",
+        isDir: p[3] === "1",
+        isEmpty: p[4] === "1",
+        mode: p[5] ?? "",
+        url: p[6] ?? "",
+        dest: p.slice(7).join("\t"),
+      };
+    });
+  }
+
+  function setupCloneTmpVariant(root: Root, kind: CloneTmpKind, tag: string) {
+    const dirSub: Partial<Record<CloneTmpKind, string>> = {
+      custom: `tmp-${tag}`,
+      nested: join(`n-${tag}`, "deep"),
+      space: `clone tmp owned=true ${tag}`,
+      symlink: `real-${tag}`,
+      "chained-symlink": `creal-${tag}`,
+      "trailing-slash": `slash-${tag}`,
+    };
+    const [sibDir, sibFile, sibLink, sibDangling] = ["dir", "file", "link", "dangling"].map((k) => `sib-${k}-${tag}`);
+    const plantedNames = [sibDir!, sibFile!, sibLink!, sibDangling!].sort();
+    const extTarget = join(root.root, `ext-${tag}`);
+    const extFile = join(extTarget, "keep.txt");
+    const danglingTarget = join(root.root, `dangling-target-${tag}`);
+    const [dirBody, fileBody, extBody, relBody] = ["dir", "file", "ext", "rel"].map((k) => `${k}-${tag}\n`);
+
+    let tmpDirEnv: string | undefined;
+    let ownedDir: string | null = null;
+    let expectedBase: string | null = null;
+    let expectedFailStage: "resolve" | "open" | null = null;
+    let expectedFailPath: string | null = null;
+    let symlinkEnvPath: string | null = null;
+    let missingPath: string | null = null;
+    let filePath: string | null = null;
+    let relativeDir: string | null = null;
+
+    if (dirSub[kind]) {
+      ownedDir = join(root.root, dirSub[kind]!);
+      mkdirSync(ownedDir, { recursive: true });
+      expectedBase = realpathSync(ownedDir);
+      if (kind === "symlink" || kind === "chained-symlink") {
+        let target = ownedDir;
+        if (kind === "chained-symlink") {
+          target = join(root.root, `cmid-${tag}`);
+          symlinkSync(ownedDir, target);
+        }
+        symlinkEnvPath = join(root.root, `link-${tag}`);
+        symlinkSync(target, symlinkEnvPath);
+        tmpDirEnv = symlinkEnvPath;
+      } else {
+        tmpDirEnv = kind === "trailing-slash" ? `${ownedDir}/` : ownedDir;
+      }
+      mkdirSync(extTarget, { recursive: true });
+      writeFileSync(extFile, extBody!);
+      mkdirSync(join(ownedDir, sibDir!), { recursive: true });
+      writeFileSync(join(ownedDir, sibDir!, "keep.txt"), dirBody!);
+      writeFileSync(join(ownedDir, sibFile!), fileBody!);
+      symlinkSync(extTarget, join(ownedDir, sibLink!));
+      symlinkSync(danglingTarget, join(ownedDir, sibDangling!));
+    } else if (kind === "missing") {
+      missingPath = join(root.root, `missing-${tag}`);
+      tmpDirEnv = missingPath;
+      expectedFailStage = "resolve";
+      expectedFailPath = missingPath;
+    } else if (kind === "file") {
+      filePath = join(root.root, `file-${tag}`);
+      writeFileSync(filePath, fileBody!);
+      tmpDirEnv = filePath;
+      expectedFailStage = "open";
+      expectedFailPath = realpathSync(filePath);
+    } else if (kind === "relative") {
+      tmpDirEnv = "relative/tmp";
+      relativeDir = join(root.workspace, "relative", "tmp");
+      mkdirSync(relativeDir, { recursive: true });
+      writeFileSync(join(relativeDir, "keep.txt"), relBody!);
+      expectedBase = realpathSync("/tmp");
+    } else {
+      expectedBase = realpathSync("/tmp");
+    }
+
+    const checkState = (fail: (msg: string) => void) => {
+      const checkFile = (p: string, want: string, desc: string) => {
+        if (!safeLstat(p)?.isFile() || readOpt(p) !== want) fail(`${desc} altered`);
+      };
+      const checkLink = (p: string, want: string, desc: string) => {
+        if (!safeLstat(p)?.isSymbolicLink() || safeFs(() => readlinkSync(p)) !== want) fail(`${desc} altered`);
+      };
+      if (ownedDir) {
+        const entries = readdirOpt(ownedDir);
+        if (JSON.stringify(entries) !== JSON.stringify(plantedNames)) {
+          fail(`entries=${JSON.stringify(entries)} expected=${JSON.stringify(plantedNames)}`);
+        }
+        if (!safeLstat(join(ownedDir, sibDir!))?.isDirectory()) fail("sibling dir altered");
+        checkFile(join(ownedDir, sibDir!, "keep.txt"), dirBody!, "sibling dir sentinel");
+        checkFile(join(ownedDir, sibFile!), fileBody!, "sibling file sentinel");
+        checkLink(join(ownedDir, sibLink!), extTarget, "sibling symlink");
+        checkFile(extFile, extBody!, "sibling symlink target");
+        checkLink(join(ownedDir, sibDangling!), danglingTarget, "dangling sibling symlink");
+      }
+      if (symlinkEnvPath) {
+        const link = symlinkEnvPath;
+        if (!safeLstat(link)?.isSymbolicLink() || safeFs(() => realpathSync(link)) !== expectedBase) {
+          fail("TMPDIR symlink altered");
+        }
+      }
+      if (missingPath && !isPathAbsent(missingPath)) fail("missing TMPDIR was created");
+      if (filePath) checkFile(filePath, fileBody!, "file TMPDIR");
+      if (relativeDir) {
+        const relEntries = readdirOpt(relativeDir);
+        if (JSON.stringify(relEntries) !== JSON.stringify(["keep.txt"])) fail("relative TMPDIR entries altered");
+        checkFile(join(relativeDir, "keep.txt"), relBody!, "relative TMPDIR sentinel");
+      }
+    };
+
+    return { tmpDirEnv, expectedBase, expectedFailStage, expectedFailPath, checkState };
+  }
+
+  async function runCloneTempBatch(
+    kind: CloneTmpKind,
+    tag: string,
+    specs: readonly CloneStepSpec[],
+    seen: Set<string>,
+    gitSeen: Set<string>,
+  ) {
+    const root = createRoot();
+    const tracePath = join(root.root, `trace-${tag}.log`);
+    const binDir = join(root.root, "bin");
+    const gitLogPath = join(root.root, "git.log");
+    const skillsDir = join(root.home, ".fx", "skills");
+    writeFakeCloneGit(binDir, gitLogPath);
+    const variant = setupCloneTmpVariant(root, kind, tag);
+    const expectedSkills = new Set(readdirOpt(skillsDir) ?? []);
+    const isOk = (s: CloneStepSpec) =>
+      !s.expectInvalid && variant.expectedFailStage === null && Boolean(s.expectInstalledRepo);
+
+    const violations: string[] = [];
+    const live = new Set<string>();
+    let prevGitCount = 0;
+    let prevEventCount = 0;
+
+    const verifyStep = (index: number) => {
+      const spec = specs[index]!;
+      const label = `${kind}[${index}](${spec.source})`;
+      const fail = (msg: string) => violations.push(`${label}: ${msg}`);
+
+      const allGit = readCloneGitCalls(gitLogPath);
+      const stepGit = allGit.slice(prevGitCount);
+      prevGitCount = allGit.length;
+
+      const parsed = parseSkillsCloneTrace(readOpt(tracePath) ?? "");
+      const stepEvents = parsed.events.slice(prevEventCount);
+      prevEventCount = parsed.events.length;
+
+      const ready: Array<Extract<CloneTraceEvent, { kind: "ready" }>> = [];
+      const removed: Array<Extract<CloneTraceEvent, { kind: "removed" }>> = [];
+      const failedEvs: Array<Extract<CloneTraceEvent, { kind: "failed" }>> = [];
+
+      for (const ev of stepEvents) {
+        if (ev.kind === "malformed") {
+          fail(`malformed trace line ${ev.raw}`);
+        } else if (ev.kind === "ready") {
+          ready.push(ev);
+          if (!ev.owned) fail(`ready owned=false path=${ev.path}`);
+          if (ev.mode !== "0700") fail(`ready mode=${ev.mode} path=${ev.path}`);
+          if (live.has(ev.path)) fail(`ready while live path=${ev.path}`);
+          if (seen.has(ev.path)) fail(`duplicate ready path=${ev.path}`);
+          if (variant.expectedBase !== null && dirname(ev.path) !== variant.expectedBase) {
+            fail(`ready dirname=${dirname(ev.path)} expected=${variant.expectedBase}`);
+          }
+          if (!CLONE_LEAF_RE.test(basename(ev.path))) fail(`ready leaf=${basename(ev.path)} not random hex`);
+          live.add(ev.path);
+          seen.add(ev.path);
+        } else if (ev.kind === "removed") {
+          removed.push(ev);
+          if (!ev.owned) fail(`removed owned=false path=${ev.path}`);
+          if (!live.has(ev.path)) fail(`removed without live ready path=${ev.path}`);
+          live.delete(ev.path);
+        } else {
+          failedEvs.push(ev);
+          if (ev.stage === "cleanup") fail(`unexpected cleanup failure ${ev.err}`);
+        }
+      }
+
+      if (live.size > 0) {
+        fail(`unclosed live temp dirs ${JSON.stringify([...live])}`);
+        live.clear();
+      }
+
+      if (spec.expectInvalid) {
+        if (stepEvents.length !== 0) fail(`expected 0 trace events, got ${stepEvents.length}`);
+        if (stepGit.length !== 0) fail(`expected 0 git calls, got ${stepGit.length}`);
+      } else if (variant.expectedFailStage !== null) {
+        if (stepGit.length !== 0) fail(`expected 0 git calls on bad TMPDIR, got ${stepGit.length}`);
+        if (ready.length !== 0 || removed.length !== 0) fail("expected 0 ready/removed on bad TMPDIR");
+        if (failedEvs.length !== 1) {
+          const stages = failedEvs.map((ev) => `${ev.stage}:${ev.err}`);
+          fail(`expected 1 failed event, got ${JSON.stringify(stages)}`);
+        } else {
+          if (failedEvs[0]!.stage !== variant.expectedFailStage) {
+            fail(`expected stage=${variant.expectedFailStage}, got ${failedEvs[0]!.stage}`);
+          }
+          if (failedEvs[0]!.path !== variant.expectedFailPath) {
+            fail(`failed path=${failedEvs[0]!.path} expected=${variant.expectedFailPath}`);
+          }
+        }
+      } else {
+        if (failedEvs.length !== 0) fail(`expected 0 failed events, got ${failedEvs.length}`);
+        if (stepGit.length !== 1) {
+          fail(`expected 1 git call, got ${stepGit.length}`);
+        } else {
+          const call = stepGit[0]!;
+          if (gitSeen.has(call.dest)) fail(`duplicate git dest=${call.dest}`);
+          gitSeen.add(call.dest);
+          if (call.argc !== 5) fail(`git argc=${call.argc} expected=5`);
+          if (call.cmd !== "clone --depth 1") fail(`git cmd=${JSON.stringify(call.cmd)}`);
+          if (call.isLink) fail(`git dest is symlink path=${call.dest}`);
+          if (!call.isDir) fail(`git dest not pre-created dir path=${call.dest}`);
+          if (!call.isEmpty) fail(`git dest not empty path=${call.dest}`);
+          if (!isValidCloneMode(call.mode, variant.expectedBase)) fail(`git dest mode=${call.mode} expected=700`);
+          if (dirname(call.dest) !== variant.expectedBase) {
+            fail(`git dest dirname=${dirname(call.dest)} expected=${variant.expectedBase}`);
+          }
+          if (!CLONE_LEAF_RE.test(basename(call.dest))) fail(`git dest leaf=${basename(call.dest)} not random hex`);
+          if (!isPathAbsent(call.dest)) fail(`git dest still exists after return path=${call.dest}`);
+          if (ready.length !== 1 || removed.length !== 1) {
+            fail(`expected 1 ready + 1 removed, got ${ready.length}/${removed.length}`);
+          } else if (ready[0]!.path !== call.dest || removed[0]!.path !== call.dest) {
+            fail(`trace path mismatch git=${call.dest}`);
+          }
+        }
+      }
+
+      if (isOk(spec)) {
+        const repo = spec.expectInstalledRepo!;
+        expectedSkills.add(repo);
+        const installed = join(skillsDir, repo, "SKILL.md");
+        if (!safeLstat(installed)?.isFile() || !readOpt(installed)?.includes("cloned-skill")) {
+          fail(`missing installed skill at ${installed}`);
+        }
+      }
+      const curSkills = readdirOpt(skillsDir);
+      const wantSkills = [...expectedSkills].sort();
+      if (JSON.stringify(curSkills) !== JSON.stringify(wantSkills)) {
+        fail(`skills=${JSON.stringify(curSkills)} expected=${JSON.stringify(wantSkills)}`);
+      }
+
+      variant.checkState(fail);
+    };
+
+    const callIds = specs.map((_, i) => `clone_${tag}_${i}`);
+    const steps: Array<() => Response> = specs.map((spec, index) => () => {
+      if (index > 0) verifyStep(index - 1);
+      return fakeGatewayToolCall(callIds[index]!, "toolbox", {
+        run: "install_skill",
+        arguments: { source: spec.source },
+      });
+    });
+    steps.push(() => {
+      verifyStep(specs.length - 1);
+      return fakeGatewayFinalText(`CLONE_DONE_${tag}`);
+    });
+
+    const active = start(steps);
+    let result: Awaited<ReturnType<typeof runFx>>;
+    const prevUmask = process.umask(0o000);
+    try {
+      result = await runFx(["ask", "--json", "--full-access", "--no-save", "Install skills."], {
+        cwd: root.workspace,
+        env: {
+          ...env(root, active),
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "skills",
+          FX_TEST_GATEWAY_MODELS_URL: `${active.baseUrl}/coding-agent/v1/models`,
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: variant.tmpDirEnv,
+        },
+        timeoutMs: 60_000,
+      });
+    } finally {
+      process.umask(prevUmask);
+      active.stop();
+      gateway = null;
+    }
+
+    const raws = modelRequests(active);
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i]!;
+      if (isOk(spec)) continue;
+      const req = raws[i + 1];
+      const rawOut = req ? toolResultText(body(req), callIds[i]!) : "";
+      const out = rawOut ? (safeFs(() => JSON.parse(rawOut)) as { type?: unknown } | null) : null;
+      const text = req ? resultValue(body(req), callIds[i]!) : "";
+      if (out?.type !== "error-text") {
+        violations.push(`${kind}[${i}]: expected error-text result, got ${JSON.stringify(rawOut)}`);
+      }
+      if (spec.expectInvalid && !text.includes("InvalidSkillInstallSource")) {
+        violations.push(`${kind}[${i}]: expected InvalidSkillInstallSource, got ${JSON.stringify(text)}`);
+      }
+    }
+
+    const finalGit = readCloneGitCalls(gitLogPath).length;
+    if (finalGit !== prevGitCount) {
+      violations.push(`${kind}: extra shutdown git calls (${finalGit} vs ${prevGitCount})`);
+    }
+    const finalTrace = parseSkillsCloneTrace(readOpt(tracePath) ?? "");
+    if (finalTrace.events.length !== prevEventCount) {
+      violations.push(`${kind}: extra shutdown trace events (${finalTrace.events.length} vs ${prevEventCount})`);
+    }
+
+    const done = result.stdout.includes(`CLONE_DONE_${tag}`);
+    const failed = result.code !== 0 || !done || violations.length > 0;
+    const extra = failed ? { stderr: result.stderr, tracePath, traceLines: finalTrace.rawLines.slice(0, 24) } : {};
+    expect({ code: result.code, done, violations, ...extra }).toEqual({ code: 0, done: true, violations: [] });
+  }
+
+  test("install_skill clone temp dir uses private TMPDIR and preserves siblings", async () => {
+    const cases: ReadonlyArray<{ kind: CloneTmpKind; specs: readonly CloneStepSpec[] }> = [
+      {
+        kind: "custom",
+        specs: [
+          { source: "owner/ok-repo", expectInstalledRepo: "ok-repo" },
+          { source: "owner/fail-repo" },
+          { source: "owner/rm-fail-repo" },
+          ...CLONE_INVALID_SOURCES.map((source) => ({ source, expectInvalid: true })),
+        ],
+      },
+      { kind: "symlink", specs: [{ source: "owner/ok-repo", expectInstalledRepo: "ok-repo" }] },
+      { kind: "space", specs: [{ source: "owner/ok-repo", expectInstalledRepo: "ok-repo" }] },
+      { kind: "missing", specs: [{ source: "git@foo", expectInvalid: true }, { source: "owner/ok-repo" }] },
+      { kind: "file", specs: [{ source: "owner/ok-repo" }] },
+      { kind: "relative", specs: [{ source: "owner/fail-repo" }] },
+      { kind: "unset", specs: [{ source: "owner/fail-repo" }] },
+    ];
+    const seen = new Set<string>();
+    const gitSeen = new Set<string>();
+    for (let i = 0; i < cases.length; i++) {
+      await runCloneTempBatch(cases[i]!.kind, `b${i}`, cases[i]!.specs, seen, gitSeen);
+    }
+  }, 120_000);
+
+  test("install_skill clone temp dir seeded fuzz preserves siblings and trace order", async () => {
+    let state = 0x4b1d9c37 >>> 0;
+    const nextInt = (max: number) => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % max;
+    };
+    const shuffle = <T,>(items: T[]) => {
+      for (let i = items.length - 1; i > 0; i--) {
+        const j = nextInt(i + 1);
+        [items[i], items[j]] = [items[j]!, items[i]!];
+      }
+      return items;
+    };
+
+    const shapes = shuffle([...CLONE_TMP_KINDS]);
+    let invalidIdx = 0;
+    const builders: Array<(id: string) => CloneStepSpec> = [
+      (id) => ({ source: `owner/ok-repo-${id}`, expectInstalledRepo: `ok-repo-${id}` }),
+      (id) => ({ source: `owner/fail-repo-${id}` }),
+      (id) => ({ source: `owner/rm-fail-repo-${id}` }),
+      (id) => ({ source: `https://example.com/o/ok-repo-${id}`, expectInstalledRepo: `ok-repo-${id}` }),
+      (id) => ({ source: `git@example.com:o/fail-repo-${id}` }),
+      () => ({ source: CLONE_INVALID_SOURCES[invalidIdx++ % CLONE_INVALID_SOURCES.length]!, expectInvalid: true }),
+    ];
+    let deck: number[] = [];
+    const nextChoice = () => {
+      if (deck.length === 0) deck = shuffle([0, 1, 2, 3, 4, 5]);
+      return deck.pop()!;
+    };
+
+    const seen = new Set<string>();
+    const gitSeen = new Set<string>();
+    for (let batch = 0; batch < shapes.length; batch++) {
+      const suffix = nextInt(0xffff).toString(16).padStart(4, "0");
+      const specs = Array.from({ length: 4 }, (_, step) => builders[nextChoice()]!(`${batch}-${step}`));
+      await runCloneTempBatch(shapes[batch]!, `f${batch}-${suffix}`, specs, seen, gitSeen);
+    }
+  }, 180_000);
 
   test("a deny rule on the real tool stops toolbox run before the tool runs", async () => {
     const root = createRoot();

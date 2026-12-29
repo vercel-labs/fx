@@ -947,7 +947,18 @@ const App = struct {
         launch: *cli_surface.InteractiveLaunch,
         auth_mode: credentials.AuthMode,
     ) !Self {
-        var app = Self{
+        var app: Self = undefined;
+        try initInto(&app, alloc, launch, auth_mode);
+        return app;
+    }
+
+    pub fn initInto(
+        app: *Self,
+        alloc: Allocator,
+        launch: *cli_surface.InteractiveLaunch,
+        auth_mode: credentials.AuthMode,
+    ) !void {
+        app.* = .{
             .alloc = alloc,
             .auth = undefined,
             .usage_dashboard = undefined,
@@ -995,7 +1006,7 @@ const App = struct {
         if (comptime host_profile.js_host_workspace) {
             app.workspace_host = js_host_workspace.Runtime.init(alloc) catch |err| blk: {
                 if (err != error.WorkspaceUnavailable) {
-                    debug_trace.logf("workspace", "js host workspace unavailable err={s}", .{@errorName(err)});
+                    debug_trace.logf("workspace", "js host workspace unavailable err={t}", .{err});
                 }
                 break :blk .{};
             };
@@ -1019,7 +1030,7 @@ const App = struct {
         errdefer cli_surface.freeArgs(alloc, app.launch_args);
         if (comptime !host_target.is_wasm) {
             try app.control.configure(alloc, launch.modifiers.control_dir, launch.modifiers.control_key_input);
-            ControlAppRuntime.adoptHandoffState(&app);
+            ControlAppRuntime.adoptHandoffState(app);
         }
         errdefer app.control.deinit(alloc);
         // The `fx "<prompt>"` prompt is the first instance's.
@@ -1030,7 +1041,7 @@ const App = struct {
 
         if (launch.modifiers.profile_name) |name| {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.applyLaunchProfile(&app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+                try ProfileAppRuntime.applyLaunchProfile(app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
             }
         }
         const launch_profile = &app.main_agent.profile.profile;
@@ -1040,7 +1051,7 @@ const App = struct {
             config_runtime.modelEnvOverride(),
             launch_profile.model,
         );
-        app.init_address = @intFromPtr(&app);
+        app.init_address = @intFromPtr(app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
         // Take over the status record that the fx before an update restart
         // left in the terminal before anything paints: a first frame that
@@ -1062,7 +1073,7 @@ const App = struct {
             if (app.tool_image_display) |*display| display.deinit();
         };
         try BootstrapAppRuntime.bootstrap(
-            &app,
+            app,
             &app.main_agent,
             footer_rows,
             builtin_gateway.default_model,
@@ -1089,7 +1100,7 @@ const App = struct {
         );
         errdefer app.deinit();
         app.launch_permission_override = launch.modifiers.permission_override;
-        if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(&app);
+        if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(app);
         // The first instance is launched; startup opens the rest once the
         // app has its final address.
         try app.instances.seed.captureProfile(alloc, launch.modifiers.profile_name);
@@ -1097,13 +1108,13 @@ const App = struct {
         app.instances.startup_count = launch.modifiers.instances orelse app_instances_runtime.testHookCount();
         if (launch.upgrade_relaunch != null) {
             try WorkspaceAppRuntime.applyUpgradeLaunch(
-                &app,
+                app,
                 launch.modifiers.additional_directories,
                 launch.modifiers.saved_directories_suppressed,
             );
         } else {
             try WorkspaceAppRuntime.applyLaunch(
-                &app,
+                app,
                 launch.modifiers.additional_directories,
                 launch.modifiers.saved_directories_suppressed,
             );
@@ -1123,14 +1134,14 @@ const App = struct {
         // toolbox.
         if (launch.modifiers.profile_name != null) {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.narrowProfileTools(&app, &app.main_agent, builtin_tools.advertisement_set);
+                try ProfileAppRuntime.narrowProfileTools(app, &app.main_agent, builtin_tools.advertisement_set);
             }
         }
         if (comptime host_profile.durable_sessions or host_profile.js_host_sessions) {
             if (app.requested_resume != null) {
                 const resumed = if (launch.upgrade_relaunch != null)
                     SessionAppRuntime.resumeRequestedSessionAfterUpgrade(
-                        &app,
+                        app,
                         &app.main_agent,
                         app_version,
                         build_update_channel,
@@ -1138,7 +1149,7 @@ const App = struct {
                         build_revision,
                     )
                 else
-                    SessionAppRuntime.resumeRequestedSession(&app, &app.main_agent);
+                    SessionAppRuntime.resumeRequestedSession(app, &app.main_agent);
                 const group_restore = resumed catch |err| {
                     // Why a v1 session could not be converted, for the exit message (D61).
                     launch.resume_refusal = SessionAppRuntime.conversionRefusal(&app.main_agent, alloc, err);
@@ -1150,12 +1161,12 @@ const App = struct {
                     .at_startup => app.instances.restore_pending = true,
                     .on_pick => app.instances.restore_on_pick = true,
                 }
-                SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
+                SessionAppRuntime.syncTerminalTitle(app, &app.main_agent);
             } else if (launch.upgrade_relaunch) |relaunch| {
-                SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
-                    debug_trace.logf("session", "event=upgrade_notice_unavailable err={s}", .{@errorName(err)});
+                SessionAppRuntime.writeUpgradeNotice(app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
+                    debug_trace.logf("session", "event=upgrade_notice_unavailable err={t}", .{err});
             } else {
-                SessionAppRuntime.queueInterruptedTurnHint(&app);
+                SessionAppRuntime.queueInterruptedTurnHint(app);
             }
         }
         const env_disabled = env_settings.autoUpgradeEnvOff();
@@ -1163,9 +1174,8 @@ const App = struct {
             app.auto_upgrade_enabled = false;
         }
         if (comptime !host_profile.auto_upgrade) app.auto_upgrade_enabled = false;
-        try HostConfigAppRuntime.restore(&app, &app.main_agent, builtin_modes.registry);
-        SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
-        return app;
+        try HostConfigAppRuntime.restore(app, &app.main_agent, builtin_modes.registry);
+        SessionAppRuntime.syncTerminalTitle(app, &app.main_agent);
     }
 
     pub fn persistAcceptedModel(self: *App, model: []const u8) !void {
@@ -3469,7 +3479,7 @@ const App = struct {
         const was = self.mcp.host_menu.screen;
         const changed = self.mcp.refreshViews(self.input_runtime.edit_state.input.items, io_mod.milliTimestamp());
         self.mcp.swapHostMenuFilter(was, self.alloc, &self.input_runtime.edit_state) catch |err|
-            debug_trace.logf("mcp", "MCP menu kept the tool filter in the composer err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP menu kept the tool filter in the composer err={t}", .{err});
         if (changed) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
     }
 
@@ -3814,7 +3824,7 @@ const App = struct {
         if (!self.skills.draftRefreshWanted(drafting, self.anyAgentLoopActive())) return;
         const generation = self.requestSkillsRefresh() catch |err| {
             // Safe to skip: the prompt starts a refresh of its own when it is sent.
-            debug_trace.logf("skills", "draft refresh not started err={s}", .{@errorName(err)});
+            debug_trace.logf("skills", "draft refresh not started err={t}", .{err});
             return;
         };
         self.skills.noteDraftRefresh(generation);
@@ -3851,13 +3861,6 @@ const App = struct {
     /// Records an "always" approval from `agent`'s turn on its instance.
     pub fn allowToolForSession(self: *App, agent: *agents.Agent, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
         try app_permission_runtime.Runtime(App).allowForSession(self, agent, tool_name, target_path, shell_epoch);
-    }
-
-    /// The safety reviewer of `agent`'s provider.
-    pub fn permissionReviewerProvider(self: *const App, agent: *const agents.Agent) ?permission_auto_classifier.Provider {
-        return self.providerSet()
-            .select(provider_runtime.providerOf(self, agent))
-            .permission_reviewer;
     }
 
     pub fn providerSet(self: *const App) provider_set.Set {
@@ -4077,12 +4080,12 @@ const App = struct {
         defer self.alloc.free(query);
         debug_trace.logf("catalog", "held model query dropped reason=screen_changed bytes={d}", .{query.len});
         const message = self.alloc.print("Model not changed: you left this chat before the model list loaded. Run /model {f} again.", .{text_utils.terminalSafe(query)}) catch |err| {
-            debug_trace.logf("catalog", "held model query notice dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "held model query notice dropped err={t}", .{err});
             return;
         };
         defer self.alloc.free(message);
         self.writeDomainNotice(.{ .topic = "model", .tone = .warning, .body = message }, true) catch |err| {
-            debug_trace.logf("catalog", "held model query notice dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "held model query notice dropped err={t}", .{err});
         };
     }
 
@@ -4111,7 +4114,7 @@ const App = struct {
 
     /// The capabilities of `model` under `agent`'s provider.
     pub fn resolvedModelCapabilitiesOf(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.Capabilities {
-        const provider = provider_runtime.providerOf(self, agent);
+        const provider = provider_runtime.providerCopy(self, agent);
         const bundle = self.providerSet().select(provider);
         // Loading is read before the entry, so a catalog that lands in between shows as listed, which decides.
         const loading = self.isModelCacheLoading();
@@ -4143,7 +4146,7 @@ const App = struct {
     /// Whether a turn that checks a launch effort reads `agent`'s
     /// provider's catalog. Without one it waits for nothing.
     fn launchEffortReadsCatalog(self: *App, agent: *agents.Agent) bool {
-        return self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
+        return self.providerSet().select(provider_runtime.providerCopy(self, agent)).model_catalog != null;
     }
 
     /// Must be called after init() returns so the loader thread captures
@@ -4811,7 +4814,7 @@ const App = struct {
             if (err != error.WouldBlock) {
                 self.terminal_input_runtime.native_clear_probe.disable(had_pending);
             }
-            debug_trace.logf("native_clear", "native_clear_probe_write_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("native_clear", "native_clear_probe_write_failed err={t}", .{err});
             return;
         };
         self.terminal_input_runtime.terminal_cursor_probe.beginOrQueueWithTimeout(
@@ -5104,10 +5107,10 @@ const App = struct {
             // read it left here, so the read's guess waits for the report.
             debug_trace.logf("theme", "theme_held_writes_sent", .{});
             self.terminal.enableThemeNotifications() catch |err| {
-                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_notification_enable_failed err={t}", .{err});
             };
             self.terminal.requestThemeColorScheme() catch |err| {
-                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={t}", .{err});
             };
         }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
@@ -5123,19 +5126,19 @@ const App = struct {
             } else |err| {
                 self.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 self.terminal_input_runtime.terminal_theme_monitor.failQuery(now_ms);
-                debug_trace.logf("theme", "theme_query_failed kind={s} err={s}", .{
+                debug_trace.logf("theme", "theme_query_failed kind={s} err={t}", .{
                     @tagName(request),
-                    @errorName(err),
+                    err,
                 });
             }
         }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeRearmRequest(now_ms)) {
             debug_trace.logf("theme", "theme_notifications_rearmed", .{});
             self.terminal.enableThemeNotifications() catch |err| {
-                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_notification_enable_failed err={t}", .{err});
             };
             self.terminal.requestThemeColorScheme() catch |err| {
-                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={t}", .{err});
             };
         }
     }
@@ -5143,7 +5146,7 @@ const App = struct {
     fn collectBracketedPasteFacts(self: *App) void {
         if (!self.terminal_input_runtime.bracketed_paste_rearm.take(io_mod.milliTimestamp())) return;
         self.terminal.enableBracketedPaste(self.terminal_input_runtime.pasteEventsActiveOnTerminal()) catch |err| {
-            debug_trace.logf("input", "bracketed_paste_rearm_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("input", "bracketed_paste_rearm_failed err={t}", .{err});
         };
     }
 
@@ -5368,7 +5371,7 @@ const App = struct {
             }
             // A parent's `close` leaves its subagent's agent for the loop to drop.
             const dropped = AgentsAppRuntime.dropClosedSubagents(self) catch |err| blk: {
-                debug_trace.logf("host", "closed subagents not dropped err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "closed subagents not dropped err={t}", .{err});
                 break :blk false;
             };
             if (dropped) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
@@ -5377,13 +5380,13 @@ const App = struct {
             // A Ctrl+O page needs an older compaction cycle from the log,
             // which a background thread reads.
             SessionAppRuntime.loadTranscriptArchive(self, self.screenAgent(), back) catch |err| {
-                debug_trace.logf("full_transcript_cache", "archive_load_failed back={d} err={s}", .{ back, @errorName(err) });
+                debug_trace.logf("full_transcript_cache", "archive_load_failed back={d} err={t}", .{ back, err });
                 if (err == error.TranscriptArchiveDamaged) self.shell.damageTranscriptArchive() else self.shell.failTranscriptArchive();
                 RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
             };
         }
         const archive_installed = SessionAppRuntime.pollTranscriptArchive(self, self.screenAgent()) catch |err| blk: {
-            debug_trace.logf("full_transcript_cache", "archive_load_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("full_transcript_cache", "archive_load_failed err={t}", .{err});
             if (err == error.TranscriptArchiveDamaged) self.shell.damageTranscriptArchive() else self.shell.failTranscriptArchive();
             break :blk true;
         };
@@ -34816,4 +34819,219 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         }
         try std.testing.expect(!fx.app.shell.shimmer_is_overlay);
     }
+}
+
+const AuthorityFreeProbe = struct {
+    backing: Allocator,
+    app: ?*App = null,
+    ptr: usize = 0,
+    child: ?*app_agents_runtime.ChildAgent = null,
+    want_id: ?[]const u8 = null,
+    saw: bool = false,
+    ok: bool = false,
+    fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = a, .resize = r, .remap = m, .free = f } };
+    }
+    fn a(p: *anyopaque, n: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return @as(*@This(), @ptrCast(@alignCast(p))).backing.rawAlloc(n, al, ra);
+    }
+    fn r(p: *anyopaque, b: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        return @as(*@This(), @ptrCast(@alignCast(p))).backing.rawResize(b, al, n, ra);
+    }
+    fn m(p: *anyopaque, b: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return @as(*@This(), @ptrCast(@alignCast(p))).backing.rawRemap(b, al, n, ra);
+    }
+    fn f(p: *anyopaque, b: []u8, al: std.mem.Alignment, ra: usize) void {
+        const s: *@This() = @ptrCast(@alignCast(p));
+        if (s.app) |app| if (s.ptr != 0 and @intFromPtr(b.ptr) == s.ptr) {
+            s.saw = true;
+            const unlocked = app.permission_state.authority_mutex.tryLock();
+            if (unlocked) app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            s.ok = unlocked and if (s.want_id) |id| std.mem.eql(u8, s.child.?.id, id) //
+                else if (s.child) |c| std.mem.findScalar(@TypeOf(c), app.child_agents.items, c) == null //
+                else !app.instances.first_open;
+        };
+        s.backing.rawFree(b, al, ra);
+    }
+};
+
+test "authority visibility: publish, lookup, metadata, and teardown" {
+    const alloc = std.testing.allocator;
+    const A = App.AgentsAppRuntime;
+    const S = App.SessionAppRuntime;
+    app_agents_runtime.test_release_timeout_ms = 0;
+    defer app_agents_runtime.test_release_timeout_ms = null;
+    var cap = try debug_trace.TestTraceFile.start(alloc, "trace.log", "authority");
+    defer cap.deinit(alloc);
+    var tp: @import("core/subagent/child_state.zig").TestParent = undefined;
+    try tp.init(alloc);
+    defer tp.deinit();
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var probe: AuthorityFreeProbe = .{ .backing = alloc };
+    var app = closingAppForTest(probe.allocator(), sink);
+    app.session_title_generation = false;
+    app.workspace_root = try alloc.dupe(u8, tp.home);
+    defer app.deinit();
+    defer probe.app = null;
+    const v2 = try testExitSession(alloc, &tp.store, tp.home, true);
+    var v2_owned = true;
+    errdefer if (v2_owned) v2.close();
+    const fmt = "{{\"agent\":\"{s}\",\"fingerprint\":\"{s}\",\"profile\":\"main\",\"report\":\"final\"}}";
+    var dbuf: [192]u8 = undefined;
+    for ([_][3][]const u8{ .{ "c-1", "w1", "alpha" }, .{ "c-2", "w2", "beta" } }, [_]u8{ 'a', 'b' }) |m, ch| {
+        const fp: [64]u8 = @splat(ch);
+        try v2.appendChildLines(&.{
+            .{ .spawned = .{ .child = m[0], .work_id = m[1], .data = try std.mem.print(&dbuf, fmt, .{ m[2], &fp }) } },
+            .{ .finished = .{ .child = m[0], .work_id = m[1], .outcome = .cancelled, .data = "{\"report\":true}" } },
+        });
+    }
+    v2_owned = false;
+    try S.attachChildV2Session(&app, &app.main_agent, v2);
+    const mhost = S.subagentHost(&app).?;
+    try std.testing.expect(mhost.managed.person_at_root and mhost.report_sink != null);
+    const inst = try A.addInstance(&app);
+    const cv2 = try testExitSession(alloc, &tp.store, tp.home, false);
+    try S.attachChildV2Session(&app, &inst.agent, cv2);
+    for ([_]?[]const u8{ "sess-1", null }) |next| {
+        const want = next orelse "instance";
+        probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(inst.id.ptr), .child = inst, .want_id = want };
+        try A.nameInstance(&app, inst, next);
+        try std.testing.expectEqual(true, probe.saw and probe.ok);
+    }
+    const c2 = try addTestChildAgent(&app, "c-2");
+    const c1 = try addTestChildAgent(&app, "c-1");
+    try c1.agent.session_title.appendSlice(app.alloc, "t1");
+    A.listRestoredSubagents(&app);
+    try std.testing.expectEqualStrings("alpha", c1.name);
+    try std.testing.expectEqualStrings("beta", c2.name);
+    try std.testing.expect(app.child_agents.items[0] == c1 and app.child_agents.items[1] == c2);
+    const res = mhost.authority_resolver.host;
+    const mode = res.parent_permission_mode_fn.?;
+    try std.testing.expect(mode(&app, alloc, v2.id()) != null);
+    app.instances.first_open = false;
+    try std.testing.expect(S.subagentHost(&app) == null and mode(&app, alloc, v2.id()) == null);
+    try std.testing.expectError(error.HostAuthorityUnavailable, res.resolve_fn(&app, alloc, v2.id()));
+    try std.testing.expectError(error.AgentGone, A.reserveMessagePlace(&app, mhost, false));
+    try std.testing.expect(mode(&app, alloc, cv2.id()) != null);
+    app.instances.first_open = true;
+    c1.parent_host = null;
+    c2.parent_host = null;
+    probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(c1.agent.session_title.items.ptr), .child = c1 };
+    _ = A.dropHosted(&app, c1);
+    try std.testing.expect(probe.saw and probe.ok);
+    const held = try addTestChildAgent(&app, "held");
+    held.bound.hold();
+    defer {
+        held.bound.release();
+        if (A.findChild(&app, "held") == null) app.child_agents.appendAssumeCapacity(held);
+    }
+    probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(held.id.ptr), .child = held };
+    _ = A.dropHosted(&app, held);
+    try std.testing.expect(!probe.saw and std.mem.eql(u8, held.id, "held"));
+    try app.main_agent.session_title.appendSlice(app.alloc, "tm");
+    probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(app.main_agent.session_title.items.ptr) };
+    try A.closeFirstInstance(&app);
+    try std.testing.expect(probe.saw and probe.ok);
+    app.instances.first_open = true;
+    S.deinitPersistence(&app, &app.main_agent);
+    app.main_agent.session_persistence = .{};
+    try std.testing.expect(!app.instances.first_open);
+    try inst.agent.session_title.appendSlice(app.alloc, "ti");
+    probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(inst.agent.session_title.items.ptr), .child = inst };
+    A.shutdownChildren(&app);
+    try std.testing.expect(probe.saw and probe.ok);
+    try withLaunchedTestChat(noopLaunchedChat);
+    const raw = try cap.finish(alloc, 1024 * 1024);
+    defer alloc.free(raw);
+    const pairs = [_][2][]const u8{
+        .{ "step=instance_init_persistence\n", "step=instance_publish\n" },
+        .{ "step=host_configured\n", "step=host_publish\n" },
+        .{ "step=host_unpublish\n", "step=host_close_begin\n" },
+        .{ "step=session_unpublish\n", "step=session_close_begin\n" },
+        .{ "step=child_id_swap\n", "step=child_id_free\n" },
+        .{ "step=child_unpublish\n", "step=agent_free_begin\n" },
+    };
+    for (pairs) |p| {
+        const a = std.mem.find(u8, raw, p[0]) orelse return error.MissingAuthorityStep;
+        const b = std.mem.find(u8, raw, p[1]) orelse return error.MissingAuthorityStep;
+        try std.testing.expect(a < b);
+    }
+    const fi = std.mem.find(u8, raw, "step=first_instance_unpublish\n") orelse return error.MissingAuthorityStep;
+    try std.testing.expect(std.mem.find(u8, raw[fi + 1 ..], "step=agent_free_begin\n") != null);
+    const inits = std.mem.count(u8, raw, " step=instance_init_persistence\n");
+    try std.testing.expectEqual(inits, std.mem.count(u8, raw, " step=instance_publish\n"));
+}
+
+fn noopLaunchedChat(_: *App, _: *app_agents_runtime.ChildAgent) !void {}
+
+test "authority visibility: fixed-seed lifecycle stays consistent across reader" {
+    const alloc = std.testing.allocator;
+    const A = App.AgentsAppRuntime;
+    const S = App.SessionAppRuntime;
+    const sentinel: *subagent_tool_host.Runtime = @ptrFromInt(@alignOf(subagent_tool_host.Runtime));
+    var tp: @import("core/subagent/child_state.zig").TestParent = undefined;
+    try tp.init(alloc);
+    defer tp.deinit();
+    var app: App = .{ .alloc = alloc, .session_title_generation = false };
+    app.workspace_root = try alloc.dupe(u8, tp.home);
+    app.main_agent.session_persistence.subagent_host = sentinel;
+    defer app.deinit();
+    defer app.main_agent.session_persistence.subagent_host = null;
+    const Shared = struct {
+        app: *App,
+        ready: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        bad: std.atomic.Value(bool) = .init(false),
+        fn run(s: *@This()) void {
+            s.ready.store(true, .release);
+            var acc: u8 = 0;
+            while (!s.done.load(.acquire)) {
+                s.app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                for (s.app.child_agents.items) |c| {
+                    if (c.id.len == 0 or c.agent.role != .instance) s.bad.store(true, .release);
+                    for (c.id) |b| acc ^= b;
+                    if (c.agent.session_persistence.v2) |v2| acc ^= v2.id()[0];
+                    acc ^= @truncate(@intFromPtr(c.agent.session_persistence.subagent_host));
+                }
+                if (!s.app.instances.first_open and S.subagentHost(s.app) != null) s.bad.store(true, .release);
+                s.app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                std.mem.doNotOptimizeAway(&acc);
+            }
+        }
+    };
+    var shared: Shared = .{ .app = &app };
+    {
+        const reader = try std.Thread.spawn(.{}, Shared.run, .{&shared});
+        defer reader.join();
+        defer shared.done.store(true, .release);
+        while (!shared.ready.load(.acquire)) std.atomic.spinLoopHint();
+        var prng = std.Random.DefaultPrng.init(0x4a7c_2e11);
+        var buf: [16]u8 = undefined;
+        for (0..120) |step| {
+            const rng = prng.random();
+            const kids = app.child_agents.items;
+            const op = rng.uintLessThan(u8, 4);
+            if (op == 0 and kids.len < 4) {
+                _ = try A.addInstance(&app);
+            } else if (op == 1 and kids.len > 0) {
+                const next = if (rng.boolean()) try std.mem.print(&buf, "s-{d}", .{step}) else null;
+                try A.nameInstance(&app, kids[rng.uintLessThan(usize, kids.len)], next);
+            } else if (op == 2) {
+                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                app.instances.first_open = rng.boolean();
+                const got = S.subagentHost(&app);
+                app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                try std.testing.expectEqual(if (app.instances.first_open) sentinel else null, got);
+            } else if (kids.len > 0) {
+                const c = kids[rng.uintLessThan(usize, kids.len)];
+                if (step % 16 == 0) {
+                    const s = try testExitSession(alloc, &tp.store, tp.home, false);
+                    try S.attachChildV2Session(&app, &c.agent, s);
+                }
+                _ = A.dropHosted(&app, c);
+            }
+        }
+    }
+    try std.testing.expect(!shared.bad.load(.acquire));
 }
