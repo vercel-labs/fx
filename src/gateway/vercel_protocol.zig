@@ -538,7 +538,7 @@ fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.Reso
     const anthropic_options = anthropic_compaction or options.progress_updates;
     const openai_explicit_cache = options.explicit_prefix_caching and options.cache_markers == .openai;
     const openai_options = options.ultrafast or openai_explicit_cache or openai_compaction or options.omit_reasoning_summary;
-    if (!gateway_options and !openai_options and !anthropic_options and options.parallel_tool_calls == null) return;
+    if (!gateway_options and !openai_options and !anthropic_options and options.parallel_tool_calls == null and !options.omit_gemini_thoughts) return;
 
     try writer.writeAll(",\"providerOptions\":{");
     if (gateway_options) {
@@ -600,6 +600,10 @@ fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.Reso
         try writer.writeAll("\"xai\":{\"parallelToolCalls\":");
         try writer.writeAll(if (parallel_tool_calls) "true" else "false");
         try writer.writeByte('}');
+    }
+    if (options.omit_gemini_thoughts) {
+        if (gateway_options or openai_options or anthropic_options or options.parallel_tool_calls != null) try writer.writeByte(',');
+        try writer.writeAll("\"google\":{\"thinkingConfig\":{\"includeThoughts\":false}}");
     }
     try writer.writeByte('}');
 }

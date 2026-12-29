@@ -214,6 +214,7 @@ pub fn buildAgentRequest(
     provider_options.single_system_message = vercel_model_policy.singleSystemMessage(request.model);
     provider_options.progress_updates = vercel_model_policy.writesProgressUpdates(request.model);
     provider_options.omit_reasoning_summary = provider_options.omit_reasoning_summary and vercel_model_policy.isOpenAIServedGatewayModel(request.model);
+    provider_options.omit_gemini_thoughts = request.provider_options.omit_reasoning_summary and vercel_model_policy.isGeminiGatewayModel(request.model);
     // An effort update is an OpenAI message: no other model gets one, even
     // when the caller left the anchor's options on (D106).
     if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;

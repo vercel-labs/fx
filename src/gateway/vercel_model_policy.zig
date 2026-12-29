@@ -86,6 +86,10 @@ pub fn isOpenAIServedGatewayModel(model: []const u8) bool {
         isOpenAIReasoningSeries(rest);
 }
 
+pub fn isGeminiGatewayModel(model: []const u8) bool {
+    return std.mem.startsWith(u8, model, "google/gemini-") and model.len > "google/gemini-".len;
+}
+
 pub fn gatewayProviderTarget(options: model_capabilities.ResolvedProviderOptions) GatewayProviderTarget {
     if (options.ultrafast) return .only_openai;
     if (!options.provider_strict or options.provider_order.len == 0) return .unrestricted;
