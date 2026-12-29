@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import {
   chmodSync,
   closeSync,
+  constants,
   existsSync,
   linkSync,
   lstatSync,
@@ -20,6 +21,7 @@ import {
   symlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir, platform, tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
@@ -19228,6 +19230,645 @@ describe("cli: ask stream events", () => {
       }
     },
     TIMEOUT,
+  );
+
+  function makeFifoGate(path: string): { release: () => void; close: () => void } {
+    expect(spawnSync("mkfifo", [path]).status, `mkfifo ${path}`).toBe(0);
+    const fd = openSync(path, constants.O_RDWR | constants.O_NONBLOCK | (constants.O_CLOEXEC ?? 0));
+    let released = false;
+    let closed = false;
+    return {
+      release: () => {
+        if (released || closed) return;
+        released = true;
+        writeSync(fd, "go\n");
+      },
+      close: () => {
+        if (closed) return;
+        if (!released) {
+          released = true;
+          try {
+            writeSync(fd, "go\n");
+          } catch {}
+        }
+        closed = true;
+        closeSync(fd);
+      },
+    };
+  }
+
+  function toolResultByCallId<T = { state?: string; session_id?: string; output_delta?: string; exit_code?: number }>(
+    body: string,
+    callId: string,
+  ): T | undefined {
+    const request = JSON.parse(body);
+    const messages = request.prompt ?? request.messages ?? [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (msg?.role !== "tool" || !Array.isArray(msg.content)) continue;
+      for (const part of msg.content) {
+        if (part?.toolCallId === callId) return parseToolResultJson<T>(part.output);
+      }
+    }
+    return undefined;
+  }
+
+  function cliAskTraceLines(tracePath: string): string[] {
+    if (!existsSync(tracePath)) return [];
+    return readFileSync(tracePath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes("[cli_ask]"));
+  }
+
+  function writeShScript(path: string, body: string): void {
+    writeFileSync(path, `#!/bin/sh\n${body}\n`, "utf8");
+    chmodSync(path, 0o755);
+  }
+
+  test(
+    "fx ask --json and --stream-events keep secret cut across shell yield, interact, stop, and exit",
+    async () => {
+      if (platform() === "win32") return;
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      const fxHome = join(home, ".fx");
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(fxHome, { recursive: true });
+
+      const batch = (calls: Array<{ id: string; input: Record<string, unknown> }>) =>
+        fakeGatewaySse([
+          ...calls.map((c) => ({ type: "tool-call" as const, toolCallId: c.id, toolName: "shell", input: c.input })),
+          { type: "finish" as const, finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+
+      let handler: (body: string) => Promise<Response> | Response = () => fakeGatewayFinalText("UNSET");
+      const gateway = startDynamicFakeGateway(async (body) => handler(body));
+
+      try {
+        const makeEnv = (tracePath: string) => ({
+          AI_GATEWAY_API_KEY: "fake-ask-yield-cut-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_HOME: fxHome,
+          FX_SOUND: "0",
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "cli_ask",
+        });
+
+        for (const mode of ["--json", "--stream-events"] as const) {
+          const tag = mode === "--json" ? "json" : "stream";
+          const dir = join(home, `case-${tag}`);
+          mkdirSync(dir, { recursive: true });
+
+          // (a) Yield + interact: post-yield output stays suppressed on stderr and stdout JSON, while model sees it.
+          {
+            const gate = makeFifoGate(join(dir, "a.gate"));
+            try {
+              const ready = join(dir, "a.ready");
+              const script = join(dir, "a.sh");
+              const tracePath = join(dir, "a.trace");
+              writeShScript(
+                script,
+                [
+                  "printf '%s\\n' 'before-cut' 'API_KEY=synth-one' 'after-cut-before-yield'",
+                  `printf 'ready\\n' > ${shellQuote(ready)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "a.gate"))} || true`,
+                  "printf '%s\\n' 'post-yield-opaque'",
+                ].join("\n"),
+              );
+              let step = 0;
+              let modelSawPostYield = false;
+              handler = async (body) => {
+                step += 1;
+                if (step === 1) {
+                  return batch([
+                    { id: "call_run", input: { action: "run", command: `/bin/sh ${shellQuote(script)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_pad", input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } },
+                  ]);
+                }
+                if (step === 2) {
+                  const runRes = toolResultByCallId(body, "call_run");
+                  expect(runRes?.state, `${mode} (a) run state`).toBe("running");
+                  expect(runRes?.session_id, `${mode} (a) session_id`).toBeTruthy();
+                  expect(await waitForCondition(() => existsSync(ready), 5_000, 10), `${mode} (a) ready`).toBe(true);
+                  gate.release();
+                  return batch([
+                    { id: "call_interact", input: { action: "interact", session_id: runRes!.session_id, yield_time_ms: 30_000 } },
+                  ]);
+                }
+                const interactRes = toolResultByCallId(body, "call_interact");
+                modelSawPostYield = Boolean(interactRes?.output_delta?.includes("post-yield-opaque"));
+                return fakeGatewayFinalText("DONE_A");
+              };
+
+              const run = await runFx(
+                ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run yield interact"],
+                { cwd: workspace, env: makeEnv(tracePath), timeoutMs: 20_000 },
+              );
+              const ctx = `${mode} (a) trace=${tracePath}`;
+              expect(run.code, `${ctx}\n${run.stderr}`).toBe(0);
+              expect(modelSawPostYield, ctx).toBe(true);
+              expect(run.stderr, ctx).toContain("before-cut");
+              expect(run.stderr, ctx).toContain(SECRET_CUT_MARKER);
+              expect(run.stderr, ctx).not.toContain("after-cut-before-yield");
+              expect(run.stderr, ctx).not.toContain("post-yield-opaque");
+              expect(run.stderr, ctx).not.toContain("synth-one");
+
+              const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+              const calls = lines.at(-1).tool_calls;
+              const runCall = calls.find((c: { call_id: string }) => c.call_id === "call_run");
+              const interactCall = calls.find((c: { call_id: string }) => c.call_id === "call_interact");
+              expect(JSON.stringify(runCall), ctx).not.toContain("post-yield-opaque");
+              expect(JSON.stringify(runCall), ctx).not.toContain("synth-one");
+              expect(JSON.stringify(interactCall), ctx).not.toContain("post-yield-opaque");
+              expect(JSON.stringify(interactCall), ctx).not.toContain("synth-one");
+              expect(interactCall.result.text.startsWith(SECRET_CUT_MARKER), ctx).toBe(true);
+              expect(interactCall.result.truncated, ctx).toBe(true);
+              expect(run.stdout, ctx).not.toContain("post-yield-opaque");
+              expect(run.stdout, ctx).not.toContain("synth-one");
+
+              const trace = cliAskTraceLines(tracePath).join("\n");
+              expect(trace, ctx).toContain("event=held_command_output_retained");
+              expect(trace, ctx).toContain("event=shell_result_cut_recorded");
+              expect(trace, ctx).toContain("event=shell_result_cut_latched");
+              expect(trace, ctx).not.toContain("synth-one");
+              expect(trace, ctx).not.toContain("post-yield-opaque");
+              expect(trace, ctx).not.toContain("shell-");
+            } finally {
+              gate.close();
+            }
+          }
+
+          // (b) Yield + stop with concurrent clean sibling session: secret session stays cut, clean sibling stays uncut.
+          {
+            const gate1 = makeFifoGate(join(dir, "b1.gate"));
+            const gate1Hold = makeFifoGate(join(dir, "b1h.gate"));
+            const gate2 = makeFifoGate(join(dir, "b2.gate"));
+            try {
+              const ready1 = join(dir, "b1.ready");
+              const post1 = join(dir, "b1.post");
+              const ready2 = join(dir, "b2.ready");
+              const script1 = join(dir, "b1.sh");
+              const script2 = join(dir, "b2.sh");
+              const tracePath = join(dir, "b.trace");
+              writeShScript(
+                script1,
+                [
+                  "printf '%s\\n' 'before-stop-cut' 'API_KEY=synth-stop'",
+                  `printf 'ready\\n' > ${shellQuote(ready1)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "b1.gate"))} || true`,
+                  "printf '%s\\n' 'post-stop-opaque'",
+                  `printf 'post\\n' > ${shellQuote(post1)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "b1h.gate"))} || true`,
+                ].join("\n"),
+              );
+              writeShScript(
+                script2,
+                [
+                  "printf '%s\\n' 'clean-two-head'",
+                  `printf 'ready\\n' > ${shellQuote(ready2)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "b2.gate"))} || true`,
+                  "printf '%s\\n' 'clean-two-tail'",
+                ].join("\n"),
+              );
+              let step = 0;
+              handler = async (body) => {
+                step += 1;
+                if (step === 1) {
+                  return batch([
+                    { id: "call_sec", input: { action: "run", command: `/bin/sh ${shellQuote(script1)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_clean", input: { action: "run", command: `/bin/sh ${shellQuote(script2)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_pad", input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } },
+                  ]);
+                }
+                if (step === 2) {
+                  const secRes = toolResultByCallId(body, "call_sec");
+                  const cleanRes = toolResultByCallId(body, "call_clean");
+                  expect(secRes?.session_id, `${mode} (b) sec session`).toBeTruthy();
+                  expect(cleanRes?.session_id, `${mode} (b) clean session`).toBeTruthy();
+                  expect(await waitForCondition(() => existsSync(ready1) && existsSync(ready2), 5_000, 10), `${mode} (b) ready`).toBe(true);
+                  gate1.release();
+                  gate2.release();
+                  expect(await waitForCondition(() => existsSync(post1), 5_000, 10), `${mode} (b) post`).toBe(true);
+                  return batch([
+                    { id: "call_stop", input: { action: "stop", session_id: secRes!.session_id, force: true } },
+                    { id: "call_clean_interact", input: { action: "interact", session_id: cleanRes!.session_id, yield_time_ms: 30_000 } },
+                  ]);
+                }
+                return fakeGatewayFinalText("DONE_B");
+              };
+
+              const run = await runFx(
+                ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run yield stop"],
+                { cwd: workspace, env: makeEnv(tracePath), timeoutMs: 20_000 },
+              );
+              const ctx = `${mode} (b) trace=${tracePath}`;
+              expect(run.code, `${ctx}\n${run.stderr}`).toBe(0);
+              expect(run.stderr, ctx).toContain("before-stop-cut");
+              expect(run.stderr, ctx).toContain(SECRET_CUT_MARKER);
+              expect(run.stderr, ctx).toContain("clean-two-head");
+              expect(run.stderr, ctx).toContain("clean-two-tail");
+              expect(run.stderr, ctx).not.toContain("synth-stop");
+              expect(run.stderr, ctx).not.toContain("post-stop-opaque");
+
+              const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+              const calls = lines.at(-1).tool_calls;
+              const stopCall = calls.find((c: { call_id: string }) => c.call_id === "call_stop");
+              const cleanCall = calls.find((c: { call_id: string }) => c.call_id === "call_clean");
+              const cleanInteract = calls.find((c: { call_id: string }) => c.call_id === "call_clean_interact");
+              expect(stopCall.result.text.startsWith(SECRET_CUT_MARKER), ctx).toBe(true);
+              expect(stopCall.result.truncated, ctx).toBe(true);
+              expect(JSON.stringify(stopCall), ctx).not.toContain("post-stop-opaque");
+              expect(JSON.stringify(stopCall), ctx).not.toContain("synth-stop");
+              expect(cleanInteract.result.text.startsWith(SECRET_CUT_MARKER), ctx).toBe(false);
+              expect(`${cleanCall.result.text}\n${cleanInteract.result.text}`, ctx).toContain("clean-two-head");
+              expect(`${cleanCall.result.text}\n${cleanInteract.result.text}`, ctx).toContain("clean-two-tail");
+
+              const trace = cliAskTraceLines(tracePath).join("\n");
+              expect(trace, ctx).toContain("event=held_command_output_retained");
+              expect(trace, ctx).toContain("event=shell_result_cut_recorded");
+              expect(trace, ctx).toContain("event=shell_result_cut_latched");
+              expect(trace, ctx).not.toContain("synth-stop");
+              expect(trace, ctx).not.toContain("post-stop-opaque");
+              expect(trace, ctx).not.toContain("shell-");
+            } finally {
+              gate1.close();
+              gate1Hold.close();
+              gate2.close();
+            }
+          }
+
+          // (c) Partial >= 4 KiB line split across yield cuts without emitting premature prefix or secret.
+          {
+            const gate = makeFifoGate(join(dir, "c.gate"));
+            try {
+              const ready = join(dir, "c.ready");
+              const prefixFile = join(dir, "c.prefix");
+              const script = join(dir, "c.sh");
+              const tracePath = join(dir, "c.trace");
+              writeFileSync(prefixFile, `${"a".repeat(4096)}API_`, "utf8");
+              writeShScript(
+                script,
+                [
+                  `cat ${shellQuote(prefixFile)}`,
+                  `printf 'ready\\n' > ${shellQuote(ready)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "c.gate"))} || true`,
+                  "printf '%s\\n' 'KEY=synth-split'",
+                ].join("\n"),
+              );
+              let step = 0;
+              handler = async (body) => {
+                step += 1;
+                if (step === 1) {
+                  return batch([
+                    { id: "call_split", input: { action: "run", command: `/bin/sh ${shellQuote(script)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_pad", input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } },
+                  ]);
+                }
+                if (step === 2) {
+                  const splitRes = toolResultByCallId(body, "call_split");
+                  expect(splitRes?.session_id, `${mode} (c) session`).toBeTruthy();
+                  expect(await waitForCondition(() => existsSync(ready), 5_000, 10), `${mode} (c) ready`).toBe(true);
+                  gate.release();
+                  return batch([
+                    { id: "call_split_interact", input: { action: "interact", session_id: splitRes!.session_id, yield_time_ms: 30_000 } },
+                  ]);
+                }
+                return fakeGatewayFinalText("DONE_C");
+              };
+
+              const run = await runFx(
+                ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run split line"],
+                { cwd: workspace, env: makeEnv(tracePath), timeoutMs: 20_000 },
+              );
+              const ctx = `${mode} (c) trace=${tracePath}`;
+              expect(run.code, `${ctx}\n${run.stderr}`).toBe(0);
+              expect(run.stderr, ctx).toContain(SECRET_CUT_MARKER);
+              expect(run.stderr, ctx).not.toContain("synth-split");
+              expect(run.stderr, ctx).not.toContain("a".repeat(64));
+              expect(run.stdout, ctx).not.toContain("synth-split");
+
+              const trace = cliAskTraceLines(tracePath).join("\n");
+              expect(trace, ctx).toContain("event=held_command_output_retained");
+              expect(trace, ctx).not.toContain("synth-split");
+              expect(trace, ctx).not.toContain("shell-");
+            } finally {
+              gate.close();
+            }
+          }
+
+          // (d) Post-yield unterminated clean tail is flushed on exit.
+          {
+            const gate = makeFifoGate(join(dir, "d.gate"));
+            try {
+              const ready = join(dir, "d.ready");
+              const script = join(dir, "d.sh");
+              const tracePath = join(dir, "d.trace");
+              writeShScript(
+                script,
+                [
+                  "printf '%s\\n' 'head-ok'",
+                  `printf 'ready\\n' > ${shellQuote(ready)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "d.gate"))} || true`,
+                  "printf '%s' 'tail-without-newline'",
+                ].join("\n"),
+              );
+              let step = 0;
+              handler = async (body) => {
+                step += 1;
+                if (step === 1) {
+                  return batch([
+                    { id: "call_tail", input: { action: "run", command: `/bin/sh ${shellQuote(script)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_pad", input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } },
+                  ]);
+                }
+                if (step === 2) {
+                  const tailRes = toolResultByCallId(body, "call_tail");
+                  expect(tailRes?.session_id, `${mode} (d) session`).toBeTruthy();
+                  expect(await waitForCondition(() => existsSync(ready), 5_000, 10), `${mode} (d) ready`).toBe(true);
+                  gate.release();
+                  return batch([
+                    { id: "call_tail_interact", input: { action: "interact", session_id: tailRes!.session_id, yield_time_ms: 30_000 } },
+                  ]);
+                }
+                return fakeGatewayFinalText("DONE_D");
+              };
+
+              const run = await runFx(
+                ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run tail flush"],
+                { cwd: workspace, env: makeEnv(tracePath), timeoutMs: 20_000 },
+              );
+              const ctx = `${mode} (d) trace=${tracePath}`;
+              expect(run.code, `${ctx}\n${run.stderr}`).toBe(0);
+              expect(run.stderr, ctx).toContain("head-ok");
+              expect(run.stderr, ctx).toContain("tail-without-newline");
+
+              const trace = cliAskTraceLines(tracePath).join("\n");
+              expect(trace, ctx).toContain("event=held_command_output_retained");
+              expect(trace, ctx).not.toContain("shell-");
+            } finally {
+              gate.close();
+            }
+          }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    90_000,
+  );
+
+  test(
+    "seeded fuzz keeps ask JSON secret cut latched across shuffled yield and interact orders",
+    async () => {
+      if (platform() === "win32") return;
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      const fxHome = join(home, ".fx");
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(fxHome, { recursive: true });
+
+      const rng = new SeededRng(0x4c7a19d3);
+      const shuffle = <T>(items: T[]): T[] => {
+        for (let i = items.length - 1; i > 0; i -= 1) {
+          const j = rng.int(0, i);
+          [items[i], items[j]] = [items[j]!, items[i]!];
+        }
+        return items;
+      };
+      const placements = ["before", "line1", "split", "after", "none"] as const;
+      const followUps = ["interact", "stop", "none"] as const;
+      const splitPrefixPath = join(home, "fuzz-split-prefix");
+      writeFileSync(splitPrefixPath, `${"a".repeat(4096)}API_`, "utf8");
+
+      const batch = (calls: Array<{ id: string; input: Record<string, unknown> }>) =>
+        fakeGatewaySse([
+          ...calls.map((c) => ({ type: "tool-call" as const, toolCallId: c.id, toolName: "shell", input: c.input })),
+          { type: "finish" as const, finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+
+      let handler: (body: string) => Promise<Response> | Response = () => fakeGatewayFinalText("UNSET");
+      const gateway = startDynamicFakeGateway(async (body) => handler(body));
+
+      try {
+        for (let trial = 0; trial < 20; trial += 1) {
+          const dir = join(home, `trial-${trial}`);
+          mkdirSync(dir, { recursive: true });
+          const tracePath = join(dir, "trace.log");
+          const mode = rng.chance(0.5) ? "--json" : "--stream-events";
+          const sessionCount = rng.int(1, 2);
+
+          type Spec = {
+            index: number;
+            callId: string;
+            placement: (typeof placements)[number];
+            trailingNewline: boolean;
+            followUp: (typeof followUps)[number];
+            script: string;
+            ready: string;
+            post: string;
+            gatePath: string;
+            holdPath: string;
+            gate: ReturnType<typeof makeFifoGate>;
+            holdGate?: ReturnType<typeof makeFifoGate>;
+            headTok: string;
+            tailTok: string;
+            forbidden: string[];
+          };
+
+          const specs: Spec[] = [];
+          try {
+            for (let s = 0; s < sessionCount; s += 1) {
+              const placement = placements[rng.int(0, placements.length - 1)]!;
+              const trailingNewline = rng.chance(0.5);
+              const followUp = followUps[rng.int(0, followUps.length - 1)]!;
+              const gatePath = join(dir, `s${s}.gate`);
+              const holdPath = join(dir, `s${s}.hold`);
+              const ready = join(dir, `s${s}.ready`);
+              const post = join(dir, `s${s}.post`);
+              const script = join(dir, `s${s}.sh`);
+              const headTok = `HEADT${trial}S${s}`;
+              const tailTok = `TAILT${trial}S${s}`;
+              const secTok = `VALT${trial}S${s}`;
+              const preOpaque = `OPQPRET${trial}S${s}`;
+              const postOpaque = `OPQPOSTT${trial}S${s}`;
+              const forbidden: string[] = [];
+              const nl = trailingNewline ? "\\n" : "";
+
+              const lines: string[] = [];
+              if (placement === "before") {
+                lines.push(`printf '%s\\n' '${headTok}' 'API_KEY=${secTok}' '${preOpaque}'`);
+                forbidden.push(secTok, preOpaque, postOpaque);
+              } else if (placement === "line1") {
+                lines.push(`printf '%s\\n' 'API_KEY=${secTok}' '${preOpaque}'`);
+                forbidden.push(secTok, preOpaque, postOpaque);
+              } else if (placement === "split") {
+                lines.push(`cat ${shellQuote(splitPrefixPath)}`);
+                forbidden.push(secTok, postOpaque);
+              } else {
+                lines.push(`printf '%s\\n' '${headTok}'`);
+              }
+
+              lines.push(`printf 'ready\\n' > ${shellQuote(ready)}`);
+              lines.push(`IFS= read -r _ < ${shellQuote(gatePath)} || true`);
+
+              if (placement === "split") {
+                lines.push(`printf 'KEY=%s\\n' '${secTok}'`);
+                lines.push(`printf '%s${nl}' '${postOpaque}'`);
+              } else if (placement === "after") {
+                lines.push(`printf 'API_KEY=%s\\n' '${secTok}'`);
+                lines.push(`printf '%s${nl}' '${postOpaque}'`);
+                forbidden.push(secTok, postOpaque);
+              } else if (placement === "before" || placement === "line1") {
+                lines.push(`printf '%s${nl}' '${postOpaque}'`);
+              } else {
+                lines.push(`printf '%s${nl}' '${tailTok}'`);
+              }
+
+              lines.push(`printf 'post\\n' > ${shellQuote(post)}`);
+              const holdGate = followUp === "stop" ? makeFifoGate(holdPath) : undefined;
+              if (holdGate) {
+                lines.push(`IFS= read -r _ < ${shellQuote(holdPath)} || true`);
+              }
+              writeShScript(script, lines.join("\n"));
+
+              specs.push({
+                index: s,
+                callId: `c_t${trial}_s${s}`,
+                placement,
+                trailingNewline,
+                followUp,
+                script,
+                ready,
+                post,
+                gatePath,
+                holdPath,
+                gate: makeFifoGate(gatePath),
+                holdGate,
+                headTok,
+                tailTok,
+                forbidden,
+              });
+            }
+
+            let step = 0;
+            handler = async (body) => {
+              step += 1;
+              if (step === 1) {
+                const runCalls = shuffle(
+                  specs.map((spec) => ({
+                    id: spec.callId,
+                    input: { action: "run", command: `/bin/sh ${shellQuote(spec.script)}`, profile: "clean", yield_time_ms: 350 },
+                  })),
+                );
+                runCalls.push({ id: `c_t${trial}_pad`, input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } });
+                return batch(runCalls);
+              }
+              if (step === 2) {
+                expect(
+                  await waitForCondition(() => specs.every((spec) => existsSync(spec.ready)), 5_000, 10),
+                  `trial=${trial} ready`,
+                ).toBe(true);
+                for (const spec of shuffle([...specs])) spec.gate.release();
+                if (specs.some((spec) => spec.followUp === "stop")) {
+                  expect(
+                    await waitForCondition(
+                      () => specs.filter((spec) => spec.followUp === "stop").every((spec) => existsSync(spec.post)),
+                      5_000,
+                      10,
+                    ),
+                    `trial=${trial} post`,
+                  ).toBe(true);
+                }
+                const nextCalls: Array<{ id: string; input: Record<string, unknown> }> = [];
+                for (const spec of shuffle([...specs])) {
+                  const res = toolResultByCallId(body, spec.callId);
+                  if (!res?.session_id) continue;
+                  if (spec.followUp === "interact") {
+                    nextCalls.push({ id: `f_${spec.callId}`, input: { action: "interact", session_id: res.session_id, yield_time_ms: 30_000 } });
+                  } else if (spec.followUp === "stop") {
+                    nextCalls.push({ id: `f_${spec.callId}`, input: { action: "stop", session_id: res.session_id, force: true } });
+                  }
+                }
+                if (nextCalls.length > 0) return batch(nextCalls);
+                return fakeGatewayFinalText(`DONE_T${trial}`);
+              }
+              return fakeGatewayFinalText(`DONE_T${trial}`);
+            };
+
+            const run = await runFx(
+              ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, `Fuzz trial ${trial}`],
+              {
+                cwd: workspace,
+                env: {
+                  AI_GATEWAY_API_KEY: "fake-ask-yield-fuzz-key",
+                  VERCEL_OIDC_TOKEN: undefined,
+                  HOME: home,
+                  FX_HOME: fxHome,
+                  FX_SOUND: "0",
+                  FX_MODEL: undefined,
+                  FX_DISABLE_KEYCHAIN: "1",
+                  FX_GATEWAY_BASE_URL: gateway.baseUrl,
+                  FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+                  FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+                  FX_TRACE_LOG: tracePath,
+                  FX_TRACE_SCOPES: "cli_ask",
+                },
+                timeoutMs: 20_000,
+              },
+            );
+
+            const summary = `trial=${trial} mode=${mode} specs=${JSON.stringify(
+              specs.map((s) => ({ p: s.placement, nl: s.trailingNewline, f: s.followUp })),
+            )} trace=${tracePath}`;
+            expect(run.code, `${summary}\n${run.stderr}`).toBe(0);
+
+            const rawLines = run.stdout.trimEnd().split("\n").filter((l) => l.length > 0);
+            if (mode === "--json") {
+              expect(rawLines.length, summary).toBe(1);
+            }
+            const parsedLines = rawLines.map((line) => JSON.parse(line));
+            const calls = parsedLines.at(-1).tool_calls;
+            expect(Array.isArray(calls), summary).toBe(true);
+
+            const trace = cliAskTraceLines(tracePath).join("\n");
+            expect(trace, summary).not.toContain("shell-");
+
+            for (const spec of specs) {
+              for (const tok of spec.forbidden) {
+                expect(run.stderr, `${summary} stderr ${tok}`).not.toContain(tok);
+                expect(run.stdout, `${summary} stdout ${tok}`).not.toContain(tok);
+                expect(trace, `${summary} trace ${tok}`).not.toContain(tok);
+              }
+              if (spec.placement === "none" && spec.followUp === "interact") {
+                expect(run.stderr, `${summary} clean head`).toContain(spec.headTok);
+                expect(run.stderr, `${summary} clean tail`).toContain(spec.tailTok);
+                const runCall = calls.find((c: { call_id: string }) => c.call_id === spec.callId);
+                const followCall = calls.find((c: { call_id: string }) => c.call_id === `f_${spec.callId}`);
+                expect(followCall?.result?.text?.startsWith(SECRET_CUT_MARKER), summary).toBe(false);
+                expect(`${runCall?.result?.text ?? ""}\n${followCall?.result?.text ?? ""}`, summary).toContain(spec.headTok);
+                expect(`${runCall?.result?.text ?? ""}\n${followCall?.result?.text ?? ""}`, summary).toContain(spec.tailTok);
+              }
+            }
+          } finally {
+            for (const spec of specs) {
+              spec.gate.close();
+              spec.holdGate?.close();
+            }
+          }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    120_000,
   );
 
   test(
