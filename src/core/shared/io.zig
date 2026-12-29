@@ -2762,6 +2762,14 @@ test "realFolderAlloc resolves a link to the folder it names, and names no folde
     try std.testing.expect((try realFolderAlloc(alloc, "real")) == null);
 }
 
+/// Joins `dir` and `rel` without lexically collapsing `..`, returning a copy of
+/// `rel` when `rel` is already absolute. The caller owns the returned slice.
+pub noinline fn joinWithoutCollapsing(alloc: std.mem.Allocator, dir: []const u8, rel: []const u8) std.mem.Allocator.Error![]u8 {
+    if (std.Io.Dir.path.isAbsolute(rel)) return alloc.dupe(u8, rel);
+    const sep: []const u8 = if (dir.len == 0 or dir[dir.len - 1] == std.Io.Dir.path.sep) "" else &.{std.Io.Dir.path.sep};
+    return std.mem.concat(alloc, u8, &.{ dir, sep, rel });
+}
+
 pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     if (comptime builtin.is_test) if (realpath_check_for_test) |fail| try fail(path);
     var buf: [std.posix.PATH_MAX]u8 = undefined;
@@ -4102,4 +4110,20 @@ test "dirRealpathAlloc on Linux rejects an unlinked open directory" {
     try tmp.dir.deleteDir(getIo(), "unlinked");
     try std.testing.expectError(error.FileNotFound, dirRealpathAlloc(alloc, sub, "."));
     try std.testing.expectError(error.FileNotFound, dirRealpathAlloc(alloc, sub, ""));
+}
+
+test "joinWithoutCollapsing keeps parent segments and absolute inputs intact" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { dir: []const u8, rel: []const u8, want: []const u8 }{
+        .{ .dir = "/a/b", .rel = "link/../c", .want = "/a/b/link/../c" },
+        .{ .dir = "/a/b/", .rel = "../c", .want = "/a/b/../c" },
+        .{ .dir = "/", .rel = "a/../b", .want = "/a/../b" },
+        .{ .dir = "/a/b", .rel = "/x/link/../y", .want = "/x/link/../y" },
+        .{ .dir = "", .rel = "a/../b", .want = "a/../b" },
+    };
+    for (cases) |c| {
+        const got = try joinWithoutCollapsing(alloc, c.dir, c.rel);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
 }

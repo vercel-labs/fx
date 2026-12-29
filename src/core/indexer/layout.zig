@@ -30,7 +30,10 @@ const DiscoverError = error{ OutOfMemory, InvalidGitFile };
 /// `.git` directory that is not a git directory is skipped.
 pub fn discover(arena: Allocator, start: []const u8) DiscoverError!?Layout {
     std.debug.assert(std.Io.Dir.path.isAbsolute(start));
-    const normalized = try std.Io.Dir.path.resolveAlloc(arena, &.{start});
+    const normalized = io_mod.realpathAlloc(arena, start) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     var candidate: []const u8 = normalized;
     while (true) {
         if (try layoutAt(arena, candidate)) |found| {
@@ -90,6 +93,14 @@ fn layoutAt(arena: Allocator, dir: []const u8) DiscoverError!?Layout {
     }
 }
 
+fn resolveDiskPath(arena: Allocator, base: []const u8, raw: []const u8) Allocator.Error!?[]const u8 {
+    const joined = try io_mod.joinWithoutCollapsing(arena, base, raw);
+    return io_mod.realpathAlloc(arena, joined) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
+
 /// git's read_gitfile: `gitdir: <path>`, relative to the `.git` file's
 /// directory.
 fn readGitFile(arena: Allocator, dir: []const u8, dot_git: []const u8) Allocator.Error!?[]const u8 {
@@ -101,7 +112,7 @@ fn readGitFile(arena: Allocator, dir: []const u8, dot_git: []const u8) Allocator
     if (!std.mem.startsWith(u8, content, prefix)) return null;
     const raw = std.mem.trimEnd(u8, content[prefix.len..], " \t\r\n");
     if (raw.len == 0 or std.mem.findScalar(u8, raw, 0) != null) return null;
-    return try std.Io.Dir.path.resolveAlloc(arena, &.{ dir, raw });
+    return resolveDiskPath(arena, dir, raw);
 }
 
 const GitDirs = struct { git_dir: []const u8, common_dir: []const u8 };
@@ -124,7 +135,7 @@ fn gitDirs(arena: Allocator, git_dir: []const u8) Allocator.Error!?GitDirs {
         .content => |bytes| blk: {
             const raw = std.mem.trimEnd(u8, bytes, " \t\r\n");
             if (raw.len == 0 or std.mem.findScalar(u8, raw, 0) != null) return null;
-            break :blk try std.Io.Dir.path.resolveAlloc(arena, &.{ git_dir, raw });
+            break :blk try resolveDiskPath(arena, git_dir, raw) orelse return null;
         },
         .missing => git_dir,
         .unavailable => return null,
@@ -301,4 +312,149 @@ test "git config null byte rejected in gitdir and commondir" {
     try std.testing.expectEqual(@as(?[]const u8, null), try readGitFile(arena, wt_dir, wt_dot_git));
     try std.testing.expectError(error.InvalidGitFile, discover(arena, wt_dir));
     try std.testing.expectError(error.InvalidGitFile, discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "wt2" })));
+}
+
+test "layout discovery resolves symlinks before parent segments in gitdir, commondir, and start" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(std.testing.io, "a/b");
+    try tmp.dir.createDirPath(std.testing.io, "a/sub");
+    try tmp.dir.createDirPath(std.testing.io, "repo/sub");
+    try makeTestRepo(tmp.dir, "a/real_git");
+    try writeTestFile(tmp.dir, "a/real_git/HEAD", "ref: refs/heads/target\n");
+    try makeTestRepo(tmp.dir, "repo/real_git");
+    try writeTestFile(tmp.dir, "repo/real_git/HEAD", "ref: refs/heads/lexical\n");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const ab = try std.Io.Dir.path.join(arena, &.{ root, "a/b" });
+    const real_git = try std.Io.Dir.path.join(arena, &.{ root, "a/real_git" });
+    try tmp.dir.symLink(std.testing.io, ab, "repo/link", .{ .is_directory = true });
+
+    // Relative gitdir: symlink must resolve before `..`.
+    try writeTestFile(tmp.dir, "repo/.git", "gitdir: link/../real_git\n");
+    const rel = (try discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "repo" }))).?;
+    try std.testing.expectEqualStrings(real_git, rel.git_dir);
+    try std.testing.expectEqualStrings(real_git, rel.common_dir);
+    try std.testing.expectEqualStrings("target", (try currentBranch(arena, rel)).?);
+
+    // Absolute gitdir containing a symlink followed by `..`.
+    try writeTestFile(tmp.dir, "repo_abs/.git", try arena.print("gitdir: {s}/repo/link/../real_git\n", .{root}));
+    const abs = (try discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "repo_abs" }))).?;
+    try std.testing.expectEqualStrings(real_git, abs.git_dir);
+    try std.testing.expectEqualStrings(real_git, abs.common_dir);
+
+    // Relative commondir containing a symlink followed by `..`.
+    try makeTestRepo(tmp.dir, "a/real_common");
+    try makeTestRepo(tmp.dir, "wt_git/real_common");
+    try writeTestFile(tmp.dir, "wt_git/HEAD", "ref: refs/heads/wt-branch\n");
+    try tmp.dir.symLink(std.testing.io, ab, "wt_git/clink", .{ .is_directory = true });
+    try writeTestFile(tmp.dir, "wt_git/commondir", "clink/../real_common\n");
+    try writeTestFile(tmp.dir, "wt/.git", "gitdir: ../wt_git\n");
+    const real_common = try std.Io.Dir.path.join(arena, &.{ root, "a/real_common" });
+    const wt = (try discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "wt" }))).?;
+    try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ root, "wt_git" }), wt.git_dir);
+    try std.testing.expectEqualStrings(real_common, wt.common_dir);
+
+    // Symlinked `.git` directory keeps its `.git` basename while commondir resolves canonically.
+    try tmp.dir.createDirPath(std.testing.io, "sym_repo");
+    try tmp.dir.symLink(std.testing.io, "../wt_git", "sym_repo/.git", .{ .is_directory = true });
+    const sym_dot_git = try std.Io.Dir.path.join(arena, &.{ root, "sym_repo/.git" });
+    const sym = (try discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "sym_repo" }))).?;
+    try std.testing.expectEqualStrings(sym_dot_git, sym.git_dir);
+    try std.testing.expectEqualStrings(real_common, sym.common_dir);
+
+    // Start directory containing a symlink followed by `..` follows disk layout.
+    try makeTestRepo(tmp.dir, "a/.git");
+    const via_start = (try discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "repo/link/../sub" }))).?;
+    try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ root, "a" }), via_start.worktree_root);
+    try std.testing.expectEqualStrings("sub", via_start.prefix);
+
+    // Dangling gitdir, dangling commondir, and nonexistent start.
+    try writeTestFile(tmp.dir, "dang_gd/.git", "gitdir: ../repo/link/../missing\n");
+    try std.testing.expectError(error.InvalidGitFile, discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "dang_gd" })));
+    try writeTestFile(tmp.dir, "dang_wt_git/HEAD", "ref: refs/heads/main\n");
+    try tmp.dir.symLink(std.testing.io, ab, "dang_wt_git/clink", .{ .is_directory = true });
+    try writeTestFile(tmp.dir, "dang_wt_git/commondir", "clink/../missing\n");
+    try writeTestFile(tmp.dir, "dang_wt/.git", "gitdir: ../dang_wt_git\n");
+    try std.testing.expectError(error.InvalidGitFile, discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "dang_wt" })));
+    try std.testing.expectEqual(@as(?Layout, null), try discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "repo/link/../no_such_dir" })));
+}
+
+test "layout discovery seeded fuzz resolves randomized symlink and parent paths" {
+    const seed: u64 = 0x2026_1229;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(std.testing.io, "deep/x/y");
+    try tmp.dir.createDirPath(std.testing.io, "alt/p/q");
+    try tmp.dir.createDirPath(std.testing.io, "ws/nest");
+    try makeTestRepo(tmp.dir, "deep/real_gd");
+    try makeTestRepo(tmp.dir, "deep/x/real_cm");
+    try makeTestRepo(tmp.dir, "alt/real_gd");
+    try makeTestRepo(tmp.dir, "alt/p/real_cm");
+    try makeTestRepo(tmp.dir, "deep/real_gd/real_cm");
+    try makeTestRepo(tmp.dir, "alt/real_gd/real_cm");
+    try makeTestRepo(tmp.dir, "real_gd");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "deep/x/y" }), "ws/to_deep", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "alt/p/q" }), "ws/to_alt", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "deep/x/y" }), "deep/real_gd/c_deep", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "alt/p/q" }), "deep/real_gd/c_alt", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "deep/x/y" }), "alt/real_gd/c_deep", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "alt/p/q" }), "alt/real_gd/c_alt", .{ .is_directory = true });
+
+    const ws_dir = try std.Io.Dir.path.join(arena, &.{ root, "ws" });
+    const gd_paths = [_]struct { rel: []const u8, want: ?[]const u8 }{
+        .{ .rel = "to_deep/../../real_gd", .want = try std.Io.Dir.path.join(arena, &.{ root, "deep/real_gd" }) },
+        .{ .rel = "to_alt/../../real_gd", .want = try std.Io.Dir.path.join(arena, &.{ root, "alt/real_gd" }) },
+        .{ .rel = "nest/../to_deep/../../real_gd", .want = try std.Io.Dir.path.join(arena, &.{ root, "deep/real_gd" }) },
+        .{ .rel = "to_deep/../../missing_gd", .want = null },
+    };
+    const cm_paths = [_]struct { rel: []const u8, want: ?[]const u8 }{
+        .{ .rel = "c_deep/../real_cm", .want = try std.Io.Dir.path.join(arena, &.{ root, "deep/x/real_cm" }) },
+        .{ .rel = "c_alt/../real_cm", .want = try std.Io.Dir.path.join(arena, &.{ root, "alt/p/real_cm" }) },
+        .{ .rel = "c_deep/../missing_cm", .want = null },
+    };
+    for (0..256) |_| {
+        const g = gd_paths[rng.uintLessThan(usize, gd_paths.len)];
+        const is_abs = rng.boolean();
+        const gd_text = if (is_abs)
+            try arena.print("gitdir: {s}/{s}\n", .{ ws_dir, g.rel })
+        else
+            try arena.print("gitdir: {s}\n", .{g.rel});
+        try writeTestFile(tmp.dir, "ws/.git", gd_text);
+        const use_cm = rng.boolean();
+        const c = cm_paths[rng.uintLessThan(usize, cm_paths.len)];
+        if (g.want) |want_gd| {
+            const cm_file = try std.Io.Dir.path.join(arena, &.{ want_gd, "commondir" });
+            if (use_cm) {
+                const cm_text = if (rng.boolean())
+                    try arena.print("{s}/{s}\n", .{ want_gd, c.rel })
+                else
+                    try arena.print("{s}\n", .{c.rel});
+                try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cm_file, .data = cm_text });
+            } else {
+                std.Io.Dir.cwd().deleteFile(std.testing.io, cm_file) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
+            }
+        }
+        const got = discover(arena, ws_dir);
+        if (g.want == null or (use_cm and c.want == null)) {
+            try std.testing.expectError(error.InvalidGitFile, got);
+        } else {
+            const found = (try got).?;
+            try std.testing.expectEqualStrings(g.want.?, found.git_dir);
+            try std.testing.expectEqualStrings(if (use_cm) c.want.? else g.want.?, found.common_dir);
+        }
+    }
 }
