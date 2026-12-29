@@ -1710,7 +1710,7 @@ fn handleLoadFailure(
 
 pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     var params_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(params_arena);
+    defer mem_utils.deinit_arena_ref(&params_arena);
     const params = parseListSessionsParams(params_arena.allocator(), msg) catch
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -2081,7 +2081,7 @@ fn sendExecutionHistory(
     if (execution.isEmpty()) return;
     const state = out.state;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const frames_arena = out.scratch orelse &arena_state;
     defer if (out.scratch) |scratch| {
         _ = scratch.reset(.{ .retain_with_limit = replay_scratch_kept_bytes });

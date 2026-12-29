@@ -1481,7 +1481,7 @@ const ResumeRerun = struct {
     pub fn run(self: ResumeRerun, alloc: Allocator, call: types.ToolCall) !?tool_dispatch.ToolResult {
         const provider = hostToolProvider(self.ctx.state) orelse return null;
         var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena_state);
+        defer mem_utils.deinit_arena_ref(&arena_state);
         const acp_id = try pendingToolCallId(self.ctx, arena_state.allocator(), call);
         if (self.ctx.observer) |observer| observer.emit(.{ .tool_start = .{ .call = call, .rerun = true } });
         const outcome = provider.call(alloc, call.name, call.id, call.arguments_json, self.max_result_bytes, self.cancel_flag) catch |err| {
@@ -1535,7 +1535,7 @@ fn callHostToolWithSchemaTypes(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const state: *server.ServerState = @ptrCast(@alignCast(raw_state));
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const sent = try hostToolArguments(arena_state.allocator(), state.host_tools.dynamic_tools, name, arguments_json);
     if (comptime host_target.is_wasm) {
         const result = js_host_tools.provider().call(alloc, name, call_id, sent, max_result_bytes, cancel_flag);
@@ -1915,7 +1915,7 @@ const AcpQuestionAsker = struct {
     fn ask(raw: ?*anyopaque, alloc: Allocator, entries: []const types.QuestionBatchEntry) anyerror!?[][]u8 {
         const self: *AcpQuestionAsker = @ptrCast(@alignCast(raw.?));
         var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena_state);
+        defer mem_utils.deinit_arena_ref(&arena_state);
         const arena = arena_state.allocator();
         const requests = try question_form.requestsJson(arena, entries);
         const cancel_flag = self.responder.operation_cancel_flag;
@@ -2582,7 +2582,7 @@ fn handleManualCompact(
     );
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
 
     var sign_in = try TurnSignIn.capture(alloc, state, session);
@@ -2939,7 +2939,7 @@ const PromptExitScope = struct {
         if (self.complete_title_task and self.session.title_task != null) {
             completeAcpTitleTask(self.state, self.session);
         }
-        if (self.dynamic_tool_arena) |arena| mem_utils.deinit_arena(arena.*);
+        if (self.dynamic_tool_arena) |arena| mem_utils.deinit_arena_ref(arena);
         if (self.first_grants) |grants| types.freePermissionGrantSlice(self.alloc, grants);
         if (self.sign_in) |s| s.deinit(self.alloc);
         if (self.authorized_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
@@ -4802,7 +4802,7 @@ fn publishSteeringReplay(ctx: *AcpContext, text: []const u8, request_id: ?jsonrp
 fn releaseAgentTerminalLease(raw_ctx: *anyopaque, session_id: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var sign_in = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(sign_in);
+    defer mem_utils.deinit_arena_ref(&sign_in);
     return tool_runtime.release_agent_terminal_lease(try ctx.toolContext(sign_in.allocator()), session_id);
 }
 
@@ -4858,7 +4858,7 @@ fn resolveModelCapabilities(
     const route = ctx.routeView(session);
     const bundle = ctx.state.cfg.provider_set.select(route.provider);
     var sign_in_arena = std.heap.ArenaAllocator.init(ctx.state.alloc);
-    defer mem_utils.deinit_arena(sign_in_arena);
+    defer mem_utils.deinit_arena_ref(&sign_in_arena);
     const sign_in = ctx.toolSignIn(sign_in_arena.allocator()) catch |err| {
         debug_trace.logf("acp", "event=model_capabilities_fallback reason=sign_in_copy_failed err={t}", .{err});
         return bundle.fallbackModelCapabilities(model);
@@ -4896,7 +4896,7 @@ fn resolveModelOverride(
     const bundle = ctx.state.cfg.provider_set.select(route.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     var sign_in_arena = std.heap.ArenaAllocator.init(ctx.state.alloc);
-    defer mem_utils.deinit_arena(sign_in_arena);
+    defer mem_utils.deinit_arena_ref(&sign_in_arena);
     const sign_in = try ctx.toolSignIn(sign_in_arena.allocator());
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
     _ = ctx.capabilityResolver().resolveWithin(
@@ -5025,14 +5025,14 @@ fn appendStaticContext(raw_ctx: *anyopaque, arena: Allocator, messages: *std.Arr
 fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(copy);
+    defer mem_utils.deinit_arena_ref(&copy);
     return tool_runtime.snapshotMcpDefinition(try ctx.toolContext(copy.allocator()), arena, name, known);
 }
 
 fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(copy);
+    defer mem_utils.deinit_arena_ref(&copy);
     return tool_runtime.resolveUnselectedMcpTool(try ctx.toolContext(copy.allocator()), arena, name);
 }
 
@@ -5045,14 +5045,14 @@ fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) 
         }
     }
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(copy);
+    defer mem_utils.deinit_arena_ref(&copy);
     return tool_runtime.validateToolCallTexts(try ctx.toolContext(copy.allocator()), arena, call);
 }
 
 fn checkToolAvailability(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(copy);
+    defer mem_utils.deinit_arena_ref(&copy);
     return tool_runtime.checkToolAvailability(try ctx.toolContext(copy.allocator()), arena, call);
 }
 
@@ -5072,7 +5072,7 @@ fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, a
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(copy);
+    defer mem_utils.deinit_arena_ref(&copy);
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
     const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
@@ -5091,7 +5091,7 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(copy);
+    defer mem_utils.deinit_arena_ref(&copy);
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
     tool_ctx.mcp_review_schema_json = mcp_review_schema_json;
@@ -5119,7 +5119,7 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
 fn instructionReadAllowed(raw_ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(copy);
+    defer mem_utils.deinit_arena_ref(&copy);
     const tool_ctx = try ctx.toolContext(copy.allocator());
     const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
     return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live_authority), arena, path, permission_mode, merged_grants);
@@ -5296,7 +5296,7 @@ fn askAcpPermission(
     try writeValidatedToolArguments(alloc, &validated_arguments.writer, asked_call.arguments_json);
 
     var pending_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(pending_arena);
+    defer mem_utils.deinit_arena_ref(&pending_arena);
     // A request asks again in each turn until one answers, so each turn's
     // card has its own id.
     var call = asked_call;
@@ -5459,7 +5459,7 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
 fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(copy);
+    defer mem_utils.deinit_arena_ref(&copy);
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
         try ctx.toolContext(copy.allocator()),
         advertised_dynamic_tool_names,
@@ -5470,7 +5470,7 @@ fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, a
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(copy);
+    defer mem_utils.deinit_arena_ref(&copy);
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
         try ctx.toolContext(copy.allocator()),
         advertised_dynamic_tool_names,
@@ -5515,7 +5515,7 @@ fn executeToolCall(
     // The call's own copy of the sign-in lives in this arena, which frees it on
     // every path: success, error, and cancel.
     var tool_sign_in = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(tool_sign_in);
+    defer mem_utils.deinit_arena_ref(&tool_sign_in);
     var tool_ctx = try ctx.toolContext(tool_sign_in.allocator());
     var elicitation_responder = AcpElicitationResponderContext{
         .acp = ctx,
@@ -5988,7 +5988,7 @@ const AcpUnansweredApprovalCheck = struct {
     fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!subagent_tool_host.ApprovalVerdict {
         const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
         var copy = std.heap.ArenaAllocator.init(self.ctx.alloc);
-        defer mem_utils.deinit_arena(copy);
+        defer mem_utils.deinit_arena_ref(&copy);
         var tool_ctx = try self.ctx.toolContext(copy.allocator());
         tool_ctx.session_grants = tool_ctx.permission_grants;
         tool_ctx.advertised_dynamic_tool_names = self.advertised_dynamic_tool_names;
@@ -6483,7 +6483,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             const tool_name = provisional.tool_name orelse return;
             if (!tool_presentation.isProviderSearchAlias(tool_name)) return;
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
-            defer mem_utils.deinit_arena(arena_state);
+            defer mem_utils.deinit_arena_ref(&arena_state);
             _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
                 .id = provisional.id.call_id,
                 .name = tool_name,
@@ -6495,7 +6495,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             // Startless streamed provider-search results open their row here; do not latch `.tools` for them.
             if (ctx.state.cfg.minimalKernel() and !tool_presentation.isProviderSearchAlias(started.tool_name)) server.noteSteeringTool(ctx.state, started.id.call_id, true);
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
-            defer mem_utils.deinit_arena(arena_state);
+            defer mem_utils.deinit_arena_ref(&arena_state);
             _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
                 .id = started.id.call_id,
                 .name = started.tool_name,
