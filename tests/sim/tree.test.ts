@@ -45,3 +45,45 @@ test("a subagent's steps stay in its own turn, also when both run at once", () =
   const mixed = good.flatMap((e, i) => [e, child[i]!]);
   expect(compare(mixed, expected + expected.replace("turn", "subagent turn"))).toBeUndefined();
 });
+test("a recovery wait, the person's answer, and fx's own poll show under the step that waited", () => {
+  const wait = { event: "failed", status: "need_user", send: "false" };
+  const answer = { event: "user_continue", status: "none", send: "true" };
+  const poll = { event: "tick", status: "need_user", send: "true" };
+  const withWait = [...good.slice(0, 4), log("step", { ...at, ...wait }), log("step", { ...at, ...answer }), log("step", { ...at, ...poll }), ...good.slice(4)];
+  expect(compare(withWait, `
+    turn
+      step 1
+        chat saved
+        request sent
+        needs the user
+        user sends again
+        fx sends again on its own
+        tool shell
+          permission: once
+          tool starts
+      turn ends
+  `)).toBeUndefined();
+});
+test("a recovery tick that changed only the countdown leaves the tree alone", () => {
+  const tick = { event: "tick", status: "need_user", send: "false" };
+  expect(compare([...good.slice(0, 4), log("step", { ...at, ...tick }), ...good.slice(4)], expected)).toBeUndefined();
+});
+test("a recovery wait in the wrong place fails", () => {
+  const wait = log("step", { ...at, event: "failed", status: "need_user", send: "false" });
+  const moved = [...good.slice(0, 2), wait, ...good.slice(2)];
+  expect(compare(moved, expected)).toContain("needs the user   <- fx did this");
+});
+test("a content filter resend shows under the step that resends", () => {
+  const resend = log("content_filter_resend", { ...at, attempt: "2", model: "anthropic/claude-opus-5.5" });
+  expect(compare([...good.slice(0, 4), resend, ...good.slice(4)], `
+    turn
+      step 1
+        chat saved
+        request sent
+        content filter blocked, sends again
+        tool shell
+          permission: once
+          tool starts
+      turn ends
+  `)).toBeUndefined();
+});

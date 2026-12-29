@@ -88,7 +88,7 @@ pub const Renamer = struct {
             self.has_alloc = true;
         }
         const pending = createPending(self.alloc, label, target, req.workspace_root) catch |err| {
-            debug_trace.logf(trace_scope, "rename request dropped error={s}", .{@errorName(err)});
+            debug_trace.logf(trace_scope, "rename request dropped error={t}", .{err});
             return;
         };
         const last_task_ended = self.enqueue(pending);
@@ -162,7 +162,7 @@ pub const Renamer = struct {
         self.awaitTask();
         finished_wait.end();
         self.future = io_mod.getIo().concurrent(run, .{self}) catch |err| {
-            debug_trace.logf(trace_scope, "rename task did not start error={s}", .{@errorName(err)});
+            debug_trace.logf(trace_scope, "rename task did not start error={t}", .{err});
             const io = io_mod.getIo();
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);

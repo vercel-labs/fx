@@ -7,6 +7,7 @@ scripts.tests.test_check_architecture_ratchet
 scripts.tests.test_check_boundaries
 scripts.tests.test_check_cli_shape
 scripts.tests.test_check_declaration_use
+scripts.tests.test_check_forbidden_symbols
 scripts.tests.test_check_provider_versions
 scripts.tests.test_check_static_tls
 scripts.tests.test_check_test_sleeps
@@ -46,6 +47,7 @@ scripts.tests.test_select_checks
 scripts.tests.test_shell_paths
 scripts.tests.test_shellcheck_list
 scripts.tests.test_signed_macos
+scripts.tests.test_split_opt_build
 scripts.tests.test_themes
 scripts.tests.test_tla_auth_check
 scripts.tests.test_tla_verdict_tables

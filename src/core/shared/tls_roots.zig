@@ -32,11 +32,12 @@ const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp) Bu
 const cache_ttl_ms: i64 = 6 * std.time.ms_per_hour;
 /// Process-long allocator for the cached immutable root bundle so clients
 /// backed by `std.testing.allocator` or `secret.Wiping` keep independent
-/// ownership, while single-threaded and WASM targets avoid `smp_allocator`.
-const cache_allocator: std.mem.Allocator = if (builtin.single_threaded or builtin.target.cpu.arch.isWasm())
-    std.heap.page_allocator
+/// ownership, using `c_allocator` on non-WASM libc builds and `page_allocator`
+/// otherwise.
+const cache_allocator: std.mem.Allocator = if (builtin.link_libc and !builtin.target.cpu.arch.isWasm())
+    std.heap.c_allocator
 else
-    std.heap.smp_allocator;
+    std.heap.page_allocator;
 
 const CertFileStat = struct {
     inode: std.Io.File.INode,
