@@ -2278,18 +2278,10 @@ pub fn Runtime(comptime App: type) type {
                                 if (!isSubagent(app, agent)) app.returnLentQuestion();
                             }
                             const was_active = agent.question_prompt.isActive();
-<<<<<<< HEAD
-                            const sync_res = if (comptime @hasDecl(@TypeOf(agent.question_prompt), "syncFromOptions"))
-                                agent.question_prompt.syncFromOptions(app.alloc, question_snapshot.entries, question_snapshot.source != .route_recovery)
-                            else
-                                agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries);
-                            sync_res catch |err| {
-=======
                             (if (comptime @hasDecl(@TypeOf(agent.question_prompt), "syncFromOptions"))
                                 agent.question_prompt.syncFromOptions(app.alloc, question_snapshot.entries, question_snapshot.source != .route_recovery)
                             else
                                 agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries)) catch |err| {
->>>>>>> 794b6c169f
                                 try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                                 drain_owns_current = false;
                                 return err;
