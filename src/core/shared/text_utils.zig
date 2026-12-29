@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
+const sort_utils = @import("sort_utils.zig");
 const testing_allocator = @import("testing_allocator.zig");
 
 pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
@@ -16,6 +17,33 @@ pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.I
 noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
     if (value) |s| return writeJsonString(writer, s);
     return writer.writeAll("null");
+}
+
+/// Writes `value` as compact JSON with object keys sorted, so key order and spacing do not change the bytes.
+pub noinline fn writeSortedJson(arena: std.mem.Allocator, out: *std.Io.Writer, value: std.json.Value) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
+    switch (value) {
+        .object => |object| {
+            const keys = try arena.dupe([]const u8, object.keys());
+            sort_utils.sort([]const u8, keys, {}, sort_utils.lessThanBytes);
+            try out.writeByte('{');
+            for (keys, 0..) |key, index| {
+                if (index > 0) try out.writeByte(',');
+                try writeJsonCompact(key, out);
+                try out.writeByte(':');
+                try writeSortedJson(arena, out, object.get(key).?);
+            }
+            try out.writeByte('}');
+        },
+        .array => |array| {
+            try out.writeByte('[');
+            for (array.items, 0..) |item, index| {
+                if (index > 0) try out.writeByte(',');
+                try writeSortedJson(arena, out, item);
+            }
+            try out.writeByte(']');
+        },
+        else => try writeJsonCompact(value, out),
+    }
 }
 
 /// Appends arbitrary `bytes` as a quoted JSON string, escaping non-printable-ASCII

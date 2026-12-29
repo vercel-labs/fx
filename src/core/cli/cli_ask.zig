@@ -801,6 +801,7 @@ const RunOptions = struct {
     command_timeout_ms: ?usize = null,
     save_session: bool = true,
     resume_target: ?ResumeTarget = null,
+    launch_folder: ?[]const u8 = null,
     color_enabled: bool = true,
     provider_override: ?model_provider.ProviderId = null,
     model_override: ?[]const u8 = null,
@@ -2109,6 +2110,7 @@ fn runWithParsedOptions(
         .command_timeout_ms = options.timeout_ms,
         .save_session = !options.no_save,
         .resume_target = options.resume_target,
+        .launch_folder = launch_folder,
         .color_enabled = !no_color,
         .provider_override = options.agent.provider,
         .model_override = options.agent.model,
@@ -2962,7 +2964,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try ctx.checkCancellation();
     if (options.deps.load_mcp_host) |load_host| {
         ctx.mcp_host = try load_host(alloc, startup.workspace_root, ctx.toolRegistry(), .{ .questions = ctx.mcp_elicitation_capabilities });
-        if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h);
+        if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h, options.launch_folder);
     }
     try ctx.checkCancellation();
     const session_child_capability = ctx.sessionChildCapability();
@@ -5975,23 +5977,35 @@ fn emitCommandStatusEvent(ctx: *AskContext, call_id: []const u8, text: []const u
 /// Why a configured server isn't there, one `note:` line each, as `fx mcp
 /// list` says it; then one line naming the project servers still waiting
 /// for approval.
-fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
+noinline fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host, launch_folder: ?[]const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(ctx.alloc);
     defer arena.deinit();
-    for (try h.notesCopy(arena.allocator())) |note| {
+    const aa = arena.allocator();
+    for (try h.notesCopy(aa)) |note| {
         try ctx.writeStderr("note: ");
         try ctx.writeStderr(note);
         try ctx.writeStderr("\n");
     }
-    var listed = false;
-    for (h.runtime.servers()) |s| {
+    var count: usize = 0;
+    var first: []const u8 = "";
+    for (h.runtime.servers()) |*s| {
         if (s.held != .waiting_for_approval) continue;
-        try ctx.writeStderr(if (listed) ", " else "fx ask: skipped unapproved project MCP servers: ");
+        try ctx.writeStderr(if (count > 0) ", " else "fx ask: skipped unapproved project MCP servers: ");
         // Printable: `loadHost` skips a server whose name isn't.
         try ctx.writeStderr(s.name);
-        listed = true;
+        if (count == 0) first = s.name;
+        count += 1;
     }
-    if (listed) try ctx.writeStderr(". Approve with fx mcp approve <name> before retrying.\n");
+    if (count == 0) return;
+    const cwd = launch_folder orelse (io_mod.realpathAlloc(aa, ".") catch null);
+    try ctx.writeStderr(". Approve with: ");
+    if (cwd == null or !std.mem.eql(u8, cwd.?, ctx.workspace_root)) {
+        const root = try text_utils.encodeTerminalSafe(aa, ctx.workspace_root, 512);
+        try ctx.writeStderr(try mcp_verbs.commandLine(aa, "cd", &.{root.bytes}));
+        try ctx.writeStderr(" && ");
+    }
+    try ctx.writeStderr(try mcp_verbs.commandLine(aa, "fx", &.{ "mcp", "approve", if (count == 1) first else "--all" }));
+    try ctx.writeStderr("\n");
 }
 
 /// A question fx declined, as a warning in the transcript, where `fx ask` shows its other notices. The responder

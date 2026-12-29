@@ -12,6 +12,9 @@ const json_depth = @import("../shared/json_depth.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const project_config = @import("../mcp/project_config.zig");
+const workspace_config = @import("../mcp/workspace_config.zig");
+pub const formatChangedServer = project_config.formatChangedServer;
+pub const commandLine = @import("config.zig").commandLine;
 const config_file = @import("config_file.zig");
 const credentials = @import("credentials.zig");
 const kept_sign_outs = @import("kept_sign_outs.zig");
@@ -78,7 +81,7 @@ pub const Command = union(enum) {
     login: struct { name: []const u8, browser: bool },
     logout: []const u8,
     /// Null approves every project server.
-    approve: ?[]const u8,
+    approve: struct { name: ?[]const u8, expected: u64 = 0 },
     reject: []const u8,
     call: mcp_call_client.Command,
 };
@@ -220,7 +223,7 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
         },
         .approve => {
             if (all and n.len > 0) return usage(arena, verb, "{s} approve takes a NAME or --all, not both.", .{p});
-            if (all) return .{ .command = .{ .approve = null } };
+            if (all) return .{ .command = .{ .approve = .{ .name = null } } };
         },
         else => {},
     }
@@ -234,7 +237,7 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
         },
         .login => .{ .login = .{ .name = name, .browser = !no_browser } },
         .logout => .{ .logout = name },
-        .approve => .{ .approve = name },
+        .approve => .{ .approve = .{ .name = name } },
         .reject => .{ .reject = name },
         .list, .add, .call => unreachable,
     } };
@@ -598,7 +601,7 @@ pub fn menuCommand(item: menu.Run) Command {
     return switch (item.choice) {
         .login => .{ .login = .{ .name = item.server, .browser = true } },
         .logout => .{ .logout = item.server },
-        .approve => .{ .approve = item.server },
+        .approve => .{ .approve = .{ .name = item.server, .expected = item.expected } },
         .reject => .{ .reject = item.server },
         .remove => .{ .remove = .{
             .name = item.server,
@@ -729,8 +732,8 @@ fn executeCommand(c: Context, arena: Allocator, command: Command) !u8 {
         .remove => |r| remove(c, arena, r.name, r.file),
         .login => |l| login(c, arena, l.name, l.browser),
         .logout => |name| logout(c, arena, name),
-        .approve => |name| trust(c, arena, if (name) |n| .{ .approve = n } else .approve_all),
-        .reject => |name| trust(c, arena, .{ .reject = name }),
+        .approve => |a| trust(c, arena, a.name, false, a.expected),
+        .reject => |name| trust(c, arena, name, true, 0),
         .call => |asked| mcp_call_client.run(arena, io_mod.getIo(), c.out, c.err, asked),
     };
 }
@@ -1301,7 +1304,7 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     return 0;
 }
 
-fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) !u8 {
+noinline fn trust(c: Context, arena: Allocator, only: ?[]const u8, reject: bool, expected: u64) !u8 {
     const host = try c.hosts.get(c.hosts.context, null);
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
     const servers: []const @import("config.zig").Server = if (host) |h| h.runtime.servers() else &.{};
@@ -1309,23 +1312,37 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
     var targets: std.ArrayList(@import("config.zig").Server) = .empty;
     for (servers) |s| {
         if (s.source != .workspace) continue;
-        switch (action) {
-            .approve, .reject => |name| if (std.mem.eql(u8, s.name, name)) try targets.append(arena, s),
-            .approve_all => if (s.held != .rejected) try targets.append(arena, s),
-            .revoke_all, .reset => {},
-        }
+        if (only) |name| {
+            if (std.mem.eql(u8, s.name, name)) try targets.append(arena, s);
+        } else if (s.held != .rejected) try targets.append(arena, s);
     }
     if (targets.items.len == 0) {
-        switch (action) {
-            .approve, .reject => |name| try fmt_rt.print(c.err, "No project server named {s} in .mcp.json.\n", .{try safe(arena, name)}),
-            else => try fmt_rt.print(c.err, "No project servers are waiting for approval.\n", .{}),
-        }
+        if (only) |name| {
+            try fmt_rt.print(c.err, "No project server named {s} in .mcp.json.\n", .{try safe(arena, name)});
+        } else try fmt_rt.print(c.err, "No project servers are waiting for approval.\n", .{});
         return 1;
     }
     // `--all` approves each server shown here, so a server added later still
     // waits for approval.
-    for (0..if (action == .approve_all) targets.items.len else 1) |i| {
-        const one: project_config.ProjectMcpAction = if (action == .approve_all) .{ .approve = targets.items[i].name } else action;
+    for (targets.items) |s| {
+        if (!reject and expected != 0) {
+            var live: u64 = 0;
+            if (workspace_config.load(arena, c.workspace_root, .workspace, .{})) |ws_val| {
+                var ws = ws_val;
+                defer ws.deinit(arena);
+                for (ws.configs.items) |cfg| if (std.mem.eql(u8, cfg.name, s.name)) {
+                    live = cfg.fingerprint;
+                };
+            } else |_| {}
+            if (s.fingerprint != expected or live != expected) {
+                try fmt_rt.print(c.err, "{s}\n", .{try project_config.formatChangedServer(arena, s.name)});
+                return 1;
+            }
+        }
+        const one: project_config.ProjectMcpAction = if (reject) .{ .reject = s.name } else blk: {
+            if (s.fingerprint == 0) return 1;
+            break :blk .{ .approve = try project_config.formatEntry(arena, s.name, s.fingerprint) };
+        };
         var attempt = config_runtime.attemptProjectMcpMutation(arena, c.workspace_root, one);
         defer attempt.deinit(arena);
         switch (attempt) {
@@ -1338,13 +1355,14 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
     }
     c.hosts.changed(c.hosts.context);
     for (targets.items) |s| {
-        const verb = if (action == .reject) "Rejected" else "Approved";
+        const verb = if (reject) "Rejected" else "Approved";
         const target = s.command orelse s.url orelse "";
         const how = if (s.command != null) "runs" else "connects to";
-        if (action == .reject) {
+        if (reject) {
             try fmt_rt.print(c.out, "{s} {s}. fx won't start it in this project.\n", .{ verb, try safe(arena, s.name) });
         } else {
             try fmt_rt.print(c.out, "{s} {s}, which {s}: {s}\n", .{ verb, try safe(arena, s.name), how, try safe(arena, target) });
+            if (s.meta) |m| try fmt_rt.print(c.out, "  {s}\n", .{try safe(arena, m)});
         }
     }
     return 0;
@@ -1823,7 +1841,7 @@ test "menuCommand and runCommand dispatch leading-dash names without re-parsing"
         try testing.expectEqualStrings(name, logout_cmd.logout);
 
         const approve_cmd = menuCommand(.{ .choice = .approve, .server = name, .source = .workspace });
-        try testing.expectEqualStrings(name, approve_cmd.approve.?);
+        try testing.expectEqualStrings(name, approve_cmd.approve.name.?);
 
         const reject_cmd = menuCommand(.{ .choice = .reject, .server = name, .source = .workspace });
         try testing.expectEqualStrings(name, reject_cmd.reject);
@@ -2005,7 +2023,7 @@ test "parse reads every verb, with flags before --" {
     try testing.expectEqual(@as(?config_file.File, null), (try parseCli(a, &.{ "remove", "x" })).command.remove.file);
     try testing.expect(!(try parseCli(a, &.{ "login", "--no-browser", "x" })).command.login.browser);
     try testing.expectEqualStrings("x", (try parseCli(a, &.{ "logout", "x" })).command.logout);
-    try testing.expect((try parseCli(a, &.{ "approve", "--all" })).command.approve == null);
+    try testing.expect((try parseCli(a, &.{ "approve", "--all" })).command.approve.name == null);
     try testing.expectEqualStrings("x", (try parseCli(a, &.{ "reject", "x" })).command.reject);
     try testing.expectEqual(@as(?Verb, .add), (try parseCli(a, &.{ "add", "-h" })).command.help);
     try testing.expectEqual(@as(?Verb, null), (try parseCli(a, &.{})).command.help);
@@ -2479,7 +2497,7 @@ fn fuzzMcpServerNameAndMenuDispatch(_: void, smith: *std.testing.Smith) !void {
                 },
                 .logout => try testing.expectEqualStrings(name, cmd.logout),
                 .approve => {
-                    const target = cmd.approve orelse return error.TestExpectedEqual;
+                    const target = cmd.approve.name orelse return error.TestExpectedEqual;
                     try testing.expectEqualStrings(name, target);
                 },
                 .reject => try testing.expectEqualStrings(name, cmd.reject),

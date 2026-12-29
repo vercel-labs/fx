@@ -1034,17 +1034,18 @@ fn validateMutation(mutation: SettingsMutation) !void {
         .project_mcp => |project_mcp| {
             try validateWorkspaceRoot(project_mcp.workspace_root);
             switch (project_mcp.action) {
-                .approve, .reject => |name| {
-                    if (name.len == 0 or name.len > 1024 or
-                        !std.unicode.utf8ValidateSlice(name) or
-                        std.mem.findScalar(u8, name, 0) != null)
-                    {
-                        return error.InvalidDurableField;
-                    }
-                },
-                .approve_all, .revoke_all, .reset => {},
+                .approve, .reject => |entry| try validateProjectMcpEntry(entry),
+                .approve_all, .pin => |entries| for (entries) |entry| try validateProjectMcpEntry(entry),
+                .revoke_all, .reset => {},
             }
         },
+    }
+}
+
+noinline fn validateProjectMcpEntry(entry: []const u8) !void {
+    const name = project_config.splitEntry(entry).name;
+    if (name.len == 0 or name.len > 1024 or !std.unicode.utf8ValidateSlice(entry) or std.mem.findScalar(u8, entry, 0) != null) {
+        return error.InvalidDurableField;
     }
 }
 
@@ -2511,8 +2512,8 @@ fn validateCandidate(
         // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
         // (removeWorkspaceIfEmpty), so its absence is the valid result.
         .project_mcp => |project_mcp| switch (project_mcp.action) {
-            .reset, .revoke_all => true,
-            .approve, .reject, .approve_all => false,
+            .reset, .revoke_all, .approve_all, .pin => true,
+            .approve, .reject => false,
         },
         else => false,
     };

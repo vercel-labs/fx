@@ -1187,13 +1187,17 @@ fn loadProjectMcpConfigs(
         };
     defer choices.deinit(alloc);
 
-    var workspace = try workspace_config.load(
+    var workspace = try workspace_config.loadStamped(
         alloc,
         workspace_root,
         .workspace,
         choices.choices,
+        null,
+        false,
     );
     errdefer workspace.deinit(alloc);
+    _ = try builtin_mcp.pinLegacyWorkspaceConfigs(alloc, state.cfg.home_override orelse io_mod.homeDir(), workspace_root, choices.choices, workspace.configs.items);
+    try workspace_config.expand(alloc, &workspace);
     builtin_mcp.traceWorkspaceDiagnostics("ACP ", workspace.diagnostics.items);
     // Project servers run in the session's workspace, which a client `cwd`
     // may have moved away from the directory fx was launched in.

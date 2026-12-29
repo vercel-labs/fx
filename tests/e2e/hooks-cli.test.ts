@@ -295,14 +295,14 @@ describe("fx hook", () => {
     const settings = () => JSON.parse(readFileSync(settingsFile, "utf8"));
     writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
 
-    // No per-server choice first: after trust the folder's entry is the flag alone.
+    // No per-server choice first: after trust the folder's entry pins the current servers.
     expect((await hook(root, ["hook", "trust"])).code).toBe(0);
-    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true });
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^docs@[0-9a-f]{16}$/)] });
 
     const untrusted = await hook(root, ["hook", "untrust"]);
     expect(untrusted.stderr).toBe("");
     expect(untrusted.code).toBe(0);
-    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .mcp.json.");
+    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and all approved servers in .mcp.json.");
     expect(settings().workspaces?.[root.workspace]).toBeUndefined();
 
     // The file still reads as settings: the hook list and the MCP list work, and docs waits for approval again.
@@ -313,7 +313,7 @@ describe("fx hook", () => {
     expect(mcp.code).toBe(0);
     expect(mcp.stdout).toMatch(/docs.*waiting for approval/);
     expect((await hook(root, ["hook", "trust"])).code).toBe(0);
-    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true });
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^docs@[0-9a-f]{16}$/)] });
   });
 
   test("untrust also takes back the .mcp.json servers that trust turned on, and keeps each server's own choice", async () => {
@@ -330,12 +330,14 @@ describe("fx hook", () => {
     const trusted = await hook(root, ["hook", "trust"]);
     expect(trusted.code).toBe(0);
     expect(trusted.stdout).toContain("Trusted the servers in .mcp.json.");
-    expect(folderSettings().enableAllProjectMcpServers).toBe(true);
+    expect(folderSettings().enableAllProjectMcpServers).toBeUndefined();
+    expect(folderSettings().enabledMcpjsonServers).toEqual([expect.stringMatching(/^docs@[0-9a-f]{16}$/)]);
 
     const untrusted = await hook(root, ["hook", "untrust"]);
     expect(untrusted.code).toBe(0);
-    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .mcp.json.");
+    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and all approved servers in .mcp.json.");
     expect(folderSettings().enableAllProjectMcpServers ?? false).toBe(false);
+    expect(folderSettings().enabledMcpjsonServers).toBeUndefined();
     expect(folderSettings().disabledMcpjsonServers).toEqual(["other"]);
     expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "waits for trust"));
 

@@ -775,6 +775,7 @@ const ConfirmLine = struct { text: []const u8, style: enum { question, detail, t
 /// ends in a row that says how many it hides (`confirmRowFrom`). The drawn
 /// question and target are in the allocator `init` got.
 const Confirm = struct {
+    notice: []const u8 = "",
     question: []const u8 = "",
     detail: []const u8 = "",
     target: []const u8 = "",
@@ -797,11 +798,15 @@ const Confirm = struct {
             .login, .logout => std.mem.print(&asked_buf, "{s} {s}?", .{ c.label(), name }),
         } catch "Are you sure?";
         out.question = try drawnText(alloc, asked);
+        if (c == .approve and r.status.approval_changed) out.notice = try verbs.formatChangedServer(alloc, name);
         switch (c) {
             .remove => if (r.status.signed_in) {
                 out.detail = "Its saved login is deleted too.";
             },
-            .approve => out.target = try drawnText(alloc, r.target orelse ""),
+            .approve => {
+                out.target = try drawnText(alloc, r.target orelse "");
+                if (r.status.meta) |m| out.detail = try drawnText(alloc, m);
+            },
             else => {},
         }
     }
@@ -811,12 +816,10 @@ const Confirm = struct {
             c.blank = false;
             return .{ .text = "", .style = .detail };
         }
+        if (c.notice.len > 0) return .{ .text = nextWrapped(&c.notice, c.question_cols), .style = .question };
         if (c.question.len > 0) return .{ .text = nextWrapped(&c.question, c.question_cols), .style = .question };
-        if (c.detail.len > 0) {
-            defer c.detail = "";
-            return .{ .text = c.detail, .style = .detail };
-        }
         if (c.target.len > 0) return .{ .text = nextWrapped(&c.target, c.target_cols), .style = .target };
+        if (c.detail.len > 0) return .{ .text = nextWrapped(&c.detail, c.question_cols), .style = .detail };
         return null;
     }
 };
@@ -3335,4 +3338,35 @@ test "a server that needs a login says so, once" {
         \\  Its tools show here once you log in.
         \\
     , text);
+}
+
+test "approval confirm screen wraps changed notice and env/header names at row indent" {
+    const status: @FieldType(menu.Row, "status") = .{
+        .name = "docs",
+        .source = .workspace,
+        .transport = .stdio,
+        .state = .waiting_for_approval,
+        .approval_changed = true,
+        .meta = "env: API_KEY, SECOND_TOKEN · headers: X-Tenant",
+    };
+    const rows = [_]menu.Row{.{ .status = status, .target = "node ./docs-v2.js" }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    const text = try render(p, 48);
+    defer testing.allocator.free(text);
+    const changed_at = std.mem.find(u8, text, "The MCP server \"docs\" has changed").?;
+    const approve_at = std.mem.find(u8, text, "Approve docs for this project?").?;
+    const meta_at = std.mem.find(u8, text, "API_KEY").?;
+    try testing.expect(changed_at < approve_at and approve_at < meta_at);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    _ = lines.first();
+    var checked: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0 or std.mem.startsWith(u8, line, "    ")) continue;
+        try expectAtRowIndent(line);
+        checked += 1;
+    }
+    try testing.expect(checked >= 4);
 }

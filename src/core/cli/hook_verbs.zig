@@ -814,7 +814,7 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         _ = folder_trust.apply(alloc, home, &listed) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_trust", err);
     }
     if (has_mcp) {
-        var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .approve_all);
+        var attempt = config_runtime.attemptProjectMcpTrustAll(arena, ctx.workspace_root);
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |failure| {
@@ -856,8 +856,7 @@ fn projectMcpExists(arena: Allocator, workspace_root: []const u8) bool {
 }
 
 /// `fx hook untrust`: takes back what `fx hook trust` gave: this folder's trust, the approvals of its own hook files,
-/// and the flag that trusts every server in its .mcp.json. A server the person approved or rejected by itself keeps
-/// that choice.
+/// and all approved servers in its .mcp.json. Explicitly rejected servers stay rejected.
 fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
     const removed = folder_trust.untrust(alloc, home, ctx.workspace_root) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
     var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .revoke_all);

@@ -2,12 +2,14 @@ const std = @import("std");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const elicitation = @import("../mcp/elicitation.zig");
+const project_config = @import("../mcp/project_config.zig");
 const workspace_config = @import("../mcp/workspace_config.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_reload_job = @import("app_mcp_reload_job.zig");
@@ -156,6 +158,7 @@ pub const State = struct {
     process_exiting: std.atomic.Value(bool) = .init(false),
     /// Whether the startup notice for held project MCP servers has been checked.
     trust_line_checked: bool = false,
+    changed_notice_sig: u64 = 0,
 
     /// Loads the host at startup with `load`, which reloads use too. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
@@ -183,7 +186,9 @@ pub const State = struct {
         defer if (read) |stamp| {
             self.host_config_stamp = stamp;
         };
-        self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read }));
+        const next = try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read });
+        self.replaceHost(next);
+        self.warnChangedServers(next);
     }
 
     const RefreshCheck = enum {
@@ -352,6 +357,7 @@ pub const State = struct {
             .loaded => |next| {
                 // At exit a new host is still taken, so the exit stops it with the rest.
                 if (next != current) self.replaceHost(next);
+                if (servers == .start_servers) self.warnChangedServers(next);
                 // A host reloaded in place checks its new config itself (`Runtime.checkCommands`); a new one starts
                 // unchecked.
                 if (servers == .start_servers and next != current and self.commands_checked) self.checkHostCommands();
@@ -364,6 +370,20 @@ pub const State = struct {
             },
             .cancelled => {},
         }
+    }
+
+    noinline fn warnChangedServers(self: *State, host: ?*mcp_host.Host) void {
+        const servers = if (host) |h| h.runtime.servers() else &.{};
+        var sig: u64 = 0;
+        for (servers) |*s| if (s.approval_changed) {
+            sig +%= s.fingerprint;
+        };
+        if (sig == self.changed_notice_sig) return;
+        self.changed_notice_sig = sig;
+        const sink = self.host_sink orelse return;
+        for (servers) |*s| if (s.approval_changed) {
+            sink.push(mcp_verbs.formatChangedServer(std.heap.c_allocator, s.name) catch continue, true);
+        };
     }
 
     fn pushReloadFailure(self: *State, err: anyerror) void {
@@ -1027,7 +1047,7 @@ pub const State = struct {
             },
             .menu => |item| {
                 const server = try a.dupe(u8, item.server);
-                job.input = .{ .menu = .{ .choice = item.choice, .server = server, .source = item.source } };
+                job.input = .{ .menu = .{ .choice = item.choice, .server = server, .source = item.source, .expected = item.expected } };
             },
         }
         job.home = try a.dupe(u8, home);
@@ -1620,9 +1640,39 @@ fn projectFileHasServers(alloc: Allocator, workspace_root: []const u8) bool {
 
 pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
     for (servers) |s| {
-        if (s.source == .workspace and s.held == .waiting_for_approval) return true;
+        if (s.source == .workspace and s.held == .waiting_for_approval and !s.approval_changed) return true;
     }
     return false;
+}
+
+const TrustSnapshot = struct { entries: [][]u8 = &.{}, summary: []const u8 = "Trusted this folder. fx starts the approved servers in its .mcp.json now." };
+
+/// Reads `.mcp.json` once into `arena` and returns the non-rejected `name@16hex` entries and a 1-line summary.
+noinline fn prepareTrust(arena: Allocator, workspace_root: []const u8) !TrustSnapshot {
+    var ws = workspace_config.load(arena, workspace_root, .workspace, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{},
+    };
+    defer ws.deinit(arena);
+    var choices: project_config.ProjectMcpChoices = .{};
+    if (config_runtime.loadProjectMcpChoices(arena, workspace_root)) |loaded| choices = loaded.choices else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    var entries: std.ArrayList([]u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "Trusted this folder. Approved its MCP servers: ");
+    for (ws.configs.items) |*cfg| {
+        if (project_config.resolveAdmission(cfg.name, cfg.fingerprint, choices) == .rejected) continue;
+        try entries.append(arena, try project_config.formatEntry(arena, cfg.name, cfg.fingerprint));
+        if (entries.items.len <= 3) {
+            if (entries.items.len > 1) try out.appendSlice(arena, ", ");
+            const target = if (cfg.command) |cmd| try mcp_config.commandLine(arena, cmd, cfg.args) else cfg.url orelse "";
+            const name = try text_utils.encodeTerminalSafe(arena, cfg.name, 160);
+            const safe_target = try text_utils.encodeTerminalSafe(arena, target, 160);
+            try out.appendSlice(arena, try fmt_rt.allocPrint(arena, "{s} ({s})", .{ name.bytes, safe_target.bytes }));
+        }
+    }
+    if (entries.items.len == 0) return .{};
+    if (entries.items.len > 3) try out.appendSlice(arena, try fmt_rt.allocPrint(arena, " and {d} more", .{entries.items.len - 3}));
+    return .{ .entries = entries.items, .summary = out.items };
 }
 
 /// `/trust` for a folder whose hooks need no trust: trusts the servers of its .mcp.json in one step.
@@ -1640,7 +1690,10 @@ pub fn trustFolder(app: anytype) !void {
 
 /// Trusts every server in the folder's .mcp.json, and says so.
 pub fn trustProjectServers(app: anytype) !void {
-    try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .approve_all));
+    var arena: std.heap.ArenaAllocator = .init(app.alloc);
+    defer arena.deinit();
+    const snap = try prepareTrust(arena.allocator(), app.workspace_root);
+    try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .{ .approve_all = snap.entries }), snap.summary);
 }
 
 pub fn writeTrustRefusal(app: anytype, refusal: TrustRefusal) !void {
@@ -1654,7 +1707,7 @@ pub fn writeTrustRefusal(app: anytype, refusal: TrustRefusal) !void {
     }, true);
 }
 
-pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.CommitAttempt) !void {
+pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.CommitAttempt, summary: []const u8) !void {
     var attempt = attempt_value;
     defer attempt.deinit(app.alloc);
     switch (attempt) {
@@ -1679,7 +1732,7 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
     try app.writeDomainNotice(.{
         .topic = "mcp",
         .tone = .neutral,
-        .body = "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
+        .body = summary,
     }, true);
 }
 
@@ -3083,4 +3136,43 @@ test "a host swap while the sign-in after /mcp add runs keeps the old host until
         try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
     }
     try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+}
+
+test "prepareTrust formats 1, 3, and 5 servers into one line matching pinned entries" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { count: usize, want: []const u8 }{
+        .{ .count = 1, .want = "Trusted this folder. Approved its MCP servers: s1 (./run1)" },
+        .{ .count = 3, .want = "Trusted this folder. Approved its MCP servers: s1 (./run1), s2 (./run2), s3 (./run3)" },
+        .{ .count = 5, .want = "Trusted this folder. Approved its MCP servers: s1 (./run1), s2 (./run2), s3 (./run3) and 2 more" },
+    };
+    for (cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
+        try buf.appendSlice(alloc, "{\"mcpServers\":{");
+        for (1..c.count + 1) |i| {
+            if (i > 1) try buf.append(alloc, ',');
+            const part = try fmt_rt.allocPrint(alloc, "\"s{d}\":{{\"command\":\"./run{d}\"}}", .{ i, i });
+            defer alloc.free(part);
+            try buf.appendSlice(alloc, part);
+        }
+        try buf.appendSlice(alloc, "}}");
+        try writeTestFile(&tmp, "ws/.mcp.json", buf.items);
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws");
+        defer alloc.free(ws);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home);
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        io_mod.setEnvironMap(&env);
+        defer io_mod.resetEnvironForTest();
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const snap = try prepareTrust(arena.allocator(), ws);
+        try std.testing.expectEqual(c.count, snap.entries.len);
+        try std.testing.expectEqualStrings(c.want, snap.summary);
+    }
 }

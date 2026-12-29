@@ -4629,16 +4629,14 @@ test "trustFolder reloads host and writes neutral notice on success, and warning
     var app = FakeApp{ .alloc = std.testing.allocator };
     defer app.deinit();
 
-    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .outcome = .unchanged });
+    const ok_summary = "Trusted this folder. Approved its MCP servers: docs (node)";
+    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .outcome = .unchanged }, ok_summary);
     try std.testing.expectEqual(@as(usize, 1), app.reloaded);
     try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
-        app.notice_body.items,
-    );
+    try std.testing.expectEqualStrings(ok_summary, app.notice_body.items);
 
-    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .failure = .{ .err = error.AccessDenied } });
+    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .failure = .{ .err = error.AccessDenied } }, ok_summary);
     try std.testing.expectEqual(@as(usize, 1), app.reloaded);
     try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);

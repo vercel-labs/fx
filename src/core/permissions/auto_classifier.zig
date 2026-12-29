@@ -3224,18 +3224,20 @@ test "a reviewer refuses at its own entry a sign-in its provider does not take" 
 
 test "automatic review policy matches the tested provider-neutral artifact" {
     const expected_digest = [_]u8{
-        0xe5, 0x9a, 0xd2, 0x3f, 0xe7, 0xb8, 0x50, 0xbe,
-        0x72, 0x8d, 0x1b, 0x26, 0x68, 0x18, 0xb9, 0xb0,
-        0xec, 0x9c, 0xc3, 0x0d, 0x27, 0xbe, 0xf0, 0xcc,
-        0x21, 0x43, 0x3f, 0xc3, 0xbe, 0xe5, 0x55, 0x92,
+        0x4a, 0x67, 0xc3, 0x05, 0xae, 0x66, 0xdc, 0x39,
+        0xd1, 0xf8, 0xd9, 0xe2, 0xab, 0x91, 0x42, 0x0a,
+        0x2e, 0x8c, 0xc2, 0x76, 0xf8, 0xc7, 0x2e, 0x1a,
+        0x6e, 0x3a, 0xff, 0x5d, 0x33, 0x30, 0x88, 0x5b,
     };
     var actual_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     const template = reviewPolicyTemplate();
     std.crypto.hash.sha2.Sha256.hash(template, &actual_digest, .{});
 
     try std.testing.expectEqualStrings(@embedFile("review_policy_template.txt"), template);
-    try std.testing.expectEqual(@as(usize, 6312), template.len);
+    try std.testing.expectEqual(@as(usize, 6554), template.len);
     try std.testing.expectEqualSlices(u8, &expected_digest, &actual_digest);
+    try std.testing.expect(std.mem.find(u8, template, "AI_AGENT") != null);
+    try std.testing.expect(std.mem.find(u8, template, "fx mcp approve") != null);
     try std.testing.expect(std.mem.find(u8, template, "<review_data") == null);
     try std.testing.expect(std.mem.find(u8, template, "{{REVIEW_DATA}}") == null);
     try std.testing.expect(std.mem.endsWith(u8, template, "</permission_review>\n"));

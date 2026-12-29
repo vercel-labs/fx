@@ -2278,7 +2278,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   function trustSaved(settingsPath: string, repoKey: string): boolean {
     if (!existsSync(settingsPath)) return false;
     const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
-    return settings.workspaces?.[repoKey]?.enableAllProjectMcpServers === true;
+    const approved = settings.workspaces?.[repoKey]?.enabledMcpjsonServers;
+    return Array.isArray(approved) && approved.some((e: string) => /@[0-9a-f]{16}$/.test(e));
   }
 
   test(
@@ -2313,7 +2314,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
           15_000,
         );
         const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
-        expect(settings.workspaces[repoKey].enableAllProjectMcpServers).toBe(true);
+        expect(settings.workspaces[repoKey].enableAllProjectMcpServers).toBeUndefined();
+        expect(settings.workspaces[repoKey].enabledMcpjsonServers).toEqual([expect.stringMatching(/^project@[0-9a-f]{16}$/)]);
         await session.kill();
         session = null;
         rmSync(pidPath, { force: true });

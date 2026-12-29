@@ -9,6 +9,7 @@ const command_lex = @import("../shell_command/command_lex.zig");
 const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
+const project_config = @import("../mcp/project_config.zig");
 const slack = @import("slack.zig");
 const saved_tool_names = @import("saved_tool_names.zig");
 const share_key = @import("share_key.zig");
@@ -68,6 +69,9 @@ pub const Server = struct {
     /// Which file keeps the names of its tools from the last list fx got
     /// (`saved_tool_names.zig`): null for a server held back.
     list_key: ?saved_tool_names.Key = null,
+    fingerprint: u64 = 0,
+    approval_changed: bool = false,
+    meta: ?[]const u8 = null,
 
     /// What an HTTP server's login is saved under.
     pub fn credentialKey(s: Server) credentials.Key {
@@ -123,12 +127,12 @@ pub const Resolved = struct {
 };
 
 /// The command and its arguments as one line, quoting what a shell would split.
-fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
+pub noinline fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (0..args.len + 1) |k| {
         const word = if (k == 0) command else args[k - 1];
         if (k > 0) try out.append(arena, ' ');
-        const plain = word.len > 0 and std.mem.findAny(u8, word, command_lex.whitespace ++ "'\"$`\\") == null;
+        const plain = word.len > 0 and std.mem.findAny(u8, word, command_lex.whitespace ++ "'\"$`\\;|&()<>") == null;
         if (plain) {
             try out.appendSlice(arena, word);
             continue;
@@ -168,6 +172,9 @@ pub fn resolve(
             .callback_port = if (c.auth) |a| a.callback_port else null,
             .always_loaded = c.always_loaded,
             .workspace = if (c.source == .workspace) try arena.dupe(u8, workspace_root) else null,
+            .fingerprint = c.fingerprint,
+            .approval_changed = c.approval_changed,
+            .meta = if (c.source == .workspace) try project_config.formatMetaNames(arena, c) else null,
         };
         s.held = heldFor(c);
         is_shared.* = isShared(c, s.held);
@@ -242,7 +249,7 @@ pub fn resolve(
 /// `servers` copied into `arena`, which outlives them: a server's strings
 /// that equal the ones its namesake in `prior` has are shared, so taking a
 /// config that changed little again costs little more than the list.
-pub fn keepServers(arena: Allocator, servers: []const Server, prior: []const Server) Allocator.Error![]Server {
+pub noinline fn keepServers(arena: Allocator, servers: []const Server, prior: []const Server) Allocator.Error![]Server {
     const out = try arena.alloc(Server, servers.len);
     for (servers, out) |s, *o| {
         const old: ?Server = for (prior) |p| {
@@ -250,14 +257,14 @@ pub fn keepServers(arena: Allocator, servers: []const Server, prior: []const Ser
         } else null;
         o.* = s;
         o.name = if (old) |p| p.name else try arena.dupe(u8, s.name);
-        inline for (.{ "url", "command", "missing", "workspace" }) |field| {
+        inline for (.{ "url", "command", "missing", "workspace", "meta" }) |field| {
             @field(o, field) = try reuse(arena, @field(s, field), if (old) |p| @field(p, field) else null);
         }
     }
     return out;
 }
 
-fn reuse(arena: Allocator, value: ?[]const u8, old: ?[]const u8) Allocator.Error!?[]const u8 {
+noinline fn reuse(arena: Allocator, value: ?[]const u8, old: ?[]const u8) Allocator.Error!?[]const u8 {
     const v = value orelse return null;
     if (old) |o| if (std.mem.eql(u8, o, v)) return o;
     return try arena.dupe(u8, v);

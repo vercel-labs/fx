@@ -1038,7 +1038,7 @@ pub const HookUntrustSnapshot = struct {
             return try out.toOwnedSlice();
         }
         if (self.mcp) {
-            try w.writeAll("Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in ");
+            try w.writeAll("Removed the trust of this folder: its hooks and all approved servers in .mcp.json. They wait for approval again in ");
             try writeSafePath(alloc, w, self.folder);
             try w.writeAll(". Saved to ");
             try writeSafePath(alloc, w, self.file);
@@ -7733,7 +7733,7 @@ test "hook trust, untrust, and state render text and JSON" {
     const with_servers_text = try with_servers.render(alloc, .text);
     defer alloc.free(with_servers_text);
     try std.testing.expectEqualStrings(
-        "Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in /work/app. Saved to /home/visitor/.fx/hooks-trust.json.\n",
+        "Removed the trust of this folder: its hooks and all approved servers in .mcp.json. They wait for approval again in /work/app. Saved to /home/visitor/.fx/hooks-trust.json.\n",
         with_servers_text,
     );
 
@@ -8350,7 +8350,7 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
     // 4. HookUntrustSnapshot + HookStateSnapshot
     try expect.pair(
         HookUntrustSnapshot{ .folder = "/Users/example/w", .removed = true, .mcp = true, .file = "/Users/example/.fx/trust.json" },
-        "Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in /Users/example/w. Saved to /Users/example/.fx/trust.json.\n",
+        "Removed the trust of this folder: its hooks and all approved servers in .mcp.json. They wait for approval again in /Users/example/w. Saved to /Users/example/.fx/trust.json.\n",
         "{\"kind\":\"hook_untrust\",\"folder\":\"/Users/example/w\",\"removed\":true,\"mcp\":true,\"file\":\"/Users/example/.fx/trust.json\"}",
     );
     try expect.pair(

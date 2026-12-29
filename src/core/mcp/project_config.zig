@@ -30,7 +30,7 @@ pub const ProjectMcpChoices = struct {
     approved: [][]u8 = &.{},
     rejected: [][]u8 = &.{},
 
-    pub fn deinit(self: *ProjectMcpChoices, alloc: Allocator) void {
+    pub noinline fn deinit(self: *ProjectMcpChoices, alloc: Allocator) void {
         freeOwnedStrings(alloc, self.approved);
         freeOwnedStrings(alloc, self.rejected);
         self.* = undefined;
@@ -39,10 +39,11 @@ pub const ProjectMcpChoices = struct {
 
 pub const ProjectMcpAction = union(enum) {
     approve: []const u8,
+    pin: []const []const u8,
     reject: []const u8,
-    approve_all,
-    /// Takes back `approve_all` (`fx hook untrust`): every server waits for approval again, except one the person
-    /// approved or rejected by itself, which keeps that choice.
+    approve_all: []const []const u8,
+    /// Takes back `approve_all` (`fx hook untrust`): clears all approved project servers so they wait for
+    /// approval again, keeping only explicitly rejected ones.
     revoke_all,
     reset,
 };
@@ -73,6 +74,7 @@ const WorkspaceDiagnosticCause = enum {
     missing_environment_variable,
     environment_expansion_limit_exceeded,
     approved_rejected_overlap,
+    server_changed,
     /// Under "mcpServers" in a profile that also has "mcp".
     ignored_alias,
     /// A key the server sets that fx doesn't act on.
@@ -221,10 +223,17 @@ pub const WorkspaceDiagnostic = struct {
     }
 };
 
+pub noinline fn formatChangedServer(alloc: Allocator, name: []const u8) Allocator.Error![]u8 {
+    var encoded = try text_utils.encodeTerminalSafe(alloc, name, 160);
+    defer encoded.deinit(alloc);
+    return fmt_rt.allocPrint(alloc, "The MCP server \"{s}\" has changed since you approved it.", .{encoded.bytes});
+}
+
 pub fn renderWorkspaceDiagnostic(
     alloc: Allocator,
     diagnostic: WorkspaceDiagnostic,
 ) ![]u8 {
+    if (diagnostic.cause == .server_changed) return formatChangedServer(alloc, diagnostic.server_name orelse "unknown");
     var encoded_server = try text_utils.encodeTerminalSafe(
         alloc,
         diagnostic.server_name orelse "unknown",
@@ -348,7 +357,7 @@ pub const WorkspaceParseResult = struct {
     configs: std.ArrayList(McpServerConfig) = .empty,
     diagnostics: std.ArrayList(WorkspaceDiagnostic) = .empty,
 
-    pub fn deinit(self: *WorkspaceParseResult, alloc: Allocator) void {
+    pub noinline fn deinit(self: *WorkspaceParseResult, alloc: Allocator) void {
         for (self.configs.items) |*config| config.deinit(alloc);
         self.configs.deinit(alloc);
         for (self.diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
@@ -798,7 +807,7 @@ fn parseWorkspaceJsonWithEnvironment(
     return result;
 }
 
-fn parseWorkspaceJsonInternal(
+noinline fn parseWorkspaceJsonInternal(
     alloc: Allocator,
     json_text: []const u8,
     scope: mcp_contract.ConfigScope,
@@ -827,14 +836,13 @@ fn parseWorkspaceJsonInternal(
 
     var it = servers.object.iterator();
     while (it.next()) |entry| {
-        const admission = resolveAdmission(entry.key_ptr.*, choices);
-        const config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, .{
+        var config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, .{
             .source = .workspace,
             .scope = scope,
             .force_optional = true,
             .allow_stored_credentials = false,
             .allow_authorization_header = true,
-            .workspace_admission = admission,
+            .workspace_admission = .pending,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -842,11 +850,24 @@ fn parseWorkspaceJsonInternal(
                 continue;
             },
         };
-        result.configs.append(alloc, config) catch |err| {
-            var mutable = config;
-            mutable.deinit(alloc);
-            return err;
-        };
+        errdefer config.deinit(alloc);
+        const fp = try entryFingerprint(parsed.arena.allocator(), entry.value_ptr.*);
+        config.fingerprint = fp;
+        switch (resolveAdmission(config.name, fp, choices)) {
+            .approved => config.workspace_admission = .approved,
+            .legacy => {
+                config.workspace_admission = .approved;
+                config.needs_pin = true;
+            },
+            .changed => {
+                config.approval_changed = true;
+                try result.diagnostics.ensureUnusedCapacity(alloc, 1);
+                result.diagnostics.appendAssumeCapacity(.{ .server_name = try alloc.dupe(u8, config.name), .cause = .server_changed });
+            },
+            .rejected => config.workspace_admission = .rejected,
+            .pending => {},
+        }
+        try result.configs.append(alloc, config);
     }
     return result;
 }
@@ -1108,7 +1129,7 @@ fn expandOwnedMutableWorkspaceValue(
     return failure;
 }
 
-pub fn parseChoices(
+pub noinline fn parseChoices(
     alloc: Allocator,
     workspace_value: ?std.json.Value,
     diagnostics: *std.ArrayList(WorkspaceDiagnostic),
@@ -1137,8 +1158,9 @@ pub fn parseChoices(
     errdefer freeOwnedList(alloc, &normalized_approved);
     try normalized_approved.ensureTotalCapacity(alloc, approved.len);
     for (approved) |name| {
-        if (containsName(rejected, name)) {
-            const server_name = try alloc.dupe(u8, name);
+        const server = splitEntry(name).name;
+        if (containsName(rejected, server)) {
+            const server_name = try alloc.dupe(u8, server);
             errdefer mem_utils.free(alloc, server_name);
             try diagnostics.append(alloc, .{
                 .server_name = server_name,
@@ -1160,7 +1182,7 @@ pub fn parseChoices(
     };
 }
 
-pub fn applyAction(
+pub noinline fn applyAction(
     alloc: Allocator,
     current: ProjectMcpChoices,
     action: ProjectMcpAction,
@@ -1171,18 +1193,27 @@ pub fn applyAction(
     errdefer freeOwnedList(alloc, &rejected);
 
     switch (action) {
-        .approve => |name| {
+        .approve => |entry| {
             try appendNamesExcept(alloc, &approved, current.approved, null);
-            if (!containsName(approved.items, name)) try appendOwnedName(alloc, &approved, name);
-            try appendNamesExcept(alloc, &rejected, current.rejected, name);
+            try setApproved(alloc, &approved, entry);
+            try appendNamesExcept(alloc, &rejected, current.rejected, splitEntry(entry).name);
         },
         .reject => |name| {
-            try appendNamesExcept(alloc, &approved, current.approved, name);
+            try appendNamesExcept(alloc, &approved, current.approved, splitEntry(name).name);
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
             if (!containsName(rejected.items, name)) try appendOwnedName(alloc, &rejected, name);
         },
-        .approve_all, .revoke_all => {
+        .approve_all, .pin => |entries| {
             try appendNamesExcept(alloc, &approved, current.approved, null);
+            for (entries) |entry| {
+                const name = splitEntry(entry).name;
+                if (if (action == .approve_all) !containsName(current.rejected, name) else resolveAdmission(name, 2, current) == .legacy) {
+                    try setApproved(alloc, &approved, entry);
+                }
+            }
+            try appendNamesExcept(alloc, &rejected, current.rejected, null);
+        },
+        .revoke_all => {
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
         },
         .reset => {},
@@ -1194,8 +1225,7 @@ pub fn applyAction(
     return .{
         .choices = .{
             .enable_all = switch (action) {
-                .approve_all => true,
-                .revoke_all, .reset => false,
+                .approve_all, .pin, .revoke_all, .reset => false,
                 else => current.enable_all,
             },
             .approved = approved_slice,
@@ -1204,13 +1234,81 @@ pub fn applyAction(
     };
 }
 
-fn resolveAdmission(
+pub const Admission = enum { pending, approved, legacy, changed, rejected };
+
+pub noinline fn splitEntry(entry: []const u8) struct { name: []const u8, hash: u64 } {
+    const at = std.mem.findScalarLast(u8, entry, '@') orelse return .{ .name = entry, .hash = 0 };
+    if (at == 0 or entry.len - at != 17) return .{ .name = entry, .hash = 0 };
+    var h: u64 = 0;
+    for (entry[at + 1 ..]) |b| {
+        const d: u8 = if (b >= '0' and b <= '9') b - '0' else if (b >= 'a' and b <= 'f') b - 'a' + 10 else return .{ .name = entry, .hash = 0 };
+        h = (h << 4) | d;
+    }
+    return .{ .name = entry[0..at], .hash = if (h == 0) 2 else h };
+}
+
+pub noinline fn formatEntry(alloc: Allocator, name: []const u8, hash: u64) Allocator.Error![]u8 {
+    return fmt_rt.allocPrint(alloc, "{s}@{x:0>16}", .{ name, hash });
+}
+
+pub noinline fn formatEntries(alloc: Allocator, configs: []const McpServerConfig, only_needs_pin: bool) Allocator.Error![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer freeOwnedList(alloc, &out);
+    for (configs) |*cfg| {
+        if (only_needs_pin and !cfg.needs_pin) continue;
+        try out.append(alloc, try formatEntry(alloc, cfg.name, cfg.fingerprint));
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+pub noinline fn formatMetaNames(alloc: Allocator, c: *const McpServerConfig) Allocator.Error!?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var env = false;
+    for (c.env) |e| try appendMeta(alloc, &out, "env: ", &env, e.key);
+    for (c.header_env) |h| try appendMeta(alloc, &out, "env: ", &env, h.env);
+    inline for (.{ c.bearer_token_env, if (c.auth) |a| a.client_secret_env else null }) |v| if (v) |s| try appendMeta(alloc, &out, "env: ", &env, s);
+    var hdr = false;
+    const hlabel: []const u8 = if (env) " · headers: " else "headers: ";
+    for (c.headers) |h| try appendMeta(alloc, &out, hlabel, &hdr, h.name);
+    for (c.header_env) |h| try appendMeta(alloc, &out, hlabel, &hdr, h.name);
+    return if (out.items.len == 0) null else try out.toOwnedSlice(alloc);
+}
+
+noinline fn appendMeta(alloc: Allocator, out: *std.ArrayList(u8), label: []const u8, started: *bool, name: []const u8) Allocator.Error!void {
+    try out.appendSlice(alloc, if (started.*) ", " else label);
+    started.* = true;
+    try out.appendSlice(alloc, name);
+}
+
+noinline fn entryFingerprint(arena: Allocator, value: std.json.Value) Allocator.Error!u64 {
+    var buf: [256]u8 = undefined;
+    var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&buf);
+    hashing.hasher.update("fx-mcp-v1\x00");
+    text_utils.writeSortedJson(arena, &hashing.writer, value) catch return error.OutOfMemory;
+    hashing.writer.flush() catch return error.OutOfMemory;
+    return std.mem.readInt(u64, hashing.hasher.finalResult()[0..8], .big) | 1;
+}
+
+pub noinline fn resolveAdmission(
     name: []const u8,
+    fp: u64,
     choices: ProjectMcpChoices,
-) mcp_contract.WorkspaceAdmission {
+) Admission {
     if (containsName(choices.rejected, name)) return .rejected;
-    if (choices.enable_all or containsName(choices.approved, name)) return .approved;
-    return .pending;
+    var state: Admission = .pending;
+    for (choices.approved) |entry| {
+        const parts = splitEntry(entry);
+        if (!std.mem.eql(u8, parts.name, name)) continue;
+        if (parts.hash != 0) {
+            if (parts.hash != fp) return .changed;
+            state = .approved;
+        } else if (state == .pending) {
+            state = .legacy;
+        }
+    }
+    if (state == .pending and choices.enable_all) return .legacy;
+    return state;
 }
 
 pub fn mergeNative(
@@ -1867,19 +1965,30 @@ fn parseUniqueStringArray(alloc: Allocator, value: std.json.Value) ![][]u8 {
     return unique.toOwnedSlice(alloc);
 }
 
-fn appendNamesExcept(
+noinline fn setApproved(alloc: Allocator, approved: *std.ArrayList([]u8), entry: []const u8) !void {
+    const name = splitEntry(entry).name;
+    var i: usize = 0;
+    while (i < approved.items.len) {
+        if (std.mem.eql(u8, splitEntry(approved.items[i]).name, name)) {
+            alloc.free(approved.orderedRemove(i));
+        } else i += 1;
+    }
+    try appendOwnedName(alloc, approved, entry);
+}
+
+noinline fn appendNamesExcept(
     alloc: Allocator,
     output: *std.ArrayList([]u8),
     input: []const []const u8,
     excluded: ?[]const u8,
 ) !void {
     for (input) |name| {
-        if (excluded) |value| if (std.mem.eql(u8, name, value)) continue;
+        if (excluded) |value| if (std.mem.eql(u8, splitEntry(name).name, value)) continue;
         if (!containsName(output.items, name)) try appendOwnedName(alloc, output, name);
     }
 }
 
-fn appendOwnedName(
+noinline fn appendOwnedName(
     alloc: Allocator,
     output: *std.ArrayList([]u8),
     name: []const u8,
@@ -1901,7 +2010,7 @@ fn cloneStrings(alloc: Allocator, values: []const []const u8) ![][]u8 {
     return result;
 }
 
-fn containsName(values: []const []const u8, name: []const u8) bool {
+noinline fn containsName(values: []const []const u8, name: []const u8) bool {
     for (values) |value| if (std.mem.eql(u8, value, name)) return true;
     return false;
 }
@@ -1918,13 +2027,13 @@ fn deinitConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) voi
     configs.deinit(alloc);
 }
 
-fn freeOwnedStrings(alloc: Allocator, values: []const []const u8) void {
+pub noinline fn freeOwnedStrings(alloc: Allocator, values: []const []const u8) void {
     if (values.len == 0) return;
     for (values) |value| alloc.free(value);
     alloc.free(values);
 }
 
-fn freeOwnedList(alloc: Allocator, values: *std.ArrayList([]u8)) void {
+noinline fn freeOwnedList(alloc: Allocator, values: *std.ArrayList([]u8)) void {
     for (values.items) |value| alloc.free(value);
     values.deinit(alloc);
 }
@@ -2401,12 +2510,12 @@ test "choice transitions are normalized and reject precedence is stable" {
     defer current.deinit(alloc);
     var rejected = try applyAction(alloc, current, .{ .reject = "alpha" });
     defer rejected.choices.deinit(alloc);
-    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.rejected, resolveAdmission("alpha", rejected.choices));
-    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.approved, resolveAdmission("beta", rejected.choices));
+    try std.testing.expectEqual(Admission.rejected, resolveAdmission("alpha", 1, rejected.choices));
+    try std.testing.expectEqual(Admission.legacy, resolveAdmission("beta", 1, rejected.choices));
 
-    var approved = try applyAction(alloc, rejected.choices, .{ .approve = "alpha" });
+    var approved = try applyAction(alloc, rejected.choices, .{ .approve = "alpha@0000000000000001" });
     defer approved.choices.deinit(alloc);
-    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.approved, resolveAdmission("alpha", approved.choices));
+    try std.testing.expectEqual(Admission.approved, resolveAdmission("alpha", 1, approved.choices));
 }
 
 test "native merge keeps the primary whole entry" {
@@ -2646,7 +2755,7 @@ test "a note about a whole MCP config file names the file and why, not a server"
     }
 }
 
-test "revoke_all takes back approve_all and keeps each server's own choice" {
+test "revoke_all clears all approved servers and keeps rejected ones" {
     const alloc = std.testing.allocator;
     var approved = [_][]u8{@constCast("docs")};
     var rejected = [_][]u8{@constCast("other")};
@@ -2654,8 +2763,7 @@ test "revoke_all takes back approve_all and keeps each server's own choice" {
     var transition = try applyAction(alloc, current, .revoke_all);
     defer transition.choices.deinit(alloc);
     try std.testing.expect(!transition.choices.enable_all);
-    try std.testing.expectEqual(@as(usize, 1), transition.choices.approved.len);
-    try std.testing.expectEqualStrings("docs", transition.choices.approved[0]);
+    try std.testing.expectEqual(@as(usize, 0), transition.choices.approved.len);
     try std.testing.expectEqual(@as(usize, 1), transition.choices.rejected.len);
     try std.testing.expectEqualStrings("other", transition.choices.rejected[0]);
 
@@ -2734,4 +2842,121 @@ test "empty and leading-dash MCP server names are skipped with warnings while va
     try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, true, profile_json, "-")).?);
     try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, false, workspace_json, "--all")).?);
     try std.testing.expect(try entryProblemIn(alloc, true, profile_json, "my-server") == null);
+}
+
+test "inline hash parsing, admission, meta names, and transitions" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { in: []const u8, name: []const u8, hash: u64 }{
+        .{ .in = "docs", .name = "docs", .hash = 0 },
+        .{ .in = "@scope/docs", .name = "@scope/docs", .hash = 0 },
+        .{ .in = "@scope/docs@000000000000000f", .name = "@scope/docs", .hash = 0xf },
+        .{ .in = "docs@000000000000000F", .name = "docs@000000000000000F", .hash = 0 },
+        .{ .in = "docs@0000000000000000", .name = "docs", .hash = 2 },
+        .{ .in = "@0000000000000001", .name = "@0000000000000001", .hash = 0 },
+    };
+    for (cases) |c| {
+        const s = splitEntry(c.in);
+        try std.testing.expectEqualStrings(c.name, s.name);
+        try std.testing.expectEqual(c.hash, s.hash);
+    }
+    const fmt = try formatEntry(alloc, "@scope/docs", 0xf);
+    defer alloc.free(fmt);
+    try std.testing.expectEqualStrings("@scope/docs@000000000000000f", fmt);
+    const msg = try formatChangedServer(alloc, "d\x1b[2J");
+    defer alloc.free(msg);
+    try std.testing.expectEqualStrings("The MCP server \"d\\x1b[2J\" has changed since you approved it.", msg);
+
+    var a = try parseWorkspaceJson(alloc, "{\"mcpServers\":{\"d\":{\"args\":[\"1\"],\"command\":\"x\"}}}", .workspace, .{});
+    defer a.deinit(alloc);
+    var b = try parseWorkspaceJson(alloc, "{\n \"mcpServers\": { \"d\": { \"command\": \"x\", \"args\": [\"1\"] } }\n}", .workspace, .{});
+    defer b.deinit(alloc);
+    var c = try parseWorkspaceJson(alloc, "{\"mcpServers\":{\"d\":{\"command\":\"y\"}}}", .workspace, .{});
+    defer c.deinit(alloc);
+    const fp = a.configs.items[0].fingerprint;
+    try std.testing.expectEqual(fp, b.configs.items[0].fingerprint);
+    try std.testing.expect(fp != c.configs.items[0].fingerprint);
+    try std.testing.expect(fp & 1 == 1);
+
+    const pinned = try formatEntry(alloc, "d", fp);
+    defer alloc.free(pinned);
+    var ok_list = [_][]u8{pinned};
+    var conflict = [_][]u8{ pinned, @constCast("d@0000000000000003") };
+    var bare = [_][]u8{@constCast("d")};
+    var rej = [_][]u8{@constCast("d")};
+    try std.testing.expectEqual(Admission.approved, resolveAdmission("d", fp, .{ .approved = &ok_list }));
+    try std.testing.expectEqual(Admission.changed, resolveAdmission("d", fp, .{ .approved = &conflict, .enable_all = true }));
+    try std.testing.expectEqual(Admission.legacy, resolveAdmission("d", fp, .{ .approved = &bare }));
+    try std.testing.expectEqual(Admission.legacy, resolveAdmission("d", fp, .{ .enable_all = true }));
+    try std.testing.expectEqual(Admission.rejected, resolveAdmission("d", fp, .{ .approved = &ok_list, .rejected = &rej, .enable_all = true }));
+    try std.testing.expectEqual(Admission.pending, resolveAdmission("d", fp, .{}));
+
+    var env_arr = [_]McpEnvVar{.{ .key = @constCast("API_KEY"), .value = @constCast("tok_test_VAL_SECRET") }};
+    var hdr_arr = [_]McpHttpHeader{.{ .name = @constCast("X-Tenant"), .value = @constCast("hdr_test_VAL_SECRET") }};
+    var henv_arr = [_]McpHttpHeaderEnv{.{ .name = @constCast("X-Auth"), .env = @constCast("HDR_ENV") }};
+    const cfg: McpServerConfig = .{
+        .name = "d",
+        .env = &env_arr,
+        .headers = &hdr_arr,
+        .header_env = &henv_arr,
+        .bearer_token_env = @constCast("BEARER_ENV"),
+        .auth = .{ .client_secret_env = @constCast("OAUTH_SECRET_ENV") },
+    };
+    const meta = (try formatMetaNames(alloc, &cfg)).?;
+    defer alloc.free(meta);
+    try std.testing.expectEqualStrings("env: API_KEY, HDR_ENV, BEARER_ENV, OAUTH_SECRET_ENV · headers: X-Tenant, X-Auth", meta);
+    try std.testing.expect(std.mem.find(u8, meta, "VAL_SECRET") == null);
+    try std.testing.expect((try formatMetaNames(alloc, &.{ .name = "empty" })) == null);
+
+    var pin_rej = try applyAction(alloc, .{ .approved = &bare, .rejected = &rej, .enable_all = true }, .{ .pin = &.{pinned} });
+    defer pin_rej.choices.deinit(alloc);
+    try std.testing.expect(!pin_rej.choices.enable_all);
+    try std.testing.expectEqualStrings("d", pin_rej.choices.approved[0]);
+    var pin_ok = try applyAction(alloc, .{ .approved = &bare, .enable_all = true }, .{ .pin = &.{pinned} });
+    defer pin_ok.choices.deinit(alloc);
+    try std.testing.expect(!pin_ok.choices.enable_all);
+    try std.testing.expectEqualStrings(pinned, pin_ok.choices.approved[0]);
+    var all_res = try applyAction(alloc, .{ .rejected = &rej }, .{ .approve_all = &.{ pinned, "other@0000000000000005" } });
+    defer all_res.choices.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), all_res.choices.approved.len);
+    try std.testing.expectEqualStrings("other@0000000000000005", all_res.choices.approved[0]);
+}
+
+test "inline hash fixed-seed property fuzz" {
+    const alloc = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x2026_1228);
+    const rand = prng.random();
+    const alphabet = "abcdef0123456789@/_-ABCDEFg!";
+    for (0..320) |i| {
+        var buf: [40]u8 = undefined;
+        const n = rand.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..n]) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        const s = splitEntry(buf[0..n]);
+        try std.testing.expect(s.name.len <= n);
+        if (s.hash != 0) try std.testing.expectEqual(n - 17, s.name.len);
+
+        const h: u64 = rand.int(u64) | 1;
+        const nlen = rand.intRangeAtMost(usize, 1, 16);
+        const enc = try formatEntry(alloc, buf[0..nlen], h);
+        defer alloc.free(enc);
+        const dec = splitEntry(enc);
+        try std.testing.expectEqualStrings(buf[0..nlen], dec.name);
+        try std.testing.expectEqual(h, dec.hash);
+
+        const j1 = try alloc.print("{{\"mcpServers\":{{\"s\":{{\"command\":\"c{d}\",\"env\":{{\"A\":\"{d}\",\"B\":\"{d}\"}}}}}}}}", .{ i, i, i + 1 });
+        defer alloc.free(j1);
+        const j2 = try alloc.print(" {{ \"mcpServers\": {{ \"s\": {{ \"env\": {{ \"B\": \"{d}\", \"A\": \"{d}\" }}, \"command\": \"c{d}\" }} }} }} ", .{ i + 1, i, i });
+        defer alloc.free(j2);
+        var r1 = try parseWorkspaceJson(alloc, j1, .workspace, .{});
+        defer r1.deinit(alloc);
+        var r2 = try parseWorkspaceJson(alloc, j2, .workspace, .{});
+        defer r2.deinit(alloc);
+        try std.testing.expectEqual(r1.configs.items[0].fingerprint, r2.configs.items[0].fingerprint);
+
+        var sentinel_buf: [24]u8 = undefined;
+        const val = try std.mem.print(&sentinel_buf, "tok_fuzz_{x}", .{rand.int(u32)});
+        var ev = [_]McpEnvVar{.{ .key = @constCast("K"), .value = val }};
+        const m = (try formatMetaNames(alloc, &.{ .name = "s", .env = &ev })).?;
+        defer alloc.free(m);
+        try std.testing.expect(std.mem.find(u8, m, val) == null);
+    }
 }

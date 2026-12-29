@@ -64,7 +64,7 @@ pub fn configuredServerNames(alloc: Allocator, workspace_root: []const u8) anyer
 }
 
 pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeConfigs {
-    return loadNativeConfigsStamped(alloc, workspace_root, null);
+    return loadNativeConfigsStamped(alloc, workspace_root, null, false);
 }
 
 /// `loadNativeConfigs`, which also sets `stamp` to the stamp of what it read (`config_stamp.zig`): each input's bytes
@@ -72,10 +72,10 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
 /// reads as a change at the next check (`configStamp`). A load that fails stamps what it read, and the inputs it did
 /// not get to as they are then, so the next check loads again only after a change, and the failure is said once. A
 /// load that a cancel ends stamps nothing and reads nothing more: its caller keeps no stamp of a cancelled reload.
-fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp: ?*?u64) !NativeConfigs {
+fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp: ?*?u64, pin_legacy: bool) !NativeConfigs {
     var parts: config_stamp.Parts = .{};
     const home = io_mod.homeDir();
-    return loadStampedParts(alloc, workspace_root, home, stamp, &parts) catch |err| {
+    return loadStampedParts(alloc, workspace_root, home, stamp, &parts, pin_legacy) catch |err| {
         if (err != error.Canceled) if (stamp) |out| {
             out.* = partsOnDisk(alloc, home, workspace_root, parts).final();
         };
@@ -84,7 +84,7 @@ fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp:
 }
 
 /// The body of `loadNativeConfigsStamped`, which notes in `parts` the stamp of each input it read.
-fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const u8, stamp: ?*?u64, parts: *config_stamp.Parts) !NativeConfigs {
+noinline fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const u8, stamp: ?*?u64, parts: *config_stamp.Parts, pin_legacy: bool) !NativeConfigs {
     var profile: std.ArrayList(McpServerConfig) = .empty;
     errdefer freeConfigs(alloc, &profile);
     // A profile entry fx can't read is skipped with a note, ahead of the
@@ -118,12 +118,45 @@ fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const
         .workspace,
         choice_load.choices,
         &parts.project,
+        false,
     );
     defer workspace.deinit(alloc);
+    if (pin_legacy and try pinLegacyWorkspaceConfigs(alloc, home, workspace_root, choice_load.choices, workspace.configs.items)) {
+        if (home) |dir| parts.choices = choicesOnDisk(alloc, dir, workspace_root);
+    }
+    try workspace_config.expand(alloc, &workspace);
     traceWorkspaceDiagnostics("", workspace.diagnostics.items);
     try mergeNativeConfigs(alloc, &loaded, &profile, &workspace);
     if (stamp) |out| out.* = parts.final();
     return loaded;
+}
+
+/// Pins legacy unhashed entries and `enableAllProjectMcpServers` before env expansion.
+pub noinline fn pinLegacyWorkspaceConfigs(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8, choices: project_config.ProjectMcpChoices, configs: []McpServerConfig) Allocator.Error!bool {
+    const entries = try project_config.formatEntries(alloc, configs, true);
+    defer project_config.freeOwnedStrings(alloc, entries);
+    if (entries.len == 0 and !choices.enable_all) return false;
+    if (home) |dir| {
+        var attempt = config_runtime.attemptProjectMcpMutationInHome(alloc, dir, workspace_root, .{ .pin = entries });
+        defer attempt.deinit(alloc);
+        if (attempt == .outcome) {
+            if (config_runtime.loadProjectMcpChoicesFromHome(alloc, dir, workspace_root)) |loaded| {
+                var c = loaded;
+                defer c.deinit(alloc);
+                for (configs) |*cfg| if (cfg.needs_pin and project_config.resolveAdmission(cfg.name, cfg.fingerprint, c.choices) != .approved) {
+                    cfg.workspace_admission = .pending;
+                };
+                return true;
+            } else |err| keepCancel(err);
+        } else {
+            keepCancel(attempt.failure.err);
+            debug_trace.logf("mcp", "workspace MCP pin failed err={s}", .{@errorName(attempt.failure.err)});
+        }
+    }
+    for (configs) |*cfg| if (cfg.needs_pin) {
+        cfg.workspace_admission = .pending;
+    };
+    return false;
 }
 
 /// The stamp of the MCP config files of `workspace_root` as they are now, read the way `loadNativeConfigsStamped`
@@ -253,7 +286,7 @@ pub fn loadHost(
     builtins: tool_dispatch.Registry,
     extras: mcp_host.Extras,
 ) !?*mcp_host.Host {
-    var loaded = try loadNativeConfigsStamped(alloc, workspace_root, extras.read_stamp);
+    var loaded = try loadNativeConfigsStamped(alloc, workspace_root, extras.read_stamp, true);
     defer loaded.deinit(alloc);
     const home = io_mod.homeDir() orelse return null;
     // Read only while the host starts.
@@ -1063,7 +1096,9 @@ test "fx mcp approve saves the approval of a project server" {
     var choices = try config_runtime.loadProjectMcpChoices(alloc, workspace_root);
     defer choices.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), choices.choices.approved.len);
-    try std.testing.expectEqualStrings("fixture", choices.choices.approved[0]);
+    const split = project_config.splitEntry(choices.choices.approved[0]);
+    try std.testing.expectEqualStrings("fixture", split.name);
+    try std.testing.expect(split.hash != 0);
 }
 
 test "a profile config fx can't read fails with an error named for the file" {
@@ -1579,14 +1614,18 @@ test "a load stamps the bytes it read: the files' stamp while they stay so, not 
 
     // No file yet.
     var empty: ?u64 = null;
-    var none = try loadNativeConfigsStamped(alloc, workspace, &empty);
+    var none = try loadNativeConfigsStamped(alloc, workspace, &empty, false);
     none.deinit(alloc);
     try std.testing.expectEqual(configStamp(alloc, home, workspace), empty.?);
 
     // Every input: the profile, and the project's file and its approval.
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"p\":{\"command\":\"true\"}}}" });
-    const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ project_config.enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{workspace});
+    var parsed_p = try workspace_config.load(alloc, workspace, .workspace, .{});
+    defer parsed_p.deinit(alloc);
+    const pinned_p = try project_config.formatEntry(alloc, "p", parsed_p.configs.items[0].fingerprint);
+    defer alloc.free(pinned_p);
+    const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ project_config.enabled_servers_key ++ "\":[\"{s}\"]}}}}}}", .{ workspace, pinned_p });
     defer alloc.free(approved);
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = approved });
     const before = configStamp(alloc, home, workspace);
@@ -1619,7 +1658,7 @@ test "a load stamps the bytes it read: the files' stamp while they stay so, not 
     // A profile that is not JSON fails the load, which still stamps it: the files' stamp while it stays so.
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{" });
     var failed: ?u64 = null;
-    if (loadNativeConfigsStamped(alloc, workspace, &failed)) |loaded| {
+    if (loadNativeConfigsStamped(alloc, workspace, &failed, false)) |loaded| {
         var unexpected = loaded;
         unexpected.deinit(alloc);
         return error.TestExpectedError;
@@ -1630,7 +1669,7 @@ test "a load stamps the bytes it read: the files' stamp while they stay so, not 
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"}}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "[]" });
     var no_choices: ?u64 = null;
-    var without = try loadNativeConfigsStamped(alloc, workspace, &no_choices);
+    var without = try loadNativeConfigsStamped(alloc, workspace, &no_choices, false);
     without.deinit(alloc);
     try std.testing.expectEqual(configStamp(alloc, home, workspace), no_choices.?);
 }
@@ -1823,7 +1862,7 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
         var read_stamp: ?u64 = null;
         if (case.stamp) {
             _ = configStamp(alloc, home, workspace);
-        } else if (loadNativeConfigsStamped(alloc, workspace, &read_stamp)) |loaded| {
+        } else if (loadNativeConfigsStamped(alloc, workspace, &read_stamp, false)) |loaded| {
             var done = loaded;
             done.deinit(alloc);
             try std.testing.expect(!ends);

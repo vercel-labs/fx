@@ -183,11 +183,14 @@ pub const McpServerConfig = struct {
     /// copy per session, as before (`tests/tla/mcp_host/SharedServers.tla`).
     shared: bool = true,
     workspace_admission: ?WorkspaceAdmission = null,
+    fingerprint: u64 = 0,
+    approval_changed: bool = false,
+    needs_pin: bool = false,
     startup_timeout_ms: u32 = default_startup_timeout_ms,
     operation_timeout_ms: u32 = default_operation_timeout_ms,
     restart_limit: u8 = default_restart_limit,
 
-    pub fn deinit(self: *McpServerConfig, alloc: Allocator) void {
+    pub noinline fn deinit(self: *McpServerConfig, alloc: Allocator) void {
         alloc.free(self.name);
         if (self.command) |command| alloc.free(command);
         freeOwnedStrings(alloc, self.args);
