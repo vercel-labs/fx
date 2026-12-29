@@ -19499,7 +19499,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const rng = () => { st = (st + 0x6d2b79f5) >>> 0; let t = Math.imul(st ^ (st >>> 15), 1 | st); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
     const pick = (r: number) => r < 0.5 ? "elig" : r < 0.68 ? "ok" : r < 0.8 ? "block" : r < 0.87 ? "e500" : r < 0.93 ? "e429" : "drop";
     let switches = 0, cancels = 0, unlistedHits = 0;
-    for (let trial = 0; trial < 18; trial++) {
+    for (let trial = 0; trial < 24; trial++) {
       const listed = trial % 3 !== 2, cancelAt = (trial === 3 || trial === 7 || trial === 11 || trial === 15) ? 1 + (trial % 2) : 0;
       const script = Array.from({ length: 7 }, () => pick(rng()));
       const root = createFixtureRoot(`opus-fuzz-${trial}`), tracePath = join(root.root, "trace.log"), held = heldFakeGatewayFinalText();
