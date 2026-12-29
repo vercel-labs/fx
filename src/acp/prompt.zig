@@ -2996,12 +2996,12 @@ const PromptCheckEvent = union(enum) {
 
 fn checkPromptHooks(state: *server.ServerState, alloc: Allocator, session: *server.ActiveSessionState) !?TerminalOutcome {
     const hooks = state.hooksRuntime() orelse return null;
+    if (!hooks.enabled) return null;
     const scope = promptHookScope(session);
     const flag = &session.cancel_flag;
-    if (flag.load(.acquire)) {
-        hooks.step(scope, .turn_end);
-        return .{ .stop_reason = .cancelled };
-    }
+    // A cancel is no answer of a hook, so the turn goes on: it saves the prompt, closes the open turn in the
+    // session log, and ends as cancelled.
+    if (flag.load(.acquire)) return null;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3025,24 +3025,17 @@ fn checkPromptHooks(state: *server.ServerState, alloc: Allocator, session: *serv
     const report = switch (event) {
         .watch => {
             select.cancelDiscard();
-            hooks.step(scope, .turn_end);
-            return .{ .stop_reason = .cancelled };
+            return null;
         },
         .check => |result| result: {
             watch.finish(&select);
             break :result result catch |err| switch (err) {
-                error.Cancelled => {
-                    hooks.step(scope, .turn_end);
-                    return .{ .stop_reason = .cancelled };
-                },
+                error.Cancelled => return null,
                 error.OutOfMemory => return error.OutOfMemory,
             };
         },
     };
-    if (flag.load(.acquire)) {
-        hooks.step(scope, .turn_end);
-        return .{ .stop_reason = .cancelled };
-    }
+    if (flag.load(.acquire)) return null;
     for (report.messages) |message| pushPromptHookMessage(state, arena, session.session_id, .neutral, message);
     const stop = report.stop orelse return null;
     hooks.step(scope, .turn_end);

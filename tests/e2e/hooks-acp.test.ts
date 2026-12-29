@@ -1610,4 +1610,38 @@ describe("[dev-experiment:hooks] hooks in ACP and subagents", () => {
     }, HOOK_TIMEOUT);
   }
 
+  for (const hooks of [true, false]) {
+    test(`[F04] a cancel sent right behind each prompt keeps every prompt in the saved session, hooks ${hooks ? "on" : "off"}`, async () => {
+      world = new HookWorld({ experimental: { hooks } });
+      world.traceCheck.emptyTurns = true;
+      const rounds = 25;
+      const gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("answer"));
+      let client: AcpClient | undefined;
+      try {
+        client = AcpClient.create(world.workspace, world.gatewayEnv(gateway));
+        const sessionId = await openSession(client, world.workspace, "full-access");
+        for (let round = 0; round < rounds; round++) {
+          const id = 100 + round;
+          client.send({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: `EARLY_CANCEL_${round}_` }] } });
+          client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          const ended = await client.waitForResponse(id);
+          expect(ended.message.error).toBeUndefined();
+          // The session goes on after each cancel.
+          const next = await runAcpPrompt(client, sessionId, 500 + round, "Go on.");
+          expect(next.message.result?.stopReason).toBe("end_turn");
+        }
+        await client.close();
+        client = undefined;
+        const saved = savedText(world.home, sessionId);
+        const lost = Array.from({ length: rounds }, (_, round) => round).filter((round) => !saved.includes(`EARLY_CANCEL_${round}_`));
+        expect(lost, "prompts that a cancel lost").toEqual([]);
+        // Each turn ends once: the cancelled ones and the ones after them.
+        const ends = parseSteps(readFileSync(world.trace, "utf8")).filter((step) => step.step === "turn_end").length;
+        expect(ends).toBe(hooks ? rounds * 2 : 0);
+      } finally {
+        await client?.close();
+        gateway.stop();
+      }
+    }, HOOK_TIMEOUT);
+  }
 });
