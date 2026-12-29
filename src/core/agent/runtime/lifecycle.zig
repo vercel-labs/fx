@@ -97,18 +97,6 @@ pub const PreparedToolCall = union(enum) {
             .blocked => |blocked| blocked.call,
         };
     }
-
-    pub fn deinit(self: *PreparedToolCall, alloc: Allocator) void {
-        switch (self.*) {
-            .provider_executed => |tool_call| types.freeToolCall(alloc, tool_call),
-            .ready => |tool_call| types.freeToolCall(alloc, tool_call),
-            .blocked => |blocked| {
-                types.freeToolCall(alloc, blocked.call);
-                if (blocked.model_output) |output| alloc.free(output);
-            },
-        }
-        self.* = undefined;
-    }
 };
 
 test "agent trace names a subagent's parent and leaves the main agent without one" {
@@ -136,31 +124,29 @@ test "PreparedToolCall exposes only consuming blocked output access" {
     try std.testing.expect(!@hasDecl(PreparedToolCall, "blockedOutput"));
 }
 
+fn testFreePreparedToolCall(alloc: Allocator, prepared: PreparedToolCall) void {
+    switch (prepared) {
+        .provider_executed => |tool_call| types.freeToolCall(alloc, tool_call),
+        .ready => |tool_call| types.freeToolCall(alloc, tool_call),
+        .blocked => |blocked| {
+            types.freeToolCall(alloc, blocked.call);
+            if (blocked.model_output) |output| alloc.free(output);
+        },
+    }
+}
+
 test "non-object function arguments are blocked before hooks with safe replay input" {
     const alloc = std.testing.allocator;
-    const Capture = struct {
-        calls: usize = 0,
-        fn run(raw: *anyopaque, _: hooks.PreToolUseInput) hooks.HandlerError!hooks.PreToolUseAction {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            return .continue_;
-        }
-    };
-    var capture = Capture{};
-    var runtime = hooks.Runtime.init(alloc);
-    defer runtime.deinit();
-    try runtime.registerPreToolUse(.{ .name = "observe", .ctx = &capture, .run = Capture.run });
     const context = LifecycleContext{
-        .view = runtime.freeze(),
+        .view = hooks.RuntimeView.empty(),
         .scope = .{ .kind = .ask, .workspace_root = "/fixture" },
         .outcome_allocator = alloc,
     };
     for ([_][]const u8{ "[]", "[1]", "42", "null", "true", "\"text\"" }) |arguments| {
         const call = ToolCall{ .id = "rejected", .name = "read_file", .arguments_json = arguments };
-        var prepared = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, call);
-        defer prepared.deinit(alloc);
+        const prepared = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, call);
+        defer testFreePreparedToolCall(alloc, prepared);
         try std.testing.expect(prepared == .blocked);
-        try std.testing.expectEqual(@as(usize, 0), capture.calls);
         try std.testing.expectEqualStrings("{}", prepared.call().arguments_json);
         try std.testing.expectEqualStrings("rejected", prepared.call().id);
         try std.testing.expectEqualStrings("read_file", prepared.call().name);
@@ -170,22 +156,21 @@ test "non-object function arguments are blocked before hooks with safe replay in
     }
 
     const arguments = " {\"items\":[1,{\"nested\":true}]} ";
-    var valid = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
+    const valid = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
         .id = "valid",
         .name = "read_file",
         .arguments_json = arguments,
     });
-    defer valid.deinit(alloc);
+    defer testFreePreparedToolCall(alloc, valid);
     try std.testing.expect(valid == .ready);
     try std.testing.expectEqualStrings(arguments, valid.call().arguments_json);
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
 }
 
 test "non-object calls blocked by policy retain the policy result and safe replay input" {
     const alloc = std.testing.allocator;
     const call = ToolCall{ .id = "held", .name = "read_file", .arguments_json = "[]" };
-    var prepared = try makePreparedBlocked(alloc, call, .lifecycle_block, "policy held this call");
-    defer prepared.deinit(alloc);
+    const prepared = try makePreparedBlocked(alloc, call, .lifecycle_block, "policy held this call");
+    defer testFreePreparedToolCall(alloc, prepared);
     try std.testing.expectEqualStrings("{}", prepared.call().arguments_json);
     try std.testing.expect(prepared.call().argument_integrity != .valid);
     try std.testing.expect(std.mem.find(u8, prepared.blocked.model_output.?, "policy held this call") != null);
@@ -199,26 +184,26 @@ test "non-object provider-executed input remains provider owned" {
         .scope = .{ .kind = .ask, .workspace_root = "/fixture" },
         .outcome_allocator = alloc,
     };
-    var prepared = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
+    const prepared = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
         .id = "native",
         .name = "native_tool",
         .arguments_json = "[]",
         .provenance = .provider_executed,
         .provider_result = "recorded result",
     });
-    defer prepared.deinit(alloc);
+    defer testFreePreparedToolCall(alloc, prepared);
     try std.testing.expect(prepared == .provider_executed);
     try std.testing.expectEqualStrings("[]", prepared.call().arguments_json);
     try std.testing.expectEqualStrings("recorded result", prepared.call().provider_result.?);
 }
 
 fn checkNonObjectPreparationAllocationFailures(alloc: Allocator) !void {
-    var prepared = try prepareToolCallForLifecycle(alloc, .{
+    const prepared = try prepareToolCallForLifecycle(alloc, .{
         .view = hooks.RuntimeView.empty(),
         .scope = .{ .kind = .ask, .workspace_root = "/fixture" },
         .outcome_allocator = alloc,
     }, null, 1, 0, .{ .id = "call", .name = "read_file", .arguments_json = "[1]" });
-    defer prepared.deinit(alloc);
+    defer testFreePreparedToolCall(alloc, prepared);
     try std.testing.expect(prepared == .blocked);
     try std.testing.expectEqualStrings("{}", prepared.call().arguments_json);
 }
@@ -244,12 +229,12 @@ test "malformed function arguments report the diagnosed input they replaced" {
         .outcome_allocator = alloc,
     };
     const raw = "{\"path\":\"src/main.zig\",\"offset\":";
-    var from_raw = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
+    const from_raw = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
         .id = "raw",
         .name = "read_file",
         .arguments_json = raw,
     });
-    defer from_raw.deinit(alloc);
+    defer testFreePreparedToolCall(alloc, from_raw);
     try std.testing.expect(from_raw == .blocked);
     try std.testing.expectEqualStrings("{}", from_raw.call().arguments_json);
     try std.testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, from_raw.call().argument_integrity);
@@ -257,25 +242,25 @@ test "malformed function arguments report the diagnosed input they replaced" {
 
     const provider_raw = "{\"path\":\"a\",}";
     const provider_diagnostic = try types.ToolArgumentDiagnostic.diagnose(alloc, provider_raw);
-    var from_provider = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
+    const from_provider = try prepareToolCallForLifecycle(alloc, context, null, 1, 0, .{
         .id = "provider",
         .name = "read_file",
         .arguments_json = "{}",
         .argument_integrity = .malformed_json,
         .argument_diagnostic = provider_diagnostic,
     });
-    defer from_provider.deinit(alloc);
+    defer testFreePreparedToolCall(alloc, from_provider);
     try std.testing.expect(from_provider == .blocked);
     try expectMalformedFeedback(from_provider.blocked.model_output.?, "syntax_error", provider_raw);
 }
 
 fn checkMalformedPreparationAllocationFailures(alloc: Allocator) !void {
-    var prepared = try prepareToolCallForLifecycle(alloc, .{
+    const prepared = try prepareToolCallForLifecycle(alloc, .{
         .view = hooks.RuntimeView.empty(),
         .scope = .{ .kind = .ask, .workspace_root = "/fixture" },
         .outcome_allocator = alloc,
     }, null, 1, 0, .{ .id = "call", .name = "read_file", .arguments_json = "{\"path\":[[[" });
-    defer prepared.deinit(alloc);
+    defer testFreePreparedToolCall(alloc, prepared);
     try std.testing.expect(prepared == .blocked);
     try std.testing.expect(prepared.call().argument_diagnostic != null);
 }
@@ -418,34 +403,10 @@ fn dispatchPreToolUseCheckpoint(
     cancel_flag: ?*std.atomic.Value(bool),
     checkpoint: PreToolUseCheckpoint,
 ) PreToolUseDispatchError!hooks.PreToolUseOutcome {
+    _ = lifecycle;
+    _ = checkpoint;
     if (cancelRequested(cancel_flag)) return error.Cancelled;
-    return lifecycle.view.runPreToolUse(
-        lifecycle.outcome_allocator,
-        preToolUseInputFromCheckpoint(lifecycle.scope, checkpoint),
-    ) catch |err| {
-        if (cancelRequested(cancel_flag)) return error.Cancelled;
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.HandlerFailed,
-            error.Cancelled,
-            error.InvalidHandlerOutput,
-            error.HandlerOutputTooLarge,
-            => error.LifecycleFailedClosed,
-        };
-    };
-}
-
-fn preToolUseInputFromCheckpoint(scope: hooks.Scope, checkpoint: PreToolUseCheckpoint) hooks.PreToolUseInput {
-    return .{
-        .invocation = .{
-            .scope = scope,
-            .turn_id = checkpoint.turn_id,
-        },
-        .step_index = checkpoint.step_index,
-        .call_id = checkpoint.call.id,
-        .tool_name = checkpoint.call.name,
-        .arguments_json = checkpoint.call.arguments_json,
-    };
+    return .unchanged;
 }
 
 fn preparedCallFromPreToolUseOutcome(

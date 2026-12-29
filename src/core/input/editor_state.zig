@@ -1,5 +1,4 @@
 const std = @import("std");
-const text_boundaries = @import("text_boundaries.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -237,34 +236,6 @@ pub const State = struct {
         return changed;
     }
 
-    pub fn moveCharacterLeft(self: *State) bool {
-        if (self.collapseSelection(.start)) return true;
-        if (self.cursor == 0) return false;
-        return self.setCursor(text_boundaries.previousCharacterStart(self.input.items, self.cursor));
-    }
-
-    pub fn moveCharacterRight(self: *State) bool {
-        if (self.collapseSelection(.end)) return true;
-        if (self.cursor >= self.input.items.len) return false;
-        return self.setCursor(text_boundaries.nextCharacterEnd(self.input.items, self.cursor));
-    }
-
-    pub fn moveHome(self: *State) bool {
-        return self.setCursor(0);
-    }
-
-    pub fn moveEnd(self: *State) bool {
-        return self.setCursor(self.input.items.len);
-    }
-
-    pub fn moveLineStart(self: *State) bool {
-        return self.setCursor(text_boundaries.logicalLineStart(self.input.items, self.cursor));
-    }
-
-    pub fn moveLineEnd(self: *State) bool {
-        return self.setCursor(text_boundaries.logicalLineEnd(self.input.items, self.cursor));
-    }
-
     pub fn insertSliceAssumeCapacity(self: *State, bytes: []const u8) void {
         if (bytes.len == 0) return;
         self.input.insertSliceAssumeCapacity(self.cursor, bytes);
@@ -351,10 +322,6 @@ test "editor state owns selection and Unicode cursor transitions" {
     defer state.deinit(alloc);
 
     try state.setText(alloc, "Ae\u{301}B");
-    try std.testing.expect(state.moveCharacterLeft());
-    try std.testing.expectEqual(@as(usize, 4), state.cursor);
-    try std.testing.expect(state.moveCharacterLeft());
-    try std.testing.expectEqual(@as(usize, 1), state.cursor);
 
     try std.testing.expect(state.beginSelection(1));
     try std.testing.expect(state.extendSelection(4));
@@ -399,20 +366,6 @@ test "selection extension keeps a fixed anchor while crossing it" {
     try std.testing.expectEqual(@as(?usize, null), state.selection_anchor);
     try std.testing.expect(state.selectAll());
     try std.testing.expectEqual(SelectionRange{ .start = 0, .end = 4 }, state.selectionRange().?);
-}
-
-test "editor state moves across logical lines" {
-    const alloc = std.testing.allocator;
-    var state: State = .{};
-    defer state.deinit(alloc);
-
-    try state.setText(alloc, "alpha beta\ngamma");
-    try std.testing.expect(state.moveLineStart());
-    try std.testing.expectEqual(@as(usize, 11), state.cursor);
-    try std.testing.expect(state.moveHome());
-    try std.testing.expectEqual(@as(usize, 0), state.cursor);
-    try std.testing.expect(state.moveLineEnd());
-    try std.testing.expectEqual(@as(usize, 10), state.cursor);
 }
 
 test "editor state insertion and deletion keep cursor and selection consistent" {

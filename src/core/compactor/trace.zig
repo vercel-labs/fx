@@ -135,12 +135,6 @@ fn Ring(comptime capacity: usize) type {
             }
             return count;
         }
-
-        fn clear(self: *Self) void {
-            self.head = 0;
-            self.stored = 0;
-            self.total = 0;
-        }
     };
 }
 
@@ -203,7 +197,7 @@ pub fn snapshot(out: []Event) usize {
 }
 
 /// Copies the newest kept failed events into `out`, oldest first. Later
-/// events never remove them; only newer failures and `reset` do.
+/// events never remove them; only newer failures and `resetForTest` do.
 pub fn snapshotFailures(out: []Event) usize {
     if (comptime !enabled) return 0;
     const io = io_mod.getIo();
@@ -251,14 +245,22 @@ pub fn chatFailureCount(chat: u64) ?u64 {
     return counted.failures;
 }
 
-pub fn reset() void {
+/// Test-only: clears the compaction diagnostic rings and chat failure counts.
+pub fn resetForTest() void {
+    // `std.testing.io` emits `@compileError("not testing")` outside test builds
+    // without importing `builtin`, which `check-compactor-boundary.sh` excludes.
+    _ = std.testing.io;
     if (comptime !enabled) return;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    ring.clear();
-    failures.clear();
-    chat_failures.clear();
+    ring.head = 0;
+    ring.stored = 0;
+    ring.total = 0;
+    failures.head = 0;
+    failures.stored = 0;
+    failures.total = 0;
+    chat_failures.chats = @splat(0);
 }
 
 test "compaction diagnostic ring retains the newest events in order" {
@@ -278,8 +280,8 @@ test "compaction diagnostic ring retains the newest events in order" {
 }
 
 test "compaction diagnostics stay bounded and reset without file tracing" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     record(.decision, .{ .turn_id = 7, .step_id = 3, .subagent_id = 0 }, false, "automatic_threshold tokens={d}/{d}", .{ 279466, 280000 });
     const oversized: [max_detail_bytes + 10]u8 = @splat('x');
     record(.retention_exhausted, .{ .turn_id = 7, .step_id = 4, .subagent_id = 0 }, true, "{s}", .{oversized});
@@ -294,7 +296,7 @@ test "compaction diagnostics stay bounded and reset without file tracing" {
     try std.testing.expect(events[1].failed);
     try std.testing.expect(events[1].truncated);
     try std.testing.expect(events[1].detail_len <= max_detail_bytes);
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshot(&events));
     record(.installed, .{ .turn_id = 8, .step_id = 0, .subagent_id = 0 }, false, "kept_users={d}", .{3});
     try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
@@ -302,8 +304,8 @@ test "compaction diagnostics stay bounded and reset without file tracing" {
 }
 
 test "a cut compaction detail ends on a UTF-8 boundary" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     // "é" is two bytes, and the cut falls between them.
     const head: [max_detail_bytes - 1]u8 = @splat('a');
     record(.summary_transport_failed, .{ .turn_id = 2, .step_id = 0, .subagent_id = 0 }, true, "{s}\xc3\xa9", .{head});
@@ -315,8 +317,8 @@ test "a cut compaction detail ends on a UTF-8 boundary" {
 }
 
 test "a failed compaction event stays kept after later events move it out of the window" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     record(.summary_transport_failed, .{ .turn_id = 3, .step_id = 1, .subagent_id = 0 }, true, "err={s}", .{"ConnectionResetByPeer"});
     for (0..ring_capacity) |index| record(.decision, .{ .turn_id = 4, .step_id = index, .subagent_id = 0 }, false, "decision=compact index={d}", .{index});
 
@@ -334,8 +336,8 @@ test "a failed compaction event stays kept after later events move it out of the
 }
 
 test "an event recorded as information is not kept as a failure" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     // A cancelled compaction records transaction_failed through `info`.
     info(.{ .turn_id = 2 }, .transaction_failed, "stage={s} err={s}", .{ "preparation", "Cancelled" });
     log(false, "room after compaction after_tokens={d}", .{10});
@@ -347,8 +349,8 @@ test "an event recorded as information is not kept as a failure" {
 }
 
 test "the compaction failure ring keeps the newest failures in order and a reset clears it" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     for (0..failure_ring_capacity + 1) |index| record(.retention_exhausted, .{ .turn_id = index, .step_id = 0, .subagent_id = 0 }, true, "estimated_tokens={d}", .{index});
     var kept: [failure_ring_capacity]Event = undefined;
     try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
@@ -358,14 +360,14 @@ test "the compaction failure ring keeps the newest failures in order and a reset
     var small: [2]Event = undefined;
     try std.testing.expectEqual(@as(usize, 2), snapshotFailures(&small));
     try std.testing.expectEqual(@as(u64, failure_ring_capacity - 1), small[0].turn_id);
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshotFailures(&kept));
     try std.testing.expectEqual(@as(u64, 0), failureCount());
 }
 
 test "the compaction rings match a reference list on seeded random sequences" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var all: std.ArrayList(u64) = .empty;
     defer all.deinit(std.testing.allocator);
@@ -378,7 +380,7 @@ test "the compaction rings match a reference list on seeded random sequences" {
     while (seed < 64) : (seed += 1) {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
-        reset();
+        resetForTest();
         all.clearRetainingCapacity();
         failed.clearRetainingCapacity();
         const steps = random.uintAtMost(u64, 400);
@@ -386,7 +388,7 @@ test "the compaction rings match a reference list on seeded random sequences" {
         while (step <= steps) : (step += 1) {
             const roll = random.uintLessThan(u8, 100);
             if (roll == 0) {
-                reset();
+                resetForTest();
                 all.clearRetainingCapacity();
                 failed.clearRetainingCapacity();
                 continue;
@@ -411,8 +413,8 @@ test "the compaction rings match a reference list on seeded random sequences" {
 }
 
 test "compaction detail cuts keep their bounds on seeded random text" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     var buffer: [max_detail_bytes * 2]u8 = undefined;
     const pieces = [_][]const u8{ "a", " ", "=", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x91\x8d" };
     var events: [1]Event = undefined;
@@ -440,8 +442,8 @@ test "compaction detail cuts keep their bounds on seeded random text" {
 }
 
 test "a compaction detail of bytes that are not UTF-8 is cut inside its buffer" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     const garbage: [max_detail_bytes + 8]u8 = @splat(0x80);
     record(.summary_incomplete, .{ .turn_id = 1, .step_id = 0, .subagent_id = 0 }, true, "ab{s}", .{garbage});
     var events: [1]Event = undefined;

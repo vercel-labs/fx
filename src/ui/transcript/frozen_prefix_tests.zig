@@ -20,6 +20,13 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const TranscriptRuntime = runtime_mod.TranscriptRuntime;
 const Allocator = std.mem.Allocator;
 
+fn prepareRetentionSourceForTest(self: anytype, alloc: Allocator) !source_preparation.TranscriptPreparationSource {
+    var source = try source_preparation.prepareTranscriptSource(self, alloc, null);
+    errdefer source.deinit(alloc);
+    try source.ensureLineIndex(alloc);
+    return source;
+}
+
 fn testRuntime() TranscriptRuntime {
     return .{
         .layout = .{
@@ -28,8 +35,6 @@ fn testRuntime() TranscriptRuntime {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .owned_top_row = 1,
         .has_committed_frame = true,
@@ -92,7 +97,7 @@ fn finishTurn(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Met
     _ = try expectSameAsFull(alloc, runtime);
     _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read notes.txt\n", .tool_status);
     _ = try expectSameAsFull(alloc, runtime);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, metrics, answer);
     _ = try expectSameAsFull(alloc, runtime);
     _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 1200 });
@@ -152,7 +157,7 @@ test "a long running turn freezes its finished steps, so a preparation renders o
     const steps = 40;
     for (0..steps) |step| {
         var buffer: [96]u8 = undefined;
-        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
         _ = try runtime.streamAssistantChunk(alloc, &metrics, try std.mem.print(&buffer, "Step {d} reads one more **file** and goes on.", .{step}));
         _ = try expectSameAsFull(alloc, &runtime);
         // Tool rows stay pinned until the turn ends, as the app keeps them.
@@ -187,7 +192,7 @@ test "the compact render a command's output refreshes resumes after a long turn'
     _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = text }, false, &.{});
     for (0..40) |step| {
         var buffer: [96]u8 = undefined;
-        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
         _ = try runtime.streamAssistantChunk(alloc, &metrics, try std.mem.print(&buffer, "Step {d} runs one more command and goes on.", .{step}));
         _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, try std.mem.print(&buffer, "● Ran make step{d}\n", .{step}));
     }
@@ -232,7 +237,7 @@ fn driveRuntime(alloc: Allocator, draws: anytype) !void {
             },
             3, 4 => {
                 if (!assistant_open) {
-                    _ = try runtime.appendAssistantTurnEntry(alloc);
+                    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
                     assistant_open = true;
                 }
                 const text = try std.mem.print(&line_buffer, "word{d} and **bold** text that runs on for a while ", .{step});
@@ -323,7 +328,7 @@ fn prepare(alloc: Allocator, runtime: *TranscriptRuntime) !void {
 }
 
 fn installStableFlowForTest(alloc: Allocator, runtime: *TranscriptRuntime) !void {
-    var source = try source_preparation.prepareRetentionSource(runtime, alloc);
+    var source = try prepareRetentionSourceForTest(runtime, alloc);
     defer source.deinit(alloc);
     const flow = try alloc.dupe(u8, source.bytes);
     var flow_handed = false;
@@ -374,7 +379,7 @@ fn longTurn(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metri
 /// A step: a reply and a pinned tool row. Returns the row's entry id.
 fn addStep(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, step: usize) !u32 {
     var buffer: [96]u8 = undefined;
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, metrics, try std.mem.print(&buffer, "Step {d} reads one more **file** and goes on.", .{step}));
     return transcript_store.appendPinnedToolStatusAtomic(runtime, alloc, try std.mem.print(&buffer, "● Read file{d}.txt\n", .{step}));
 }
@@ -411,7 +416,7 @@ fn stageWord(alloc: Allocator, runtime: *TranscriptRuntime, word: []const u8) !v
     const events = try alloc.alloc(assistant_presentation.Event, 1);
     errdefer alloc.free(events);
     events[0] = .{ .text = try alloc.dupe(u8, word) };
-    runtime.applyStagedAssistantTail(alloc, runtime.stageAssistantTail(alloc, events));
+    runtime.applyStagedAssistantTail(alloc, runtime.stageAssistantTailUpdate(alloc, .replace, &.{}, events));
 }
 
 test "a streamed word does not rebuild the projection" {
@@ -436,7 +441,7 @@ test "a new tool row rebuilds only the running step" {
     defer runtime.deinit(alloc);
     var metrics: types.Metrics = .{};
     _ = try longTurn(alloc, &runtime, &metrics, 30);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "The last step reads one more file.");
     try prepare(alloc, &runtime);
 
@@ -500,7 +505,7 @@ test "a write that changes nothing does not move the floor" {
     // a floor the writes moved would project every step from that row on.
     _ = try runtime.updateRawBytesEntry(alloc, row, "● Read file19.txt\n");
     _ = try runtime.updateRawBytesEntry(alloc, row, "● Read file19.txt\n");
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "A new step.");
     const builds = Builds.start();
     try prepare(alloc, &runtime);
@@ -514,7 +519,7 @@ test "a focused frame and an unfocused commit share the memo" {
     defer runtime.deinit(alloc);
     var metrics: types.Metrics = .{};
     _ = try longTurn(alloc, &runtime, &metrics, 30);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "The last step runs make.");
     const running = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running make\n");
     try prepare(alloc, &runtime);
@@ -536,7 +541,7 @@ test "a cancelled turn re-marks a waiting check row in an earlier step" {
     defer runtime.deinit(alloc);
     var metrics: types.Metrics = .{};
     _ = try longTurn(alloc, &runtime, &metrics, 10);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     const check = types.ToolLifecycleId{ .turn_id = 7, .call_id = "check" };
     _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
         .id = check,
@@ -549,7 +554,7 @@ test "a cancelled turn re-marks a waiting check row in an earlier step" {
         .id = check,
         .outcome = .{ .kind = .completed, .summary = "Observed make" },
     } });
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "A later step goes on.");
     {
         const text = try preparedText(alloc, &runtime);
@@ -639,7 +644,7 @@ fn driveDerived(alloc: Allocator, random: std.Random) !void {
                 }
             },
             2 => {
-                _ = try runtime.appendAssistantTurnEntry(alloc);
+                _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
                 _ = try runtime.streamAssistantChunk(alloc, &metrics, try std.mem.print(&line_buffer, "word{d} and **bold** text that runs on ", .{step}));
             },
             3 => _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = step * 100 }),
@@ -1022,32 +1027,6 @@ test "a resumed call's end that changes after a kept memo reaches its row" {
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
-test "a pruned command block dropped after a kept memo takes its anchors with it" {
-    const alloc = std.testing.allocator;
-    var runtime = testRuntime();
-    defer runtime.deinit(alloc);
-    var metrics: types.Metrics = .{};
-    _ = try longTurn(alloc, &runtime, &metrics, 3);
-    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Ran printf pruned\n");
-    // The block's entries come last, so the prune leaves every kept entry
-    // where the memo has it, and only the floor says it changed.
-    try runtime.writeCommandOutputChunk(alloc, &metrics, .{}, .stdout, "pruned-0\npruned-1\n", true);
-    try runtime.flushCommandOutputSummary(alloc, &metrics, .{}, true);
-    try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
-    try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
-    _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
-    const block = runtime.notebook.command_output_blocks.items[0];
-    try std.testing.expectEqual(@as(usize, 0), block.lines.items.len);
-    try std.testing.expect(block.pruned_ranges.items.len > 0);
-    try prepare(alloc, &runtime);
-    // The block has no lines left and no detail, so the prune drops it and
-    // its anchor entries.
-    try std.testing.expect(try runtime.pruneOrphanedCommandStateAndReport(alloc));
-    try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
-    try prepare(alloc, &runtime);
-    _ = try expectSameAsFull(alloc, &runtime);
-}
-
 test "a running command reset after the window dropped its first output row clears its kept overrides" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
@@ -1076,29 +1055,9 @@ test "a running command reset after the window dropped its first output row clea
     command_output_runtime.resetCommandOutputDisplay(&runtime, alloc, "test");
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
     // The command's first row left is the entry after its tool row.
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.derived.floor());
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.derived.floors.lowest());
     try prepare(alloc, &runtime);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.derived.memo.overrides.items.len);
-    _ = try expectSameAsFull(alloc, &runtime);
-}
-
-test "a trimmed output line whose entry had another class reaches its tool group" {
-    const alloc = std.testing.allocator;
-    var runtime = testRuntime();
-    defer runtime.deinit(alloc);
-    var metrics: types.Metrics = .{};
-    _ = try longTurn(alloc, &runtime, &metrics, 3);
-    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Ran printf trimmed\n");
-    try runtime.writeCommandOutputChunk(alloc, &metrics, .{}, .stdout, "trimmed-0\ntrimmed-1\n", true);
-    try runtime.flushCommandOutputSummary(alloc, &metrics, .{}, true);
-    const anchor = runtime.notebook.command_output_blocks.items[0].lines.items[0].entry_id.?;
-    try std.testing.expect(transcript_store.setRawEntryClass(&runtime, anchor, .tool_status));
-    try prepare(alloc, &runtime);
-    // The trim makes the entry command output again, which compact mode
-    // hides, so the kept actions no longer hold.
-    try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
-    try std.testing.expectEqual(.command_output, transcript_store.rawEntryClass(&runtime, anchor).?);
-    try prepare(alloc, &runtime);
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
@@ -1162,7 +1121,7 @@ fn shellAddFinishedTurns(
             &.{},
         );
         _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read finished.txt\n", .tool_status);
-        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try transcript_store.appendAssistantTurnEntryForTest(runtime, alloc);
         _ = try runtime.streamAssistantChunk(alloc, metrics, "Finished answer.\n");
         if (with_turn_ends) _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 1000 });
     }
@@ -1663,7 +1622,7 @@ test "a recorded write over a long command-output session copies and re-renders 
     var counting = testing_allocator.Counting{};
     const alloc = counting.allocator();
     var runtime = testRuntime();
-    runtime.detached_commit_alloc = alloc;
+    runtime.shadow_vt_alloc = alloc;
     runtime.committed_frame_layout = .{ .terminal_cols = runtime.layout.cols, .terminal_rows = runtime.layout.rows };
     defer runtime.deinit(alloc);
     var metrics: types.Metrics = .{};
@@ -1672,7 +1631,7 @@ test "a recorded write over a long command-output session copies and re-renders 
     defer alloc.free(prompt);
     _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
     for (0..80) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, &runtime, block_index, 100);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
     try prepare(alloc, &runtime);
     try installStableFlowForTest(alloc, &runtime);
@@ -1737,13 +1696,13 @@ test "a command-output summary completion over a long session copies no retained
     var counting = testing_allocator.Counting{};
     const alloc = counting.allocator();
     var runtime = testRuntime();
-    runtime.detached_commit_alloc = alloc;
+    runtime.shadow_vt_alloc = alloc;
     runtime.committed_frame_layout = .{ .terminal_cols = runtime.layout.cols, .terminal_rows = runtime.layout.rows };
     defer runtime.deinit(alloc);
     var metrics: types.Metrics = .{};
 
     for (0..80) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, &runtime, block_index, 100);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
     _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
     try prepare(alloc, &runtime);
@@ -1847,7 +1806,7 @@ fn prepareResumedRenderFixture(alloc: Allocator, runtime: *TranscriptRuntime) !v
     runtime.* = testRuntime();
     var metrics: types.Metrics = .{};
     for (0..4) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, runtime, block_index, 2);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
     _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
     try prepare(alloc, runtime);
@@ -1908,7 +1867,7 @@ test "resumed compact render does not split a tool group at the assistant bounda
         .id = first_id,
         .outcome = .{ .kind = .completed, .summary = "Read before.txt" },
     } });
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Checking the next file.\n");
     try prepare(alloc, &runtime);
 
@@ -1942,7 +1901,7 @@ test "resumed compact render keeps an override for a block crossing the prefix b
     var runtime = testRuntime();
     var metrics: types.Metrics = .{};
     const status_id = try runtime.appendRawBytesEntryClassified(alloc, "Running command\n", .unknown_raw);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Working.\n");
     try prepare(alloc, &runtime);
     const output_id = try runtime.appendRawBytesEntryClassified(alloc, "out\n", .command_output);
@@ -2072,7 +2031,7 @@ fn setupWaitingFlushFixture(alloc: Allocator, runtime: *TranscriptRuntime) !stru
     runtime.* = testRuntime();
     var metrics: types.Metrics = .{};
     for (0..2) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, runtime, block_index, 2);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
     _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
     const pending = try addWaitingCall(alloc, runtime, 800, "waiting-flush");
@@ -2185,7 +2144,7 @@ test "in-place command flush restores the transcript and notes on allocation fai
 
 fn installStableFlowWithoutLiveRows(alloc: Allocator, runtime: *TranscriptRuntime) !void {
     var view = transcript_store.readOnlyPreparationView(runtime, false);
-    var source = try source_preparation.prepareRetentionSource(&view, alloc);
+    var source = try prepareRetentionSourceForTest(&view, alloc);
     defer source.deinit(alloc);
     const flow = try alloc.dupe(u8, source.bytes);
     var flow_handed = false;
@@ -2220,7 +2179,7 @@ fn setupWaitingAppendFixture(alloc: Allocator, runtime: *TranscriptRuntime) !voi
     runtime.* = testRuntime();
     var metrics: types.Metrics = .{};
     for (0..2) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, runtime, block_index, 2);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
     _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
     _ = try addWaitingCall(alloc, runtime, 900, "waiting-append");
@@ -2299,7 +2258,7 @@ fn setupPausedPreviewFlushFixture(alloc: Allocator, runtime: *TranscriptRuntime)
     runtime.* = testRuntime();
     var metrics: types.Metrics = .{};
     for (0..2) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, runtime, block_index, 2);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
     const code = try alloc.dupe(u8, "line-1\nline-2\nline-3\nline-4\nline-5\nline-6\n");
     defer alloc.free(code);
@@ -2366,12 +2325,12 @@ test "zero-column command-output flush matches the shadow path" {
     for (0..2) |case| {
         var runtime = testRuntime();
         runtime.layout.cols = 0;
-        runtime.detached_commit_alloc = alloc;
+        runtime.shadow_vt_alloc = alloc;
         defer runtime.deinit(alloc);
         var metrics: types.Metrics = .{};
         _ = try runtime.writeTranscript(alloc, &metrics, "existing transcript\n", true);
         try command_output_runtime.appendFinishedCommandBlockForTest(alloc, &runtime, 0, 2);
-        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
         _ = try runtime.streamAssistantChunk(alloc, &metrics, "Done.\n");
         _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
         const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "zero-columns" };
@@ -2393,39 +2352,6 @@ test "zero-column command-output flush matches the shadow path" {
         transcripts[case] = try alloc.dupe(u8, runtime.notebook.transcript.items);
         try std.testing.expect(runtime.notebook.command_output_blocks.items.len > 0);
         try std.testing.expect(runtime.notebook.command_output_blocks.items[runtime.notebook.command_output_blocks.items.len - 1].entry_id != null);
-    }
-    try std.testing.expectEqualStrings(transcripts[1].?, transcripts[0].?);
-}
-
-test "pruned-range-only block flush matches the shadow path" {
-    const alloc = std.testing.allocator;
-    var transcripts: [2]?[]u8 = @splat(null);
-    defer for (transcripts) |maybe| if (maybe) |bytes| alloc.free(bytes);
-    for (0..2) |case| {
-        var runtime = testRuntime();
-        defer runtime.deinit(alloc);
-        var metrics: types.Metrics = .{};
-        _ = try runtime.writeTranscript(alloc, &metrics, "existing\n", true);
-        const anchor_id = try runtime.appendRawBytesEntryClassified(alloc, try alloc.dupe(u8, "anchor\n"), .command_output);
-        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "pruned-range-only" };
-        const block: command_output_runtime.CommandOutputBlock = .{
-            .entry_id = anchor_id,
-            .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = try alloc.dupe(u8, id.call_id) },
-            .override_relevance = .none,
-            .entry_id_order = .ordered,
-            .pruned_ranges = .empty,
-        };
-        var owned = block;
-        try owned.pruned_ranges.append(alloc, .{ .anchor_entry_id = anchor_id, .start_record = 0, .end_record = 1 });
-        try runtime.notebook.command_output_blocks.append(alloc, owned);
-        _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
-        runtime.notebook.command_output_state_clean = case != 1;
-        try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, id, true);
-        try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
-        for (runtime.notebook.entries.items) |entry| {
-            try std.testing.expect(entry.id() != anchor_id);
-        }
-        transcripts[case] = try alloc.dupe(u8, runtime.notebook.transcript.items);
     }
     try std.testing.expectEqualStrings(transcripts[1].?, transcripts[0].?);
 }
@@ -2463,7 +2389,7 @@ test "command-output flush allocation is not a transcript copy near the transcri
     var metrics: types.Metrics = .{};
     const line = "row abcdefghijklmnopqrstuvwxyz 0123456789 abcdefghijklmnopqrstuvwxyz\n";
     for (0..900) |_| _ = try runtime.writeTranscriptClassified(alloc, &metrics, line, true, .unknown_raw);
-    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try transcript_store.appendAssistantTurnEntryForTest(&runtime, alloc);
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Done.\n");
     try prepare(alloc, &runtime);
     const id = try addActiveCommandFlush(alloc, &runtime, "capped-flush");

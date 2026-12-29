@@ -78,6 +78,8 @@
     "verify-tui-control-dir": 82,
     "verify-tui-custom-connection-errors": 18,
     "verify-tui-decision-prompts": 228,
+    "verify-tui-deferred-shell-run": 90,
+    "verify-tui-deferred-shell-run-fuzz": 60,
     "verify-tui-effort-menu": 215,
     "verify-tui-file-picker": 98,
     "verify-tui-full-detail": 60,
