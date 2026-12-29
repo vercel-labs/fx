@@ -17,7 +17,6 @@ const process_provider = @import("../execution/process_provider.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const crash_panic = @import("crash_panic.zig");
@@ -73,7 +72,6 @@ pub const Config = struct {
     skill_root_policy: skill_contract.RootPolicy,
     ignored_list_entries: []const []const u8,
     max_list_entries: usize,
-    max_read_file_bytes: usize,
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
@@ -91,7 +89,7 @@ pub const Config = struct {
     acp_runner: acp_runner.Runner,
 };
 
-pub const RunOutcome = union(enum) {
+const RunOutcome = union(enum) {
     returned,
     exit: u8,
 };
@@ -102,8 +100,6 @@ const BeforeInteractiveResult = union(enum) {
     exit: u8,
 };
 
-const RunIfRequestedFn = *const fn (?*anyopaque, Allocator, []const [:0]const u8, cli_surface.Config) anyerror!cli_surface.RunResult;
-const GetenvFn = *const fn (?*anyopaque, []const u8) ?[]const u8;
 const WriteFn = *const fn (?*anyopaque, []const u8) anyerror!void;
 const FormatUnexpectedErrorFn = *const fn ([]u8, anyerror) anyerror![]const u8;
 /// The last argument is the one fd the new program inherits, if any: the read
@@ -115,13 +111,6 @@ const ReplaceProcessFn = *const fn (
     ?i32,
 ) std.process.ReplaceError;
 const RunDeps = struct {
-    cli_ctx: ?*anyopaque = null,
-    run_if_requested: RunIfRequestedFn = if (host_target.is_wasm)
-        unavailableCliDispatch
-    else
-        runIfRequestedDefault,
-    env_ctx: ?*anyopaque = null,
-    getenv: GetenvFn = getenvDefault,
     stderr_ctx: ?*anyopaque = null,
     write_stderr: WriteFn = writeRealStderr,
     stdout_ctx: ?*anyopaque = null,
@@ -130,21 +119,6 @@ const RunDeps = struct {
     replace_ctx: ?*anyopaque = null,
     replace_process: ReplaceProcessFn = replaceWithIo,
 };
-
-fn runWithDeps(comptime App: type, alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunOutcome {
-    var launch: cli_surface.InteractiveLaunch = .{};
-    defer launch.deinit(alloc);
-
-    const before = try runBeforeInteractiveWithDeps(alloc, args, cfg, deps);
-    switch (before) {
-        .interactive => |value| launch = value,
-        .returned => return .returned,
-        .exit => |code| return .{ .exit = code },
-    }
-
-    var app: App = undefined;
-    return runInteractiveWithDeps(App, false, &app, alloc, &launch, cfg.auth_mode, deps);
-}
 
 /// Arms the crash record for an interactive run before any of its setup runs, so
 /// a panic in that setup still saves a record. A CLI command arms nothing, and a
@@ -161,15 +135,6 @@ pub fn runBeforeInteractive(alloc: Allocator, args: []const [:0]const u8, cfg: C
     };
 
     return beforeInteractiveResultFromRunResult(alloc, run_result, benchEnabled());
-}
-
-fn runBeforeInteractiveWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !BeforeInteractiveResult {
-    const run_result = deps.run_if_requested(deps.cli_ctx, alloc, args, cliSurfaceConfig(cfg)) catch |err| switch (err) {
-        error.UnknownCliCommand => return .{ .exit = output_contracts.usage_exit_code },
-        else => return commandFailure(deps, err),
-    };
-
-    return beforeInteractiveResultFromRunResult(alloc, run_result, deps.getenv(deps.env_ctx, "FX_BENCH") != null);
 }
 
 fn beforeInteractiveResultFromRunResult(alloc: Allocator, run_result: cli_surface.RunResult, bench: bool) BeforeInteractiveResult {
@@ -207,10 +172,6 @@ pub fn runInteractive(comptime App: type, app: *App, alloc: Allocator, launch: *
 pub fn runInteractiveCooperative(comptime App: type, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode) !RunOutcome {
     var app: App = undefined;
     return runInteractiveWithDeps(App, true, &app, alloc, launch, auth_mode, .{});
-}
-
-fn unavailableCliDispatch(_: ?*anyopaque, _: Allocator, _: []const [:0]const u8, _: cli_surface.Config) anyerror!cli_surface.RunResult {
-    return error.UnknownCliCommand;
 }
 
 /// The exit for an interactive launch whose app could not start.
@@ -1216,7 +1177,6 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .skill_root_policy = cfg.skill_root_policy,
         .ignored_list_entries = cfg.ignored_list_entries,
         .max_list_entries = cfg.max_list_entries,
-        .max_read_file_bytes = cfg.max_read_file_bytes,
         .max_read_file_lines = cfg.max_read_file_lines,
         .max_read_file_line_len = cfg.max_read_file_line_len,
         .max_command_output_bytes = cfg.max_command_output_bytes,
@@ -1231,14 +1191,6 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .mcp_server_names = cfg.mcp_server_names,
         .acp_runner = cfg.acp_runner,
     };
-}
-
-fn runIfRequestedDefault(_: ?*anyopaque, alloc: Allocator, args: []const [:0]const u8, cfg: cli_surface.Config) !cli_surface.RunResult {
-    return cli_surface.runIfRequested(alloc, args, cfg);
-}
-
-fn getenvDefault(_: ?*anyopaque, key: []const u8) ?[]const u8 {
-    return io_mod.getenv(key);
 }
 
 fn writeRealStderr(_: ?*anyopaque, text: []const u8) !void {
@@ -1495,7 +1447,6 @@ fn testConfig() Config {
         .skill_root_policy = .{ .managed_root_source = .global_fx },
         .ignored_list_entries = &.{ ".git", "zig-out" },
         .max_list_entries = 100,
-        .max_read_file_bytes = 1024,
         .max_read_file_lines = 10,
         .max_read_file_line_len = 80,
         .max_command_output_bytes = 2048,
@@ -1555,13 +1506,8 @@ fn expectEvents(expected: []const []const u8) !void {
 
 const TestCapture = struct {
     run_result: cli_surface.RunResult,
-    /// The error the command run returns in place of `run_result`.
-    cli_error: ?anyerror = null,
-    cli_calls: usize = 0,
-    seen_config: ?cli_surface.Config = null,
     stderr: std.Io.Writer.Allocating,
     stdout: std.Io.Writer.Allocating,
-    bench_value: ?[]const u8 = null,
     init_error: ?anyerror = null,
     /// `init_error` fails only the first init.
     init_error_once: bool = false,
@@ -1632,10 +1578,6 @@ const TestCapture = struct {
     fn deps(self: *TestCapture) RunDeps {
         active_capture = self;
         return .{
-            .cli_ctx = self,
-            .run_if_requested = runIfRequestedForTest,
-            .env_ctx = self,
-            .getenv = getenvForTest,
             .stderr_ctx = self,
             .write_stderr = writeStderrForTest,
             .stdout_ctx = self,
@@ -1649,6 +1591,13 @@ const TestCapture = struct {
         };
     }
 
+    fn runInteractive(self: *TestCapture, alloc: Allocator, cfg: Config) !RunOutcome {
+        var launch = self.run_result.interactive;
+        defer launch.deinit(alloc);
+        var app: TestApp = undefined;
+        return runInteractiveWithDeps(TestApp, false, &app, alloc, &launch, cfg.auth_mode, self.deps());
+    }
+
     fn replaceArg(self: *const TestCapture, index: usize) []const u8 {
         return self.replace_arg_bufs[index][0..self.replace_arg_lens[index]];
     }
@@ -1658,20 +1607,6 @@ const TestCapture = struct {
         return self.replace_token_buf[0..len];
     }
 };
-
-fn runIfRequestedForTest(ctx: ?*anyopaque, _: Allocator, _: []const [:0]const u8, cfg: cli_surface.Config) !cli_surface.RunResult {
-    const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
-    capture.cli_calls += 1;
-    capture.seen_config = cfg;
-    if (capture.cli_error) |err| return err;
-    return capture.run_result;
-}
-
-fn getenvForTest(ctx: ?*anyopaque, key: []const u8) ?[]const u8 {
-    const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
-    if (std.mem.eql(u8, key, "FX_BENCH")) return capture.bench_value;
-    return null;
-}
 
 fn writeStderrForTest(ctx: ?*anyopaque, text: []const u8) !void {
     const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
@@ -1877,8 +1812,7 @@ const TestApp = struct {
 
 test "app entry returns after handled CLI success without initializing app" {
     const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.handled_success);
-    defer capture.deinit();
+    resetTestEvents();
     const skill_roots = [_]skill_contract.RootSpec{
         .{ .source = .workspace_fx, .path = "skills" },
     };
@@ -1888,70 +1822,58 @@ test "app entry returns after handled CLI success without initializing app" {
     cfg.url_opener.context = &url_opener_context;
     cfg.secret_store.context = &secret_store_context;
     cfg.skill_root_policy.workspace_roots = &skill_roots;
-    const outcome = try runWithDeps(TestApp, alloc, &.{@constCast("help")}, cfg, capture.deps());
+    const seen = cliSurfaceConfig(cfg);
+    const outcome = beforeInteractiveResultFromRunResult(alloc, .handled_success, false);
 
-    try std.testing.expectEqual(RunOutcome.returned, outcome);
-    try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
-    try std.testing.expectEqualStrings("0.2.10", capture.seen_config.?.version);
-    const seen_catalog = capture.seen_config.?.command_catalog;
+    try std.testing.expect(outcome == .returned);
+    try std.testing.expectEqualStrings("0.2.10", seen.version);
+    const seen_catalog = seen.command_catalog;
     try std.testing.expectEqualStrings("help", seen_catalog.specs[0].token.slice(seen_catalog.blob));
-    try std.testing.expectEqualStrings("test.entry_context", capture.seen_config.?.context_registry.defaultProvider().id);
-    try std.testing.expectEqualStrings("entry", capture.seen_config.?.mode_registry.default_mode_id);
-    try std.testing.expectEqualStrings("entry_test_tool", capture.seen_config.?.tool_set.order[0]);
-    try std.testing.expectEqualStrings("skills", capture.seen_config.?.skill_root_policy.workspace_roots[0].path);
-    try std.testing.expect(capture.seen_config.?.gateway_provider.chat_url.resolve_fn == test_builtin_gateway.chat_url_provider.resolve_fn);
-    try std.testing.expect(capture.seen_config.?.provider_set.gateway.cli_model_catalog.?.fetch_fn == test_builtin_gateway.cli_model_catalog_provider.fetch_fn);
-    try std.testing.expect(capture.seen_config.?.provider_set.gateway.fx_search.?.execute_fn == test_builtin_gateway.default_web_search_provider.execute_fn);
-    try std.testing.expect(capture.seen_config.?.provider_set.gateway.model_catalog.?.fetch_fn == test_builtin_gateway.model_catalog_provider.fetch_fn);
-    try std.testing.expect(capture.seen_config.?.url_opener.context == cfg.url_opener.context);
-    try std.testing.expect(capture.seen_config.?.url_opener.open_fn == cfg.url_opener.open_fn);
-    try std.testing.expect(capture.seen_config.?.secret_store.context == cfg.secret_store.context);
-    try std.testing.expect(capture.seen_config.?.secret_store.load_fn == cfg.secret_store.load_fn);
-    try std.testing.expect(capture.seen_config.?.inspect_mcp_profile_config == noMcpConfigInspectionForTest);
+    try std.testing.expectEqualStrings("test.entry_context", seen.context_registry.defaultProvider().id);
+    try std.testing.expectEqualStrings("entry", seen.mode_registry.default_mode_id);
+    try std.testing.expectEqualStrings("entry_test_tool", seen.tool_set.order[0]);
+    try std.testing.expectEqualStrings("skills", seen.skill_root_policy.workspace_roots[0].path);
+    try std.testing.expect(seen.gateway_provider.chat_url.resolve_fn == test_builtin_gateway.chat_url_provider.resolve_fn);
+    try std.testing.expect(seen.provider_set.gateway.cli_model_catalog.?.fetch_fn == test_builtin_gateway.cli_model_catalog_provider.fetch_fn);
+    try std.testing.expect(seen.provider_set.gateway.fx_search.?.execute_fn == test_builtin_gateway.default_web_search_provider.execute_fn);
+    try std.testing.expect(seen.provider_set.gateway.model_catalog.?.fetch_fn == test_builtin_gateway.model_catalog_provider.fetch_fn);
+    try std.testing.expect(seen.url_opener.context == cfg.url_opener.context);
+    try std.testing.expect(seen.url_opener.open_fn == cfg.url_opener.open_fn);
+    try std.testing.expect(seen.secret_store.context == cfg.secret_store.context);
+    try std.testing.expect(seen.secret_store.load_fn == cfg.secret_store.load_fn);
+    try std.testing.expect(seen.inspect_mcp_profile_config == noMcpConfigInspectionForTest);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
 test "app entry exits after handled CLI failure" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.handled_failure);
-    defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{@constCast("models")}, testConfig(), capture.deps());
+    resetTestEvents();
+    const outcome = beforeInteractiveResultFromRunResult(std.testing.allocator, .handled_failure, false);
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
 test "app entry maps handled CLI exit without initializing app" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .handled_exit = 42 });
-    defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("replay"), @constCast("tape") }, testConfig(), capture.deps());
+    resetTestEvents();
+    const outcome = beforeInteractiveResultFromRunResult(std.testing.allocator, .{ .handled_exit = 42 }, false);
 
     try std.testing.expectEqual(@as(u8, 42), outcome.exit);
-    try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
 test "app entry returns after handled zero exit without initializing app" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .handled_exit = 0 });
-    defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("replay"), @constCast("tape") }, testConfig(), capture.deps());
+    resetTestEvents();
+    const outcome = beforeInteractiveResultFromRunResult(std.testing.allocator, .{ .handled_exit = 0 }, false);
 
-    try std.testing.expectEqual(RunOutcome.returned, outcome);
-    try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
+    try std.testing.expect(outcome == .returned);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
 test "app entry honors FX_BENCH before app initialization" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.bench_value = "1";
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    resetTestEvents();
+    const outcome = beforeInteractiveResultFromRunResult(std.testing.allocator, .{ .interactive = .{} }, true);
 
-    try std.testing.expectEqual(RunOutcome.returned, outcome);
-    try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
+    try std.testing.expect(outcome == .returned);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
@@ -1959,7 +1881,7 @@ test "app entry runs interactive startup callbacks in active order" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
@@ -1985,7 +1907,7 @@ test "app entry reports persistence failure after teardown instead of a successf
     capture.resume_handoff_id = "session-123";
     capture.shutdown_failure = error.InputOutput;
     capture.record_stderr_event = true;
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
     try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
     try std.testing.expectEqualStrings("fx: couldn't save the session: a disk read or write failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
@@ -2000,7 +1922,7 @@ test "app entry writes exact resume handoff after interactive teardown" {
     capture.resume_handoff_id = "session-123";
     capture.record_stdout_event = true;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings(
@@ -2041,7 +1963,7 @@ test "app entry leaves SIGINT to its handler during the exit, so a Ctrl+C then r
     capture.resume_handoff_id = "session-123";
     capture.raise_sigint_during_deinit = true;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings(
@@ -2059,7 +1981,7 @@ test "an upgrade relaunch with a control dir passes the root and the key pipe's 
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.control_handoff_root = "/tmp/example-control";
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
@@ -2095,7 +2017,7 @@ test "an upgrade relaunch passes launch flags on alongside control dir and revis
         "--effort=low",
     };
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
@@ -2133,7 +2055,7 @@ test "an upgrade relaunch whose control dir cannot be handed over quits instead 
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.control_handoff_fails = true;
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
     try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "could not hand its control dir to the new version") != null);
@@ -2173,7 +2095,7 @@ test "a save failure that stops the folder restart says what became of the launc
         capture.shutdown_failure = error.TestSaveFailed;
         capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
@@ -2193,7 +2115,7 @@ test "an update relaunch that goes ahead of a folder restart says first what bec
         capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
         capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
@@ -2215,7 +2137,7 @@ test "an update relaunch with no handoff that goes ahead of a folder restart say
         capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
         capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
@@ -2237,7 +2159,7 @@ test "a save failure that stops a bare fx --resume's folder restart prints its l
     relaunch.unsent_named_session = false;
     capture.folder_relaunch = relaunch;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqualStrings(
@@ -2255,7 +2177,7 @@ test "a folder restart the exit never takes, because the run failed, is freed wi
     capture.run_error = error.TestRunFailed;
     capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
 
-    try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, capture.runInteractive(alloc, testConfig()));
 
     // Still the capture's: `std.testing.allocator` reports it as a leak unless `TestCapture.deinit` frees it.
     try std.testing.expect(capture.folder_relaunch != null);
@@ -2267,7 +2189,7 @@ test "a folder restart that fails to start prints the launch prompt it would not
     defer capture.deinit();
     capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     // The folder does not exist, so the restart fails before it replaces the process.
@@ -2285,13 +2207,7 @@ test "app entry relaunches only after teardown with the validated handoff" {
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.record_stderr_event = true;
 
-    const outcome = try runWithDeps(
-        TestApp,
-        alloc,
-        &.{},
-        testConfig(),
-        capture.deps(),
-    );
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
@@ -2367,13 +2283,7 @@ test "app entry carries the previous revision through upgrade relaunch" {
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.upgrade_previous_revision = "1111111111111111111111111111111111111111";
 
-    _ = try runWithDeps(
-        TestApp,
-        alloc,
-        &.{},
-        testConfig(),
-        capture.deps(),
-    );
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 5), capture.replace_arg_count);
     try std.testing.expectEqualStrings("--upgrade-relaunch", capture.replaceArg(3));
@@ -2390,7 +2300,7 @@ test "app entry relaunch passes the program resume token in its environment" {
     capture.resume_handoff_id = "session-123";
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
     try std.testing.expect(capture.replace_has_environ);
@@ -2408,7 +2318,7 @@ test "app entry relaunch keeps the process environment without a program resume 
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
     capture.resume_token_kept = false;
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
     try std.testing.expect(!capture.replace_has_environ);
@@ -2424,7 +2334,7 @@ test "app entry upgrade relaunch hands the status record to the next fx, with or
         capture.resume_token_kept = token_kept;
         capture.relaunch_status = .done;
 
-        _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        _ = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
         try std.testing.expect(capture.replace_has_environ);
@@ -2442,7 +2352,7 @@ test "an update restart that starts no next fx clears the status record it kept"
     // The exit gave the terminal back with the record kept, as the real app's does for an update restart.
     app_lifecycle.keepStatusRecordForTest();
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     // The test's exec fails, so fx quits.
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -2456,7 +2366,7 @@ test "app entry clears the program resume record on a normal interactive exit" {
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
     try std.testing.expectEqual(@as(usize, 1), capture.program_resume_clears);
@@ -2469,7 +2379,7 @@ test "app entry upgrade relaunch keeps the program resume record" {
     capture.resume_handoff_id = "session-123";
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.program_resume_clears);
@@ -2477,30 +2387,19 @@ test "app entry upgrade relaunch keeps the program resume record" {
 
 /// A `shutdown` trace written to a file in its own temporary folder.
 const TestShutdownTrace = struct {
-    tmp: std.testing.TmpDir,
-    path: []u8,
+    file: debug_trace.TestTraceFile,
 
     fn start(alloc: Allocator) !TestShutdownTrace {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(dir);
-        const path = try std.Io.Dir.path.join(alloc, &.{ dir, "shutdown-trace.log" });
-        errdefer alloc.free(path);
-        debug_trace.resetForTest();
-        try debug_trace.configureForTestWithScopes(alloc, path, "shutdown");
-        return .{ .tmp = tmp, .path = path };
+        return .{ .file = try debug_trace.TestTraceFile.start(alloc, "shutdown-trace.log", "shutdown") };
     }
 
     fn deinit(self: *TestShutdownTrace, alloc: Allocator) void {
-        debug_trace.resetForTest();
-        alloc.free(self.path);
-        self.tmp.cleanup();
+        self.file.deinit(alloc);
     }
 
     /// The trace written so far; an empty trace when nothing was written. Caller owns the text.
     fn read(self: *const TestShutdownTrace, alloc: Allocator) ![]const u8 {
-        return switch (io_mod.readRegularFile(alloc, self.path, 64 * 1024)) {
+        return switch (io_mod.readRegularFile(alloc, self.file.path, 64 * 1024)) {
             .bytes => |bytes| bytes,
             .missing => try alloc.dupe(u8, ""),
             .unreadable, .too_large => error.TestUnexpectedResult,
@@ -2517,7 +2416,7 @@ test "app entry traces the exit records clear on a normal interactive exit" {
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     const text = try trace.read(alloc);
     defer alloc.free(text);
@@ -2534,7 +2433,7 @@ test "app entry upgrade relaunch keeps the exit records and traces no clear of t
     capture.resume_handoff_id = "session-123";
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
 
-    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    _ = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
     const text = try trace.read(alloc);
@@ -2566,13 +2465,7 @@ test "app entry never relaunches without a validated handoff" {
     defer capture.deinit();
     capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
 
-    const outcome = try runWithDeps(
-        TestApp,
-        alloc,
-        &.{},
-        testConfig(),
-        capture.deps(),
-    );
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
@@ -2608,7 +2501,7 @@ test "app entry says which prompts the exit dropped, before the resume line" {
         capture.resume_handoff_id = case.handoff;
         capture.dropped_prompts = case.prompts;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(RunOutcome.returned, outcome);
         try std.testing.expectEqualStrings(case.stdout, capture.stdout.written());
@@ -2623,7 +2516,7 @@ test "app entry ignores resume handoff stdout failures" {
     capture.resume_handoff_id = "session-123";
     capture.stdout_error = error.TestStdoutWriteFailed;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 1), capture.stdout_calls);
@@ -2631,13 +2524,12 @@ test "app entry ignores resume handoff stdout failures" {
     try std.testing.expectEqualStrings("", capture.stderr.written());
 }
 
-fn runWithOuterCleanup(comptime App: type, alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunOutcome {
+fn runWithOuterCleanup(alloc: Allocator, cfg: Config, capture: *TestCapture) !RunOutcome {
     defer appendTestEvent("outer-defer");
-    return runWithDeps(App, alloc, args, cfg, deps);
+    return capture.runInteractive(alloc, cfg);
 }
 
 test "a command that ends on an error reports it in plain words" {
-    const alloc = std.testing.allocator;
     const cases = [_]struct { err: anyerror, stderr: []const u8 }{
         .{ .err = error.InvalidGatewaySseEvent, .stderr = "fx: unreadable reply\n" },
         .{ .err = error.NoSpaceLeft, .stderr = "fx: the disk is full\n" },
@@ -2647,34 +2539,29 @@ test "a command that ends on an error reports it in plain words" {
     for (cases) |case| {
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
-        capture.cli_error = case.err;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{"ask"}, testConfig(), capture.deps());
-        try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
+        const outcome = commandFailure(capture.deps(), case.err);
+        try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
     }
 }
 
 test "a command whose output reader went away ends quietly with SIGPIPE's status" {
-    const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
-    capture.cli_error = error.OutputReaderGone;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{"ask"}, testConfig(), capture.deps());
-    try std.testing.expectEqual(RunOutcome{ .exit = 141 }, outcome);
+    const outcome = commandFailure(capture.deps(), error.OutputReaderGone);
+    try std.testing.expectEqual(@as(u8, 141), outcome.exit);
     try std.testing.expectEqualStrings("", capture.stderr.written());
 }
 
 test "a command whose terminal hung up ends quietly with SIGHUP's status" {
-    const alloc = std.testing.allocator;
     for ([_]anyerror{ error.TerminalHungUp, error.TerminalInputClosed }) |err| {
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
-        capture.cli_error = err;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{"status"}, testConfig(), capture.deps());
-        try std.testing.expectEqual(RunOutcome{ .exit = 129 }, outcome);
+        const outcome = commandFailure(capture.deps(), err);
+        try std.testing.expectEqual(@as(u8, 129), outcome.exit);
         try std.testing.expectEqualStrings("", capture.stderr.written());
     }
 }
@@ -2686,7 +2573,7 @@ test "app entry reports unexpected init errors once and preserves identity" {
     capture.init_error = error.TestInitFailed;
     capture.record_stderr_event = true;
 
-    try std.testing.expectError(error.TestInitFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestInitFailed, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: test init failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "stderr-attempt" });
@@ -2698,7 +2585,7 @@ test "app entry reports an error that ends startup in plain words, not its name"
     defer capture.deinit();
     capture.init_error = error.UnknownHostName;
 
-    try std.testing.expectError(error.UnknownHostName, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.UnknownHostName, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: cannot resolve host (check network)\n", capture.stderr.written());
 }
 
@@ -2717,7 +2604,7 @@ test "a launch in a terminal fx cannot draw says what fits and ends cleanly, wit
         // A saved report would add its own line to stderr.
         capture.crash_report_path = "/tmp/example-crash.jsonl";
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
         try std.testing.expectEqual(RunOutcome.returned, outcome);
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
     }
@@ -2729,7 +2616,7 @@ test "app entry says what's wrong with ~/.fx/mcp.json instead of naming the erro
     defer capture.deinit();
     capture.init_error = error.McpConfigLinkLoop;
 
-    try std.testing.expectError(error.McpConfigLinkLoop, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.McpConfigLinkLoop, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings(
         profile_paths.displayText("fx: ~/.fx/mcp.json is a link that loops or passes through too many links; replace it with a plain file\n"),
         capture.stderr.written(),
@@ -2759,10 +2646,10 @@ test "a run error and a hang-up name the terminal release before they give the t
         capture.run_error = run_error;
 
         if (run_error == error.TestRunFailed) {
-            try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+            try std.testing.expectError(error.TestRunFailed, capture.runInteractive(alloc, testConfig()));
         } else {
             // A hang-up ends the run as a normal return.
-            try std.testing.expectEqual(RunOutcome.returned, try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+            try std.testing.expectEqual(RunOutcome.returned, try capture.runInteractive(alloc, testConfig()));
         }
 
         const text = try trace.read(alloc);
@@ -2788,7 +2675,7 @@ test "app entry releases terminal before reporting initial context failures exac
 
         try std.testing.expectError(
             expected_error,
-            runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()),
+            capture.runInteractive(alloc, testConfig()),
         );
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
         try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
@@ -2813,7 +2700,7 @@ test "app entry reports run errors before deinit and outer cleanup" {
     capture.run_error = error.TestRunFailed;
     capture.record_stderr_event = true;
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings("fx: test run failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
@@ -2828,7 +2715,7 @@ test "app entry saves a crash report before it releases the terminal and says wh
     capture.record_stderr_event = true;
     capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings(
         "fx: test run failed\nfx: crash report saved to /Users/example/.fx/diagnostics/last-crash.jsonl\n",
         capture.stderr.written(),
@@ -2847,7 +2734,7 @@ test "app entry says a crash report is saved, and not synced, when the disk did 
     capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
     capture.crash_report_synced = false;
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings(
         "fx: test run failed\nfx: crash report saved to /Users/example/.fx/diagnostics/last-crash.jsonl (not synced to disk)\n",
         capture.stderr.written(),
@@ -2866,7 +2753,7 @@ test "app entry names the diagnostics folder when the saved path is too long for
     capture.record_stderr_event = true;
     capture.crash_report_path = long_path;
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings(
         "fx: test run failed\nfx: crash report saved under ~/.fx/diagnostics\n",
         capture.stderr.written(),
@@ -2881,7 +2768,7 @@ test "app entry says the crash report was not saved, after the error and the ter
     capture.record_stderr_event = true;
     capture.crash_report_error = error.AccessDenied;
 
-    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(alloc, testConfig(), &capture));
     try std.testing.expectEqualStrings("fx: test run failed\nfx: crash report not saved: permission denied. Check the permissions under ~/.fx/diagnostics, then reproduce the error.\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
@@ -2932,7 +2819,7 @@ test "app entry does not save a crash report for a hang-up" {
     capture.record_stderr_event = true;
     capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
@@ -2958,13 +2845,7 @@ test "app entry treats terminal input closure as abnormal cleanup without stderr
     capture.record_stderr_event = true;
     capture.resume_handoff_id = "session-123";
 
-    const outcome = try runWithDeps(
-        TestApp,
-        alloc,
-        &.{},
-        testConfig(),
-        capture.deps(),
-    );
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
@@ -2992,7 +2873,7 @@ test "app entry closes as a hang-up when a frame write finds the terminal hung u
     capture.run_error = error.TerminalHungUp;
     capture.record_stderr_event = true;
 
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
@@ -3008,7 +2889,7 @@ test "app entry still reports a frame write that fails another way" {
     capture.run_error = error.TerminalSyncRecoveryFailed;
     capture.record_stderr_event = true;
 
-    try std.testing.expectError(error.TerminalSyncRecoveryFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TerminalSyncRecoveryFailed, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: terminal sync recovery failed\n", capture.stderr.written());
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
 }
@@ -3019,7 +2900,7 @@ test "app entry says a busy terminal could not take a full redraw" {
     defer capture.deinit();
     capture.run_error = error.TerminalRedrawCut;
 
-    try std.testing.expectError(error.TerminalRedrawCut, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TerminalRedrawCut, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: the terminal was too busy to take a full redraw, so fx stopped\n", capture.stderr.written());
 }
 
@@ -3029,7 +2910,7 @@ test "app entry says fx could not follow what a busy terminal took" {
     defer capture.deinit();
     capture.run_error = error.TerminalCutShadowLost;
 
-    try std.testing.expectError(error.TerminalCutShadowLost, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TerminalCutShadowLost, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: a busy terminal took part of a frame that fx could not follow, so fx stopped\n", capture.stderr.written());
 }
 
@@ -3039,7 +2920,7 @@ test "app entry says fx could not read back a row it drew, not that it ran out o
     defer capture.deinit();
     capture.run_error = error.AnsiBandUnreadable;
 
-    try std.testing.expectError(error.AnsiBandUnreadable, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.AnsiBandUnreadable, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("fx: a row fx drew held bytes that fx could not read back, so fx stopped\n", capture.stderr.written());
 }
 
@@ -3050,7 +2931,7 @@ test "app entry preserves run errors when fatal formatting fails" {
     capture.run_error = error.TestRunFailed;
     capture.fail_unexpected_format = true;
 
-    try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
@@ -3064,7 +2945,7 @@ test "app entry preserves run errors when fatal writer fails" {
     capture.stderr_error = error.TestStderrWriteFailed;
     capture.record_stderr_event = true;
 
-    try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectError(error.TestRunFailed, capture.runInteractive(alloc, testConfig()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
@@ -3075,7 +2956,7 @@ test "app entry passes requested resume into app init" {
     const id = try alloc.dupe(u8, "session-123");
     var capture = TestCapture.init(.{ .interactive = .{ .requested_resume = .{ .id = id } } });
     defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123") }, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try expectEvents(&.{ "init:session-123", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
@@ -3089,7 +2970,7 @@ test "app entry opens a fresh session when an upgrade relaunch hands over a sess
     defer capture.deinit();
     capture.init_error = error.SessionNotFound;
     capture.init_error_once = true;
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("pristine-123"), @constCast("--upgrade-relaunch") }, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
@@ -3103,7 +2984,7 @@ test "app entry upgrade relaunch with a saved session plays no startup sound" {
     const id = try alloc.dupe(u8, "session-123");
     var capture = TestCapture.init(.{ .interactive = .{ .requested_resume = .{ .id = id }, .upgrade_relaunch = .{} } });
     defer capture.deinit();
-    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123"), @constCast("--upgrade-relaunch") }, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 0), capture.startup_sound_calls);
@@ -3114,7 +2995,7 @@ test "app entry maps noninteractive terminal startup to exit one" {
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
     capture.init_error = error.NotATerminal;
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(alloc, testConfig());
 
     try std.testing.expectEqual(@as(u8, 1), outcome.exit);
     try std.testing.expectEqualStrings("fx requires an interactive terminal (TTY).\n", capture.stderr.written());
@@ -3136,7 +3017,7 @@ test "app entry maps missing saved sessions to exit one" {
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
         capture.init_error = case.err;
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
@@ -3177,7 +3058,7 @@ test "app entry maps unavailable session state to one expected startup failure" 
         capture.init_error = case.init_error;
         capture.fail_unexpected_format = true;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.message, capture.stderr.written());
@@ -3203,7 +3084,7 @@ test "app entry names a v2 storage fault at startup, and v1 keeps the bare error
         capture.init_error = case.init_error;
         capture.fail_unexpected_format = true;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.message, capture.stderr.written());
@@ -3229,7 +3110,7 @@ test "app entry says why a terminal recording could not start" {
         capture.init_error = case.init_error;
         capture.fail_unexpected_format = true;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.message, capture.stderr.written());
@@ -3244,7 +3125,7 @@ test "app entry returns failure when terminal closure cannot save the session" {
     capture.shutdown_failure = error.InputOutput;
     capture.resume_handoff_id = "session-123";
     capture.record_stderr_event = true;
-    const outcome = try runWithDeps(TestApp, std.testing.allocator, &.{}, testConfig(), capture.deps());
+    const outcome = try capture.runInteractive(std.testing.allocator, testConfig());
     try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
     try std.testing.expectEqualStrings("fx: couldn't save the session: a disk read or write failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
@@ -3260,7 +3141,7 @@ test "app entry treats terminal hang-up during startup as quiet exit without std
         capture.init_error = err;
         capture.record_stderr_event = true;
 
-        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        const outcome = try capture.runInteractive(alloc, testConfig());
 
         try std.testing.expectEqual(RunOutcome.returned, outcome);
         try std.testing.expectEqualStrings("", capture.stderr.written());

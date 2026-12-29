@@ -557,7 +557,7 @@ fn expectConfiguredNote(arena: Allocator, tree: *const indexer.Tree) !void {
 }
 
 test "subfolder searches reuse the workspace tree only for ordinary folders" {
-    const folders = [_]indexer.FolderStamp{
+    const folders = [_]std.meta.Elem(@FieldType(indexer.Tree, "folders")){
         .{ .rel = "", .inode = 1, .mtime_ns = 0, .ctime_ns = 0, .reusable = true },
         .{ .rel = "src", .inode = 2, .mtime_ns = 0, .ctime_ns = 0, .reusable = true },
         .{ .rel = "inner", .inode = 3, .mtime_ns = 0, .ctime_ns = 0, .reusable = true, .boundary = true },
@@ -697,7 +697,7 @@ test "tool files listFromSnapshot filters complete snapshots and skips capped on
 
     var pattern = try glob_pattern.Pattern.compile(arena, "*.jsonl");
     defer pattern.deinit(arena);
-    const folders = [_]indexer.FolderStamp{.{ .rel = "", .inode = inode, .mtime_ns = mtime_ns, .ctime_ns = ctime_ns, .reusable = true }};
+    const folders = [_]std.meta.Elem(@FieldType(indexer.Tree, "folders")){.{ .rel = "", .inode = inode, .mtime_ns = mtime_ns, .ctime_ns = ctime_ns, .reusable = true }};
 
     const complete_entries = [_]indexer.Entry{
         .{ .path = "aaa.bin", .kind = .file },

@@ -132,7 +132,6 @@ fn isPureSgrReset(params: []const u8) bool {
 const EllipsisPlacement = enum {
     trailing,
     middle,
-    prefix_biased,
 };
 
 pub fn appendSingleLineEllipsized(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
@@ -141,10 +140,6 @@ pub fn appendSingleLineEllipsized(alloc: Allocator, out: *std.ArrayList(u8), tex
 
 pub fn appendSingleLineMiddleEllipsized(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
     return appendProjectedSingleLine(alloc, out, text, width, .middle);
-}
-
-fn appendSingleLinePrefixBiasedEllipsized(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
-    return appendProjectedSingleLine(alloc, out, text, width, .prefix_biased);
 }
 
 fn appendProjectedSingleLine(
@@ -179,13 +174,6 @@ fn appendProjectedSingleLine(
         },
         .middle => {
             const prefix_width = (content_width + 1) / 2;
-            const suffix_width = content_width - prefix_width;
-            try out.appendSlice(alloc, display_width.prefixByWidth(normalized.items, prefix_width));
-            try out.appendSlice(alloc, "…");
-            try out.appendSlice(alloc, display_width.suffixByWidth(normalized.items, suffix_width));
-        },
-        .prefix_biased => {
-            const prefix_width = content_width - content_width / 4;
             const suffix_width = content_width - prefix_width;
             try out.appendSlice(alloc, display_width.prefixByWidth(normalized.items, prefix_width));
             try out.appendSlice(alloc, "…");
@@ -571,11 +559,6 @@ test "single line ellipsis projections preserve semantic tails" {
     try appendSingleLineMiddleEllipsized(alloc, &middle, "abcdef", 5);
     try std.testing.expectEqualStrings("ab…ef", middle.items);
 
-    var prefix_biased: std.ArrayList(u8) = .empty;
-    defer prefix_biased.deinit(alloc);
-    try appendSingleLinePrefixBiasedEllipsized(alloc, &prefix_biased, "abcdefghijkl", 7);
-    try std.testing.expectEqualStrings("abcde…l", prefix_biased.items);
-
     var exact: std.ArrayList(u8) = .empty;
     defer exact.deinit(alloc);
     try appendSingleLineMiddleEllipsized(alloc, &exact, "a\nb", 3);
@@ -605,7 +588,6 @@ test "an ellipsized end never starts with the mark of a character the cut left o
     for ([_]Case{
         .{ .text = "aaa漢" ++ accent, .width = 4, .placement = .middle, .expected = "aa…" },
         .{ .text = "aaa漢" ++ accent ++ "x", .width = 4, .placement = .middle, .expected = "aa…x" },
-        .{ .text = "aaaa漢" ++ accent ++ "x", .width = 5, .placement = .prefix_biased, .expected = "aaa…x" },
     }) |case| {
         var row: std.ArrayList(u8) = .empty;
         defer row.deinit(alloc);

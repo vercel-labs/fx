@@ -5002,6 +5002,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-handoff-write",
@@ -5045,8 +5049,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared command and then write the file.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForText("Running", TIMEOUT);
       await active.sendKeys("C-o");
       await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
@@ -5430,6 +5434,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-pressure-write",
@@ -5499,8 +5507,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared streaming command and file review.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForPane(
         (pane) =>
           pane.includes("Running printf, sleep, printf") &&
@@ -5654,7 +5662,7 @@ test.skipIf(!tmuxAvailable())(
       expect(finalPane).not.toContain("Apply this change?");
       expect(finalPane).not.toContain(questionAnswerInstruction);
       expect(finalPane).not.toContain(questionCancelInstruction);
-      expect(gateway.requests).toHaveLength(5);
+      expect(gateway.requests).toHaveLength(6);
 
       await active.sendLiteralText(composerProbe);
       await active.waitForText(composerProbe, TIMEOUT);
@@ -7855,6 +7863,8 @@ test.skipIf(!tmuxAvailable())(
     const counterAskedModel = new Promise<void>((resolve) => { counterAsked = resolve; });
     let releaseCounter = () => {};
     const counterReleased = new Promise<void>((resolve) => { releaseCounter = resolve; });
+    let releaseMain = () => {};
+    const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
       // The subagent's own request carries its task but not main's call.
       if (body.includes("COUNTER_TASK") && !body.includes('"main_counter"')) {
@@ -7866,6 +7876,7 @@ test.skipIf(!tmuxAvailable())(
       if (!body.includes('"main_counter"')) {
         return fakeGatewayToolCall("main_counter", "subagent", { request: { action: "message", agent: "counter", message: "COUNTER_TASK" } });
       }
+      await mainReleased;
       return fakeGatewayFinalText("MAIN_COUNTER_STARTED");
     });
     const release = startUpgradeServer(root, argvLogPath);
@@ -7887,9 +7898,8 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main's turn ends while its subagent still works.
+      // Main's turn stays active while its subagent works so the footer hosts the count.
       await active.sendText("UPGRADE_MAIN start counter");
-      await active.waitForPane((pane) => pane.includes("MAIN_COUNTER_STARTED") && turnSettled(pane), TIMEOUT);
       await counterAskedModel;
       const wide = await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
       expect(footerRow(wide)).toContain("gpt-5");
@@ -7910,12 +7920,14 @@ test.skipIf(!tmuxAvailable())(
       await active.resizeWindow(140, 32);
       await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
 
-      // When the subagent is done, the notice shows alone.
+      // When the subagent and main are done, the notice shows alone.
       releaseCounter();
-      await active.waitForPane((pane) => pane.includes("MAIN_SAW_COUNTER") && footerRow(pane).endsWith(noticeOnly), TIMEOUT);
+      releaseMain();
+      await active.waitForPane((pane) => (pane.includes("MAIN_SAW_COUNTER") || pane.includes("MAIN_COUNTER_STARTED")) && footerRow(pane).endsWith(noticeOnly) && turnSettled(pane), TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
       releaseCounter();
+      releaseMain();
       if (active) await active.kill();
       release.stop();
       gateway.stop();

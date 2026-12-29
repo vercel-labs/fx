@@ -119,7 +119,7 @@ pub const Ending = union(enum) {
 };
 
 /// Keys of this module's own requests: above `server.zig`'s auxiliary keys.
-pub const fetch_base: u64 = 3 << 62;
+const fetch_base: u64 = 3 << 62;
 
 /// `probe`: the request a sign-in sends first, for the server's challenge.
 const Stage = enum { idle, probe, resource_metadata, server_metadata, registration, token };
@@ -237,12 +237,6 @@ pub const Auth = struct {
         a.flow_arena.deinit();
         a.cred_arena.deinit();
         a.actions.deinit(a.gpa);
-    }
-
-    /// The actions so far, emptied by the next call.
-    pub fn drain(a: *Auth) []const Action {
-        defer a.actions.clearRetainingCapacity();
-        return a.actions.items;
     }
 
     // ---- Requests (the gate) ----

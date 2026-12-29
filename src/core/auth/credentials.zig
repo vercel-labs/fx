@@ -123,7 +123,7 @@ pub const CatalogAccess = union(enum) {
         return std.meta.activeTag(access);
     }
 
-    pub fn publicOnly(self: CatalogAccess) ?CatalogPublicOnly {
+    fn publicOnly(self: CatalogAccess) ?CatalogPublicOnly {
         return switch (self) {
             .public_only => |access| access,
             .authenticated, .host_managed => null,
@@ -226,14 +226,6 @@ pub fn catalogAccessAfterRefreshFailure(source: Source) CatalogAccess {
             .credential_refresh_failed = source,
         },
     };
-}
-
-pub fn catalogAccessForCredential(
-    source: ?Source,
-    credential: []const u8,
-    team_context: ?[]const u8,
-) CatalogAccess {
-    return catalogAccessForCredentialAndAccount(source, credential, team_context, null);
 }
 
 pub fn catalogAccessForCredentialAndAccount(
@@ -477,18 +469,6 @@ pub const Resolution = struct {
     fx_login_status: FxLoginReadStatus = .not_attempted,
     failure: ?LoadFailure = null,
 };
-
-/// The single credential resolution method. Walks source precedence, using the
-/// stored key only when no fx login is present, and reports why a store was
-/// silent when it produced nothing.
-pub fn resolve(
-    alloc: std.mem.Allocator,
-    transport: oauth_transport.Provider,
-    secret_store: host.SecretStore,
-    mode: LoadMode,
-) !Resolution {
-    return resolvePreferring(alloc, transport, secret_store, mode, null);
-}
 
 pub fn resolveForProvider(
     alloc: std.mem.Allocator,
@@ -1990,10 +1970,11 @@ test "catalog access isolates public and authenticated provider credentials" {
     try std.testing.expectEqual(CatalogPublicOnlyReason.credential_refresh_failed, refresh_failed.publicOnlyReason().?);
     try std.testing.expectEqual(Source.fx_login, refresh_failed.credentialSource().?);
 
-    const chatgpt = catalogAccessForCredential(
+    const chatgpt = catalogAccessForCredentialAndAccount(
         .chatgpt_subscription,
         "chatgpt-secret",
         "chatgpt-account",
+        null,
     );
     try std.testing.expectEqual(Source.chatgpt_subscription, chatgpt.credentialSource().?);
     try std.testing.expectEqualStrings("chatgpt-secret", chatgpt.authorizationCredential().?);
@@ -2220,7 +2201,7 @@ test "source-specific credential loading bypasses generic precedence" {
     });
     defer env.deinit();
 
-    const resolution = try resolve(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed);
+    const resolution = try resolvePreferring(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, null);
     var startup = resolution.credential orelse return error.TestExpectedCredential;
     defer startup.deinit(alloc);
     try std.testing.expectEqualStrings("oidc-token", startup.token);
@@ -2287,23 +2268,6 @@ test "a remembered choice that no longer resolves never crosses to precedence" {
     try std.testing.expect(resolution.credential == null);
 }
 
-test "no remembered choice resolves exactly as plain precedence" {
-    const alloc = std.testing.allocator;
-    const env = try CredentialTestEnv.install(alloc, &.{
-        .{ "VERCEL_OIDC_TOKEN", "oidc-token" },
-        .{ "AI_GATEWAY_API_KEY", "api-key" },
-    });
-    defer env.deinit();
-
-    var preferred = try resolvePreferring(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, null);
-    defer if (preferred.credential) |*credential| credential.deinit(alloc);
-    var plain = try resolve(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed);
-    defer if (plain.credential) |*credential| credential.deinit(alloc);
-
-    try std.testing.expectEqual(plain.credential.?.source, preferred.credential.?.source);
-    try std.testing.expectEqualStrings(plain.credential.?.token, preferred.credential.?.token);
-}
-
 test "stored key resolution reads ~/.fx/api-key when FX_DISABLE_KEYCHAIN=1" {
     const native_secret_store = @import("../hosts/native_secret_store.zig");
     const alloc = std.testing.allocator;
@@ -2322,7 +2286,7 @@ test "stored key resolution reads ~/.fx/api-key when FX_DISABLE_KEYCHAIN=1" {
     try std.testing.expect(try sourceExists(alloc, native_secret_store.provider, .stored_key));
 
     for ([_]LoadMode{ .stored, .refresh_if_needed }) |mode| {
-        var resolution = try resolve(alloc, oauth_transport.unavailable_provider, native_secret_store.provider, mode);
+        var resolution = try resolvePreferring(alloc, oauth_transport.unavailable_provider, native_secret_store.provider, mode, null);
         defer if (resolution.credential) |*credential| credential.deinit(alloc);
         const cred = resolution.credential orelse return error.TestExpectedCredential;
         try std.testing.expectEqual(Source.stored_key, cred.source);
@@ -2346,11 +2310,12 @@ test "credential resolution loads a stored key only through the injected host po
     defer env.deinit();
     var store_fixture = SecretStoreFixture{ .value = "injected-test-value" };
 
-    var resolution = try resolve(
+    var resolution = try resolvePreferring(
         alloc,
         oauth_transport.unavailable_provider,
         store_fixture.provider(),
         .stored,
+        null,
     );
     defer if (resolution.credential) |*credential| credential.deinit(alloc);
 
@@ -2432,11 +2397,12 @@ test "credential resolution preserves unreadable store classification" {
     defer env.deinit();
     var store_fixture = SecretStoreFixture{ .unreadable = true };
 
-    const resolution = try resolve(
+    const resolution = try resolvePreferring(
         alloc,
         oauth_transport.unavailable_provider,
         store_fixture.provider(),
         .stored,
+        null,
     );
 
     try std.testing.expectEqual(@as(usize, 1), store_fixture.load_calls);
@@ -2451,11 +2417,12 @@ test "a failed fx-login refresh fails closed without falling back to the stored 
     var store_fixture = SecretStoreFixture{ .value = "stored-key-that-works" };
 
     // A failed fx login must fail closed and never cross to the stored API key.
-    var resolution = try resolve(
+    var resolution = try resolvePreferring(
         alloc,
         oauth_transport.unavailable_provider,
         store_fixture.provider(),
         .refresh_if_needed,
+        null,
     );
     defer if (resolution.credential) |*credential| credential.deinit(alloc);
 
@@ -2474,11 +2441,12 @@ test "a failed fx-login refresh is still reported when nothing else resolves" {
     var store_fixture = SecretStoreFixture{};
 
     // Resolution stops at the failed fx login without probing the stored key.
-    var resolution = try resolve(
+    var resolution = try resolvePreferring(
         alloc,
         oauth_transport.unavailable_provider,
         store_fixture.provider(),
         .refresh_if_needed,
+        null,
     );
     defer if (resolution.credential) |*credential| credential.deinit(alloc);
 
@@ -3231,8 +3199,8 @@ test "an fx login refresh refused with a 429 or a 5xx keeps the saved login, wha
             .token_body = "{\"error\":\"invalid_grant\"}",
         };
 
-        sign_in_trace.reset();
-        defer sign_in_trace.reset();
+        sign_in_trace.resetForTest();
+        defer sign_in_trace.resetForTest();
         try std.testing.expectError(
             error.OAuthRequestFailed,
             refreshFxLoginCredential(alloc, refresh.provider(), null),
@@ -3386,8 +3354,8 @@ test "an fx login refresh keeps the saved login when durable replacement fails" 
         .auth_path_to_make_read_only = fixture.auth_path,
     };
 
-    sign_in_trace.reset();
-    defer sign_in_trace.reset();
+    sign_in_trace.resetForTest();
+    defer sign_in_trace.resetForTest();
     try std.testing.expectError(
         error.CredentialRefreshPersistenceUncertain,
         refreshFxLoginCredential(alloc, refresh.provider(), null),
@@ -3410,8 +3378,8 @@ test "an fx login refresh whose first save fails keeps the login with the rotate
     oauth_session.test_failing_saves = 1;
     defer oauth_session.test_failing_saves = 0;
 
-    sign_in_trace.reset();
-    defer sign_in_trace.reset();
+    sign_in_trace.resetForTest();
+    defer sign_in_trace.resetForTest();
     // The kept login can refresh again, so fx says the refresh failed for now.
     try std.testing.expectError(
         error.CredentialRefreshNotSaved,
@@ -3435,8 +3403,8 @@ test "an fx login refresh whose every save fails says the login was not deleted"
         .auth_path_to_make_folder = fixture.auth_path,
     };
 
-    sign_in_trace.reset();
-    defer sign_in_trace.reset();
+    sign_in_trace.resetForTest();
+    defer sign_in_trace.resetForTest();
     try std.testing.expectError(
         error.CredentialRefreshPersistenceUncertain,
         refreshFxLoginCredential(alloc, refresh.provider(), null),
@@ -3468,11 +3436,12 @@ test "an empty stored key store still reports why the fx login was silent" {
     var store_fixture = SecretStoreFixture{};
 
     // No stored key is probed once the fx login fails; the login failure is preserved.
-    var resolution = try resolve(
+    var resolution = try resolvePreferring(
         alloc,
         oauth_transport.unavailable_provider,
         store_fixture.provider(),
         .refresh_if_needed,
+        null,
     );
     defer if (resolution.credential) |*credential| credential.deinit(alloc);
 
@@ -3575,8 +3544,8 @@ test "a cancel before the fx login issuer sends records outcome=cancelled at bot
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
-    sign_in_trace.reset();
-    defer sign_in_trace.reset();
+    sign_in_trace.resetForTest();
+    defer sign_in_trace.resetForTest();
     var cancel = std.atomic.Value(bool).init(false);
     var issuer: CancelBeforeFxLoginSend = .{ .cancel = &cancel };
     var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
@@ -3646,7 +3615,7 @@ test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolat
         try std.testing.expectEqual(Source.gemini_api_key, resolved_env.credential.?.source);
         try std.testing.expectEqualStrings("env-gemini-key", resolved_env.credential.?.token);
 
-        const access = catalogAccessForCredential(.gemini_api_key, "env-gemini-key", "team_123");
+        const access = catalogAccessForCredentialAndAccount(.gemini_api_key, "env-gemini-key", "team_123", null);
         try std.testing.expectEqual(Source.gemini_api_key, access.credentialSource().?);
         try std.testing.expectEqualStrings("env-gemini-key", access.authorizationCredential().?);
         try std.testing.expect(access.teamContext() == null);
@@ -3702,7 +3671,8 @@ test "a cancel during a Google plan login refresh ends resolveForProvider as a c
     defer secret.zeroAndFree(alloc, dpop_key);
     // The access token has expired and the refresh token has not, so the load refreshes.
     {
-        var mutation = try google_session.beginMutation(alloc);
+        const never_cancel: std.atomic.Value(bool) = .init(false);
+        var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
         defer mutation.deinit(alloc);
         var record = google_session.Record{};
         defer record.deinit(alloc);
@@ -3754,7 +3724,8 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
 
     // Seed an active plan login alongside GEMINI_API_KEY.
     {
-        var mutation = try google_session.beginMutation(alloc);
+        const never_cancel: std.atomic.Value(bool) = .init(false);
+        var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
         defer mutation.deinit(alloc);
         var record = google_session.Record{};
         defer record.deinit(alloc);
@@ -3817,7 +3788,8 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
 
     // 4. When the plan login fails with GoogleSignInRequired (7-day expiry), never fall back to GEMINI_API_KEY.
     {
-        var mutation = try google_session.beginMutation(alloc);
+        const never_cancel: std.atomic.Value(bool) = .init(false);
+        var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
         defer mutation.deinit(alloc);
         var record = google_session.Record{};
         defer record.deinit(alloc);
@@ -3843,7 +3815,7 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     }
 
     // 5. Explicit preference for google_subscription when no plan login exists never falls back to GEMINI_API_KEY.
-    _ = try google_session.signOutOnDevice(alloc, "10769150350006150715113082367");
+    _ = try google_oauth.signOutOnDevice(alloc, "10769150350006150715113082367");
     {
         var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, .google_subscription);
         defer if (res.credential) |*c| c.deinit(alloc);
@@ -3857,7 +3829,8 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     try std.testing.expectEqualStrings(missing_google_credential_message, missingGoogleCredentialMessage(alloc));
     try std.testing.expectEqualStrings(missing_google_interactive_message, missingGoogleInteractiveMessage(alloc));
     {
-        var mutation = try google_session.beginMutation(alloc);
+        const never_cancel: std.atomic.Value(bool) = .init(false);
+        var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
         defer mutation.deinit(alloc);
         var record = google_session.Record{};
         defer record.deinit(alloc);
@@ -3874,7 +3847,7 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         }, true);
         try mutation.save(alloc, record);
     }
-    try std.testing.expect(try google_session.signOutOnDevice(alloc, "sub-b"));
+    try std.testing.expect(try google_oauth.signOutOnDevice(alloc, "sub-b"));
     {
         var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, .google_subscription);
         defer if (res.credential) |*c| c.deinit(alloc);

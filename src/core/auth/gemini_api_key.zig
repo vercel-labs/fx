@@ -5,6 +5,7 @@ const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const native_keychain = @import("../hosts/native_keychain.zig");
+const native_secret_store = @import("../hosts/native_secret_store.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const secret = @import("secret.zig");
 const store_file = @import("store.zig");
@@ -18,10 +19,6 @@ fn usesKeychain() bool {
     if (comptime host_target.is_wasm) return false;
     if (comptime builtin.is_test) return false;
     return native_keychain.mayUseKeychain();
-}
-
-fn selectUsesKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-    return native_keychain.mayUseKeychainFor(os_tag, disable_switch);
 }
 
 pub const keychain_label = "macOS Keychain";
@@ -64,7 +61,7 @@ pub fn load(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
             else => error.StoredKeyUnreadable,
         };
     }
-    return loadFromProfile(alloc);
+    return native_secret_store.loadProfileSecret(alloc, "gemini_api_key", loadFromDir);
 }
 
 pub fn save(alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void {
@@ -141,32 +138,6 @@ pub fn refusalText(buffer: []u8) ?[]const u8 {
     return store_file.refusalTextIn(buffer, home, profile_paths.gemini_api_key_file_name, .secret);
 }
 
-fn loadFromProfile(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
-    const home = io_mod.homeDir() orelse {
-        debug_trace.logf("gemini_api_key", "load failed step=home err=HomeNotSet", .{});
-        return error.StoredKeyUnreadable;
-    };
-    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-        debug_trace.logf("gemini_api_key", "load failed step=open_home err={t}", .{err});
-        return error.StoredKeyUnreadable;
-    };
-    defer home_dir.close(io_mod.getIo());
-
-    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.rootName(), .{
-        .iterate = true,
-        .follow_symlinks = false,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => {
-            debug_trace.logf("gemini_api_key", "load failed step=open_profile err={t}", .{err});
-            return error.StoredKeyUnreadable;
-        },
-    };
-    defer fx_dir.close(io_mod.getIo());
-
-    return loadFromDir(alloc, &fx_dir);
-}
-
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) host.SecretStoreLoadError!?[]u8 {
     var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // The read buffer shrinks around the key, and is freed when the file is
@@ -209,17 +180,7 @@ fn storeInProfile(alloc: Allocator, value: []const u8) host.SecretStoreWriteErro
     };
     defer fx_dir.close();
 
-    return storeInDir(alloc, &fx_dir, value);
-}
-
-fn storeInDir(alloc: Allocator, fx_dir: *io_mod.VerifiedDir, value: []const u8) host.SecretStoreWriteError!void {
-    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var held = store_file.lock(fx_dir, profile_paths.gemini_api_key_file_name, keyPlace(&place_buffer), .secret, key_lock_name, store_file.lock_wait_ms) catch |err| return writeFailed("lock", err);
-    defer held.release();
-    held.save(alloc, value) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return writeFailed("replace", err),
-    };
+    return native_secret_store.storeSecretInDir(alloc, &fx_dir, profile_paths.gemini_api_key_file_name, key_lock_name, "gemini_api_key", value);
 }
 
 fn deleteFromProfile() host.SecretStoreWriteError!bool {
@@ -367,15 +328,6 @@ test "gemini key save trims the key and refuses an empty or whitespace-only valu
     const read_back = (try load(alloc)) orelse return error.TestUnexpectedMissingGeminiKey;
     defer secret.zeroAndFree(alloc, read_back);
     try std.testing.expectEqualStrings("hand-edited-gemini-key", read_back);
-}
-
-test "gemini key backend selection uses keychain on macos only when enabled" {
-    try std.testing.expect(selectUsesKeychain(.macos, null));
-    try std.testing.expect(selectUsesKeychain(.macos, "0"));
-    try std.testing.expect(!selectUsesKeychain(.macos, "1"));
-    try std.testing.expect(!selectUsesKeychain(.macos, "true"));
-    try std.testing.expect(!selectUsesKeychain(.linux, null));
-    try std.testing.expect(!selectUsesKeychain(.linux, "1"));
 }
 
 test "gemini key backend label names the store that keeps the key" {

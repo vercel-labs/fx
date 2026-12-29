@@ -31,12 +31,12 @@ pub const Wait = struct {
     armed: bool,
 };
 
-pub const End = enum {
+const End = enum {
     /// The wait ran its whole ceiling.
     ceiling,
 };
 
-pub const Poll = struct {
+const Poll = struct {
     wait: Wait,
     end: ?End,
     crossed: bool,

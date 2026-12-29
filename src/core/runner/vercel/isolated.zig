@@ -34,7 +34,7 @@ pub const runs_dir = "runs";
 const max_name_bytes: usize = 256;
 
 /// The network policy of an isolated sandbox (I2).
-pub const Network = union(enum) {
+const Network = union(enum) {
     deny_all,
     allow_all,
     custom: []const []const u8,

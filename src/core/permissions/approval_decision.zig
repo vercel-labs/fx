@@ -10,7 +10,7 @@ const ToolPermissionDecision = types.ToolPermissionDecision;
 
 const option_count: u8 = 3;
 
-pub const Move = enum {
+const Move = enum {
     previous,
     next,
 };

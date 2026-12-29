@@ -49,7 +49,6 @@ pub const ProjectMcpAction = union(enum) {
 
 const ProjectMcpTransition = struct {
     choices: ProjectMcpChoices,
-    authority_reduced: bool,
 };
 
 const ParsePolicy = struct {
@@ -358,7 +357,6 @@ pub const WorkspaceParseResult = struct {
     }
 };
 
-const ProfileDiagnosticCause = mcp_contract.ProfileConfigWarningCause;
 const ProfileDiagnostic = mcp_contract.ProfileConfigWarning;
 
 pub const ProfileParseResult = struct {
@@ -443,10 +441,6 @@ const SuspiciousKeyScan = union(enum) {
     },
     indeterminate,
 };
-
-pub fn parseProfileJson(alloc: Allocator, json_text: []const u8) !std.ArrayList(McpServerConfig) {
-    return parseProfileServers(alloc, json_text, null);
-}
 
 /// The profile's servers. With `skipped`, an entry fx can't read is left out
 /// and noted there instead of failing the file.
@@ -1194,12 +1188,6 @@ pub fn applyAction(
         .reset => {},
     }
 
-    const authority_reduced = switch (action) {
-        .approve, .approve_all => false,
-        .reject => |name| current.enable_all or containsName(current.approved, name),
-        .revoke_all => current.enable_all,
-        .reset => current.enable_all or current.approved.len > 0,
-    };
     const approved_slice = try approved.toOwnedSlice(alloc);
     errdefer freeOwnedStrings(alloc, approved_slice);
     const rejected_slice = try rejected.toOwnedSlice(alloc);
@@ -1213,7 +1201,6 @@ pub fn applyAction(
             .approved = approved_slice,
             .rejected = rejected_slice,
         },
-        .authority_reduced = authority_reduced,
     };
 }
 
@@ -1301,7 +1288,7 @@ test "the skip note for an entry whose URL fx won't use says why, and the strict
         const want = try alloc.print("~/.fx/mcp.json server 'web' was skipped: {s}.", .{entryProblemWords(c.problem)});
         defer alloc.free(want);
         try std.testing.expectEqualStrings(want, said);
-        try std.testing.expectError(error.McpConfigInvalidUrl, parseProfileJson(alloc, json));
+        try std.testing.expectError(error.McpConfigInvalidUrl, parseProfileServers(alloc, json, null));
     }
 }
 
@@ -1396,7 +1383,7 @@ test "misspelledKey reads every key and entry, and the load scan gives the same 
     try std.testing.expectEqualStrings("servers", (try foundKey(alloc, wide.items)).key());
     var scanned = try parseProfileDocument(alloc, wide.items, null);
     defer scanned.deinit(alloc);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_key_scan_indeterminate, scanned.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_key_scan_indeterminate, scanned.diagnostic.?.cause);
 
     // Not misspellings: the real keys, a servers key that holds no servers, text that isn't an object.
     try std.testing.expect(try misspelledKey(alloc, "{\"mcpServers\":{\"a\":{\"command\":\"x\"}}}") == null);
@@ -1427,7 +1414,7 @@ test "misspelledKey reads every key and entry, and the load scan gives the same 
     // Without notes the load still flags the key, and the edit check finds the same one.
     var strict = try parseProfileDocument(alloc, typo, null);
     defer strict.deinit(alloc);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_server_key, strict.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_server_key, strict.diagnostic.?.cause);
     try std.testing.expectEqualStrings("mcp_servers", strict.diagnostic.?.key().?);
     try std.testing.expectEqualStrings("mcp_servers", (try foundKey(alloc, typo)).key());
 }
@@ -1727,13 +1714,11 @@ fn parseProfileAuth(alloc: Allocator, object: std.json.ObjectMap) !?McpAuthConfi
     var auth: McpAuthConfig = .{};
     errdefer auth.deinit(alloc);
     auth.resource = try parseOptionalOwnedString(alloc, auth_object, "resource");
-    auth.issuer = try parseOptionalOwnedString(alloc, auth_object, "issuer");
     auth.client_id = try parseOptionalOwnedString(alloc, auth_object, "client_id");
     auth.client_secret_env = try parseOptionalOwnedString(alloc, auth_object, "client_secret_env");
     auth.client_metadata_url = try parseOptionalOwnedString(alloc, auth_object, "client_metadata_url");
     if (auth_object.get("scopes")) |field| {
         auth.scopes = try parseStringArray(alloc, field);
-        auth.scopes_configured = true;
     }
     auth.callback_port = try parseOptionalPort(auth_object, "callback_port");
     if (auth.client_secret_env) |field| {
@@ -2021,7 +2006,7 @@ test "profile document keeps canonical mcp and reports ignored nonempty alias" {
 
     try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
     try std.testing.expectEqualStrings("canonical", result.configs.items[0].name);
-    try std.testing.expectEqual(ProfileDiagnosticCause.ignored_mcp_servers_alias, result.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.ignored_mcp_servers_alias, result.diagnostic.?.cause);
     // Both keys are real ones, so the edit check flags neither.
     try std.testing.expect(try misspelledKey(alloc, text) == null);
 }
@@ -2062,7 +2047,7 @@ test "profile document blocks suspicious sibling keys beside canonical mcp" {
     try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
     try std.testing.expectEqualStrings("canonical", result.configs.items[0].name);
     try std.testing.expect(result.diagnostic != null);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_server_key, result.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_server_key, result.diagnostic.?.cause);
     try std.testing.expectEqualStrings("MCP-Servers", result.diagnostic.?.key().?);
     // The edit check finds the same key, so a write is refused.
     try std.testing.expectEqualStrings("MCP-Servers", (try foundKey(alloc, text)).key());
@@ -2075,7 +2060,7 @@ test "profile document reports the first exact server-like unsupported key" {
     defer result.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), result.configs.items.len);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_server_key, result.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_server_key, result.diagnostic.?.cause);
     try std.testing.expectEqualStrings("MCP-Servers", result.diagnostic.?.key().?);
     try std.testing.expectEqual(@as(usize, 1), result.diagnostic.?.additional_matches);
     // The edit check names the same first key.
@@ -2097,7 +2082,7 @@ test "profile document bounds suspicious-key scans" {
 
     var result = try parseProfileDocument(alloc, json, null);
     defer result.deinit(alloc);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_key_scan_indeterminate, result.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_key_scan_indeterminate, result.diagnostic.?.cause);
     // The load scan gives up on a big file, but the edit check reads every key, so it decides: none here is a misspelling.
     try std.testing.expect(try misspelledKey(alloc, json) == null);
 }
@@ -2128,7 +2113,7 @@ test "profile parser preserves validation precedence for multiply invalid entrie
     inline for (cases) |case| {
         try std.testing.expectError(
             case.expected,
-            parseProfileJson(std.testing.allocator, case.json),
+            parseProfileServers(std.testing.allocator, case.json, null),
         );
     }
 }
@@ -2374,9 +2359,10 @@ test "workspace Authorization header expansion does not broaden profile headers"
 
     try std.testing.expectError(
         error.McpConfigAuthorizationHeader,
-        parseProfileJson(
+        parseProfileServers(
             alloc,
             "{\"mcp\":{\"remote\":{\"type\":\"http\",\"url\":\"https://example.test/mcp\",\"headers\":{\"Authorization\":\"Bearer ${TOKEN}\"}}}}",
+            null,
         ),
     );
 }
@@ -2396,7 +2382,7 @@ test "workspace parsing isolates invalid entries" {
 
 test "streamable-http reads as http in both files" {
     const alloc = std.testing.allocator;
-    var profile = try parseProfileJson(alloc, "{\"mcpServers\":{\"web\":{\"type\":\"streamable-http\",\"url\":\"https://w.example/mcp\"}}}");
+    var profile = try parseProfileServers(alloc, "{\"mcpServers\":{\"web\":{\"type\":\"streamable-http\",\"url\":\"https://w.example/mcp\"}}}", null);
     defer deinitConfigs(alloc, &profile);
     try std.testing.expectEqual(McpTransport.http, profile.items[0].transport);
     var project = try parseWorkspaceJson(alloc, "{\"mcpServers\":{\"web\":{\"type\":\"streamable-http\",\"url\":\"https://w.example/mcp\"}}}", .workspace, .{});
@@ -2415,13 +2401,11 @@ test "choice transitions are normalized and reject precedence is stable" {
     defer current.deinit(alloc);
     var rejected = try applyAction(alloc, current, .{ .reject = "alpha" });
     defer rejected.choices.deinit(alloc);
-    try std.testing.expect(rejected.authority_reduced);
     try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.rejected, resolveAdmission("alpha", rejected.choices));
     try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.approved, resolveAdmission("beta", rejected.choices));
 
     var approved = try applyAction(alloc, rejected.choices, .{ .approve = "alpha" });
     defer approved.choices.deinit(alloc);
-    try std.testing.expect(!approved.authority_reduced);
     try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.approved, resolveAdmission("alpha", approved.choices));
 }
 
@@ -2594,7 +2578,7 @@ test "a profile entry fx can't read is skipped with a note naming it, and the re
         try std.testing.expectEqualStrings(words, said);
     }
     // Without a list the file still fails, as rewriting it needs.
-    try std.testing.expectError(error.McpConfigUrlWithoutType, parseProfileJson(alloc, json));
+    try std.testing.expectError(error.McpConfigUrlWithoutType, parseProfileServers(alloc, json, null));
 }
 
 test "a project entry fx can't read says why in words" {
@@ -2632,7 +2616,7 @@ test "a server reads \"shared\": false, and a value that isn't a bool says so" {
     // A profile server with the same value fails outright, as its other fields do.
     try std.testing.expectError(
         error.McpConfigInvalidShared,
-        parseProfileJson(alloc, "{\"mcp\":{\"odd\":{\"command\":[\"node\"],\"shared\":\"no\"}}}"),
+        parseProfileServers(alloc, "{\"mcp\":{\"odd\":{\"command\":[\"node\"],\"shared\":\"no\"}}}", null),
     );
 }
 
@@ -2670,7 +2654,6 @@ test "revoke_all takes back approve_all and keeps each server's own choice" {
     var transition = try applyAction(alloc, current, .revoke_all);
     defer transition.choices.deinit(alloc);
     try std.testing.expect(!transition.choices.enable_all);
-    try std.testing.expect(transition.authority_reduced);
     try std.testing.expectEqual(@as(usize, 1), transition.choices.approved.len);
     try std.testing.expectEqualStrings("docs", transition.choices.approved[0]);
     try std.testing.expectEqual(@as(usize, 1), transition.choices.rejected.len);
@@ -2678,7 +2661,6 @@ test "revoke_all takes back approve_all and keeps each server's own choice" {
 
     var unchanged = try applyAction(alloc, .{}, .revoke_all);
     defer unchanged.choices.deinit(alloc);
-    try std.testing.expect(!unchanged.authority_reduced);
 }
 
 test "empty and leading-dash MCP server names are skipped with warnings while valid servers load" {
@@ -2746,8 +2728,8 @@ test "empty and leading-dash MCP server names are skipped with warnings while va
     try std.testing.expect(!serverNameReadsAsOption("my-server"));
     try std.testing.expect(serverNameReadsAsOption("-"));
     try std.testing.expect(serverNameReadsAsOption("--all"));
-    try std.testing.expectError(error.McpConfigEmptyName, parseProfileJson(alloc, "{\"mcp\":{\"\":7}}"));
-    try std.testing.expectError(error.McpConfigLeadingDashName, parseProfileJson(alloc, "{\"mcp\":{\"--all\":7}}"));
+    try std.testing.expectError(error.McpConfigEmptyName, parseProfileServers(alloc, "{\"mcp\":{\"\":7}}", null));
+    try std.testing.expectError(error.McpConfigLeadingDashName, parseProfileServers(alloc, "{\"mcp\":{\"--all\":7}}", null));
     try std.testing.expectEqual(EntryProblem.name_empty, (try entryProblemIn(alloc, true, profile_json, "")).?);
     try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, true, profile_json, "-")).?);
     try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, false, workspace_json, "--all")).?);
