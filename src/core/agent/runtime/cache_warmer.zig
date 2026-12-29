@@ -36,7 +36,7 @@ pub const OwnedBody = struct {
     pub fn bytes(self: OwnedBody) []const u8 {
         return self.buf[0..self.len];
     }
-    pub fn deinit(self: *OwnedBody) void {
+    pub noinline fn deinit(self: *OwnedBody) void {
         if (self.alloc) |alloc| alloc.free(self.buf);
         self.* = .{};
     }

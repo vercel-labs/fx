@@ -1,0 +1,103 @@
+# Startup and hot-loop function rules for the profile-free ReleaseSafe split-opt build.
+# Lines starting with '#' and blank lines are ignored.
+# Syntax:
+#   exact:<name>   exact include
+#   <prefix>       prefix include
+#   !exact:<name>  exact exclude
+#   !<prefix>      prefix exclude
+# Precedence (highest first): !exact: > exact: > !<prefix> > <prefix>.
+# Matching functions (not already tagged `cold`) receive the `nooutline` attribute
+# and optimize at -O3; all non-neutral, non-skipped others are tagged for size.
+
+# Entry / startup (startup-only; excludes cold main.App.* handlers)
+exact:main.main
+exact:main.mainC
+exact:main.runNonBenchmark
+main.write
+main.useFxHomeFromEnv
+main.cliArgsFromRaw
+
+# CLI surface startup / fast dispatch
+exact:core.cli.cli_surface.parse
+exact:core.cli.cli_surface.parseGlobalLaunchArgs
+core.cli.cli_surface.parseLaunchFlags
+core.cli.cli_surface.runIfRequested
+core.cli.cli_surface.runNoConfigIfRequested
+core.cli.cli_surface.runNonInteractive
+core.cli.cli_surface.runSessionList
+core.cli.cli_surface.runLiveSessionList
+core.cli.cli_surface.writeSessionList
+core.cli.cli_surface.writeTopLevelHelp
+exact:core.cli.cli_surface.isVersionFlag
+exact:core.cli.cli_surface.topLevelHelpRequest
+core.cli.cli_surface.statusSnapshotFromStartupWithBuild
+core.cli.cli_surface.writeStatusJsonLine
+
+# Startup config and entry runtime (catalogs and capability metadata stay cold)
+core.config.
+!core.config.settings_catalog.
+!core.config.settings_keys.
+!core.config.model_capabilities.
+!core.config.configured_provider.
+core.app.app_entry_runtime.
+core.session.session_catalog_cache.
+core.session.session_catalog
+
+# Session storage, replay, and resume hot paths
+catalog.
+recent.
+api.
+log.
+schema.
+session.
+storage.
+fold.
+
+# Indexing & workspace search hot loops
+core.indexer.
+core.workspace.grep_search.
+core.workspace.file_index.
+core.workspace.glob_pattern.
+core.workspace.tool_files.
+
+# UI rendering, terminal, approval, and diff hot loops
+ui.render_engine.
+ui.render.
+ui.render_request.
+ui.event_loop.
+ui.approval_screen.
+ui.footer.interaction_state.
+ui.footer.resume_menu
+ui.transcript.
+ui.terminal.
+!ui.terminal.theme_monitor.
+!ui.terminal.clipboard_protocol.
+!ui.terminal.cursor_probe.
+core.terminal.engine.
+core.output.diff.
+core.permissions.approval_prompt.
+core.shared.link_rows.
+core.agent.presentation.inline_render.
+
+# Shared text / matching / compression / streaming / crypto hot loops
+# (asymmetric/cert/handshake subtrees stay cold; bulk cipher/hash/TLS record stay hot)
+core.shared.display_width.
+core.shared.text_utils.
+core.shared.fuzzy_match.
+core.shared.zstd_decompress.
+hash.wyhash.
+fmt.parseInt
+exact:fmt.charToDigit
+sort.pdq.
+heap.ArenaAllocator.
+unicode.
+gateway.sse.
+json.Scanner.
+compress.flate.
+crypto.
+!crypto.pcurves.
+!crypto.Certificate.
+!crypto.ecdsa.
+!crypto.ml_kem.
+!crypto.ff.
+!crypto.25519.Ed25519.KeyPair

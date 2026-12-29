@@ -411,32 +411,40 @@ pub const TurnContext = struct {
     ) !TurnContext {
         var restored = try child.restore(alloc);
         defer restored.deinit(alloc);
-        var runtime = session.SessionRuntime{ .max_history_turns = max_history_turns };
-        errdefer runtime.deinit(alloc);
-        try runtime.restoreWithPermissionState(
+        var self: TurnContext = .{
+            .alloc = alloc,
+            .runtime = undefined,
+            .worker = undefined,
+            .managed_executions = undefined,
+            .child = child,
+        };
+        self.runtime.initInto(max_history_turns);
+        errdefer self.runtime.deinit(alloc);
+        try self.runtime.restoreWithPermissionState(
             alloc,
             restored.language,
             restored.history,
             restored.permission_state orelse .{},
         );
-        return .{
-            .alloc = alloc,
-            .runtime = runtime,
-            .managed_executions = managed_execution.Runtime.init(alloc),
-            .child = child,
-        };
+        self.worker.initInto();
+        self.managed_executions = managed_execution.Runtime.init(alloc);
+        return self;
     }
 
     /// A run whose child's own agent holds the session: the host keeps
     /// the run's admission, approvals, phases, and result, and the agent saves
     /// its turns itself, so nothing here touches the session.
     pub fn initHosted(alloc: Allocator, max_history_turns: usize) TurnContext {
-        return .{
+        var self: TurnContext = .{
             .alloc = alloc,
-            .runtime = .{ .max_history_turns = max_history_turns },
+            .runtime = undefined,
+            .worker = undefined,
             .managed_executions = managed_execution.Runtime.init(alloc),
             .child = null,
         };
+        self.runtime.initInto(max_history_turns);
+        self.worker.initInto();
+        return self;
     }
 
     fn workspaceCaptureContext(self: *TurnContext) ?turn_capture.Context {

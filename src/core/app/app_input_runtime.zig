@@ -2319,7 +2319,15 @@ pub fn Runtime(comptime App: type) type {
             context: anytype,
             comptime edit: fn (@TypeOf(context), *App) anyerror!void,
         ) !void {
-            var scratch: HiddenDraftScratch = .{};
+            var scratch: HiddenDraftScratch = undefined;
+            scratch.picker.initInto();
+            scratch.gestures = .{};
+            scratch.input_limit_rejection = .{};
+            scratch.text_scalar = .{};
+            scratch.escape_decoder = .{};
+            scratch.skill_menu = if (HiddenDraftScratch.has_skills) .{} else {};
+            scratch.skill_menu_index = if (HiddenDraftScratch.has_skills) .{} else {};
+            scratch.skill_menu_index_ready = false;
             scratch.swap(app);
             var shown = composer_stash.State.capture(app.input_runtime.composerStashView());
             hidden.restore(app.alloc, app.input_runtime.composerStashView());

@@ -5,6 +5,7 @@ const config_runtime = @import("../config/config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const types = @import("../shared/types.zig");
@@ -513,16 +514,16 @@ pub const Store = struct {
         dir: *io_mod.VerifiedDir,
         session_id: []const u8,
     ) !Recoverable {
-        var metadata = session_log.readConversationMetadata(alloc, dir) catch |err| switch (err) {
-            error.InvalidSessionMetadata, error.InvalidSessionFormat => return error.SessionRecoveryBoundaryInvalid,
+        const metadata = session_log.readConversationMetadata(alloc, dir) catch |err| switch (err) {
+            error.InvalidSessionMetadata, error.InvalidSessionFormat => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             else => return err,
         };
-        defer if (metadata) |*current| current.deinit();
+        defer if (metadata) |current| mem_utils.deinitParsed(current);
         var current_boundary: ?session_log.ConversationRecoveryBoundary = null;
         var recovered = recovery_state: {
             if (metadata) |current| {
-                if (!std.mem.eql(u8, current.value.id, session_id)) return error.SessionRecoveryBoundaryInvalid;
-                if (current.value.subagent_child) return error.SessionNotFound;
+                if (!std.mem.eql(u8, current.value.id, session_id)) return failRecoverable(error.SessionRecoveryBoundaryInvalid);
+                if (current.value.subagent_child) return failRecoverable(error.SessionNotFound);
                 const recovery = session_log.classify_conversation_recovery(alloc, dir, session_id) catch |err| {
                     if (err == error.SessionRecoveryNotNeeded) {
                         var healthy = try self.loadReadOnly(alloc, session_id);
@@ -539,46 +540,46 @@ pub const Store = struct {
                 session_id,
             );
             if (authority != .schema_v3) {
-                return error.SessionRecoveryRequiresCurrentSchema;
+                return failRecoverable(error.SessionRecoveryRequiresCurrentSchema);
             }
             var manifest_file = openSessionFile(
                 dir,
                 "session.json",
                 .read_only,
-            ) catch return error.SessionRecoveryBoundaryInvalid;
+            ) catch return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             defer manifest_file.close(io_mod.getIo());
             const manifest_stat = try manifest_file.stat(io_mod.getIo());
             if (manifest_stat.size > session_projection.manifest_max_bytes) {
-                return error.SessionRecoveryBoundaryInvalid;
+                return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             }
             const manifest_bytes = readExactLegacyFile(
                 alloc,
                 &manifest_file,
                 manifest_stat.size,
             ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.SessionRecoveryBoundaryInvalid,
+                error.OutOfMemory => return failRecoverable(error.OutOfMemory),
+                else => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             };
             defer alloc.free(manifest_bytes);
             const manifest_schema = authority_module.manifestSchemaVersion(
                 alloc,
                 manifest_bytes,
             ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.SessionRecoveryBoundaryInvalid,
+                error.OutOfMemory => return failRecoverable(error.OutOfMemory),
+                else => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             };
             if (manifest_schema != 3) {
-                return error.SessionRecoveryUnsupportedSchema;
+                return failRecoverable(error.SessionRecoveryUnsupportedSchema);
             }
 
             var manifest = session_projection.decodeManifest(alloc, manifest_bytes) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.SessionRecoveryBoundaryInvalid,
+                error.OutOfMemory => return failRecoverable(error.OutOfMemory),
+                else => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             };
             defer manifest.deinit(alloc);
-            if (!std.mem.eql(u8, manifest.id, session_id)) return error.SessionRecoveryBoundaryInvalid;
+            if (!std.mem.eql(u8, manifest.id, session_id)) return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             var events = openSessionFile(dir, "events.jsonl", .read_only) catch
-                return error.SessionRecoveryBoundaryInvalid;
+                return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             defer events.close(io_mod.getIo());
             var imported = session_replay.replayCommittedPrefix(
                 alloc,
@@ -587,14 +588,14 @@ pub const Store = struct {
                 manifest.last_event_seq,
                 manifest.event_log_bytes,
             ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.UnsupportedSessionSchema => return error.SessionRecoveryUnsupportedSchema,
-                else => return error.SessionRecoveryBoundaryInvalid,
+                error.OutOfMemory => return failRecoverable(error.OutOfMemory),
+                error.UnsupportedSessionSchema => return failRecoverable(error.SessionRecoveryUnsupportedSchema),
+                else => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             };
             var imported_owned = true;
             defer if (imported_owned) imported.deinit(alloc);
             if (!session_projection.stateMatchesManifest(imported.state, manifest)) {
-                return error.SessionRecoveryBoundaryInvalid;
+                return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             }
             const recovered_state = imported.takeState();
             imported_owned = false;
@@ -621,12 +622,20 @@ pub const Store = struct {
         );
         defer source_children.deinit();
         if (try subagent_child_state.capabilityHasManagedChildMarker(alloc, &source_children)) {
-            return error.SessionNotFound;
+            return failRecoverable(error.SessionNotFound);
         }
         const title = if (metadata) |current| if (current.value.title) |value| try alloc.dupe(u8, value) else null else null;
         return .{ .state = recovered, .boundary = current_boundary, .title = title };
     }
 };
+
+inline fn failRecoverable(err: anytype) @TypeOf(err)!Store.Recoverable {
+    return @errorCast(failRecoverableDynamic(err));
+}
+
+noinline fn failRecoverableDynamic(err: anyerror) anyerror!Store.Recoverable {
+    return err;
+}
 
 fn canonicalSnapshotLeaf(image: session.ImageAttachment, stored: []const u8) ![]const u8 {
     if (std.Io.Dir.path.isAbsolute(stored)) return error.InvalidSessionFormat;

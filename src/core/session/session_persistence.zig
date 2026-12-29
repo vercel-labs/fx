@@ -1961,6 +1961,14 @@ pub fn resumePageLimitForRows(rows: u16) usize {
     return @max(@as(usize, rows -| 7), session_store.default_resume_page_limit);
 }
 
+inline fn failLoaded(err: anytype) @TypeOf(err)!?js_host_session_store.Loaded {
+    return @errorCast(failLoadedDynamic(err));
+}
+
+noinline fn failLoadedDynamic(err: anyerror) anyerror!?js_host_session_store.Loaded {
+    return err;
+}
+
 pub const JsHostSessionStore = struct {
     ctx: ?*anyopaque = null,
     // A store made with its defaults reaches no host on any target: the
@@ -1988,7 +1996,7 @@ pub const JsHostSessionStore = struct {
     }
 
     fn loadUnavailable(_: ?*anyopaque, _: Allocator, _: []const u8) !?js_host_session_store.Loaded {
-        return error.SessionStoreUnavailable;
+        return failLoaded(error.SessionStoreUnavailable);
     }
 
     fn commitUnavailable(
