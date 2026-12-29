@@ -199,16 +199,6 @@ pub fn configureFromEnv(
     }
 }
 
-pub fn configure(
-    alloc: Allocator,
-    path: []const u8,
-    initial_cols: u16,
-    initial_rows: u16,
-    fx_version: []const u8,
-) !void {
-    try configureWithOptions(alloc, path, initial_cols, initial_rows, fx_version, false, false, true);
-}
-
 fn configureAutomatic(
     alloc: Allocator,
     initial_cols: u16,
@@ -244,7 +234,7 @@ fn configureAutomatic(
     return error.PathAlreadyExists;
 }
 
-fn configureWithOptions(
+pub fn configureWithOptions(
     alloc: Allocator,
     path: []const u8,
     initial_cols: u16,
@@ -398,10 +388,6 @@ pub fn recordResize(cols: u16, rows: u16) void {
     std.mem.writeInt(u16, payload[0..2], cols, .little);
     std.mem.writeInt(u16, payload[2..4], rows, .little);
     writeFrame(.resize, &payload);
-}
-
-fn recordSigint() void {
-    writeFrame(.sigint, "");
 }
 
 pub fn recordMarker(label: []const u8) void {
@@ -560,7 +546,7 @@ test "header construction round-trips" {
 
     shutdown();
     defer shutdown();
-    try configure(alloc, path, 120, 40, "1.2.3");
+    try configureWithOptions(alloc, path, 120, 40, "1.2.3", false, false, true);
     shutdown();
 
     const bytes = try readFile(alloc, path);
@@ -586,7 +572,7 @@ test "a frame's time is the header's start time plus the deltas before it" {
     defer test_clock_ms = null;
     shutdown();
     defer shutdown();
-    try configure(alloc, path, 80, 24, "v");
+    try configureWithOptions(alloc, path, 80, 24, "v", false, false, true);
     recordStdout("first");
     const first_at = clock;
     recordStdout("second");
@@ -613,10 +599,10 @@ test "writer helper frames parse back through Parser" {
 
     shutdown();
     defer shutdown();
-    try configure(alloc, path, 80, 24, "vtest");
+    try configureWithOptions(alloc, path, 80, 24, "vtest", false, false, true);
     recordStdout("hello\n");
     recordResize(60, 20);
-    recordSigint();
+    writeFrame(.sigint, "");
     recordMarker("");
     recordMarker("after-resize");
     recordStdout("world");
@@ -668,7 +654,6 @@ test "disabled recorder calls do not crash" {
     recordStdout("ignored");
     recordStdin("ignored");
     recordResize(10, 10);
-    recordSigint();
     recordMarker("ignored");
 }
 
@@ -688,7 +673,7 @@ test "missing writer disables capture" {
             shutdown();
         }
     }
-    try configure(alloc, path, 80, 24, "vtest");
+    try configureWithOptions(alloc, path, 80, 24, "vtest", false, false, true);
 
     const zio = io_mod.getIo();
     state_mutex.lockUncancelable(zio);
@@ -801,7 +786,7 @@ test "recordStdin suppresses input by default" {
 
     shutdown();
     defer shutdown();
-    try configure(alloc, path, 80, 24, "v");
+    try configureWithOptions(alloc, path, 80, 24, "v", false, false, true);
     recordStdin("typed");
     shutdown();
 
@@ -1019,8 +1004,8 @@ test "configure is idempotent while enabled and shutdown is idempotent" {
     defer alloc.free(second);
 
     shutdown();
-    try configure(alloc, first, 80, 24, "v");
-    try configure(alloc, second, 10, 5, "ignored");
+    try configureWithOptions(alloc, first, 80, 24, "v", false, false, true);
+    try configureWithOptions(alloc, second, 10, 5, "ignored", false, false, true);
     recordStdout("only-first");
     shutdown();
     shutdown();
@@ -1048,7 +1033,7 @@ test "long versions keep the full written tail while declaring length 255" {
 
     shutdown();
     defer shutdown();
-    try configure(alloc, path, 80, 24, &version);
+    try configureWithOptions(alloc, path, 80, 24, &version, false, false, true);
     shutdown();
 
     const bytes = try readFile(alloc, path);
@@ -1133,7 +1118,7 @@ test "explicit recording refuses a FIFO with no reader instead of blocking" {
     defer shutdown();
     // The explicit FX_RECORD path is non-exclusive and not private. Opening a
     // FIFO with no reader used to block here forever; it must be refused at once.
-    try testing.expectError(error.DurablePathUnsafe, configure(alloc, path, 80, 24, "vtest"));
+    try testing.expectError(error.DurablePathUnsafe, configureWithOptions(alloc, path, 80, 24, "vtest", false, false, true));
     try testing.expect(!state.enabled);
 }
 

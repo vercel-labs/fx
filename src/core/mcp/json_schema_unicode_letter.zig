@@ -7,6 +7,7 @@
 //! Unicode data is used under https://www.unicode.org/license.txt.
 
 const std = @import("std");
+const display_width = @import("../shared/display_width.zig");
 
 const SourceRange = struct { first: u21, last: u21 };
 
@@ -635,10 +636,7 @@ const source_ranges = [_]SourceRange{
     .{ .first = 0x30000, .last = 0x3134A },
 };
 
-const PackedRange = packed struct(u32) {
-    first: u18,
-    span: u14,
-};
+const PackedRange = display_width.PackedRange;
 
 const ranges = blk: {
     @setEvalBranchQuota(10_000);
@@ -665,20 +663,7 @@ const ranges = blk: {
 };
 
 pub fn contains(codepoint: u21) bool {
-    var low: usize = 0;
-    var high: usize = ranges.len;
-    while (low < high) {
-        const middle = low + (high - low) / 2;
-        const range = ranges[middle];
-        if (codepoint < range.first) {
-            high = middle;
-        } else if (codepoint > @as(u21, range.first) + range.span) {
-            low = middle + 1;
-        } else {
-            return true;
-        }
-    }
-    return false;
+    return display_width.isInRanges(codepoint, &ranges);
 }
 
 test "Unicode letter ranges include representative scripts and exclude non-letters" {

@@ -388,13 +388,6 @@ pub const Shared = struct {
         return heal.waitMs(s.nowMs());
     }
 
-    /// The server must list again after a new login: the owner's `need` asks
-    /// for a fresh list, and registers again when the connection went away
-    /// first.
-    pub fn reconnect(s: *Shared, name: []const u8) Error!void {
-        return s.needTools(name);
-    }
-
     /// The tools the owner last published for this server.
     pub fn toolList(s: *Shared, name: []const u8) *const tools.List {
         const slot = s.slotOf(name) orelse return &empty_list;
@@ -991,20 +984,6 @@ fn wakeEvent(context: *anyopaque) void {
     event.set(testing.io);
 }
 
-/// Waits for `client.isClosed()` using its `Wake` event. Resets `woken` before
-/// `isClosed()` so a wake from `markClosed` (which sets `closed` under mutex
-/// before calling `wake`) cannot be lost (RULES.md V6).
-fn waitClosed(client: *owner_client.Client, woken: *std.Io.Event, limit_ms: i64) !void {
-    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + limit_ms;
-    while (true) {
-        woken.reset();
-        if (client.isClosed()) return;
-        const left = deadline - std.Io.Clock.awake.now(testing.io).toMilliseconds();
-        if (left <= 0) return error.ClientNeverClosed;
-        woken.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(left) } }) catch {};
-    }
-}
-
 /// Waits until the fake server records at least one "slow" call.
 /// Kept sleep: the fake server is a separate `sh` process that appends to a file.
 fn waitForSlowCall(fixture: *const fake_server.Fixture) !void {
@@ -1308,7 +1287,7 @@ test "a call in flight when the connection closes ends as lost, and its server r
     stop.store(true, .release);
     first_owner.join();
     first_joined = true;
-    try waitClosed(&shared.client, &woken, 5_000);
+    try owner_client.waitClosed(&shared.client, &woken, 5_000, error.ClientNeverClosed);
 
     // A new owner serves the same fx home.
     var stop_next = std.atomic.Value(bool).init(false);

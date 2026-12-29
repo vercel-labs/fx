@@ -1,5 +1,4 @@
 const std = @import("std");
-const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -28,7 +27,6 @@ pub const Limits = struct {
     max_pattern_states: usize = 2048,
     max_pattern_repeat: usize = 1024,
     max_pattern_steps: usize = 100_000,
-    max_elicitation_id_bytes: usize = 256,
     max_number_bytes: usize = 4096,
     max_number_exponent_abs: i64 = 1_000_000,
     max_number_expanded_digits: usize = 8192,
@@ -103,13 +101,6 @@ pub const Capabilities = packed struct {
         };
     }
 
-    pub fn intersect(left: Capabilities, right: Capabilities) Capabilities {
-        return .{
-            .form = left.form and right.form,
-            .url = left.url and right.url,
-        };
-    }
-
     pub fn any(self: Capabilities) bool {
         return self.form or self.url;
     }
@@ -129,23 +120,7 @@ pub fn parseAcpCapabilities(client_capabilities: std.json.Value) Capabilities {
     };
 }
 
-/// Modern MCP retains its compatibility rule: an empty elicitation capability
-/// supports form mode. Explicit mode members otherwise use presence/non-null.
-fn parseModernMcpCapabilities(client_capabilities: std.json.Value) Capabilities {
-    if (client_capabilities != .object) return .{};
-    const elicitation = client_capabilities.object.get("elicitation") orelse return .{};
-    if (elicitation != .object) return .{};
-    if (elicitation.object.count() == 0) return .{ .form = true };
-    const form = elicitation.object.get("form");
-    const url = elicitation.object.get("url");
-    return .{
-        .form = form != null and form.? != .null,
-        .url = url != null and url.? != .null,
-    };
-}
-
 pub const Scope = union(enum) {
-    operation: Operation,
     acp_session: struct {
         session_id: []const u8,
         tool_call_id: ?[]const u8 = null,
@@ -155,13 +130,10 @@ pub const Scope = union(enum) {
 
 const AcpRequestId = union(enum) {
     integer: i64,
-    string: []const u8,
 };
 
 pub const Operation = union(enum) {
     tools_call: []const u8,
-    resources_read: []const u8,
-    prompts_get: []const u8,
 };
 
 pub const Binding = struct {
@@ -192,12 +164,9 @@ pub const AnswerBinding = struct {
 pub const RequestState = enum {
     pending,
     consumed,
-    cancelled,
-    retired,
 };
 
 pub const Rejection = enum {
-    duplicate,
     late,
     removed_server,
     wrong_server,
@@ -209,7 +178,6 @@ pub const Rejection = enum {
     wrong_request_generation,
     changed_auth,
     wrong_user,
-    cancelled,
 };
 
 pub const Transition = union(enum) {
@@ -226,8 +194,7 @@ pub fn decideTransition(
     now_ms: i64,
     server_present: bool,
 ) Transition {
-    if (state == .consumed) return .{ .reject = .duplicate };
-    if (state == .cancelled or state == .retired) return .{ .reject = .cancelled };
+    _ = state;
     if (now_ms > expected.deadline_ms) return .{ .reject = .late };
     if (!server_present) return .{ .reject = .removed_server };
     if (!std.mem.eql(u8, expected.server_name, answer.server_name)) return .{ .reject = .wrong_server };
@@ -244,10 +211,6 @@ pub fn decideTransition(
 
 fn scopeEqual(expected: Scope, answer: Scope) bool {
     return switch (expected) {
-        .operation => |operation| switch (answer) {
-            .operation => |other| operationEqual(operation, other),
-            else => false,
-        },
         .acp_session => |session| switch (answer) {
             .acp_session => |other| std.mem.eql(u8, session.session_id, other.session_id) and
                 optionalStringEqual(session.tool_call_id, other.tool_call_id),
@@ -260,34 +223,8 @@ fn scopeEqual(expected: Scope, answer: Scope) bool {
     };
 }
 
-fn operationEqual(expected: Operation, answer: Operation) bool {
-    return switch (expected) {
-        .tools_call => |name| switch (answer) {
-            .tools_call => |other| std.mem.eql(u8, name, other),
-            else => false,
-        },
-        .resources_read => |uri| switch (answer) {
-            .resources_read => |other| std.mem.eql(u8, uri, other),
-            else => false,
-        },
-        .prompts_get => |name| switch (answer) {
-            .prompts_get => |other| std.mem.eql(u8, name, other),
-            else => false,
-        },
-    };
-}
-
 fn requestIdEqual(expected: AcpRequestId, answer: AcpRequestId) bool {
-    return switch (expected) {
-        .integer => |value| switch (answer) {
-            .integer => |other| value == other,
-            else => false,
-        },
-        .string => |value| switch (answer) {
-            .string => |other| std.mem.eql(u8, value, other),
-            else => false,
-        },
-    };
+    return expected.integer == answer.integer;
 }
 
 fn optionalStringEqual(left: ?[]const u8, right: ?[]const u8) bool {
@@ -336,7 +273,6 @@ const AcpProjectionScope = union(enum) {
         session_id: []const u8,
         tool_call_id: ?[]const u8 = null,
     },
-    request: AcpRequestId,
 };
 
 /// Projects a validated modern MCP request onto ACP's distinct direct-request
@@ -398,18 +334,6 @@ fn projectToAcpCreateParamsFallible(
                 }
                 try out.writer.writeAll(",\"toolCallId\":");
                 try text_utils.writeJsonCompact(tool_call_id, &out.writer);
-            }
-        },
-        .request => |request_id| {
-            try out.writer.writeAll("\"requestId\":");
-            switch (request_id) {
-                .integer => |value| try fmt_rt.print(&out.writer, "{d}", .{value}),
-                .string => |value| {
-                    if (value.len == 0 or value.len > limits.max_name_bytes) {
-                        return error.InvalidRequest;
-                    }
-                    try text_utils.writeJsonCompact(value, &out.writer);
-                },
             }
         },
     }
@@ -1480,24 +1404,22 @@ fn stringifyBounded(alloc: Allocator, value: std.json.Value, max_bytes: usize) E
     return out.toOwnedSlice();
 }
 
-test "ACP and modern MCP capability fallbacks stay distinct" {
+test "ACP capability parsing has no empty-object form fallback" {
     const alloc = std.testing.allocator;
     const cases = [_]struct {
         json: []const u8,
         acp: Capabilities,
-        mcp: Capabilities,
     }{
-        .{ .json = "{}", .acp = .{}, .mcp = .{} },
-        .{ .json = "{\"elicitation\":null}", .acp = .{}, .mcp = .{} },
-        .{ .json = "{\"elicitation\":{}}", .acp = .{}, .mcp = .{ .form = true } },
-        .{ .json = "{\"elicitation\":{\"form\":null,\"url\":null}}", .acp = .{}, .mcp = .{} },
-        .{ .json = "{\"elicitation\":{\"form\":{},\"url\":{}}}", .acp = .{ .form = true, .url = true }, .mcp = .{ .form = true, .url = true } },
+        .{ .json = "{}", .acp = .{} },
+        .{ .json = "{\"elicitation\":null}", .acp = .{} },
+        .{ .json = "{\"elicitation\":{}}", .acp = .{} },
+        .{ .json = "{\"elicitation\":{\"form\":null,\"url\":null}}", .acp = .{} },
+        .{ .json = "{\"elicitation\":{\"form\":{},\"url\":{}}}", .acp = .{ .form = true, .url = true } },
     };
     for (cases) |case| {
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
         defer parsed.deinit();
         try std.testing.expectEqual(case.acp, parseAcpCapabilities(parsed.value));
-        try std.testing.expectEqual(case.mcp, parseModernMcpCapabilities(parsed.value));
     }
 }
 
@@ -1954,10 +1876,10 @@ test "host classification warns for punycode and non-ASCII without I/O" {
     try std.testing.expectEqual(HostClassification.non_ascii, classifyHost("ex\xc3\xa4mple.test"));
 }
 
-test "continuation decisions reject stale cross-owner and duplicate answers" {
+test "continuation decisions reject stale and cross-owner answers" {
     const expected: Binding = .{
         .server_name = "alpha",
-        .scope = .{ .operation = .{ .tools_call = "lookup" } },
+        .scope = .{ .acp_session = .{ .session_id = "s1", .tool_call_id = "lookup" } },
         .runtime_generation = 1,
         .connection_generation = 2,
         .client_generation = 3,
@@ -1969,7 +1891,7 @@ test "continuation decisions reject stale cross-owner and duplicate answers" {
     };
     const answer: AnswerBinding = .{
         .server_name = "alpha",
-        .scope = .{ .operation = .{ .tools_call = "lookup" } },
+        .scope = .{ .acp_session = .{ .session_id = "s1", .tool_call_id = "lookup" } },
         .runtime_generation = 1,
         .connection_generation = 2,
         .client_generation = 3,
@@ -1979,7 +1901,6 @@ test "continuation decisions reject stale cross-owner and duplicate answers" {
         .user_identity = "user-a",
     };
     try std.testing.expectEqual(Transition.consume, decideTransition(.pending, expected, answer, 99, true));
-    try std.testing.expectEqual(Rejection.duplicate, decideTransition(.consumed, expected, answer, 99, true).reject);
     var wrong = answer;
     wrong.server_name = "beta";
     try std.testing.expectEqual(Rejection.wrong_server, decideTransition(.pending, expected, wrong, 99, true).reject);
@@ -1990,7 +1911,7 @@ test "continuation decisions reject stale cross-owner and duplicate answers" {
     wrong.auth_generation += 1;
     try std.testing.expectEqual(Rejection.changed_auth, decideTransition(.pending, expected, wrong, 99, true).reject);
     wrong = answer;
-    wrong.scope = .{ .operation = .{ .resources_read = "memory://lookup" } };
+    wrong.scope = .{ .acp_session = .{ .session_id = "s1", .tool_call_id = "other" } };
     try std.testing.expectEqual(Rejection.wrong_scope, decideTransition(.pending, expected, wrong, 99, true).reject);
     try std.testing.expectEqual(Rejection.late, decideTransition(.pending, expected, answer, 101, true).reject);
 }
@@ -2040,7 +1961,7 @@ test "ACP projection keeps the wire distinctions from modern and legacy MCP" {
     const projected_enum_names = try projectToAcpCreateParams(
         alloc,
         with_enum_names,
-        .{ .request = .{ .string = "request" } },
+        .{ .session = .{ .session_id = "session" } },
         null,
         null,
         .{},

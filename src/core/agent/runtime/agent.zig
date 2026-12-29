@@ -193,17 +193,6 @@ pub const Agent = struct {
         self.turn_usage.add(usage);
     }
 
-    pub fn appendHistoryEntry(
-        self: *Agent,
-        alloc: Allocator,
-        turn: types.HistoryTurn,
-    ) Allocator.Error!void {
-        const copy = try types.dupeHistoryTurn(alloc, turn);
-        errdefer types.freeHistoryTurn(alloc, copy);
-        try self.history.append(alloc, copy);
-        self.fresh = false;
-    }
-
     pub fn clearHistory(self: *Agent, alloc: Allocator) void {
         self.dropHistory(alloc);
         // A new conversation lists what the toolbox holds now.
@@ -1657,10 +1646,10 @@ test "Agent history restore is transactional" {
     var agent: Agent = .{};
     defer agent.deinit(alloc);
 
-    try agent.appendHistoryEntry(alloc, .{ .assistant = .{
+    try agent.restoreHistory(alloc, &.{.{ .assistant = .{
         .user = .{ .text = @constCast("old") },
         .assistant = @constCast("answer"),
-    } });
+    } }});
     const replacement = [_]types.HistoryTurn{.{ .assistant = .{
         .user = .{ .text = @constCast("new") },
         .assistant = @constCast("response"),
@@ -1685,10 +1674,10 @@ test "Agent checkpoint restores only into a fresh owner" {
     const alloc = std.testing.allocator;
     var source: Agent = .{};
     defer source.deinit(alloc);
-    try source.appendHistoryEntry(alloc, .{ .assistant = .{
+    try source.restoreHistory(alloc, &.{.{ .assistant = .{
         .user = .{ .text = @constCast("before") },
         .assistant = @constCast("after"),
-    } });
+    } }});
     const bytes = try source.checkpoint(alloc, .{});
     defer alloc.free(bytes);
 

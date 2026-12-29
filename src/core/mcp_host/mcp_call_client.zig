@@ -1038,7 +1038,6 @@ test "a socket that a killed fx left behind fails at once as unavailable, not bu
 }
 
 test "the live file counts only as a regular file read through no link, so a link or a FIFO in its place counts as running, at once" {
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };

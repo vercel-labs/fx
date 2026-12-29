@@ -37,7 +37,6 @@ const cli_flags = @import("../cli/cli_flags.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const settings_messages = @import("../cli/settings_messages.zig");
-const OptionDoc = command_specs.OptionDoc;
 const Status = runtime_mod.Status;
 pub const Notify = runtime_mod.Notify;
 
@@ -151,8 +150,7 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
             .json => json = true,
             .project => project = true,
             .global => profile = true,
-            // The flag parser refuses a removed `--profile` before it gets here.
-            .profile => return usage(arena, verb, "{s} {s}: --profile was removed; use --global", .{ p, @tagName(verb) }),
+            .profile => unreachable,
             .all => all = true,
             .no_browser => no_browser = true,
             .no_login => no_login = true,
@@ -356,7 +354,7 @@ const overview = [_][2][]const u8{
 };
 
 /// The usage of one verb, or of every verb.
-pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
+fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
     const p = surface.prog();
     const json = if (surface == .cli) " [--json]" else "";
     const v = verb orelse {
@@ -1174,7 +1172,7 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
     c.hosts.changed(c.hosts.context);
     try fmt_rt.print(c.out, "Added {s} to {s}.\n", .{ name, fileLabel(file) });
     const other: config_file.File = if (file == .project) .profile else .project;
-    if (try defines(c, arena, other, if (other == .project) p.project else p.profile, name)) {
+    if (try defines(arena, other, if (other == .project) p.project else p.profile, name)) {
         try fmt_rt.print(c.out, "{s} is also in {s}; the one in {s}/mcp.json is used.\n", .{ name, fileLabel(other), profile_paths.displayRoot() });
     }
     // A project server waits for approval before it can ask for a login.
@@ -1225,8 +1223,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
     if (code != 0) try fmt_rt.print(c.err, "{s} is added. Sign in later with: {s} login {s}\n", .{ name, c.surface.prog(), name });
 }
 
-fn defines(c: Context, arena: Allocator, file: config_file.File, path: []const u8, name: []const u8) !bool {
-    _ = c;
+fn defines(arena: Allocator, file: config_file.File, path: []const u8, name: []const u8) !bool {
     const text = (try config_file.read(arena, path)) orelse return false;
     return config_file.has(arena, file, text, name);
 }
@@ -1241,8 +1238,8 @@ fn misspelledKeyHint(arena: Allocator, text: []const u8, name: []const u8) !?[]c
 
 fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.File) !u8 {
     const p = try paths(c, arena);
-    const in_profile = (only == null or only == .profile) and try defines(c, arena, .profile, p.profile, name);
-    const in_project = (only == null or only == .project) and try defines(c, arena, .project, p.project, name);
+    const in_profile = (only == null or only == .profile) and try defines(arena, .profile, p.profile, name);
+    const in_project = (only == null or only == .project) and try defines(arena, .project, p.project, name);
     if (in_profile and in_project) {
         try fmt_rt.print(c.err, "{s} is in both {s}/mcp.json and .mcp.json. Add --global or --project.\n", .{ try safe(arena, name), profile_paths.displayRoot() });
         return 2;
@@ -2454,23 +2451,6 @@ test "safeUrl draws a sign-in address whole up to the sign-in limit, then cuts i
 
 const mcp_server_name_and_menu_dispatch_buffer_bytes = 512;
 
-fn appendJsonAsciiEscaped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
-    try out.append(alloc, '"');
-    const hex = "0123456789abcdef";
-    for (bytes) |byte| switch (byte) {
-        '"' => try out.appendSlice(alloc, "\\\""),
-        '\\' => try out.appendSlice(alloc, "\\\\"),
-        '\x08' => try out.appendSlice(alloc, "\\b"),
-        '\x0c' => try out.appendSlice(alloc, "\\f"),
-        '\n' => try out.appendSlice(alloc, "\\n"),
-        '\r' => try out.appendSlice(alloc, "\\r"),
-        '\t' => try out.appendSlice(alloc, "\\t"),
-        0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try out.append(alloc, byte),
-        else => try out.appendSlice(alloc, &.{ '\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 0x0f] }),
-    };
-    try out.append(alloc, '"');
-}
-
 fn fuzzMcpServerNameAndMenuDispatch(_: void, smith: *std.testing.Smith) !void {
     var buffer: [mcp_server_name_and_menu_dispatch_buffer_bytes]u8 = undefined;
     const raw = buffer[0..smith.slice(&buffer)];
@@ -2534,7 +2514,7 @@ fn fuzzMcpServerNameAndMenuDispatch(_: void, smith: *std.testing.Smith) !void {
     const sibling = if (std.mem.eql(u8, name, "helper")) "sibling" else "helper";
     var ws_json: std.ArrayList(u8) = .empty;
     try ws_json.appendSlice(arena, "{\"mcpServers\":{");
-    try appendJsonAsciiEscaped(arena, &ws_json, name);
+    try text_utils.appendJsonAsciiEscapedForTest(arena, &ws_json, name);
     try ws_json.appendSlice(arena, ":{\"command\":\"/usr/bin/true\"},\"");
     try ws_json.appendSlice(arena, sibling);
     try ws_json.appendSlice(arena, "\":{\"command\":\"/usr/bin/true\"}}}");
@@ -2562,7 +2542,7 @@ fn fuzzMcpServerNameAndMenuDispatch(_: void, smith: *std.testing.Smith) !void {
 
     var prof_json: std.ArrayList(u8) = .empty;
     try prof_json.appendSlice(arena, "{\"mcp\":{");
-    try appendJsonAsciiEscaped(arena, &prof_json, name);
+    try text_utils.appendJsonAsciiEscapedForTest(arena, &prof_json, name);
     try prof_json.appendSlice(arena, ":{\"command\":[\"/usr/bin/true\"]},\"");
     try prof_json.appendSlice(arena, sibling);
     try prof_json.appendSlice(arena, "\":{\"command\":[\"/usr/bin/true\"]}}}");
@@ -2579,12 +2559,12 @@ fn fuzzMcpServerNameAndMenuDispatch(_: void, smith: *std.testing.Smith) !void {
         try testing.expectEqual(@as(usize, 1), prof_configs.items.len);
         try testing.expectEqual(@as(usize, 1), notes.items.len);
         try testing.expectEqual(project_config.EntryProblem.name_empty, notes.items[0].problem.?);
-        try testing.expectError(error.McpConfigEmptyName, project_config.parseProfileJson(arena, prof_json.items));
+        try testing.expectError(error.McpConfigEmptyName, project_config.parseProfileServers(arena, prof_json.items, null));
     } else if (starts_dash) {
         try testing.expectEqual(@as(usize, 1), prof_configs.items.len);
         try testing.expectEqual(@as(usize, 1), notes.items.len);
         try testing.expectEqual(project_config.EntryProblem.name_leading_dash, notes.items[0].problem.?);
-        try testing.expectError(error.McpConfigLeadingDashName, project_config.parseProfileJson(arena, prof_json.items));
+        try testing.expectError(error.McpConfigLeadingDashName, project_config.parseProfileServers(arena, prof_json.items, null));
     }
 
     // `/mcp` runtime argument completion returns 0 matches whenever any token starts with `-`.

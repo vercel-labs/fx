@@ -101,10 +101,6 @@ pub fn alternateScreenFrameRestoreSequence(
         alternate_screen_leave_sequence ++ "\x1b[?25l";
 }
 
-fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
-    return interactiveModeEnableSequenceWithPasteEvents(tmux, true);
-}
-
 pub fn interactiveModeEnableSequenceWithPasteEvents(tmux: ?[]const u8, paste_events_enabled: bool) []const u8 {
     if (tmux != null) return tmux_interactive_mode_enable_sequence;
     return if (paste_events_enabled)
@@ -158,8 +154,6 @@ pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
         .content_bottom = content_bottom,
         .divider_top_row = @max(rows -| 3, footer_top),
         .input_row = @max(rows -| 2, footer_top),
-        .divider_bottom_row = @max(rows -| 1, footer_top),
-        .hint_row = rows,
     };
 }
 
@@ -192,8 +186,6 @@ test "layoutFromSize derives shared native and WASM terminal geometry" {
     try std.testing.expectEqual(@as(u16, 20), layout.content_bottom);
     try std.testing.expectEqual(@as(u16, 21), layout.divider_top_row);
     try std.testing.expectEqual(@as(u16, 22), layout.input_row);
-    try std.testing.expectEqual(@as(u16, 23), layout.divider_bottom_row);
-    try std.testing.expectEqual(@as(u16, 24), layout.hint_row);
 }
 
 test "layoutFromSize accepts 1 to 4 row heights for the TUI footer and keeps rows in bounds" {
@@ -205,8 +197,6 @@ test "layoutFromSize accepts 1 to 4 row heights for the TUI footer and keeps row
             try std.testing.expectEqual(@as(u16, 1), layout.content_bottom);
             try std.testing.expect(layout.divider_top_row >= 1 and layout.divider_top_row <= rows);
             try std.testing.expect(layout.input_row >= 1 and layout.input_row <= rows);
-            try std.testing.expect(layout.divider_bottom_row >= 1 and layout.divider_bottom_row <= rows);
-            try std.testing.expectEqual(rows, layout.hint_row);
         }
     }
     try std.testing.expectError(error.UnableToReadTerminalSize, layoutFromSize(0, 80, 4));
@@ -246,8 +236,6 @@ test "layoutFromSize keeps the footer's rows inside a terminal of 1 to 3 rows" {
             try std.testing.expectEqual(rows, layout.content_bottom);
             try std.testing.expectEqual(rows, layout.divider_top_row);
             try std.testing.expectEqual(rows, layout.input_row);
-            try std.testing.expectEqual(rows, layout.divider_bottom_row);
-            try std.testing.expectEqual(rows, layout.hint_row);
         }
     }
     // A footer of fewer than 4 rows holds all of its rows.
@@ -255,13 +243,10 @@ test "layoutFromSize keeps the footer's rows inside a terminal of 1 to 3 rows" {
     try std.testing.expectEqual(@as(u16, 1), one.content_bottom);
     try std.testing.expectEqual(@as(u16, 2), one.divider_top_row);
     try std.testing.expectEqual(@as(u16, 2), one.input_row);
-    try std.testing.expectEqual(@as(u16, 2), one.divider_bottom_row);
     const two = try layoutFromSize(5, 80, 2);
     try std.testing.expectEqual(@as(u16, 3), two.content_bottom);
     try std.testing.expectEqual(@as(u16, 4), two.divider_top_row);
     try std.testing.expectEqual(@as(u16, 4), two.input_row);
-    try std.testing.expectEqual(@as(u16, 4), two.divider_bottom_row);
-    try std.testing.expectEqual(@as(u16, 5), two.hint_row);
 }
 
 test "alternate screen enter and leave sequences manage mouse and kitty keyboard modes" {
@@ -340,16 +325,16 @@ test "alternate screen frame restore leaves the cursor hidden for repaint" {
 test "interactive mode preserves direct terminal keyboard protocols" {
     try std.testing.expectEqualStrings(
         interactive_mode_enable_sequence,
-        interactiveModeEnableSequence(null),
+        interactiveModeEnableSequenceWithPasteEvents(null, true),
     );
-    try std.testing.expect(std.mem.find(u8, interactiveModeEnableSequence(null), "\x1b[?5522h") != null);
+    try std.testing.expect(std.mem.find(u8, interactiveModeEnableSequenceWithPasteEvents(null, true), "\x1b[?5522h") != null);
     try std.testing.expect(
         std.mem.find(u8, interactiveModeEnableSequenceWithPasteEvents(null, false), "\x1b[?5522h") == null,
     );
 }
 
 test "interactive mode leaves kitty keyboard negotiation to tmux" {
-    const sequence = interactiveModeEnableSequence("");
+    const sequence = interactiveModeEnableSequenceWithPasteEvents("", true);
 
     try std.testing.expectEqualStrings(
         "\x1b[>4;2m\x1b[?2004h\x1b[?7l",
@@ -370,7 +355,7 @@ test "bracketed paste re-arm includes paste events only outside tmux when enable
 
 test "interactive mode leaves native terminal scrollback enabled" {
     for ([_]?[]const u8{ null, "" }) |tmux| {
-        const sequence = interactiveModeEnableSequence(tmux);
+        const sequence = interactiveModeEnableSequenceWithPasteEvents(tmux, true);
         try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?1000h") == null);
         try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?1002h") == null);
         try std.testing.expect(std.mem.find(u8, sequence, "\x1b[?1006h") == null);

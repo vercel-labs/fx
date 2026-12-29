@@ -58,7 +58,6 @@ test "credential authority uses account identity for provider subscriptions" {
     try std.testing.expect(derive(.google_subscription, null) == null);
     try std.testing.expect(derive(.google_subscription, "") == null);
     try std.testing.expect(@sizeOf(Identity) == 32);
-    _ = types.CredentialSource;
 }
 
 test "credential authority uses non-secret Gateway credential slots" {
