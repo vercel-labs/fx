@@ -7160,18 +7160,22 @@ noinline fn formatCliPermissionPrompt(
         var shown_rows: usize = 0;
         const total_rows = if (vp) |v| v.total_rows else file.preview.lines.len;
         const line_count = if (vp) |v| v.lines.len else file.preview.lines.len;
+        var in_pem = false;
         for (0..line_count) |i| {
             if (rem <= 5) break;
             const row: diff_mod.ReviewLine = if (vp) |v|
                 v.lines[i]
             else
                 .{ .op = file.preview.lines[i].op, .text = file.preview.lines[i].text };
+            const opens_pem = text_utils.findPemPrivateKeyHeader(row.text) != null;
+            const closes_pem = text_utils.findPemPrivateKeyTag(row.text, "-----END ") != null;
             var elision_buf: [48]u8 = undefined;
             const body = if (row.op == .elision and row.elision_count > 0) blk: {
                 var fb = std.Io.Writer.fixed(&elision_buf);
                 writeCount(&fb, "... ", row.elision_count, " unchanged lines") catch break :blk "...";
                 break :blk fb.buffered();
-            } else try url_reader.maskForDisplay(mask_arena, row.text);
+            } else if (in_pem or opens_pem) text_utils.redaction_marker else try url_reader.maskForDisplay(mask_arena, row.text);
+            if (opens_pem and !closes_pem) in_pem = true else if (closes_pem) in_pem = false;
             var enc = try text_utils.encodeTerminalSafe(alloc, body, @min(diff_mod.max_encoded_line_bytes, rem - 5));
             defer enc.deinit(alloc);
             const prefix: []const u8 = switch (row.op) {
@@ -17688,6 +17692,35 @@ test "interactive CLI permission prompt masks secrets in file diffs and tool pre
         try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
     }
     try std.testing.expect(std.mem.find(u8, cap.bytes.items, "[redacted]") != null);
+
+    // Multi-line PEM private key in diff preview must hide body lines while keeping certificates and trailing lines.
+    cap.bytes.clearRetainingCapacity();
+    const beg = "-----" ++ "BEGIN ";
+    const end_tag = "-----" ++ "END ";
+    const pem_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .addition, .new_line = 1, .text = beg ++ "CERTIFICATE-----" },
+        .{ .op = .addition, .new_line = 2, .text = "MIICertKeepDiff1" },
+        .{ .op = .addition, .new_line = 3, .text = end_tag ++ "CERTIFICATE-----" },
+        .{ .op = .addition, .new_line = 4, .text = beg ++ "RSA " ++ "PRIVATE KEY-----" },
+        .{ .op = .addition, .new_line = 5, .text = "MIIFakeDiffBody2" },
+        .{ .op = .addition, .new_line = 6, .text = "MIIFakeDiffBody3" },
+        .{ .op = .addition, .new_line = 7, .text = end_tag ++ "RSA " ++ "PRIVATE KEY-----" },
+        .{ .op = .addition, .new_line = 8, .text = "after_pem_keep4" },
+    };
+    const pem_req: permission_request.PermissionRequest = .{
+        .label = "write_file key.pem",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "key.pem", .lines = &pem_lines, .additions = pem_lines.len, .deletions = 0, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &pem_req, null, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "MIICertKeepDiff1") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "MIIFakeDiffBody2") == null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "MIIFakeDiffBody3") == null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "after_pem_keep4") != null);
 
     // Canonical FileReview must remain unmodified.
     var vp = try rev.viewport(alloc, 0, 10);

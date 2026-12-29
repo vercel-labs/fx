@@ -269,6 +269,7 @@ fn secretLineStart(text: []const u8) ?usize {
     if (std.mem.findScalar(u8, text, '\\') != null) {
         earliest = earlierStart(earliest, secretLineStartBothWays(text, .any_run).start);
     }
+    if (text_utils.findPemPrivateKeyHeader(text)) |pos| earliest = earlierStart(earliest, lineStartBefore(text, pos));
     return earliest;
 }
 
@@ -864,6 +865,20 @@ test "free text is cut on its own words before the display mask runs, so a mask 
         return err;
     };
     try std.testing.expect(std.mem.startsWith(u8, preview.text, "head: ok\n" ++ secret_cut_marker));
+}
+
+test "holdsSecretWord and free text cut before PEM private key headers while keeping certificates" {
+    const alloc = std.testing.allocator;
+    const beg = "-----" ++ "BEGIN ";
+    const end_tag = "-----" ++ "END ";
+    try std.testing.expect(holdsSecretWord(beg ++ "RSA " ++ "PRIVATE KEY-----\n"));
+    try std.testing.expect(holdsSecretWord("  " ++ beg ++ "OPENSSH " ++ "PRIVATE KEY-----\n"));
+    try std.testing.expect(!holdsSecretWord(beg ++ "CERTIFICATE-----\n"));
+    try std.testing.expect(!holdsSecretWord(beg ++ "PUBLIC KEY-----\n"));
+    const preview = try previewResult(alloc, "ok: line1\n" ++ beg ++ "PRIVATE KEY-----\nMIIFakeBody111\n" ++ end_tag ++ "PRIVATE KEY-----\n");
+    defer preview.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, preview.text, "MIIFakeBody111") == null);
+    try std.testing.expect(std.mem.startsWith(u8, preview.text, "ok: line1\n" ++ secret_cut_marker));
 }
 
 test "a length cut before the first secret-named line ends without the secret marker" {

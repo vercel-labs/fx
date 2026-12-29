@@ -3985,6 +3985,7 @@ fn urlSpan(
 
 /// The keys, tokens, and URL credentials that need no context around them.
 fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
+    if (text[start] == '-') if (matchesPemPrivateKey(text, start)) |span| return span;
     if (start >= 2 and text[start - 1] == '/' and text[start - 2] == '/') {
         if (matchesKeyHost(text, start)) |span| return span;
     }
@@ -4990,6 +4991,74 @@ fn lineRunsMysqlClient(line: []const u8) bool {
         }
     }
     return false;
+}
+
+/// The first PEM private-key `-----BEGIN ... PRIVATE KEY-----` header in `text`.
+pub fn findPemPrivateKeyHeader(text: []const u8) ?usize {
+    return findPemPrivateKeyTag(text, "-----BEGIN ");
+}
+
+/// The first PEM private-key boundary line starting with `tag` (`-----BEGIN ` or `-----END `).
+pub noinline fn findPemPrivateKeyTag(text: []const u8, tag: []const u8) ?usize {
+    var at: usize = 0;
+    while (std.mem.findPos(u8, text, at, tag)) |pos| : (at = pos + 1) {
+        if (pemPrivateKeyLabel(text, pos, tag) != null) return pos;
+    }
+    return null;
+}
+
+noinline fn pemPrivateKeyLabel(text: []const u8, start: usize, tag: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, text[start..], tag)) return null;
+    const from = start + tag.len;
+    const close = std.mem.find(u8, text[from..@min(text.len, from + 53)], "-----") orelse return null;
+    if (close == 0 or close > 48) return null;
+    const label = text[from .. from + close];
+    for (label) |c| if (!(std.ascii.isUpper(c) or std.ascii.isDigit(c) or c == ' ' or c == '-')) return null;
+    return if (std.mem.find(u8, label, "PRIVATE KEY") != null) label else null;
+}
+
+noinline fn skipPemBreak(slice: []const u8, at: usize) ?usize {
+    const i = Segment.plain(slice).skipLineSpace(at);
+    const n = lineBreakLen(slice, i);
+    if (n > 0) return i + n;
+    if (i + 1 < slice.len and slice[i] == '\\') {
+        const inner = lineBreakLen(slice, i + 1);
+        if (inner > 0) return i + 1 + inner;
+    }
+    return null;
+}
+
+/// A PEM private key block (multi-line, escaped-newline, or truncated) up to `max_secret_lookback`.
+noinline fn matchesPemPrivateKey(text: []const u8, start: usize) ?SecretSpan {
+    const label = pemPrivateKeyLabel(text, start, "-----BEGIN ") orelse return null;
+    const slice = text[0..@min(text.len, start + max_secret_lookback)];
+    const header_end = start + 16 + label.len;
+    var i = header_end;
+    var end = header_end;
+    var was_hdr = false;
+    while (i < slice.len) {
+        i = skipPemBreak(slice, i) orelse break;
+        if (was_hdr) if (skipPemBreak(slice, i)) |next| {
+            i = next;
+        };
+        i = Segment.plain(slice).skipLineSpace(i);
+        if (pemPrivateKeyLabel(slice, i, "-----END ")) |close| if (std.mem.eql(u8, close, label)) {
+            return .{ .prefix_end = start, .value_len = i + 14 + close.len - start, .kind = "pem_private_key" };
+        };
+        was_hdr = std.mem.startsWith(u8, slice[i..], "Proc-Type:") or std.mem.startsWith(u8, slice[i..], "DEK-Info:");
+        const body_start = i;
+        while (i < slice.len) : (i += 1) {
+            const c = slice[i];
+            const ok = if (was_hdr)
+                c >= 0x20 and c < 0x7f and c != '"' and c != '\'' and c != '\\' and c != '}'
+            else
+                std.ascii.isAlphanumeric(c) or c == '+' or c == '/' or c == '=';
+            if (!ok) break;
+        }
+        if (i == body_start) break;
+        end = i;
+    }
+    return if (end > header_end) .{ .prefix_end = start, .value_len = end - start, .kind = "pem_private_key" } else null;
 }
 
 /// The value after the `password` token of a netrc entry: on a line that
@@ -10397,4 +10466,103 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "maskSecrets redacts PEM private keys while keeping public blocks and prose" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const labels = [_][]const u8{
+        "PRIVATE KEY",
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "DSA PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+        "PGP PRIVATE KEY BLOCK",
+    };
+    const beg = "-----" ++ "BEGIN ";
+    const end_tag = "-----" ++ "END ";
+    for (labels) |label| {
+        _ = arena_state.reset(.retain_capacity);
+        const multi = try arena.print("pre\n{s}{s}-----\nMIIFakeBodyOne111+/=\nMIIFakeBodyTwo222==\n{s}{s}-----\npost", .{ beg, label, end_tag, label });
+        try std.testing.expectEqualStrings("pre\n[redacted]\npost", try maskSecrets(arena, multi));
+        const escaped = try arena.print("{{\"k\":\"{s}{s}-----\\nMIIFakeEsc333==\\n{s}{s}-----\",\"ok\":true}}", .{ beg, label, end_tag, label });
+        try std.testing.expectEqualStrings("{\"k\":\"[redacted]\",\"ok\":true}", try maskSecrets(arena, escaped));
+        const dbl = try arena.print("echo '{{\"k\":\"{s}{s}-----\\\\nMIIFakeDbl334==\\\\n{s}{s}-----\"}}'", .{ beg, label, end_tag, label });
+        try std.testing.expect(std.mem.find(u8, try maskSecrets(arena, dbl), "MIIFakeDbl334") == null);
+        const trunc = try arena.print("{s}{s}-----\nMIIFakeTrunc444", .{ beg, label });
+        try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, trunc));
+        const trunc_json = try arena.print("err: {{\"k\":\"{s}{s}-----\\nMIIFakeTrunc555\",\"next\":\"keep\"}}", .{ beg, label });
+        const masked_tj = try maskSecrets(arena, trunc_json);
+        try std.testing.expect(std.mem.find(u8, masked_tj, "MIIFakeTrunc555") == null);
+        try std.testing.expect(std.mem.find(u8, masked_tj, "\"next\":\"keep\"") != null);
+    }
+    const big_pem = beg ++ "RSA " ++ "PRIVATE KEY-----\n" ++ repeat("MIIFakeChunk1234", 40) ++ "\n" ++ end_tag ++ "RSA " ++ "PRIVATE KEY-----\ntail_keep";
+    try std.testing.expect(std.mem.find(u8, big_pem[secretSafeSuffixStart(big_pem, 80)..], "MIIFakeChunk1234") == null);
+    const enc = beg ++ "RSA " ++ "PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0011223344556677\n\nMIIFakeEnc666==\n" ++ end_tag ++ "RSA " ++ "PRIVATE KEY-----";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, enc));
+    const trunc_dot = beg ++ "EC " ++ "PRIVATE KEY-----\nMIIFakeDot777...";
+    try std.testing.expectEqualStrings("[redacted]...", try maskSecretsCutShort(arena, trunc_dot));
+    const trunc_prose = beg ++ "PRIVATE KEY-----\nMIIFakeProse888\n\nhello world";
+    try std.testing.expectEqualStrings("[redacted]\n\nhello world", try maskSecrets(arena, trunc_prose));
+    const pub_labels = [_][]const u8{
+        "CERTIFICATE",
+        "PUBLIC KEY",
+        "RSA PUBLIC KEY",
+        "CERTIFICATE REQUEST",
+        "PGP PUBLIC KEY BLOCK",
+        "PGP SIGNATURE",
+        "X509 CRL",
+    };
+    for (pub_labels) |label| {
+        const block = try arena.print("{s}{s}-----\nMIIPublicKeep999==\n{s}{s}-----", .{ beg, label, end_tag, label });
+        try std.testing.expectEqualStrings(block, try maskSecrets(arena, block));
+    }
+    const prose = "look for " ++ beg ++ "PRIVATE KEY----- in docs";
+    try std.testing.expectEqualStrings(prose, try maskSecrets(arena, prose));
+    var tf = try debug_trace.TestTraceFile.start(alloc, "pem-trace.log", "core");
+    defer tf.deinit(alloc);
+    _ = try maskSecretsCutShort(arena, beg ++ "PRIVATE KEY-----\nMIIFakeTrace123\n" ++ end_tag ++ "PRIVATE KEY-----");
+    const log = try tf.finish(alloc, 16384);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "event=secret_redacted_v1") != null);
+    try std.testing.expect(std.mem.find(u8, log, "kind=pem_private_key") != null);
+    try std.testing.expect(std.mem.find(u8, log, "MIIFakeTrace123") == null);
+}
+
+test "maskSecrets seeded fuzz covers PEM private keys and sibling non-HTTP URIs" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    const pem_labels = [_][]const u8{ "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY" };
+    const pub_labels = [_][]const u8{ "CERTIFICATE", "PUBLIC KEY", "RSA PUBLIC KEY" };
+    const schemes = [_][]const u8{ "postgres", "postgresql", "mysql", "redis", "rediss", "amqp", "amqps", "mongodb", "mongodb+srv" };
+    const beg = "-----" ++ "BEGIN ";
+    const end_tag = "-----" ++ "END ";
+    for (0..120) |iter| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const tag = try arena.print("toktestF{d}X{x}", .{ iter, rng.int(u16) });
+        const label = pem_labels[rng.uintLessThan(usize, pem_labels.len)];
+        const br: []const u8 = if (rng.boolean()) "\n" else "\\n";
+        const trunc = rng.boolean();
+        const pem = if (trunc)
+            try arena.print("before {s}{s}-----{s}MII{s}{s}MIISecond{s}", .{ beg, label, br, tag, br, tag })
+        else
+            try arena.print("before {s}{s}-----{s}MII{s}{s}MIISecond{s}{s}{s}{s}----- after", .{ beg, label, br, tag, br, tag, br, end_tag, label });
+        const m_pem = try maskSecretsCutShort(arena, pem);
+        try std.testing.expect(std.mem.find(u8, m_pem, tag) == null);
+        if (!trunc) try std.testing.expect(std.mem.find(u8, m_pem, "after") != null);
+        const pub_lbl = pub_labels[rng.uintLessThan(usize, pub_labels.len)];
+        const pub_blk = try arena.print("{s}{s}-----{s}Pub{s}{s}{s}{s}-----", .{ beg, pub_lbl, br, tag, br, end_tag, pub_lbl });
+        try std.testing.expectEqualStrings(pub_blk, try maskSecretsCutShort(arena, pub_blk));
+
+        const sc = schemes[rng.uintLessThan(usize, schemes.len)];
+        const uri = try arena.print("conn {s}://u:{s}@db.example:5432/app", .{ sc, tag });
+        try std.testing.expect(std.mem.find(u8, try maskSecretsCutShort(arena, uri), tag) == null);
+    }
 }

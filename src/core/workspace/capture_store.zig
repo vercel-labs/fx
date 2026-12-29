@@ -2142,7 +2142,7 @@ const Disk = struct {
             },
             else => return false,
         };
-        return std.mem.find(u8, buf[0..n], "PRIVATE KEY-----") != null;
+        return text_utils.findPemPrivateKeyHeader(buf[0..n]) != null;
     }
 };
 
@@ -3915,6 +3915,8 @@ test "capture store: a staged new .env and an untracked private key stay out of 
     try repos.write("repo/.env", "SECRET=1\n");
     _ = try repos.gitIn("repo", &.{ "add", ".env" });
     try repos.write("repo/deploy.txt", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n");
+    try repos.write("repo/cert.txt", "-----BEGIN CERTIFICATE-----\nMIICertKeep\n-----END CERTIFICATE-----\n");
+    try repos.write("repo/pub.txt", "-----BEGIN PUBLIC KEY-----\nMIIPubKeep\n-----END PUBLIC KEY-----\n");
     const repo = try repos.repository("repo");
 
     const outcome = try repos.captureRepo(repo, "secrets");
@@ -3923,6 +3925,8 @@ test "capture store: a staged new .env and an untracked private key stay out of 
     try expectExcluded(outcome, ".env", .sensitive);
     try expectExcluded(outcome, "deploy.txt", .sensitive);
     try testing.expect(try repos.treeHas(repo, tree, "readme.txt"));
+    try testing.expect(try repos.treeHas(repo, tree, "cert.txt"));
+    try testing.expect(try repos.treeHas(repo, tree, "pub.txt"));
     try testing.expect(!try repos.treeHas(repo, tree, ".env"));
     try testing.expect(!try repos.treeHas(repo, tree, "deploy.txt"));
 }
