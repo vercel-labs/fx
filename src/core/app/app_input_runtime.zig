@@ -31883,6 +31883,125 @@ test "stalled expected OSC 11 reply and post-cap tail latch decision_dropped_inp
     }
 }
 
+test "stalled synthetic-prefixed OSC 11 header and 65-byte overflow never submit approval once" {
+    const alloc = std.testing.allocator;
+    const drainDeferredWithActualProvenance = struct {
+        fn run(app: *RoutingFakeApp) !void {
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            while (monitor.takeDeferredByte()) |b| {
+                const from_hold = monitor.deferredInputFromReplyHold();
+                _ = monitor.consumeDeferredInputDispatch();
+                const prev = app.terminal_input_runtime.reply_hold_replay_active;
+                if (from_hold) app.terminal_input_runtime.reply_hold_replay_active = true;
+                defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+                try Runtime(RoutingFakeApp).handleTerminalByteWithLimits(
+                    app,
+                    b,
+                    paste_framing.InputLimits.single(RoutingFakeApp.input_byte_limit),
+                    100,
+                );
+            }
+        }
+    }.run;
+
+    // 1. Stalled `]1` and `]11` buffered on composer before approval opens (no CPR fence).
+    for ([_][]const u8{ "]1", "]11" }) |seq| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b", 0);
+        app.test_clock_ms = 75;
+        Runtime(RoutingFakeApp).pollThemeMonitor(&app, 75);
+        try drainDeferredWithActualProvenance(&app);
+        _ = app.terminal_input_runtime.terminal_action_decoder.flushWithOrphans(200, 100, false, false, false, false, false);
+
+        try feedThroughThemeMonitorAt(&app, seq, 250);
+        app.test_clock_ms = 400;
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 400);
+
+        app.test_clock_ms = 250 + 1_700;
+        Runtime(RoutingFakeApp).pollThemeMonitor(&app, 250 + 1_700);
+        try drainDeferredWithActualProvenance(&app);
+
+        try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+
+    // 2. Stalled `]1` on an already-open approval after trusted Down arrow clears the active guard.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b", 0);
+        app.test_clock_ms = 75;
+        Runtime(RoutingFakeApp).pollThemeMonitor(&app, 75);
+        try drainDeferredWithActualProvenance(&app);
+        _ = app.terminal_input_runtime.terminal_action_decoder.flushWithOrphans(180, 100, false, false, false, false, false);
+
+        app.test_clock_ms = 200;
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedThroughThemeMonitorAt(&app, "]1", 250);
+        try feedThroughThemeMonitorAt(&app, "\x1b[B", 300);
+
+        app.test_clock_ms = 250 + 1_700;
+        Runtime(RoutingFakeApp).pollThemeMonitor(&app, 250 + 1_700);
+        try drainDeferredWithActualProvenance(&app);
+
+        try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+
+    // 3. 65-byte overflow for both synthetic prefix lengths (1 and 2) after opening approval.
+    for ([_]u8{ 1, 2 }) |synth_len| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        const ones_55: [55]u8 = @splat('1');
+        if (synth_len == 1) {
+            try feedThroughThemeMonitorAt(&app, "\x1b", 0);
+            app.test_clock_ms = 75;
+            Runtime(RoutingFakeApp).pollThemeMonitor(&app, 75);
+            try drainDeferredWithActualProvenance(&app);
+            _ = app.terminal_input_runtime.terminal_action_decoder.flushWithOrphans(180, 100, false, false, false, false, false);
+            try feedThroughThemeMonitorAt(&app, "]11;rgb:", 200);
+            try feedThroughThemeMonitorAt(&app, &ones_55, 200);
+        } else {
+            try feedThroughThemeMonitorAt(&app, "\x1b]a", 10);
+            try feedThroughThemeMonitorAt(&app, "11;rgb:", 200);
+            try feedThroughThemeMonitorAt(&app, &ones_55, 200);
+        }
+
+        app.test_clock_ms = 300;
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 300);
+
+        try feedThroughThemeMonitorAt(&app, "1", 400);
+
+        try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+}
+
 test "expired OSC 11 post-cap tail hands abandoned introducer to orphan discard so late RGB digits cannot approve" {
     const alloc = std.testing.allocator;
 
