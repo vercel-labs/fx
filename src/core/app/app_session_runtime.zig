@@ -3183,7 +3183,7 @@ pub fn Runtime(comptime App: type) type {
             try restoreResumedAgentState(app, agent, resumed.state, resume_model);
             if (comptime @hasDecl(App, "beginResumeProjection")) {
                 const held = replay.?;
-                if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
+                if (held.display.present) try setResumedSessionTitle(app, agent, held.display.title, agent.session.agent.history.items);
                 try app.installResumeProjection(agent, &held.projection, task.holds_previous_cycle);
                 if (resumedEditsOf(agent)) |tracker| tracker.adoptResumedPaths(std.heap.c_allocator, &held.resumed_edits);
                 setResumedArchiveBoundary(agent, .{ .holds_previous_cycle = task.holds_previous_cycle, .cut = task.cycle_cut });
@@ -5873,6 +5873,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn setCachedSessionTitle(app: *App, agent: *AppAgent, title: []const u8) !void {
             if (comptime !agents.hasAgentField(App, "session_title")) return;
             agent.session_title.clearRetainingCapacity();
+            if (comptime agents.hasAgentField(App, "session_title_shareable")) agent.session_title_shareable = false;
             try appendTitleWithoutControlBytes(app, agent, title);
             syncTerminalTitle(app, agent);
             renameRexSession(app, agent);
@@ -6002,6 +6003,30 @@ pub fn Runtime(comptime App: type) type {
         pub fn cachedSessionTitle(agent: *AppAgent) ?[]const u8 {
             if (comptime !agents.hasAgentField(App, "session_title")) return null;
             return if (agent.session_title.items.len == 0) null else agent.session_title.items;
+        }
+
+        /// Returns the cached title only when it came from `/rename` or
+        /// model-generated naming, never from a verbatim prompt fallback.
+        pub fn shareableSessionTitle(agent: *AppAgent) ?[]const u8 {
+            if (comptime !agents.hasAgentField(App, "session_title_shareable")) return null;
+            if (!agent.session_title_shareable) return null;
+            return cachedSessionTitle(agent);
+        }
+
+        /// Caches a resumed session title and marks it peer-shareable only when
+        /// it is demonstrably neither the placeholder nor the verbatim
+        /// first-prompt fallback derived from `history`.
+        fn setResumedSessionTitle(app: *App, agent: *AppAgent, title: []const u8, history: []const types.HistoryTurn) !void {
+            try setCachedSessionTitle(app, agent, title);
+            if (comptime !agents.hasAgentField(App, "session_title_shareable")) return;
+            if (std.mem.eql(u8, title, session_display_metadata.fallback_title)) return;
+            var derived = session_display_metadata.deriveFromHistory(app.alloc, history) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return,
+            };
+            defer derived.deinit(app.alloc);
+            if (derived.present and std.mem.eql(u8, title, derived.title)) return;
+            agent.session_title_shareable = true;
         }
 
         /// Derives and caches the title on the first turn of a fresh session.
@@ -6337,6 +6362,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (!installed) return false;
             try setCachedSessionTitle(app, agent, title);
+            if (comptime agents.hasAgentField(App, "session_title_shareable")) agent.session_title_shareable = true;
             invalidateSessionPickerCaches(agent);
             debug_trace.logf("session", "event=title_generation_apply result=installed session={s}", .{task.session_id});
             return true;
@@ -6349,6 +6375,7 @@ pub fn Runtime(comptime App: type) type {
             const v2 = agent.session_persistence.v2 orelse return error.NoActiveSession;
 
             try setCachedSessionTitle(app, agent, title);
+            if (comptime agents.hasAgentField(App, "session_title_shareable")) agent.session_title_shareable = true;
             // The person's title wins over one a bare `/rename` still waits
             // for, also when the save below fails.
             agent.session_persistence.title_generation.dropRename("person_named");
@@ -7566,7 +7593,7 @@ pub fn Runtime(comptime App: type) type {
             // Only a real title enters the cache: the fallback placeholder must
             // not count as an existing title, or background title generation
             // would consider the session already named and never run.
-            if (display.present) try setCachedSessionTitle(app, agent, display.title);
+            if (display.present) try setResumedSessionTitle(app, agent, display.title, history);
             const notice_at_ms = io_mod.milliTimestamp();
             switch (notice) {
                 .session => try writeResumeNotice(app, sink, display, notice),

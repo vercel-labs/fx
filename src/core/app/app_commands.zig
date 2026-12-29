@@ -912,7 +912,7 @@ pub fn Handlers(comptime App: type) type {
                     return true;
                 }
                 debug_trace.logf("permission", "event=rule_management_session_ready", .{});
-                if (agent.approval_prompt.isActive()) {
+                if (agent.approval_prompt.isActive() and !isPeerMessagePrompt(agent.approval_prompt)) {
                     try writePermissionManagementNotice(
                         app,
                         .warning,
@@ -978,6 +978,7 @@ pub fn Handlers(comptime App: type) type {
                         snapshot,
                         key,
                     );
+                    preemptPeerMessageIfActive(app, agent);
                     try agent.approval_prompt.syncRuleManagement(
                         app.alloc,
                         .{
@@ -1032,6 +1033,7 @@ pub fn Handlers(comptime App: type) type {
                     );
                     return true;
                 };
+                preemptPeerMessageIfActive(app, agent);
                 try agent.approval_prompt.syncRuleManagement(
                     app.alloc,
                     .{
@@ -1049,6 +1051,19 @@ pub fn Handlers(comptime App: type) type {
                 );
                 showNewApprovalPrompt(app);
                 return true;
+            }
+        }
+
+        fn isPeerMessagePrompt(prompt: anytype) bool {
+            if (comptime @hasDecl(@TypeOf(prompt), "isPeerMessage")) return prompt.isPeerMessage();
+            return false;
+        }
+
+        fn preemptPeerMessageIfActive(app: *App, agent: *AppAgent) void {
+            if (isPeerMessagePrompt(agent.approval_prompt)) {
+                if (comptime @hasDecl(App, "preemptPeerMessageApproval")) {
+                    app.preemptPeerMessageApproval(agent);
+                }
             }
         }
 

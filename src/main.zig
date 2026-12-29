@@ -94,6 +94,7 @@ const app_session_runtime = @import("core/app/app_session_runtime.zig");
 const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
 const app_worker_runtime = @import("core/app/app_worker_runtime.zig");
 const app_agents_runtime = @import("core/app/app_agents_runtime.zig");
+const agent_mentions = @import("core/agent_mentions/agent_mentions.zig");
 const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
 const monitor_mod = @import("core/monitor/monitor.zig");
 const render_input = @import("ui/footer/render_input.zig");
@@ -161,6 +162,7 @@ const subagent_domain = @import("core/subagent/domain.zig");
 const subagent_execution = @import("core/subagent/execution.zig");
 const subagent_reports = @import("core/subagent/reports.zig");
 const agent_frame = @import("core/shared/agent_frame.zig");
+const history_range = @import("core/shared/history_range.zig");
 const subagent_tool_host = @import("core/subagent/tool_host.zig");
 const types = @import("core/shared/types.zig");
 const toolbox = @import("core/tooling/toolbox.zig");
@@ -866,7 +868,7 @@ const App = struct {
     /// Intercom discovery: whether `experimental.walkie_talkie` was on at
     /// startup, and the records of the chats this process offers. Owned by
     /// `app_intercom_runtime.zig`.
-    intercom: if (experiment_build.native) app_intercom_runtime.State else void = if (experiment_build.native) .{} else {},
+    intercom: if (experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) app_intercom_runtime.State else void = if (experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) .{} else {},
     /// Inline `/monitor` catalog menu state, owned by `app_monitor_runtime.zig`.
     monitor_menu: if (monitor_mod.supported) monitor_mod.menu.State else void = if (monitor_mod.supported) .{} else {},
     pacer: assistant_pacer.AssistantPacer = .{},
@@ -1067,7 +1069,12 @@ const App = struct {
             // until the terminal answers the image query that bootstrap
             // sends, and from then on every close removes its folder.
             app.tool_image_display = try .init(std.heap.c_allocator);
-            closer.setRemoveFiles(tool_image_display.removeFolderForClose);
+        }
+        // Register composite close-file cleanup unconditionally (hoisted outside
+        // `inline_tool_images`) so intercom offers also unlink on signal/hang-up
+        // without changing `closer.zig` (`RULES.md` P2, D7).
+        if (comptime !host_target.is_wasm) {
+            closer.setRemoveFiles(removeFilesForClose);
         }
         errdefer if (comptime experiment_build.included) {
             if (app.tool_image_display) |*display| display.deinit();
@@ -1505,6 +1512,7 @@ const App = struct {
 
     pub fn applyReadyUpgradeShortcut(self: *App, agent: *agents.Agent) !void {
         try UpgradeAppRuntime.applyReadyUpgrade(self, agent);
+        if (self.restartReleasing() or self.should_exit) self.detachIntercomDoorbell();
     }
 
     pub fn prepareResumeHandoffForUpgrade(_: *App, agent: *agents.Agent) !void {
@@ -1529,7 +1537,9 @@ const App = struct {
     pub fn takeUpgradeRelaunchRequest(
         self: *App,
     ) ?auto_upgrade.RelaunchRequest {
-        return UpgradeAppRuntime.takeRelaunchForExit(self);
+        const req = UpgradeAppRuntime.takeRelaunchForExit(self);
+        if (req != null) self.detachIntercomDoorbell();
+        return req;
     }
 
     /// Reads `--control-key-fd` once, before the app starts: a start can run
@@ -1587,9 +1597,6 @@ const App = struct {
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; `mcp_children_terminate` awaits it.
         self.mcp.cancelReload();
-        // Before any session closes, so no Intercom record outlives its chat's writer lock
-        // (`tests/tla/intercom/IntercomDiscovery.tla` Quit).
-        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
         // The exit's last words are a fact of its start, so all they depend
@@ -1625,6 +1632,9 @@ const App = struct {
             .resume_line = if (resume_id) |id| ui_render.formatOwnResumeHandoff(&resume_line_buffer, id) catch null else null,
             .restart = restart,
         });
+        // Before any session or worker closes, so no Intercom record outlives its chat's writer lock
+        // (`tests/tla/intercom/IntercomDiscovery.tla` Quit), and inside the exit deadline.
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
@@ -1778,6 +1788,19 @@ const App = struct {
         return ui_render.formatResumeHandoff(buffer, session_id);
     }
 
+    fn removeFilesForClose() void {
+        if (comptime experiment_build.included) tool_image_display.removeFolderForClose();
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            app_intercom_runtime.removeFilesForClose();
+        }
+    }
+
+    pub fn withdrawIntercomSession(self: *App, session_id: []const u8) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.withdrawSession(self, session_id);
+        }
+    }
+
     /// Full teardown for hosts that keep running after the shell ends, such as
     /// the cooperative host. Native interactive exit uses
     /// `shutdownForProcessExit`.
@@ -1792,6 +1815,9 @@ const App = struct {
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
         self.mcp.cancelReload();
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.withdrawAll(self);
+        }
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
@@ -1969,6 +1995,7 @@ const App = struct {
         InputAppRuntime.endLatePasteForExit(self);
         self.trace_job.cancel();
         self.mcp.cancelReload();
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
@@ -2087,6 +2114,9 @@ const App = struct {
         // truncated command.
         const keep_input = drain_outcome == .clean and !InputAppRuntime.terminalPasteActive(self);
         try SessionAppRuntime.suspendToJobControl(self, footer_rows, keep_input);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.noteResume(self);
+        }
         // The suspend restore turned theme notifications off, and the theme
         // may have changed while fx was stopped.
         self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
@@ -2481,6 +2511,7 @@ const App = struct {
         self.releaseTerminalTraced(&shutdown_trace, .clear_all);
         app_lifecycle.noteTerminalGivenBack();
         app_lifecycle.emitCloseSignalResumeLine(resume_line);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         closer.finishLoopSignalPresentation();
         closer.holdForCloseSignal();
     }
@@ -2518,6 +2549,25 @@ const App = struct {
     pub fn loopOwedOutputHandle(ctx: *anyopaque) ?std.posix.fd_t {
         const self: *App = @ptrCast(@alignCast(ctx));
         return self.shell.owedOutputHandle();
+    }
+
+    pub fn loopExtraReadHandle(ctx: *anyopaque) std.posix.fd_t {
+        const self: *const App = @ptrCast(@alignCast(ctx));
+        return self.intercomDoorbellFd();
+    }
+
+    fn intercomDoorbellFd(self: *const App) std.posix.fd_t {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            if (self.restartReleasing() or self.should_exit) return -1;
+            return IntercomAppRuntime.doorbellFd(self);
+        }
+        return -1;
+    }
+
+    fn detachIntercomDoorbell(self: *App) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.detachDoorbell(self);
+        }
     }
 
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {
@@ -2602,6 +2652,10 @@ const App = struct {
                 InputAppRuntime.terminalActionTimeoutMs(self, input_escape_timeout_ms),
                 InputAppRuntime.pasteMarkerNoIdleTimeoutActive(self, agents.screenAgentOf(self)),
             ),
+            .intercom_wake_ms = if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm)
+                if (IntercomAppRuntime.nextWakeMs(self)) |wake_ms| wake_ms -| io_mod.awakeMilliTimestamp() else null
+            else
+                null,
         };
     }
 
@@ -2633,7 +2687,8 @@ const App = struct {
         // (`tests/tla/loop_wake/LoopWake.tla` PageNeverWaits).
         if (timeout_ms <= loop_timeout.active_ms and !picker_load.firstPagePending()) return timeout_ms;
         loop_wake.arm(shell_runtime.wakeLoop);
-        if (self.anyAgentHasNewWork() or picker_load.firstPageReady()) {
+        const peer_scan_ready = (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) and self.intercom.peerScanReady();
+        if (self.anyAgentHasNewWork() or picker_load.firstPageReady() or peer_scan_ready) {
             loop_wake.disarm();
             return 0;
         }
@@ -2772,14 +2827,24 @@ const App = struct {
 
     pub fn enqueuePromptWithSkillBindings(self: *App, agent: *agents.Agent, prompt: []const u8, skill_tokens: []const registered_entities.SkillTokenSpan) !bool {
         // The user typed it, on this agent's screen.
-        return self.enqueueAuthoredPrompt(agent, prompt, skill_tokens, .user);
+        return self.enqueueAuthoredPrompt(agent, prompt, skill_tokens, &.{}, .user);
+    }
+
+    pub fn enqueuePromptWithMentions(
+        self: *App,
+        agent: *agents.Agent,
+        prompt: []const u8,
+        skill_tokens: []const registered_entities.SkillTokenSpan,
+        peer_mentions: []const agent_mentions.Ref,
+    ) !bool {
+        return self.enqueueAuthoredPrompt(agent, prompt, skill_tokens, peer_mentions, .user);
     }
 
     /// Queues the message a subagent's parent sent to start its run. The
     /// parent wrote it, so the turn trusts only the user's words the run
     /// carries from the parent, never this text (RULES S2).
     pub fn enqueueParentMessage(self: *App, agent: *agents.Agent, message: []const u8) !bool {
-        return self.enqueueAuthoredPrompt(agent, message, &.{}, .parent);
+        return self.enqueueAuthoredPrompt(agent, message, &.{}, &.{}, .parent);
     }
 
     fn enqueueAuthoredPrompt(
@@ -2787,30 +2852,45 @@ const App = struct {
         agent: *agents.Agent,
         prompt: []const u8,
         skill_tokens: []const registered_entities.SkillTokenSpan,
+        peer_mentions: []const agent_mentions.Ref,
         author: types.MessageAuthor,
     ) !bool {
         try AgentAppRuntime.refreshProjectContext(self, agent);
         self.noteModelCatalogActivity();
-        agent.session.setConversationLanguageFromUserMessage(prompt);
+        if (author == .user) agent.session.setConversationLanguageFromUserMessage(prompt);
 
         if (debug_trace.isScopeEnabled("prompt")) {
-            debug_trace.logf(
-                "prompt",
-                "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
-                .{
-                    prompt.len,
-                    if (agent.stream.active) "true" else "false",
-                    agent.worker.queuedPromptCount(),
-                    debug_trace.preview(prompt, 120),
-                },
-            );
+            if (author == .peer) {
+                debug_trace.logf(
+                    "prompt",
+                    "enqueue bytes={d} author=peer stream_active={s} queued_before={d}",
+                    .{
+                        prompt.len,
+                        if (agent.stream.active) "true" else "false",
+                        agent.worker.queuedPromptCount(),
+                    },
+                );
+            } else {
+                debug_trace.logf(
+                    "prompt",
+                    "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
+                    .{
+                        prompt.len,
+                        if (agent.stream.active) "true" else "false",
+                        agent.worker.queuedPromptCount(),
+                        debug_trace.preview(prompt, 120),
+                    },
+                );
+            }
         }
         if (!try self.snapshotAndAdmitInteractivePromptWithSkillBindings(
             agent,
             prompt,
             skill_tokens,
+            peer_mentions,
             author,
         )) return false;
+        if (author == .user) self.noteIntercomLocalUserTurn(agent);
         WorkerAppRuntime.syncState(
             self,
             agent,
@@ -2858,12 +2938,14 @@ const App = struct {
             agent,
             draft.prompt,
             skill_tokens,
+            draft.peerMentionsSlice(),
             null,
             draft.images,
             draft.turn_id,
             draft.input_id,
             true,
         )) return error.PendingPromptQueueRejected;
+        self.noteIntercomLocalUserTurn(agent);
         WorkerAppRuntime.syncState(
             self,
             agent,
@@ -2899,8 +2981,12 @@ const App = struct {
         // The record the submit gate wrote goes on with the prompt.
         queued.input_id = draft.input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            queued.peer_mentions = try agent_mentions.dupeRefs(std.heap.c_allocator, draft.peerMentionsSlice());
+        }
         try self.startWorkerForWork(agent);
         try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
+        self.noteIntercomLocalUserTurn(agent);
         WorkerAppRuntime.syncState(
             self,
             agent,
@@ -3143,9 +3229,10 @@ const App = struct {
         agent: *agents.Agent,
         prompt: []const u8,
         skill_tokens: []const registered_entities.SkillTokenSpan,
+        peer_mentions: []const agent_mentions.Ref,
         author: types.MessageAuthor,
     ) !bool {
-        const queued = try self.snapshotPrompt(
+        var queued = try self.snapshotPrompt(
             agent,
             prompt,
             author,
@@ -3156,6 +3243,9 @@ const App = struct {
             false,
         );
         errdefer releaseUnadmittedPrompt(agent, queued);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            queued.peer_mentions = try agent_mentions.dupeRefs(std.heap.c_allocator, peer_mentions);
+        }
         try self.startWorkerForWork(agent);
         try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
         return true;
@@ -3166,6 +3256,7 @@ const App = struct {
         agent: *agents.Agent,
         prompt: []const u8,
         skill_tokens: []const registered_entities.SkillTokenSpan,
+        peer_mentions: []const agent_mentions.Ref,
         recovery_checkpoint: ?*const session_codec.RecoveryCheckpoint,
         prompt_images: ?[]const types.ImageAttachment,
         turn_id: u64,
@@ -3186,6 +3277,9 @@ const App = struct {
         );
         queued.input_id = input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            queued.peer_mentions = try agent_mentions.dupeRefs(std.heap.c_allocator, peer_mentions);
+        }
         try self.startWorkerForWork(agent);
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         return true;
@@ -3219,9 +3313,9 @@ const App = struct {
         // task gives it. An instance's turn uses its own model and provider:
         // the app's selection for the first, a launched one's own session
         // choice.
-        const child_run = agent.child_run;
-        const titled_like_main = if (child_run) |current| current.credential == null else true;
-        if (recovery_checkpoint == null and titled_like_main) {
+        const child_run = if (agent.child_run) |*current| current else null;
+        const titled_like_main = if (child_run) |current| current.credential == null and !current.isPeerTainted() else true;
+        if (recovery_checkpoint == null and titled_like_main and !author.framedBySender()) {
             SessionAppRuntime.maybeStartSessionTitleGeneration(self, agent, prompt);
         }
         const source_images = if (recovery_checkpoint) |checkpoint|
@@ -3329,10 +3423,17 @@ const App = struct {
         const prompt_turn_id = if (given_turn_id != 0) given_turn_id else debug_trace.nextTurnId();
         agent.last_prompt_turn_id = prompt_turn_id;
         if (agent.prompt_turn_note) |note| note.note_fn(note.context, prompt_turn_id);
+        const peer_tainted = author == .peer or
+            (author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt)) or
+            if (recovery_checkpoint) |checkpoint|
+                checkpoint.execution.peer_tainted_prefix or history_range.steeringHasPeerTaint(checkpoint.execution.steering)
+            else
+                false;
         return .{
             .turn_id = prompt_turn_id,
             .work_id = work_id_copy,
             .author = author,
+            .peer_tainted = peer_tainted,
             .prompt = prompt_copy,
             .images = images_copy,
             .authorized_image_catalog = authorized_image_catalog,
@@ -3634,6 +3735,22 @@ const App = struct {
         );
     }
 
+    /// Whether `agent` may see and call `session_message`: only open top-level
+    /// TUI instances when `experimental.walkie_talkie` and intercom are active,
+    /// fixed from turn 1 so advertised tool schemas stay stable mid-session.
+    pub fn offersSessionMessage(self: *App, agent: *const agents.Agent) bool {
+        if (comptime !experiment_build.native or !app_intercom_runtime.supported or !host_profile.durable_sessions or host_target.is_wasm) return false;
+        if (!experiments.on(.walkie_talkie)) return false;
+        if (!self.intercom.isEnabled()) return false;
+        const first_open = @atomicLoad(bool, &self.instances.first_open, .acquire);
+        return app_intercom_runtime.agentRunsSessionMessage(
+            true,
+            agent.role,
+            agent == &self.main_agent,
+            first_open,
+        );
+    }
+
     /// Noninteractive monitor permission readmission gate for monitor controls.
     pub fn monitorStartReadmissionOutcome(
         self: *App,
@@ -3661,11 +3778,13 @@ const App = struct {
             const roots = try profiles.Roots.init(profile_arena.allocator(), io_mod.homeDir(), workspace_root);
             break :listed try profiles.list(profile_arena.allocator(), roots);
         } else &.{};
+        const session_message_available = self.offersSessionMessage(agent);
         return shell_projection.buildModelToolProjectionForSet(alloc, self.toolAdvertisementSet(agent), .{
             .permission_mode = permission_mode,
             .permission_rules = permission_rules,
             .subagent_available = subagent_available,
             .monitor_available = self.runsMonitors(agent),
+            .session_message_available = session_message_available,
             // main asks the person in its question box, and a child asks its
             // parent (`tests/tla/subagent/QuestionRoute.tla`).
             .questions_answerable = true,
@@ -3735,6 +3854,79 @@ const App = struct {
         AgentsAppRuntime.noteUserStop(self, agent);
     }
 
+    pub fn noteIntercomUserStop(self: *App, agent: *agents.Agent) bool {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            return IntercomAppRuntime.noteUserStop(self, agent);
+        }
+        return false;
+    }
+
+    fn agentIntercomSessionId(agent: *const agents.Agent) ?[]const u8 {
+        if (agent.session_persistence.v2) |v2| return v2.id();
+        if (agent.session_persistence.js_host_session) |*owner| return owner.state.id;
+        return null;
+    }
+
+    pub fn isIntercomPeerMuted(self: *App, agent: *const agents.Agent) bool {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            const id = agentIntercomSessionId(agent) orelse return false;
+            return IntercomAppRuntime.isPeerMuted(self, id);
+        }
+        return false;
+    }
+
+    pub fn hasPendingPeerActivity(self: *App, agent: *agents.Agent) bool {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            return IntercomAppRuntime.hasPendingPeerActivity(self, agent);
+        }
+        return false;
+    }
+
+    pub fn answerPeerMessageApproval(self: *App, agent: *agents.Agent, decision: types.ToolPermissionDecision) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.answerPeerMessageApproval(self, agent, decision);
+        }
+    }
+
+    pub fn preemptPeerMessageApproval(self: *App, agent: *agents.Agent) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.preemptPeerMessageApproval(self, agent);
+        }
+    }
+
+    pub fn noteIntercomPermissionModeChanged(self: *App, agent: *agents.Agent, old_mode: types.PermissionMode, new_mode: types.PermissionMode) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.notePermissionModeChanged(self, agent, old_mode, new_mode);
+        }
+    }
+
+    pub fn clearIntercomGrants(self: *App, agent: *agents.Agent) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.clearGrants(self, agent);
+        }
+    }
+
+    pub fn hasHeldPeerMessage(self: *const App) bool {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            return IntercomAppRuntime.hasHeldPeerMessage(self);
+        }
+        return false;
+    }
+
+    pub fn deferredHeldPeerCount(self: *const App, agent: *const agents.Agent) usize {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            const id = agentIntercomSessionId(agent) orelse return 0;
+            return IntercomAppRuntime.deferredHeldPeerCount(self, id);
+        }
+        return 0;
+    }
+
+    fn noteIntercomLocalUserTurn(self: *App, agent: *agents.Agent) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.noteLocalUserTurn(self, agent);
+        }
+    }
+
     /// `agent`'s worker began a turn with `author`'s prompt; a subagent's
     /// turn the parent didn't start opens its work in the parent's log.
     pub fn noteChildTurnBegun(self: *App, agent: *agents.Agent, author: types.MessageAuthor) void {
@@ -3754,10 +3946,20 @@ const App = struct {
     }
 
     pub fn postAgentMessageWithTaint(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind, peer_tainted: bool) !void {
+        return self.postPeerMailWithId(agent, text, author, mail, peer_tainted, "");
+    }
+
+    pub fn postPeerMailWithId(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind, peer_tainted: bool, msg_id: []const u8) !void {
+        return self.postPeerMailWithIntent(agent, text, author, mail, peer_tainted, msg_id, null);
+    }
+
+    pub fn postPeerMailWithIntent(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind, peer_tainted: bool, msg_id: []const u8, user_intent: ?[]const u8) !void {
         std.debug.assert(author != .user);
         // Until the worker takes it, a message still holds its place.
         var place_held = mail == .message;
-        defer if (place_held) agent.worker.releaseAgentMessage();
+        defer if (place_held) {
+            if (author == .peer) agent.worker.releasePeerMessage() else agent.worker.releaseAgentMessage();
+        };
         // A new process has no project instructions until its first user
         // turn; a mail turn gathers them, so it sends the same ones. A
         // failed read does not lose the mail: the turn goes out without
@@ -3768,6 +3970,17 @@ const App = struct {
         defer if (owned) worker_runtime.freeQueuedPrompt(std.heap.c_allocator, prompt);
         prompt.mail = mail;
         prompt.peer_tainted = peer_tainted or prompt.peer_tainted;
+        if (comptime experiment_build.native and !host_target.is_wasm) {
+            if (author == .peer and msg_id.len > 0 and msg_id.len <= worker_runtime.peer_msg_id_bytes) {
+                @memcpy(prompt.peer_msg_id[0..msg_id.len], msg_id);
+                prompt.peer_msg_id_len = @intCast(msg_id.len);
+            }
+            if (author == .peer) {
+                if (user_intent) |intent| {
+                    if (intent.len > 0) prompt.peer_user_intent = try std.heap.c_allocator.dupe(u8, intent);
+                }
+            }
+        }
         try self.startWorkerForWork(agent);
         if (mail == .message) {
             place_held = false;
@@ -5271,13 +5484,14 @@ const App = struct {
 
         if (comptime !host_target.is_wasm) {
             UpgradeAppRuntime.collectUpgradeFacts(self);
+            if (self.restartReleasing() or self.should_exit) self.detachIntercomDoorbell();
         }
         app_permission_runtime.Runtime(App).tick(
             self,
             app_permission_runtime.monotonicMillis(),
         );
         InstancesAppRuntime.syncRecord(self);
-        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.sync(self);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.sync(self);
         if (comptime !host_target.is_wasm) {
             ControlAppRuntime.tick(self);
         }
@@ -16874,7 +17088,7 @@ test "after the first instance closes, any other event left in its slot is dropp
     const gpa = std.heap.c_allocator;
     try app.main_agent.worker.pushEvent(gpa, .{ .prompt_given_back = .{ .text = @constCast("closed prompt") } });
     try app.main_agent.worker.pushEvent(gpa, .{ .notification = .{ .kind = .turn_end } });
-    try app.main_agent.worker.pushEvent(gpa, .{ .append_agent_message = @constCast("closed message") });
+    try app.main_agent.worker.pushEvent(gpa, .{ .append_agent_message = .{ .text = @constCast("closed message") } });
     try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
 
     try std.testing.expectEqual(false, app.main_agent.worker.hasPendingEvents());
@@ -17855,7 +18069,7 @@ test "a compaction held behind a finished turn is saved once the pulse reveals t
     // immediately without waiting for timed word steps, so the subagent's
     // message, finished turn, and compaction all settle on the first pulse.
     try agent.worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("Words that flush at once before the boundary") } });
-    try agent.worker.pushEvent(gpa, .{ .append_agent_message = @constCast("A subagent's message") });
+    try agent.worker.pushEvent(gpa, .{ .append_agent_message = .{ .text = @constCast("A subagent's message") } });
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
     try agent.worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
 
@@ -26268,7 +26482,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
     // The turn ends before the main loop takes the message, as it does when
     // the message comes after the pass took its posts and the same pass
     // handles the turn's end.
-    parent_host.endUserWorkWithDetails(child_id, work_id, .completed, "", null, false);
+    parent_host.endUserWorkWithDetails(child_id, work_id, .completed, "", null, false, false);
     App.AgentsAppRuntime.takePosts(&app);
 
     const queued = receiver.agent.worker.queued_prompts.items;
@@ -26363,7 +26577,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     try std.testing.expectEqualStrings(long_name, App.AgentsAppRuntime.queuedWorkElsewhere(&app, &buf) orelse return error.TestUnexpectedResult);
     try std.testing.expect(parent_host.hasWaitingMessage(child_id));
 
-    parent_host.endUserWorkWithDetails(child_id, work_id, .completed, "", null, false);
+    parent_host.endUserWorkWithDetails(child_id, work_id, .completed, "", null, false, false);
     try subagent_tool_host.waitUntilQuiet(parent_host);
     try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
 }
@@ -32104,7 +32318,7 @@ test "wait card: the picker the subagent's own answer opened keeps the card back
     // "Switch to another model" queued the picker, and its event waits for
     // the main loop: the card is not lent in the pass before it opens, so it
     // never flashes under the picker.
-    try payer.agent.worker.pushEvent(alloc, .open_model_picker);
+    try payer.agent.worker.pushEvent(alloc, .{ .open_model_picker = .{} });
     defer freeTestQueuedEventsWith(alloc, &payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
@@ -32641,7 +32855,7 @@ test "a hidden agent's worker model picker, opened as its events run in its visi
 
         // The hidden agent's worker asks for the picker, and the tick runs its
         // events in its visit, which puts it in `screen_owner`.
-        try hidden.agent.worker.pushEvent(std.heap.c_allocator, .open_model_picker);
+        try hidden.agent.worker.pushEvent(std.heap.c_allocator, .{ .open_model_picker = .{} });
         try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
 
         try std.testing.expect(app.screen_owner == null);

@@ -18,7 +18,7 @@ const ui_render = @import("../render.zig");
 
 const Allocator = std.mem.Allocator;
 
-const max_columns = 4;
+pub const max_columns = 4;
 const cell_buffer_len = 256;
 const row_indent: usize = 2;
 const widest_column_gap: usize = 6;

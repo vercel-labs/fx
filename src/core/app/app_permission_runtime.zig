@@ -581,6 +581,13 @@ pub fn Runtime(comptime App: type) type {
                 agent,
                 livePermissionSnapshot(app, agent),
             );
+            if (grant_owner != agent) {
+                try app_worker_runtime.Runtime(App).syncQueuedPromptPermissionState(
+                    app,
+                    grant_owner,
+                    livePermissionSnapshot(app, grant_owner),
+                );
+            }
             try finalizeModePreference(app);
         }
 
