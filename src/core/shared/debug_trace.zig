@@ -1,6 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
+const mem_utils = @import("mem_utils.zig");
 const profile_paths = @import("profile_paths.zig");
 const text_utils = @import("text_utils.zig");
 
@@ -856,7 +857,7 @@ const TraceLine = struct {
         defer line.out.deinit();
         if (line.failed) return;
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena_ref(&arena);
         const masked = text_utils.maskSecretsCutShortQuiet(arena.allocator(), line.out.written()) catch return;
         var safe: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
         defer safe.deinit();

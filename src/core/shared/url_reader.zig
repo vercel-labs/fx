@@ -128,8 +128,29 @@ const Cut = struct { ui_start: usize = 0, ui_end: usize = 0, tail: usize, whole:
 const Trim = struct { end: usize, glued: bool = false };
 pub const Found = struct { end: usize, first: ?[2]usize = null, tail: ?usize = null, ui: bool = false };
 const Slot = struct { pos: usize = 1, end: usize = 0, hit: bool = false };
-pub const SpanCache = struct { ws: Slot = .{}, at: Slot = .{}, bad: Slot = .{}, colon: Slot = .{}, sep: Slot = .{}, cut: Slot = .{}, nsc: Slot = .{}, skip_start: usize = 0, skip_end: usize = 0, skip_limit: usize = 0 };
+pub const SpanCache = struct {
+    ws: Slot = .{},
+    at: Slot = .{},
+    bad: Slot = .{},
+    colon: Slot = .{},
+    sep: Slot = .{},
+    cut: Slot = .{},
+    nsc: Slot = .{},
+    skip_start: usize = 0,
+    skip_end: usize = 0,
+    skip_limit: usize = 0,
+};
 const plain_ascii = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._~";
+
+/// Whether `raw[at..limit]` starts a `1//0` token (not preceded by a token byte)
+/// up to the next `/` so tokens containing `//` are not split across segments.
+fn isSlashTokenAt(raw: []const u8, at: usize, limit: usize) bool {
+    if (at + 4 > limit or !std.mem.startsWith(u8, raw[at..limit], "1//0")) return false;
+    const prev = raw[at - 1];
+    if (std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '_' or prev == '.') return false;
+    const end = std.mem.findScalarPos(u8, raw[0..limit], at + 3, '/') orelse limit;
+    return text_utils.hasSecretTokenCutShort(raw[at..end]);
+}
 
 /// Returns the byte ranges in `raw` to redact for display or free-text masking.
 fn inspect(raw: []const u8) Cut {
@@ -141,10 +162,18 @@ fn inspect(raw: []const u8) Cut {
     };
     if (text_utils.hostHoldsKey(url.host_and_port)) return .{ .tail = lead, .whole = true };
     const path_end = url.authority_end + url.path.len;
+    if (url.authority_end > lead + url.scheme.len + 3 and isSlashTokenAt(raw, url.authority_end - 1, path_end)) {
+        return .{ .tail = lead, .whole = true };
+    }
     var allow_at = false;
     if (std.mem.findScalar(u8, raw[url.authority_end..trimmed_end], '@') != null) {
-        if (url.has_user_info or url.port != null or url.host[0] == '[' or url.host[0] == '.' or url.host[url.host.len - 1] == '.' or std.mem.findScalar(u8, url.host, '.') == null or std.mem.find(u8, url.host, "..") != null) return .{ .tail = lead, .whole = true };
-        if (std.mem.findScalar(u8, raw[path_end..trimmed_end], '@') != null) return .{ .tail = @min(url.authority_end + 1, trimmed_end) };
+        const odd_host = url.has_user_info or url.port != null or
+            url.host[0] == '[' or url.host[0] == '.' or url.host[url.host.len - 1] == '.' or
+            std.mem.findScalar(u8, url.host, '.') == null or std.mem.find(u8, url.host, "..") != null;
+        if (odd_host) return .{ .tail = lead, .whole = true };
+        if (std.mem.findScalar(u8, raw[path_end..trimmed_end], '@') != null) {
+            return .{ .tail = @min(url.authority_end + 1, trimmed_end) };
+        }
         allow_at = true;
     }
     const ui_s = lead + url.scheme.len + 3;
@@ -152,21 +181,31 @@ fn inspect(raw: []const u8) Cut {
     const keep_ui = ui_e > ui_s and !std.mem.eql(u8, raw[ui_s..ui_e], redacted_text);
     var cut = trimmed_end;
     var pos = url.authority_end;
+    var prev_s = url.authority_end;
     while (pos < path_end) {
         const s = pos + 1;
         pos = std.mem.findScalarPos(u8, raw[0..path_end], s, '/') orelse path_end;
-        if ((s < path_end and raw[s] == '/') or !isPlain(raw[s..pos], true, allow_at) or hasSecret(raw[s..pos])) {
+        if (s < path_end and raw[s] == '/') {
+            cut = if (s >= url.authority_end + 3 and isSlashTokenAt(raw, s - 2, path_end)) prev_s else s;
+            break;
+        }
+        if (!isPlain(raw[s..pos], true, allow_at) or hasSecret(raw[s..pos])) {
             cut = s;
             break;
         }
+        prev_s = s;
     }
-    if (cut < path_end and allow_at and std.mem.findScalar(u8, raw[cut..path_end], '@') != null) cut = url.authority_end + 1;
+    if (cut < path_end and allow_at and std.mem.findScalar(u8, raw[cut..path_end], '@') != null) {
+        cut = url.authority_end + 1;
+    }
     var qpos = path_end;
     if (cut == trimmed_end and url.query != null) {
         cut = scanPairs(raw, qpos + 1, qpos + 1 + url.query.?.len, trimmed_end);
         qpos += 1 + url.query.?.len;
     }
-    if (cut == trimmed_end and url.fragment != null) cut = scanPairs(raw, qpos + 1, qpos + 1 + url.fragment.?.len, trimmed_end);
+    if (cut == trimmed_end and url.fragment != null) {
+        cut = scanPairs(raw, qpos + 1, qpos + 1 + url.fragment.?.len, trimmed_end);
+    }
     return .{ .ui_start = if (keep_ui) ui_s else 0, .ui_end = if (keep_ui) ui_e else 0, .tail = cut };
 }
 
@@ -223,10 +262,24 @@ fn afterEsc(text: []const u8, seg_start: usize, start: usize) bool {
     return bs % 2 == 1;
 }
 
-noinline fn findCached(slice: []const u8, from: usize, slot: *Slot, needle: []const u8, mode: enum { any, none, cut }) usize {
+noinline fn findCached(
+    slice: []const u8,
+    from: usize,
+    slot: *Slot,
+    needle: []const u8,
+    mode: enum { any, none, cut },
+) usize {
     if (from < slot.pos or from > slot.end or (!slot.hit and slot.end < slice.len)) {
-        const s = if (from >= slot.pos and !slot.hit and slot.end < slice.len) @max(from, slot.end -| @as(usize, if (mode == .cut) 2 else 0)) else from;
-        const found = if (mode == .cut) text_utils.findCutMarkerPos(slice, s) else if (mode == .none) std.mem.findNonePos(u8, slice, s, needle) else std.mem.findAnyPos(u8, slice, s, needle);
+        const back: usize = if (mode == .cut) 2 else 0;
+        const s = if (from >= slot.pos and !slot.hit and slot.end < slice.len)
+            @max(from, slot.end -| back)
+        else
+            from;
+        const found = switch (mode) {
+            .cut => text_utils.findCutMarkerPos(slice, s),
+            .none => std.mem.findNonePos(u8, slice, s, needle),
+            .any => std.mem.findAnyPos(u8, slice, s, needle),
+        };
         slot.* = .{ .pos = from, .end = found orelse slice.len, .hit = found != null };
     }
     return @min(slot.end, slice.len);
@@ -238,30 +291,61 @@ fn spanEnd(slice: []const u8, start: usize, auth_s: usize, is_json: bool, cache:
         const b = slice[i];
         if (std.mem.findScalar(u8, trimmed_bytes, b) != null) break;
         const esc = is_json and b == '\\';
-        if (if (esc) i + 1 >= slice.len or std.mem.findScalar(u8, "nrt\"", slice[i + 1]) == null else std.mem.findScalar(u8, "\"'<>`", b) == null) {
+        const skip = if (esc)
+            i + 1 >= slice.len or std.mem.findScalar(u8, "nrt\"", slice[i + 1]) == null
+        else
+            std.mem.findScalar(u8, "\"'<>`", b) == null;
+        if (skip) {
             i += if (esc) @min(2, slice.len - i) else 1;
             continue;
         }
         const ws = findCached(slice, i, &cache.ws, trimmed_bytes, .any);
         const at = findCached(slice[0..ws], i, &cache.at, "@", .any);
-        if (at < ws) i = at + 1 else if ((!esc or slice[i + 1] == '"') and findCached(slice, auth_s, &cache.colon, ":", .any) < i and findCached(slice, auth_s, &cache.sep, "/?@#", .any) >= i and findCached(slice[0..ws], i, &cache.cut, "", .cut) < ws) i += if (esc) 2 else 1 else break;
+        if (at < ws) {
+            i = at + 1;
+        } else if ((!esc or slice[i + 1] == '"') and
+            findCached(slice, auth_s, &cache.colon, ":", .any) < i and
+            findCached(slice, auth_s, &cache.sep, "/?@#", .any) >= i and
+            findCached(slice[0..ws], i, &cache.cut, "", .cut) < ws)
+        {
+            i += if (esc) 2 else 1;
+        } else break;
     }
     while (i > start) {
         const b = slice[i - 1];
-        if (std.mem.findScalar(u8, "\"'<>`\\)},;!?", b) != null or (b == ']' and !std.mem.endsWith(u8, slice[start..i], redacted_text)) or (b == '.' and (i - start < 2 or slice[i - 2] != '.'))) i -= 1 else break;
+        const trailing = std.mem.findScalar(u8, "\"'<>`\\)},;!?", b) != null or
+            (b == ']' and !std.mem.endsWith(u8, slice[start..i], redacted_text)) or
+            (b == '.' and (i - start < 2 or slice[i - 2] != '.'));
+        if (trailing) i -= 1 else break;
     }
     return i;
 }
 
 fn trimTrailingRule(text: []const u8, start: usize, end: usize, seg_end: usize, http: bool) Trim {
     if (end >= seg_end) return .{ .end = end };
-    if (text[end] == ' ' and end - start >= 6 and std.mem.endsWith(u8, text[start..end], "Bearer")) return if (end - start == 6 or std.mem.findScalar(u8, "/?&=#", text[end - 7]) != null) .{ .end = end - 6 } else .{ .end = end, .glued = !std.ascii.isAlphanumeric(text[end - 7]) and std.mem.findScalar(u8, "-_.", text[end - 7]) == null };
+    if (text[end] == ' ' and end - start >= 6 and std.mem.endsWith(u8, text[start..end], "Bearer")) {
+        if (end - start == 6 or std.mem.findScalar(u8, "/?&=#", text[end - 7]) != null) return .{ .end = end - 6 };
+        const prev = text[end - 7];
+        const glued = !std.ascii.isAlphanumeric(prev) and std.mem.findScalar(u8, "-_.", prev) == null;
+        return .{ .end = end, .glued = glued };
+    }
     const q = std.mem.findNonePos(u8, text[0..seg_end], end, "\\") orelse seg_end;
-    if (!http or q >= seg_end or !(if (q == end) std.mem.findScalar(u8, "\"'<>`", text[q]) != null else (q - end) % 2 == 1 and (text[q] == '"' or text[q] == '\''))) return .{ .end = end };
+    if (!http or q >= seg_end) return .{ .end = end };
+    const has_quote = if (q == end)
+        std.mem.findScalar(u8, "\"'<>`", text[q]) != null
+    else
+        (q - end) % 2 == 1 and (text[q] == '"' or text[q] == '\'');
+    if (!has_quote) return .{ .end = end };
     var pos = start + (std.mem.findAny(u8, text[start..end], "?#") orelse return .{ .end = end }) + 1;
-    while (std.mem.findScalarPos(u8, text[0..end], pos, '=')) |eq| : (pos = @min((std.mem.findAnyPos(u8, text[0..end], eq + 1, "&#") orelse end) + 1, end)) {
-        const k = if (eq > pos and isAssignmentNameByte(text[eq - 1])) lastRun(text[pos..eq], isAssignmentNameByte) else "";
-        if (k.len > 0 and text_utils.isSecretKey(k) and !std.mem.eql(u8, text[eq + 1 .. end], redacted_text)) return .{ .end = eq - k.len };
+    while (std.mem.findScalarPos(u8, text[0..end], pos, '=')) |eq| {
+        const k = if (eq > pos and isAssignmentNameByte(text[eq - 1]))
+            lastRun(text[pos..eq], isAssignmentNameByte)
+        else
+            "";
+        if (k.len > 0 and text_utils.isSecretKey(k) and !std.mem.eql(u8, text[eq + 1 .. end], redacted_text)) {
+            return .{ .end = eq - k.len };
+        }
+        pos = @min((std.mem.findAnyPos(u8, text[0..end], eq + 1, "&#") orelse end) + 1, end);
     }
     return .{ .end = end };
 }
@@ -277,36 +361,69 @@ fn httpSpan(text: []const u8, start: usize, after: usize, seg_end: usize, is_jso
     const g = if (tr.glued) std.mem.findLastAny(u8, text[after .. raw_end - 6], "/?&=#") else null;
     if (tr.glued and g == null) c.whole = true else if (g) |j| c.tail = @min(c.tail, after + j + 1 - start);
     if (c.whole) return .{ .end = end, .first = .{ start, end } };
-    if (c.ui_end > c.ui_start) return .{ .end = end, .first = .{ start + c.ui_start, start + c.ui_end }, .tail = if (start + c.tail < end) start + c.tail else null, .ui = true };
+    if (c.ui_end > c.ui_start) {
+        const tail = if (start + c.tail < end) start + c.tail else null;
+        return .{ .end = end, .first = .{ start + c.ui_start, start + c.ui_end }, .tail = tail, .ui = true };
+    }
     return .{ .end = end, .first = if (start + c.tail < end) .{ start + c.tail, end } else null };
 }
 
-pub noinline fn spanAt(text: []const u8, seg_start: usize, seg_end: usize, start: usize, is_json: bool, cache: *SpanCache) ?Found {
-    if (start >= seg_end or (cache.skip_limit == seg_end and start > cache.skip_start and start < cache.skip_end)) return null;
-    if (cache.skip_limit != seg_end) cache.skip_start = 0;
-    if (cache.skip_limit != seg_end) cache.skip_end = 0;
-    cache.skip_limit = seg_end;
+pub noinline fn spanAt(
+    text: []const u8,
+    seg_start: usize,
+    seg_end: usize,
+    start: usize,
+    is_json: bool,
+    cache: *SpanCache,
+) ?Found {
+    const skipped = cache.skip_limit == seg_end and start > cache.skip_start and start < cache.skip_end;
+    if (start >= seg_end or skipped) return null;
+    if (cache.skip_limit != seg_end) {
+        cache.skip_start = 0;
+        cache.skip_end = 0;
+        cache.skip_limit = seg_end;
+    }
     var next_end: usize = 0;
     const out: ?Found = blk: {
         const slice = text[0..seg_end];
-        if (schemeOf(slice[start..])) |sc| break :blk httpSpan(text, start, start + sc.len + 3, seg_end, is_json, cache);
+        if (schemeOf(slice[start..])) |sc| {
+            break :blk httpSpan(text, start, start + sc.len + 3, seg_end, is_json, cache);
+        }
         if (std.mem.startsWith(u8, slice[start..], "//")) {
             if (start > seg_start and (text[start - 1] == ':' or text[start - 1] == '/')) break :blk null;
             const ws = findCached(slice, start, &cache.ws, trimmed_bytes, .any);
             if (findCached(slice[0..ws], start, &cache.at, "@", .any) >= ws) break :blk null;
             const end = spanEnd(slice, start, start + 2, is_json, cache);
-            break :blk if (end > start + 2 and findCached(slice[0..end], start, &cache.at, "@", .any) < end) .{ .end = end, .first = .{ start, end } } else null;
+            if (end > start + 2 and findCached(slice[0..end], start, &cache.at, "@", .any) < end) {
+                break :blk .{ .end = end, .first = .{ start, end } };
+            }
+            break :blk null;
         }
-        if (start > seg_start and std.ascii.isAlphanumeric(text[start - 1]) and !afterEsc(text, seg_start, start)) break :blk null;
-        if (hasSchemeAt(slice, start)) break :blk httpSpan(text, start, start + (if (std.ascii.toLower(slice[start + 4]) == 's') @as(usize, 6) else 5), seg_end, is_json, cache);
+        if (start > seg_start and std.ascii.isAlphanumeric(text[start - 1]) and !afterEsc(text, seg_start, start)) {
+            break :blk null;
+        }
+        if (hasSchemeAt(slice, start)) {
+            const after = start + if (std.ascii.toLower(slice[start + 4]) == 's') @as(usize, 6) else 5;
+            break :blk httpSpan(text, start, after, seg_end, is_json, cache);
+        }
         const bad_at = findCached(slice, start, &cache.bad, trimmed_bytes ++ "\"'<>`=,;()[]{}/?#", .any);
-        if (bad_at <= start + 1 or bad_at + 2 >= seg_end or !std.mem.eql(u8, slice[bad_at - 1 .. bad_at + 2], "://") or std.mem.findScalar(u8, trimmed_bytes, slice[bad_at + 2]) != null) break :blk null;
+        if (bad_at <= start + 1 or bad_at + 2 >= seg_end or
+            !std.mem.eql(u8, slice[bad_at - 1 .. bad_at + 2], "://") or
+            std.mem.findScalar(u8, trimmed_bytes, slice[bad_at + 2]) != null)
+        {
+            break :blk null;
+        }
         const scheme = slice[start .. bad_at - 1];
         const after = bad_at + 2;
-        const is_uri = std.ascii.isAlphabetic(scheme[0]) and findCached(slice[0 .. bad_at - 1], start, &cache.nsc, plain_ascii[0 .. plain_ascii.len - 2], .none) >= bad_at - 1;
+        const scheme_chars = plain_ascii[0 .. plain_ascii.len - 2];
+        const is_uri = std.ascii.isAlphabetic(scheme[0]) and
+            findCached(slice[0 .. bad_at - 1], start, &cache.nsc, scheme_chars, .none) >= bad_at - 1;
         if (!is_uri) {
             const ws = findCached(slice, after, &cache.ws, trimmed_bytes, .any);
-            if (findCached(slice[0..ws], after, &cache.at, "@", .any) >= ws or std.ascii.endsWithIgnoreCase(scheme, ":http") or std.ascii.endsWithIgnoreCase(scheme, ":https") or findCached(slice[0 .. bad_at - 1], start, &cache.colon, ":", .any) >= bad_at - 1) break :blk null;
+            const skip_non_uri = findCached(slice[0..ws], after, &cache.at, "@", .any) >= ws or
+                std.ascii.endsWithIgnoreCase(scheme, ":http") or std.ascii.endsWithIgnoreCase(scheme, ":https") or
+                findCached(slice[0 .. bad_at - 1], start, &cache.colon, ":", .any) >= bad_at - 1;
+            if (skip_non_uri) break :blk null;
         }
         const raw_end = spanEnd(slice, after, after, is_json, cache);
         if (raw_end <= after) {
@@ -315,8 +432,15 @@ pub noinline fn spanAt(text: []const u8, seg_start: usize, seg_end: usize, start
         }
         const tr = trimTrailingRule(text, start, raw_end, seg_end, false);
         const body = slice[after..tr.end];
-        const b_end = if (std.mem.endsWith(u8, body, redacted_text) and (body.len == redacted_text.len or body[body.len - redacted_text.len - 1] == '/')) body.len - redacted_text.len else body.len;
-        break :blk if (!is_uri or tr.glued or tr.end <= after or std.mem.find(u8, body, "//") != null or std.mem.findNone(u8, body[0..b_end], "/" ++ plain_ascii) != null or text_utils.hostHoldsKey(body[0 .. std.mem.findAny(u8, body, "/?#") orelse body.len]) or hasSecret(slice[start..tr.end])) .{ .end = raw_end, .first = .{ start, raw_end } } else .{ .end = tr.end };
+        const ends_redacted = std.mem.endsWith(u8, body, redacted_text) and
+            (body.len == redacted_text.len or body[body.len - redacted_text.len - 1] == '/');
+        const b_end = if (ends_redacted) body.len - redacted_text.len else body.len;
+        const host = body[0 .. std.mem.findAny(u8, body, "/?#") orelse body.len];
+        const mask_whole = !is_uri or tr.glued or tr.end <= after or
+            std.mem.find(u8, body, "//") != null or
+            std.mem.findNone(u8, body[0..b_end], "/" ++ plain_ascii) != null or
+            text_utils.hostHoldsKey(host) or hasSecret(slice[start..tr.end]);
+        break :blk if (mask_whole) .{ .end = raw_end, .first = .{ start, raw_end } } else .{ .end = tr.end };
     };
     if (out) |f| next_end = f.end;
     if (next_end > cache.skip_end) cache.skip_start = start;
@@ -390,7 +514,11 @@ fn scanPairs(raw: []const u8, start: usize, end: usize, fallback: usize) usize {
         if (hasSecret(pair)) return s;
         const eq = std.mem.findScalar(u8, pair, '=') orelse pair.len;
         if (!isPlain(pair[0..eq], false, false)) return s;
-        if (eq < pair.len and (!isPlain(pair[eq + 1 ..], false, false) or (isCredentialKey(pair[0..eq]) and !std.mem.eql(u8, pair[eq + 1 ..], redacted_text)))) return s + eq + 1;
+        if (eq < pair.len) {
+            const val = pair[eq + 1 ..];
+            const cred = isCredentialKey(pair[0..eq]) and !std.mem.eql(u8, val, redacted_text);
+            if (!isPlain(val, false, false) or cred) return s + eq + 1;
+        }
         s = @min(e + 1, end);
     }
     return fallback;
@@ -403,12 +531,24 @@ fn isPlain(part: []const u8, allow_space: bool, allow_at: bool) bool {
     while (i < part.len) {
         const b = part[i];
         if (b < 0x80) {
-            i += if (std.mem.findScalar(u8, plain_ascii, b) != null or (allow_at and b == '@')) 1 else if (allow_space and std.mem.startsWith(u8, part[i..], "%20")) 3 else return false;
+            if (std.mem.findScalar(u8, plain_ascii, b) != null or (allow_at and b == '@')) {
+                i += 1;
+            } else if (allow_space and std.mem.startsWith(u8, part[i..], "%20")) {
+                i += 3;
+            } else return false;
         } else {
             const len = std.unicode.utf8ByteSequenceLength(b) catch return false;
             if (i + len > part.len) return false;
-            switch (std.unicode.utf8Decode(part[i .. i + len]) catch return false) {
-                0x00a0, 0x1680, 0x2000...0x200a, 0x202f, 0x205f, 0x3000, 0x034f, 0x115f...0x1160, 0x2800, 0x3164, 0xfe00...0xfe0f, 0xfe50...0xfe6f, 0xff00...0xffef, 0xfffd => return false,
+            const cp = switch (len) {
+                2 => std.unicode.utf8Decode2(part[i..][0..2].*),
+                3 => std.unicode.utf8Decode3(part[i..][0..3].*),
+                4 => std.unicode.utf8Decode4(part[i..][0..4].*),
+                else => return false,
+            } catch return false;
+            switch (cp) {
+                0x00a0, 0x1680, 0x2000...0x200a, 0x202f, 0x205f, 0x3000 => return false,
+                0x034f, 0x115f...0x1160, 0x2800, 0x3164 => return false,
+                0xfe00...0xfe0f, 0xfe50...0xfe6f, 0xff00...0xffef, 0xfffd => return false,
                 else => {},
             }
             has_hi = true;
@@ -1676,5 +1816,48 @@ test "single_url_rule: trace emits secret_redacted_v1 for URL masking" {
             try std.testing.expect(std.mem.find(u8, log, "bytes=") != null);
         }
         try std.testing.expect(std.mem.find(u8, log, c.secret) == null);
+    }
+}
+
+test "single_url_rule: slash token across port or path boundary hides full token" {
+    const alloc = std.testing.allocator;
+    const suffix = text_utils.repeat("Fk0a", 14) ++ "Bc";
+    comptime std.debug.assert(suffix.len == 58);
+    const tok = "1//0" ++ suffix;
+    const cases = [_][]const u8{
+        "https://example.com:" ++ tok,
+        "https://example.com/" ++ tok,
+        "https://example.com/p+" ++ tok,
+        "https://example.com:" ++ tok ++ "\"",
+    };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    for (cases) |input| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+
+        const shown = try displayAlloc(alloc, input);
+        defer alloc.free(shown);
+        const shown2 = try displayAlloc(alloc, shown);
+        defer alloc.free(shown2);
+        errdefer std.debug.print("displayAlloc in={s}\nout={s}\n", .{ input, shown });
+        try std.testing.expect(std.mem.find(u8, shown, "1/") == null);
+        try std.testing.expect(std.mem.find(u8, shown, "1//0") == null);
+        try std.testing.expect(std.mem.find(u8, shown, "Fk0a") == null);
+        try std.testing.expectEqualStrings(shown, shown2);
+
+        const masked = try text_utils.maskSecrets(arena, input);
+        const masked2 = try text_utils.maskSecrets(arena, masked);
+        try std.testing.expect(std.mem.find(u8, masked, "1/") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "1//0") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "Fk0a") == null);
+        try std.testing.expectEqualStrings(masked, masked2);
+
+        const cut = try text_utils.maskSecretsCutShort(arena, input);
+        const cut2 = try text_utils.maskSecretsCutShort(arena, cut);
+        try std.testing.expect(std.mem.find(u8, cut, "1/") == null);
+        try std.testing.expect(std.mem.find(u8, cut, "1//0") == null);
+        try std.testing.expect(std.mem.find(u8, cut, "Fk0a") == null);
+        try std.testing.expectEqualStrings(cut, cut2);
     }
 }

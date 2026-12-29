@@ -1709,16 +1709,30 @@ const SecretSpans = struct {
             }
             if (queued) self.url_tail = self.url_end;
             var from_url_ui = false;
-            const span = if (queued) SecretSpan{ .prefix_end = target, .value_len = self.url_end - target, .kind = "url_credentials" } else reader.memberValue() orelse
-                findKnownSecretSpan(self.text, self.at) orelse
-                (if (insideWord(self.text, self.at)) null else if (reader.ruleAt()) |rule| matchesPasswordOrCookie(rule) else null) orelse
-                if (!reader.json or reader.in_string) url_blk: {
-                    const f = url_reader.spanAt(self.text, reader.seg.begin, if (reader.json) reader.seg.end else self.text.len, self.at, reader.json, &self.url_cache) orelse break :url_blk null;
+            var span: ?SecretSpan = if (queued)
+                .{ .prefix_end = target, .value_len = self.url_end - target, .kind = "url_credentials" }
+            else
+                reader.memberValue() orelse
+                    findKnownSecretSpan(self.text, self.at) orelse
+                    if (insideWord(self.text, self.at))
+                        null
+                    else if (reader.ruleAt()) |rule|
+                        matchesPasswordOrCookie(rule)
+                    else
+                        null;
+            if (!queued and span == null and (!reader.json or reader.in_string)) {
+                const seg = reader.seg;
+                const seg_end = if (reader.json) seg.end else self.text.len;
+                const found = url_reader.spanAt(self.text, seg.begin, seg_end, self.at, reader.json, &self.url_cache);
+                if (found) |f| {
                     self.url_end = f.end;
                     self.url_tail = f.tail orelse f.end;
                     from_url_ui = f.ui;
-                    break :url_blk if (f.first) |r| SecretSpan{ .prefix_end = r[0], .value_len = r[1] - r[0], .kind = "url_credentials" } else null;
-                } else null;
+                    if (f.first) |r| {
+                        span = .{ .prefix_end = r[0], .value_len = r[1] - r[0], .kind = "url_credentials" };
+                    }
+                }
+            }
             if (span == null and self.at < self.url_end) {
                 self.at = self.url_end;
                 continue;
@@ -2377,7 +2391,8 @@ fn secretEndsLine(line: []const u8, after: []const u8) bool {
     var url_cache: url_reader.SpanCache = .{};
     var at = run_start -| secret_prefix_room_bytes;
     while (at < walk_end) : (at += 1) {
-        const span = (if (at > run_start and insideKeyWord(line, at)) null else findKnownSecretSpan(line, at)) orelse urlSpan(line, 0, line.len, at, false, &url_cache, 0) orelse continue;
+        const known = if (at > run_start and insideKeyWord(line, at)) null else findKnownSecretSpan(line, at);
+        const span = known orelse urlSpan(line, 0, line.len, at, false, &url_cache, 0) orelse continue;
         if (span.prefix_end + span.value_len == line.len) return true;
     }
     return false;
@@ -2509,7 +2524,7 @@ fn secretTails(arena: std.mem.Allocator, text: []const u8, ranges: ?*std.ArrayLi
             if (chain_break == 0 or masked_bytes > max_cut_short_secret_len) break;
             const chain_next = indentEnd(text, run_end + chain_break);
             if (chain_next >= text.len or !inSecretRun(text[chain_next]) or
-                secretValueAt(text, chain_next, line_ends.of(chain_next), line_ends.json, &line_ends.url_cache, &line_ends.url_cache_full) != null) break;
+                secretValueAt(&line_ends, chain_next) != null) break;
             run_start = chain_next;
         }
         i = copied;
@@ -2783,7 +2798,7 @@ fn maskedExtent(line_ends: *RealLineEnds, from: usize, to: usize, closing: ?u8) 
                 if (!mayLeaveValue(text, at, run_end)) continue;
             }
         }
-        const value = secretValueAt(text, at, line_ends.of(at), line_ends.json, &line_ends.url_cache, &line_ends.url_cache_full) orelse continue;
+        const value = secretValueAt(line_ends, at) orelse continue;
         if (value.end > extent.end) extent = .{ .end = value.end, .closing_quote = value.quote };
         if (value.assignment and (cover == null or value.end > cover.?.end)) cover = value;
     }
@@ -2845,11 +2860,15 @@ const SecretValue = struct {
 /// and past it only for such a value that reaches it or opens at it, or a
 /// URL that starts at `at`; that value then ends at the next quote of its
 /// kind and a URL at the next `/`, so each byte is read about twice.
-fn secretValueAt(text: []const u8, at: usize, line_end: usize, json: bool, cache: *url_reader.SpanCache, full_cache: *url_reader.SpanCache) ?SecretValue {
+fn secretValueAt(line_ends: *RealLineEnds, at: usize) ?SecretValue {
+    const text = line_ends.text;
+    const line_end = line_ends.of(at);
+    const json = line_ends.json;
     // No secret starts at a line break.
     if (at >= line_end) return null;
     const view_start = if (afterEscape(text, at)) at else 0;
-    const in_line = findKnownSecretSpan(text[view_start..line_end], at - view_start) orelse urlSpan(text, view_start, line_end, at, json, cache, view_start);
+    const in_line = findKnownSecretSpan(text[view_start..line_end], at - view_start) orelse
+        urlSpan(text, view_start, line_end, at, json, &line_ends.url_cache, view_start);
     var span = in_line;
     const read_on = if (in_line) |found|
         view_start + found.prefix_end + found.value_len == line_end and found.quote != null
@@ -2859,7 +2878,9 @@ fn secretValueAt(text: []const u8, at: usize, line_end: usize, json: bool, cache
             // A `"KEY=` that ends its line: its value starts on the next.
             (at > view_start and text[at - 1] == '"' and text[line_end - 1] == '=');
     if (read_on) {
-        if (findKnownSecretSpan(text[view_start..], at - view_start) orelse urlSpan(text, view_start, text.len, at, json, full_cache, view_start)) |whole| {
+        const full = findKnownSecretSpan(text[view_start..], at - view_start) orelse
+            urlSpan(text, view_start, text.len, at, json, &line_ends.url_cache_full, view_start);
+        if (full) |whole| {
             if (whole.quote != null or std.mem.eql(u8, whole.kind, "url_credentials")) span = whole;
         }
     }
@@ -2992,7 +3013,7 @@ const MaskedValue = struct {
 /// `text` (`secretValueAt`), with every secret that starts in it
 /// (`maskedExtent`).
 fn lineStartSecretValue(line_ends: *RealLineEnds, at: usize) ?MaskedValue {
-    const value = secretValueAt(line_ends.text, at, line_ends.of(at), line_ends.json, &line_ends.url_cache, &line_ends.url_cache_full) orelse return null;
+    const value = secretValueAt(line_ends, at) orelse return null;
     const extent = maskedExtent(line_ends, value.start, value.end, value.quote);
     return .{ .start = value.start, .end = extent.end, .closing_quote = extent.closing_quote };
 }
@@ -3415,7 +3436,12 @@ pub fn maskSecretsCutShortQuiet(arena: std.mem.Allocator, text: []const u8) std.
     return maskSecretsCutShortWith(arena, text, null, false);
 }
 
-noinline fn maskSecretsCutShortWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues, log: bool) std.mem.Allocator.Error![]const u8 {
+noinline fn maskSecretsCutShortWith(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    values: ?*SecretValues,
+    log: bool,
+) std.mem.Allocator.Error![]const u8 {
     var spans: SecretSpans = .{ .text = text };
     var writer: CutShortWriter = .{ .orig = text };
     var written: usize = 0;
@@ -3425,7 +3451,9 @@ noinline fn maskSecretsCutShortWith(arena: std.mem.Allocator, text: []const u8, 
         if (values) |collected| try collected.putSpan(arena, text, span);
         try writer.appendUnmasked(arena, written, span.prefix_end);
         try writer.appendRedaction(arena);
-        if (log) debug_trace.eventf("core", "secret_redacted_v1", .{}, "kind={s} bytes={d}", .{ span.kind, span.value_len });
+        if (log) {
+            debug_trace.eventf("core", "secret_redacted_v1", .{}, "kind={s} bytes={d}", .{ span.kind, span.value_len });
+        }
         written = span.prefix_end + span.value_len;
     }
     if (!modified) return maskCutShortMarkers(arena, text);
@@ -3934,14 +3962,25 @@ fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     const seg: Segment = .plain(text);
     const from: UnitContext = .plainAt(text, start);
     var url_cache: url_reader.SpanCache = .{};
-    const span = findKnownSecretSpan(text, start) orelse urlSpan(text, 0, text.len, start, false, &url_cache, 0) orelse matchesPasswordOrCookie(from.ruleAt(seg)) orelse return null;
+    const span = findKnownSecretSpan(text, start) orelse
+        urlSpan(text, 0, text.len, start, false, &url_cache, 0) orelse
+        matchesPasswordOrCookie(from.ruleAt(seg)) orelse return null;
     return coverSecrets(seg, from, span);
 }
 
-fn urlSpan(text: []const u8, seg_start: usize, seg_end: usize, at: usize, json: bool, cache: *url_reader.SpanCache, base: usize) ?SecretSpan {
+fn urlSpan(
+    text: []const u8,
+    seg_start: usize,
+    seg_end: usize,
+    at: usize,
+    json: bool,
+    cache: *url_reader.SpanCache,
+    base: usize,
+) ?SecretSpan {
     const f = url_reader.spanAt(text, seg_start, seg_end, at, json, cache) orelse return null;
     const r = f.first orelse return null;
-    return .{ .prefix_end = r[0] - base, .value_len = (if (f.tail != null) f.end else r[1]) - r[0], .kind = "url_credentials" };
+    const span_end = if (f.tail != null) f.end else r[1];
+    return .{ .prefix_end = r[0] - base, .value_len = span_end - r[0], .kind = "url_credentials" };
 }
 
 /// The keys, tokens, and URL credentials that need no context around them.
@@ -4015,7 +4054,8 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
             const unit_end = unit.at + seg.unitAt(unit.at).len;
             var at = unit.at;
             while (at < unit_end) : (at += 1) {
-                const found = findKnownSecretSpan(text, at) orelse urlSpan(text, seg.begin, seg.end, at, seg.json, &url_cache, 0) orelse continue;
+                const found = findKnownSecretSpan(text, at) orelse
+                    urlSpan(text, seg.begin, seg.end, at, seg.json, &url_cache, 0) orelse continue;
                 if (!payForFound(seg, &covered, at, found)) return covered;
                 if (own_close) |close| {
                     if (close.readAsOwn(at, found)) continue;
@@ -4627,7 +4667,11 @@ fn sensitiveAssignmentFrom(text: []const u8, start: usize) ?SecretSpan {
 
     const value_start = eq + 1;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
-        if (isCountKey(key) and value.quote == null and (std.mem.eql(u8, text[value.prefix_end..][0..value.value_len], "null") or (value.value_len >= 1 and value.value_len <= 20 and std.mem.findNone(u8, text[value.prefix_end..][0..value.value_len], "0123456789") == null))) return null;
+        if (isCountKey(key) and value.quote == null) {
+            const raw = text[value.prefix_end..][0..value.value_len];
+            const is_digits = raw.len >= 1 and raw.len <= 20 and std.mem.findNone(u8, raw, "0123456789") == null;
+            if (std.mem.eql(u8, raw, "null") or is_digits) return null;
+        }
         return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote, .inexact = value.inexact };
     }
     return null;
@@ -5979,7 +6023,8 @@ fn assignmentValueSpan(
 /// Where the unquoted value that starts at `start` in `text` ends, as
 /// `assignmentValueSpan` reads one: at whitespace, a line break, or a quote.
 fn unquotedRunEnd(text: []const u8, start: usize) usize {
-    var end = if (std.mem.startsWith(u8, text[start..], url_reader.unreadable_text)) start + url_reader.unreadable_text.len else start;
+    const is_unreadable = std.mem.startsWith(u8, text[start..], url_reader.unreadable_text);
+    var end = if (is_unreadable) start + url_reader.unreadable_text.len else start;
     while (end < text.len and !std.ascii.isWhitespace(text[end]) and text[end] != '"' and text[end] != '\'') end += 1;
     return end;
 }

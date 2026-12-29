@@ -767,9 +767,14 @@ const Records = struct {
         try self.json.write(try text_utils.maskSecretsCutShort(self.arena, try validUtf8(self.arena, value)));
     }
 
-    noinline fn text(self: *Records, name: []const u8, value: []const u8) !void {
+    /// Writes an already-masked string field after checking UTF-8.
+    noinline fn rawText(self: *Records, name: []const u8, value: []const u8) !void {
         try self.json.objectField(name);
-        try self.json.write(try text_utils.maskSecretsCutShort(self.arena, try validUtf8(self.arena, value)));
+        try self.json.write(try validUtf8(self.arena, value));
+    }
+
+    noinline fn text(self: *Records, name: []const u8, value: []const u8) !void {
+        try self.rawText(name, try text_utils.maskSecretsCutShort(self.arena, try validUtf8(self.arena, value)));
     }
 
     /// Text with obvious secrets replaced by `[redacted]`.
@@ -789,7 +794,7 @@ const Records = struct {
 
     /// A tool payload masked as `maskToolText` masks it.
     noinline fn maskedTool(self: *Records, name: []const u8, value: []const u8) !void {
-        try self.text(name, try maskToolText(self.arena, value));
+        try self.rawText(name, try maskToolText(self.arena, value));
     }
 
     /// A masked tool payload that is left out when it is empty.
@@ -3211,7 +3216,7 @@ noinline fn writeToolPayload(r: *Records, name: []const u8, body: []const u8, bo
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     var key_buf: [64]u8 = undefined;
-    try r.text(name, trimmed);
+    try r.rawText(name, trimmed);
     try r.uint(joinKey(&key_buf, name, "_bytes"), total_bytes);
     if (total_bytes > kept.len) try r.uint(joinKey(&key_buf, name, "_omitted_bytes"), total_bytes - kept.len);
 }
@@ -3321,7 +3326,8 @@ fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void
     const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
-    try r.text("result_preview", text_utils.utf8PrefixByBytes(firstUsefulPreviewLine(trimmed), result_preview_max_bytes));
+    const preview = text_utils.utf8PrefixByBytes(firstUsefulPreviewLine(trimmed), result_preview_max_bytes);
+    try r.rawText("result_preview", preview);
     try r.number("result_bytes", total_bytes);
 }
 

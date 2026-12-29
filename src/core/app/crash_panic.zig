@@ -245,7 +245,8 @@ pub fn handle(msg: []const u8, first_trace_addr: ?usize) noreturn {
     const pc = first_trace_addr orelse @returnAddress();
     saveOnceWithPcOffset("panic", msg, pcOffsetFromBase(pc, imageRange()));
     var masked_buf: [masked_buf_bytes]u8 = undefined;
-    std.debug.defaultPanic(keptMessage(text_utils.maskSecretsCutShortInto(masked_buf_bytes, &masked_buf, msg)), first_trace_addr);
+    const masked = text_utils.maskSecretsCutShortInto(masked_buf_bytes, &masked_buf, msg);
+    std.debug.defaultPanic(keptMessage(masked), first_trace_addr);
 }
 
 /// Panic handler for release builds: keeps every safety check, one static
@@ -1218,7 +1219,7 @@ test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range
 }
 
 test "single_url_rule: panic stderr masks URL in message" {
-    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
     const pid = std.c.fork();
