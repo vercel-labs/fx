@@ -10,6 +10,7 @@ const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leading
 const { TmuxSession, nonRepeatingText, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
 const { bunSpawnFx, bunSpawnFxSync } = await import("./fx-spawn");
 const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
+const { shouldRunAsyncCompaction } = await import("./async-compaction-fuzz-helper");
 type Gateway = ReturnType<typeof startProviderGateway>;
 
 // Claude 4.6 and later, and OpenAI GPT-6 and later, bind each reply's
@@ -2910,10 +2911,7 @@ describe("provider compaction", () => {
   // With -Dasync-compaction=true, runCompactionCase spawns 6 one-shot `fx ask --resume` processes:
   // Turn 5 lands between 70% and 80%, launches background provider compaction #1, and leaves via
   // leaveBgCompaction on exit; Turn 6 crosses 80% and runs sync compaction #2 (behaviors A12/B8; line 2615 stays provider: 1 off).
-  const runAsyncCompaction =
-    !existsSync(FX_BIN) ||
-    !readFileSync(join(import.meta.dir, "../../build.zig"), "utf8").includes("async-compaction") ||
-    readFileSync(FX_BIN).includes("bg_snapshot");
+  const runAsyncCompaction = !existsSync(FX_BIN) || shouldRunAsyncCompaction(FX_BIN);
   for (const model of ["openai/gpt-6.2-astra-fast", "openai/gpt-6.3-astra-mini"]) {
     test.skipIf(!runAsyncCompaction)(
       `[dev-experiment:async-compaction] ${model} issues 2 provider compactions across one-shot --resume turns (A12, B8)`,

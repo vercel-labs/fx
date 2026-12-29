@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -19,6 +19,22 @@ const {
 } = await import("./tmux-helpers");
 const { FX_BIN, HAS_API_KEY } = await import("../evals/eval-helpers");
 const { bunSpawnFx } = await import("./fx-spawn");
+const {
+  BROKEN_SUMMARY_KINDS,
+  FuzzTrace,
+  TUI_FUZZ_SEEDS,
+  assertWholeLog,
+  buildBrokenSummaryResponse,
+  formatSeed,
+  isNightlyFuzz,
+  mulberry32,
+  pickBrokenSummaryKind,
+  raceDeadline,
+  shouldRunAsyncCompaction,
+  startRawResetProxy,
+  waitForFileMatch,
+} = await import("./async-compaction-fuzz-helper");
+import type { BrokenSummaryKind } from "./async-compaction-fuzz-helper";
 
 const HEAD = "HISTORY_HEAD_29b7";
 const TAIL = "HISTORY_TAIL_16d3";
@@ -2169,8 +2185,6 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
   }, 180_000);
 });
 
-const asyncFlagInBuildZig = readFileSync(resolve(import.meta.dir, "../../build.zig"), "utf8").includes("async-compaction");
-const shouldRunAsyncCompaction = (bin: string) => !asyncFlagInBuildZig || readFileSync(bin).includes("bg_snapshot");
 const asyncCompactionBin = FX_BIN;
 const skipAsyncCompactionTui = !tmuxAvailable() || (existsSync(asyncCompactionBin) && !shouldRunAsyncCompaction(asyncCompactionBin));
 
@@ -2251,6 +2265,8 @@ async function asyncCompactionFixture(options: {
   holdTurn3?: boolean;
   extraModels?: Array<{ id: string; context_window: number; max_tokens: number }>;
   turn4Reply?: string;
+  onSummary?: (raw: string) => Response | Promise<Response>;
+  onOrdinary?: (raw: string) => Response | Promise<Response>;
 }) {
   const root = mkdtempSync(join(tmpdir(), "fx-tui-bgc-"));
   const home = join(root, "home");
@@ -2290,6 +2306,7 @@ async function asyncCompactionFixture(options: {
     });
     if (summary) {
       summaries++;
+      if (phase === "live" && options.onSummary) return options.onSummary(raw);
       if (options.summaryMode === "unauthorized") {
         return Response.json({ error: { message: "Invalid API key" } }, { status: 401 });
       }
@@ -2308,6 +2325,7 @@ async function asyncCompactionFixture(options: {
       ]);
     }
     ordinary++;
+    if (options.onOrdinary) return options.onOrdinary(raw);
     if (raw.includes(ASYNC_TURN4_PROMPT)) return fakeGatewayFinalText(options.turn4Reply ?? ASYNC_TURN4_DONE);
     if (turn3Body === "" && raw.includes(ASYNC_TURN3_PROMPT)) turn3Body = raw;
     if (options.holdTurn3 && !turn3HoldUsed) {
@@ -2352,30 +2370,46 @@ async function asyncCompactionFixture(options: {
     } finally { clearTimeout(timer); }
   }
 
-  async function launch(launchOpts?: { recordTape?: boolean; limitBytes?: number; traceScopes?: string }) {
+  async function launch(launchOpts?: {
+    recordTape?: boolean;
+    limitBytes?: number;
+    traceScopes?: string;
+    home?: string;
+    root?: string;
+    gateway?: { baseUrl: string; chatUrl: string };
+  }) {
     const index = ++launchIndex;
-    const stderr = join(root, `terminal-${index}.stderr`);
-    const trace = join(root, `terminal-${index}.trace`);
-    stderrPaths.push(stderr);
+    const launchRoot = launchOpts?.root ?? root;
+    const launchHome = launchOpts?.home ?? home;
+    const launchGw = launchOpts?.gateway ?? gateway;
+    const stderr = join(launchRoot, `terminal-${index}.stderr`);
+    const trace = join(launchRoot, `terminal-${index}.trace`);
+    if (!launchOpts?.root) stderrPaths.push(stderr);
     lastTracePath = trace;
     const terminalEnv: Record<string, string> = {
       ...env,
+      HOME: launchHome,
+      TMPDIR: launchRoot,
+      FX_GATEWAY_BASE_URL: launchGw.baseUrl,
+      FX_GATEWAY_CHAT_URL: launchGw.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: launchGw.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${launchGw.baseUrl}/coding-agent/v1/models`,
       FX_TRACE_LOG: trace,
       FX_TRACE_SCOPES: launchOpts?.traceScopes ?? "input,worker,session,scroll,agent,gateway,context_compaction",
     };
     let tape: string | undefined;
     if (launchOpts?.recordTape) {
-      tape = join(root, `terminal-${index}.fxtape`);
+      tape = join(launchRoot, `terminal-${index}.fxtape`);
       tapes.push(tape);
       terminalEnv.FX_RECORD = tape;
       terminalEnv.FX_DEBUG_RECORD_SILENT_BANNER = "1";
     }
     const limitPrefix = launchOpts?.limitBytes !== undefined
-      ? `/bin/sh -c ${shellQuote(`trap '' XFSZ; ulimit -f ${Math.ceil(launchOpts.limitBytes / shLimitBlock(root))}; exec "$0" "$@"`)} `
+      ? `/bin/sh -c ${shellQuote(`trap '' XFSZ; ulimit -f ${Math.ceil(launchOpts.limitBytes / shLimitBlock(launchRoot))}; exec "$0" "$@"`)} `
       : "";
     const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([k, v]) => shellQuote(`${k}=${v}`)).join(" ")} ${limitPrefix}${shellQuote(asyncCompactionBin)} --resume ${shellQuote(sessionId)}`;
     terminal = await TmuxSession.create({
-      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      cmd: command, cwd: workspace, env: { HOME: launchHome, FX_SOUND: "0" }, isolated: true,
       stderrPath: stderr, width: 120, height: 40, minimumHistoryLines: 25_000, startupWaitMs: 0,
     });
     await terminal.waitForStableComposer(20_000);
@@ -2383,7 +2417,7 @@ async function asyncCompactionFixture(options: {
     await terminal.waitForText("startup-input-handshake", 5_000);
     await terminal.sendKeys("C-u");
     await terminal.waitForComposer(5_000);
-    return { terminal, trace, tape };
+    return { terminal, trace, tape, stderr };
   }
 
   async function close(timeoutMs = 5_000, checkStderr = true) {
@@ -2391,6 +2425,8 @@ async function asyncCompactionFixture(options: {
     expect(terminal.paneStatus()).toEqual({ dead: false, status: null });
     await terminal.sendText("/quit");
     expect(await terminal.waitForSessionEnd(timeoutMs)).toBe(true);
+    const exitStatus = terminal.recordedExitStatus();
+    if (exitStatus !== null) expect(exitStatus).toBe(0);
     await terminal.kill();
     terminal = undefined;
     if (checkStderr) {
@@ -2433,7 +2469,7 @@ async function asyncCompactionFixture(options: {
     expect(checkpoints(readFileSync(eventsPath))).toBe(0);
     phase = "live";
     return {
-      root, eventsPath, seedLogBytes, launch, close, cleanup, tapes,
+      root, home, workspace, sessionId, gateway, env, eventsPath, seedLogBytes, launch, close, cleanup, tapes,
       releaseSummary: () => { summaryHoldReleased = true; summaryHold.release(handoff); },
       isSummaryReleased: () => summaryHoldReleased,
       durable: () => checkpoints(readFileSync(eventsPath)),
@@ -2654,4 +2690,549 @@ test.skipIf(skipAsyncCompactionTui)(
     } finally { await f.cleanup(passed); }
   },
   90_000,
+);
+
+test.skipIf(skipAsyncCompactionTui)(
+  "[dev-experiment:async-compaction] T4 outside fuzz: real tmux terminal random actions during bg compaction (S8)",
+  async () => {
+    const OPS = [
+      "type_draft",
+      "send",
+      "esc",
+      "toggle_ctrl_o",
+      "resize",
+      "manual_compact",
+      "switch_model",
+      "quit_resume",
+      "release_bg",
+      "fail_bg_broken",
+    ] as const;
+    type TuiOp = (typeof OPS)[number];
+    const SIZES = [
+      [80, 24],
+      [100, 30],
+      [120, 40],
+      [160, 50],
+    ] as const;
+    const OPS_PER_SEED = 10;
+    const PANIC_RE = /panic:|segfault|SIGSEGV|SIGABRT|thread .* panicked|backtrace:/i;
+    const startedAt = performance.now();
+
+    expect(new Set(TUI_FUZZ_SEEDS).size).toBe(TUI_FUZZ_SEEDS.length);
+
+    const countOcc = (haystack: string, needle: string): number => {
+      if (needle.length === 0) return 0;
+      let count = 0;
+      let pos = 0;
+      while ((pos = haystack.indexOf(needle, pos)) >= 0) {
+        count += 1;
+        pos += needle.length;
+      }
+      return count;
+    };
+
+    const stripCompacted = (raw: string): string => {
+      const parsed = JSON.parse(raw) as { prompt?: Array<{ role?: string; content?: unknown }> };
+      const nonSys = (parsed.prompt ?? []).filter((m) => m.role !== "system");
+      return nonSys
+        .filter((m) => {
+          const text = JSON.stringify(m.content ?? "");
+          return !text.includes("<compacted_conversation>") && !text.includes("[compacted summary]");
+        })
+        .map((m) => JSON.stringify(m))
+        .join("\n");
+    };
+
+    const pickWeighted = (next: () => number, weights: ReadonlyArray<readonly [TuiOp, number]>): TuiOp => {
+      const total = weights.reduce((acc, [, w]) => acc + w, 0);
+      let r = next() * total;
+      for (const [op, w] of weights) {
+        r -= w;
+        if (r < 0) return op;
+      }
+      return weights.at(-1)![0];
+    };
+
+    type HeldSummary = { id: number; release: (r: Response) => void };
+    let heldSummary: HeldSummary | null = null;
+    let summarySeq = 0;
+    let pendingSummaryGate = Promise.withResolvers<HeldSummary>();
+    let allowHoldSummary = true;
+    let activeTracePath = "";
+    let activeReplyTag = "TUI_INIT_OK";
+    let padNextReply = false;
+    let lastOrdinaryRaw = "";
+    let holdNextOrdinary = false;
+    let ordinaryArrivedGate = Promise.withResolvers<void>();
+    let heldOrdinary: ReturnType<typeof heldFakeGatewayFinalText> | null = null;
+    const padChunk = nonRepeatingText(48_000, 777, "pad alpha beta gamma delta epsilon line\n");
+
+    const isLatestSummaryBg = (): boolean => {
+      if (!allowHoldSummary || !activeTracePath || !existsSync(activeTracePath)) return false;
+      const t = readFileSync(activeTracePath, "utf8");
+      const starts = [...t.matchAll(/event=provider_start turn_id=(\d+) step_id=(\d+)/g)];
+      const last = starts.at(-1);
+      if (!last) return false;
+      return t.includes(`event=bg_launch turn_id=${last[1]} step_id=${last[2]}`);
+    };
+
+    const f = await asyncCompactionFixture({
+      summaryMode: "hold",
+      extraModels: [{ id: ASYNC_ALT_MODEL, context_window: 128_000, max_tokens: 8_192 }],
+      onSummary: () => {
+        if (heldSummary === null && isLatestSummaryBg()) {
+          summarySeq += 1;
+          const gate = Promise.withResolvers<Response>();
+          const entry: HeldSummary = { id: summarySeq, release: gate.resolve };
+          heldSummary = entry;
+          pendingSummaryGate.resolve(entry);
+          pendingSummaryGate = Promise.withResolvers<HeldSummary>();
+          return gate.promise;
+        }
+        return fakeGatewayFinalText(HANDOFF);
+      },
+      onOrdinary: (raw) => {
+        lastOrdinaryRaw = raw;
+        if (holdNextOrdinary) {
+          holdNextOrdinary = false;
+          heldOrdinary?.dispose();
+          heldOrdinary = heldFakeGatewayFinalText();
+          ordinaryArrivedGate.resolve();
+          ordinaryArrivedGate = Promise.withResolvers<void>();
+          return heldOrdinary.response;
+        }
+        const shouldPad = padNextReply;
+        padNextReply = false;
+        const text = shouldPad ? `${padChunk}\n${activeReplyTag}` : activeReplyTag;
+        return fakeGatewaySse([
+          { type: "text-delta", id: "answer_1", delta: text },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      },
+    });
+    const rawProxy = await startRawResetProxy(Number(new URL(f.gateway.baseUrl).port));
+
+    const releaseSummaryCleanup = () => {
+      if (heldSummary !== null) {
+        heldSummary.release(new Response("cleanup", { status: 503 }));
+        heldSummary = null;
+      }
+      if (heldOrdinary !== null) {
+        heldOrdinary.dispose();
+        heldOrdinary = null;
+      }
+    };
+
+    const seenBrokenSet = new Set<BrokenSummaryKind>();
+    let totalBgLaunches = 0;
+    let allPassed = false;
+
+    const waitForPromptVisible = (
+      term: InstanceType<typeof TmuxSession>,
+      draft: string | null,
+      timeoutMs = 5_000,
+    ): Promise<string> =>
+      draft !== null
+        ? term.waitForPane((p) => !p.includes("esc close") && p.includes(draft), timeoutMs)
+        : term.waitForPane((p) => !p.includes("esc close") && hasEmptyComposer(p), timeoutMs);
+
+    try {
+      for (let seedIdx = 0; seedIdx < TUI_FUZZ_SEEDS.length; seedIdx += 1) {
+        const seed = TUI_FUZZ_SEEDS[seedIdx]!;
+        const seedHex = formatSeed(seed);
+        const next = mulberry32(seed);
+        const trace = new FuzzTrace(
+          seed,
+          "FX_SOUND=0 bun test tui-compaction-activity.test.ts -t 'real tmux terminal random actions'",
+        );
+        const seedRoot = join(f.root, `tui-${seedIdx}-${seedHex}`);
+        const seedHome = join(seedRoot, "home");
+        mkdirSync(seedRoot, { mode: 0o700 });
+        cpSync(f.home, seedHome, { recursive: true });
+        const logPath = join(sessionDir(seedHome, f.sessionId), "log.jsonl");
+
+        releaseSummaryCleanup();
+        const summaryStart = summarySeq;
+        pendingSummaryGate = Promise.withResolvers<HeldSummary>();
+        allowHoldSummary = true;
+        lastOrdinaryRaw = "";
+        holdNextOrdinary = false;
+        padNextReply = false;
+
+        let activeModel = FAKE_GATEWAY_MODEL;
+        let activeDraft: string | null = null;
+        let curSize: readonly [number, number] = [120, 40];
+        let turnSeq = 0;
+        let everManualCompact = false;
+        let allowedCompactedNotices = 0;
+        let lastPane = "";
+        const sentMarkers: string[] = [];
+        let seedPassed = false;
+
+        let launched = await f.launch({
+          home: seedHome,
+          root: seedRoot,
+          gateway: rawProxy,
+          traceScopes: "context_compaction,session",
+        });
+        activeTracePath = launched.trace;
+        trace.add(`launched session=${f.sessionId}`);
+
+        const assertMainScreenClean = async (stepLabel: string) => {
+          const status = launched.terminal.paneStatus();
+          expect(status.dead, `${stepLabel}: tmux pane died status=${String(status.status)}`).toBe(false);
+          const pane = await launched.terminal.capturePane();
+          lastPane = pane;
+          expect(pane, `${stepLabel}: panic text on screen`).not.toMatch(PANIC_RE);
+          if (existsSync(launched.stderr)) {
+            expect(readFileSync(launched.stderr, "utf8"), `${stepLabel}: panic text in stderr`).not.toMatch(PANIC_RE);
+          }
+          expect(existsSync(join(seedHome, ".fx", "diagnostics", "last-crash.jsonl")), `${stepLabel}: crash file`).toBe(false);
+          // Main screen never mentions background compaction work.
+          expect(pane, `${stepLabel}: background ACTIVITY shown on main screen`).not.toMatch(ACTIVITY);
+          expect(pane, `${stepLabel}: Compacting shown on main screen`).not.toContain("Compacting");
+          if (!everManualCompact) {
+            expect(pane, `${stepLabel}: Context compacted shown without manual /compact`).not.toContain("Context compacted");
+          } else {
+            expect(
+              countOcc(pane, "Context compacted"),
+              `${stepLabel}: unexpected new Context compacted on main screen`,
+            ).toBeLessThanOrEqual(allowedCompactedNotices);
+          }
+          // Nothing typed in the composer is lost across bg run/end/fail/resize/Ctrl+O.
+          if (activeDraft !== null) {
+            expect(pane, `${stepLabel}: typed draft ${activeDraft} was lost from composer`).toContain(activeDraft);
+          }
+          // No lost or doubled user message markers in outgoing requests.
+          if (lastOrdinaryRaw && sentMarkers.length > 0) {
+            const outside = stripCompacted(lastOrdinaryRaw);
+            const compactedCount = existsSync(logPath)
+              ? logLines(seedHome, f.sessionId).filter((l: { kind?: string }) => l.kind === "compacted").length
+              : 0;
+            let prevIdx = -1;
+            for (const marker of sentMarkers) {
+              const occ = countOcc(outside, marker);
+              expect(occ, `${stepLabel}: duplicate marker ${marker} in outgoing request`).toBeLessThanOrEqual(1);
+              if (occ === 1) {
+                const idx = outside.indexOf(marker);
+                expect(idx, `${stepLabel}: out-of-order marker ${marker}`).toBeGreaterThan(prevIdx);
+                prevIdx = idx;
+              } else if (compactedCount <= 1) {
+                expect(lastOrdinaryRaw, `${stepLabel}: lost marker ${marker} in outgoing request`).toContain(marker);
+              }
+            }
+          }
+        };
+
+        try {
+          for (let step = 0; step < OPS_PER_SEED; step += 1) {
+            let op: TuiOp;
+            if (step === 0) {
+              op = "send";
+            } else if (activeDraft !== null) {
+              // Exercise draft preservation across bg activity, resize, Ctrl+O, then send or esc.
+              op = pickWeighted(next, [
+                ["release_bg", heldSummary ? 3 : 0],
+                ["fail_bg_broken", heldSummary ? 4 : 0],
+                ["resize", 3],
+                ["toggle_ctrl_o", 3],
+                ["send", 3],
+                ["esc", 1],
+              ]);
+            } else {
+              op = pickWeighted(next, [
+                ["type_draft", 4],
+                ["send", 3],
+                ["release_bg", heldSummary ? 3 : 0],
+                ["fail_bg_broken", heldSummary ? 5 : 0],
+                ["resize", 2],
+                ["toggle_ctrl_o", 2],
+                ["esc", 1],
+                ["manual_compact", step >= 3 ? 1 : 0],
+                ["switch_model", 1],
+                ["quit_resume", step >= 2 && step <= OPS_PER_SEED - 2 ? 1 : 0],
+              ]);
+            }
+            const stepLabel = `seed=${seedHex} step=${step} op=${op}`;
+
+            if (op === "type_draft") {
+              const token = `DRFT_${seedIdx}_${step}`;
+              await launched.terminal.sendLiteral(token);
+              await launched.terminal.waitForText(token, 5_000);
+              activeDraft = token;
+              trace.add(`step=${step} op=type_draft(${token})`);
+            } else if (op === "send") {
+              turnSeq += 1;
+              activeReplyTag = `TANS_${seedIdx}_${turnSeq}`;
+              const msg = activeDraft ?? `TMSG_${seedIdx}_${turnSeq}`;
+              const gate = pendingSummaryGate.promise;
+              if (everManualCompact && turnSeq % 2 === 0) padNextReply = true;
+              if (activeDraft !== null) {
+                activeDraft = null;
+                await launched.terminal.sendKeys("Enter");
+              } else {
+                await launched.terminal.sendText(msg);
+              }
+              await waitForTurnSettled(
+                launched.terminal,
+                activeReplyTag,
+                (pane) => {
+                  expect(pane, `${stepLabel}: ACTIVITY during send`).not.toMatch(ACTIVITY);
+                  expect(pane, `${stepLabel}: Compacting during send`).not.toContain("Compacting");
+                },
+                20_000,
+              );
+              sentMarkers.push(msg);
+              if (step === 0 && heldSummary === null) {
+                await raceDeadline(gate, 2_000);
+              }
+              trace.add(`step=${step} op=send(${msg}) bg=${heldSummary ? heldSummary.id : "none"}`);
+            } else if (op === "esc") {
+              if (activeDraft !== null) {
+                await launched.terminal.sendKeys("Escape");
+                const pane = await launched.terminal.waitForPane((p) => !p.includes("esc close"), 5_000);
+                if (!pane.includes(activeDraft)) activeDraft = null;
+                trace.add(`step=${step} op=esc(draft kept=${activeDraft !== null})`);
+              } else if (next() < 0.5) {
+                // Cancel an active in-flight turn while background compaction may be active.
+                turnSeq += 1;
+                const msg = `TESC_${seedIdx}_${turnSeq}`;
+                holdNextOrdinary = true;
+                const arrived = ordinaryArrivedGate.promise;
+                await launched.terminal.sendText(msg);
+                await raceDeadline(arrived, 5_000);
+                await launched.terminal.sendKeys("Escape");
+                if (heldOrdinary !== null) {
+                  heldOrdinary.dispose();
+                  heldOrdinary = null;
+                }
+                await launched.terminal.waitForPane(
+                  (p) => !p.includes("esc close") && turnSettled(p),
+                  15_000,
+                );
+                // Escape on an active turn may return the prompt or clear the composer; keep it clean.
+                const afterEsc = await launched.terminal.capturePane();
+                if (!hasEmptyComposer(afterEsc)) {
+                  await launched.terminal.sendKeys("C-u");
+                  await launched.terminal.waitForComposer(5_000);
+                }
+                trace.add(`step=${step} op=esc(active_turn ${msg})`);
+              } else {
+                await launched.terminal.sendKeys("Escape");
+                await launched.terminal.waitForComposer(5_000);
+                trace.add(`step=${step} op=esc(idle)`);
+              }
+            } else if (op === "toggle_ctrl_o") {
+              await launched.terminal.sendKeys("C-o");
+              const openPane = await launched.terminal.waitForText("esc close", 5_000);
+              expect(openPane, `${stepLabel}: panic inside Ctrl+O`).not.toMatch(PANIC_RE);
+              await launched.terminal.sendKeys("C-o");
+              await waitForPromptVisible(launched.terminal, activeDraft, 5_000);
+              trace.add(`step=${step} op=toggle_ctrl_o`);
+            } else if (op === "resize") {
+              const others = SIZES.filter(([c, r]) => c !== curSize[0] || r !== curSize[1]);
+              const chosen = others[Math.floor(next() * others.length)]!;
+              curSize = chosen;
+              await launched.terminal.resizeWindow(chosen[0], chosen[1], 0);
+              await waitForPromptVisible(launched.terminal, activeDraft, 5_000);
+              trace.add(`step=${step} op=resize(${chosen[0]}x${chosen[1]})`);
+            } else if (op === "manual_compact") {
+              allowHoldSummary = false;
+              const noticesBefore = countOcc(await launched.terminal.capturePane(), "Context compacted");
+              const commitsBefore = existsSync(activeTracePath)
+                ? countOcc(readFileSync(activeTracePath, "utf8"), "event=committed")
+                : 0;
+              await launched.terminal.sendText("/compact");
+              await Promise.race([
+                waitForFileMatch(
+                  activeTracePath,
+                  (t) => countOcc(t, "event=committed") > commitsBefore || t.includes("event=transaction_failed"),
+                  10_000,
+                ),
+                launched.terminal.waitForPane(
+                  (p) =>
+                    !p.includes("Compacting") &&
+                    (countOcc(p, "Context compacted") > noticesBefore ||
+                      p.includes("Nothing to compact") ||
+                      p.includes("nothing to compact")) &&
+                    hasEmptyComposer(p),
+                  10_000,
+                ),
+              ]);
+              const committed =
+                existsSync(activeTracePath) &&
+                countOcc(readFileSync(activeTracePath, "utf8"), "event=committed") > commitsBefore;
+              const settledPane = await launched.terminal.waitForPane(
+                (p) =>
+                  !p.includes("Compacting") &&
+                  !p.includes("esc close") &&
+                  hasEmptyComposer(p) &&
+                  turnSettled(p) &&
+                  (!committed || countOcc(p, "Context compacted") > noticesBefore),
+                15_000,
+              );
+              everManualCompact = true;
+              allowedCompactedNotices = Math.max(
+                countOcc(settledPane, "Context compacted"),
+                noticesBefore + (committed ? 1 : 0),
+              );
+              allowHoldSummary = true;
+              trace.add(`step=${step} op=manual_compact(committed=${committed})`);
+            } else if (op === "switch_model") {
+              activeModel = activeModel === FAKE_GATEWAY_MODEL ? ASYNC_ALT_MODEL : FAKE_GATEWAY_MODEL;
+              const label = activeModel === ASYNC_ALT_MODEL ? "alt-model" : "gpt-5";
+              await launched.terminal.sendText(`/model ${activeModel}`);
+              await launched.terminal.waitForPane((p) => p.includes(label) && hasEmptyComposer(p), 10_000);
+              trace.add(`step=${step} op=switch_model(${activeModel})`);
+            } else if (op === "quit_resume") {
+              releaseSummaryCleanup();
+              await f.close(5_000, false);
+              assertWholeLog(logPath, stepLabel);
+              launched = await f.launch({
+                home: seedHome,
+                root: seedRoot,
+                gateway: rawProxy,
+                traceScopes: "context_compaction,session",
+              });
+              activeTracePath = launched.trace;
+              curSize = [120, 40];
+              const resumedPane = await launched.terminal.capturePane();
+              allowedCompactedNotices = countOcc(resumedPane, "Context compacted");
+              everManualCompact = allowedCompactedNotices > 0;
+              trace.add(`step=${step} op=quit_resume`);
+            } else if (op === "release_bg") {
+              if (heldSummary !== null) {
+                const entry = heldSummary;
+                heldSummary = null;
+                const doneBefore = existsSync(activeTracePath)
+                  ? countOcc(readFileSync(activeTracePath, "utf8"), "event=bg_done")
+                  : 0;
+                entry.release(fakeGatewayFinalText(HANDOFF));
+                await waitForFileMatch(
+                  activeTracePath,
+                  (t) => countOcc(t, "event=bg_done") > doneBefore,
+                  5_000,
+                );
+                trace.add(`step=${step} op=release_bg(id=${entry.id})`);
+              } else {
+                trace.add(`step=${step} op=release_bg:idle`);
+              }
+            } else if (op === "fail_bg_broken") {
+              if (heldSummary !== null) {
+                const entry = heldSummary;
+                heldSummary = null;
+                const kind = pickBrokenSummaryKind(next, seenBrokenSet);
+                seenBrokenSet.add(kind);
+                const doneBefore = existsSync(activeTracePath)
+                  ? countOcc(readFileSync(activeTracePath, "utf8"), "event=bg_done")
+                  : 0;
+                const failBefore = existsSync(activeTracePath)
+                  ? countOcc(readFileSync(activeTracePath, "utf8"), "event=summary_transport_failed")
+                  : 0;
+                const nextGate = pendingSummaryGate.promise;
+                entry.release(buildBrokenSummaryResponse(kind, { useRawResetProxy: true }));
+                await Promise.race([
+                  waitForFileMatch(
+                    activeTracePath,
+                    (t) =>
+                      countOcc(t, "event=bg_done") > doneBefore ||
+                      countOcc(t, "event=summary_transport_failed") > failBefore,
+                    2_000,
+                  ),
+                  nextGate,
+                ]);
+                trace.add(`step=${step} op=fail_bg_broken(${kind}, id=${entry.id})`);
+              } else {
+                trace.add(`step=${step} op=fail_bg_broken:idle`);
+              }
+            }
+
+            await assertMainScreenClean(stepLabel);
+          }
+
+          // Clear any active draft before sending /quit, then verify log and reopen.
+          if (activeDraft !== null) {
+            await launched.terminal.sendKeys("C-u");
+            await launched.terminal.waitForComposer(5_000);
+            activeDraft = null;
+          }
+          releaseSummaryCleanup();
+          await f.close(5_000, false);
+          assertWholeLog(logPath, `seed=${seedHex} final`);
+
+          allowHoldSummary = false;
+          activeReplyTag = `TREOPEN_${seedIdx}`;
+          const reopenEnv: Record<string, string> = {
+            ...f.env,
+            HOME: seedHome,
+            TMPDIR: seedRoot,
+            FX_GATEWAY_BASE_URL: rawProxy.baseUrl,
+            FX_GATEWAY_CHAT_URL: rawProxy.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: rawProxy.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${rawProxy.baseUrl}/coding-agent/v1/models`,
+          };
+          const reopen = bunSpawnFx(
+            ["ask", "--json", "--auto", "--resume", f.sessionId, "Verify TUI resume."],
+            { bin: asyncCompactionBin, cwd: f.workspace, env: reopenEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+          );
+          const timer = setTimeout(() => {
+            if (reopen.pid > 1) reopen.kill("SIGKILL");
+          }, 15_000);
+          let code: number;
+          let stdout: string;
+          let stderr: string;
+          try {
+            [code, stdout, stderr] = await Promise.all([
+              reopen.exited,
+              new Response(reopen.stdout).text(),
+              new Response(reopen.stderr).text(),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+          expect(code, `seed=${seedHex}: reopen exit stderr=${stderr}`).toBe(0);
+          expect(stderr, `seed=${seedHex}: reopen panic stderr=${stderr}`).not.toMatch(PANIC_RE);
+          const parsed = JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}") as {
+            session_id?: string;
+            output?: string;
+            final_output?: string;
+          };
+          expect(parsed.session_id).toBe(f.sessionId);
+          expect(parsed.output ?? parsed.final_output).toBe(activeReplyTag);
+          assertWholeLog(logPath, `seed=${seedHex} post-reopen`);
+
+          totalBgLaunches += summarySeq - summaryStart;
+          seedPassed = true;
+        } catch (err) {
+          throw trace.wrap(
+            err,
+            `seedRoot=${seedRoot} trace=${activeTracePath}\nlastPane:\n${lastPane}`,
+          );
+        } finally {
+          releaseSummaryCleanup();
+          if (!seedPassed && existsSync(seedRoot)) {
+            writeFileSync(join(seedRoot, "failure.pane.txt"), lastPane);
+          }
+          await f.close(2_000, false).catch(async () => {
+            await launched.terminal.kill().catch(() => {});
+          });
+          if (seedPassed) rmSync(seedRoot, { recursive: true, force: true });
+        }
+      }
+
+      const elapsedMs = Math.round(performance.now() - startedAt);
+      console.log(
+        `[tui-fuzz] seeds=${TUI_FUZZ_SEEDS.length} bgLaunches=${totalBgLaunches} brokenKinds=${seenBrokenSet.size}/${BROKEN_SUMMARY_KINDS.length} kinds=${JSON.stringify([...seenBrokenSet])} elapsedMs=${elapsedMs}`,
+      );
+      expect(totalBgLaunches, "expected non-vacuous bg compaction launches in TUI fuzz").toBeGreaterThanOrEqual(
+        TUI_FUZZ_SEEDS.length,
+      );
+      allPassed = true;
+    } finally {
+      releaseSummaryCleanup();
+      rawProxy.stop();
+      await f.cleanup(allPassed);
+    }
+  },
+  isNightlyFuzz ? 360_000 : 180_000,
 );
