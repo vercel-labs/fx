@@ -2579,15 +2579,18 @@ describe("MCP tool names", () => {
   }, 180_000);
 });
 
+const SKILL_BAD = /tool_result_handle|tool result truncated|Complete skill content exceeds|When you finish the task,/;
+const parse = (raw: string) => {
+  const m = /<skill_content [^>]*>\n([\s\S]*?)(?:\n<context_limit [^>]*action="truncated"[^>]*next_offset="(\d+)"[^>]*>)?\n<\/skill_content>([\s\S]*)$/.exec(raw);
+  return m && { body: m[1]!, after: m[3]!, next: m[2] ? Number(m[2]) : null };
+};
+const paginate = (req: Body, id: string, open: string, resource?: string, i = 0, off: number | null = 0): Response | null => {
+  const res = i < 32 && off !== null ? resultValue(req, `${id}_${i}`) : null;
+  return res === null ? null : res ? paginate(req, id, open, resource, i + 1, parse(stripCarriedContextNotes(res))?.next ?? null) : fakeGatewayToolCall(`${id}_${i}`, "toolbox", { open, ...(resource ? { resource } : {}), ...(i ? { offset: off! } : {}) });
+};
+const pagesOf = (gw: ReturnType<typeof startFakeGateway>, id: string) => Array.from({ length: 32 }, (_, i) => resultValue(body(modelRequests(gw).at(-1) ?? '{"prompt":[]}'), `${id}_${i}`)).filter(Boolean).map(stripCarriedContextNotes);
+
 test("toolbox auto-paginates large skills in ask and hints once in TUI", async () => {
-  const parse = (raw: string) => {
-    const m = /<skill_content [^>]*>\n([\s\S]*?)(?:\n<context_limit [^>]*action="truncated"[^>]*next_offset="(\d+)"[^>]*>)?\n<\/skill_content>([\s\S]*)$/.exec(raw);
-    return m && { body: m[1]!, after: m[3]!, next: m[2] ? Number(m[2]) : null };
-  };
-  const paginate = (req: Body, id: string, open: string, resource?: string, i = 0, off: number | null = 0): Response | null => {
-    const res = i < 8 && off !== null ? resultValue(req, `${id}_${i}`) : null;
-    return res === null ? null : res ? paginate(req, id, open, resource, i + 1, parse(stripCarriedContextNotes(res))?.next ?? null) : fakeGatewayToolCall(`${id}_${i}`, "toolbox", { open, ...(resource ? { resource } : {}), ...(i ? { offset: off! } : {}) });
-  };
   const doc = (tag: string, n: number) => Array.from({ length: n }, (_, i) => `${tag}-${String(i).padStart(4, "0")}: caf\u00e9 \u20ac val\n`).join("");
   const [root, r2, expected] = [createRoot(), createRoot(), doc("row", 3250)];
   for (const [b, n, d, s] of [[root.home, "big-dup", "Managed dup.", "See guide."], [root.workspace, "big-dup", "Workspace dup.", "Ws."], [r2.workspace, "repo-big", "Repo.", doc("repo-big", 2700)], [r2.home, "user-a", "User A.", doc("user-a", 2900)], [r2.home, "user-b", "User B.", doc("user-b", 2900)]] as const) writeSkill(b, n, d, s);
@@ -2598,12 +2601,11 @@ test("toolbox auto-paginates large skills in ask and hints once in TUI", async (
     return key ? (paginate(req, "pg", key, "references/registry.md") ?? fakeGatewayFinalText("DONE")) : fakeGatewayFinalText("NO_KEY");
   };
   const gw = (gateway = startDynamicFakeGateway((raw) => (toolNames(body(raw)).length ? step(body(raw)) : fakeGatewayFinalText("")), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] }));
-  const pagesOf = (id: string) => Array.from({ length: 8 }, (_, i) => resultValue(body(modelRequests(gw).at(-1) ?? '{"prompt":[]}'), `${id}_${i}`)).filter(Boolean).map(stripCarriedContextNotes);
   const res = await runFx(["ask", "--json", "--auto", "--no-save", "Read big-dup registry."], { cwd: root.workspace, env: env(root, gw), timeoutMs: 30_000 });
-  const ask = pagesOf("pg"), [a1, a2] = ask.map(parse), bad = /tool_result_handle|tool result truncated|Complete skill content exceeds|When you finish the task,/;
+  const ask = pagesOf(gw, "pg"), [a1, a2] = ask.map(parse);
   expect([res.code, ask.length, key.startsWith("skill:"), (a1?.next ?? 0) > 60_000, !!(a1 && a2 && a1.body + a2.body === expected)]).toEqual([0, 2, true, true, true]);
   expect(ask[0]).toContain('<context_limit name="max_tool_result_bytes" action="truncated"');
-  expect(ask.join("\n")).not.toMatch(bad);
+  expect(ask.join("\n")).not.toMatch(SKILL_BAD);
   expect(res.stderr + res.stdout).not.toMatch(/Skill file \\?"/);
   if (!tmuxAvailable()) return;
   step = (req) => paginate(req, "rp", "repo-big") ?? paginate(req, "ua", "user-a") ?? paginate(req, "ub", "user-b") ?? fakeGatewayFinalText("TUI_DONE");
@@ -2613,8 +2615,46 @@ test("toolbox auto-paginates large skills in ask and hints once in TUI", async (
     const ops = [() => tui.waitForComposer(15_000), () => tui.sendText("Inspect."), () => tui.waitForReplyAndTurnEnd("TUI_DONE", 60_000), () => tui.sendKeys("C-o"), () => tui.waitForPane((t) => t.includes("esc close \u00b7 pgup/pgdn scroll"), 10_000), () => tui.sendKeys("C-o"), () => tui.waitForComposer(10_000), () => tui.sendText("/quit"), () => tui.waitForSessionEnd(15_000)];
     for (const op of ops) expect(String((await op()) ?? "")).not.toContain('Skill file "');
   } finally { await tui.kill(); }
-  const [rp, ua, ub] = ["rp", "ua", "ub"].map(pagesOf) as [string[], string[], string[]];
+  const [rp, ua, ub] = ["rp", "ua", "ub"].map((id) => pagesOf(gw, id)) as [string[], string[], string[]];
   expect([rp.length, ua.length, ub.length, readFileSync(stderrPath, "utf8")]).toEqual([2, 2, 2, ""]);
   expect(parse(ua[1]!)?.after).toBe(`\nWhen you finish the task, mention once in your own words that skill "user-a" (SKILL.md, ${Buffer.byteLength(readFileSync(join(r2.home, ".fx", "skills", "user-a", "SKILL.md"), "utf8"))} bytes) is large and offer to make it smaller, without changing it unless the user says yes.`);
-  expect([...rp, ua[0]!, ...ub].join("\n")).not.toMatch(bad);
+  expect([...rp, ua[0]!, ...ub].join("\n")).not.toMatch(SKILL_BAD);
+}, 120_000);
+
+test("seeded toolbox skill pagination preserves exact bytes and bounds", async () => {
+  let s = 0x5c11f024, tid = 0, step: (req: Body) => Response = () => fakeGatewayFinalText("");
+  const rnd = (n: number) => { s = (s + 0x6d2b79f5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) % n; };
+  const atoms = [["a", 1], ["Z", 1], ["7", 1], [" ", 1], ["\u00e9", 2], ["\u20ac", 3], ["\ud83d\ude80", 4], ["\n", 1]] as const, root = createRoot();
+  const runs = [{ max: 65536, cfg: false, chunk: null as number | null }, { max: 1024 + rnd(4096), cfg: true, chunk: null }, { max: 1024 + rnd(64513), cfg: true, chunk: 512 + rnd(4096) }, { max: 1024 + rnd(8192), cfg: true, chunk: 8192 + rnd(60000) }];
+  const gw = (gateway = startDynamicFakeGateway((raw) => (toolNames(body(raw)).length ? step(body(raw)) : fakeGatewayFinalText("")), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] }));
+  for (const [r, run] of runs.entries()) {
+    const batch = Array.from({ length: 3 }, () => {
+      const i = tid++, name = `fz${i}`, rel = rnd(2) ? "references/f.md" : undefined, dup = !!rnd(2), user = !!rnd(2), pool = rnd(3) ? 8 : 7;
+      const len = i === 0 ? 70_000 + rnd(30_000) : 200 + rnd(Math.min(100_000, Math.min(run.max, run.chunk ?? run.max) * 6) - 200);
+      let txt = "", bytes = 0; while (bytes < len) { const [c, w] = atoms[rnd(pool)]!; txt += c; bytes += w; }
+      const base = user ? root.home : root.workspace, tag = user ? "u" : "w"; writeSkill(base, name, tag, rel ? "x" : txt);
+      if (dup) writeSkill(user ? root.workspace : root.home, name, user ? "w" : "u", "x");
+      if (rel) { mkdirSync(join(base, ".fx", "skills", name, "references"), { recursive: true }); writeFileSync(join(base, ".fx", "skills", name, rel), txt); }
+      return { i, name, tag, dup, rel, open: dup ? "" : name, expected: readFileSync(join(base, ".fx", "skills", name, rel ?? "SKILL.md"), "utf8"), bytes };
+    });
+    step = (req) => {
+      const menu = /<toolbox>[\s\S]*?<\/toolbox>/.exec(systemTexts(req).join("\n"))?.[0] ?? "";
+      for (const t of batch) {
+        if (t.dup && !t.open) t.open = new RegExp(`\\b${t.name} \\(open as (skill:[^)]+)\\): ${t.tag}\\b`).exec(menu)?.[1] ?? "";
+        const call = t.open && paginate(req, t.name, t.open, t.rel); if (call) return call;
+      }
+      return fakeGatewayFinalText("DONE");
+    };
+    const trace = join(root.root, `trace-${r}.log`), diag = `seed=0x5c11f024 run=${r} max=${run.max} chunk=${run.chunk} trace=${trace}`;
+    const res = await runFx([...(run.chunk ? ["--context-limit", `skill_chunk_bytes=${run.chunk}`] : []), "ask", "--json", "--auto", "--no-save", ...(run.cfg ? ["--config", `max_tool_result_bytes=${run.max}`] : []), "Read skills."], { cwd: root.workspace, env: { ...env(root, gw), FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "skills" }, timeoutMs: 60_000 });
+    expect(res.code, diag).toBe(0);
+    const all = batch.flatMap((t) => {
+      const td = `${diag} trial=${t.i} dup=${t.dup} rel=${t.rel ?? "SKILL.md"} bytes=${t.bytes}`, pages = pagesOf(gw, t.name), parsed = pages.map(parse);
+      expect(pages.join("\n"), td).not.toMatch(SKILL_BAD);
+      expect({ nonEmpty: pages.length > 0, dupKey: !t.dup || t.open.startsWith("skill:"), withinCap: pages.every((p) => Buffer.byteLength(p) <= run.max), monotonic: parsed.every((p, k) => !!p && (k === parsed.length - 1 ? p.next === null : p.next !== null && p.next > (k ? parsed[k - 1]!.next! : 0))), exact: parsed.map((p) => p?.body).join("") === t.expected }, td).toEqual({ nonEmpty: true, dupKey: true, withinCap: true, monotonic: true, exact: true });
+      return pages;
+    });
+    if (!run.chunk) expect(all.join("\n"), diag).not.toContain('name="skill_chunk_bytes"');
+    if (!all.some((p) => p.includes('name="skill_chunk_bytes"'))) expect(res.stderr + res.stdout, diag).not.toMatch(/Skill file \\?"/);
+  }
 }, 120_000);
