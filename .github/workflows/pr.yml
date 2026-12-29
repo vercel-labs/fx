@@ -544,7 +544,7 @@ jobs:
       # one. A native build can emit instructions such as AVX-512 that those
       # runners lack, so target the baseline CPU like the release builds do.
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dupgrade-test-pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx
@@ -4260,7 +4260,7 @@ jobs:
           cache-key: macos-build-ReleaseSafe-baseline
 
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dupgrade-test-pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx

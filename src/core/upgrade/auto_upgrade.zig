@@ -27,6 +27,7 @@ pub const State = enum(u8) {
     downloading = 3,
     ready = 4,
     failed = 5,
+    signature_failed = 6,
 };
 
 pub const RelaunchRequest = struct {
@@ -286,6 +287,7 @@ pub const AutoUpgrade = struct {
             },
             .ready => return "Update ready: ctrl+g to reload",
             .failed => return "Update failed",
+            .signature_failed => return "Update signature check failed",
             else => return "",
         }
     }
@@ -346,9 +348,10 @@ pub const AutoUpgrade = struct {
         self.sleepInterruptible(initial_delay_ms);
 
         while (!self.should_stop.load(.acquire)) {
+            const prev = self.getState();
             if (!staged.installed) self.setState(.checking);
             self.runOnce(alloc, current, &staged);
-            if (!staged.installed and self.getState() != .failed) self.setState(.waiting);
+            if (!staged.installed and self.getState() == .checking) self.setState(if (prev == .signature_failed) .signature_failed else .waiting);
             self.sleepInterruptible(interval_ms);
         }
     }
@@ -374,21 +377,13 @@ pub const AutoUpgrade = struct {
 
         var label_buf: [64]u8 = undefined;
         const label = target.writeDisplayLabel(&label_buf) catch return;
-        // With an update already waiting, the later one downloads behind it:
-        // the footer keeps offering Ctrl+G, and a failed download leaves the
-        // waiting update in place, since only a finished install replaces it.
-        if (!staged.installed) {
-            self.setLatestVersion(label);
-            self.setState(.downloading);
-        }
-
-        self.downloadAndInstall(alloc, target, cdn_base) catch |err| {
+        self.downloadAndInstall(alloc, target, cdn_base, if (staged.installed) null else label) catch |err| {
             if (staged.installed) {
                 debug_trace.logf("upgrade", "event=later_download_dropped target={s} err={s} kept=waiting_update", .{ label, @errorName(err) });
                 return;
             }
             if (!failureToShow(err)) return;
-            self.setState(.failed);
+            self.setState(if (err == error.SignatureInvalid) .signature_failed else .failed);
             return;
         };
         staged.record(target);
@@ -406,6 +401,7 @@ pub const AutoUpgrade = struct {
         AllocFailed,
         DownloadFailed,
         ChecksumFailed,
+        SignatureInvalid,
         ExtractionFailed,
         SelfExeNotFound,
         InstallFailed,
@@ -417,9 +413,15 @@ pub const AutoUpgrade = struct {
         alloc: Allocator,
         target: update_target.Target,
         cdn_base: []const u8,
+        label: ?[]const u8,
     ) InstallError!void {
         var client = net_proxy.newClient(alloc);
         defer client.deinit();
+        const expected = helpers.fetchVerifiedDigest(&client, cdn_base, &target, self.transferControl()) catch |err| return if (err == error.Cancelled) error.Cancelled else if (err == error.SignatureInvalid) error.SignatureInvalid else if (err == error.OutOfMemory) error.AllocFailed else error.ChecksumFailed;
+        if (label) |l| {
+            self.setLatestVersion(l);
+            self.setState(.downloading);
+        }
 
         const tmp_base: []const u8 = io_mod.getenv("TMPDIR") orelse "/tmp";
         sweepStaleDownloadDirs(tmp_base, io_mod.nanoTimestamp());
@@ -430,7 +432,7 @@ pub const AutoUpgrade = struct {
         defer alloc.free(tmp_dir);
         defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
-        std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, .default_dir) catch return error.ExtractionFailed;
+        std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, std.Io.File.Permissions.fromMode(0o700)) catch return error.ExtractionFailed;
 
         const archive_path = fmt_rt.allocPrint(alloc, "{s}/fx.tar.gz", .{tmp_dir}) catch return error.AllocFailed;
         defer alloc.free(archive_path);
@@ -445,13 +447,7 @@ pub const AutoUpgrade = struct {
 
         if (self.should_stop.load(.acquire)) return error.Cancelled;
 
-        const checksum_url = fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz.sha256", .{ cdn_base, target.artifactRef(), helpers.platform }) catch return error.AllocFailed;
-        defer alloc.free(checksum_url);
-
-        helpers.verifyChecksum(&client, archive_path, checksum_url, self.transferControl()) catch |err| return switch (err) {
-            error.Cancelled => error.Cancelled,
-            else => error.ChecksumFailed,
-        };
+        helpers.verifyFileSha256(archive_path, &expected) catch return error.ChecksumFailed;
 
         if (self.should_stop.load(.acquire)) return error.Cancelled;
 

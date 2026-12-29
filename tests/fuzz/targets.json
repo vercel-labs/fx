@@ -163,12 +163,6 @@
       "iterations": 3000000
     },
     {
-      "name": "checksum_hex",
-      "module": "fx",
-      "test": "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes",
-      "iterations": 3000000
-    },
-    {
       "name": "upgrade_redirect",
       "module": "fx",
       "test": "upgrade_redirect: resolved HTTPS upgrade redirects stay on the same origin or fail on fuzzed bytes",

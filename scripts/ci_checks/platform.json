@@ -743,19 +743,6 @@
       },
       "why": "Fuzz target checkpoint_provider_block covering src/core/compactor/compactor.zig."
     },
-    "fuzz:checksum_hex": {
-      "covers": [
-        "src/core/upgrade/upgrade_helpers.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/checksum_hex/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "checksum_hex"
-      },
-      "why": "Fuzz target checksum_hex covering src/core/upgrade/upgrade_helpers.zig."
-    },
     "fuzz:cli_config_authority": {
       "covers": [
         "src/core/cli/cli_config.zig",

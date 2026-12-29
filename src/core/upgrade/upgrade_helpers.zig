@@ -18,7 +18,10 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const recv_timeout_sec: i64 = 30;
-const checksum_max_bytes: usize = 4096;
+const max_manifest_bytes: usize = 4096;
+const max_archive_bytes: u64 = 64 * 1024 * 1024;
+const sig_bytes: usize = 64;
+const pinned_keys: [2][2][32]u8 = @splat(@splat(@splat(0)));
 
 const Channel = update_target.Channel;
 const Target = update_target.Target;
@@ -498,7 +501,7 @@ fn fetchTextBounded(
     max_bytes: usize,
     control: TransferControl,
 ) ![]u8 {
-    return fetchTextWithin(client, alloc, url, max_bytes, control, idle_timeout_ms);
+    return fetchTextWithin(client, alloc, url, max_bytes, control, idle_timeout_ms) catch |e| if (e == error.NotFound or e == error.TooLarge) error.FetchFailed else e;
 }
 
 /// `fetchTextBounded`, waiting at most `idle_ms` for the next bytes.
@@ -528,9 +531,10 @@ fn fetchTextWithin(
     };
     defer req.deinit();
     defer clearConnection(active);
+    if (response.head.status == .not_found or response.head.status == .gone) return error.NotFound;
     if (response.head.status != .ok) return error.FetchFailed;
     if (response.head.content_length) |content_length| {
-        if (content_length > max_bytes) return error.FetchFailed;
+        if (content_length > max_bytes) return error.TooLarge;
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -561,7 +565,7 @@ fn fetchTextWithin(
         }
         if (n == 0) continue;
         watch.touch();
-        if (n > max_bytes -| out.writer.buffered().len) return error.FetchFailed;
+        if (n > max_bytes -| out.writer.buffered().len) return error.TooLarge;
         out.writer.writeAll(chunk[0..n]) catch return error.FetchFailed;
     }
     // A cancel shuts the socket down too, and its read ends the same way, so
@@ -704,7 +708,7 @@ fn getFollowingRedirects(
         if (!isRedirect(response.head.status) or redirects == max_upgrade_redirects) {
             // The callers read the bytes as sent, so an answer in another
             // encoding is refused here rather than given to them.
-            if (response.head.content_encoding != .identity) {
+            if (response.head.status == .ok and response.head.content_encoding != .identity) {
                 abandon(control, req);
                 return error.Failed;
             }
@@ -765,17 +769,17 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
     var file_writer: std.Io.File.Writer = .initStreaming(file, io_mod.getIo(), &write_buf);
 
     traceVerify("upgrade.download.start", "archive");
+    var dl_fail: ?[]const u8 = "transfer";
+    errdefer emitDlFail(dl_fail, active);
     var location_buf: [redirect_location_bytes]u8 = undefined;
     var req: std.http.Client.Request = undefined;
-    var response = getFollowingRedirects(client, url, &location_buf, active, &watch, &req) catch |err| return switch (err) {
-        error.Failed => error.DownloadFailed,
-        else => |e| e,
-    };
+    var response = getFollowingRedirects(client, url, &location_buf, active, &watch, &req) catch |err| return setDlFail(&dl_fail, if (err == error.Cancelled) null else if (err == error.UnsafeRedirect) "unsafe_redirect" else "transfer", if (err == error.Failed) error.DownloadFailed else err);
     defer req.deinit();
     defer clearConnection(active);
     if (response.head.status != .ok) return error.DownloadFailed;
 
     const total = response.head.content_length;
+    if (total) |t| if (t > max_archive_bytes) return setDlFail(&dl_fail, "too_large", error.DownloadFailed);
     const chunked = response.head.transfer_encoding != .none;
     if (progress) |p| p.start(p.ctx, total);
 
@@ -805,6 +809,7 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
         }
         if (n == 0) continue;
         watch.touch();
+        if (n > max_archive_bytes -| downloaded) return setDlFail(&dl_fail, "too_large", error.DownloadFailed);
         file_writer.interface.writeAll(copy_buf[0..n]) catch return error.DownloadFailed;
         downloaded += n;
         if (progress) |p| p.update(p.ctx, downloaded, total);
@@ -821,23 +826,79 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
     file_writer.interface.flush() catch return error.DownloadFailed;
 }
 
-pub fn verifyChecksum(client: *std.http.Client, file_path: []const u8, checksum_url: []const u8, control: TransferControl) !void {
-    const raw = fetchTextBounded(
-        client,
-        client.allocator,
-        checksum_url,
-        checksum_max_bytes,
-        control,
-    ) catch |err| return switch (err) {
-        error.Cancelled => error.Cancelled,
-        error.UnsafeRedirect => error.UnsafeRedirect,
-        else => error.ChecksumFetchFailed,
-    };
-    defer client.allocator.free(raw);
-    errdefer traceVerify("upgrade.checksum.fail", "mismatch");
+const VerifyError = error{ SignatureInvalid, SignatureFetchFailed, Cancelled, UnsafeRedirect, OutOfMemory };
 
-    const expected_hex = extractChecksumHex(raw) orelse return error.ChecksumMismatch;
-    if (expected_hex.len != 64) return error.ChecksumMismatch;
+fn setDlFail(slot: *?[]const u8, d: ?[]const u8, err: anytype) @TypeOf(err) {
+    slot.* = d;
+    return err;
+}
+
+noinline fn emitDlFail(d: ?[]const u8, active: TransferControl) void {
+    if (d) |msg| if (!controlCancelled(active)) traceVerify("upgrade.download.fail", msg);
+}
+
+noinline fn failVerify(ev: []const u8, d: []const u8, err: VerifyError) VerifyError {
+    traceVerify(ev, d);
+    return err;
+}
+
+fn keysForChannel(ch: Channel) [2][32]u8 {
+    return (comptime if (@import("build_options").upgrade_test_pubkey) |spec| blk: {
+        var out, var it, var i = .{ pinned_keys, std.mem.splitScalar(u8, spec, ','), @as(usize, 0) };
+        while (it.next()) |hex| : (i += 1) {
+            if (i >= 2 or hex.len != 64) @compileError("invalid -Dupgrade-test-pubkey");
+            _ = std.fmt.hexToBytes(&out[i][0], hex) catch @compileError("invalid -Dupgrade-test-pubkey");
+        }
+        break :blk out;
+    } else pinned_keys)[@intFromBool(ch == .dev)];
+}
+
+noinline fn verifyManifestSignature(manifest: []const u8, sig_raw: []const u8, keys: [2][32]u8) ?u1 {
+    if (manifest.len == 0 or sig_raw.len != sig_bytes) return null;
+    const sig = std.crypto.sign.Ed25519.Signature.fromBytes(sig_raw[0..sig_bytes].*);
+    for (keys, 0..) |k, i| if (!std.mem.allEqual(u8, &k, 0)) {
+        const pk = @call(.never_inline, std.crypto.sign.Ed25519.PublicKey.fromBytes, .{k}) catch continue;
+        if (@call(.never_inline, std.crypto.sign.Ed25519.Signature.verify, .{ sig, manifest, pk })) |_| return @intCast(i) else |_| {}
+    };
+    return null;
+}
+
+noinline fn extractVerifiedDigest(manifest: []const u8, target: *const Target, plat: []const u8) error{ BadBuild, BadHeader, MissingEntry, DuplicateEntry }![64]u8 {
+    if (target.channel() == .dev and target.build() == 0) return error.BadBuild;
+    var bufs: [2][256]u8 = undefined;
+    const hdr = fmt_rt.bufPrint(&bufs[0], "# fx-checksums-v1 channel={s} ref={s} version={s} build={d}", .{ target.channel().label(), target.artifactRef(), target.version(), target.build() }) catch return error.BadHeader;
+    const sfx = fmt_rt.bufPrint(&bufs[1], "  {s}/fx-{s}.tar.gz", .{ target.artifactRef(), plat }) catch return error.BadHeader;
+    var lines, var hits = .{ std.mem.splitScalar(u8, manifest, '\n'), @as(usize, 0) };
+    var found: [64]u8 = undefined;
+    if (!std.mem.eql(u8, lines.next() orelse return error.BadHeader, hdr)) return error.BadHeader;
+    while (lines.next()) |line| if (line.len == 64 + sfx.len and std.mem.endsWith(u8, line, sfx)) {
+        for (line[0..64]) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return error.BadHeader;
+        found = line[0..64].*;
+        hits += 1;
+    };
+    return if (hits == 1) found else if (hits == 0) error.MissingEntry else error.DuplicateEntry;
+}
+
+noinline fn fetchSignedPart(client: *std.http.Client, base: []const u8, ref: []const u8, name: []const u8, max: usize, ctrl: TransferControl, miss: []const u8, stage: []const u8) VerifyError![]u8 {
+    const url = fmt_rt.allocPrint(client.allocator, "{s}/{s}/{s}", .{ base, ref, name }) catch return error.OutOfMemory;
+    defer client.allocator.free(url);
+    return fetchTextWithin(client, client.allocator, url, max, ctrl, idle_timeout_ms) catch |e| if (e == error.Cancelled) error.Cancelled else if (e == error.OutOfMemory) error.OutOfMemory else if (e == error.NotFound) failVerify("upgrade.sig.fail", miss, error.SignatureInvalid) else if (e == error.TooLarge) failVerify("upgrade.sig.fail", "oversize", error.SignatureInvalid) else if (e == error.UnsafeRedirect) failVerify("upgrade.verify.net_err", "unsafe_redirect", error.UnsafeRedirect) else failVerify("upgrade.verify.net_err", stage, error.SignatureFetchFailed);
+}
+
+pub noinline fn fetchVerifiedDigest(client: *std.http.Client, base: []const u8, target: *const Target, control: TransferControl) VerifyError![64]u8 {
+    traceVerify("upgrade.sig.start", target.channel().label());
+    const manifest = try fetchSignedPart(client, base, target.artifactRef(), "SHA256SUMS", max_manifest_bytes, control, "missing_manifest", "manifest");
+    defer client.allocator.free(manifest);
+    const sig_raw = try fetchSignedPart(client, base, target.artifactRef(), "SHA256SUMS.sig", sig_bytes, control, "missing_sig", "sig");
+    defer client.allocator.free(sig_raw);
+    return if (sig_raw.len != sig_bytes) failVerify("upgrade.sig.fail", "bad_len", error.SignatureInvalid) else if (verifyManifestSignature(manifest, sig_raw, keysForChannel(target.channel()))) |slot| blk: {
+        traceVerify("upgrade.sig.ok", if (slot == 0) "slot0" else "slot1");
+        break :blk extractVerifiedDigest(manifest, target, platform) catch |e| failVerify("upgrade.sig.fail", if (e == error.BadBuild) "bad_build" else if (e == error.BadHeader) "bad_header" else if (e == error.MissingEntry) "missing_entry" else "duplicate_entry", error.SignatureInvalid);
+    } else failVerify("upgrade.sig.fail", "bad_sig", error.SignatureInvalid);
+}
+
+pub noinline fn verifyFileSha256(file_path: []const u8, expected_hex: *const [64]u8) error{ChecksumMismatch}!void {
+    errdefer traceVerify("upgrade.checksum.fail", "mismatch");
 
     var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), file_path, .{}) catch return error.ChecksumMismatch;
     defer file.close(io_mod.getIo());
@@ -854,7 +915,7 @@ pub fn verifyChecksum(client: *std.http.Client, file_path: []const u8, checksum_
     const digest = hasher.finalResult();
     const actual_hex = bytesToHex(&digest);
 
-    if (!std.mem.eql(u8, &actual_hex, expected_hex)) return error.ChecksumMismatch;
+    if (!std.crypto.timing_safe.eql([64]u8, actual_hex, expected_hex.*)) return error.ChecksumMismatch;
     traceVerify("upgrade.checksum.ok", "sha256");
 }
 
@@ -866,14 +927,6 @@ fn bytesToHex(bytes: *const [32]u8) [64]u8 {
         out[i * 2 + 1] = charset[b & 0x0f];
     }
     return out;
-}
-
-fn extractChecksumHex(raw: []const u8) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (std.mem.findScalar(u8, trimmed, ' ')) |space_idx| {
-        return trimmed[0..space_idx];
-    }
-    return if (trimmed.len >= 64) trimmed[0..64] else null;
 }
 
 pub fn extractTarGz(alloc: Allocator, archive_path: []const u8, dest_dir: []const u8) !void {
@@ -939,57 +992,6 @@ test "E2E upgrade base accepts only explicit IPv4 loopback origins" {
 
 test "production upgrade base uses the fx release domain" {
     try std.testing.expectEqualStrings("https://releases.fx.sh", resolveCdnBase());
-}
-
-test "extractChecksumHex parses sha256sum format" {
-    const with_filename = "abc123def456  fx-macos-aarch64.tar.gz\n";
-    const hex = extractChecksumHex(with_filename).?;
-    try std.testing.expectEqualStrings("abc123def456", hex);
-}
-
-test "extractChecksumHex parses raw hex" {
-    const raw = text_utils.repeat("a", 64) ++ "\n";
-    const hex = extractChecksumHex(raw).?;
-    try std.testing.expectEqual(@as(usize, 64), hex.len);
-    try std.testing.expectEqualStrings(text_utils.repeat("a", 64), hex);
-}
-
-test "extractChecksumHex rejects short raw checksum" {
-    try std.testing.expect(extractChecksumHex("abcd\n") == null);
-}
-
-fn fuzzChecksumHex(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [checksum_max_bytes]u8 = undefined;
-    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
-    const hex = extractChecksumHex(bytes) orelse return;
-    // What comes back is part of the fetched text, before any space, and a
-    // value with no space is the first 64 bytes. verifyChecksum then accepts
-    // only an exact 64-byte match of the file's digest.
-    try std.testing.expect(@intFromPtr(hex.ptr) >= @intFromPtr(bytes.ptr));
-    const start = @intFromPtr(hex.ptr) - @intFromPtr(bytes.ptr);
-    try std.testing.expect(start + hex.len <= bytes.len);
-    try std.testing.expect(std.mem.findScalar(u8, hex, ' ') == null);
-    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-    if (std.mem.findScalar(u8, trimmed, ' ') == null) try std.testing.expectEqual(@as(usize, 64), hex.len);
-}
-
-test "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzChecksumHex, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            text_utils.repeat("a", 64) ++ "  fx-linux-x86_64.tar.gz\n",
-            text_utils.repeat("0", 64) ++ "\n",
-            "  \t" ++ text_utils.repeat("b", 64) ++ "\n",
-            "abc123def456  fx-macos-aarch64.tar.gz\n",
-            " \t\r\n",
-            "abcd\n",
-            text_utils.repeat("f", 70),
-            "\xff\x00 \xff",
-        }) ++ @import("fuzz_corpus").checksum_hex.*),
-    });
-}
-
-test "every saved input of the checksum_hex fuzz target starts with the length of the bytes it holds, within its buffer" {
-    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").checksum_hex, checksum_max_bytes);
 }
 
 test "bytesToHex renders lowercase sha256 digest" {
@@ -1183,8 +1185,6 @@ fn acceptEncodingLine(head: []const u8) []const u8 {
     const end = std.mem.find(u8, line, "\r\n") orelse return "";
     return line[0..end];
 }
-
-const sha256_of_x_hex = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
 
 test "an upgrade transfer whose request is canceled ends as a cancel" {
     try std.testing.expectEqual(error.Cancelled, openFailure(error.Canceled));
@@ -2132,18 +2132,7 @@ test "upgrade text, download, and checksum reads stop at each chunk edge" {
             try std.testing.expectEqualSlices(u8, body, downloaded);
         }
 
-        {
-            const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{s}", .{hex[0..]});
-            defer alloc.free(answer);
-            var server: OneAnswerServer = .{};
-            try server.start(answer);
-            defer server.deinit();
-            const base = try server.url(alloc);
-            defer alloc.free(base);
-            const url = try alloc.print("{s}/source.sha256", .{base});
-            defer alloc.free(url);
-            try verifyChecksum(&client, source_path, url, .{});
-        }
+        try verifyFileSha256(source_path, &hex);
     }
 }
 
@@ -2235,33 +2224,6 @@ test "upgrade download closes a keep-alive error answer without reading its body
     try std.testing.expect(testing_listener.waitFor(&server.client_closed, hold_ms));
 }
 
-test "upgrade checksum fetch refuses a digest cut short inside its Content-Length" {
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    const whole = sha256_of_x_hex ++ "  fx.tar.gz\n";
-    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ whole.len, whole[0..40] });
-    defer alloc.free(answer);
-    var server: OneAnswerServer = .{};
-    try server.start(answer);
-    defer server.deinit();
-    const base = try server.url(alloc);
-    defer alloc.free(base);
-    const url = try alloc.print("{s}/fx.tar.gz.sha256", .{base});
-    defer alloc.free(url);
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeTempFile(tmp.dir, "fx.tar.gz", "x");
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const archive_path = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
-    defer alloc.free(archive_path);
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
-    defer client.deinit();
-
-    try std.testing.expectError(error.ChecksumFetchFailed, verifyChecksum(&client, archive_path, url, .{}));
-}
-
 test "upgrade check asks for identity encoding only" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -2349,33 +2311,6 @@ test "upgrade download refuses an archive sent with Content-Encoding gzip" {
     defer client.deinit();
 
     try std.testing.expectError(error.DownloadFailed, downloadFileStreaming(&client, url, dest, .{}));
-}
-
-test "upgrade checksum fetch refuses a digest sent with Content-Encoding gzip" {
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    const whole = sha256_of_x_hex ++ "  fx.tar.gz\n";
-    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ whole.len, whole });
-    defer alloc.free(answer);
-    var server: OneAnswerServer = .{};
-    try server.start(answer);
-    defer server.deinit();
-    const base = try server.url(alloc);
-    defer alloc.free(base);
-    const url = try alloc.print("{s}/fx.tar.gz.sha256", .{base});
-    defer alloc.free(url);
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeTempFile(tmp.dir, "fx.tar.gz", "x");
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const archive_path = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
-    defer alloc.free(archive_path);
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
-    defer client.deinit();
-
-    try std.testing.expectError(error.ChecksumFetchFailed, verifyChecksum(&client, archive_path, url, .{}));
 }
 
 test "a cancel while an upgrade loads its trusted roots is an upgrade cancel" {

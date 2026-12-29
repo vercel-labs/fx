@@ -167,10 +167,7 @@ pub const Target = union(Channel) {
         if (self.channel() != current.channel) return true;
         return switch (self) {
             .stable => |stable| compareVersions(stable.version, current.version) == .gt,
-            .dev => |dev| if (dev.build > 0 and current.build > 0)
-                dev.build > current.build
-            else
-                !revisionsEqual(dev.revision, current.revision),
+            .dev => |dev| if (current.build > 0) dev.build > current.build else compareVersions(dev.version, current.version) != .lt and !revisionsEqual(dev.revision, current.revision),
         };
     }
 

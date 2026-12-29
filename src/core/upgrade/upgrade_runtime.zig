@@ -26,6 +26,7 @@ const RunError = error{
     DownloadFailed,
     ChecksumFetchFailed,
     ChecksumMismatch,
+    SignatureInvalid,
     ExtractionFailed,
     SelfExeNotFound,
     ReplaceFailed,
@@ -136,6 +137,7 @@ fn failureMessage(err: RunError) []const u8 {
         error.DownloadFailed => "failed to download release archive",
         error.ChecksumFetchFailed => "failed to fetch checksum from CDN",
         error.ChecksumMismatch => "downloaded archive failed integrity check",
+        error.SignatureInvalid => "update signature could not be verified; nothing was installed",
         error.ExtractionFailed => "failed to extract release archive",
         error.SelfExeNotFound => "could not determine path of running binary",
         error.ReplaceFailed => "failed to replace binary (permission denied?)",
@@ -151,6 +153,7 @@ fn workerErrorToRunError(err: UpgradeError) RunError {
         .download_failed => error.DownloadFailed,
         .checksum_fetch_failed => error.ChecksumFetchFailed,
         .checksum_mismatch => error.ChecksumMismatch,
+        .signature_invalid => error.SignatureInvalid,
         .extraction_failed => error.ExtractionFailed,
         .self_exe_not_found => error.SelfExeNotFound,
         .replace_failed => error.ReplaceFailed,
@@ -202,6 +205,12 @@ fn upgradeWorkerInner(
     const target = result.target_owned.?;
 
     if (!target.shouldInstall(current)) return;
+    var client = net_proxy.newClient(alloc);
+    defer client.deinit();
+    const expected = helpers.fetchVerifiedDigest(&client, cdn_base, &target, .{}) catch |err| {
+        result.err = if (err == error.SignatureInvalid) .signature_invalid else if (err == error.OutOfMemory) .out_of_memory else transferFailure(err, .checksum_fetch_failed);
+        return;
+    };
     progress.markUpdateFound();
     if (show_progress) io_mod.sleep(found_hold_ns);
 
@@ -213,7 +222,7 @@ fn upgradeWorkerInner(
     defer alloc.free(tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
-    std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, .default_dir) catch {
+    std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, std.Io.File.Permissions.fromMode(0o700)) catch {
         result.err = .extraction_failed;
         return;
     };
@@ -223,9 +232,6 @@ fn upgradeWorkerInner(
 
     const archive_url = try fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz", .{ cdn_base, target.artifactRef(), helpers.platform });
     defer alloc.free(archive_url);
-
-    var client = net_proxy.newClient(alloc);
-    defer client.deinit();
 
     helpers.downloadFileStreamingWithProgress(&client, archive_url, archive_path, .{
         .ctx = progress,
@@ -237,16 +243,8 @@ fn upgradeWorkerInner(
     };
     progress.markFinishing();
 
-    const checksum_url = try fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz.sha256", .{ cdn_base, target.artifactRef(), helpers.platform });
-    defer alloc.free(checksum_url);
-
-    helpers.verifyChecksum(&client, archive_path, checksum_url, .{}) catch |err| {
-        result.err = switch (err) {
-            error.ChecksumFetchFailed => .checksum_fetch_failed,
-            error.ChecksumMismatch => .checksum_mismatch,
-            error.Cancelled => .cancelled,
-            error.UnsafeRedirect => .unsafe_redirect,
-        };
+    helpers.verifyFileSha256(archive_path, &expected) catch {
+        result.err = .checksum_mismatch;
         return;
     };
 
@@ -413,6 +411,7 @@ const UpgradeError = enum {
     download_failed,
     checksum_fetch_failed,
     checksum_mismatch,
+    signature_invalid,
     extraction_failed,
     self_exe_not_found,
     replace_failed,

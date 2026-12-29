@@ -149,7 +149,7 @@ jobs:
       # information, so both builds keep it.
       - name: Build
         run: |
-          zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dstrip=false -Dcoverage="$COVERAGE_FOLDER"
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dstrip=false -Dcoverage="$COVERAGE_FOLDER" -Dupgrade-test-pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394
           zig build libfx-napi -Dnapi-surface=core -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline -Dcoverage="$COVERAGE_FOLDER"
 
       - name: Plan the coverage jobs
@@ -831,7 +831,7 @@ jobs:
           cache-key: pr-sdk-napi-darwin-arm64
 
       - name: Build
-        run: zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dupdate-channel=dev
+        run: zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dupdate-channel=dev -Dupgrade-test-pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394
 
       - name: Check the binary
         run: |
@@ -2126,7 +2126,7 @@ jobs:
           cache-key: pr-build-ReleaseSafe
 
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dupgrade-test-pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx

@@ -70,6 +70,7 @@ pub fn build(b: *std.Build) void {
     const build_number = readBuildNumber(b);
     const app_version = @import("src/version.zig").version;
     const update_channel = b.option(UpdateChannel, "update-channel", "Build update channel (stable or dev)") orelse .stable;
+    const upgrade_test_pubkey = b.option([]const u8, "upgrade-test-pubkey", "Test-only Ed25519 public key hex (stable[,dev]) for upgrade tests");
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "git_commit", git_commit);
@@ -89,6 +90,7 @@ pub fn build(b: *std.Build) void {
     // (src/core/cli/acp_runner.zig).
     build_options.addOption(bool, "libfx_kernel", false);
     build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
+    build_options.addOption(?[]const u8, "upgrade_test_pubkey", upgrade_test_pubkey);
 
     const fuzz_target = b.option(
         []const u8,
@@ -743,6 +745,7 @@ fn addWasmArtifact(
     wasm_options.addOption(bool, "libfx_kernel", surface == .core);
     // libfx has no Google plan sign-in, so it never carries the secret.
     wasm_options.addOption([]const u8, "google_oauth_client_secret", "");
+    wasm_options.addOption(?[]const u8, "upgrade_test_pubkey", null);
 
     const wasm_root = switch (surface) {
         .core => "src/wasm_core_main.zig",
@@ -829,6 +832,7 @@ fn addNapiArtifact(
     napi_options.addOption(bool, "libfx_kernel", true);
     napi_options.addOption(bool, "coverage", coverage_dir != null);
     napi_options.addOption([]const u8, "google_oauth_client_secret", "");
+    napi_options.addOption(?[]const u8, "upgrade_test_pubkey", null);
 
     const root = switch (surface) {
         .core => "src/napi_core_main.zig",
