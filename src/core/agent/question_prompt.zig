@@ -153,7 +153,7 @@ pub const WaitKind = enum {
     }
 };
 
-pub const WaitState = struct {
+const WaitState = struct {
     asked: u64,
     kind: WaitKind,
     model_missing: bool,
@@ -164,7 +164,7 @@ const wait_retry_and_model = [_]WaitChoice{ .retry, .change_model, .open_screen,
 const wait_retry_only = [_]WaitChoice{ .retry, .open_screen, .stop };
 const wait_model_only = [_]WaitChoice{ .change_model, .open_screen, .stop };
 
-pub fn waitChoices(kind: WaitKind, model_missing: bool) []const WaitChoice {
+fn waitChoices(kind: WaitKind, model_missing: bool) []const WaitChoice {
     return switch (kind) {
         .rejected => if (model_missing) &wait_model_only else &wait_retry_and_sign_in,
         .sign_in => &wait_retry_and_sign_in,

@@ -805,7 +805,7 @@ pub fn Bindings(comptime App: type) type {
             else
                 false;
             const question = if (comptime agents.hasAgentField(App, "question_prompt"))
-                agent.question_prompt.isActive()
+                agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false)
             else
                 false;
             // A key entry that a turn or the full transcript hides takes no
