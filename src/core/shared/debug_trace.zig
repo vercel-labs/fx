@@ -27,7 +27,7 @@ const State = struct {
 const default_log_max_bytes: u64 = 2 * 1024 * 1024;
 const max_trace_line_bytes: usize = 64 * 1024;
 
-pub const Options = struct {
+const Options = struct {
     file_path: ?[]const u8 = null,
     stderr_enabled: bool = false,
     scope_filter: ?[]const u8 = null,
@@ -998,6 +998,50 @@ pub fn configureForTestWithScopes(alloc: Allocator, path: []const u8, scope_filt
     try configure(.{ .file_path = owned, .scope_filter = scope_filter });
 }
 
+/// A test's own trace file in a temporary directory. `start` resets and
+/// configures `debug_trace` for `scope`; `deinit` resets it, frees `path`, and
+/// removes the temporary directory.
+pub const TestTraceFile = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    pub fn start(alloc: Allocator, file_name: []const u8, scope: []const u8) !TestTraceFile {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmpRoot(alloc, tmp);
+        defer alloc.free(root);
+        const path = try tmpPath(alloc, root, file_name);
+        errdefer alloc.free(path);
+        resetForTest();
+        try configureForTestWithScopes(alloc, path, scope);
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    /// Reads up to `max_bytes` written so far. Caller owns the returned slice.
+    pub fn read(self: *const TestTraceFile, alloc: Allocator, max_bytes: usize) ![]u8 {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        const zio = io_mod.getIo();
+        var file = try std.Io.Dir.openFileAbsolute(zio, self.path, .{});
+        defer file.close(zio);
+        return io_mod.readFileToEnd(alloc, &file, max_bytes);
+    }
+
+    /// Stops the trace and reads up to `max_bytes`. Caller owns the returned slice.
+    pub fn finish(self: *const TestTraceFile, alloc: Allocator, max_bytes: usize) ![]u8 {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        shutdown();
+        return self.read(alloc, max_bytes);
+    }
+
+    pub fn deinit(self: *TestTraceFile, alloc: Allocator) void {
+        if (comptime !@import("builtin").is_test) @compileError("TestTraceFile is test-only");
+        resetForTest();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
 pub fn configure(options: Options) !void {
     if (comptime !trace_compiled_in) return;
     const zio = io_mod.getIo();
@@ -1473,18 +1517,18 @@ test "configure enables stderr-only tracing" {
     resetForTest();
     defer resetForTest();
     try configure(.{ .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
 }
 
 test "shutdown clears state and allows reconfigure" {
     resetForTest();
     defer resetForTest();
     try configure(.{ .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
     shutdown();
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
     try configure(.{ .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
 }
 
 test "configureFromEnv leaves tracing disabled without env" {
@@ -1494,7 +1538,7 @@ test "configureFromEnv leaves tracing disabled without env" {
     try std.testing.expect(io_mod.getenv("FX_TRACE") == null);
     try std.testing.expect(io_mod.getenv("FX_TRACE_STDERR") == null);
     configureFromEnv(std.testing.allocator, "/tmp/workspace");
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
 }
 
 test "hasEnvSink matches env trace sink precedence" {
@@ -1539,7 +1583,7 @@ test "trace log refuses a FIFO at startup without blocking" {
     resetForTest();
     defer resetForTest();
     try configureForTest(alloc, fifo);
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
     try std.testing.expect(activeLogPath() == null);
 }
 
@@ -1559,7 +1603,7 @@ test "trace log refuses a symlink to a FIFO without blocking" {
     resetForTest();
     defer resetForTest();
     try configureForTest(alloc, link);
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
     try std.testing.expect(activeLogPath() == null);
 }
 
@@ -1581,7 +1625,7 @@ test "trace log refuses a FIFO that has a reader open" {
     resetForTest();
     defer resetForTest();
     try configureForTest(alloc, fifo);
-    try std.testing.expect(!isEnabled());
+    try std.testing.expect(!isScopeEnabled("test"));
 }
 
 test "refused trace file still starts the stderr sink" {
@@ -1597,7 +1641,7 @@ test "refused trace file still starts the stderr sink" {
     resetForTest();
     defer resetForTest();
     try configure(.{ .file_path = fifo, .stderr_enabled = true });
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
     try std.testing.expect(activeLogPath() == null);
 }
 
@@ -1642,7 +1686,7 @@ test "trace append refuses a FIFO that replaces the log after startup" {
 
     // Returns at once; a blocking open here would stall every thread that logs.
     logf("test", "lost", .{});
-    try std.testing.expect(isEnabled());
+    try std.testing.expect(isScopeEnabled("test"));
 }
 
 /// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes

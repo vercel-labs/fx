@@ -48,7 +48,6 @@ else
 const types = @import("../shared/types.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
-const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const current_branch = @import("../workspace/current_branch.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
@@ -75,7 +74,7 @@ const SessionPermissionStateProvider = struct {
         alloc: Allocator,
     ) anyerror!session_permission_state.State,
 
-    pub fn snapshot(
+    fn snapshot(
         self: SessionPermissionStateProvider,
         alloc: Allocator,
     ) !session_permission_state.State {
@@ -129,7 +128,6 @@ pub const Input = struct {
     permission_prompter: ?permission_prompter.Prompter = null,
     advertised_dynamic_tool_names: []const []const u8,
     mcp_runtime: tool_mcp_runtime.RuntimeCapabilities,
-    context_limits: context_limits.Values = .{},
     auto_classifier: permission_auto_classifier.Classifier = .disabled(),
     terminal_review_context: ?terminal_managed_observer.Context = null,
     /// Where a review reads a question's stored answers by handle. Null when
@@ -1367,7 +1365,7 @@ fn directGitPushBranch(
         // A word that starts with an unquoted `#` starts a comment, so the
         // words after it are not the branch that git pushes.
         if (token.raw.len > 0 and token.raw[0] == '#') return null;
-        if (!token.quoted and (command_lex.redirection_kind(token.value) != null or
+        if (!token.quoted and (command_lex.redirection_kind(token.value) or
             command_lex.isListOperator(token.value))) return null;
     }
     const branch = argv.tokens[argv.tokens.len - 1];
@@ -2553,7 +2551,6 @@ pub fn monitorStartReadmissionOutcome(
         .permission_prompter = null,
         .advertised_dynamic_tool_names = &.{},
         .mcp_runtime = .{},
-        .context_limits = .{},
         .auto_classifier = .disabled(),
         .terminal_review_context = null,
         .review_result_store = null,
@@ -4393,7 +4390,6 @@ pub fn placeErrorText(
             "{s}{f}{s}",
             .{ refusal_prefix, model_context_encoding.scalar(sandbox.message()), invalid_config_suffix },
         ),
-        error.SandboxLoginMissing => return .{ .model = try arena.dupe(u8, sandbox_policy.login_missing_text) },
         error.SandboxRunnerNotPrepared => return .{ .model = try arena.dupe(u8, runner_not_prepared_text) },
         error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, remote_unavailable) },
         error.SandboxWorkspaceUnresolved => return try model_context_encoding.formatModelAndDisplay(
@@ -4927,34 +4923,6 @@ fn mcpSavedDecision(arena: Allocator, call: ToolCall, state: session_permission_
     if (built == 0 and state.rules.items.len > 0) return last_error;
     if (allowed) return .allow;
     return if (asked) .ask else .unresolved;
-}
-
-fn commandPermissionIdentityForContext(
-    arena: Allocator,
-    command: command_admission.CommandContext,
-) ![]const u8 {
-    const identity = switch (command.execution_mode) {
-        .captured => try command_environment.permissionCommandIdentity(
-            arena,
-            command.environment,
-            command.command,
-        ),
-        .tty => try command_environment.ttyPermissionCommandIdentity(
-            arena,
-            command.environment,
-            command.command,
-        ),
-    };
-    // The placement is the outermost prefix, so
-    // `commandFromPermissionIdentity` strips it first.
-    if (command.placement == .local) return identity;
-    return command_environment.placementPermissionCommandIdentity(
-        arena,
-        command.placement,
-        command.placement_profile,
-        placementDestination(command),
-        identity,
-    );
 }
 
 pub const PreparedPermissionStateAction = struct {
@@ -5503,7 +5471,7 @@ fn commandPermissionTarget(
     call: ToolCall,
 ) ![]u8 {
     const context = try runCommandContext(input, arena, call);
-    const identity = try commandPermissionIdentityForContext(
+    const identity = try commandStateIdentity(
         arena,
         context,
     );
@@ -7802,9 +7770,6 @@ test "file mutation decode steps aside for a host tool reusing a reserved name" 
         fn readsOnly(_: tool_dispatch.ToolInput) bool {
             return false;
         }
-        fn irreversible(_: tool_dispatch.ToolInput) bool {
-            return false;
-        }
     };
 
     // A host tool registered under the reserved name must not enter the
@@ -7821,7 +7786,6 @@ test "file mutation decode steps aside for a host tool reusing a reserved name" 
         .decode = Hooks.decode,
         .call = Hooks.call,
         .reads_only_fn = Hooks.readsOnly,
-        .irreversible_fn = Hooks.irreversible,
     };
     const tools = [_]tool_dispatch.Tool{host_tool};
     const decoded = try decodeFileMutationInput(arena, .{ .tools = tools[0..] }, .{
@@ -8804,20 +8768,20 @@ test "automatic non-allow is recoverable regardless tool approval policy" {
             FakeAutoClassifier.classify,
         ),
     );
-    var auto_deny_tool = test_builtin_tools.read_file;
-    auto_deny_tool.name = "test_auto_deny_on_ask";
-    auto_deny_tool.model_schema.name = auto_deny_tool.name;
-    auto_deny_tool.requires_approval = true;
-    auto_deny_tool.approval_policy = .auto_deny_on_ask;
-    auto_deny_tool.label_arg_kind = .none;
-    auto_deny_tool.label_arg_default = "test input";
-    auto_deny_tool.permission_target_kind = .none;
-    const tools = [_]tool_dispatch.Tool{auto_deny_tool};
+    var standard_tool = test_builtin_tools.read_file;
+    standard_tool.name = "test_standard_approval";
+    standard_tool.model_schema.name = standard_tool.name;
+    standard_tool.requires_approval = true;
+    standard_tool.approval_policy = .standard;
+    standard_tool.label_arg_kind = .none;
+    standard_tool.label_arg_default = "test input";
+    standard_tool.permission_target_kind = .none;
+    const tools = [_]tool_dispatch.Tool{standard_tool};
     input.tool_registry = .{ .tools = tools[0..] };
     input.permission_prompter = recording.prompter();
     const call = ToolCall{
-        .id = "auto-deny-on-ask",
-        .name = "test_auto_deny_on_ask",
+        .id = "standard-approval",
+        .name = "test_standard_approval",
         .arguments_json = "{}",
     };
 
@@ -10331,8 +10295,8 @@ test "invalid automatic review returns to the agent before prompting" {
 }
 
 test "every automatic review and every review that could not start is recorded for the trace" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11554,8 +11518,9 @@ test "harden auto git routing: incomplete scans and non-repo refusal routing" {
     try std.testing.expectEqual(git_long_before + 1, fake.calls);
 
     // Exhaustively check every safe_git.Refusal: only the 5 repo-unsafe variants block.
-    inline for (@typeInfo(command_effect.GitRefusal).@"enum".field_values) |field_value| {
-        const reason: command_effect.GitRefusal = @fromBackingInt(@intCast(field_value));
+    const safe_git = @import("../shell_command/safe_git.zig");
+    inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
+        const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
         const expected_block = switch (reason) {
             .repo_config_unavailable,
             .unsupported_filter_name,
@@ -15192,11 +15157,11 @@ test "command grant identity wraps the placement outermost" {
     const arena = arena_state.allocator();
 
     const local: command_admission.CommandContext = .{ .command = "zig build test", .resolved_cwd = "/repo", .target_os = .linux };
-    try std.testing.expectEqualStrings("zig build test", try commandPermissionIdentityForContext(arena, local));
+    try std.testing.expectEqualStrings("zig build test", try commandStateIdentity(arena, local));
 
     var remote = local;
     remote.placement = .remote;
-    const remote_identity = try commandPermissionIdentityForContext(arena, remote);
+    const remote_identity = try commandStateIdentity(arena, remote);
     try std.testing.expectEqualStrings("@fx-placement:remote:setup:zig build test", remote_identity);
     try std.testing.expectEqualStrings("zig build test", command_environment.commandFromPermissionIdentity(remote_identity));
 
@@ -15204,7 +15169,7 @@ test "command grant identity wraps the placement outermost" {
     tty_isolated.execution_mode = .tty;
     tty_isolated.placement = .isolated;
     tty_isolated.placement_profile = "media";
-    const tty_identity = try commandPermissionIdentityForContext(arena, tty_isolated);
+    const tty_identity = try commandStateIdentity(arena, tty_isolated);
     try std.testing.expect(std.mem.startsWith(u8, tty_identity, "@fx-placement:isolated/media:setup:@fx-shell-mode:tty:"));
     try std.testing.expectEqualStrings("zig build test", command_environment.commandFromPermissionIdentity(tty_identity));
 }
@@ -15319,7 +15284,6 @@ test "every placement error gives a refusal text that names its reason" {
     const unavailable = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"provider\":[\"/no/such/fx-provider\"]}");
     defer unavailable.destroy();
     const cases = [_]struct { err: sandbox_policy.PlaceError, refusal: sandbox_policy.Refusal = .{}, must_contain: []const u8 }{
-        .{ .err = error.SandboxLoginMissing, .must_contain = "no Vercel login" },
         .{ .err = error.SandboxProviderUnavailable, .must_contain = "is not an executable file" },
         .{ .err = error.RemoteRunnerUnavailable, .must_contain = "remote runners are not available in this host." },
         .{
@@ -19335,8 +19299,7 @@ test "shell input admission returns non-TTY error for running captured sessions 
     try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, tty_call));
     try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, invalid_id_call));
 
-    var corrupt_entry = try capability.atomicReplace(alloc, .terminal_state, "record-captured-running.json", "{");
-    corrupt_entry.deinit(alloc);
+    try capability.atomicReplace(alloc, .terminal_state, "record-captured-running.json", "{");
     try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, running_call));
 
     // Session IDs are rendered through terminalSafe (RULES S8).
@@ -19974,23 +19937,6 @@ const DeniedReadFuzzContext = struct {
     saved_deny: *const session_permission_state.State,
 };
 
-fn appendJsonAsciiEscaped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
-    try out.append(alloc, '"');
-    const hex = "0123456789abcdef";
-    for (bytes) |byte| switch (byte) {
-        '"' => try out.appendSlice(alloc, "\\\""),
-        '\\' => try out.appendSlice(alloc, "\\\\"),
-        '\x08' => try out.appendSlice(alloc, "\\b"),
-        '\x0c' => try out.appendSlice(alloc, "\\f"),
-        '\n' => try out.appendSlice(alloc, "\\n"),
-        '\r' => try out.appendSlice(alloc, "\\r"),
-        '\t' => try out.appendSlice(alloc, "\\t"),
-        0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try out.append(alloc, byte),
-        else => try out.appendSlice(alloc, &.{ '\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 0x0f] }),
-    };
-    try out.append(alloc, '"');
-}
-
 fn expectOptionalBytesEql(expected: ?[]const u8, actual: ?[]const u8) !void {
     if (expected) |lhs| {
         const rhs = actual orelse return error.TestExpectedEqual;
@@ -20102,9 +20048,9 @@ fn fuzzDeniedReadFileMutation(ctx: DeniedReadFuzzContext, smith: *std.testing.Sm
     for (fixed_olds) |old_bytes| {
         json_buf.clearRetainingCapacity();
         try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",\"old_string\":");
-        try appendJsonAsciiEscaped(alloc, &json_buf, old_bytes);
+        try text_utils.appendJsonAsciiEscapedForTest(alloc, &json_buf, old_bytes);
         try json_buf.appendSlice(alloc, ",\"new_string\":");
-        try appendJsonAsciiEscaped(alloc, &json_buf, part_b);
+        try text_utils.appendJsonAsciiEscapedForTest(alloc, &json_buf, part_b);
         try json_buf.append(alloc, '}');
         try expectPreReadOutcomesIdentical(arena, input, mode, .{
             .id = "ed",
@@ -20126,7 +20072,7 @@ fn fuzzDeniedReadFileMutation(ctx: DeniedReadFuzzContext, smith: *std.testing.Sm
     for ([_][]const u8{ ctx.secret_content, part_c }) |content_bytes| {
         json_buf.clearRetainingCapacity();
         try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",\"content\":");
-        try appendJsonAsciiEscaped(alloc, &json_buf, content_bytes);
+        try text_utils.appendJsonAsciiEscapedForTest(alloc, &json_buf, content_bytes);
         try json_buf.append(alloc, '}');
         try expectPreReadOutcomesIdentical(arena, input, mode, .{
             .id = "wr",

@@ -18,7 +18,7 @@ pub const State = struct {
 /// Applies one turn-end read. Only a real absence clears the map; an invalid
 /// profile keeps the last good map and records the stamp, so the same broken
 /// bytes are not parsed again until the profile changes.
-pub fn reconcile(state: *State, stamp: ?profile_shortcuts.Stamp, load: profile_shortcuts.Load) void {
+fn reconcile(state: *State, stamp: ?profile_shortcuts.Stamp, load: profile_shortcuts.Load) void {
     switch (load) {
         .absent => state.map.clear(),
         .loaded, .invalid => {},

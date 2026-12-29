@@ -95,7 +95,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
                 cancelled_turn = interrupt.cancelShownTurn(agent, .kept_in_log, interrupt.cancelQuestion(app));
             }
-            app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_question");
+            app_worker_runtime.Runtime(App).clearPacer(app, "cancel_question");
             if (!route_recovery and !mcp_elicitation and !compaction) try finalizeQuestionTranscript(app, agent, .{ .cancelled = cancelled_turn });
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
             agent.question_prompt.discard(app.alloc, "cancelled");
@@ -314,7 +314,7 @@ test "a question's cancel in a later turn parks the notice of an earlier turn th
             // A saved session, so the cancel says "Cancelling…" first.
             session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
             cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
-            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+            closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
         } = .{},
         shell: struct {
             layout: struct { cols: u16 = 80 } = .{},
@@ -364,7 +364,7 @@ test "a question's cancel that reached no turn keeps no notice and says Cancelle
             question_prompt: question_prompt.QuestionPrompt = .{},
             session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
             cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
-            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+            closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
         } = .{},
         shell: struct {
             layout: struct { cols: u16 = 80 } = .{},

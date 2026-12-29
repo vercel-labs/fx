@@ -209,14 +209,14 @@ fn buildBrowseLayout(projection: SettingsMenuProjection, width: u16, max_rows: u
     else
         @min(projection.window_start, match_count - 1);
     if (selected < first_item) first_item = selected;
-    var body = measureBrowseBody(projection, width, first_item, body_budget, model_rows);
+    var body = measureBrowseBody(projection, first_item, body_budget, model_rows);
     while (selected >= first_item + body.visible_items and first_item < selected) {
         first_item += 1;
-        body = measureBrowseBody(projection, width, first_item, body_budget, model_rows);
+        body = measureBrowseBody(projection, first_item, body_budget, model_rows);
     }
     if (body.visible_items == 0) {
         first_item = selected;
-        body = measureBrowseBody(projection, width, first_item, body_budget, model_rows);
+        body = measureBrowseBody(projection, first_item, body_budget, model_rows);
     }
     return .{
         .match_count = match_count,
@@ -234,9 +234,8 @@ const Measurement = struct {
     rows: u16 = 0,
 };
 
-fn measureBrowseBody(projection: SettingsMenuProjection, width: u16, first_item: usize, row_budget: u16, inline_model_rows: u16) Measurement {
+fn measureBrowseBody(projection: SettingsMenuProjection, first_item: usize, row_budget: u16, inline_model_rows: u16) Measurement {
     var result: Measurement = .{};
-    _ = width;
     var display_index = first_item;
     while (projection.itemAt(display_index)) |item| : (display_index += 1) {
         const required: u16 = 1;
@@ -823,7 +822,7 @@ test "prepareSettingsMenu renders the same inline model rows as itemAt when scro
         const prepared = prepareSettingsMenu(projection, 100, rows);
         try std.testing.expectEqual(projection.models.filteredItemCount(), prepared.model_match_count);
         for (0..prepared.visible_model_len) |offset| {
-            const expected = projection.models.itemAt(prepared.model_window_start + offset).?;
+            const expected = model_cache_runtime.modelMenuItemAt(projection.models.items, projection.models.providerFilter(), projection.models.query, projection.models.shows_display_names, prepared.model_window_start + offset).?;
             try std.testing.expectEqualStrings(expected.id, prepared.visibleModelAt(offset).?.id);
         }
         for (0..rows) |row_idx| {

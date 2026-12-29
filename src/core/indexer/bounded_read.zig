@@ -9,7 +9,7 @@ const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Outcome = union(enum) {
+const Outcome = union(enum) {
     /// Content owned by the allocator passed to the read.
     content: []u8,
     missing,

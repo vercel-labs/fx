@@ -410,7 +410,7 @@ fn refusedBy(ctx: *const sandbox.Context, err: anyerror) Outcome {
 
 /// Runs the exec once (V6). `ctx.cancel` is the stop flag (V10). A failed start is an unknown start,
 /// and a lost stream is reattached by reading (RULES D5). `runRecovering` adds the one resend V3 allows.
-pub fn run(ctx: *sandbox.Context, session_id: []const u8, request: Request, sinks: Sinks, limits: Limits) Outcome {
+fn run(ctx: *sandbox.Context, session_id: []const u8, request: Request, sinks: Sinks, limits: Limits) Outcome {
     if (ctx.cancel.load(.seq_cst)) return .stopped_unsent;
     const body = encodeBody(ctx.alloc, request) catch return .{ .not_sent = "out of memory" };
     const path = sandbox.commandPath(ctx, session_id) catch |err| return .{ .not_sent = api.pathErrorText(err) };

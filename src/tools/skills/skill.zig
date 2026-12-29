@@ -12,7 +12,7 @@ const io_mod = @import("../../core/shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Input = struct {
+const Input = struct {
     name: ?[]u8 = null,
     location: ?[]u8 = null,
     resource: ?[]u8 = null,

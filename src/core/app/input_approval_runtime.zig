@@ -31,18 +31,6 @@ pub fn ApprovalRuntime(comptime App: type) type {
             app_render_runtime.Runtime(App).requestActiveSurfaceFrame(app, .modal);
         }
 
-        pub fn handlePermissionAction(
-            app: *App,
-            agent: *AppAgent,
-            action: approval_decision.Action,
-        ) !bool {
-            return switch (try handlePermissionActionWithLimit(app, agent, action, null)) {
-                .consumed => true,
-                .ignored => false,
-                .limit_exceeded => unreachable,
-            };
-        }
-
         pub fn handlePermissionActionBounded(
             app: *App,
             agent: *AppAgent,
@@ -431,7 +419,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
 
             if (!already_cancelled and agent.stream.active) {
                 try app.shell.freezeAssistantTail(app.alloc, "cancel_approval");
-                app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_approval");
+                app_worker_runtime.Runtime(App).clearPacer(app, "cancel_approval");
                 app.stopStream(agent);
             }
             requestActiveSurfaceFrame(app);
@@ -478,8 +466,6 @@ test "approval wheel keeps scrolling a committed command review after review syn
                 .content_bottom = 20,
                 .divider_top_row = 21,
                 .input_row = 22,
-                .divider_bottom_row = 23,
-                .hint_row = 24,
             },
             render_requests: render_request.RenderRequestState = .{},
         } = .{},
