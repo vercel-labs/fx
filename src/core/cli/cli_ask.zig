@@ -5789,7 +5789,7 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
         .content_filter,
         => !ctx.output_mode.capturesJson() and ctx.output_mode != .quiet,
     };
-    if (!notice) return;
+    if (!notice or std.mem.eql(u8, status.text.slice(), recovery_policy.refusal_fallback_status)) return;
     var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try pushSystemNotice(raw_ctx, status.label(&label_buf));
 }

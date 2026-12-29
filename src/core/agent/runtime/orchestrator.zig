@@ -15478,31 +15478,27 @@ const ToolCallScope = struct {
     }
 };
 
-noinline fn failContentFilter(arena: *const Allocator, rr: *runtime_request_recovery.RequestRecovery, job: *const QueuedPrompt, completion: *const types.ModelCompletion, caps: *model_capabilities.Capabilities, img: *image_route.State, fast: *bool, used: bool) !?runtime_request_recovery.Send {
+noinline fn failContentFilter(arena: *const Allocator, rr: *runtime_request_recovery.RequestRecovery, job: *const QueuedPrompt, completion: *const types.ModelCompletion, used: bool, fetched_out: *?*const model_capabilities.Capabilities) !?runtime_request_recovery.Send {
     var mode: runtime_request_recovery.Failure.Refusal = if (!std.mem.eql(u8, completion.finish_reason_raw.slice(), "refusal")) .none else if (used or completion.refusal_fallback == .stop) .stop else if (job.provider != .gateway or !std.mem.eql(u8, job.model, "anthropic/claude-opus-5.6")) .none else .retry_only;
-    var fetched: model_capabilities.Capabilities = undefined;
+    var fetched: ?*const model_capabilities.Capabilities = null;
     if (mode == .retry_only and completion.refusal_fallback != .no_fallback and rr.needsRefusalFallback() and !rr.cancel_flag.load(.seq_cst)) if (rr.deps.resolve_model_capabilities(rr.deps.ctx, arena.*, "anthropic/claude-opus-5.5") catch |err| if (err == error.Cancelled) null else return err) |c| if (c.catalog_listed) {
-        fetched = c;
+        fetched = &(try arena.dupe(model_capabilities.Capabilities, &.{c}))[0];
         mode = .fallback;
     };
     if (rr.cancel_flag.load(.seq_cst)) return null;
-    const planned = try rr.failed(.{ .kind = .content_filter, .cause_text = if (completion.provider_failure_cause == .gateway_stream_timeout) types.RouteRecoveryStatus.causeDisplayName(.provider_stream_timeout) else null, .refusal = mode });
-    if (planned) |p| if (p.use_fallback and !used) {
-        caps.* = fetched;
-        modelChangedForImages(img, fetched);
-        fast.* = fast.* and fetched.supports_fast_mode;
-    };
+    const planned = try rr.failed(.{ .kind = .content_filter, .refusal = mode });
+    if (planned != null and mode == .fallback and planned.?.use_fallback and !used) fetched_out.* = fetched;
     return planned;
 }
-noinline fn setOpus55Fallback(fin: *TurnFinalizationGuard, job: *QueuedPrompt, used: *bool, rr: ?*runtime_request_recovery.RequestRecovery, caps: *model_capabilities.Capabilities, cp_model: []const u8) void {
-    if (rr == null and (job.provider != .gateway or !std.mem.eql(u8, job.model, "anthropic/claude-opus-5.6") or !std.mem.eql(u8, cp_model, "anthropic/claude-opus-5.5"))) return;
+noinline fn setOpus55Fallback(fin: *TurnFinalizationGuard, job: *QueuedPrompt, caps: *model_capabilities.Capabilities, img: *image_route.State, fast: *bool, used: *bool, rr: *runtime_request_recovery.RequestRecovery, fetched: *const model_capabilities.Capabilities) void {
     used.* = true;
     fin.refusal_fallback = true;
     job.model = @constCast("anthropic/claude-opus-5.5");
-    if (rr) |r| {
-        debug_trace.eventf("agent", "refusal_fallback", r.trace_ctx, "attempt={d} from=anthropic/claude-opus-5.6 to=anthropic/claude-opus-5.5", .{r.attempt()});
-        if (!r.cancel_flag.load(.seq_cst)) fin.deps.pushWarningNotice(recovery_rules.refusal_fallback_notice) catch |err| debug_trace.logf("agent", "refusal fallback notice not shown err={s}", .{@errorName(err)});
-    } else caps.* = fin.deps.available_model_capabilities(fin.deps.ctx, job.model);
+    caps.* = fetched.*;
+    modelChangedForImages(img, fetched.*);
+    fast.* = fast.* and fetched.supports_fast_mode;
+    debug_trace.eventf("agent", "refusal_fallback", rr.trace_ctx, "attempt={d} from=anthropic/claude-opus-5.6 to=anthropic/claude-opus-5.5", .{rr.attempt()});
+    if (!rr.cancel_flag.load(.seq_cst)) fin.deps.pushWarningNotice(recovery_rules.refusal_fallback_notice) catch |err| debug_trace.logf("agent", "refusal fallback notice not shown err={s}", .{@errorName(err)});
 }
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
@@ -15789,7 +15785,6 @@ fn processQueuedPromptLoop(
     else
         null;
     var response_language_correction_attempted = false;
-    if (earlier_run.toRestore()) |cp| setOpus55Fallback(finalization, &job, &refusal_fallback_used, null, &request_capabilities, cp.authority.model);
     // How the next resend is phrased, from the tool evidence of the attempt
     // that failed. `src/core/recovery/` decides when to resend.
     var recovery_strategy: ?resend_strategy.Strategy = if (earlier_run.toRestore()) |checkpoint|
@@ -18518,8 +18513,12 @@ fn processQueuedPromptLoop(
                         types.RouteRecoveryStatus.causeDisplayName(cause)
                     else
                         null;
-                    const planned_send = try if (content_filtered) failContentFilter(&attempt_arena, &request_recovery, &job, &attempt_completion, &request_capabilities, &image_route_state, &route_fast_mode, refusal_fallback_used) else request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text });
-                    if (content_filtered and config.cancel_flag.load(.seq_cst)) continue :attempt;
+                    var fetched_caps: ?*const model_capabilities.Capabilities = null;
+                    const planned_send = try if (content_filtered) failContentFilter(&attempt_arena, &request_recovery, &job, &attempt_completion, refusal_fallback_used, &fetched_caps) else request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text });
+                    if (content_filtered and config.cancel_flag.load(.seq_cst)) {
+                        reset_stream_for_next_attempt = true;
+                        continue :attempt;
+                    }
                     const resend_now = planned_send != null;
                     if (content_filtered) traceRouteFailure(
                         arena,
@@ -18533,7 +18532,7 @@ fn processQueuedPromptLoop(
                         resend_now,
                     );
                     if (resend_now) {
-                        if (planned_send.?.use_fallback and !refusal_fallback_used) setOpus55Fallback(finalization, &job, &refusal_fallback_used, &request_recovery, &request_capabilities, "") else debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
+                        if (planned_send.?.use_fallback and !refusal_fallback_used and fetched_caps != null) setOpus55Fallback(finalization, &job, &request_capabilities, &image_route_state, &route_fast_mode, &refusal_fallback_used, &request_recovery, fetched_caps.?) else debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
                             request_recovery.attempt(),
                             gateway_model,
                         });

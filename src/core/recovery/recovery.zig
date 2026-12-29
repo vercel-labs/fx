@@ -388,6 +388,7 @@ pub fn crashesAfter(before: u8, stop: Stop) u8 {
 const content_filter_resends: u8 = 3;
 const refusal_resends: u8 = 2;
 pub const refusal_fallback_notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn.";
+pub const refusal_fallback_status = "Opus 5.6 refused · trying Opus 5.5";
 /// How long a wait for a sign-in lasts before the module resends by itself.
 /// Long, so a login that stays bad costs one refused request every few
 /// minutes (`tests/tla/recovery/RecoveryTimed.tla` PollBounded, PollWaits).
@@ -452,7 +453,6 @@ fn onStart(state: *State, start: Start, now_ms: u64) Plan {
 fn resumeFrom(state: *State, saved: State, start: Start, now_ms: u64) Plan {
     state.* = saved;
     state.fast = start.fast;
-    state.fallback_used = start.fallback_used;
     state.started_ms = now_ms;
     state.retry_budget_ms = start.retry_budget_ms;
     state.first_failure_ms = null;
@@ -699,7 +699,6 @@ fn answerWait(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
         // The old model's gateway errors are not the picked one's, so it
         // gets its own run of them before Fast drops again.
         state.streak = 0;
-        state.fallback_used = false;
     }
     const label: RetryLabel = if (answer == .user_continue and state.need == .sign_in) .after_sign_in else .after_user;
     state.need = null;
@@ -713,6 +712,7 @@ fn answerWait(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
 /// decides whether the send uses Fast.
 fn fastAgainForPick(state: *State) void {
     state.flags.no_fast = false;
+    state.fallback_used = false;
 }
 
 fn onUserCancel(state: *State) Plan {
@@ -792,7 +792,7 @@ fn sendPlanned(state: *State, now_ms: u64) Plan {
     state.flowing = false;
     state.stage = .none;
     state.stage_started_ms = now_ms;
-    return .{ .save = encode(state, now_ms), .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates } };
+    return .{ .save = encode(state, now_ms), .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates, .use_fallback = state.fallback_used } };
 }
 
 /// A transient failure waits before the next send, unless a budgeted host
@@ -975,6 +975,9 @@ fn poll(state: *State, now_ms: u64) Plan {
     };
 }
 
+pub fn needsRefusalFallback(state: *const State) bool {
+    return !state.fallback_used and state.streak_kind == .content_filter and state.streak >= refusal_resends;
+}
 /// The filter does not block every try, so the module resends a blocked
 /// request unchanged at once, as a user's Enter would, up to
 /// `content_filter_resends` times in a row. The block after those needs the
@@ -983,9 +986,6 @@ fn poll(state: *State, now_ms: u64) Plan {
 /// toward a streak starts it over, offline leaves it as it was, and the
 /// user's answer starts it over too, so the blocks after it get the resends
 /// again (`tests/tla/recovery/Recovery.tla` FilterBounded).
-pub fn needsRefusalFallback(state: *const State) bool {
-    return !state.fallback_used and state.streak_kind == .content_filter and state.streak >= refusal_resends;
-}
 fn resendAfterContentFilter(state: *State, refusal: Failure.Refusal, now_ms: u64) Plan {
     noteStreak(state, .content_filter);
     if (if (refusal == .none) state.streak > content_filter_resends else refusal == .stop or state.fallback_used or (state.streak > refusal_resends and refusal != .fallback)) return askUser(state, .content_filter, now_ms);
@@ -1167,7 +1167,7 @@ fn retryingStatus(state: *const State, now_ms: u64) Status {
         // 34 columns, so it needs no short form.
         .without_effort_updates => constText("Retrying without the effort change"),
         // 46 columns, so it needs no short form.
-        .after_content_filter => if (state.fallback_used) constText("Opus 5.6 refused · trying Opus 5.5") else textOf(content_filter_name ++ " · retrying ({d}/{d})", .{ state.streak, if (state.refusal_retry) refusal_resends else content_filter_resends }),
+        .after_content_filter => if (state.fallback_used and state.refusal_retry) constText(refusal_fallback_status) else textOf(content_filter_name ++ " · retrying ({d}/{d})", .{ state.streak, if (state.refusal_retry) refusal_resends else content_filter_resends }),
         .after_failure => if (state.cause == .server and state.flags.no_fast)
             textOf("Gateway error · retrying without Fast (try {d})", .{state.attempt})
         else
@@ -2865,7 +2865,7 @@ test "refusal fallback counts two resends, switches once, and respects stop and 
     try testing.expect(!step(&s, .model_picked, t + 70).send.?.use_fallback);
     const rec = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, t + 80).save.?;
     var r: State = .{};
-    try testing.expect(rec.len == 32 and step(&r, .{ .start = .{ .resume_from = rec, .fallback_used = true } }, 10).send.?.use_fallback);
+    try testing.expect(rec.len == 32 and !step(&r, .{ .start = .{ .resume_from = rec, .fallback_used = true } }, 10).send.?.use_fallback);
 }
 
 // Simulation: random hosts that follow fx's side of the contract, with
@@ -3157,6 +3157,8 @@ test "simulation: refusal fallback invariants hold across seeded sequences" {
             }
             if (ev == .closing) {
                 s = .{};
+                fb = false;
+                sw = 0;
                 now += 5_000;
                 p = step(&s, .{ .start = .{ .resume_from = saved, .fallback_used = fb } }, now);
                 if (p.save) |rec| {

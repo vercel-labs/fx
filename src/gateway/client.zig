@@ -6157,7 +6157,7 @@ fn replaceProviderFailureDetail(alloc: std.mem.Allocator, current: *FailureDetai
     var cut_buf: [provider_failure_detail_max_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &cut_buf);
     const owned = try alloc.dupe(u8, text_utils.cutOutsideLinks(&cut_buf, trimmed));
-    if (current.text) |old| secret.zeroAndFree(alloc, old);
+    if (current.text) |old| alloc.free(old);
     current.text = owned;
 }
 
