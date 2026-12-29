@@ -19317,7 +19317,7 @@ test "GatewayReplayBuilder deduplicates identical vertex thoughtSignature keepin
         "{\"googleVertex\":{\"thoughtSignature\":true},\"vertex\":{\"thoughtSignature\":true}}",
         "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":null}}",
     }) |meta| {
-        const start_ev = try std.fmt.allocPrint(alloc, "{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{meta});
+        const start_ev = try alloc.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{meta});
         defer alloc.free(start_ev);
         try Helper.expectSingleOptions(alloc, &.{ start_ev, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}" }, "", &.{}, "reasoning", meta);
     }
@@ -19327,7 +19327,7 @@ test "GatewayReplayBuilder deduplicates identical vertex thoughtSignature keepin
     }) |invalid_meta| {
         var replay = GatewayReplayBuilder{ .alloc = alloc };
         defer replay.deinit();
-        const ev = try std.fmt.allocPrint(alloc, "{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{invalid_meta});
+        const ev = try alloc.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{invalid_meta});
         defer alloc.free(ev);
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, ev, .{});
         defer parsed.deinit();
@@ -19353,8 +19353,7 @@ test "GatewayReplayBuilder deduplicates identical vertex thoughtSignature keepin
     const big_sig = try alloc.alloc(u8, big_len);
     defer alloc.free(big_sig);
     @memset(big_sig, 'A');
-    const big_same = try std.fmt.allocPrint(
-        alloc,
+    const big_same = try alloc.print(
         "{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{{\"googleVertex\":{{\"thoughtSignature\":\"{s}\"}},\"vertex\":{{\"thoughtSignature\":\"{s}\"}}}}}}",
         .{ big_sig, big_sig },
     );
@@ -19500,10 +19499,10 @@ test "GatewayReplayBuilder fuzz vertex thoughtSignature deduplication" {
         const kind = kinds[rand.uintLessThan(usize, kinds.len)];
         const num_events = rand.intRangeAtMost(usize, 1, 3);
         const sig_a = if (trial % 17 == 0)
-            try std.fmt.allocPrint(arena, "sig\\a\"{d}", .{trial})
+            try arena.print("sig\\a\"{d}", .{trial})
         else
-            try std.fmt.allocPrint(arena, "sig-a-{d}", .{trial});
-        const sig_b = try std.fmt.allocPrint(arena, "sig-b-{d}", .{trial});
+            try arena.print("sig-a-{d}", .{trial});
+        const sig_b = try arena.print("sig-b-{d}", .{trial});
 
         var ns_sigs: [4]Helper.SigChoice = undefined;
         for (&ns_sigs) |*choice| {
@@ -19562,7 +19561,7 @@ test "GatewayReplayBuilder fuzz vertex thoughtSignature deduplication" {
                         try text_utils.writeJsonCompact(Helper.field_names[fi], &meta_out.writer);
                         try meta_out.writer.writeByte(':');
                         const val: std.json.Value = switch (fi) {
-                            1 => .{ .string = try std.fmt.allocPrint(arena, "srv-{d}-{d}", .{ trial, ev_idx }) },
+                            1 => .{ .string = try arena.print("srv-{d}-{d}", .{ trial, ev_idx }) },
                             2 => .{ .integer = @intCast(ev_idx + 1) },
                             3 => if (rand.boolean()) .{ .bool = rand.boolean() } else .null,
                             else => unreachable,
@@ -19661,7 +19660,7 @@ test "GatewayReplayBuilder fuzz vertex thoughtSignature deduplication" {
         const first_opts_json = try Helper.snapshot(arena, actual_val);
         var replay2 = GatewayReplayBuilder{ .alloc = alloc };
         defer replay2.deinit();
-        const rerun_start_json = try std.fmt.allocPrint(arena, "{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{first_opts_json});
+        const rerun_start_json = try arena.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{first_opts_json});
         const rerun_start = try std.json.parseFromSlice(std.json.Value, alloc, rerun_start_json, .{});
         defer rerun_start.deinit();
         try replay2.observe(rerun_start.value, 0, false);
