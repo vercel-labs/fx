@@ -707,6 +707,19 @@
       },
       "why": "Fuzz target cert_chain_check covering src/core/shared/cert_chain_check.zig."
     },
+    "fuzz:cert_name_constraints": {
+      "covers": [
+        "src/core/shared/cert_chain_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cert_name_constraints/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cert_name_constraints"
+      },
+      "why": "Fuzz target cert_name_constraints covering src/core/shared/cert_chain_check.zig."
+    },
     "fuzz:cert_der_check": {
       "covers": [
         "src/core/shared/cert_der_check.zig"

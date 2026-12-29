@@ -1597,6 +1597,12 @@
       "iterations": 200000
     },
     {
+      "name": "cert_name_constraints",
+      "module": "fx",
+      "test": "cert_name_constraints: decoders accept or refuse arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "cert_der_check",
       "module": "fx",
       "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",

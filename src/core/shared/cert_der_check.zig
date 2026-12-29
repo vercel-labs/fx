@@ -689,6 +689,16 @@ test "std_cert_der_bounds: TLS 1.2 handshake rejects malformed peer DER and mism
         try appendTls12Record(&wire, alloc, 0x0e, "");
         try std.testing.expectError(error.InvalidEncoding, runInMemoryTls12(alloc, wire.items, &bundle, .no_verification, now_sec));
     }
+
+    // 5. Duplicate Certificate handshake messages are rejected in both .certificate and .trust_chain_established states.
+    for ([_]bool{ false, true }) |send_valid_first| {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        try appendTls12Record(&wire, alloc, 0x02, &server_hello);
+        if (send_valid_first) try appendCert(&wire, alloc, rsa_ca) else try appendTls12Record(&wire, alloc, 0x0b, "\x00\x00\x00");
+        try appendCert(&wire, alloc, rsa_ca);
+        try std.testing.expectError(error.TlsUnexpectedMessage, runInMemoryTls12(alloc, wire.items, &bundle, .no_verification, now_sec));
+    }
 }
 
 test "std_cert_der_bounds: fixed-seed mutations never panic std Certificate parsers" {

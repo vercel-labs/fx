@@ -2987,6 +2987,122 @@ describe("custom connection behind a private CA", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 120000);
+
+  async function runNameConstraintCases(
+    cases: Array<{ name: string; rootNc?: string; interNc?: string; leafSan: string; accept: boolean }>,
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-cert-nc-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args.join(" ")} failed: ${res.stderr}`);
+    };
+    const key = join(dir, "ec.key");
+    ossl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key]);
+    let seq = 0;
+    const makeCert = (name: string, exts: string[], ca?: string) => {
+      const cnf = join(dir, `${name}.cnf`);
+      const pem = join(dir, `${name}.pem`);
+      if (!ca) {
+        writeFileSync(cnf, `[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=${name}\n[ext]\n${exts.join("\n")}\n`);
+        ossl(["req", "-x509", "-new", "-key", key, "-days", "2", "-sha256", "-config", cnf, "-out", pem]);
+      } else {
+        const csr = join(dir, `${name}.csr`);
+        writeFileSync(cnf, exts.join("\n") + "\n");
+        ossl(["req", "-new", "-key", key, "-subj", `/CN=${name}`, "-out", csr]);
+        ossl(["x509", "-req", "-in", csr, "-CA", ca, "-CAkey", key, "-set_serial", `${++seq}`, "-days", "2", "-sha256", "-extfile", cnf, "-out", pem]);
+      }
+      return { path: pem, pem: readFileSync(pem, "utf8") };
+    };
+    const keyPem = readFileSync(key, "utf8");
+    const f = fixture();
+    const failures: string[] = [];
+    try {
+      for (const c of cases) {
+        const caBase = ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign"];
+        const root = makeCert(`${c.name}-r`, c.rootNc ? [...caBase, `nameConstraints=${c.rootNc}`] : caBase);
+        const inter = c.interNc ? makeCert(`${c.name}-i`, [...caBase, `nameConstraints=${c.interNc}`], root.path) : null;
+        const leaf = makeCert(`${c.name}-l`, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=serverAuth", `subjectAltName=${c.leafSan}`], (inter ?? root).path);
+        let hits = 0;
+        const tls = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          tls: { cert: inter ? leaf.pem + inter.pem : leaf.pem, key: keyPem },
+          async fetch(req) { hits += 1; return completion((await req.json()).model, "ok"); },
+        });
+        const tracePath = join(dir, `trace-${c.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+        f.save();
+        try {
+          if (c.accept) {
+            const run = await runFx(["ask", "--json", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: { ...f.env, SSL_CERT_FILE: root.path, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" },
+              timeoutMs: 15000,
+            });
+            if (run.code !== 0 || hits !== 1 || JSON.parse(run.stdout).output !== "ok") {
+              failures.push(`${c.name}: expected accept, got code=${run.code} hits=${hits} stderr=${run.stderr.trim()}`);
+            }
+          } else {
+            let exited = false;
+            const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: fxChildEnv({ ...f.env, SSL_CERT_FILE: root.path, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            child.exited.then(() => { exited = true; });
+            const sawTlsErr = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("err=TlsInitializationFailed");
+            await waitForCondition(() => hits > 0 || exited || sawTlsErr(), 10000);
+            if (!exited) child.kill("SIGTERM");
+            await child.exited;
+            if (hits !== 0 || !sawTlsErr()) failures.push(`${c.name} (${tracePath}): expected reject, got hits=${hits} saw=${sawTlsErr()}`);
+          }
+        } finally {
+          tls.stop(true);
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("certificate nameConstraints enforce DNS and IP limits across intermediates and anchors", async () => {
+    const lo = "127.0.0.1/255.255.255.255";
+    const lo8 = "127.0.0.0/255.0.0.0";
+    const v6 = "::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+    await runNameConstraintCases([
+      { name: "inter-perm-ip-ok", interNc: `critical,permitted;IP:${lo8}`, leafSan: "IP:127.0.0.1", accept: true },
+      { name: "inter-excl-ip-deny", interNc: `critical,excluded;IP:${lo8}`, leafSan: "IP:127.0.0.1", accept: false },
+      { name: "anchor-perm-ip-deny", rootNc: "critical,permitted;IP:10.0.0.0/255.0.0.0", leafSan: "IP:127.0.0.1", accept: false },
+      { name: "anchor-noncrit-deny", rootNc: `excluded;IP:${lo}`, leafSan: "IP:127.0.0.1", accept: false },
+      { name: "dns-leading-dot-ok", interNc: "critical,permitted;DNS:.example.test", leafSan: "IP:127.0.0.1,DNS:api.example.test", accept: true },
+      { name: "dns-leading-dot-apex-deny", interNc: "critical,permitted;DNS:.example.test", leafSan: "IP:127.0.0.1,DNS:example.test", accept: false },
+      { name: "dns-wildcard-excl-sub-deny", interNc: "critical,excluded;DNS:sub.example.test", leafSan: "IP:127.0.0.1,DNS:*.example.test", accept: false },
+      { name: "dns-partial-label-deny", interNc: "critical,permitted;DNS:example.test", leafSan: "IP:127.0.0.1,DNS:notexample.test", accept: false },
+      { name: "ipv4-perm-blocks-ipv6", interNc: `critical,permitted;IP:${lo}`, leafSan: "IP:127.0.0.1,IP:::1", accept: false },
+      { name: "ipv4-and-ipv6-perm-ok", interNc: `critical,permitted;IP:${lo},permitted;IP:${v6}`, leafSan: "IP:127.0.0.1,IP:::1", accept: true },
+    ]);
+  }, 120000);
+
+  test("fixed-seed randomized nameConstraints chains match expected verdicts", async () => {
+    let s = 0x20261229;
+    const next = (n: number) => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s % n; };
+    const doms = ["a.test", "sub.a.test", "b.test", "not-a.test"];
+    const cases = Array.from({ length: 8 }, (_, i) => {
+      const onRoot = next(2) === 1;
+      const crit = next(2) === 1;
+      const excl = next(2) === 1;
+      const strict = next(2) === 1;
+      const dom = doms[next(doms.length)];
+      const constraint = strict ? ".a.test" : "a.test";
+      const matched = strict ? dom.endsWith(".a.test") : dom === "a.test" || dom.endsWith(".a.test");
+      const nc = `${crit ? "critical," : ""}${excl ? "excluded" : "permitted"};DNS:${constraint}`;
+      return { name: `seed-${i}`, ...(onRoot ? { rootNc: nc } : { interNc: nc }), leafSan: `IP:127.0.0.1,DNS:${dom}`, accept: excl ? !matched : matched };
+    });
+    await runNameConstraintCases(cases);
+  }, 120000);
 });
 
 describe("custom connection command auth", () => {

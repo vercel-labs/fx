@@ -4,15 +4,19 @@
 //! as `std/crypto/Certificate/chain_check.zig`, so production TLS handshakes
 //! and unit/fuzz tests compile the same source.
 //!
-//! Checks `basicConstraints`, `keyUsage`, `extKeyUsage`, and `pathLenConstraint`
-//! per RFC 5280 for server authentication. Other extensions (including
-//! `nameConstraints` and unrecognized critical extensions) are left untouched
-//! here and handled in a separate change.
+//! Checks `basicConstraints`, `keyUsage`, `extKeyUsage`, `pathLenConstraint`,
+//! and DNS/IP `nameConstraints` per RFC 5280 for server authentication.
+//! Unrecognized critical extensions are left untouched here and handled in a
+//! separate change.
 const std = @import("std");
 
 /// Upper bound on server-sent certificates inspected before reaching a trust
 /// anchor. Prevents unbounded loops over self-issued intermediates.
 pub const max_chain_certs: usize = 16;
+/// Upper bound on name-constraint scan and comparison steps per chain.
+pub const max_name_constraint_checks: usize = 250_000;
+/// Maximum DNS name length accepted by `nameConstraints` (RFC 1035).
+const max_dns_name_len: usize = 255;
 
 pub const Error = error{
     InvalidCertificate,
@@ -20,6 +24,8 @@ pub const Error = error{
     KeyUsageNotAllowed,
     PathLengthExceeded,
     ExtendedKeyUsageNotAllowed,
+    NameConstraintNotAllowed,
+    NameConstraintLimitExceeded,
 };
 
 const tag_boolean: u8 = 0x01;
@@ -28,13 +34,23 @@ const tag_bit_string: u8 = 0x03;
 const tag_octet_string: u8 = 0x04;
 const tag_oid: u8 = 0x06;
 const tag_sequence: u8 = 0x30;
-const tag_version_explicit: u8 = 0xa0;
+const tag_set: u8 = 0x31;
+const tag_ctx_min: u8 = 0x80;
 const tag_issuer_unique_id: u8 = 0x81;
 const tag_subject_unique_id: u8 = 0x82;
+const tag_ctx_dns: u8 = 0x82;
+const tag_ctx_ip: u8 = 0x87;
+const tag_version_explicit: u8 = 0xa0;
+const tag_ctx_permitted: u8 = 0xa0;
+const tag_ctx_excluded: u8 = 0xa1;
 const tag_extensions_explicit: u8 = 0xa3;
 
+const oid_common_name = [_]u8{ 0x55, 0x04, 0x03 };
+const oid_san_obsolete = [_]u8{ 0x55, 0x1d, 0x07 };
 const oid_key_usage = [_]u8{ 0x55, 0x1d, 0x0f };
+const oid_san = [_]u8{ 0x55, 0x1d, 0x11 };
 const oid_basic_constraints = [_]u8{ 0x55, 0x1d, 0x13 };
+const oid_name_constraints = [_]u8{ 0x55, 0x1d, 0x1e };
 const oid_ext_key_usage = [_]u8{ 0x55, 0x1d, 0x25 };
 const oid_eku_server_auth = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
 const oid_eku_any = [_]u8{ 0x55, 0x1d, 0x25, 0x00 };
@@ -53,6 +69,10 @@ const Constraints = struct {
     key_usage_bits: ?u8 = null,
     has_eku: bool = false,
     eku_allows_server_auth: bool = false,
+    has_unique_id: bool = false,
+    subject: []const u8 = "",
+    san: ?[]const u8 = null,
+    name_constraints: ?[]const u8 = null,
 };
 
 const Element = struct {
@@ -139,21 +159,24 @@ fn parseConstraints(der: []const u8) Error!Constraints {
     const subject = try readTagged(der, validity.end, tbs.end, tag_sequence);
     const spki = try readTagged(der, subject.end, tbs.end, tag_sequence);
 
+    var out: Constraints = .{ .subject = der[subject.start..subject.end] };
     var pos = spki.end;
     if (version == 0) {
         if (pos != tbs.end) return error.InvalidCertificate;
-        return .{};
+        return out;
     }
 
     if (pos < tbs.end and der[pos] == tag_issuer_unique_id) {
         const uid = try readElement(der, pos, tbs.end);
+        out.has_unique_id = true;
         pos = uid.end;
     }
     if (pos < tbs.end and der[pos] == tag_subject_unique_id) {
         const uid = try readElement(der, pos, tbs.end);
+        out.has_unique_id = true;
         pos = uid.end;
     }
-    if (pos == tbs.end) return .{};
+    if (pos == tbs.end) return out;
 
     if (version < 2) return error.InvalidCertificate;
     const outer_ext = try readTagged(der, pos, tbs.end, tag_extensions_explicit);
@@ -162,7 +185,6 @@ fn parseConstraints(der: []const u8) Error!Constraints {
     const extensions = try readTagged(der, outer_ext.start, outer_ext.end, tag_sequence);
     if (extensions.end != outer_ext.end) return error.InvalidCertificate;
 
-    var out: Constraints = .{};
     var ext_pos = extensions.start;
     while (ext_pos < extensions.end) {
         const ext = try readTagged(der, ext_pos, extensions.end, tag_sequence);
@@ -194,9 +216,232 @@ fn parseConstraints(der: []const u8) Error!Constraints {
             if (out.has_eku) return error.InvalidCertificate;
             out.has_eku = true;
             out.eku_allows_server_auth = try parseExtKeyUsage(value);
+        } else if (std.mem.eql(u8, oid, &oid_san_obsolete)) {
+            return error.InvalidCertificate;
+        } else if (std.mem.eql(u8, oid, &oid_san)) {
+            if (out.san != null) return error.InvalidCertificate;
+            out.san = try parseSan(value);
+        } else if (std.mem.eql(u8, oid, &oid_name_constraints)) {
+            if (out.name_constraints != null) return error.InvalidCertificate;
+            out.name_constraints = value;
         }
     }
     return out;
+}
+
+const ParsedNc = struct {
+    permitted: ?[]const u8 = null,
+    excluded: ?[]const u8 = null,
+    has_perm_dns: bool = false,
+    has_perm_ip: bool = false,
+};
+
+/// Enforces `issuer_der`'s DNS/IP `nameConstraints` against `subjects` (index 0
+/// is the leaf; rest are non-self-issued intermediates) and optional `host`.
+pub fn checkNameConstraints(issuer_der: []const u8, subjects: []const []const u8, host: ?[]const u8, budget: *usize) Error!void {
+    const nc_bytes = (try parseConstraints(issuer_der)).name_constraints orelse return;
+    const nc = try parseNameConstraints(nc_bytes, budget);
+    for (subjects, 0..) |sub_der, idx| {
+        const sub = try parseConstraints(sub_der);
+        if (sub.san) |san| {
+            var pos: usize = 0;
+            while (pos < san.len) {
+                try spendBudget(budget);
+                const g = try readElement(san, pos, san.len);
+                pos = g.end;
+                const body = san[g.start..g.end];
+                if (g.tag == tag_ctx_dns) try checkDnsEntry(nc, body, budget) else if (g.tag == tag_ctx_ip) {
+                    if (body.len != 4 and body.len != 16) return error.InvalidCertificate;
+                    try checkConstraint(nc, true, body, budget);
+                }
+            }
+        }
+        if (idx == 0 and (sub.san == null or sub.has_unique_id)) try checkSubjectCns(nc, sub.subject, budget);
+    }
+    if (host) |h| {
+        var ip_buf: [16]u8 = undefined;
+        if (parseIpLiteral(h, &ip_buf)) |ip| try checkConstraint(nc, true, ip, budget) else try checkConstraint(nc, false, try normalizeDnsName(h), budget);
+    }
+}
+
+fn spendBudget(budget: *usize) Error!void {
+    if (budget.* == 0) return error.NameConstraintLimitExceeded;
+    budget.* -= 1;
+}
+
+fn isBadDnsIpTag(tag: u8) bool {
+    return (tag & 0x1f) == 2 or (tag & 0x1f) == 7;
+}
+
+fn hasBadDots(s: []const u8) bool {
+    return s.len == 0 or s[0] == '.' or s[s.len - 1] == '.' or std.mem.find(u8, s, "..") != null;
+}
+
+fn parseSan(bytes: []const u8) Error![]const u8 {
+    const seq = try readTagged(bytes, 0, bytes.len, tag_sequence);
+    if (seq.end != bytes.len or seq.start == seq.end) return error.InvalidCertificate;
+    var pos = seq.start;
+    while (pos < seq.end) {
+        const g = try readElement(bytes, pos, seq.end);
+        pos = g.end;
+        if (g.tag != tag_ctx_dns and g.tag != tag_ctx_ip and isBadDnsIpTag(g.tag)) return error.InvalidCertificate;
+    }
+    return bytes[seq.start..seq.end];
+}
+
+fn parseNameConstraints(bytes: []const u8, budget: *usize) Error!ParsedNc {
+    const seq = try readTagged(bytes, 0, bytes.len, tag_sequence);
+    if (seq.end != bytes.len) return error.InvalidCertificate;
+    var nc: ParsedNc = .{};
+    var pos = seq.start;
+    for ([_]struct { u8, bool, *?[]const u8 }{ .{ tag_ctx_permitted, true, &nc.permitted }, .{ tag_ctx_excluded, false, &nc.excluded } }) |slot| {
+        if (pos < seq.end and bytes[pos] == slot[0]) {
+            const e = try readElement(bytes, pos, seq.end);
+            slot[2].* = bytes[e.start..e.end];
+            try validateSubtrees(bytes[e.start..e.end], slot[1], &nc, budget);
+            pos = e.end;
+        }
+    }
+    if (pos != seq.end or (nc.permitted == null and nc.excluded == null)) return error.InvalidCertificate;
+    return nc;
+}
+
+fn validateSubtrees(bytes: []const u8, is_perm: bool, nc: *ParsedNc, budget: *usize) Error!void {
+    if (bytes.len == 0) return error.InvalidCertificate;
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        try spendBudget(budget);
+        const st = try readTagged(bytes, pos, bytes.len, tag_sequence);
+        pos = st.end;
+        const base = try readElement(bytes, st.start, st.end);
+        var sp = base.end;
+        if (sp < st.end and bytes[sp] == tag_ctx_min) {
+            const min_e = try readElement(bytes, sp, st.end);
+            if (try parseNonNegativeInteger(bytes[min_e.start..min_e.end]) != 0) return error.InvalidCertificate;
+            sp = min_e.end;
+        }
+        if (sp != st.end) return error.InvalidCertificate;
+        const body = bytes[base.start..base.end];
+        if (base.tag == tag_ctx_dns) {
+            try validateDnsConstraint(body);
+            if (is_perm) nc.has_perm_dns = true;
+        } else if (base.tag == tag_ctx_ip) {
+            if ((body.len != 8 and body.len != 32) or !isContiguousMask(body[body.len / 2 ..])) return error.InvalidCertificate;
+            if (is_perm) nc.has_perm_ip = true;
+        } else if (isBadDnsIpTag(base.tag)) return error.InvalidCertificate;
+    }
+}
+
+fn checkSubjectCns(nc: ParsedNc, subject: []const u8, budget: *usize) Error!void {
+    var pos: usize = 0;
+    while (pos < subject.len) {
+        const rdn = try readTagged(subject, pos, subject.len, tag_set);
+        pos = rdn.end;
+        var rpos = rdn.start;
+        while (rpos < rdn.end) {
+            try spendBudget(budget);
+            const atav = try readTagged(subject, rpos, rdn.end, tag_sequence);
+            rpos = atav.end;
+            const oid = try readTagged(subject, atav.start, atav.end, tag_oid);
+            const val = try readElement(subject, oid.end, atav.end);
+            if (val.end != atav.end) return error.InvalidCertificate;
+            if (std.mem.eql(u8, subject[oid.start..oid.end], &oid_common_name) and val.start < val.end) {
+                try checkDnsEntry(nc, subject[val.start..val.end], budget);
+            }
+        }
+    }
+}
+
+fn parseIpLiteral(raw: []const u8, buf: *[16]u8) ?[]const u8 {
+    if (std.Io.net.Ip4Address.parse(raw, 0)) |v4| {
+        buf[0..4].* = v4.bytes;
+        return buf[0..4];
+    } else |_| if (std.Io.net.Ip6Address.parse(raw, 0)) |v6| {
+        buf.* = v6.bytes;
+        return buf;
+    } else |_| return null;
+}
+
+fn checkDnsEntry(nc: ParsedNc, raw: []const u8, budget: *usize) Error!void {
+    var ip_buf: [16]u8 = undefined;
+    if (parseIpLiteral(raw, &ip_buf)) |ip| try checkConstraint(nc, true, ip, budget);
+    try checkConstraint(nc, false, try normalizeDnsName(raw), budget);
+}
+
+fn checkConstraint(nc: ParsedNc, is_ip: bool, needle: []const u8, budget: *usize) Error!void {
+    if (nc.excluded) |ex| if (try anySubtreeMatches(ex, is_ip, needle, true, budget)) return error.NameConstraintNotAllowed;
+    const has_perm = if (is_ip) nc.has_perm_ip else nc.has_perm_dns;
+    if (has_perm and !try anySubtreeMatches(nc.permitted.?, is_ip, needle, false, budget)) return error.NameConstraintNotAllowed;
+}
+
+fn anySubtreeMatches(list: []const u8, is_ip: bool, needle: []const u8, is_excluded: bool, budget: *usize) Error!bool {
+    var pos: usize = 0;
+    while (pos < list.len) {
+        try spendBudget(budget);
+        const st = try readTagged(list, pos, list.len, tag_sequence);
+        pos = st.end;
+        const base = try readElement(list, st.start, st.end);
+        const body = list[base.start..base.end];
+        if (is_ip and base.tag == tag_ctx_ip and ipMatches(needle, body)) return true;
+        if (!is_ip and base.tag == tag_ctx_dns and dnsMatches(needle, body, is_excluded)) return true;
+    }
+    return false;
+}
+
+fn validateDnsConstraint(raw: []const u8) Error!void {
+    if (raw.len > max_dns_name_len) return error.InvalidCertificate;
+    if (raw.len == 0) return;
+    for (raw) |c| if (c <= 0x20 or c >= 0x7f or c == '*') return error.InvalidCertificate;
+    if (hasBadDots(if (raw[0] == '.') raw[1..] else raw)) return error.InvalidCertificate;
+}
+
+fn normalizeDnsName(raw: []const u8) Error![]const u8 {
+    if (raw.len > max_dns_name_len) return error.InvalidCertificate;
+    const s = if (raw.len > 0 and raw[raw.len - 1] == '.') raw[0 .. raw.len - 1] else raw;
+    if (hasBadDots(s)) return error.InvalidCertificate;
+    for (s) |c| if (c < 0x20 or c >= 0x7f) return error.InvalidCertificate;
+    if (std.mem.findScalar(u8, s, '*')) |star| {
+        if (star != 0 or s.len < 3 or s[1] != '.' or std.mem.findScalar(u8, s[2..], '*') != null) return error.InvalidCertificate;
+    }
+    return s;
+}
+
+fn dnsMatches(name: []const u8, raw_constraint: []const u8, is_excluded: bool) bool {
+    const strict = raw_constraint.len > 0 and raw_constraint[0] == '.';
+    const c = if (strict) raw_constraint[1..] else raw_constraint;
+    if (c.len == 0) return true;
+    if (!std.mem.startsWith(u8, name, "*.")) return dnsInSubtree(name, c, strict);
+    const base = name[2..];
+    if (dnsInSubtree(base, c, false)) return true;
+    return is_excluded and !strict and c.len > base.len + 1 and c[c.len - base.len - 1] == '.' and
+        std.ascii.eqlIgnoreCase(c[c.len - base.len ..], base) and std.mem.findScalar(u8, c[0 .. c.len - base.len - 1], '.') == null;
+}
+
+fn dnsInSubtree(name: []const u8, c: []const u8, strict: bool) bool {
+    if (name.len < c.len or !std.ascii.eqlIgnoreCase(name[name.len - c.len ..], c)) return false;
+    return if (name.len == c.len) !strict else name[name.len - c.len - 1] == '.';
+}
+
+fn ipMatches(ip: []const u8, constraint: []const u8) bool {
+    const half = constraint.len / 2;
+    if (ip.len != half) return false;
+    for (ip, constraint[0..half], constraint[half..]) |b, net_b, mask_b| {
+        if ((b & mask_b) != (net_b & mask_b)) return false;
+    }
+    return true;
+}
+
+fn isContiguousMask(mask: []const u8) bool {
+    var seen_zero = false;
+    for (mask) |b| {
+        if (seen_zero) {
+            if (b != 0) return false;
+        } else if (b != 0xff) {
+            seen_zero = true;
+            if ((~b & (~b +% 1)) != 0) return false;
+        }
+    }
+    return true;
 }
 
 fn parseBasicConstraints(bytes: []const u8) Error!BasicConstraints {
@@ -323,6 +568,7 @@ fn wrapTlv(alloc: std.mem.Allocator, tag: u8, body: []const u8) ![]u8 {
 const SynthOptions = struct {
     version: u8 = 2,
     include_unique_ids: bool = false,
+    subject_body: []const u8 = "",
     extensions: []const []const u8 = &.{},
     trailing_byte: bool = false,
 };
@@ -346,7 +592,7 @@ fn buildSynthCert(alloc: std.mem.Allocator, opts: SynthOptions) ![]u8 {
     try appendTlv(&tbs, alloc, tag_sequence, &.{});
     try appendTlv(&tbs, alloc, tag_sequence, &.{});
     try appendTlv(&tbs, alloc, tag_sequence, &.{});
-    try appendTlv(&tbs, alloc, tag_sequence, &.{});
+    try appendTlv(&tbs, alloc, tag_sequence, opts.subject_body);
     try appendTlv(&tbs, alloc, tag_sequence, &.{});
     if (opts.include_unique_ids) {
         try appendTlv(&tbs, alloc, tag_issuer_unique_id, &.{ 0x00, 0xaa });
@@ -642,4 +888,183 @@ fn fuzzCertChainCheck(_: void, smith: *std.testing.Smith) anyerror!void {
     _ = checkIntermediate(bytes, 0) catch {}; // Fuzzer checks total crash-freedom; refusal is a valid outcome.
     _ = checkIntermediate(bytes, 3) catch {}; // Fuzzer checks total crash-freedom; refusal is a valid outcome.
     _ = checkTrustAnchor(bytes, 0) catch {}; // Fuzzer checks total crash-freedom; refusal is a valid outcome.
+}
+
+const nc_oid_san = &oid_san;
+const nc_oid_san_old = &oid_san_obsolete;
+const nc_oid_nc = &oid_name_constraints;
+
+const callNc = checkNameConstraints;
+
+fn makeDnCns(a: std.mem.Allocator, cns: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (cns) |cn| {
+        var atav: std.ArrayList(u8) = .empty;
+        try appendTlv(&atav, a, tag_oid, "\x55\x04\x03");
+        try appendTlv(&atav, a, 0x0c, cn);
+        try appendTlv(&out, a, 0x31, try wrapTlv(a, tag_sequence, atav.items));
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn makeSanExt(a: std.mem.Allocator, items: []const struct { u8, []const u8 }) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    for (items) |it| try appendTlv(&body, a, it[0], it[1]);
+    return buildExtension(a, nc_oid_san, false, try wrapTlv(a, tag_sequence, body.items));
+}
+
+fn makeNcExt(a: std.mem.Allocator, crit: bool, perm: []const struct { u8, []const u8 }, excl: []const struct { u8, []const u8 }) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    for ([_]struct { u8, []const struct { u8, []const u8 } }{ .{ 0xa0, perm }, .{ 0xa1, excl } }) |grp| {
+        if (grp[1].len == 0) continue;
+        var list: std.ArrayList(u8) = .empty;
+        for (grp[1]) |it| try appendTlv(&list, a, tag_sequence, try wrapTlv(a, it[0], it[1]));
+        try appendTlv(&body, a, grp[0], list.items);
+    }
+    return buildExtension(a, nc_oid_nc, crit, try wrapTlv(a, tag_sequence, body.items));
+}
+
+test "cert_chain_check: nameConstraints enforces DNS, IP, CN fallback, parser differentials, and budget" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bc_ca = try buildExtension(a, &oid_basic_constraints, true, "\x30\x03\x01\x01\xff");
+    const v4_10 = "\x0a\x00\x00\x00\xff\x00\x00\x00";
+    const v4_127 = "\x7f\x00\x00\x00\xff\x00\x00\x00";
+    const v6_ip = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+    const v6_loop = v6_ip ++ "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff";
+
+    const dns_cases = [_]struct { []const u8, bool, []const u8, bool }{
+        .{ "example.com", false, "example.com", true },
+        .{ "example.com", false, "A.EXAMPLE.COM", true },
+        .{ "example.com", false, "a.b.example.com", true },
+        .{ "example.com", false, "notexample.com", false },
+        .{ "example.com", false, "a.example.com.", true },
+        .{ ".gr", false, "uni.gr", true },
+        .{ ".gr", false, "gr", false },
+        .{ "", false, "anything.test", true },
+        .{ "", true, "anything.test", false },
+        .{ "example.com", true, "example.com.", false },
+        .{ ".example.com", false, "*.example.com", true },
+        .{ "sub.example.com", false, "*.example.com", false },
+        .{ "sub.example.com", true, "*.example.com", false },
+        .{ "a.b.example.com", true, "*.example.com", true },
+        .{ ".example.com", true, "*.example.com", false },
+    };
+    for (dns_cases) |c| {
+        const nc = if (c[1]) try makeNcExt(a, true, &.{}, &.{.{ 0x82, c[0] }}) else try makeNcExt(a, true, &.{.{ 0x82, c[0] }}, &.{});
+        const ca = try buildSynthCert(a, .{ .extensions = &.{ bc_ca, nc } });
+        const leaf = try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x82, c[2] }})} });
+        var b: usize = 250_000;
+        try testing.expectEqual(c[3], if (callNc(ca, &.{leaf}, null, &b)) |_| true else |_| false);
+    }
+
+    // Non-critical HARICA-style constraint with rfc822Name ignored, IPv4/IPv6 CIDR & single has_permitted_ip.
+    const harica = try buildSynthCert(a, .{ .extensions = &.{ bc_ca, try makeNcExt(a, false, &.{ .{ 0x82, ".gr" }, .{ 0x81, ".gr" } }, &.{}) } });
+    var b: usize = 250_000;
+    try callNc(harica, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x82, "x.gr" }})} })}, "x.gr", &b);
+    try testing.expectError(error.NameConstraintNotAllowed, callNc(harica, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x82, "gr" }})} })}, null, &b));
+
+    const ca_ip = try buildSynthCert(a, .{ .extensions = &.{ bc_ca, try makeNcExt(a, true, &.{.{ 0x87, v4_10 }}, &.{}) } });
+    try callNc(ca_ip, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x87, "\x0a\x01\x02\x03" }})} })}, "10.1.2.3", &b);
+    try testing.expectError(error.NameConstraintNotAllowed, callNc(ca_ip, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x87, "\x7f\x00\x00\x01" }})} })}, null, &b));
+    try testing.expectError(error.NameConstraintNotAllowed, callNc(ca_ip, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x87, v6_ip }})} })}, null, &b));
+    const ca_v6 = try buildSynthCert(a, .{ .extensions = &.{ bc_ca, try makeNcExt(a, true, &.{.{ 0x87, v6_loop }}, &.{}) } });
+    try callNc(ca_v6, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x87, v6_ip }})} })}, "::1", &b);
+
+    // IP literal in dNSName/CN/host under excluded IP; verify_host IP not checked against DNS permitted.
+    const ca_no127 = try buildSynthCert(a, .{ .extensions = &.{ bc_ca, try makeNcExt(a, true, &.{.{ 0x82, "example.com" }}, &.{.{ 0x87, v4_127 }}) } });
+    try callNc(ca_no127, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x87, "\x0a\x00\x00\x01" }})} })}, "10.0.0.1", &b);
+    try testing.expectError(error.NameConstraintNotAllowed, callNc(ca_no127, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x82, "127.0.0.1" }})} })}, null, &b));
+    try testing.expectError(error.NameConstraintNotAllowed, callNc(ca_no127, &.{try buildSynthCert(a, .{ .subject_body = try makeDnCns(a, &.{"127.0.0.1"}) })}, null, &b));
+    try testing.expectError(error.NameConstraintNotAllowed, callNc(ca_no127, &.{try buildSynthCert(a, .{})}, "127.0.0.1", &b));
+
+    // CN fallback: absent SAN checks all CNs; present SAN skips CN unless uniqueID present; intermediate skips CN, checks SAN.
+    const ca_ex = try buildSynthCert(a, .{ .extensions = &.{ bc_ca, try makeNcExt(a, true, &.{.{ 0x82, "example.com" }}, &.{}) } });
+    try callNc(ca_ex, &.{try buildSynthCert(a, .{ .subject_body = try makeDnCns(a, &.{"ok.example.com"}) })}, null, &b);
+    try testing.expectError(error.NameConstraintNotAllowed, callNc(ca_ex, &.{try buildSynthCert(a, .{ .subject_body = try makeDnCns(a, &.{ "ok.example.com", "evil.com" }) })}, null, &b));
+    const san_ok = try makeSanExt(a, &.{.{ 0x82, "ok.example.com" }});
+    try callNc(ca_ex, &.{try buildSynthCert(a, .{ .subject_body = try makeDnCns(a, &.{"Evil Inc"}), .extensions = &.{san_ok} })}, null, &b);
+    try testing.expectError(error.NameConstraintNotAllowed, callNc(ca_ex, &.{try buildSynthCert(a, .{ .include_unique_ids = true, .subject_body = try makeDnCns(a, &.{"evil.com"}), .extensions = &.{san_ok} })}, null, &b));
+    const inter_cn = try buildSynthCert(a, .{ .subject_body = try makeDnCns(a, &.{"Corp Sub CA"}), .extensions = &.{bc_ca} });
+    const inter_bad_san = try buildSynthCert(a, .{ .extensions = &.{ bc_ca, try makeSanExt(a, &.{.{ 0x82, "evil.com" }}) } });
+    try callNc(ca_ex, &.{ try buildSynthCert(a, .{ .extensions = &.{san_ok} }), inter_cn }, null, &b);
+    try testing.expectError(error.NameConstraintNotAllowed, callNc(ca_ex, &.{ try buildSynthCert(a, .{ .extensions = &.{san_ok} }), inter_bad_san }, null, &b));
+
+    // Parser differentials & malformed nameConstraints.
+    try testing.expectError(error.InvalidCertificate, checkLeaf(try buildSynthCert(a, .{ .extensions = &.{try buildExtension(a, nc_oid_san_old, false, "\x30\x05\x82\x03a.b")} }), true));
+    try testing.expectError(error.InvalidCertificate, checkLeaf(try buildSynthCert(a, .{ .extensions = &.{ san_ok, san_ok } }), true));
+    try testing.expectError(error.InvalidCertificate, checkLeaf(try buildSynthCert(a, .{ .extensions = &.{try buildExtension(a, nc_oid_san, false, "")} }), true));
+    try testing.expectError(error.InvalidCertificate, checkLeaf(try buildSynthCert(a, .{ .extensions = &.{try buildExtension(a, nc_oid_san, false, "\x30\x00")} }), true));
+    try testing.expectError(error.InvalidCertificate, checkLeaf(try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x02, "a.b" }})} }), true));
+    const multi_atav = try buildSynthCert(a, .{ .subject_body = "\x31\x0f\x30\x0d\x06\x03\x55\x04\x03\x0c\x01a\x06\x01\x01\x0c\x00" });
+    try testing.expectError(error.InvalidCertificate, callNc(ca_ex, &.{multi_atav}, null, &b));
+    const bad_nc = [_][]const u8{
+        "\x30\x00",                                         "\x30\x02\xa0\x00",                                                 "\x30\x02\xa1\x00",
+        "\x30\x0a\xa0\x08\x30\x06\x87\x04\x0a\x00\x00\x01", "\x30\x0e\xa0\x0c\x30\x0a\x87\x08\x0a\x00\x00\x00\xff\x00\xff\x00", "\x30\x0a\xa0\x08\x30\x06\x82\x01\x61\x80\x01\x01",
+        "\x30\x0a\xa0\x08\x30\x06\x82\x01\x61\x81\x01\x01", "\x30\x07\xa0\x05\x30\x03\x82\x01.",                                "\x30\x0a\xa0\x08\x30\x06\x82\x04a.b.",
+    };
+    for (bad_nc) |raw| {
+        const ca_bad = try buildSynthCert(a, .{ .extensions = &.{ bc_ca, try buildExtension(a, nc_oid_nc, true, raw) } });
+        try testing.expectError(error.InvalidCertificate, callNc(ca_bad, &.{try buildSynthCert(a, .{})}, null, &b));
+    }
+    const nc_one = try makeNcExt(a, true, &.{.{ 0x82, "a.com" }}, &.{});
+    try testing.expectError(error.InvalidCertificate, callNc(try buildSynthCert(a, .{ .extensions = &.{ bc_ca, nc_one, nc_one } }), &.{}, null, &b));
+
+    // DoS cap & max_dns_name_len.
+    var tight: usize = 3;
+    try testing.expectError(error.NameConstraintLimitExceeded, callNc(ca_ex, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{ .{ 0x82, "a.example.com" }, .{ 0x82, "b.example.com" }, .{ 0x82, "c.example.com" } })} })}, null, &tight));
+    const long_name: [256]u8 = @splat('a');
+    try testing.expectError(error.InvalidCertificate, callNc(ca_ex, &.{try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x82, &long_name }})} })}, null, &b));
+}
+
+test "cert_chain_check: fixed-seed nameConstraints match reference oracle" {
+    var prng = std.Random.DefaultPrng.init(0x20261229);
+    const r = prng.random();
+    const doms = [_][]const u8{ "a.test", "b.test", "sub.a.test", "not-a.test" };
+    const cons = [_][]const u8{ "a.test", ".a.test", "b.test", "sub.a.test" };
+    for (0..100) |_| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const has_p = r.boolean();
+        const has_e = r.boolean() or !has_p;
+        const pc = cons[r.uintLessThan(usize, cons.len)];
+        const ec = cons[r.uintLessThan(usize, cons.len)];
+        const d = doms[r.uintLessThan(usize, doms.len)];
+        const nc = try makeNcExt(a, r.boolean(), if (has_p) &.{.{ 0x82, pc }} else &.{}, if (has_e) &.{.{ 0x82, ec }} else &.{});
+        const ca = try buildSynthCert(a, .{ .extensions = &.{ try buildExtension(a, &oid_basic_constraints, true, "\x30\x03\x01\x01\xff"), nc } });
+        const leaf = try buildSynthCert(a, .{ .extensions = &.{try makeSanExt(a, &.{.{ 0x82, d }})} });
+        const refMatch = struct {
+            fn f(name: []const u8, c: []const u8) bool {
+                const strict = c[0] == '.';
+                const s = if (strict) c[1..] else c;
+                if (std.mem.eql(u8, name, s)) return !strict;
+                return name.len > s.len and name[name.len - s.len - 1] == '.' and std.mem.eql(u8, name[name.len - s.len ..], s);
+            }
+        }.f;
+        const want = (!has_p or refMatch(d, pc)) and (!has_e or !refMatch(d, ec));
+        var b: usize = 10_000;
+        try testing.expectEqual(want, if (callNc(ca, &.{leaf}, d, &b)) |_| true else |_| false);
+    }
+}
+
+test "cert_name_constraints: decoders accept or refuse arbitrary bytes without crashing" {
+    try std.testing.fuzz({}, fuzzNameConstraints, .{
+        .corpus = &(@import("fuzz_seed").slices(.{ "", "\x00\x30\x00", "\x02\x30\x00\x30\x00" }) ++ @import("fuzz_corpus").cert_name_constraints.*),
+    });
+}
+
+test "cert_name_constraints: saved fuzz inputs fit within the fuzz buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cert_name_constraints, fuzz_buffer_bytes);
+}
+
+fn fuzzNameConstraints(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [fuzz_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..@intCast(smith.slice(&buffer))];
+    if (raw.len < 2) return;
+    const s1 = @min(@as(usize, raw[0]) * 4, raw.len - 2);
+    const s2 = @min(s1 + @as(usize, raw[1]) * 4, raw.len - 2);
+    var b: usize = 4096;
+    _ = callNc(raw[2 .. 2 + s1], &.{raw[2 + s1 .. 2 + s2]}, raw[2 + s2 ..], &b) catch {}; // Fuzz target checks crash-freedom and bounded work; refusal is valid.
 }
