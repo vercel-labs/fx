@@ -575,9 +575,8 @@ const ObjectFormat = enum { sha1, sha256 };
 pub const IgnoreSettings = struct {
     /// Absolute path of the excludes file to read, or null for none.
     excludes_file: ?[]const u8,
-    /// Whether system or user config named the excludes file (not a relative
-    /// path joined to the worktree root), or it is git's default location, so
-    /// it is the user's own and a symlink is followed.
+    /// Whether system or user config named the excludes file, or it is git's
+    /// default location, so it is the user's own and a symlink is followed.
     excludes_file_follows_symlinks: bool,
     ignore_case: bool,
     object_format: ObjectFormat,
@@ -624,7 +623,6 @@ pub fn ignoreSettings(arena: Allocator, loaded: Loaded, context: *const Context)
         }
         if (std.Io.Dir.path.isAbsolute(raw)) break :blk raw;
         // git resolves a relative path from the worktree root, its cwd.
-        excludes_file_follows_symlinks = false;
         const layout = context.layout orelse break :blk null;
         break :blk try std.Io.Dir.path.join(arena, &.{ layout.worktree_root, raw });
     } else if (context.xdg_config_home) |xdg|
@@ -811,7 +809,14 @@ test "config gitdir patterns relative to the including file and relative exclude
     const settings = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
     const expected = try std.Io.Dir.path.join(arena, &.{ repo.context.layout.?.worktree_root, "relative/ignore" });
     try std.testing.expectEqualStrings(expected, settings.excludes_file.?);
-    try std.testing.expect(!settings.excludes_file_follows_symlinks);
+    try std.testing.expect(settings.excludes_file_follows_symlinks);
+    try writeTestFile(tmp.dir, "home/.gitconfig", "[include]\npath = inc.cfg\n");
+    try writeTestFile(tmp.dir, "home/inc.cfg", "[core]\nexcludesfile = relative/from-inc\n");
+    const glob_inc = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
+    try std.testing.expect(glob_inc.excludes_file_follows_symlinks);
+    try writeTestFile(tmp.dir, "home/.gitconfig", "[core]\nexcludesfile = relative/direct\n");
+    const glob_dir = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
+    try std.testing.expect(glob_dir.excludes_file_follows_symlinks);
     try writeTestFile(tmp.dir, "sys.cfg", "[core]\nexcludesfile = relative/sys\n");
     var sys_ctx = repo.context;
     sys_ctx.no_system = false;
@@ -820,7 +825,20 @@ test "config gitdir patterns relative to the including file and relative exclude
     const sys = try ignoreSettings(arena, try loadAll(arena, &sys_ctx), &sys_ctx);
     const expected_sys = try std.Io.Dir.path.join(arena, &.{ repo.context.layout.?.worktree_root, "relative/sys" });
     try std.testing.expectEqualStrings(expected_sys, sys.excludes_file.?);
-    try std.testing.expect(!sys.excludes_file_follows_symlinks);
+    try std.testing.expect(sys.excludes_file_follows_symlinks);
+
+    // Repository-scoped config and its includes never follow symlinks, even for relative paths.
+    try writeTestFile(tmp.dir, "home/projects/app/.git/config", "[core]\nexcludesfile = relative/local\n");
+    const local_set = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
+    try std.testing.expect(!local_set.excludes_file_follows_symlinks);
+    try writeTestFile(tmp.dir, "home/projects/app/.git/config", "[include]\npath = sub.cfg\n");
+    try writeTestFile(tmp.dir, "home/projects/app/.git/sub.cfg", "[core]\nexcludesfile = relative/local-inc\n");
+    const local_inc = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
+    try std.testing.expect(!local_inc.excludes_file_follows_symlinks);
+    try writeTestFile(tmp.dir, "home/projects/app/.git/config", "[extensions]\nworktreeConfig = true\n");
+    try writeTestFile(tmp.dir, "home/projects/app/.git/config.worktree", "[core]\nexcludesfile = relative/wt\n");
+    const wt_set = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
+    try std.testing.expect(!wt_set.excludes_file_follows_symlinks);
 }
 
 test "user config links are followed and repository config links are not" {

@@ -8,6 +8,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const git_config = @import("git_config.zig");
+const git_index = @import("git_index.zig");
 const layout = @import("layout.zig");
 const scan_mod = @import("scan.zig");
 const snapshot_mod = @import("snapshot.zig");
@@ -142,8 +143,9 @@ fn recordIgnoreSource(source: IgnoreSource, policy: IgnorePolicy, out: anytype, 
 }
 
 /// Reads `core.excludesFile` and `.git/info/exclude` for a remote run, keeping repository
-/// config, relative or workspace-local `core.excludesFile`, and `.git/info/exclude` strictly
-/// inside `workspace_root` without following symlinks. Read only; bytes belong to `arena`.
+/// config, repository-scoped `core.excludesFile`, and `.git/info/exclude` strictly inside
+/// `workspace_root` without following symlinks; system and user `core.excludesFile` follow
+/// symlinks. Read only; bytes belong to `arena`.
 pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error!IgnoreFiles {
     const io = io_mod.getIo();
     const fail: IgnoreFiles = .{ .unavailable = true };
@@ -178,33 +180,144 @@ pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error
     if (bad_cfg) return finishIgnoreFiles(fail, .config_unavailable);
     var result: IgnoreFiles = .{};
     if (settings.excludes_file) |path| {
-        if (bounded_read.containedRelative(root, path)) |rel| {
-            const out = try bounded_read.readContainedRel(arena, root_dir, rel, cap);
-            if (!recordIgnoreSource(.excludes_file, .contained, out, &result.excludes_file))
-                return finishIgnoreFiles(fail, .excludes_file_unavailable);
-        } else {
-            const nul = std.mem.findScalar(u8, path, 0) != null;
-            const pfx = root.len > 1 and std.mem.startsWith(u8, path, root) and
-                (path.len == root.len or path[root.len] == '/');
-            const can_follow = settings.excludes_file_follows_symlinks and !nul and !pfx and blk: {
-                if (!std.Io.Dir.path.isAbsolute(path)) break :blk true;
-                // Lexical only; does not resolve external symlink, case, or firmlink aliases of a user path.
-                const res = try std.Io.Dir.path.resolveAlloc(arena, &.{path});
-                break :blk !std.mem.eql(u8, res, root) and bounded_read.containedRelative(root, res) == null;
-            };
-            if (!can_follow) {
-                traceIgnoreSource(.excludes_file, .contained, .unavailable);
+        if (settings.excludes_file_follows_symlinks) {
+            if (std.mem.findScalar(u8, path, 0) != null) {
+                traceIgnoreSource(.excludes_file, .user_follow, .unavailable);
                 return finishIgnoreFiles(fail, .excludes_file_unavailable);
             }
             const out = try bounded_read.readUserAbsolute(arena, path, cap);
             if (!recordIgnoreSource(.excludes_file, .user_follow, out, &result.excludes_file))
                 return finishIgnoreFiles(fail, .excludes_file_unavailable);
+        } else if (bounded_read.containedRelative(root, path)) |rel| {
+            const out = try bounded_read.readContainedRel(arena, root_dir, rel, cap);
+            if (!recordIgnoreSource(.excludes_file, .contained, out, &result.excludes_file))
+                return finishIgnoreFiles(fail, .excludes_file_unavailable);
+        } else {
+            traceIgnoreSource(.excludes_file, .contained, .unavailable);
+            return finishIgnoreFiles(fail, .excludes_file_unavailable);
         }
     }
     const info_out = try bounded_read.readContainedRel(arena, common_dir, "info/exclude", cap);
     if (!recordIgnoreSource(.info_exclude, .contained, info_out, &result.info_exclude))
         return finishIgnoreFiles(fail, .info_exclude_unavailable);
     return finishIgnoreFiles(result, .ok);
+}
+
+const TrackedFilesReason = enum {
+    root_unavailable,
+    git_entry_unsafe,
+    git_entry_unavailable,
+    invalid_git_file,
+    no_repo,
+    git_dir_uncontained,
+    index_unavailable,
+};
+
+/// Tracked non-gitlink file paths relative to the workspace root, read without
+/// following symlinks. Call `deinit` to release all memory.
+const TrackedFiles = struct {
+    alloc: Allocator,
+    arena: std.heap.ArenaAllocator,
+    index_bytes: []const u8 = &.{},
+    paths: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn contains(self: *const TrackedFiles, rel_path: []const u8) bool {
+        return self.paths.contains(rel_path);
+    }
+
+    pub fn deinit(self: *TrackedFiles) void {
+        self.alloc.free(self.index_bytes);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+const TrackedFilesOutcome = union(enum) {
+    readable: TrackedFiles,
+    unreadable: TrackedFilesReason,
+};
+
+fn checkDotGitEntry(dir: std.Io.Dir) ?TrackedFilesReason {
+    const dot = dir.statFile(io_mod.getIo(), ".git", .{ .follow_symlinks = false }) catch |err| return switch (err) {
+        error.FileNotFound => null,
+        else => .git_entry_unavailable,
+    };
+    return if (dot.kind == .directory or dot.kind == .file) null else .git_entry_unsafe;
+}
+
+/// Reads tracked non-gitlink file paths for the absolute `workspace_root` without
+/// following symlinks, adjusted by the repository subdirectory prefix when present.
+/// A valid, contained repository with no `.git/index` yet returns `.readable` with an
+/// empty set. On `.readable`, the caller frees the result with `deinit`.
+pub fn trackedFiles(alloc: Allocator, workspace_root: []const u8) Allocator.Error!TrackedFilesOutcome {
+    const io = io_mod.getIo();
+    if (!std.Io.Dir.path.isAbsolute(workspace_root)) return .{ .unreadable = .root_unavailable };
+    var root_dir = io_mod.openDirAbsoluteNoFollow(workspace_root, .{}) catch
+        return .{ .unreadable = .root_unavailable };
+    defer root_dir.close(io);
+    if (checkDotGitEntry(root_dir)) |reason| return .{ .unreadable = reason };
+
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const found = (layout.discover(scratch, workspace_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidGitFile => return .{ .unreadable = .invalid_git_file },
+    }) orelse return .{ .unreadable = .no_repo };
+
+    var owned_wt: ?std.Io.Dir = null;
+    defer if (owned_wt) |*d| d.close(io);
+    const wt_dir = if (found.prefix.len == 0) root_dir else blk: {
+        const opened = io_mod.openDirAbsoluteNoFollow(found.worktree_root, .{}) catch
+            return .{ .unreadable = .root_unavailable };
+        owned_wt = opened;
+        if (checkDotGitEntry(opened)) |reason| return .{ .unreadable = reason };
+        break :blk opened;
+    };
+    var git_dir = switch (bounded_read.openContainedDir(found.worktree_root, wt_dir, found.git_dir)) {
+        .dir => |dir| dir,
+        .same, .missing, .unavailable => return .{ .unreadable = .git_dir_uncontained },
+    };
+    defer git_dir.close(io);
+
+    var context = try git_config.Context.fromEnvironment(scratch, found);
+    context.no_system = true;
+    context.global_override = "/dev/null";
+    const loaded = try git_config.loadAllContained(scratch, &context, found.worktree_root, wt_dir);
+    const settings = try git_config.ignoreSettings(scratch, loaded, &context);
+    const clean_cfg = loaded.unavailable.len == 0 and settings.invalid.len == 0;
+    const hash: git_index.HashFormat = if (clean_cfg and settings.object_format == .sha256) .sha256 else .sha1;
+
+    var result_arena = std.heap.ArenaAllocator.init(alloc);
+    var keep = false;
+    defer if (!keep) result_arena.deinit();
+    const arena = result_arena.allocator();
+    const index = switch (try git_index.readContained(arena, alloc, git_dir, hash, git_index.max_index_bytes)) {
+        .missing => {
+            keep = true;
+            return .{ .readable = .{ .alloc = alloc, .arena = result_arena } };
+        },
+        .unavailable => return .{ .unreadable = .index_unavailable },
+        .index => |parsed| parsed,
+    };
+    errdefer alloc.free(index.data);
+
+    var paths: std.StringHashMapUnmanaged(void) = .empty;
+    try paths.ensureTotalCapacity(arena, @intCast(index.entries.len));
+    for (index.entries) |entry| {
+        if (entry.gitlink) continue;
+        const rel = if (found.prefix.len == 0)
+            entry.path
+        else if (entry.path.len > found.prefix.len and
+            std.mem.startsWith(u8, entry.path, found.prefix) and
+            entry.path[found.prefix.len] == '/')
+            entry.path[found.prefix.len + 1 ..]
+        else
+            continue;
+        paths.putAssumeCapacity(rel, {});
+    }
+    keep = true;
+    return .{ .readable = .{ .alloc = alloc, .arena = result_arena, .index_bytes = index.data, .paths = paths } };
 }
 
 const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
@@ -284,7 +397,7 @@ test {
     _ = @import("wildmatch.zig");
     _ = @import("ignore.zig");
     _ = @import("sources.zig");
-    _ = @import("git_index.zig");
+    _ = git_index;
     _ = tree_mod;
     _ = snapshot_mod;
     _ = scan_mod;
@@ -374,15 +487,15 @@ test "git config null byte sets has_null_byte with git_dir unless mixed with oth
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 const TestEnvMap = std.meta.Child(@typeInfo(@TypeOf(io_mod.setEnvironMap)).@"fn".param_types[0].?);
-const IgnoreEv = enum { gd, gu, dl, du, cf, cu, xm, xf, xl, xu, il, im, iu };
+const IgnoreEv = enum { gd, gu, dl, du, cf, cu, xm, xf, xuu, xl, xu, il, im, iu };
 const ignore_ev_text = [_][]const u8{
-    "git_dir policy=contained outcome=loaded",           "git_dir policy=contained outcome=unavailable",
-    "common_dir policy=contained outcome=loaded",        "common_dir policy=contained outcome=unavailable",
-    "config policy=contained outcome=loaded",            "config policy=contained outcome=unavailable",
-    "excludes_file policy=user_follow outcome=missing",  "excludes_file policy=user_follow outcome=loaded",
-    "excludes_file policy=contained outcome=loaded",     "excludes_file policy=contained outcome=unavailable",
-    "info_exclude policy=contained outcome=loaded",      "info_exclude policy=contained outcome=missing",
-    "info_exclude policy=contained outcome=unavailable",
+    "git_dir policy=contained outcome=loaded",              "git_dir policy=contained outcome=unavailable",
+    "common_dir policy=contained outcome=loaded",           "common_dir policy=contained outcome=unavailable",
+    "config policy=contained outcome=loaded",               "config policy=contained outcome=unavailable",
+    "excludes_file policy=user_follow outcome=missing",     "excludes_file policy=user_follow outcome=loaded",
+    "excludes_file policy=user_follow outcome=unavailable", "excludes_file policy=contained outcome=loaded",
+    "excludes_file policy=contained outcome=unavailable",   "info_exclude policy=contained outcome=loaded",
+    "info_exclude policy=contained outcome=missing",        "info_exclude policy=contained outcome=unavailable",
 };
 const IgnoreCase = struct {
     target: []const u8 = "repo",
@@ -509,9 +622,9 @@ test "ignoreFiles contains reads within workspace root" {
         try runIgnoreCase(.{ .ex = ex, .info = true }, &.{ .gd, .cf, .xu }, .excludes_file_unavailable, bad);
     }
     for ([_][]const u8{ "@R/lf", "@R/a/../lf", "lf", "~/../repo/lf" }) |ex| {
-        try runIgnoreCase(.{ .scope = .global, .ex = ex }, &.{ .gd, .cf, .xu }, .excludes_file_unavailable, bad);
+        try runIgnoreCase(.{ .scope = .global, .ex = ex }, &.{ .gd, .cf, .xf, .im }, .ok, .{ .excludes_file = "SENTINEL_OUT\n" });
     }
-    try runIgnoreCase(.{ .scope = .system, .ex = "lf" }, &.{ .gd, .cf, .xu }, .excludes_file_unavailable, bad);
+    try runIgnoreCase(.{ .scope = .system, .ex = "lf" }, &.{ .gd, .cf, .xf, .im }, .ok, .{ .excludes_file = "SENTINEL_OUT\n" });
     const rows = [_]struct { IgnoreCase, []const IgnoreEv, IgnoreReason, IgnoreFiles }{
         .{ .{ .scope = .global, .ex = "~/gl" }, &.{ .gd, .cf, .xf, .im }, .ok, .{ .excludes_file = "G_OK\n" } },
         .{ .{ .link = inf_l }, &.{ .gd, .cf, .xm, .iu }, .info_exclude_unavailable, bad },
@@ -535,6 +648,43 @@ test "ignoreFiles contains reads within workspace root" {
         .{ .{ .target = "rel" }, &.{}, .root_unavailable, bad },
     };
     for (rows) |r| try runIgnoreCase(r[0], r[1], r[2], r[3]);
+
+    // Global [include] stays user_follow; repo [include] and .worktree stay contained.
+    {
+        var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer st.deinit();
+        const a = st.allocator();
+        var ctx = try IgnoreFx.init(a);
+        defer ctx.deinit();
+        const repo = try std.Io.Dir.path.join(a, &.{ ctx.root, "repo" });
+        try writeTestFile(ctx.tmp.dir, "gi.cfg", "[core]\nexcludesfile = lf\n");
+        try writeTestFile(ctx.tmp.dir, "g.cfg", "[include]\npath = gi.cfg\n");
+        try ctx.env.put("GIT_CONFIG_GLOBAL", try std.Io.Dir.path.join(a, &.{ ctx.root, "g.cfg" }));
+        const g_got, const g_ev = try ctx.call(a, repo);
+        try std.testing.expectEqualDeep(IgnoreFiles{ .excludes_file = "SENTINEL_OUT\n" }, g_got);
+        try std.testing.expect(std.mem.find(u8, g_ev, "excludes_file policy=user_follow outcome=loaded") != null);
+
+        try ctx.env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+        try writeTestFile(ctx.tmp.dir, "repo/.git/inc.cfg", "[core]\nexcludesfile = lf\n");
+        try writeTestFile(ctx.tmp.dir, rc, "[include]\npath = inc.cfg\n");
+        const r_got, const r_ev = try ctx.call(a, repo);
+        try std.testing.expectEqualDeep(bad, r_got);
+        try std.testing.expect(std.mem.find(u8, r_ev, "excludes_file policy=contained outcome=unavailable") != null);
+
+        try writeTestFile(ctx.tmp.dir, "repo/.git/config.worktree", "[core]\nexcludesfile = lf\n");
+        try writeTestFile(ctx.tmp.dir, rc, "[extensions]\nworktreeConfig = true\n");
+        const w_got, const w_ev = try ctx.call(a, repo);
+        try std.testing.expectEqualDeep(bad, w_got);
+        try std.testing.expect(std.mem.find(u8, w_ev, "excludes_file policy=contained outcome=unavailable") != null);
+
+        // NUL byte in user excludes path fails closed with user_follow unavailable.
+        try writeTestFile(ctx.tmp.dir, rc, "");
+        try ctx.env.put("HOME", try std.Io.Dir.path.join(a, &.{ ctx.root, "home\x00bad" }));
+        try ctx.env.put("XDG_CONFIG_HOME", "");
+        const n_got, const n_ev = try ctx.call(a, repo);
+        try std.testing.expectEqualDeep(bad, n_got);
+        try std.testing.expect(std.mem.find(u8, n_ev, ignore_ev_text[@backingInt(IgnoreEv.xuu)]) != null);
+    }
 }
 
 test "ignoreFiles fixed-seed randomized paths stay contained" {
@@ -543,39 +693,182 @@ test "ignoreFiles fixed-seed randomized paths stay contained" {
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
     const a = st.allocator();
-    var fx = try IgnoreFx.init(a);
-    defer fx.deinit();
-    const repo, const gcfg = .{ try pjoin(a, &.{ fx.root, "repo" }), try pjoin(a, &.{ fx.root, "g.cfg" }) };
-    const out_d = try pjoin(a, &.{ fx.root, "out/" });
+    var ctx = try IgnoreFx.init(a);
+    defer ctx.deinit();
+    const repo, const gcfg = .{ try pjoin(a, &.{ ctx.root, "repo" }), try pjoin(a, &.{ ctx.root, "g.cfg" }) };
+    const out_d = try pjoin(a, &.{ ctx.root, "out/" });
     const toks = [_][]const u8{ "", ".", "./", "..", "../out/s", "ok", "a", "b", "lf", "ld", "/", "~/", out_d };
     var prng = std.Random.DefaultPrng.init(0x243f6a8885a308d3);
     const rng = prng.random();
-    for (0..256) |_| {
+    for (0..256) |trial| {
         var rb: [256]u8 = undefined;
         var w = std.Io.Writer.fixed(&rb);
         for (0..rng.intRangeAtMost(usize, 1, 3)) |_| try w.writeAll(toks[rng.uintLessThan(usize, toks.len)]);
         const raw = w.buffered();
-        const glob = raw.len > 0 and raw[0] != '/' and !std.mem.startsWith(u8, raw, "~/") and rng.boolean();
+        const mode = rng.uintLessThan(u8, 3); // 0 = local, 1 = worktree, 2 = global
+        const is_global = mode == 2;
         const ln = try a.print("[core]\nexcludesfile = {s}\n", .{raw});
-        try writeTestFile(fx.tmp.dir, "repo/.git/config", if (glob) "" else ln);
-        try writeTestFile(fx.tmp.dir, "g.cfg", if (glob) ln else "");
-        try fx.env.put("GIT_CONFIG_GLOBAL", if (glob) gcfg else "/dev/null");
-        const got, const ev = try fx.call(a, repo);
-        for ([_]?[]const u8{ got.excludes_file, got.info_exclude }) |m| {
-            if (m) |p| try std.testing.expect(find(u8, p, "SENTINEL_OUT") == null);
+        if (mode == 0) {
+            try writeTestFile(ctx.tmp.dir, "repo/.git/config", ln);
+            try writeTestFile(ctx.tmp.dir, "repo/.git/config.worktree", "");
+        } else if (mode == 1) {
+            try writeTestFile(ctx.tmp.dir, "repo/.git/config", "[extensions]\nworktreeConfig = true\n");
+            try writeTestFile(ctx.tmp.dir, "repo/.git/config.worktree", ln);
+        } else {
+            try writeTestFile(ctx.tmp.dir, "repo/.git/config", "");
+            try writeTestFile(ctx.tmp.dir, "repo/.git/config.worktree", "");
         }
-        try std.testing.expectEqualDeep(classifyIgnoreFuzz(raw), got);
+        try writeTestFile(ctx.tmp.dir, "g.cfg", if (is_global) ln else "");
+        try ctx.env.put("GIT_CONFIG_GLOBAL", if (is_global) gcfg else "/dev/null");
+        const got, const ev = try ctx.call(a, repo);
+        const want = if (is_global) try classifyGlobalIgnoreFuzz(a, ctx.root, repo, raw) else classifyIgnoreFuzz(raw);
+        if (!is_global) {
+            for ([_]?[]const u8{ got.excludes_file, got.info_exclude }) |m| {
+                if (m) |p| try std.testing.expect(find(u8, p, "SENTINEL_OUT") == null);
+            }
+            try std.testing.expect(find(u8, ev, "policy=user_follow") == null);
+        } else if (raw.len > 0) {
+            try std.testing.expect(find(u8, ev, "policy=user_follow") != null);
+        }
+        std.testing.expectEqualDeep(want, got) catch |err| {
+            std.debug.print("seed=0x243f6a8885a308d3 trial={d} mode={d} raw={s}\n", .{ trial, mode, raw });
+            return err;
+        };
         const trim = std.mem.trimEnd(u8, ev, "\n");
         const last = if (std.mem.findScalarLast(u8, trim, '\n')) |i| trim[i + 1 ..] else trim;
         const out_s: []const u8 = if (got.unavailable) "unavailable" else "ok";
         const head = try a.print("event=ignore_files_resolved schema=1 outcome={s} reason=", .{out_s});
-        const tail_fmt = " excludes_loaded={} info_loaded={}";
-        const tail = try a.print(tail_fmt, .{ got.excludes_file != null, got.info_exclude != null });
+        const tail = try a.print(" excludes_loaded={} info_loaded={}", .{ got.excludes_file != null, got.info_exclude != null });
         try std.testing.expect(std.mem.startsWith(u8, last, head) and std.mem.endsWith(u8, last, tail));
         if (find(u8, ev, "source=config")) |ci| try std.testing.expect((find(u8, ev, "source=git_dir") orelse ci) < ci);
-        try std.testing.expect(find(u8, ev, "policy=user_follow") == null);
         try std.testing.expect(find(u8, ev, "policy=uncontained") == null);
     }
+}
+
+fn classifyGlobalIgnoreFuzz(a: Allocator, root: []const u8, repo: []const u8, raw: []const u8) !IgnoreFiles {
+    if (raw.len == 0) return .{};
+    const path = if (std.mem.startsWith(u8, raw, "~/"))
+        try std.Io.Dir.path.join(a, &.{ root, "home", raw[2..] })
+    else if (std.Io.Dir.path.isAbsolute(raw))
+        raw
+    else
+        try std.Io.Dir.path.join(a, &.{ repo, raw });
+    if (std.mem.findScalar(u8, path, 0) != null) return .{ .unavailable = true };
+    return switch (try bounded_read.readUserAbsolute(a, path, ignore.max_pattern_file_bytes)) {
+        .content => |bytes| .{ .excludes_file = bytes },
+        .missing => .{},
+        .unavailable => .{ .unavailable = true },
+    };
+}
+
+test "trackedFiles reads contained sha1 and sha256 indexes and rejects unsafe repositories" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    const root = try io_mod.dirRealpathAlloc(arena, d, ".");
+    const pjoin = std.Io.Dir.path.join;
+
+    // Fresh repo without .git/index is readable with 0 entries.
+    try makeTestRepo(d, "fresh");
+    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "fresh" }))) {
+        .readable => |val| {
+            var tf = val;
+            defer tf.deinit();
+            try std.testing.expect(!tf.contains("a.txt"));
+        },
+        .unreadable => return error.TestUnexpectedResult,
+    }
+
+    // Normal repo with regular file, symlink, gitlink, and subdirectory prefix adjustment.
+    try makeTestRepo(d, "repo");
+    const idx = try git_index.buildForTest(arena, 2, .sha1, &.{
+        .{ .path = "a.txt" },
+        .{ .path = "link.txt", .mode = 0o120000 },
+        .{ .path = "sub/b.txt" },
+        .{ .path = "subx/c.txt" },
+        .{ .path = "mod", .mode = 0o160000 },
+    }, "");
+    try writeTestFile(d, "repo/.git/index", idx);
+    try d.createDirPath(std.testing.io, "repo/sub");
+    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "repo" }))) {
+        .readable => |val| {
+            var tf = val;
+            defer tf.deinit();
+            try std.testing.expect(tf.contains("a.txt"));
+            try std.testing.expect(tf.contains("link.txt"));
+            try std.testing.expect(tf.contains("sub/b.txt"));
+            try std.testing.expect(!tf.contains("mod"));
+            try std.testing.expect(!tf.contains(".env"));
+        },
+        .unreadable => return error.TestUnexpectedResult,
+    }
+    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "repo/sub" }))) {
+        .readable => |val| {
+            var tf = val;
+            defer tf.deinit();
+            try std.testing.expect(tf.contains("b.txt"));
+            try std.testing.expect(!tf.contains("a.txt"));
+            try std.testing.expect(!tf.contains("c.txt"));
+        },
+        .unreadable => return error.TestUnexpectedResult,
+    }
+
+    // Broken .git/config in a SHA-1 repo still parses the SHA-1 index.
+    try makeTestRepo(d, "badcfg");
+    try writeTestFile(d, "badcfg/.git/config", "[broken\n");
+    try writeTestFile(d, "badcfg/.git/index", idx);
+    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "badcfg" }))) {
+        .readable => |val| {
+            var tf = val;
+            defer tf.deinit();
+            try std.testing.expect(tf.contains("a.txt"));
+        },
+        .unreadable => return error.TestUnexpectedResult,
+    }
+
+    // SHA-256 repo parses with sha256 even when excludesFile is uncontained.
+    try makeTestRepo(d, "sha256");
+    try writeTestFile(d, "sha256/.git/config", "[extensions]\nobjectformat = sha256\n[core]\nexcludesfile = ../out\n");
+    const idx256 = try git_index.buildForTest(arena, 2, .sha256, &.{.{ .path = "s256.txt" }}, "");
+    try writeTestFile(d, "sha256/.git/index", idx256);
+    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "sha256" }))) {
+        .readable => |val| {
+            var tf = val;
+            defer tf.deinit();
+            try std.testing.expect(tf.contains("s256.txt"));
+        },
+        .unreadable => return error.TestUnexpectedResult,
+    }
+
+    // Corrupt index, symlinked index, symlinked .git, external gitdir, invalid .git, non-repo.
+    try makeTestRepo(d, "corrupt");
+    try writeTestFile(d, "corrupt/.git/index", "DIRC bad");
+    try std.testing.expectEqual(TrackedFilesReason.index_unavailable, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "corrupt" }))).unreadable);
+
+    try makeTestRepo(d, "symidx");
+    try d.symLink(std.testing.io, "../../repo/.git/index", "symidx/.git/index", .{});
+    try std.testing.expectEqual(TrackedFilesReason.index_unavailable, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "symidx" }))).unreadable);
+
+    try d.createDirPath(std.testing.io, "symgit");
+    try d.symLink(std.testing.io, "../repo/.git", "symgit/.git", .{});
+    try std.testing.expectEqual(TrackedFilesReason.git_entry_unsafe, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "symgit" }))).unreadable);
+
+    try writeTestFile(d, "extgit/.git", "gitdir: ../repo/.git\n");
+    try std.testing.expectEqual(TrackedFilesReason.git_dir_uncontained, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "extgit" }))).unreadable);
+
+    try writeTestFile(d, "badgit/.git", "not a gitdir\n");
+    try std.testing.expectEqual(TrackedFilesReason.invalid_git_file, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "badgit" }))).unreadable);
+
+    const real_tmp = try io_mod.realpathAlloc(arena, "/tmp");
+    if ((try layout.discover(arena, real_tmp)) == null) {
+        try std.testing.expectEqual(TrackedFilesReason.no_repo, (try trackedFiles(alloc, real_tmp)).unreadable);
+    }
+
+    try std.testing.expectEqual(TrackedFilesReason.root_unavailable, (try trackedFiles(alloc, "relative")).unreadable);
 }
 
 fn classifyIgnoreFuzz(raw: []const u8) IgnoreFiles {

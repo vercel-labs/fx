@@ -58,6 +58,13 @@ pub const Tree = struct {
     /// An unreadable source or folder, or a walk stopped at its reading limit,
     /// left something out. An incomplete tree is never reused.
     incomplete: bool,
+    /// An unreadable config or ignore file prevented complete ignore evaluation.
+    /// Always paired with `incomplete = true`.
+    ignore_unavailable: bool = false,
+    /// An incomplete cause other than `ignore_unavailable` (an unreadable folder
+    /// or index, the collection limit, or the visit limit). Always paired with
+    /// `incomplete = true`.
+    other_incomplete: bool = false,
     /// The entries were cut to the cap. The walk still read everything, so for
     /// unchanged stamps the cut is the same and the tree can be reused.
     cap_reached: bool,

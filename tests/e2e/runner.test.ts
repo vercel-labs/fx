@@ -4982,13 +4982,44 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
 });
 
 describe("remote runner ignoreFiles containment", () => {
+  type Mode = "remote" | "isolated";
+  type Scope = "repo" | "global";
   type Case = {
-    id: string; ex?: string; files?: [string, string][]; links?: [string, string][];
-    rmInfo?: boolean; bare?: boolean; sub?: string; cut: boolean; want?: string;
+    id: string;
+    mode?: Mode;
+    scope?: Scope;
+    ex?: string;
+    globalEx?: string;
+    repoConfig?: string;
+    files?: [string, string][];
+    tracked?: string[];
+    links?: [string, string][];
+    rmInfo?: boolean;
+    bare?: boolean;
+    initGit?: boolean;
+    sub?: string;
   };
-  const cutNote = "fx: the file list was cut short, so nothing was deleted in the sandbox";
+  type RunOut = {
+    code: number;
+    stdout: string;
+    stderr: string;
+    notice: string;
+    files: Map<string, string>;
+    raw: string;
+    writes: number;
+    trace: string;
+  };
+  const cutNote = "fx: the file list was cut short, so nothing was deleted in the sandbox\n";
+  const newNote = "fx: new files aren't in the sandbox yet. To include them, run git add\n";
+  const ranRemote = `fx: ran on remote vercel:${fakeTeam.slug}/${fakeTeam.projects[0]!.name}; 0 files back\n`;
+  const ranIsolatedRe = new RegExp(
+    `fx: ran isolated on vercel:${fakeTeam.slug}/${fakeTeam.projects[0]!.name}; 0 files saved in .+/runs/[0-9a-f]+\\n$`,
+  );
+  const emptyTarGzB64 = Buffer.from(Bun.gzipSync(new Uint8Array(1024))).toString("base64");
   const tokenSha = createHash("sha256").update(fakeLoginToken).digest("hex");
-  const seen = new Map<string, { reqs: string[]; body?: Uint8Array }>();
+  const seen = new Map<string, { reqs: string[]; bodies: Uint8Array[] }>();
+  let isoSeq = 0;
+  let lastIsoSid = "";
   let srv: ReturnType<typeof Bun.serve> | undefined;
   let root: string | undefined;
   const tarRead = (gz: Uint8Array) => {
@@ -5010,24 +5041,61 @@ describe("remote runner ignoreFiles containment", () => {
     for (const s of ["objects", "refs", "info"]) mkdirSync(join(dir, s), { recursive: true });
     writeFileSync(join(dir, "HEAD"), "ref: refs/heads/main\n");
   };
+  const runGit = (cwd: string, args: string[]) => {
+    execFileSync("git", args, {
+      cwd,
+      env: { PATH: "/usr/bin:/bin", HOME: `${root!}/home`, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      stdio: "ignore",
+    });
+  };
   beforeAll(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ignore-e2e-")));
-    for (const d of ["out", "home", "oi", "p/c", "state"]) mkdirSync(join(root, d), { recursive: true });
+    for (const d of ["out", "home", "oi", "p/c", "state", "traces", "cfg"]) mkdirSync(join(root, d), { recursive: true });
     for (const g of ["ext", "p/.git"]) mkGit(join(root, g));
     for (const f of ["out/s", "home/s", "oi/exclude", "ext/info/exclude", "p/.git/info/exclude"]) {
       writeFileSync(join(root, f), "SENTINEL_OUT\n");
     }
+    writeFileSync(join(root, "out/user-ignore"), ".env\n");
+    writeFileSync(join(root, "home/user-ignore-target"), ".env\n");
+    symlinkSync("user-ignore-target", join(root, "home/user-ignore-link"));
     srv = Bun.serve({
-      hostname: "127.0.0.1", port: 0,
+      hostname: "127.0.0.1",
+      port: 0,
       async fetch(req) {
-        const m = new URL(req.url).pathname.match(/^\/v2\/sandboxes\/sessions\/([^/]+)\/(fs\/write|cmd)$/);
+        const url = new URL(req.url);
+        if (req.method === "GET" && url.pathname === "/v2/sandboxes") {
+          return Response.json({ sandboxes: [], pagination: { next: null } });
+        }
+        if (req.method === "POST" && url.pathname === "/v3/sandboxes") {
+          lastIsoSid = `s_iso_${++isoSeq}`;
+          return Response.json({
+            sandbox: { vcpus: 4 },
+            session: { id: lastIsoSid, startedAt: Date.now(), timeout: 3_600_000 },
+          });
+        }
+        if (req.method === "DELETE" && url.pathname.startsWith("/v2/sandboxes/")) {
+          return Response.json({});
+        }
+        const m = url.pathname.match(/^\/v2\/sandboxes\/sessions\/([^/]+)\/(fs\/write|cmd)$/);
         if (!m) return new Response("not found", { status: 404 });
-        const rec = seen.get(m[1]!) ?? { reqs: [] };
+        const rec = seen.get(m[1]!) ?? { reqs: [], bodies: [] };
         rec.reqs.push(m[2]!);
         seen.set(m[1]!, rec);
-        if (m[2] !== "fs/write") return new Response('{"error":{"message":"stop"}}', { status: 403 });
-        rec.body = new Uint8Array(await req.arrayBuffer());
-        return Response.json({});
+        if (m[2] === "fs/write") {
+          rec.bodies.push(new Uint8Array(await req.arrayBuffer()));
+          return Response.json({});
+        }
+        const body = (await req.json()) as { command?: string; args?: string[]; sudo?: boolean };
+        const joined = (body.args ?? []).join(" ");
+        if (body.command === "id") {
+          return new Response('{"stream":"stdout","data":"fx\\n"}\n{"command":{"id":"c1","exitCode":0}}\n');
+        }
+        if (joined.includes("fx-stamp-") && /\btar\b/.test(joined)) {
+          return new Response(
+            `${JSON.stringify({ stream: "stdout", data: `${emptyTarGzB64}\n` })}\n{"command":{"id":"c2","exitCode":0}}\n`,
+          );
+        }
+        return new Response('{"command":{"id":"c3","exitCode":0}}\n');
       },
     });
   });
@@ -5035,82 +5103,324 @@ describe("remote runner ignoreFiles containment", () => {
     srv?.stop(true);
     if (root) rmSync(root, { recursive: true, force: true });
   });
-  async function runCase(c: Case) {
+  function stripRanLine(mode: Mode, stderr: string): string {
+    if (mode === "remote") {
+      if (!stderr.endsWith(ranRemote)) throw new Error(`unexpected remote stderr tail: ${JSON.stringify(stderr)}`);
+      return stderr.slice(0, stderr.length - ranRemote.length);
+    }
+    const m = stderr.match(ranIsolatedRe);
+    if (!m) throw new Error(`unexpected isolated stderr tail: ${JSON.stringify(stderr)}`);
+    return stderr.slice(0, stderr.length - m[0].length);
+  }
+  async function invokeRunner(
+    id: string,
+    dir: string,
+    state: string,
+    mode: Mode,
+    globalCfg: string,
+    step = "1",
+  ): Promise<RunOut> {
+    const r = root!;
+    const sid = `s_${id}`;
+    const prevBodies = seen.get(sid)?.bodies.length ?? 0;
+    const prevIsoSeq = isoSeq;
+    const trace = join(r, "traces", `${id}-${step}.log`);
+    const args = [
+      "__fx_runner__", "run", "--contract", "1", "--mode", mode, "--root", dir, "--cwd", dir,
+      "--state", state, "--team", fakeTeam.id, "--project", fakeTeam.projects[0]!.id, "--token-sha256", tokenSha,
+      "--team-slug", fakeTeam.slug, "--project-name", fakeTeam.projects[0]!.name, "--user-id", "u",
+      "--grace-ms", "1000", "--", "true",
+    ];
+    const env = {
+      PATH: "/usr/bin:/bin",
+      HOME: `${r}/home`,
+      VERCEL_TOKEN: fakeLoginToken,
+      FX_TEST_VERCEL_API_URL: `http://127.0.0.1:${srv!.port}`,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: globalCfg,
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "indexer,remote run",
+    };
+    const proc = bunSpawnFx(args, { cwd: dir, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    let code: number;
+    let stdout: string;
+    let stderr: string;
+    try {
+      [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    } finally {
+      proc.kill();
+    }
+    const usedSid = mode === "isolated" ? (isoSeq > prevIsoSeq ? lastIsoSid : "") : sid;
+    const rec = seen.get(usedSid);
+    const newBodies = mode === "isolated" ? (rec?.bodies ?? []) : (rec?.bodies.slice(prevBodies) ?? []);
+    const files = new Map<string, string>();
+    let raw = "";
+    for (const body of newBodies) {
+      const tar = tarRead(body);
+      raw += tar.raw;
+      for (const [k, v] of tar.entries) files.set(k, v);
+    }
+    if (code !== 0) {
+      throw new Error(`runner exited ${code} (id=${id} step=${step} trace=${trace}): stderr=${JSON.stringify(stderr)}`);
+    }
+    const notice = stripRanLine(mode, stderr);
+    return { code, stdout, stderr, notice, files, raw, writes: newBodies.length, trace };
+  }
+  function setupCase(c: Case) {
     const r = root!;
     const dir = join(r, c.sub ?? `r_${c.id}`);
     const key = createHash("sha256").update(c.id).digest("hex").slice(0, 16);
     const state = join(r, "state", key);
     for (const d of [dir, state]) mkdirSync(d, { recursive: true });
     chmodSync(state, 0o700);
-    if (!c.bare && !c.sub) mkGit(join(dir, ".git"));
-    if (c.rmInfo) rmSync(join(dir, ".git/info"), { recursive: true });
-    if (c.ex !== undefined) {
-      writeFileSync(join(dir, ".git/config"), `[core]\nexcludesfile = ${c.ex.replaceAll("@O", `${r}/out`)}\n`);
+    if (!c.bare && !c.sub) {
+      if (c.initGit) {
+        runGit(dir, ["init", "-q"]);
+        rmSync(join(dir, ".git/info/exclude"), { force: true });
+      } else {
+        mkGit(join(dir, ".git"));
+      }
     }
-    for (const [rel, data] of c.files ?? []) writeFileSync(join(dir, rel), data);
-    for (const [to, rel] of c.links ?? []) symlinkSync(to, join(dir, rel));
-    writeFileSync(join(dir, "marker.txt"), "MARKER_OK");
+    if (c.rmInfo) rmSync(join(dir, ".git/info"), { recursive: true });
+    const expand = (v: string) => v.replaceAll("@O", `${r}/out`).replaceAll("@R", dir).replaceAll("@H", `${r}/home`);
+    if (c.repoConfig !== undefined) {
+      writeFileSync(join(dir, ".git/config"), expand(c.repoConfig));
+    } else if (c.ex !== undefined && (c.scope ?? "repo") === "repo") {
+      writeFileSync(join(dir, ".git/config"), `[core]\nexcludesfile = ${expand(c.ex)}\n`);
+    }
+    let globalCfg = "/dev/null";
+    if (c.globalEx !== undefined || (c.ex !== undefined && c.scope === "global")) {
+      globalCfg = join(r, "cfg", `${c.id}.cfg`);
+      writeFileSync(globalCfg, `[core]\nexcludesfile = ${expand(c.globalEx ?? c.ex!)}\n`);
+    }
+    for (const [rel, data] of c.files ?? []) {
+      const full = join(dir, rel);
+      const parent = full.slice(0, full.lastIndexOf("/"));
+      mkdirSync(parent, { recursive: true });
+      writeFileSync(full, data);
+    }
+    for (const [to, rel] of c.links ?? []) {
+      const full = join(dir, rel);
+      const parent = full.slice(0, full.lastIndexOf("/"));
+      mkdirSync(parent, { recursive: true });
+      rmSync(full, { force: true });
+      symlinkSync(expand(to), full);
+    }
+    if (c.tracked && c.tracked.length > 0) runGit(dir, ["add", ...c.tracked]);
     const sb = { name: `fx-${key}`, session_id: `s_${c.id}`, expires_at_ms: 9e12, vcpus: 4, vcpus_requested: null };
     writeFileSync(join(state, "sandbox.json"), JSON.stringify(sb), { mode: 0o600 });
-    const args = [
-      "__fx_runner__", "run", "--contract", "1", "--mode", "remote", "--root", dir, "--cwd", dir,
-      "--state", state, "--team", fakeTeam.id, "--project", fakeTeam.projects[0]!.id, "--token-sha256", tokenSha,
-      "--team-slug", fakeTeam.slug, "--project-name", fakeTeam.projects[0]!.name, "--user-id", "u",
-      "--grace-ms", "1000", "--", "true",
-    ];
-    const env = {
-      PATH: "/usr/bin:/bin", HOME: `${r}/home`, VERCEL_TOKEN: fakeLoginToken,
-      FX_TEST_VERCEL_API_URL: `http://127.0.0.1:${srv!.port}`, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-    };
-    const proc = bunSpawnFx(args, { cwd: dir, env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
-    let code: number;
-    let stderr: string;
-    try {
-      [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
-    } finally {
-      proc.kill();
-    }
-    const rec = seen.get(sb.session_id);
-    if (!rec?.body) throw new Error(`missing fs/write (code=${code}): ${stderr}`);
-    const tar = tarRead(rec.body);
-    expect({
-      code, reqs: rec.reqs, m: tar.entries.get("marker.txt"), ex: tar.entries.get(".git/info/exclude"),
-      leak: tar.raw.includes("SENTINEL_OUT"), cut: stderr.includes(cutNote),
-    }).toEqual({ code: 125, reqs: ["fs/write", "cmd"], m: "MARKER_OK", ex: c.want, leak: false, cut: c.cut });
+    const mf = { generation: "gen0", pending_back: [], spent_stamps: [], files: {}, brought: {}, skipped: [] };
+    writeFileSync(join(state, "manifest.json"), JSON.stringify(mf), { mode: 0o600 });
+    return { dir, state, globalCfg };
+  }
+  async function runCase(c: Case): Promise<RunOut> {
+    const { dir, state, globalCfg } = setupCase(c);
+    return invokeRunner(c.id, dir, state, c.mode ?? "remote", globalCfg);
   }
   test("table blocks uncontained ignore sources and keeps valid in-repo rules", async () => {
-    const rows: Case[] = [
-      { id: "dotdot", ex: "../out/s", cut: true },
-      { id: "abs", ex: "@O/s", cut: true },
-      { id: "tilde", ex: "~/s", cut: true },
-      { id: "ldir", ex: "ld/s", links: [["../out", "ld"]], cut: true },
-      { id: "info_dir", rmInfo: true, links: [["../../oi", ".git/info"]], cut: true },
-      { id: "link_git", bare: true, links: [["../ext", ".git"]], cut: true },
-      { id: "gitdir_out", bare: true, files: [[".git", "gitdir: ../ext\n"]], cut: true },
-      { id: "parent", sub: "p/c", cut: false },
-      { id: "valid", ex: "./my.ignore", files: [[".git/info/exclude", "INF\n"], ["my.ignore", "IGN\n"]],
-        cut: false, want: "IGN\nINF\n" },
+    const baseFiles: [string, string][] = [["marker.txt", "MARKER_OK"], [".env", "SECRET=1\n"]];
+    const rows: Array<Case & { wantMarker: boolean; wantEnv: boolean; wantEx?: string; notice: string }> = [
+      { id: "dotdot", initGit: true, ex: "../out/s", files: baseFiles, tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "abs", initGit: true, ex: "@O/s", files: baseFiles, tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "tilde", initGit: true, ex: "~/s", files: baseFiles, tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "lf", initGit: true, ex: "lf", files: baseFiles, links: [["../out/s", "lf"]], tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "ldir", initGit: true, ex: "ld/s", files: baseFiles, links: [["../out", "ld"]], tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "info_dir", initGit: true, rmInfo: true, files: baseFiles, links: [["../../oi", ".git/info"]], tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "info_file", initGit: true, files: baseFiles, links: [["../../../out/s", ".git/info/exclude"]], tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "gitignore_link", initGit: true, files: baseFiles, links: [["../out/s", ".gitignore"]], tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "worktree_cfg", initGit: true, repoConfig: "[extensions]\nworktreeConfig = true\n", files: [...baseFiles, [".git/config.worktree", "[core]\nexcludesfile = ../out/s\n"]], tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "repo_inc", initGit: true, repoConfig: "[include]\npath = inc.cfg\n", files: [...baseFiles, [".git/inc.cfg", "[core]\nexcludesfile = lf\n"]], links: [["../out/s", "lf"]], tracked: ["marker.txt"], wantMarker: true, wantEnv: false, notice: newNote },
+      { id: "link_git", bare: true, files: baseFiles, links: [["../ext", ".git"]], wantMarker: true, wantEnv: true, notice: cutNote },
+      { id: "gitdir_out", bare: true, files: [...baseFiles, [".git", "gitdir: ../ext\n"]], wantMarker: true, wantEnv: true, notice: cutNote },
+      { id: "plain_gi", bare: true, files: baseFiles, links: [["../out/s", ".gitignore"]], wantMarker: true, wantEnv: true, notice: cutNote },
+      { id: "parent", sub: "p/c", files: baseFiles, wantMarker: true, wantEnv: true, notice: "" },
+      { id: "valid", initGit: true, ex: "./my.ignore", files: [...baseFiles, [".git/info/exclude", "INF\n"], ["my.ignore", "IGN\n"]], tracked: ["marker.txt"], wantMarker: true, wantEnv: true, wantEx: "IGN\nINF\n", notice: "" },
     ];
-    for (const c of rows) await runCase(c);
+    for (const c of rows) {
+      const out = await runCase(c);
+      expect(
+        { id: c.id, m: out.files.has("marker.txt"), env: out.files.has(".env"), ex: out.files.get(".git/info/exclude"), leak: out.raw.includes("SENTINEL_OUT"), notice: out.notice },
+        `trace=${out.trace}`,
+      ).toEqual(
+        { id: c.id, m: c.wantMarker, env: c.wantEnv, ex: c.wantEx, leak: false, notice: c.notice },
+      );
+    }
   }, TIMEOUT);
-  test("fixed-seed randomized excludesFile paths never leak outside sentinel", async () => {
-    let seed = 0x243f6a88;
-    const pick = <T,>(a: T[]) => a[(seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % a.length]!;
-    const toks = ["", ".", "./", "..", "../out/s", "ok", "lf", "ld", "/", "~/", "@O/"];
-    for (let i = 0; i < 16; i += 1) {
-      let pat = "";
-      for (let k = 0; k < pick([1, 2, 3]); k += 1) pat += pick(toks);
-      const val = pat.replaceAll("@O", `${root!}/out`);
-      const segs = val.split("/");
-      const real = segs.filter((s) => s && s !== ".");
-      const norm = real.join("/");
-      const bad = val !== "" && (val.startsWith("/") || val.startsWith("~/") || val.endsWith("/") ||
-        segs.includes("") || segs.at(-1) === "." || segs.includes("..") ||
-        real[0] === "lf" || real[0] === "ld" || norm === "" || norm.startsWith("ok/"));
-      await runCase({
-        id: `f${i}`, ex: pat, files: [["ok", "OK\n"]], links: [["../out/s", "lf"], ["../out", "ld"]],
-        cut: bad, want: !bad && norm === "ok" ? "OK\n" : undefined,
+  test("symlinked user relative and absolute excludesFile are followed in remote and isolated modes", async () => {
+    const baseFiles: [string, string][] = [["marker.txt", "MARKER_OK"], ["notes.txt", "NOTES_OK"], [".env", "SECRET=1\n"]];
+    const variants: Array<{ tag: string; ex: string }> = [
+      { tag: "rel", ex: "my-ignore" },
+      { tag: "tilde", ex: "~/user-ignore-link" },
+      { tag: "abs", ex: "@H/user-ignore-link" },
+    ];
+    for (const mode of ["remote", "isolated"] as const) {
+      for (const v of variants) {
+        const out = await runCase({
+          id: `user_${mode}_${v.tag}`,
+          mode,
+          scope: "global",
+          initGit: true,
+          ex: v.ex,
+          files: baseFiles,
+          links: [["../out/user-ignore", "my-ignore"]],
+          tracked: ["marker.txt"],
+        });
+        expect(
+          { mode, tag: v.tag, m: out.files.has("marker.txt"), n: out.files.has("notes.txt"), env: out.files.has(".env"), ex: out.files.get(".git/info/exclude"), notice: out.notice },
+          `trace=${out.trace}`,
+        ).toEqual(
+          { mode, tag: v.tag, m: true, n: true, env: false, ex: ".env\n", notice: "" },
+        );
+      }
+    }
+  }, TIMEOUT);
+  test("unreadable ignore rules omit untracked files until git add in remote and isolated modes", async () => {
+    for (const mode of ["remote", "isolated"] as const) {
+      const { dir, state, globalCfg } = setupCase({
+        id: `add_${mode}`,
+        mode,
+        initGit: true,
+        ex: "../out/s",
+        files: [["marker.txt", "MARKER_OK"], [".env", "SECRET=1\n"]],
+        tracked: ["marker.txt"],
       });
+      const p1 = await invokeRunner(`add_${mode}`, dir, state, mode, globalCfg, "1");
+      expect({ mode, m: p1.files.has("marker.txt"), env: p1.files.has(".env"), notice: p1.notice }, `trace=${p1.trace}`)
+        .toEqual({ mode, m: true, env: false, notice: newNote });
+      expect(p1.stderr.includes("cut short")).toBe(false);
+      runGit(dir, ["add", ".env"]);
+      const p2 = await invokeRunner(`add_${mode}`, dir, state, mode, globalCfg, "2");
+      expect({ mode, env: p2.files.has(".env"), notice: p2.notice }, `trace=${p2.trace}`)
+        .toEqual({ mode, env: true, notice: "" });
+      if (mode === "isolated") expect(p2.files.has("marker.txt")).toBe(true);
+    }
+    // Fresh git init with no .git/index yet: empty tracked set until git add.
+    const fresh = setupCase({
+      id: "fresh_no_index",
+      initGit: true,
+      ex: "../out/s",
+      files: [[".env", "SECRET=1\n"]],
+    });
+    const f1 = await invokeRunner("fresh_no_index", fresh.dir, fresh.state, "remote", fresh.globalCfg, "1");
+    expect({ writes: f1.writes, env: f1.files.has(".env"), notice: f1.notice }, `trace=${f1.trace}`)
+      .toEqual({ writes: 0, env: false, notice: newNote });
+    runGit(fresh.dir, ["add", ".env"]);
+    const f2 = await invokeRunner("fresh_no_index", fresh.dir, fresh.state, "remote", fresh.globalCfg, "2");
+    expect({ env: f2.files.has(".env"), notice: f2.notice }, `trace=${f2.trace}`)
+      .toEqual({ env: true, notice: "" });
+  }, TIMEOUT);
+  test("unreadable ignore rules with zero untracked files or unreadable index", async () => {
+    for (const mode of ["remote", "isolated"] as const) {
+      const zero = await runCase({
+        id: `zero_${mode}`,
+        mode,
+        initGit: true,
+        ex: "../out/s",
+        files: [["marker.txt", "MARKER_OK"]],
+        tracked: ["marker.txt"],
+      });
+      expect({ mode, m: zero.files.has("marker.txt"), notice: zero.notice }, `trace=${zero.trace}`)
+        .toEqual({ mode, m: true, notice: "" });
+
+      const corrupt = await runCase({
+        id: `corrupt_${mode}`,
+        mode,
+        initGit: true,
+        ex: "../out/s",
+        files: [["marker.txt", "MARKER_OK"], [".env", "SECRET=1\n"], [".git/index", "not a git index"]],
+      });
+      expect(
+        { mode, m: corrupt.files.has("marker.txt"), env: corrupt.files.has(".env"), notice: corrupt.notice },
+        `trace=${corrupt.trace}`,
+      ).toEqual(
+        { mode, m: true, env: true, notice: mode === "remote" ? cutNote : "" },
+      );
+      expect(corrupt.stderr.includes("new files aren't in the sandbox yet")).toBe(false);
+    }
+    const symIdx = await runCase({
+      id: "sym_index",
+      initGit: true,
+      ex: "../out/s",
+      files: [["marker.txt", "MARKER_OK"], [".env", "SECRET=1\n"]],
+      links: [["../../out/s", ".git/index"]],
+    });
+    expect({ m: symIdx.files.has("marker.txt"), env: symIdx.files.has(".env"), leak: symIdx.raw.includes("SENTINEL_OUT"), notice: symIdx.notice }, `trace=${symIdx.trace}`)
+      .toEqual({ m: true, env: true, leak: false, notice: cutNote });
+  }, TIMEOUT);
+  test("fixed-seed randomized excludesFile paths match oracle across user and repo scopes", async () => {
+    const initSeed = 0x243f6a88;
+    let seed = initSeed;
+    const pick = <T,>(a: readonly T[]) => a[(seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % a.length]!;
+    const repoSpecs = [
+      { raw: "", bad: false, want: undefined as string | undefined },
+      { raw: "ok", bad: false, want: "OK\n" },
+      { raw: "./ok", bad: false, want: "OK\n" },
+      { raw: "missing", bad: false, want: undefined },
+      { raw: "../out/s", bad: true, want: undefined },
+      { raw: "a/../ok", bad: true, want: undefined },
+      { raw: "@O/s", bad: true, want: undefined },
+      { raw: "~/s", bad: true, want: undefined },
+      { raw: "lf", bad: true, want: undefined },
+      { raw: "ld/s", bad: true, want: undefined },
+      { raw: "ok/", bad: true, want: undefined },
+    ] as const;
+    const globalSpecs = [
+      { raw: "", ignoresEnv: false, want: undefined as string | undefined },
+      { raw: "ok", ignoresEnv: false, want: "OK\n" },
+      { raw: "gl_rel", ignoresEnv: true, want: ".env\n" },
+      { raw: "~/user-ignore-link", ignoresEnv: true, want: ".env\n" },
+      { raw: "@H/user-ignore-link", ignoresEnv: true, want: ".env\n" },
+      { raw: "missing", ignoresEnv: false, want: undefined },
+    ] as const;
+    const steps: string[] = [];
+    try {
+      for (let i = 0; i < 24; i += 1) {
+        const isGlobal = pick([false, true]);
+        const hasEnv = pick([false, true]);
+        const spec = isGlobal ? pick(globalSpecs) : pick(repoSpecs);
+        steps.push(`${i}:${isGlobal ? "g" : "r"}:${spec.raw}:env=${hasEnv ? 1 : 0}`);
+        const files: [string, string][] = [["marker.txt", "MARKER_OK"], ["ok", "OK\n"]];
+        if (hasEnv) files.push([".env", "SECRET=1\n"]);
+        const links: [string, string][] = [];
+        const tracked = ["marker.txt", "ok"];
+        if (spec.raw === "lf") {
+          links.push(["../out/s", "lf"]);
+          tracked.push("lf");
+        } else if (spec.raw === "ld/s") {
+          links.push(["../out", "ld"]);
+          tracked.push("ld");
+        } else if (spec.raw === "gl_rel") {
+          links.push(["../out/user-ignore", "gl_rel"]);
+          tracked.push("gl_rel");
+        }
+        const out = await runCase({
+          id: `f${i}`,
+          scope: isGlobal ? "global" : "repo",
+          initGit: true,
+          ex: spec.raw,
+          files,
+          links,
+          tracked,
+        });
+        if (!isGlobal) expect(out.raw.includes("SENTINEL_OUT")).toBe(false);
+        const wantBad = isGlobal ? false : (spec as (typeof repoSpecs)[number]).bad;
+        const ignoresEnv = isGlobal ? (spec as (typeof globalSpecs)[number]).ignoresEnv : false;
+        const wantEnv = hasEnv && !wantBad && !ignoresEnv;
+        const wantNotice = wantBad && hasEnv ? newNote : "";
+        expect({
+          m: out.files.has("marker.txt"),
+          env: out.files.has(".env"),
+          ex: out.files.get(".git/info/exclude"),
+          notice: out.notice,
+        }).toEqual({
+          m: true,
+          env: wantEnv,
+          ex: spec.want,
+          notice: wantNotice,
+        });
+      }
+    } catch (err) {
+      throw new Error(`seed=0x${initSeed.toString(16)} steps=${steps.join(",")} :: ${String(err)}`);
     }
   }, TIMEOUT);
 });
