@@ -294,7 +294,10 @@ pub fn ring(target_path: []const u8) void {
         const leaf_info = sys.statFd(path_fd) catch return;
         if (!sys.isSocketPrivate(leaf_info)) return;
         var fd_path_buf: [64]u8 = @splat(0);
-        const fd_path = std.mem.print(&fd_path_buf, "/proc/self/fd/{d}", .{path_fd}) catch return;
+        var w: Io.Writer = .fixed(&fd_path_buf);
+        w.writeAll("/proc/self/fd/") catch return;
+        w.printInt(path_fd, 10, .lower, .{}) catch return;
+        const fd_path = w.buffered();
         const sock_fd = openDgramSocket() catch return;
         defer sys.closeFd(sock_fd);
         var addr: linux.sockaddr.un = std.mem.zeroes(linux.sockaddr.un);
@@ -366,7 +369,7 @@ fn bindPrimary(io: Io, scope_dir: Io.Dir, base: []const u8) BindError!Doorbell {
         var rand16: [rand_hex_len]u8 = undefined;
         sys.randomHex16(io, &rand16);
         var path_buf: [path_buffer_bytes]u8 = @splat(0);
-        const sock_path = std.mem.print(&path_buf, "{s}/{s}/{s}", .{ base, doorbell_dir_name, &rand16 }) catch return error.NameTooLong;
+        const sock_path = sys.concatBuf(&path_buf, &.{ base, "/", doorbell_dir_name, "/", &rand16 }) catch return error.NameTooLong;
         const sock_fd = openAndBindDgram(sock_path) catch |err| {
             if (err == error.AddressInUse) continue;
             return err;
@@ -438,7 +441,7 @@ fn bindFallback(io: Io, tmpdir: ?[]const u8) BindError!Doorbell {
         if (!sys.stillAt(fb_dir, live, live_lock_name) or !sys.dirStillAt(base_dir, fb_dir, fb_name)) continue;
 
         var path_buf: [path_buffer_bytes]u8 = @splat(0);
-        const sock_path = std.mem.print(&path_buf, "{s}/{s}/{s}", .{ base, fb_name, fallback_socket_name }) catch return error.NameTooLong;
+        const sock_path = sys.concatBuf(&path_buf, &.{ base, "/", fb_name, "/", fallback_socket_name }) catch return error.NameTooLong;
         const sock_fd = openAndBindDgram(sock_path) catch |err| {
             if (err == error.AddressInUse or err == error.FileNotFound) continue;
             return err;

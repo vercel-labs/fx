@@ -478,12 +478,12 @@ fn parseFileName(name: []const u8) ?ParsedFileName {
 
 fn formatAckName(buf: *[ack_file_name_bytes]u8, sender_hex: *const [16]u8, msg_id: []const u8) ?[]const u8 {
     if (!sys.validHexLower(sender_hex) or !validMsgId(msg_id)) return null;
-    return std.mem.print(buf, "{s}-{s}.json", .{ sender_hex, msg_id }) catch unreachable;
+    return sys.concatBuf(buf, &.{ sender_hex, "-", msg_id, ".json" }) catch unreachable;
 }
 
 fn formatLegacyAckName(buf: *[legacy_ack_file_name_bytes]u8, msg_id: []const u8) ?[]const u8 {
     if (!validMsgId(msg_id)) return null;
-    return std.mem.print(buf, "{s}.json", .{msg_id}) catch unreachable;
+    return sys.concatBuf(buf, &.{ msg_id, ".json" }) catch unreachable;
 }
 
 const ParsedAckFileName = struct {
@@ -967,7 +967,7 @@ fn writeAckOnce(io: Io, tmp_dir: Io.Dir, ack_dir: Io.Dir, sender_hex: *const [16
     var rand16: [16]u8 = undefined;
     sys.randomHex16(io, &rand16);
     var tmp_buf: [tmp_file_name_bytes]u8 = undefined;
-    const tmp_name = std.mem.print(&tmp_buf, "{s}-{s}-{s}.ack.tmp", .{ sender_hex, ack.msg_id, &rand16 }) catch unreachable;
+    const tmp_name = sys.concatBuf(&tmp_buf, &.{ sender_hex, "-", ack.msg_id, "-", &rand16, ".ack.tmp" }) catch unreachable;
     var tmp_created = false;
     errdefer if (tmp_created) sys.unlinkAt(tmp_dir, tmp_name);
     {
@@ -1090,7 +1090,7 @@ pub fn enqueue(io: Io, scope_dir: Io.Dir, msg: SpoolMessage, now_ms: i64) !Enque
     var rand16: [16]u8 = undefined;
     sys.randomHex16(io, &rand16);
     var tmp_buf: [tmp_file_name_bytes]u8 = undefined;
-    const tmp_name = std.mem.print(&tmp_buf, "{s}-{s}.tmp", .{ stamped.msg_id, &rand16 }) catch unreachable;
+    const tmp_name = sys.concatBuf(&tmp_buf, &.{ stamped.msg_id, "-", &rand16, ".tmp" }) catch unreachable;
     var tmp_created = false;
     errdefer if (tmp_created) sys.unlinkAt(tmp_dir, tmp_name);
     {
@@ -1685,7 +1685,7 @@ pub fn saveWatches(io: Io, scope_dir: Io.Dir, session_id: []const u8, watches: [
     var rand16: [16]u8 = undefined;
     sys.randomHex16(io, &rand16);
     var tmp_buf: ["watches-".len + 16 + ".tmp".len]u8 = undefined;
-    const tmp_name = std.mem.print(&tmp_buf, "watches-{s}.tmp", .{&rand16}) catch unreachable;
+    const tmp_name = sys.concatBuf(&tmp_buf, &.{ "watches-", &rand16, ".tmp" }) catch unreachable;
     var tmp_created = false;
     errdefer if (tmp_created) sys.unlinkAt(tmp_dir, tmp_name);
     {
