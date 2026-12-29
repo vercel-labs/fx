@@ -1173,7 +1173,7 @@ test "effective tool projection profile guidance fuzz with fixed seed" {
             const line = lines.next() orelse return error.TestUnexpectedResult;
             for (line) |b| try std.testing.expect(b >= 0x20 and b != 0x7f);
             var expected_buf: [256]u8 = undefined;
-            const prefix = try std.fmt.bufPrint(&expected_buf, "- {s}{s}: ", .{
+            const prefix = try std.mem.print(&expected_buf, "- {s}{s}: ", .{
                 entry.name,
                 if (entry.source == .project) " (from this repository)" else "",
             });
