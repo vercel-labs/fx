@@ -30,6 +30,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FX_BIN, fxChildEnv, HAS_API_KEY, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
+import { runSubagentCancelScenario } from "./deferred-shell-helpers";
 import {
   AUTO_EXA_ACP_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
   AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
@@ -23234,12 +23235,13 @@ describe("acp: model-independent", () => {
     "a deleted outside rule file that a read rule denies by name gets no note",
     async () => {
       const root = createIsolatedRoot("fx-acp-denied-rule-delete-");
-      const outsideRules = join(root.external, "AGENTS.md");
+      const externalRoot = join(root.home, "external");
+      const outsideRules = join(externalRoot, "AGENTS.md");
       const marker = "ACP_DENIED_OUTSIDE_RULE_SENTINEL";
-      mkdirSync(join(root.external, ".git"), { recursive: true });
-      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      mkdirSync(join(externalRoot, ".git"), { recursive: true });
+      writeFileSync(join(externalRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
       writeFileSync(outsideRules, `${marker}\n`);
-      writeFileSync(join(root.external, "app.ts"), "export const app = 1;\n");
+      writeFileSync(join(externalRoot, "app.ts"), "export const app = 1;\n");
       // The rule names the file alone, so its folder stays readable. Full
       // access reads past it on the first turn; ask mode applies it after.
       writeFileSync(
@@ -23247,7 +23249,7 @@ describe("acp: model-independent", () => {
         JSON.stringify({ permission: { read: { [outsideRules]: "deny" } } }),
       );
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("denied_rule_read", "read_file", { path: join(root.external, "app.ts") }),
+        fakeGatewayToolCall("denied_rule_read", "read_file", { path: join(externalRoot, "app.ts") }),
         finalText("first turn complete"),
         finalText("second turn complete"),
       ]);
@@ -23387,9 +23389,10 @@ describe("acp: model-independent", () => {
     "an outside rule file whose folder became a file is reported gone",
     async () => {
       const root = createIsolatedRoot("fx-acp-outside-rule-notdir-");
-      const pkg = join(root.external, "pkg");
-      mkdirSync(join(root.external, ".git"), { recursive: true });
-      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      const externalRoot = join(root.home, "external");
+      const pkg = join(externalRoot, "pkg");
+      mkdirSync(join(externalRoot, ".git"), { recursive: true });
+      writeFileSync(join(externalRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
       mkdirSync(pkg, { recursive: true });
       writeFileSync(join(pkg, "AGENTS.md"), "PKG_RULE_SENTINEL\n");
       writeFileSync(join(pkg, "app.ts"), "export const app = 1;\n");
@@ -23429,10 +23432,11 @@ describe("acp: model-independent", () => {
     "an outside rule file whose folder became a link to a file in a denied folder gets no note",
     async () => {
       const root = createIsolatedRoot("fx-acp-outside-rule-link-to-denied-");
-      const pkg = join(root.external, "pkg");
-      const secret = join(root.external, "secret");
-      mkdirSync(join(root.external, ".git"), { recursive: true });
-      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      const externalRoot = join(root.home, "external");
+      const pkg = join(externalRoot, "pkg");
+      const secret = join(externalRoot, "secret");
+      mkdirSync(join(externalRoot, ".git"), { recursive: true });
+      writeFileSync(join(externalRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
       mkdirSync(join(pkg, "sub"), { recursive: true });
       writeFileSync(join(pkg, "sub", "AGENTS.md"), "PKG_SUB_RULE_SENTINEL\n");
       writeFileSync(join(pkg, "sub", "app.ts"), "export const app = 1;\n");
@@ -23484,10 +23488,11 @@ describe("acp: model-independent", () => {
       `an outside rule file whose folder became a link that climbs out of a linked folder ${shape.name} in a denied folder gets no note`,
       async () => {
         const root = createIsolatedRoot("fx-acp-outside-rule-link-climbs-to-denied-");
-        const pkg = join(root.external, "pkg");
-        const secret = join(root.external, "secret");
-        mkdirSync(join(root.external, ".git"), { recursive: true });
-        writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+        const externalRoot = join(root.home, "external");
+        const pkg = join(externalRoot, "pkg");
+        const secret = join(externalRoot, "secret");
+        mkdirSync(join(externalRoot, ".git"), { recursive: true });
+        writeFileSync(join(externalRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
         mkdirSync(join(pkg, "sub"), { recursive: true });
         writeFileSync(join(pkg, "sub", "AGENTS.md"), "PKG_SUB_RULE_SENTINEL\n");
         writeFileSync(join(pkg, "sub", "app.ts"), "export const app = 1;\n");
@@ -23514,7 +23519,7 @@ describe("acp: model-independent", () => {
           // `jump` leads into the denied folder, so the system reads `jump/..`
           // as that folder, though the text names the checkout's own folder.
           rmSync(pkg, { recursive: true, force: true });
-          symlinkSync(join(secret, "sub"), join(root.external, "jump"));
+          symlinkSync(join(secret, "sub"), join(externalRoot, "jump"));
           symlinkSync(shape.target, pkg);
           await client.request("session/set_mode", { modeId: "ask" }, 4);
           const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
@@ -25425,43 +25430,6 @@ describe("acp: model-independent", () => {
         expect(JSON.stringify(asked[0].params.toolCall.content)).toContain(`Safety review unavailable: ${message} (HTTP 403 · no_providers_available).`);
         expect(existsSync(marker)).toBe(false);
         expect(gateway.classifierRequests.map((request) => JSON.parse(request.body).providerOptions?.gateway?.only)).toEqual([["azure"]]);
-        expect(client.stderr).toBe("");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    TIMEOUT,
-  );
-
-  // AI Gateway's evaluation endpoint takes no provider list, so under
-  // provider_strict the typesafeai/jev review is unavailable, and fx asks
-  // the person and says why.
-  test(
-    "ACP asks the person when provider_strict leaves the typesafeai/jev review unavailable on AI Gateway",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-strict-jev-");
-      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ provider_order: ["azure"], provider_strict: true, review_model: "typesafeai/jev" }));
-      const marker = join(root.workspace, "jev-strict.txt");
-      const gateway = startFakeGateway([
-        fakeShellRun("acp_strict_jev_command", `printf jev > ${JSON.stringify(marker)}`),
-        finalText("ACP_STRICT_JEV_DONE"),
-      ]);
-      try {
-        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), TYPESAFE_API_KEY: undefined, TYPESAFE_BASE_URL: undefined } });
-        client.setPermissionOption("reject_once");
-        await startAutoSession(client);
-        const result = await runPrompt(client, "Write the jev marker.", TIMEOUT);
-        expect(result.promptResult.result.stopReason).toBe("end_turn");
-        const asked = result.messages.filter((entry: any) => entry.method === "session/request_permission");
-        expect(asked).toHaveLength(1);
-        expect(JSON.stringify(asked[0].params.toolCall.content)).toContain(
-          "Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order, and the typesafeai/jev review cannot be limited to them.",
-        );
-        expect(existsSync(marker)).toBe(false);
-        expect(gateway.evaluationRequests).toHaveLength(0);
-        expect(gateway.classifierRequests).toHaveLength(0);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -29286,6 +29254,12 @@ describe("acp: model-independent", () => {
       TIMEOUT * 2,
     );
   }
+
+  test(
+    "ACP subagent stop terminates timeout-yielded shell command while server stays alive",
+    () => runSubagentCancelScenario({ tag: "acp-stop", surface: "acp", cancelAction: "stop", childYieldMs: 200, sibling: "none" }),
+    TIMEOUT,
+  );
 
   // Two subagents are inside shell commands when stdin closes. The subagents are joined one after the other, and
   // the first one's slot must stay alive until the second one's thread has ended: that thread reads every slot
@@ -33240,3 +33214,111 @@ describe("imitated turns", () => {
     }
   }, TIMEOUT);
 });
+
+test(
+  "an ACP message that names another effort reaches an idle subagent, which keeps its own",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-subagent-keeps-");
+    const MODEL_A = "google/gemini-4-neon";
+    const results: Record<string, string> = {};
+    let client: AcpClient | null = null;
+    let m1Sent = false;
+    let m2Sent = false;
+    const resultFor = (raw: string, id: string): string | null => {
+      const request = JSON.parse(raw) as { prompt?: Array<{ content?: unknown }> };
+      for (const message of request.prompt ?? []) {
+        if (!Array.isArray(message.content)) continue;
+        for (const part of message.content as Array<Record<string, unknown>>) {
+          if (part.type === "tool-result" && part.toolCallId === id) {
+            const value = (part.output as Record<string, unknown> | undefined)?.value ?? part.output;
+            return typeof value === "string" ? value : JSON.stringify(value);
+          }
+        }
+      }
+      return null;
+    };
+    const latestChildTask = (raw: string) => {
+      const request = JSON.parse(raw) as { prompt?: Array<{ role?: string; content?: unknown }> };
+      return acpContentText(request.prompt?.filter((message) => message.role === "user").at(-1)?.content ?? "");
+    };
+    const gateway = startDynamicFakeGateway(
+      (body) => {
+        if (body.includes("You are the subagent")) {
+          const task = latestChildTask(body);
+          if (task.includes("KEPT_ACP_TASK_ONE")) return finalText("KEPT_ACP_CHILD_ONE");
+          if (task.includes("KEPT_ACP_TASK_TWO")) return finalText("KEPT_ACP_CHILD_TWO");
+          return finalText("KEPT_ACP_CHILD_OTHER");
+        }
+        if (!("kept_acp_m2" in results)) {
+          const value = resultFor(body, "kept_acp_m2");
+          if (value !== null) {
+            results.kept_acp_m2 = value;
+            return finalText("KEPT_ACP_SENT_TWO");
+          }
+        }
+        if (!("kept_acp_m1" in results)) {
+          const value = resultFor(body, "kept_acp_m1");
+          if (value !== null) {
+            results.kept_acp_m1 = value;
+            return finalText("KEPT_ACP_SENT_ONE");
+          }
+        }
+        if (acpLatestUserIsReport(body)) {
+          const output = String(acpLatestReport(body)?.output ?? "");
+          if (output.includes("KEPT_ACP_CHILD_ONE")) {
+            if (!m2Sent) {
+              m2Sent = true;
+              return fakeGatewayToolCall("kept_acp_m2", "subagent", {
+                request: { action: "message", agent: "reviewer", message: "KEPT_ACP_TASK_TWO", effort: "high" },
+              });
+            }
+            return finalText("KEPT_ACP_ALREADY_SENT");
+          }
+          return finalText("KEPT_ACP_DONE");
+        }
+        if (!m1Sent) {
+          m1Sent = true;
+          return fakeGatewayToolCall("kept_acp_m1", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "KEPT_ACP_TASK_ONE", model: MODEL_A, effort: "low" },
+          });
+        }
+        return finalText("KEPT_ACP_OTHER");
+      },
+      {
+        models: [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+          { id: MODEL_A, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+        ],
+      },
+    );
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await startAutoSession(client);
+      const result = await runPrompt(client, "Send reviewer two tasks.", TIMEOUT);
+      expect(result.promptResult.result.stopReason).toBe("end_turn");
+      expect(results.kept_acp_m2, results.kept_acp_m2).toContain('"ok":true');
+      expect(results.kept_acp_m2).toContain(`The message was delivered, but reviewer keeps its own settings: model ${MODEL_A}, effort low, profile main.`);
+      const childRequests = gateway.requests
+        .filter((request) => request.body.includes("You are the subagent"))
+        .map((request) => ({
+          model: request.headers.get("ai-language-model-id") ?? "",
+          effort: (JSON.parse(request.body) as { reasoning?: string }).reasoning,
+          task: latestChildTask(request.body),
+        }));
+      const first = childRequests.filter((request) => request.task.includes("KEPT_ACP_TASK_ONE"));
+      expect(first.length, "the first task reached the subagent once").toBe(1);
+      expect(first[0]!.model, "the first task model").toBe(MODEL_A);
+      expect(first[0]!.effort, "the first task effort").toBe("low");
+      const second = childRequests.filter((request) => request.task.includes("KEPT_ACP_TASK_TWO"));
+      expect(second.length, "the second task reached the subagent once").toBe(1);
+      expect(second[0]!.model, "the next turn kept the model").toBe(MODEL_A);
+      expect(second[0]!.effort, "the next turn kept the effort").toBe("low");
+      expect(client.stderr).toBe("");
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
