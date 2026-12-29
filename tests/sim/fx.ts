@@ -54,7 +54,7 @@ export class Fx {
 
   /// Opens fx in a terminal of 120 by 40.
   async open(args = "") {
-    await this.box.run("mkdir -p /box/run; if [ -f /box/run/model.pid ]; then kill $(cat /box/run/model.pid); fi; rm -f /box/run/seen /box/run/trace /box/run/tape /box/run/model.pid /box/run/code");
+    await this.box.run("mkdir -p /box/run; tmux kill-session -t fx 2>/dev/null || true; if [ -f /box/run/model.pid ]; then kill $(cat /box/run/model.pid); fi; rm -f /box/run/seen /box/run/trace /box/run/tape /box/run/model.pid /box/run/code");
     await this.box.write("/box/run/answers.json", JSON.stringify({ answers: this.answers.splice(0), pingSeconds: this.setup.pingSeconds ?? 0, reviewerQuotes: this.setup.reviewerQuotes, ...(this.modelList ? { models: this.modelList } : {}) }));
     await this.box.run("(bun /box/model.ts > /box/run/model.log 2>&1 & echo $! > /box/run/model.pid)");
     if (!(await this.until("model.ready"))) throw new Error(`the fake model did not start: ${(await this.box.run("cat /box/run/model.log")).out}`);

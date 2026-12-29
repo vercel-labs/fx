@@ -92,7 +92,6 @@ export default [{
     await fx.shows("TURN ONE DONE", 10);
     await fx.type("/quit");
     check.way("fx closed cleanly", await fx.shows("FX ENDED 0", 30));
-    await fx.box.run("tmux kill-session -t fx");
 
     fx.model.says("TURN TWO DONE", 0, { inputTokens: 31_450 });
     await fx.open("-c");
