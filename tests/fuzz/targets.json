@@ -1955,6 +1955,12 @@
       "module": "fx",
       "test": "deferred_wait_pending preserves active_waiter and ceiling invariants on fuzzed sequences",
       "iterations": 200000
+    },
+    {
+      "name": "git_worktree_index_entry_match",
+      "module": "fx",
+      "test": "git worktree index matching treats mtime-only drift as unknown and keeps scanning for dirty entries on fuzzed metadata",
+      "iterations": 200000
     }
   ]
 }
