@@ -22,8 +22,9 @@ PGSO_WORKFLOWS = ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x8
 class PgsoConcurrencyTests(unittest.TestCase):
     def test_release_calls_every_pgso_workflow(self) -> None:
         release = RELEASE_PATH.read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/workflows/_release-build.yml", release)
         for name in PGSO_WORKFLOWS:
-            self.assertIn(f"uses: ./.github/workflows/{name}", release)
+            self.assertNotIn(f"uses: ./.github/workflows/{name}", release)
 
     def test_a_manual_dispatch_on_main_cannot_cancel_the_release_call(self) -> None:
         # A called workflow evaluates its concurrency with the caller's github
@@ -52,9 +53,10 @@ class PgsoConcurrencyTests(unittest.TestCase):
                 self.assertNotEqual(render(group, context), other)
 
     def test_pgso_runs_nightly_through_the_dry_run_and_never_on_pull_requests(self) -> None:
-        # The release dry run runs nightly through _release-build.yml; the PGSO
-        # workflows stay workflow_call/workflow_dispatch only (called by
-        # release.yml) and never run on their own schedule or pull requests.
+        # Both release-dry-run.yml and release.yml call _release-build.yml; the
+        # legacy PGSO workflows stay workflow_call/workflow_dispatch only until
+        # they are deleted after release validation, and never run on their own
+        # schedule or pull requests.
         dry_run = (WORKFLOWS / "release-dry-run.yml").read_text(encoding="utf-8")
         release = RELEASE_PATH.read_text(encoding="utf-8")
         self.assertRegex(
@@ -62,12 +64,13 @@ class PgsoConcurrencyTests(unittest.TestCase):
             r'^    - cron: "\d{1,2} \d{1,2} \* \* \*"\n$',
         )
         self.assertIn("uses: ./.github/workflows/_release-build.yml", dry_run)
+        self.assertIn("uses: ./.github/workflows/_release-build.yml", release)
         for name in PGSO_WORKFLOWS:
             with self.subTest(name):
                 triggers = top_level_triggers((WORKFLOWS / name).read_text(encoding="utf-8"))
                 self.assertEqual({"workflow_call", "workflow_dispatch"}, set(triggers))
                 self.assertNotIn(f"uses: ./.github/workflows/{name}", dry_run)
-                self.assertIn(f"uses: ./.github/workflows/{name}", release)
+                self.assertNotIn(f"uses: ./.github/workflows/{name}", release)
 
     def test_the_dry_run_cannot_cancel_the_release_call(self) -> None:
         dry_run = (WORKFLOWS / "release-dry-run.yml").read_text(encoding="utf-8")

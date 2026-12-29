@@ -510,7 +510,7 @@ class ZigCacheTests(unittest.TestCase):
         # The rule reads every release workflow and tool install, so it cannot pass on none.
         self.assertEqual(6, len(RELEASE_WORKFLOWS))
         self.assertEqual(6, sum(name in RELEASE_WORKFLOWS for name in files))
-        self.assertEqual(5, sum(text.lower().count("mlugg/setup-zig@") for text in files.values()))
+        self.assertEqual(4, sum(text.lower().count("mlugg/setup-zig@") for text in files.values()))
         self.assertEqual(1, sum(text.lower().count("oven-sh/setup-bun@") for text in files.values()))
         self.assertEqual(1, sum(text.count(f"{BUN_NO_CACHE}\n") for text in files.values()))
 
@@ -531,7 +531,6 @@ class ZigCacheTests(unittest.TestCase):
     def test_a_cache_in_either_intel_build_fails(self) -> None:
         needle = f"          {NO_CACHE}\n"
         for name, expected_count in (
-            (".github/workflows/release.yml", 1),
             (".github/workflows/_release-build.yml", 2),
         ):
             for mutation in ("          use-cache: true\n", ""):
@@ -568,14 +567,15 @@ class ZigCacheTests(unittest.TestCase):
             for case, step in cases.items():
                 with self.subTest(file=name, case=case):
                     files = release_files()
-                    files[name] = with_step_before_zig(files[name], step)
+                    inject = before_first if name == ".github/workflows/release.yml" else with_step_before_zig
+                    files[name] = inject(files[name], step)
                     problems = release_cache_problems(files)
                     self.assertTrue(problems and all(found.startswith(f"{name}:") for found in problems), problems)
 
     def test_another_setup_zig_action_fails(self) -> None:
         files = release_files()
         # Every Zig install there today is the pinned line.
-        self.assertEqual(5, sum(text.count(f"{ZIG_USES}\n") for text in files.values()))
+        self.assertEqual(4, sum(text.count(f"{ZIG_USES}\n") for text in files.values()))
         tail = '  with:\n    version: "0.17.1"\n'
         cases = {
             "goto-bus-stop/setup-zig, which caches by default": "- name: Zig\n  uses: goto-bus-stop/setup-zig@v2\n  with:\n    version: 0.17.1\n",
@@ -588,7 +588,8 @@ class ZigCacheTests(unittest.TestCase):
         for name in (".github/actions/setup-pgso/action.yml", ".github/workflows/release.yml", ".github/workflows/_release-build.yml"):
             for case, step in cases.items():
                 with self.subTest(file=name, case=case):
-                    changed = {**files, name: with_step_before_zig(files[name], step)}
+                    inject = before_first if name == ".github/workflows/release.yml" else with_step_before_zig
+                    changed = {**files, name: inject(files[name], step)}
                     problems = release_cache_problems(changed)
                     self.assertTrue(
                         any(found.startswith(f"{name}:") and "uses a setup-zig action other than the pinned mlugg/setup-zig" in found for found in problems),
@@ -596,13 +597,13 @@ class ZigCacheTests(unittest.TestCase):
                     )
         # A comment that names one is not a step.
         name = ".github/workflows/release.yml"
-        changed = {**files, name: with_step_before_zig(files[name], "# Not goto-bus-stop/setup-zig, which caches by default.\n")}
+        changed = {**files, name: before_first(files[name], "# Not goto-bus-stop/setup-zig, which caches by default.\n")}
         self.assertEqual([], release_cache_problems(changed))
 
     def test_a_call_of_another_workflow_fails(self) -> None:
         files = release_files()
-        # Release calls the three PGSO workflows and the dry run calls _release-build.yml today.
-        self.assertEqual(4, sum(text.count(f"    {call}\n") for text in files.values() for call in RELEASE_CALLS))
+        # Both Release and the dry run call _release-build.yml today.
+        self.assertEqual(2, sum(text.count(f"    {call}\n") for text in files.values() for call in RELEASE_CALLS))
         job = "  dev-build:\n    uses: {target}\n    with:\n      ref: ${{{{ github.sha }}}}\n      artifact-prefix: release\n\n"
         cases = {
             "dev-build.yml, which restores main's Zig cache": "./.github/workflows/dev-build.yml",
@@ -681,7 +682,7 @@ class ZigCacheTests(unittest.TestCase):
     def test_a_comment_that_names_a_cache_is_not_a_step(self) -> None:
         files = release_files()
         name = ".github/workflows/release.yml"
-        files[name] = with_step_before_zig(files[name], "# This step must never restore a cache.\n")
+        files[name] = before_first(files[name], "# This step must never restore a cache.\n")
         self.assertEqual([], release_cache_problems(files))
 
     def test_release_workflows_require_top_level_cache_mode_none(self) -> None:

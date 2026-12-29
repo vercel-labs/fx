@@ -904,84 +904,67 @@ class ReleaseGuardTests(unittest.TestCase):
 
 
 class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
-    def _assert_release_workflow_guarded(
-        self,
-        path: pathlib.Path,
-        arm64_linux_job: str,
-        x64_linux_job: str,
-        arm64_macos_job: str,
-    ) -> None:
-        text = path.read_text(encoding="utf-8")
+    def test_release_yml_is_guarded(self) -> None:
+        text = RELEASE_PATH.read_text(encoding="utf-8")
+
+        build = workflow_job(text, "build")
+        self.assertIn("uses: ./.github/workflows/_release-build.yml", build)
+        self.assertIn("require_oauth_secret: true", build)
+        self.assertIn("enforce_artifact: true", build)
 
         pkg = workflow_job(text, "package-linux")
         self.assertIn("python3 -m scripts.release_guard check-candidate", pkg)
+        self.assertIn("--mode split-opt", pkg)
         self.assertLess(pkg.index("scripts.release_guard check-candidate"), pkg.index("tar -czf"))
 
-        if "sign-macos-arm64:" in text and "sign-macos-x86_64:" in text:
-            sign_arm64 = workflow_job(text, "sign-macos-arm64")
-            sign_x64 = workflow_job(text, "sign-macos-x86_64")
-            self.assertIn("python3 -m scripts.release_guard check-candidate", sign_arm64)
-            self.assertLess(
-                sign_arm64.index("scripts.release_guard check-candidate"),
-                sign_arm64.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
-            )
-            self.assertIn("release-proof-macos-x86_64", sign_x64)
-            self.assertIn("release-proof-macos-aarch64", sign_arm64)
-        else:
-            sign = workflow_job(text, "sign-macos")
-            self.assertIn("python3 -m scripts.release_guard check-candidate", sign)
-            self.assertLess(
-                sign.index("scripts.release_guard check-candidate"),
-                sign.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
-            )
-            self.assertIn("release-proof-macos-x86_64", sign)
-            self.assertIn("release-proof-macos-aarch64", sign)
+        sign_arm64 = workflow_job(text, "sign-macos-arm64")
+        sign_x64 = workflow_job(text, "sign-macos-x86_64")
+        self.assertIn("python3 -m scripts.release_guard check-candidate", sign_arm64)
+        self.assertIn("--mode split-opt", sign_arm64)
+        self.assertLess(
+            sign_arm64.index("scripts.release_guard check-candidate"),
+            sign_arm64.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-split-opt/fx"'),
+        )
+        self.assertIn("python3 -m scripts.check_stable --run", sign_arm64)
+        self.assertIn("release-proof-macos-x86_64", sign_x64)
+        self.assertIn("release-proof-macos-aarch64", sign_arm64)
+
+        verify_intel = workflow_job(text, "verify-macos-x86_64")
+        self.assertIn("python3 -m scripts.check_stable --run", verify_intel)
 
         verify_text = workflow_job(text, "verify-release")
         self.assertIn("needs.check-version.outputs.needed == 'true'", verify_text)
         self.assertIn("actions: read", verify_text)
         self.assertIn("contents: read", verify_text)
         self.assertNotIn("contents: write", verify_text)
-        self.assertIn(f"needs.{arm64_linux_job}.outputs.artifact-id", verify_text)
-        self.assertIn(f"needs.{x64_linux_job}.outputs.artifact-id", verify_text)
-        self.assertIn(f"needs.{arm64_macos_job}.outputs.artifact-id", verify_text)
+        for artifact in ("split-opt-aarch64-linux", "split-opt-x86_64-linux", "split-opt-aarch64-macos"):
+            self.assertIn(f"name: {artifact}", verify_text)
         self.assertIn("python3 -m scripts.release_guard check-release", verify_text)
         self.assertIn("--proofs-dir", verify_text)
         self.assertIn("--intel-sha256", verify_text)
+        self.assertIn("--mode split-opt", verify_text)
 
         rel_text = workflow_job(text, "release")
         self.assertIn("verify-release", rel_text.splitlines()[0])
+        self.assertIn("sign-release", rel_text.splitlines()[0])
         self.assertIn("actions: read", rel_text)
         guard_pos = rel_text.index("python3 -m scripts.release_guard check-release")
+        self.assertIn("--mode split-opt", rel_text)
         self.assertLess(guard_pos, rel_text.index("Create git tag"))
         self.assertLess(guard_pos, rel_text.index("Create GitHub Release"))
         self.assertLess(guard_pos, rel_text.index("Publish to CDN"))
 
-    def test_release_yml_is_guarded(self) -> None:
-        self._assert_release_workflow_guarded(
-            RELEASE_PATH,
-            "build-linux-aarch64",
-            "build-linux-x86_64",
-            "build-macos-arm64",
-        )
-        text = RELEASE_PATH.read_text(encoding="utf-8")
-        for fast_job, target in (
-            ("build-linux-aarch64-fast", "aarch64-linux"),
-            ("build-linux-x86_64-fast", "x86_64-linux"),
-            ("build-macos-arm64-fast", "aarch64-macos"),
-        ):
-            with self.subTest(fast_job=fast_job):
-                job = workflow_job(text, fast_job)
-                self.assertIn("python3 -m scripts.pgso train", job)
-                self.assertIn("python3 -m scripts.release_guard fast-verify", job)
-                self.assertIn(f"--target {target}", job)
-                self.assertLess(job.index("scripts.pgso train"), job.index("scripts.release_guard fast-verify"))
-                self.assertLess(job.index("scripts.release_guard fast-verify"), job.index("Upload fast PGSO evidence"))
-        verify_text = workflow_job(text, "verify-release")
-        for fast_job in ("build-linux-aarch64-fast", "build-linux-x86_64-fast", "build-macos-arm64-fast"):
-            self.assertIn(f"needs.{fast_job}.outputs.artifact-id", verify_text)
-        self.assertIn('--mode "$PGSO_MODE"', verify_text)
-        self.assertIn('--mode "$PGSO_MODE"', workflow_job(text, "release"))
+    def test_release_yml_latest_txt_upload_checks_http_code(self) -> None:
+        rel_text = workflow_job(RELEASE_PATH.read_text(encoding="utf-8"), "release")
+        publish = read_workflow(RELEASE_PATH.read_text(encoding="utf-8"))["jobs"]["release"]["steps"]
+        cdn_step = next(step for step in publish if step.get("name") == "Publish to CDN")
+        script = cdn_step["run"]
+        latest_idx = script.index("latest.txt")
+        tail = script[latest_idx:]
+        self.assertRegex(tail, r"HTTP_CODE=\$\(curl\b[\s\S]*?/latest\.txt")
+        self.assertRegex(tail, r'if\s+\[\s*"\$HTTP_CODE"\s+-lt\s+200\s*\]\s*\|\|\s*\[\s*"\$HTTP_CODE"\s+-ge\s+300\s*\]')
+        self.assertIn("exit 1", tail)
+        self.assertIn("latest.txt", rel_text)
 
     def test_sign_from_run_workflows_guard_arm64_binary_before_signing(self) -> None:
         for path, job_name in (
