@@ -1009,6 +1009,18 @@ class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertIn("python3 -m scripts.release_guard check-candidate", workflow_job(text, job_name))
 
+    def test_no_upgrade_test_pubkey_in_release_workflows(self) -> None:
+        names = (
+            "release.yml", "dev.yml", "release-dry-run.yml", "pgso-linux-arm64.yml",
+            "pgso-linux-x86_64.yml", "pgso-macos-arm64.yml", "publish-libfx.yml",
+            "maintenance.yml", "cdn-backfill.yml", "sign-macos-arm64-from-run.yml",
+        )
+        for path in (*(WORKFLOWS / n for n in names), RELEASE_DRAFT_PATH):
+            self.assertNotIn("upgrade-test-pubkey", path.read_text(encoding="utf-8"), str(path))
+        pr_text = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
+        for job in ("stable", "binary-size"):
+            self.assertNotIn("upgrade-test-pubkey", workflow_job(pr_text, job), f"pr.yml:{job}")
+
 
 class FastReleaseGuardTests(unittest.TestCase):
     def setUp(self) -> None:
