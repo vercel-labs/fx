@@ -18911,10 +18911,14 @@ test "a subagent's request past the content filter's resends goes on at once on 
     try expectRequestModels(&gateway, &.{ job.model, job.model, job.model, job.model, switch_claude });
 }
 
-test "processQueuedPrompt applies Opus 5.6 refusal fallback, fast clamp, reset, and checkpoint restore" {
+test "processQueuedPrompt applies Opus refusal cascade, capability updates, usage, and reset" {
     const alloc = std.testing.allocator;
     const o56 = "anthropic/claude-opus-5.6";
     const o55 = "anthropic/claude-opus-5.5";
+    const o5 = "anthropic/claude-opus-5";
+    const o48 = "anthropic/claude-opus-4.8";
+    const gemini = "google/gemini-4-neon";
+    const chain = [_][]const u8{ o56, o55, o5, o48 };
     const ref: FakeCompletion = .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal" };
     const stop: FakeCompletion = .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .refusal_fallback = .stop };
     const nofb: FakeCompletion = .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .refusal_fallback = .no_fallback };
@@ -18930,61 +18934,217 @@ test "processQueuedPrompt applies Opus 5.6 refusal fallback, fast clamp, reset, 
             return .{ .model = m, .capabilities = c };
         }
     }.f;
-    const cases = [_]struct { model: []const u8 = o56, listed: bool = true, fast: bool = false, replies: []const FakeCompletion, want: []const []const u8, err: bool, q55: usize, notice: usize = 0 }{
-        .{ .replies = &.{ ref, ref, ok }, .want = &.{ o56, o56, o56 }, .err = false, .q55 = 0 },
-        .{ .fast = true, .replies = &.{ ref, ref, ref_tool, ok }, .want = &.{ o56, o56, o56, o55 }, .err = false, .q55 = 1, .notice = 1 },
-        .{ .replies = &.{ ref, ref, stop }, .want = &.{ o56, o56, o56 }, .err = true, .q55 = 0 },
-        .{ .replies = &.{stop}, .want = &.{o56}, .err = true, .q55 = 0 },
-        .{ .replies = &.{ nofb, nofb, nofb }, .want = &.{ o56, o56, o56 }, .err = true, .q55 = 0 },
-        .{ .listed = false, .replies = &.{ ref, ref, ref }, .want = &.{ o56, o56, o56 }, .err = true, .q55 = 1 },
-        .{ .replies = &.{ ref, ref, ref, ref }, .want = &.{ o56, o56, o56, o55 }, .err = true, .q55 = 1, .notice = 1 },
-        .{ .replies = &.{ safety, safety, safety, safety }, .want = &.{ o56, o56, o56, o56 }, .err = true, .q55 = 0 },
-        .{ .model = o55, .replies = &.{ ref, ref, ref, ref }, .want = &.{ o55, o55, o55, o55 }, .err = true, .q55 = 0 },
-        .{ .model = o55, .replies = &.{stop}, .want = &.{o55}, .err = true, .q55 = 0 },
+    const all = [_]bool{ true, true, true, true };
+    const cases = [_]struct {
+        model: []const u8 = o56,
+        listed: [4]bool = all,
+        fast_req: bool = false,
+        fast_sup: [4]bool = .{ false, false, false, false },
+        replies: []const FakeCompletion,
+        want: []const []const u8,
+        err: bool = false,
+        notice: ?[]const u8 = null,
+    }{
+        .{ .replies = &.{ ref, ok }, .want = &.{ o56, o56 } },
+        .{ .replies = &.{ ref, ref_tool, ok }, .want = &.{ o56, o56, o55 }, .notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn." },
+        .{ .replies = &.{ ref, ref, ref, ok }, .want = &.{ o56, o56, o55, o5 }, .notice = "Opus 5.6 refused this. fx uses Opus 5 for this turn." },
+        .{ .fast_req = true, .fast_sup = .{ true, false, true, false }, .replies = &.{ ref, ref, ref, ref, ok }, .want = &.{ o56, o56, o55, o5, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .replies = &.{ ref, ref, ref, ref, ref }, .want = &.{ o56, o56, o55, o5, o48 }, .err = true },
+        .{ .listed = .{ true, false, true, true }, .replies = &.{ ref, ref, ok }, .want = &.{ o56, o56, o5 }, .notice = "Opus 5.6 refused this. fx uses Opus 5 for this turn." },
+        .{ .listed = .{ true, false, false, true }, .replies = &.{ ref, ref, ok }, .want = &.{ o56, o56, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .listed = .{ true, false, false, false }, .replies = &.{ ref, ref }, .want = &.{ o56, o56 }, .err = true },
+        .{ .model = o55, .replies = &.{ ref, ref, ref, ok }, .want = &.{ o55, o55, o5, o48 }, .notice = "Opus 5.5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o55, .replies = &.{ ref, ref, ref, ref }, .want = &.{ o55, o55, o5, o48 }, .err = true },
+        .{ .model = o5, .replies = &.{ ref, ref, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o48, .replies = &.{ ref, ref }, .want = &.{ o48, o48 }, .err = true },
+        .{ .replies = &.{stop}, .want = &.{o56}, .err = true },
+        .{ .replies = &.{ ref, ref, stop }, .want = &.{ o56, o56, o55 }, .err = true },
+        .{ .replies = &.{ nofb, nofb }, .want = &.{ o56, o56 }, .err = true },
+        .{ .replies = &.{ safety, safety, safety, safety }, .want = &.{ o56, o56, o56, o56 }, .err = true },
+        .{ .model = gemini, .replies = &.{ ref, ref, ref, ref }, .want = &.{ gemini, gemini, gemini, gemini }, .err = true },
     };
-    for (cases) |c| {
-        const ov = [_]ModelCapabilityOverride{ mkCap(o56, true, true), mkCap(o55, c.listed, false) };
+    var phase: []const u8 = "cases";
+    var case_idx: usize = 0;
+    errdefer std.debug.print("opus cascade test failed phase={s} case={d}\n", .{ phase, case_idx });
+    for (cases, 0..) |c, ci| {
+        case_idx = ci;
+        var ov: [4]ModelCapabilityOverride = undefined;
+        for (chain, 0..) |m, i| ov[i] = mkCap(m, c.listed[i], c.fast_sup[i]);
         var gw = FakeGateway.init(alloc, c.replies);
         defer gw.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         hooks.capability_overrides = &ov;
+        hooks.available_capability_overrides = &ov;
         var fx = PromptFixture{};
-        fx.settings.fast_mode = c.fast;
+        fx.settings.fast_mode = c.fast_req;
         var job = fx.job();
         job.model = @constCast(c.model);
         const res = runFakePrompt(&gw, &hooks, fx.config(), job);
         if (c.err) try std.testing.expectError(error.ModelError, res) else try res;
         try expectRequestModels(&gw, c.want);
-        var q55: usize = 0;
-        for (hooks.capability_queries.items) |m| q55 += @intFromBool(std.mem.eql(u8, m, o55));
-        try std.testing.expect(q55 == c.q55 and hooks.executed_names.items.len == 0 and hooks.system_notices.items.len == c.notice);
-        if (c.notice == 1) try std.testing.expectEqualStrings(recovery.refusal_fallback_notice, hooks.system_notices.items[0]);
-        if (c.fast) {
-            try expectBodyContains(&gw, 0, "\"speed\":\"fast\"");
-            try expectBodyContains(&gw, 2, "\"speed\":\"fast\"");
-            try expectBodyNotContains(&gw, 3, "\"speed\":\"fast\"");
+        try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+        if (c.notice) |want_notice| {
+            try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+            try std.testing.expectEqualStrings(want_notice, hooks.system_notices.items[0]);
+        } else try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
+        if (c.fast_req) {
+            for (c.want, 0..) |m, i| {
+                const idx = recovery.opusChainIndex(m).?;
+                if (c.fast_sup[idx]) try expectBodyContains(&gw, i, "\"speed\":\"fast\"") else try expectBodyNotContains(&gw, i, "\"speed\":\"fast\"");
+            }
         }
     }
-    const base_ov = [_]ModelCapabilityOverride{ mkCap(o56, true, false), mkCap(o55, true, false) };
-    for ([_]enum { step2, pick, restore }{ .step2, .pick, .restore }) |mode| {
+    // Usage recording sums refused + answering calls, and model_calls tags each actual model.
+    phase = "usage";
+    {
+        const ov = [_]ModelCapabilityOverride{ mkCap(o56, true, false), mkCap(o55, true, false), mkCap(o5, true, false), mkCap(o48, true, false) };
+        const replies = [_]FakeCompletion{
+            .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .usage = .{ .input_tokens = 100, .output_tokens = 10 }, .generation_id = "gen_0" },
+            .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .usage = .{ .input_tokens = 110, .output_tokens = 11 }, .generation_id = "gen_1" },
+            .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .usage = .{ .input_tokens = 120, .output_tokens = 12 }, .generation_id = "gen_2" },
+            .{ .content = "Done", .usage = .{ .input_tokens = 130, .output_tokens = 13 }, .generation_id = "gen_3" },
+        };
+        var gw = FakeGateway.init(alloc, &replies);
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &ov;
+        hooks.record_usages = true;
+        var fx = PromptFixture{};
+        const cfg = fx.config();
+        var job = fx.job();
+        job.model = @constCast(o56);
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, cfg.workspace_root);
+        try test_support.runFakePromptOnAgent(&agent, &gw, &hooks, cfg, job, lifecycle);
+        try std.testing.expectEqual(@as(?u64, 460), agent.turn_usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, 46), agent.turn_usage.output_tokens);
+        try std.testing.expectEqual(@as(usize, 4), hooks.recorded_usages.items.len);
+        try std.testing.expectEqual(@as(usize, 4), hooks.recorded_sources.items.len);
+        try std.testing.expectEqual(@as(usize, 4), hooks.model_calls.items.len);
+        const want_models = [_][]const u8{ o56, o56, o55, o5 };
+        for (want_models, hooks.model_calls.items) |want, call| try std.testing.expectEqualStrings(want, call.model);
+    }
+    // cut_reply_output_tokens resets on switch after a .length cut, and narrower context_window is applied.
+    phase = "cut";
+    {
+        const ov = [_]ModelCapabilityOverride{
+            .{ .model = o56, .capabilities = .{ .catalog_listed = true, .context_window = 1_048_576, .max_output_tokens = null, .supports_tool_use = true } },
+            .{ .model = o55, .capabilities = .{ .catalog_listed = true, .context_window = 200_000, .max_output_tokens = null, .supports_tool_use = true } },
+            .{ .model = o5, .capabilities = .{ .catalog_listed = true, .context_window = 200_000, .max_output_tokens = 16_384, .supports_tool_use = true } },
+        };
+        const starts = rcall ++ [_]ToolCall{toolCall("call_cut", "edit_file", "{}")};
+        const cut: FakeCompletion = .{ .tool_calls = &rcall, .streamed_tool_starts = &starts, .finish_reason = .length };
+        const replies = [_]FakeCompletion{ cut, ref, ref, ref, ok };
+        var gw = FakeGateway.init(alloc, &replies);
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &ov;
+        hooks.available_capability_overrides = &ov;
+        var fx = PromptFixture{};
+        var job = fx.job();
+        job.model = @constCast(o56);
+        try runFakePrompt(&gw, &hooks, fx.config(), job);
+        try expectRequestModels(&gw, &.{ o56, o56, o56, o55, o5 });
+        try expectBodyContains(&gw, 1, "\"maxOutputTokens\":65536");
+        try expectBodyNotContains(&gw, 3, "\"maxOutputTokens\":65536");
+        try expectBodyContains(&gw, 4, "\"maxOutputTokens\":16384");
+    }
+    // image_input_support downgrades from native to non-native on fallback.
+    phase = "image";
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const image_path = try writeTestImagePath(alloc, &tmp);
+        defer alloc.free(image_path);
+        const image = try testCapturedImage(alloc, &tmp, image_path, 1);
+        defer types.freeImageAttachment(alloc, image);
+        var images = [_]types.ImageAttachment{image};
+        const vision_calls = [_]ToolCall{toolCall("call_fb_vision", "vision", "{\"image_ids\":[1],\"focus\":\"inspect\"}")};
+        const vision_reply = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"seen\",\"visible_text\":[],\"details\":[]}]}";
+        const ov = [_]ModelCapabilityOverride{
+            .{ .model = o56, .capabilities = .{ .catalog_listed = true, .image_input_support = .native, .supports_vision = true, .supports_tool_use = true } },
+            .{ .model = o55, .capabilities = .{ .catalog_listed = true, .image_input_support = .non_native, .supports_tool_use = true } },
+        };
+        const replies = [_]FakeCompletion{ ref, ref, .{ .tool_calls = &vision_calls }, .{ .content = vision_reply }, ok };
+        var gw = FakeGateway.init(alloc, &replies);
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &ov;
+        hooks.available_capability_overrides = &ov;
+        hooks.tool_registry = .{ .tools = vision_and_read_file_tools[0..] };
+        var vision_runtime = VisionAgentToolRuntime{ .alloc = alloc };
+        defer vision_runtime.deinit();
+        var executor = VisionAndReadExecutor{ .vision = vision_runtime.delegate() };
+        hooks.execute_delegate = executor.delegate();
+        var fx = PromptFixture{};
+        var job = fx.job();
+        job.model = @constCast(o56);
+        job.prompt = @constCast("Describe the attached image.");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        try runFakePrompt(&gw, &hooks, fx.config(), job);
+        try expectRequestModels(&gw, &.{ o56, o56, o55, "google/gemini-2.5-flash", o55 });
+        try expectBodyContains(&gw, 0, "\"type\":\"file\"");
+        try expectBodyNotContains(&gw, 2, "\"type\":\"file\"");
+        try expectBodyContains(&gw, 2, "\"name\":\"vision\"");
+    }
+    // Thinking replay (provider_state_json) on a prior step stays absent after switching models.
+    phase = "replay";
+    {
+        const ov = [_]ModelCapabilityOverride{ mkCap(o56, true, false), mkCap(o55, true, false) };
+        const replies = [_]FakeCompletion{
+            .{ .tool_calls = &rcall, .provider_state_json = "[{\"type\":\"reasoning\",\"text\":\"PRIVATE_56_THINK\",\"providerOptions\":{\"anthropic\":{\"signature\":\"sig_56\"}}}]" },
+            ref,
+            ref,
+            ok,
+        };
+        var gw = FakeGateway.init(alloc, &replies);
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &ov;
+        var fx = PromptFixture{};
+        var job = fx.job();
+        job.model = @constCast(o56);
+        try runFakePrompt(&gw, &hooks, fx.config(), job);
+        try expectRequestModels(&gw, &.{ o56, o56, o56, o55 });
+        try expectBodyNotContains(&gw, 3, "sig_56");
+    }
+    const base_ov = [_]ModelCapabilityOverride{ mkCap(o56, true, false), mkCap(o55, true, false), mkCap(o5, true, false), mkCap(o48, true, false) };
+    for ([_]enum { step2, empty_bounce, pick_true, pick_false, restore }{ .step2, .empty_bounce, .pick_true, .pick_false, .restore }) |mode| {
+        phase = @tagName(mode);
+        const empty_other: FakeCompletion = .{ .finish_reason = .other };
         const replies: []const FakeCompletion = switch (mode) {
-            .step2 => &.{ ref, ref, ref, .{ .tool_calls = &rcall }, ref },
-            .pick => &.{ ref, ref, ref, ref, ref, ref, ref, ok },
-            .restore => &.{ ref, ref, ref, ok },
+            .step2 => &.{ ref, ref, .{ .tool_calls = &rcall }, ref, ok },
+            .empty_bounce => &.{ ref, ref, empty_other, ref, ok },
+            .pick_true => &.{ ref, ref, ref, ref, ref, ref, ref, ok },
+            .pick_false => &.{ ref, ref, ref, ref, ref, ref, ok },
+            .restore => &.{ ref, ref, ok },
         };
         var gw = FakeGateway.init(alloc, replies);
         defer gw.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         hooks.capability_overrides = &base_ov;
+        hooks.available_capability_overrides = &base_ov;
         var fx = PromptFixture{};
         var cont: std.atomic.Value(bool) = .init(false);
         var pick: std.atomic.Value(bool) = .init(false);
         var cfg = fx.config();
         var job = fx.job();
         job.model = @constCast(o56);
-        if (mode == .pick) pickForSubagentWait(&hooks, &cfg, &cont, &pick, o56, null);
+        if (mode == .pick_true) pickForSubagentWait(&hooks, &cfg, &cont, &pick, o56, null);
+        if (mode == .pick_false) {
+            pickForSubagentWait(&hooks, &cfg, &cont, &pick, o56, null);
+            hooks.continue_model = null;
+            hooks.cancel_on_need_user = &fx.cancel_flag;
+            hooks.cancel_on_need_user_attempt = 6;
+        }
         if (mode == .restore) {
             var probe: recovery.State = .{};
             job.resumed.request = .{ .record = recovery.step(&probe, .{ .start = .{} }, 1_000).save.? };
@@ -18995,18 +19155,34 @@ test "processQueuedPrompt applies Opus 5.6 refusal fallback, fast clamp, reset, 
         const res = runFakePrompt(&gw, &hooks, cfg, job);
         switch (mode) {
             .step2 => {
-                try std.testing.expectError(error.ModelError, res);
-                try expectRequestModels(&gw, &.{ o56, o56, o56, o55, o55 });
-                try std.testing.expect(hooks.executed_names.items.len == 1 and hooks.system_notices.items.len == 1);
-            },
-            .pick => {
                 try res;
-                try expectRequestModels(&gw, &.{ o56, o56, o56, o55, o56, o56, o56, o55 });
+                try expectRequestModels(&gw, &.{ o56, o56, o55, o55, o5 });
+                try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
                 try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
+                try std.testing.expectEqualStrings("Opus 5.6 refused this. fx uses Opus 5.5 for this turn.", hooks.system_notices.items[0]);
+                try std.testing.expectEqualStrings("Opus 5.6 refused this. fx uses Opus 5 for this turn.", hooks.system_notices.items[1]);
+            },
+            .empty_bounce => {
+                try res;
+                try expectRequestModels(&gw, &.{ o56, o56, o55, o55, o5 });
+                try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+                try std.testing.expectEqualStrings("Opus 5.6 refused this. fx uses Opus 5 for this turn.", hooks.system_notices.items[0]);
+            },
+            .pick_true => {
+                try res;
+                try expectRequestModels(&gw, &.{ o56, o56, o55, o5, o48, o56, o56, o55 });
+                try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+                try std.testing.expectEqualStrings("Opus 5.6 refused this. fx uses Opus 5.5 for this turn.", hooks.system_notices.items[0]);
+            },
+            .pick_false => {
+                try res;
+                try expectRequestModels(&gw, &.{ o56, o56, o55, o5, o48, o48, o48 });
+                try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+                try std.testing.expectEqualStrings("Opus 5.6 refused this. fx uses Opus 4.8 for this turn.", hooks.system_notices.items[0]);
             },
             .restore => {
                 try res;
-                try expectRequestModels(&gw, &.{ o56, o56, o56, o55 });
+                try expectRequestModels(&gw, &.{ o56, o56, o55 });
                 try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
             },
         }

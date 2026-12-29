@@ -5864,13 +5864,20 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session!.waitForComposer(TIMEOUT);
   }, TIMEOUT);
 
-  test.skipIf(!tmuxAvailable()).each([true, false] as const)(
-    "Opus 5.6 refusal fallback shows a column-0 notice and keeps the waiting line above the input box (succeeds=%s)",
-    async (succeeds) => {
+  test.skipIf(!tmuxAvailable()).each([
+    [true, 100, 24],
+    [true, 48, 24],
+    [false, 100, 24],
+    [false, 48, 24],
+  ] as const)(
+    "Opus refusal cascade shows notice only when answered and keeps waiting line above input box (succeeds=%s %dx%d)",
+    async (succeeds, width, height) => {
       const o56 = "anthropic/claude-opus-5.6";
       const o55 = "anthropic/claude-opus-5.5";
-      const notice = "» Opus 5.6 refused this. fx uses Opus 5.5 for this turn.";
-      const expl = "Fallback model also declined this request.";
+      const o5 = "anthropic/claude-opus-5";
+      const o48 = "anthropic/claude-opus-4.8";
+      const notice = "» Opus 5.6 refused this. fx uses Opus 4.8 for this turn.";
+      const expl = "All fallback models declined this request.";
       const ref = (explanation?: string) => () => fakeGatewaySse([{
         type: "finish",
         finishReason: { unified: "content-filter", raw: "refusal" },
@@ -5878,37 +5885,44 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       }]);
       const { queuedGateway, tracePath } = await launchRouteRecoveryTui(
         "fx-tui-opus-refusal-",
-        [ref(), ref(), ref(), ...(succeeds ? [fakeGatewayFinalText("TUI_55_OK"), fakeGatewayFinalText("TUI_56_NEXT")] : [ref(expl)])],
-        { model: o56, models: [o56, o55].map((id) => ({ id, type: "language", tags: ["tool-use"] })), width: 100, height: 24, traceScopes: "agent,recovery,gateway,stream" },
+        [ref(), ref(), ref(), ref(), ...(succeeds ? [fakeGatewayFinalText("TUI_48_OK"), fakeGatewayFinalText("TUI_56_NEXT")] : [ref(expl)])],
+        { model: o56, models: [o56, o55, o5, o48].map((id) => ({ id, type: "language", tags: ["tool-use"] })), width, height, traceScopes: "agent,recovery,gateway,stream" },
       );
       await session!.sendText("Trigger Opus refusal.");
+      const norm = (s: string) => s.replace(/\s+/g, " ");
       if (succeeds) {
-        await session!.waitForReplyAndTurnEnd("TUI_55_OK", TIMEOUT);
+        await session!.waitForReplyAndTurnEnd("TUI_48_OK", TIMEOUT);
         await session!.sendText("Second turn.");
         await session!.waitForReplyAndTurnEnd("TUI_56_NEXT", TIMEOUT);
-        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o56, o55, o56]);
+        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o55, o5, o48, o56]);
         const scroll = await session!.captureFullScrollback();
-        expect(scroll.split("\n").filter((l) => l.trimEnd() === notice)).toHaveLength(1);
+        expect(norm(scroll).split(notice).length - 1).toBe(1);
+        if (width >= 100) expect(scroll.split("\n").filter((l) => l.trimEnd() === notice)).toHaveLength(1);
+        expect(scroll).not.toContain("· trying Opus");
       } else {
-        await session!.waitForPane((p) => p.includes("rephrase") && p.includes(expl) && p.includes(notice), TIMEOUT);
-        const lines = (await session!.capturePane()).split("\n").map((l) => l.trimEnd());
-        expect(lines.filter((l) => l === notice)).toHaveLength(1);
-        expect((await session!.captureFullScrollback()).split("\n").filter((l) => l.trimEnd() === notice)).toHaveLength(1);
-        const noticeIdx = lines.indexOf(notice);
-        const waitIdx = lines.findIndex((l) => l.includes("rephrase"));
+        await session!.waitForPane((p) => norm(p).includes("rephrase") && norm(p).includes(expl), TIMEOUT);
+        const pane = await session!.capturePane();
+        const scroll = await session!.captureFullScrollback();
+        expect(norm(pane)).not.toContain("» Opus");
+        expect(norm(scroll)).not.toContain("» Opus");
+        expect(norm(scroll)).not.toContain("refused this. fx uses Opus");
+        const lines = pane.split("\n").map((l) => l.trimEnd());
+        const waitIdx = lines.findIndex((l) => l.startsWith("⚠ "));
         const borderIdx = lines.findIndex((l, i) => i > waitIdx && (isComposerLine(l) || /^[╭┌─┃]/.test(l)));
-        expect(noticeIdx).toBeGreaterThanOrEqual(0);
-        expect(noticeIdx).toBeLessThan(waitIdx);
+        expect(waitIdx).toBeGreaterThanOrEqual(0);
         expect(waitIdx).toBeLessThan(borderIdx);
-        expect(lines.some((l) => l.startsWith("! ") && l.includes(expl)) && lines[waitIdx]!.startsWith("⚠ ")).toBe(true);
-        expect(lines.slice(waitIdx + 1, borderIdx).every((l) => l.trim() === "")).toBe(true);
-        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o56, o55]);
+        expect(lines.some((l) => l.startsWith("! "))).toBe(true);
+        const afterWait = lines.slice(waitIdx + 1, borderIdx).filter((l) => l.trim() !== "");
+        expect(afterWait.every((l) => !/^[!⚠»✗]/.test(l.trimStart()))).toBe(true);
+        if (width >= 100) expect(afterWait).toHaveLength(0);
+        expect(pane.toLowerCase()).toContain("opus 5.6");
+        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o55, o5, o48]);
         await session!.sendKeys("Escape");
         await session!.waitForComposer(TIMEOUT);
       }
       const trace = readFileSync(tracePath, "utf8");
-      expect(trace.split("event=refusal_fallback ").length - 1).toBe(1);
-      expect(trace.split("event=content_filter_resend ").length - 1).toBe(2);
+      expect(trace.split("event=refusal_fallback ").length - 1).toBe(3);
+      expect(trace.split("event=content_filter_resend ").length - 1).toBe(1);
     },
     TIMEOUT * 2,
   );

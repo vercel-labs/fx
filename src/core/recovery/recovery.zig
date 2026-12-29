@@ -2945,11 +2945,35 @@ test "a resumed request keeps its run of blocks" {
 }
 
 test "refusal fallback counts one resend, cascades up to three, and respects stop and resume" {
+    for (opus_chain, 0..) |entry, i| try testing.expectEqual(@as(?u2, @intCast(i)), opusChainIndex(entry.id));
+    try testing.expectEqual(@as(?u2, null), opusChainIndex("anthropic/claude-sonnet-4"));
+    try testing.expectEqual(@as(?u2, null), opusChainIndex("google/gemini-4-neon"));
+    var nbuf: [64]u8 = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), refusalFallbackNotice(&nbuf, .{}));
+    try testing.expectEqual(@as(?[]const u8, null), refusalFallbackNotice(&nbuf, .{ .from = 0, .to = 3, .active = false }));
+    try testing.expectEqualStrings("Opus 5.6 refused this. fx uses Opus 5.5 for this turn.", refusalFallbackNotice(&nbuf, .{ .from = 0, .to = 1, .active = true }).?);
+    try testing.expectEqualStrings("Opus 5.6 refused this. fx uses Opus 4.8 for this turn.", refusalFallbackNotice(&nbuf, .{ .from = 0, .to = 3, .active = true }).?);
+    try testing.expectEqualStrings("Opus 5.5 refused this. fx uses Opus 5 for this turn.", refusalFallbackNotice(&nbuf, .{ .from = 1, .to = 2, .active = true }).?);
+    try testing.expectEqualStrings("Opus 5 refused this. fx uses Opus 4.8 for this turn.", refusalFallbackNotice(&nbuf, .{ .from = 2, .to = 3, .active = true }).?);
+    for ([_][]const u8{
+        "Opus 5.6 refused · trying Opus 5.5",
+        "Opus 5.5 refused · trying Opus 5",
+        "Opus 5 refused · trying Opus 4.8",
+        "Opus 5.6 refused · trying Opus 5",
+    }) |live| try testing.expect(isRefusalFallbackStatus(live));
+    for ([_][]const u8{
+        "",
+        "Blocked by the content filter · retrying (1/1)",
+        "Opus 5.6 refused this. fx uses Opus 4.8 for this turn.",
+        "Claude refused · trying Opus 5.5",
+    }) |other| try testing.expect(!isRefusalFallbackStatus(other));
     const cases = [_]struct { seq: []const Failure.Refusal, sends: usize, sw: u8 }{
         .{ .seq = &.{ .fallback, .fallback, .fallback, .fallback, .fallback }, .sends = 5, .sw = 3 },
         .{ .seq = &.{ .retry_only, .retry_only }, .sends = 2, .sw = 0 },
         .{ .seq = &.{.stop}, .sends = 1, .sw = 0 },
         .{ .seq = &.{ .retry_only, .stop }, .sends = 2, .sw = 0 },
+        .{ .seq = &.{ .fallback, .fallback, .stop }, .sends = 3, .sw = 1 },
+        .{ .seq = &.{ .fallback, .fallback, .fallback, .stop }, .sends = 4, .sw = 2 },
         .{ .seq = &.{ .none, .none, .none, .none }, .sends = 4, .sw = 0 },
     };
     for (cases) |c| {
@@ -2979,6 +3003,36 @@ test "refusal fallback counts one resend, cascades up to three, and respects sto
         }
         try testing.expect(sends == c.sends and sw == c.sw and s.phase == .need_user);
     }
+    // Skip unavailable (0 -> 3), start at later chain positions (5.5 / 5 / 4.8), and 500 mid-cascade.
+    var skip_s: State = .{};
+    _ = step(&skip_s, .{ .start = .{} }, 0);
+    _ = step(&skip_s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only, .refusal_from = 0, .refusal_to = 0 } }, 100);
+    const jumped = step(&skip_s, .{ .failed = .{ .kind = .content_filter, .refusal = .fallback, .refusal_from = 0, .refusal_to = 3 } }, 200);
+    try testing.expectEqual(@as(u2, 1), jumped.send.?.fallback_switches);
+    try testing.expectEqualStrings("Opus 5.6 refused · trying Opus 4.8", jumped.status.?.text.slice());
+    try testing.expect(step(&skip_s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only, .refusal_from = 3, .refusal_to = 3 } }, 300).send == null);
+    for ([_]struct { start: u2, hops: u8 }{ .{ .start = 1, .hops = 2 }, .{ .start = 2, .hops = 1 }, .{ .start = 3, .hops = 0 } }) |st_case| {
+        var cs: State = .{};
+        _ = step(&cs, .{ .start = .{} }, 0);
+        try testing.expect(step(&cs, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only, .refusal_from = st_case.start, .refusal_to = st_case.start } }, 10).send != null);
+        var pos: u2 = st_case.start;
+        for (0..st_case.hops) |h| {
+            const p = step(&cs, .{ .failed = .{ .kind = .content_filter, .refusal = .fallback, .refusal_from = pos, .refusal_to = pos + 1 } }, 20 + h * 10);
+            try testing.expectEqual(@as(u2, @intCast(h + 1)), p.send.?.fallback_switches);
+            pos += 1;
+        }
+        try testing.expectEqual(Status.Need.content_filter, step(&cs, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only, .refusal_from = pos, .refusal_to = pos } }, 90).status.?.need.?);
+    }
+    var mid_s: State = .{};
+    _ = step(&mid_s, .{ .start = .{} }, 0);
+    _ = step(&mid_s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, 10);
+    _ = step(&mid_s, .{ .failed = .{ .kind = .content_filter, .refusal = .fallback, .refusal_from = 0, .refusal_to = 1 } }, 20);
+    _ = fail(&mid_s, .server, 30);
+    const after_500 = tickUntilSend(&mid_s, 30);
+    try testing.expectEqual(@as(u2, 1), after_500.plan.send.?.fallback_switches);
+    try testing.expect(needsRefusalFallback(&mid_s));
+    try testing.expectEqual(@as(u2, 2), step(&mid_s, .{ .failed = .{ .kind = .content_filter, .refusal = .fallback, .refusal_from = 1, .refusal_to = 2 } }, after_500.at_ms + 10).send.?.fallback_switches);
+    try testing.expectEqual(Status.Need.content_filter, step(&mid_s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only, .refusal_from = 2, .refusal_to = 2 } }, after_500.at_ms + 20).status.?.need.?);
     var s: State = .{};
     _ = step(&s, .{ .start = .{} }, 0);
     _ = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, 100);
@@ -2988,6 +3042,7 @@ test "refusal fallback counts one resend, cascades up to three, and respects sto
     _ = fail(&s, .server, t + 20);
     t = tickUntilSend(&s, t + 20).at_ms;
     try testing.expect(!needsRefusalFallback(&s));
+    try testing.expectEqual(@as(u2, 3), step(&s, .{ .start = .{ .fallback_switches = 9 } }, t + 25).send.?.fallback_switches);
     try testing.expectEqual(@as(u2, 3), step(&s, .{ .start = .{ .fallback_switches = 3 } }, t + 30).send.?.fallback_switches);
     try testing.expectEqual(Status.Need.content_filter, step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .fallback } }, t + 40).status.?.need.?);
     try testing.expectEqual(@as(u2, 3), step(&s, .user_continue, t + 50).send.?.fallback_switches);
@@ -3006,8 +3061,17 @@ test "refusal fallback counts one resend, cascades up to three, and respects sto
     try testing.expectEqual(@as(u2, 0), tickUntilSend(&pstate, 2_000 + sign_in_poll_ms).plan.send.?.fallback_switches);
     var nstate: State = .{};
     _ = step(&nstate, .{ .start = .{ .fallback_switches = 1 } }, 0);
-    const none_plan = step(&nstate, .{ .failed = .{ .kind = .content_filter, .refusal = .none } }, 100);
-    try testing.expect(none_plan.send.?.fallback_switches == 1 and !isRefusalFallbackStatus(none_plan.status.?.text.slice()));
+    for ([_][]const u8{
+        "Blocked by the content filter · retrying (1/3)",
+        "Blocked by the content filter · retrying (2/3)",
+        "Blocked by the content filter · retrying (3/3)",
+    }, 0..) |want, i| {
+        const np = step(&nstate, .{ .failed = .{ .kind = .content_filter, .refusal = .none } }, 100 + i * 10);
+        try testing.expectEqual(@as(u2, 1), np.send.?.fallback_switches);
+        try testing.expectEqualStrings(want, np.status.?.text.slice());
+        try testing.expect(!isRefusalFallbackStatus(np.status.?.text.slice()));
+    }
+    try testing.expect(step(&nstate, .{ .failed = .{ .kind = .content_filter, .refusal = .none } }, 200).send == null);
 }
 
 // Simulation: random hosts that follow fx's side of the contract, with
@@ -3268,24 +3332,25 @@ test "simulation: the rules hold across random hosts and faults" {
 test "simulation: refusal fallback invariants hold across seeded sequences" {
     const refs = [_]Failure.Refusal{ .none, .stop, .retry_only, .fallback };
     const trans = [_]Failure.Kind{ .server, .offline, .dropped };
-    for (0..1_000) |run| {
+    for (0..2_000) |run| {
         const seed: u64 = 0x5f42c1a9 +% run;
         errdefer std.debug.print("refusal fallback simulation failed seed={d}\n", .{seed});
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         var s: State = .{};
         var now: u64 = 1_000;
-        var saved = step(&s, .{ .start = .{} }, now).save.?;
-        var sw: u8 = 0;
+        var sw: u8 = if (run % 2 == 0) 0 else rng.uintLessThan(u8, 4);
+        var saved = step(&s, .{ .start = .{ .fallback_switches = sw } }, now).save.?;
         var none_run: usize = 0;
-        for (0..32) |_| {
+        var ref_run: usize = 0;
+        for (0..40) |_| {
             const was_send = s.phase == .sending;
             const was_need = s.phase == .need_user;
             const was_polled_pick = s.polling and s.pending_answer == .model_picked;
             const roll = rng.uintLessThan(u8, 14);
             now += if (was_need and s.need == .sign_in and roll == 9) sign_in_poll_ms else 1_000;
             const ev: Event = switch (roll) {
-                0...4 => .{ .failed = .{ .kind = .content_filter, .refusal = refs[rng.uintLessThan(usize, 4)] } },
+                0...4 => .{ .failed = .{ .kind = .content_filter, .refusal = refs[rng.uintLessThan(usize, 4)], .refusal_from = rng.int(u2), .refusal_to = rng.int(u2) } },
                 5...6 => .{ .failed = .{ .kind = trans[rng.uintLessThan(usize, 3)] } },
                 7 => .{ .failed = .{ .kind = .sign_in } },
                 8 => .sign_in_closed,
@@ -3304,7 +3369,7 @@ test "simulation: refusal fallback invariants hold across seeded sequences" {
                 s = .{};
                 sw = 0;
                 now += 5_000;
-                p = step(&s, .{ .start = .{ .resume_from = saved, .fallback_switches = sw } }, now);
+                p = step(&s, .{ .start = .{ .resume_from = saved, .fallback_switches = rng.uintLessThan(u8, 6) } }, now);
                 if (p.save) |rec| {
                     try testing.expect(rec.len == 32 and decode(rec) != null);
                     saved = rec;
@@ -3312,15 +3377,35 @@ test "simulation: refusal fallback invariants hold across seeded sequences" {
             }
             if (p.status) |st| try testing.expect(columns(st.short.slice()) <= 46 and std.mem.findScalar(u8, st.text.slice(), '_') == null);
             if (ev == .failed and was_send and ev.failed.kind == .content_filter and !was_polled_pick) {
-                if (ev.failed.refusal == .none) if (p.status) |st| try testing.expect(!isRefusalFallbackStatus(st.text.slice()));
-                if (ev.failed.refusal == .stop or (ev.failed.refusal != .none and sw >= max_refusal_fallbacks)) try testing.expect(p.send == null);
-                none_run = if (ev.failed.refusal == .none) none_run + 1 else 0;
+                const r = ev.failed.refusal;
+                if (r == .none) if (p.status) |st| try testing.expect(!isRefusalFallbackStatus(st.text.slice()));
+                if (r == .stop or (r != .none and sw >= 3)) try testing.expect(p.send == null);
+                if (r != .none and sw > 0) {
+                    if (p.send) |send| try testing.expectEqual(sw + 1, send.fallback_switches);
+                }
+                if (r == .none) {
+                    none_run += 1;
+                    ref_run = 0;
+                } else {
+                    none_run = 0;
+                    ref_run += 1;
+                    if (sw == 0 and ref_run > 1) {
+                        if (r != .fallback) try testing.expect(p.send == null) else try testing.expectEqual(@as(u2, 1), p.send.?.fallback_switches);
+                    }
+                }
                 if (none_run > content_filter_resends) try testing.expect(p.send == null);
-            } else if (ev == .failed and was_send and ev.failed.kind != .offline) none_run = 0;
+            } else if (ev == .failed and was_send and ev.failed.kind != .offline) {
+                none_run = 0;
+                ref_run = 0;
+            }
             if ((ev == .model_picked and was_need) or (ev == .failed and was_send and was_polled_pick)) {
                 sw = 0;
                 none_run = 0;
-            } else if (ev == .user_continue and was_need) none_run = 0;
+                ref_run = 0;
+            } else if (ev == .user_continue and was_need) {
+                none_run = 0;
+                ref_run = 0;
+            }
             if (p.send) |send| {
                 try testing.expect(p.save != null and send.fallback_switches >= sw);
                 if (send.fallback_switches > sw) {
@@ -3328,7 +3413,7 @@ test "simulation: refusal fallback invariants hold across seeded sequences" {
                     try testing.expectEqual(sw + 1, send.fallback_switches);
                 }
                 sw = send.fallback_switches;
-                try testing.expect(sw <= max_refusal_fallbacks);
+                try testing.expect(sw <= 3);
             }
             if (p.finish != null) break;
         }

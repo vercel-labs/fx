@@ -774,6 +774,7 @@ function parseAskJson(stdout: string): {
     message?: string;
   };
   notices?: Array<{ topic: string; tone: string; text: string }>;
+  model_fallback?: string;
 } {
   return JSON.parse(stdout.trim());
 }
@@ -19474,15 +19475,37 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
   const OPUS_56 = "anthropic/claude-opus-5.6";
   const OPUS_55 = "anthropic/claude-opus-5.5";
-  const REFUSAL_NOTICE = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn.";
-  const opusModels = (with55: boolean, extra?: string) =>
-    [OPUS_56, ...(with55 ? [OPUS_55] : []), ...(extra ? [extra] : [])].map((id) => ({ id, type: "language" as const, tags: ["tool-use"] }));
-  const refusalSse = (category?: string | null, explanation?: string, raw = "refusal") =>
-    fakeGatewaySse([{
-      type: "finish",
-      finishReason: { unified: "content-filter", raw },
-      ...(raw === "refusal" ? { providerMetadata: { anthropic: { stopDetails: { type: "refusal", ...(category !== undefined ? { category } : {}), ...(explanation ? { explanation } : {}) } } } } : {}),
-    }]);
+  const OPUS_5 = "anthropic/claude-opus-5";
+  const OPUS_48 = "anthropic/claude-opus-4.8";
+  const OPUS_CHAIN = [OPUS_56, OPUS_55, OPUS_5, OPUS_48] as const;
+  const OPUS_LABELS = ["Opus 5.6", "Opus 5.5", "Opus 5", "Opus 4.8"] as const;
+  const opusNotice = (from: number, to: number) => `${OPUS_LABELS[from]} refused this. fx uses ${OPUS_LABELS[to]} for this turn.`;
+  const opusModels = (listed: readonly string[], extra?: string) =>
+    [...listed, ...(extra ? [extra] : [])].map((id) => ({ id, type: "language" as const, tags: ["tool-use"] }));
+  const refusalSse = (
+    category?: string | null,
+    explanation?: string,
+    raw = "refusal",
+    usage?: { in: number; out: number },
+    partial?: "text" | "tool" | "tool-call",
+  ) =>
+    fakeGatewaySse([
+      ...(partial === "text" ? [{ type: "text-delta", id: "t1", delta: "Partial draft before refusal." }] : []),
+      ...(partial === "tool" ? [
+        { type: "text-delta", id: "t1", delta: "Starting write." },
+        { type: "tool-input-start", id: "c1", toolName: "write_file" },
+        { type: "tool-input-delta", id: "c1", delta: '{"path":"blocked.py","content":"nope' },
+      ] : []),
+      ...(partial === "tool-call" ? [
+        { type: "tool-call", toolCallId: "c1", toolName: "write_file", input: { path: "blocked.py", content: "nope" } },
+      ] : []),
+      {
+        type: "finish",
+        finishReason: { unified: "content-filter", raw },
+        ...(raw === "refusal" ? { providerMetadata: { anthropic: { stopDetails: { type: "refusal", ...(category !== undefined ? { category } : {}), ...(explanation ? { explanation } : {}) } } } } : {}),
+        ...(usage ? { usage: { inputTokens: { total: usage.in }, outputTokens: { total: usage.out } } } : {}),
+      },
+    ]);
   const opusEnv = (root: FixtureRoot, gateway: GatewayFixture, tracePath: string, model: string | null = OPUS_56) => ({
     ...fixtureEnv(root, gateway, tracePath),
     AI_GATEWAY_API_KEY: "fake-refusal-fallback-key",
@@ -19492,47 +19515,60 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     FX_TRACE_SCOPES: "agent,recovery,gateway,stream",
   });
   const countLines = (s: string, needle: string) => s.split("\n").filter((l) => l.includes(needle)).length;
+  const uRef = (i: number, cat: string | null = "cyber") => refusalSse(cat, undefined, "refusal", { in: i * 10, out: i });
 
   test.each([
-    ["json fallback + resume", OPUS_56, true, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_55")], [OPUS_56, OPUS_56, OPUS_56, OPUS_55], 0, 2, 1, ""],
-    ["text fallback", OPUS_56, true, "text", [refusalSse("cyber"), refusalSse(null), refusalSse("bio"), fakeGatewayFinalText("OK_TXT")], [OPUS_56, OPUS_56, OPUS_56, OPUS_55], 0, 2, 1, ""],
-    ["reasoning_extraction", OPUS_56, true, "json", [refusalSse("reasoning_extraction", "Blocked reasoning.")], [OPUS_56], 1, 0, 0, "Blocked reasoning."],
-    ["general_harms", OPUS_56, true, "json", [refusalSse("general_harms", "Blocked harms.")], [OPUS_56], 1, 0, 0, "Blocked harms."],
-    ["5.5 unavailable", OPUS_56, false, "json", Array.from({ length: 4 }, () => refusalSse("cyber")), [OPUS_56, OPUS_56, OPUS_56], 1, 2, 0, ""],
-    ["5.5 fallback refuses", OPUS_56, true, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", "Five-five declined.")], [OPUS_56, OPUS_56, OPUS_56, OPUS_55], 1, 2, 1, "Five-five declined."],
-    ["Gemini SAFETY", "google/gemini-4-neon", true, "json", Array.from({ length: 4 }, () => refusalSse(undefined, undefined, "SAFETY")), Array(4).fill("google/gemini-4-neon"), 1, 3, 0, ""],
-    ["Opus 5.6 SAFETY", OPUS_56, true, "json", Array.from({ length: 4 }, () => refusalSse(undefined, undefined, "SAFETY")), Array(4).fill(OPUS_56), 1, 3, 0, ""],
-    ["Opus 5.5 cyber", OPUS_55, true, "json", Array.from({ length: 4 }, () => refusalSse("cyber")), Array(4).fill(OPUS_55), 1, 3, 0, ""],
-    ["Opus 5.5 reasoning_extraction", OPUS_55, true, "json", [refusalSse("reasoning_extraction", "Stop 5.5.")], [OPUS_55], 1, 0, 0, "Stop 5.5."],
-  ] as const)("Opus 5.6 refusal fallback matrix: %s", async (name, model, with55, mode, queue, wantModels, wantCode, wantResends, wantFb, wantExpl) => {
+    ["5.6 -> 5.5", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), fakeGatewayFinalText("OK_55")], [OPUS_56, OPUS_56, OPUS_55], 0, 1, 1, opusNotice(0, 1), "", { in: 33, out: 8 }],
+    ["5.6 -> 5", OPUS_56, OPUS_CHAIN, "text", [uRef(1), uRef(2, null), uRef(3, "bio"), fakeGatewayFinalText("OK_TXT")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5], 0, 1, 2, opusNotice(0, 2), "", undefined],
+    ["5.6 -> 4.8 json + resume", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), uRef(3), uRef(4), fakeGatewayFinalText("OK_48")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", { in: 103, out: 15 }],
+    ["5.6 -> all refuse", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), uRef(3), uRef(4), refusalSse("cyber", "All declined.", "refusal", { in: 50, out: 5 })], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 1, 1, 3, null, "All declined.", { in: 150, out: 15 }],
+    ["5.6 skip 5.5", OPUS_56, [OPUS_56, OPUS_5, OPUS_48], "json", [uRef(1), uRef(2), fakeGatewayFinalText("OK_SKIP1")], [OPUS_56, OPUS_56, OPUS_5], 0, 1, 1, opusNotice(0, 2), "", undefined],
+    ["5.6 skip 5.5+5", OPUS_56, [OPUS_56, OPUS_48], "json", [uRef(1), uRef(2), fakeGatewayFinalText("OK_SKIP2")], [OPUS_56, OPUS_56, OPUS_48], 0, 1, 1, opusNotice(0, 3), "", undefined],
+    ["5.5 -> 5", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_55_5")], [OPUS_55, OPUS_55, OPUS_5], 0, 1, 1, opusNotice(1, 2), "", undefined],
+    ["5.5 -> 4.8", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_55_48")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 0, 1, 2, opusNotice(1, 3), "", undefined],
+    ["5.5 all refuse", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", "End 5.5.")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 1, 1, 2, null, "End 5.5.", undefined],
+    ["5 -> 4.8", OPUS_5, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_5_48")], [OPUS_5, OPUS_5, OPUS_48], 0, 1, 1, opusNotice(2, 3), "", undefined],
+    ["5 all refuse", OPUS_5, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", "End 5.")], [OPUS_5, OPUS_5, OPUS_48], 1, 1, 1, null, "End 5.", undefined],
+    ["4.8 all refuse", OPUS_48, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber", "End 4.8.")], [OPUS_48, OPUS_48], 1, 1, 0, null, "End 4.8.", undefined],
+    ["reasoning_extraction", OPUS_56, OPUS_CHAIN, "json", [refusalSse("reasoning_extraction", "Blocked reasoning.")], [OPUS_56], 1, 0, 0, null, "Blocked reasoning.", undefined],
+    ["general_harms", OPUS_56, OPUS_CHAIN, "json", [refusalSse("general_harms", "Blocked harms.")], [OPUS_56], 1, 0, 0, null, "Blocked harms.", undefined],
+    ["Gemini SAFETY", "google/gemini-4-neon", OPUS_CHAIN, "json", Array.from({ length: 4 }, () => refusalSse(undefined, undefined, "SAFETY")), Array(4).fill("google/gemini-4-neon"), 1, 3, 0, null, "", undefined],
+    ["Opus 5.6 SAFETY", OPUS_56, OPUS_CHAIN, "json", Array.from({ length: 4 }, () => refusalSse(undefined, undefined, "SAFETY")), Array(4).fill(OPUS_56), 1, 3, 0, null, "", undefined],
+    ["mid-stream text 5.5 -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", undefined, "refusal", undefined, "text"), refusalSse("cyber"), fakeGatewayFinalText("OK_MID")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", undefined],
+  ] as const)("Opus refusal cascade matrix: %s", async (name, model, listed, mode, queue, wantModels, wantCode, wantResends, wantFb, wantNotice, wantExpl, wantUsage) => {
     const root = createFixtureRoot("opus-refusal");
     const tracePath = join(root.root, "trace.log");
     const replies = [...queue];
-    const save = name === "json fallback + resume";
+    const save = name === "5.6 -> 4.8 json + resume";
     const settingsPath = join(root.home, ".fx", "settings.json");
     if (save) writeFileSync(settingsPath, JSON.stringify({ model: OPUS_56 }) + "\n");
-    const gateway = startDynamicFakeGateway(() => replies.shift() ?? fakeGatewayFinalText("NEXT_OK"), { models: opusModels(with55, model.startsWith("google/") ? model : undefined) });
+    const gateway = startDynamicFakeGateway(() => replies.shift() ?? fakeGatewayFinalText("NEXT_OK"), { models: opusModels(listed, model.startsWith("google/") ? model : undefined) });
     try {
       const args = ["ask", ...(mode === "json" ? ["--json"] : []), ...(save ? [] : ["--no-save"]), "Test refusal."];
       const res = await runFx(args, { cwd: root.workspace, env: opusEnv(root, gateway, tracePath, save ? null : model), timeoutMs: 15_000 });
-      expect(res.code).toBe(wantCode);
-      expect(gateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual(wantModels);
-      const noticeHits = res.stderr.split(`[notice] ${REFUSAL_NOTICE}`).length - 1;
-      expect(noticeHits).toBe(wantFb);
-      expect(res.stderr).not.toContain("Opus 5.6 refused · trying Opus 5.5");
+      expect(res.code, `stderr=${res.stderr} trace=${tracePath}`).toBe(wantCode);
+      expect(gateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([...wantModels]);
+      expect(res.stderr).not.toContain("· trying Opus");
+      const anyFbNotices = res.stderr.split("refused this. fx uses Opus").length - 1;
+      expect(anyFbNotices).toBe(wantNotice ? 1 : 0);
+      if (wantNotice) expect(res.stderr.split(`[notice] ${wantNotice}`).length - 1).toBe(1);
       const trace = readFileSync(tracePath, "utf8");
       expect(countLines(trace, "event=content_filter_resend")).toBe(wantResends);
       expect(countLines(trace, "event=refusal_fallback ")).toBe(wantFb);
       expect(countLines(trace, "event=route_failure")).toBeGreaterThanOrEqual(1);
-      if (wantFb) expect(trace).toContain(`from=${OPUS_56} to=${OPUS_55}`);
       expect(res.stdout + res.stderr + trace).not.toContain("fake-refusal-fallback-key");
       if (mode === "json") {
         const json = parseAskJson(res.stdout);
-        const fbNotices = (json.notices ?? []).filter((n) => n.text === REFUSAL_NOTICE);
-        expect(fbNotices).toHaveLength(wantFb);
-        expect((json.notices ?? []).some((n) => n.text === "Opus 5.6 refused · trying Opus 5.5")).toBe(false);
-        if (wantFb) expect(fbNotices[0]!.tone).toBe("neutral");
+        expect(json.model_fallback).toBe(wantNotice ?? undefined);
+        const fbNotices = (json.notices ?? []).filter((n) => n.text.includes("refused this. fx uses Opus"));
+        expect(fbNotices).toHaveLength(wantNotice ? 1 : 0);
+        if (wantNotice) expect(fbNotices[0]).toMatchObject({ tone: "neutral", text: wantNotice });
+        expect((json.notices ?? []).some((n) => n.text.includes("· trying Opus"))).toBe(false);
         if (wantExpl) expect(json.recovery?.message ?? "").toContain(wantExpl);
+        if (wantUsage) {
+          expect(json.usage.input_tokens).toBe(wantUsage.in);
+          expect(json.usage.output_tokens).toBe(wantUsage.out);
+        }
         if (save) {
           expect(JSON.parse(readFileSync(settingsPath, "utf8")).model).toBe(OPUS_56);
           writeFileSync(settingsPath, "{}\n");
@@ -19549,7 +19585,33 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
-  test.each([true, false] as const)("headless subagent refusal fallback reports model_fallback before next (succeeds=%s)", async (succeeds) => {
+  test("Opus refusal cascade stops immediately on SIGINT between cascade steps", async () => {
+    const root = createFixtureRoot("opus-refusal-sigint");
+    const tracePath = join(root.root, "trace.log");
+    const held = heldFakeGatewayFinalText();
+    let onHold!: () => void;
+    const holdReady = new Promise<void>((r) => { onHold = r; });
+    const seen: Array<string | null> = [];
+    const gateway = startDynamicFakeGateway(() => {
+      seen.push(gateway.requests.at(-1)!.headers.get("ai-language-model-id"));
+      if (seen.length <= 2) return refusalSse("cyber");
+      onHold();
+      return held.response;
+    }, { models: opusModels(OPUS_CHAIN) });
+    try {
+      const proc = bunSpawnFx(["ask", "--json", "--no-save", "Stop mid-cascade."], { cwd: root.workspace, env: fxChildEnv(opusEnv(root, gateway, tracePath)), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      await holdReady;
+      proc.kill("SIGINT");
+      await proc.exited;
+      expect(seen).toEqual([OPUS_56, OPUS_56, OPUS_55]);
+    } finally {
+      held.dispose();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test.each([true, false] as const)("headless subagent Opus refusal cascade reports model_fallback only when answered (succeeds=%s)", async (succeeds) => {
     const root = createFixtureRoot("opus-subagent-refusal");
     const tracePath = join(root.root, "trace.log");
     const workerModels: Array<string | null> = [];
@@ -19558,8 +19620,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const user = latestUserText(raw);
       if (user.includes("OPUS_CHILD_TASK")) {
         workerModels.push(gateway.requests.at(-1)!.headers.get("ai-language-model-id"));
-        if (workerModels.length <= 3) return refusalSse("cyber");
-        return succeeds ? fakeGatewayFinalText("CHILD_55_OK") : refusalSse("cyber", "Child 5.5 refused.");
+        if (workerModels.length <= 4) return refusalSse("cyber");
+        return succeeds ? fakeGatewayFinalText("CHILD_48_OK") : refusalSse("cyber", "Child 4.8 refused.");
       }
       if (latestUserIsReport(raw)) {
         const text = withoutContextUpdates(contentText(JSON.parse(raw).prompt.filter((e: any) => e.role === "user").at(-1).content));
@@ -19568,32 +19630,42 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       if (raw.includes("opus-spawn")) return fakeGatewayFinalText("SPAWNED");
       return fakeGatewayToolCall("opus-spawn", "subagent", { request: { action: "message", agent: "worker", message: "OPUS_CHILD_TASK" } });
-    }, { models: opusModels(true) });
+    }, { models: opusModels(OPUS_CHAIN) });
     try {
       const res = await runFx(["ask", "--json", "--full-access", "Delegate to worker."], { cwd: root.workspace, env: opusEnv(root, gateway, tracePath), timeoutMs: 25_000 });
       expect(res.code).toBe(0);
-      expect(workerModels).toEqual([OPUS_56, OPUS_56, OPUS_56, OPUS_55]);
+      expect(workerModels).toEqual([OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48]);
       const parsed = JSON.parse(rawReport);
       expect(parsed.outcome).toBe(succeeds ? "completed" : "failed");
-      expect(parsed.model_fallback).toBe(REFUSAL_NOTICE);
-      expect(rawReport.indexOf('"model_fallback"')).toBeLessThan(rawReport.indexOf('"next"'));
+      if (succeeds) {
+        expect(parsed.model_fallback).toBe(opusNotice(0, 3));
+        expect(rawReport.indexOf('"model_fallback"')).toBeLessThan(rawReport.indexOf('"next"'));
+      } else {
+        expect(parsed.model_fallback).toBeUndefined();
+      }
       const trace = readFileSync(tracePath, "utf8");
-      expect(countLines(trace, "event=content_filter_resend")).toBe(2);
-      expect(countLines(trace, "event=refusal_fallback ")).toBe(1);
+      expect(countLines(trace, "event=content_filter_resend")).toBe(1);
+      expect(countLines(trace, "event=refusal_fallback ")).toBe(3);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
 
-  test("seeded fuzz: Opus 5.6 refusal fallback invariants hold across randomized gateway scripts", async () => {
+  test("seeded fuzz: Opus refusal cascade invariants hold across 24 randomized gateway scripts", async () => {
     let st = 0x5f42c1a9 >>> 0;
     const rng = () => { st = (st + 0x6d2b79f5) >>> 0; let t = Math.imul(st ^ (st >>> 15), 1 | st); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-    const pick = (r: number) => r < 0.5 ? "elig" : r < 0.68 ? "ok" : r < 0.8 ? "block" : r < 0.87 ? "e500" : r < 0.93 ? "e429" : "drop";
-    let switches = 0, cancels = 0, unlistedHits = 0;
+    const pick = (r: number) => r < 0.28 ? "elig" : r < 0.44 ? "mid-text" : r < 0.58 ? "mid-tool" : r < 0.72 ? "ok" : r < 0.8 ? "block" : r < 0.87 ? "e500" : r < 0.93 ? "e429" : "drop";
+    const isRef = (k: string) => k === "elig" || k === "mid-text" || k === "mid-tool";
+    let switches = 0, cancels = 0, unlistedHits = 0, midStreamHits = 0;
+    const startsSeen = new Set<number>();
     for (let trial = 0; trial < 24; trial++) {
-      const listed = trial % 3 !== 2, cancelAt = (trial === 3 || trial === 7 || trial === 11 || trial === 15) ? 1 + (trial % 2) : 0;
-      const script = Array.from({ length: 7 }, () => pick(rng()));
+      const startIdx = trial % 4;
+      startsSeen.add(startIdx);
+      const mask = Math.floor(rng() * 8);
+      const listed = OPUS_CHAIN.filter((_, i) => i <= startIdx || (i === 1 && (mask & 1) !== 0) || (i === 2 && (mask & 2) !== 0) || (i === 3 && (mask & 4) !== 0));
+      const cancelAt = (trial === 3 || trial === 7 || trial === 11 || trial === 15) ? 1 + (trial % 3) : 0;
+      const script = Array.from({ length: 8 }, () => pick(rng()));
       const root = createFixtureRoot(`opus-fuzz-${trial}`), tracePath = join(root.root, "trace.log"), held = heldFakeGatewayFinalText();
       let onHold!: () => void, didCancel = false;
       const holdReady = new Promise<void>((r) => { onHold = r; });
@@ -19604,6 +19676,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const kind = script[idx] ?? "ok";
         served.push({ kind, model });
         if (kind === "elig") return refusalSse(idx % 2 === 0 ? "cyber" : null);
+        if (kind === "mid-text") return refusalSse("cyber", undefined, "refusal", undefined, "text");
+        if (kind === "mid-tool") return refusalSse("cyber", undefined, "refusal", undefined, idx % 2 === 0 ? "tool" : "tool-call");
         if (kind === "block") return refusalSse(idx % 2 === 0 ? "reasoning_extraction" : "general_harms", "No.");
         if (kind === "e500") return new Response("err", { status: 500 });
         if (kind === "e429") return new Response("slow", { status: 429, headers: { "retry-after": "0" } });
@@ -19611,58 +19685,97 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         return fakeGatewayFinalText("FUZZ_OK");
       }, { models: opusModels(listed) });
       try {
-        const env = { ...opusEnv(root, gateway, tracePath), FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1200" };
+        const env = { ...opusEnv(root, gateway, tracePath, OPUS_CHAIN[startIdx]), FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1200" };
         let stdout = "", stderr = "", code: number | null = null;
         if (cancelAt) {
-          const proc = bunSpawnFx(["ask", "--json", "--no-save", "fuzz"], { cwd: root.workspace, env: fxChildEnv(env), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+          const proc = bunSpawnFx(["ask", "--json", "--auto", "--no-save", "fuzz"], { cwd: root.workspace, env: fxChildEnv(env), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
           const [outP, errP] = [new Response(proc.stdout).text(), new Response(proc.stderr).text()];
           await Promise.race([proc.exited, holdReady.then(() => proc.kill("SIGINT"))]);
           [code, stdout, stderr] = [await proc.exited, await outP, await errP];
           if (didCancel) cancels += 1;
         } else {
-          const r = await runFx(["ask", "--json", "--no-save", "fuzz"], { cwd: root.workspace, env, timeoutMs: 15_000 });
+          const r = await runFx(["ask", "--json", "--auto", "--no-save", "fuzz"], { cwd: root.workspace, env, timeoutMs: 15_000 });
           expect(r.timedOut, `trial=${trial}`).toBe(false);
           ({ code, stdout, stderr } = r);
         }
-        const tag = `seed=0x5f42c1a9 trial=${trial} listed=${listed} served=${JSON.stringify(served)}`;
-        let sw = 0, streak = 0, wantResends = 0;
+        const tag = `seed=0x5f42c1a9 trial=${trial} start=${startIdx} listed=${listed.join(",")} served=${JSON.stringify(served)}`;
+        expect(existsSync(join(root.workspace, "blocked.py")), tag).toBe(false);
+        const expectedEvents: string[] = [];
+        let sw = 0, streak = 0, prevIdx = startIdx;
         for (let i = 0; i < served.length; i++) {
           const { kind, model } = served[i]!;
-          expect([OPUS_56, OPUS_55], tag).toContain(model);
-          if (i > 0 && served[i - 1]!.model === OPUS_56 && model === OPUS_55) sw += 1;
-          if (i > 0) expect(!(served[i - 1]!.model === OPUS_55 && model === OPUS_56), tag).toBe(true);
-          if (!listed) expect(model, tag).not.toBe(OPUS_55);
-          if (kind === "block" || (model === OPUS_55 && kind === "elig")) expect(i, tag).toBe(served.length - 1);
-          if (kind === "elig" && model === OPUS_56) {
-            streak += 1;
-            if (streak <= 2 && i + 1 < served.length) { expect(served[i + 1]!.model, tag).toBe(OPUS_56); wantResends += 1; }
-            if (streak === 3 && listed && !didCancel) { expect(served.length, tag).toBeGreaterThan(i + 1); expect(served[i + 1]!.model, tag).toBe(OPUS_55); }
-          } else streak = 0;
+          const mIdx = OPUS_CHAIN.indexOf(model as any);
+          expect(mIdx, tag).toBeGreaterThanOrEqual(startIdx);
+          expect(listed, tag).toContain(model);
+          expect(mIdx, tag).toBeGreaterThanOrEqual(prevIdx);
+          if (mIdx > prevIdx) {
+            sw += 1;
+            prevIdx = mIdx;
+          }
+          if (kind === "mid-text" || kind === "mid-tool") midStreamHits += 1;
+          if (kind === "block" || kind === "ok") expect(i, tag).toBe(served.length - 1);
+          if (isRef(kind)) {
+            if (sw === 0) {
+              streak += 1;
+              if (streak === 1) {
+                if (i + 1 < served.length) {
+                  expect(served[i + 1]!.model, tag).toBe(model);
+                  expectedEvents.push("content_filter_resend");
+                }
+              } else {
+                const nextListed = OPUS_CHAIN.findIndex((m, j) => j > mIdx && listed.includes(m));
+                if (nextListed >= 0) {
+                  if (!didCancel) {
+                    expect(served.length, tag).toBeGreaterThan(i + 1);
+                    expect(served[i + 1]!.model, tag).toBe(OPUS_CHAIN[nextListed]);
+                  }
+                  if (i + 1 < served.length) expectedEvents.push("refusal_fallback");
+                } else {
+                  expect(i, tag).toBe(served.length - 1);
+                  unlistedHits += 1;
+                }
+              }
+            } else {
+              const nextListed = OPUS_CHAIN.findIndex((m, j) => j > mIdx && listed.includes(m));
+              if (nextListed >= 0) {
+                if (!didCancel) {
+                  expect(served.length, tag).toBeGreaterThan(i + 1);
+                  expect(served[i + 1]!.model, tag).toBe(OPUS_CHAIN[nextListed]);
+                }
+                if (i + 1 < served.length) expectedEvents.push("refusal_fallback");
+              } else {
+                expect(i, tag).toBe(served.length - 1);
+                unlistedHits += 1;
+              }
+            }
+          } else if (kind !== "hold") {
+            streak = 0;
+          }
         }
-        expect(sw, tag).toBeLessThanOrEqual(1);
         switches += sw;
-        if (!listed && served.some((s) => s.kind === "elig")) unlistedHits += 1;
         const trace = readFileSync(tracePath, "utf8");
-        const events = trace.split("\n").map((l) => /event=(content_filter_resend|refusal_fallback|route_failure)\b/.exec(l)?.[1]).filter(Boolean);
-        expect(events.filter((e) => e === "refusal_fallback").length, tag).toBe(sw);
-        if (sw === 1) {
-          const fbAt = events.indexOf("refusal_fallback");
-          expect(events.slice(0, fbAt).filter((e) => e === "content_filter_resend").length, tag).toBe(wantResends);
-          expect(events.slice(fbAt + 1).filter((e) => e === "content_filter_resend").length, tag).toBe(0);
-        }
-        const noticeHits = stderr.split(`[notice] ${REFUSAL_NOTICE}`).length - 1;
-        if (didCancel) expect(noticeHits, tag).toBeLessThanOrEqual(1);
-        else expect(noticeHits, tag).toBe(sw);
-        expect(stderr, tag).not.toContain("Opus 5.6 refused · trying Opus 5.5");
+        const events = trace.split("\n").map((l) => /event=(content_filter_resend|refusal_fallback)\b/.exec(l)?.[1]).filter(Boolean);
+        expect(events, tag).toEqual(expectedEvents);
+        expect(trace, tag).not.toContain("event=before_tool_execution");
+        expect(stderr, tag).not.toContain("· trying Opus");
         expect(stderr, tag).not.toContain("panic");
         expect(stdout + stderr + trace, tag).not.toContain("fake-refusal-fallback-key");
-        if (!didCancel) expect(code, tag).toBe(served.at(-1)?.kind === "ok" ? 0 : 1);
+        if (!didCancel) {
+          const answered = served.at(-1)?.kind === "ok";
+          expect(code, tag).toBe(answered ? 0 : 1);
+          const json = parseAskJson(stdout);
+          const wantNotice = answered && sw > 0 ? opusNotice(startIdx, prevIdx) : undefined;
+          expect(json.model_fallback, tag).toBe(wantNotice);
+          expect((json.notices ?? []).some((n) => n.text.includes("· trying Opus")), tag).toBe(false);
+        }
       } finally { held.dispose(); gateway.stop(); rmSync(root.root, { recursive: true, force: true }); }
     }
     expect(switches).toBeGreaterThanOrEqual(1);
     expect(cancels).toBeGreaterThanOrEqual(1);
     expect(unlistedHits).toBeGreaterThanOrEqual(1);
-  }, 60_000);
+    expect(midStreamHits).toBeGreaterThanOrEqual(1);
+    expect(startsSeen.size).toBe(4);
+  }, 90_000);
 
   test("content filter blocks twice, then the resend's answer finishes the turn", async () => {
     const root = createFixtureRoot("content-filter-recovered");
