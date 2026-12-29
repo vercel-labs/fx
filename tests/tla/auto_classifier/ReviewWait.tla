@@ -44,10 +44,11 @@
 (*     non-interactive "parent") retries while elapsed + w <= Budget,     *)
 (*     then holds.                                                        *)
 (*   - Permanent failures hold immediately with zero retries.             *)
-(*   - Esc transitions sending/waiting/refreshing to phase = "cancelled"  *)
-(*     with rowState = "none" (unchanged in PR 1), so rowState = "held"   *)
-(*     only after Budget exhaustion or permanent failure (or immediate    *)
-(*     control/ask hold).                                                 *)
+(*   - First Esc while waiting, refreshing, or resending (sends >= 2)     *)
+(*     skips the retrying safety review immediately into phase = "held",  *)
+(*     rowState = "held", cancelled_by_esc = TRUE (EscSkip). Double-Esc   *)
+(*     transitions sending/waiting/refreshing to phase = "cancelled"      *)
+(*     with rowState = "none" (Esc).                                      *)
 (*                                                                         *)
 (* Each other Design plants one defect, caught by its expected invariant. *)
 (*                                                                         *)
@@ -313,7 +314,20 @@ Wake ==
     /\ UNCHANGED <<answerer, elapsed, refreshes, permanentSeen, reviews, approvedBy,
                    heldUnreviewed, kind, cancelled_by_esc, budgetExhausted>>
 
-\* Esc, through the turn's cancel flag. Ends the wait as cancelled.
+\* First Esc during a v4 retry wait, refresh, or resend skips the retrying
+\* safety review into held without cancelling the whole turn.
+EscSkip ==
+    /\ IsV4
+    /\ (phase \in {"waiting", "refreshing"} \/ (phase = "sending" /\ sends >= 2))
+    /\ phase' = "held"
+    /\ rowState' = "held"
+    /\ reviews' = reviews + 1
+    /\ cancelled_by_esc' = TRUE
+    /\ event' = "held"
+    /\ UNCHANGED <<answerer, elapsed, sends, refreshes, permanentSeen, approvedBy,
+                   heldUnreviewed, kind, budgetExhausted>>
+
+\* Esc (double-Esc in v4), through the turn's cancel flag. Ends the wait as cancelled.
 Esc ==
     /\ phase \in {"sending", "waiting", "refreshing"}
     /\ phase' = "cancelled"
@@ -378,6 +392,7 @@ TryAgain ==
                /\ refreshes' = 0
                /\ permanentSeen' = FALSE
                /\ budgetExhausted' = FALSE
+               /\ cancelled_by_esc' = FALSE
                /\ rowState' = "waiting"
                /\ event' = "send"
                /\ UNCHANGED <<reviews, heldUnreviewed>>
@@ -385,8 +400,8 @@ TryAgain ==
                /\ rowState' = "held"
                /\ event' = "held"
                /\ heldUnreviewed' = (heldUnreviewed \/ reviews < MaxTurnReviews)
-               /\ UNCHANGED <<elapsed, sends, refreshes, permanentSeen, budgetExhausted, reviews>>
-    /\ UNCHANGED <<answerer, approvedBy, kind, cancelled_by_esc>>
+               /\ UNCHANGED <<elapsed, sends, refreshes, permanentSeen, budgetExhausted, reviews, cancelled_by_esc>>
+    /\ UNCHANGED <<answerer, approvedBy, kind>>
 
 \* The agent moves on.
 GiveUp ==
@@ -409,6 +424,7 @@ Next ==
     \/ ReplayAfterRefresh
     \/ FailRefresh
     \/ Wake
+    \/ EscSkip
     \/ Esc
     \/ PersonAllows
     \/ PersonRejects
@@ -469,11 +485,11 @@ V4NeverHeldWhileRetrying ==
 V4WaitingWhileRetrying ==
     IsV4 /\ phase \in {"sending", "waiting", "refreshing"} => rowState = "waiting"
 
-\* For ordinary auto-reviews, rowState = "held" only after Budget or
-\* permanent failure.
+\* For ordinary auto-reviews, rowState = "held" only after Budget,
+\* permanent failure, or first-Esc skip.
 V4HeldRowOnlyAfterStop ==
     IsV4 /\ kind = "ordinary" /\ rowState = "held" =>
-        phase = "held" /\ (budgetExhausted \/ permanentSeen)
+        phase = "held" /\ (budgetExhausted \/ permanentSeen \/ cancelled_by_esc)
 
 \* An action runs only after a reviewer clear, or a person's explicit_ask approval.
 V4RunsOnlyApproved ==
@@ -489,7 +505,7 @@ V4NoRetryAfterPermanent ==
 \* held on a transient failure while below the TLC send bound).
 RetriesUntilCancel ==
     IsV4 /\ kind = "ordinary" /\ answerer = "person" /\ sends < MaxSends /\ phase = "held"
-        => permanentSeen
+        => permanentSeen \/ cancelled_by_esc
 
 \* Headless (fx ask) auto-reviews obey Budget within each send sequence.
 V4HeadlessRetriesBounded ==

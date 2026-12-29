@@ -15,6 +15,7 @@ const TIMEOUT = 30_000;
 const SIGINT_TEST_TIMEOUT = 10_000;
 const MODEL = "openai/gpt-5";
 const EXECUTED_MARKER = "JEV_OVERRIDE_EXECUTED";
+const REVIEWED_CMD = `sh -c 'printf "%s" "${EXECUTED_MARKER}"'`;
 
 /** `fx ask --json` stdout without each tool call's `arguments`, which name the
  * marker whether or not the command ran, so the marker shows only from its run. */
@@ -179,7 +180,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot();
       const jev = startJevStub("clear");
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Ran the command."),
       ]);
       gateways.push(gateway);
@@ -223,7 +224,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot();
       const jev = startJevStub("caution");
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Understood, leaving it unexecuted."),
       ]);
       gateways.push(gateway);
@@ -253,7 +254,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot();
       const jev = startCutJevStub();
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Understood, leaving it unexecuted."),
       ]);
       gateways.push(gateway);
@@ -285,7 +286,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot();
       const jev = startStalledJevStub();
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Ran the command."),
       ]);
       gateways.push(gateway);
@@ -333,7 +334,7 @@ describe("review model override", () => {
       });
       jevServers.push({ stop: () => proxy.stop(true) });
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Understood, leaving it unexecuted."),
       ]);
       gateways.push(gateway);
@@ -370,7 +371,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot({ review_model: JEV_MODEL_ID });
       const jev = startJevStub("clear");
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Ran the command."),
       ]);
       gateways.push(gateway);
@@ -400,7 +401,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot({ review_model: "openai/test-review-model" });
       const jev = startJevStub("clear");
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Ran the command."),
       ]);
       gateways.push(gateway);
@@ -433,7 +434,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot();
       const jev = startJevStub("clear");
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Ran the command."),
       ]);
       gateways.push(gateway);
@@ -454,7 +455,7 @@ describe("review model override", () => {
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
-      ).toBe("openai/gpt-5.6-luna");
+      ).toBe("openai/gpt-6-luna-fast");
       expect(jev.requests).toHaveLength(0);
     },
     TIMEOUT,
@@ -465,7 +466,7 @@ describe("review model override", () => {
     async () => {
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Ran the command."),
       ]);
       gateways.push(gateway);
@@ -504,7 +505,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot();
       const gateway = startFakeGateway(
         [
-          fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+          fakeShellRun("cmd_1", REVIEWED_CMD),
           fakeGatewayFinalText("Review unavailable, holding."),
         ],
         {
@@ -543,7 +544,7 @@ describe("review model override", () => {
     async () => {
       const root = createIsolatedRoot({ provider_order: ["azure"], provider_strict: true });
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Review unavailable, holding."),
       ]);
       gateways.push(gateway);
@@ -578,7 +579,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot({ provider_order: ["azure"], provider_strict: true });
       const jev = startJevStub("clear");
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Ran the command."),
       ]);
       gateways.push(gateway);

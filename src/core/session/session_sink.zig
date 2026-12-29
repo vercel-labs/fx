@@ -1357,10 +1357,10 @@ pub const SessionSink = union(enum) {
     }
 
     /// The session as a reopen restores it.
-    pub fn durableState(self: SessionSink, alloc: Allocator, workspace: []const u8) !session_adapter.Resumed {
+    pub fn durableState(self: SessionSink, alloc: Allocator, workspace: []const u8, collect_verified_turns: bool) !session_adapter.Resumed {
         return switch (self) {
             .none, .snapshot_store, .journal => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.durableState(alloc, workspace),
+            .v2 => |log| try log.durableStateWithVerified(alloc, workspace, collect_verified_turns),
         };
     }
 

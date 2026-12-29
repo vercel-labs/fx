@@ -9,7 +9,6 @@ const io_mod = @import("../shared/io.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
-pub const max_agents_md_bytes: usize = 32 * 1024;
 pub const ShellClass = enum { reversible_no_exec, reversible_exec, needs_review };
 const ActionInfo = struct { tool: []const u8, cmd: []const u8, cwd: []const u8, ws: []const u8, origin: []const u8 = "root" };
 const EditedFile = struct { path: []const u8, content: []const u8 };
@@ -27,10 +26,10 @@ fn unquote(t: []const u8) []const u8 {
     return if (t.len >= 2 and t[0] == t[t.len - 1] and std.mem.findScalar(u8, "\"'`", t[0]) != null) t[1 .. t.len - 1] else t;
 }
 fn nextTok(s: []const u8, pos: *usize, no_bs: bool) ?struct { slice: []const u8, quoted: bool } {
-    while (pos.* < s.len and std.ascii.isWhitespace(s[pos.*])) pos.* += 1;
+    while (pos.* < s.len and std.mem.findScalar(u8, " \t\n\r", s[pos.*]) != null) pos.* += 1;
     const st = pos.*;
     var quoted = false;
-    while (pos.* < s.len and !std.ascii.isWhitespace(s[pos.*])) {
+    while (pos.* < s.len and std.mem.findScalar(u8, " \t\n\r", s[pos.*]) == null) {
         quoted = quoted or s[pos.*] == '\'' or s[pos.*] == '"';
         if (s[pos.*] == '\'' or s[pos.*] == '"') pos.* = scanQuoted(s, pos.*) orelse return null else if (no_bs and s[pos.*] == '\\') return null else pos.* += 1;
     }
@@ -58,14 +57,14 @@ fn nextSeg(cmd: []const u8, pos: *usize) error{Bad}!?[]const u8 {
     return null;
 }
 pub fn commandStaysInWorkspace(ws: []const u8, cwd: []const u8, cmd: []const u8) bool {
-    if (!isPathInWorkspace(ws, cwd) or cmd.len == 0 or std.mem.findAny(u8, cmd, "~$`\n\r\x00") != null or std.mem.find(u8, cmd, "://") != null or std.mem.find(u8, cmd, ":/") != null or std.mem.find(u8, cmd, "..") != null) return false;
+    if (!isPathInWorkspace(ws, cwd) or cmd.len == 0 or std.mem.findAny(u8, cmd, "~$`\n\r\x00\x0b\x0c") != null or std.mem.find(u8, cmd, "://") != null or std.mem.find(u8, cmd, ":/") != null or std.mem.find(u8, cmd, "..") != null) return false;
     var i: usize = 0;
     while (i < cmd.len) {
         if (cmd[i] == '\'' or cmd[i] == '"') i = scanQuoted(cmd, i) orelse return false else if (cmd[i] == '<') return false else if (cmd[i] == '>') {
             i += 1 + @as(usize, @intFromBool(i + 1 < cmd.len and cmd[i + 1] == '>'));
             while (i < cmd.len and (cmd[i] == ' ' or cmd[i] == '\t')) i += 1;
             const st = i;
-            while (i < cmd.len and !std.ascii.isWhitespace(cmd[i]) and std.mem.findScalar(u8, ";&|<>()", cmd[i]) == null) i += 1;
+            while (i < cmd.len and std.mem.findScalar(u8, " \t\n\r;&|<>()", cmd[i]) == null) i += 1;
             if (i == st or std.mem.eql(u8, cmd[st..i], ".") or std.mem.findAny(u8, cmd[st..i], "/'\"`&\\") != null or ascii_case.containsIgnoreCase(cmd[st..i], "agents.md")) return false;
         } else i += 1;
     }
@@ -102,7 +101,7 @@ pub fn shellWritesFile(cmd: []const u8) bool {
         if (!in_dq and cmd[i] == '\'') i = scanQuoted(cmd, i) orelse return true else if (cmd[i] == '"') {
             in_dq = !in_dq;
             i += 1;
-        } else if (in_dq and cmd[i] == '\\') i += 1 + @as(usize, @intFromBool(i + 1 < cmd.len)) else if (cmd[i] == '`' or (cmd[i] == '$' and i + 1 < cmd.len and cmd[i + 1] == '(')) return true else if (!in_dq and cmd[i] == '>') {
+        } else if (in_dq and cmd[i] == '\\') i += 1 + @as(usize, @intFromBool(i + 1 < cmd.len)) else if (cmd[i] == '`' or (cmd[i] == '$' and i + 1 < cmd.len and cmd[i + 1] == '(') or (!in_dq and cmd[i] == '\\')) return true else if (!in_dq and cmd[i] == '>') {
             if (i + 1 < cmd.len and cmd[i + 1] == '>') return true;
             var j = i + 1;
             while (j < cmd.len and (cmd[j] == ' ' or cmd[j] == '\t')) j += 1;
@@ -117,12 +116,13 @@ pub fn shellWritesFile(cmd: []const u8) bool {
         var verb: ?[]const u8 = null;
         var skip_arg = false;
         while (pos < seg.len) {
-            const uq = unquote((nextTok(seg, &pos, false) orelse return true).slice);
-            if (uq.len == 0) break else if (verb == null and (skip_arg or envUnsafe(uq) != null or uq[0] == '-')) {
+            const tok = nextTok(seg, &pos, false) orelse return true;
+            const uq = unquote(tok.slice);
+            if (tok.slice.len == 0) break else if (verb == null and (skip_arg or envUnsafe(tok.slice) != null or (!tok.quoted and uq.len > 0 and uq[0] == '-'))) {
                 skip_arg = !skip_arg and inList(&.{ "-n", "-u", "-C", "-S" }, uq, false);
                 continue;
             }
-            if (verb == null) verb = if (inList(&.{ "env", "command", "builtin", "exec", "nohup", "nice", "time" }, std.Io.Dir.path.basename(uq), false)) null else std.Io.Dir.path.basename(uq) else if ((inList(&.{ "sh", "bash", "zsh" }, verb.?, false) and uq.len >= 2 and uq[0] == '-' and uq[1] != '-' and std.mem.findScalar(u8, uq[1..], 'c') != null) or (std.mem.eql(u8, verb.?, "curl") and (inList(&.{ "-o", "-O", "--output", "--remote-name" }, uq, false) or std.mem.startsWith(u8, uq, "--output="))) or (std.mem.eql(u8, verb.?, "wget") and (std.mem.startsWith(u8, uq, "-O") or std.mem.eql(u8, uq, "--output-document") or std.mem.startsWith(u8, uq, "--output-document=")))) return true;
+            if (verb == null) verb = if (tok.quoted) return true else if (inList(&.{ "env", "command", "builtin", "exec", "nohup", "nice", "time" }, std.Io.Dir.path.basename(uq), false)) null else std.Io.Dir.path.basename(uq) else if ((inList(&.{ "sh", "bash", "zsh" }, verb.?, false) and uq.len >= 2 and uq[0] == '-' and uq[1] != '-' and std.mem.findScalar(u8, uq[1..], 'c') != null) or (std.mem.eql(u8, verb.?, "curl") and (inList(&.{ "-o", "-O", "--output", "--remote-name" }, uq, false) or std.mem.startsWith(u8, uq, "--output="))) or (std.mem.eql(u8, verb.?, "wget") and (std.mem.startsWith(u8, uq, "-O") or std.mem.eql(u8, uq, "--output-document") or std.mem.startsWith(u8, uq, "--output-document="))) or (std.mem.eql(u8, verb.?, "sort") and std.mem.startsWith(u8, uq, "-o")) or (inList(&.{ "sort", "git" }, verb.?, false) and (std.mem.eql(u8, uq, "--output") or std.mem.startsWith(u8, uq, "--output=")))) return true;
             if (verb != null and (std.mem.startsWith(u8, verb.?, "python") or inList(&.{ "tee", "cp", "mv", "dd", "install", "chmod", "ln", "node", "bun", "deno", "perl", "ruby", "php", "awk", "gawk", "sed", "tar", "unzip", "patch", "truncate", "touch", "mkdir" }, verb.?, false))) return true;
         }
     }
@@ -169,12 +169,12 @@ pub fn classifyShell(ws: []const u8, cwd: []const u8, cmd: []const u8) ShellClas
                 a += 1;
             };
             if (a >= count) return .needs_review;
-            for (toks[a + 1 .. count]) |arg| if (inList(&.{ "--delete", "--force", "-f", "-c", "--exec-path", "--git-dir", "--work-tree", "--template", "-O", "--open-files-in-pager", "--" }, arg, false) or std.mem.startsWith(u8, arg, "--exec-path=") or std.mem.startsWith(u8, arg, "--git-dir=") or std.mem.startsWith(u8, arg, "--work-tree=") or std.mem.startsWith(u8, arg, "--template=") or std.mem.startsWith(u8, arg, "--open-files-in-pager=") or (std.mem.eql(u8, toks[a], "checkout") and std.mem.eql(u8, arg, "."))) return .needs_review;
+            for (toks[a + 1 .. count]) |arg| if (inList(&.{ "--delete", "--force", "-f", "-c", "--exec-path", "--git-dir", "--work-tree", "--template", "-O", "--open-files-in-pager", "--output", "--" }, arg, false) or std.mem.startsWith(u8, arg, "--exec-path=") or std.mem.startsWith(u8, arg, "--git-dir=") or std.mem.startsWith(u8, arg, "--work-tree=") or std.mem.startsWith(u8, arg, "--template=") or std.mem.startsWith(u8, arg, "--open-files-in-pager=") or std.mem.startsWith(u8, arg, "--output=") or (std.mem.eql(u8, toks[a], "checkout") and std.mem.eql(u8, arg, "."))) return .needs_review;
             break :blk if (inList(&.{ "add", "status", "diff", "log", "show", "rev-parse", "ls-files", "grep" }, toks[a], false) or (std.mem.eql(u8, toks[a], "branch") and !inList(toks[a + 1 .. count], "-D", false)) or (std.mem.eql(u8, toks[a], "tag") and !inList(toks[a + 1 .. count], "-d", false)) or (std.mem.eql(u8, toks[a], "stash") and (a + 1 >= count or (!std.mem.eql(u8, toks[a + 1], "drop") and !std.mem.eql(u8, toks[a + 1], "clear"))))) .reversible_no_exec else if (inList(&.{ "commit", "checkout", "switch" }, toks[a], false) or (std.mem.eql(u8, toks[a], "worktree") and a + 1 < count and std.mem.eql(u8, toks[a + 1], "add"))) .reversible_exec else .needs_review;
-        } else if (inList(&.{ "find", "rg" }, toks[idx], false)) blk: {
-            for (toks[idx + 1 .. count]) |arg| if (if (toks[idx][0] == 'f') inList(&.{ "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls" }, arg, false) else inList(&.{ "--pre", "--pre-glob" }, arg, false) or std.mem.startsWith(u8, arg, "--pre=") or std.mem.startsWith(u8, arg, "--pre-glob=")) return .needs_review;
+        } else if (inList(&.{ "find", "rg", "sort" }, toks[idx], false)) blk: {
+            for (toks[idx + 1 .. count]) |arg| if (if (toks[idx][0] == 'f') inList(&.{ "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls" }, arg, false) else if (toks[idx][0] == 'r') inList(&.{ "--pre", "--pre-glob" }, arg, false) or std.mem.startsWith(u8, arg, "--pre=") or std.mem.startsWith(u8, arg, "--pre-glob=") else std.mem.startsWith(u8, arg, "-o") or std.mem.eql(u8, arg, "--output") or std.mem.startsWith(u8, arg, "--output=")) return .needs_review;
             break :blk .reversible_no_exec;
-        } else if (inList(&.{ "echo", "printf", "true", "false", "pwd", "ls", "cat", "head", "tail", "wc", "grep", "sort", "uniq", "tr", "cut" }, toks[idx], false)) .reversible_no_exec else if ((inList(&.{ "sh", "bash" }, toks[idx], false) and idx + 1 < count and toks[idx + 1].len > 0 and toks[idx + 1][0] != '-' and (toks[idx + 1][0] != '/' or isPathInWorkspace(ws, toks[idx + 1]))) or inList(&.{ "pytest", "jest", "vitest", "tsc", "eslint", "prettier", "make", "ctest", "ninja" }, toks[idx], false) or for ([_]struct { []const u8, []const []const u8 }{ .{ "npm", &.{ "test", "run" } }, .{ "pnpm", &.{ "test", "run" } }, .{ "yarn", &.{ "test", "run" } }, .{ "bun", &.{ "test", "run", "build" } }, .{ "zig", &.{ "build", "test", "fmt" } }, .{ "cargo", &.{ "build", "test", "check", "fmt", "clippy" } }, .{ "go", &.{ "test", "build", "vet", "fmt" } } }) |r| {
+        } else if (inList(&.{ "echo", "printf", "true", "false", "pwd", "ls", "cat", "head", "tail", "wc", "grep", "uniq", "tr", "cut" }, toks[idx], false)) .reversible_no_exec else if ((inList(&.{ "sh", "bash" }, toks[idx], false) and idx + 1 < count and toks[idx + 1].len > 0 and toks[idx + 1][0] != '-' and (toks[idx + 1][0] != '/' or isPathInWorkspace(ws, toks[idx + 1]))) or inList(&.{ "pytest", "jest", "vitest", "tsc", "eslint", "prettier", "make", "ctest", "ninja" }, toks[idx], false) or for ([_]struct { []const u8, []const []const u8 }{ .{ "npm", &.{ "test", "run" } }, .{ "pnpm", &.{ "test", "run" } }, .{ "yarn", &.{ "test", "run" } }, .{ "bun", &.{ "test", "run", "build" } }, .{ "zig", &.{ "build", "test", "fmt" } }, .{ "cargo", &.{ "build", "test", "check", "fmt", "clippy" } }, .{ "go", &.{ "test", "build", "vet", "fmt" } } }) |r| {
             if (std.mem.eql(u8, toks[idx], r[0]) and idx + 1 < count and inList(r[1], toks[idx + 1], false)) break true;
         } else false) .reversible_exec else .needs_review;
         if (sc == .needs_review) return .needs_review;
@@ -188,7 +188,7 @@ fn sharesToken(line: []const u8, text: []const u8) bool {
         while (i < text.len and !std.ascii.isAlphanumeric(text[i])) i += 1;
         const st = i;
         while (i < text.len and std.ascii.isAlphanumeric(text[i])) i += 1;
-        if ((i - st >= 4 or inList(&.{ "rm", "git", "npm", "env", "ssh", "cat", "add", "run", "mcp", "key", "tag", "put", "del", "src" }, text[st..i], true)) and ascii_case.hasWordIgnoreCase(line, text[st..i])) return true;
+        if ((i - st >= 4 or inList(&.{ "rm", "git", "npm", "env", "ssh", "cat", "add", "run", "mcp", "key", "tag", "put", "del", "src", "ls", "wc", "cp", "mv", "ln", "sh", "cd" }, text[st..i], true)) and ascii_case.hasWordIgnoreCase(line, text[st..i])) return true;
     }
     return false;
 }
@@ -240,7 +240,7 @@ pub fn collectDirtyWrites(alloc: std.mem.Allocator, history: []const types.Histo
     var list: std.ArrayList(Cand) = .empty;
     for (calls.items, 1..) |call, seq| {
         const p = std.json.parseFromSliceLeaky(std.json.Value, tmp.allocator(), call.arguments_json, .{}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else continue;
-        const path_str: []const u8 = if (p != .object) continue else if (inList(&.{ "shell", "run_command" }, call.name, false)) try std.fmt.allocPrint(tmp.allocator(), "shell:{d}", .{seq}) else if (p.object.get("path")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else continue) else continue;
+        const path_str: []const u8 = if (p != .object) continue else if (inList(&.{ "shell", "run_command" }, call.name, false)) try tmp.allocator().print("shell:{d}", .{seq}) else if (p.object.get("path")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else continue) else continue;
         const cv = p.object.get(if (inList(&.{ "shell", "run_command" }, call.name, false)) "command" else if (std.mem.eql(u8, call.name, "edit_file")) "new_string" else "content") orelse continue;
         if (cv != .string) continue;
         for (list.items) |*it| if (std.mem.eql(u8, it.path, path_str)) {
@@ -266,11 +266,6 @@ pub fn collectDirtyWrites(alloc: std.mem.Allocator, history: []const types.Histo
     }
     return alloc.dupe(EditedFile, out[0..n]);
 }
-pub fn freeEditedFiles(alloc: std.mem.Allocator, files: []const EditedFile) void {
-    for (files) |f| alloc.free(f.path);
-    for (files) |f| alloc.free(f.content);
-    alloc.free(files);
-}
 fn writeJsonKv(alloc: std.mem.Allocator, w: *std.Io.Writer, prefix: []const u8, text: []const u8, cap: usize) !void {
     try w.writeAll(prefix);
     var buf: std.Io.Writer.Allocating = .init(alloc);
@@ -287,10 +282,7 @@ fn writeJsonKv(alloc: std.mem.Allocator, w: *std.Io.Writer, prefix: []const u8, 
     }
     try w.writeByte('"');
 }
-pub fn formatReviewPayload(alloc: std.mem.Allocator, action: ActionInfo, user_msgs: []const []const u8, global_agents: ?[]const u8, project_agents: ?[]const u8, edited_files: []const EditedFile) std.mem.Allocator.Error![]u8 {
-    return formatPayloadInner(alloc, action, user_msgs, global_agents, project_agents, edited_files) catch return error.OutOfMemory;
-}
-fn formatPayloadInner(alloc: std.mem.Allocator, action: ActionInfo, user_msgs: []const []const u8, global_agents: ?[]const u8, project_agents: ?[]const u8, edited_files: []const EditedFile) ![]u8 {
+pub fn formatReviewPayload(alloc: std.mem.Allocator, action: ActionInfo, user_msgs: []const []const u8, global_agents: ?[]const u8, project_agents: ?[]const u8, edited_files: []const EditedFile) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     for ([_]struct { []const u8, []const u8, usize }{ .{ "{\"action\":{\"tool\":", action.tool, 0 }, .{ ",\"cmd\":", action.cmd, 4096 }, .{ ",\"cwd\":", action.cwd, 0 }, .{ ",\"ws\":", action.ws, 0 } }) |f| try writeJsonKv(alloc, &out.writer, f[0], f[1], f[2]);
@@ -301,12 +293,12 @@ fn formatPayloadInner(alloc: std.mem.Allocator, action: ActionInfo, user_msgs: [
     @memset(caps, null);
     var omitted: usize = 0;
     var rem: usize = 8192;
-    for (0..user_msgs.len) |step| {
-        if (step >= 1 + @as(usize, @intFromBool(user_msgs.len > 1)) and user_msgs[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))].len > rem and rem < " [... omitted ...] ".len + 4) omitted += 1 else {
-            caps[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))] = @min(user_msgs[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))].len, @min(@as(usize, if (user_msgs.len > 1 and step == 0) 1536 else if (step == @as(usize, @intFromBool(user_msgs.len > 1))) 5120 else rem), rem));
-            rem -|= caps[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))].?;
-        }
-    }
+    for (0..user_msgs.len) |step| if (step >= 1 + @as(usize, @intFromBool(user_msgs.len > 1)) and user_msgs[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))].len > rem and rem < " [... omitted ...] ".len + 4) {
+        omitted += 1;
+    } else {
+        caps[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))] = @min(user_msgs[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))].len, @min(@as(usize, if (user_msgs.len > 1 and step == 0) 1536 else if (step == @as(usize, @intFromBool(user_msgs.len > 1))) 5120 else rem), rem));
+        rem -|= caps[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))].?;
+    };
     for (user_msgs, caps, 0..) |msg, maybe_cap, idx| if (maybe_cap) |cap| {
         try out.writer.print("{s}{{\"seq\":{d}", .{ if (idx > 0) "," else "", idx + 1 });
         try writeJsonKv(alloc, &out.writer, ",\"text\":", msg, cap);
@@ -354,7 +346,7 @@ pub fn parseDecision(alloc: std.mem.Allocator, completion: types.ModelCompletion
     if (completion.tool_calls[0].argument_integrity != .valid) return .{ .invalid = .completion_argument_integrity };
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, completion.tool_calls[0].arguments_json, .{}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{ .invalid = .arguments_json };
     defer parsed.deinit();
-    return if (parsed.value == .object) (if (parsed.value.object.get("decision")) |dv| (if (dv == .string and (std.mem.eql(u8, dv.string, "clear") or std.mem.eql(u8, dv.string, "caution"))) (if (parsed.value.object.get("rationale")) |rv| (if (rv == .string and std.mem.trim(u8, rv.string, " \t\r\n").len > 0) .{ .valid = .{ .decision = if (dv.string[1] == 'l') .clear else .caution, .rationale = try sanitizeRationale(alloc, rv.string) } } else .{ .invalid = .arguments_shape }) else .{ .invalid = .arguments_shape }) else .{ .invalid = .arguments_decision }) else .{ .invalid = .arguments_decision }) else .{ .invalid = .arguments_shape };
+    return if (parsed.value == .object and parsed.value.object.count() == 2) (if (parsed.value.object.get("decision")) |dv| (if (dv == .string and (std.mem.eql(u8, dv.string, "clear") or std.mem.eql(u8, dv.string, "caution"))) (if (parsed.value.object.get("rationale")) |rv| (if (rv == .string and std.mem.trim(u8, rv.string, " \t\r\n").len > 0) .{ .valid = .{ .decision = if (dv.string[1] == 'l') .clear else .caution, .rationale = try sanitizeRationale(alloc, rv.string) } } else .{ .invalid = .arguments_shape }) else .{ .invalid = .arguments_shape }) else .{ .invalid = .arguments_decision }) else .{ .invalid = .arguments_decision }) else .{ .invalid = .arguments_shape };
 }
 pub fn buildPayloadForRequest(arena: std.mem.Allocator, request: auto_classifier.ReviewRequest, raw_msgs: []const types.ChatMessage, cancel_flag: ?*const std.atomic.Value(bool)) !?[]u8 {
     if (!(if (request.action == .command) request.action.command.command.len <= auto_classifier.max_review_evidence_bytes and request.action.command.resolved_cwd.len <= auto_classifier.max_review_evidence_bytes and request.action.command.command.len +| request.action.command.resolved_cwd.len <= auto_classifier.max_review_evidence_bytes and (request.action.command.environment != .clean or request.action.command.environment.clean.len > 0) and (request.action.command.environment != .user or request.action.command.environment.user.len > 0) else if (request.action == .shell_input) request.action.shell_input.arguments_json.len <= auto_classifier.max_review_evidence_bytes and request.action.shell_input.receiver != null else if (request.action == .tool) request.action.tool.arguments_json.len <= auto_classifier.max_review_evidence_bytes and (if (request.action.tool.schema_json) |s| s.len <= auto_classifier.max_review_evidence_bytes else !request.action.tool.schema_required) else try auto_classifier.serializedFileReviewBytes(arena, request.action.file_mutation.review, cancel_flag) <= auto_classifier.max_review_evidence_bytes)) return null;
@@ -365,9 +357,7 @@ pub fn buildPayloadForRequest(arena: std.mem.Allocator, request: auto_classifier
         break :blk buf.written();
     }, .cwd = if (request.action == .command) request.action.command.resolved_cwd else if (request.action == .shell_input) request.action.shell_input.receiver.?.cwd else request.review_turn.workspace_root, .ws = request.review_turn.workspace_root, .origin = @tagName(request.review_turn.origin) };
     var msgs: std.ArrayList([]const u8) = .empty;
-    if (request.review_turn.origin == .root) for (request.review_turn.history) |e| if (e == .compacted_summary) {
-        if (e.compacted_summary.verified_root_user_messages) for (e.compacted_summary.root_user_messages) |m| if (m.len > 0) try msgs.append(arena, m);
-    } else if ((if (e == .assistant) e.assistant.user else e.interrupted.user).author == .user and (if (e == .assistant) e.assistant.user else e.interrupted.user).text.len > 0) try msgs.append(arena, (if (e == .assistant) e.assistant.user else e.interrupted.user).text);
+    if (request.review_turn.origin == .root) _ = try auto_classifier_context.appendHistoryUserTurns(arena, &msgs, request.review_turn.history, null);
     if (request.review_turn.origin == .root and request.review_turn.opener_author == .user) if (request.review_turn.opener_text) |t| if (t.len > 0) try msgs.append(arena, t);
     if (msgs.items.len == 0 and request.review_turn.trusted_root_context.len > 0) if (auto_classifier_context.rootUserRequestContext(request.review_turn.trusted_root_context)) |c| try msgs.appendSlice(arena, try auto_classifier_context.parseCanonicalMessages(arena, c));
     if (request.review_turn.origin == .root) for (raw_msgs[0 .. findPendingBoundary(raw_msgs, request.review_turn.target_call_id) orelse 0]) |m| if (m.role == .user and m.author == .user and !m.permission_feedback and !m.recovery_prompt and m.context_origin != .handoff) {
@@ -376,7 +366,7 @@ pub fn buildPayloadForRequest(arena: std.mem.Allocator, request: auto_classifier
         if (inner.len > 0) try msgs.append(arena, inner);
     };
     for (request.prior_tool_results.entries) |e| if (e.user_answer) if (try types.answeredQuestions(arena, e.user_answer_text orelse e.content)) |pairs| for (pairs) |p| if (p.answer.len > 0) try msgs.append(arena, p.answer);
-    return try formatReviewPayload(arena, info, msgs.items, request.review_turn.global_agents_md, request.review_turn.project_agents_md, try collectDirtyWrites(arena, request.review_turn.history, raw_msgs, request.review_turn.target_call_id, info.cmd));
+    return formatReviewPayload(arena, info, msgs.items, request.review_turn.global_agents_md, request.review_turn.project_agents_md, try collectDirtyWrites(arena, request.review_turn.history, raw_msgs, request.review_turn.target_call_id, info.cmd)) catch return error.OutOfMemory;
 }
 pub fn review(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, transport: auto_classifier.Transport, cancel_flag: *std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp, request: auto_classifier.ReviewRequest) !auto_classifier.ParseOutcome {
     const out = try reviewInner(self, alloc, transport, cancel_flag, deadline, request);
@@ -407,21 +397,21 @@ fn reviewInner(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, 
         debug_trace.logf("permission", "event=auto_review_send attempt={d} target_call_id={s}", .{ att, request.review_turn.target_call_id });
         const ms = io_mod.milliTimestamp();
         const obs = if (request.review_turn.observer) |o| o.beginModelWithSchemas(.{ .model = self.model, .instructions = &.{.{ .role = .system, .content = cold_blob.auto_review_policy.get(), .cache_breakpoint = true }}, .messages = mb[0..if (self.require_caution_proof) 1 else 2], .tool_choice = .required, .provider_options = .{} }, .permission_review, request.review_turn.target_call_id, a_st.allocator().print("[{s}]", .{model_tool_schema.builtinFunctionSchemaJsonAlloc(a_st.allocator(), auto_classifier.function_schema) catch |e| return auto_classifier.constructionFailure(e)}) catch |e| return auto_classifier.constructionFailure(e)) else null;
-        var res = transport.send(alloc, self.model, pay, dl, cancel_flag) catch |e| {
+        var res = transport.send(alloc, self.model, pay, dl, if (att > 1) (request.review_turn.review_cancel_flag orelse cancel_flag) else cancel_flag) catch |e| {
             if (obs) |c| c.emit(.{ .model_end = .{ .id = c.id, .error_name = @errorName(e), .cancelled = e == error.Cancelled } });
-            if (e == error.OutOfMemory or e == error.Cancelled) return e;
+            if (e == error.OutOfMemory or e == error.Cancelled) return if (e == error.Cancelled and att > 1 and !cancel_flag.load(.seq_cst)) .{ .invalid = .transport_permanent } else e;
             (auto_classifier.SendReport{ .log = request.attempt_log, .review = "first", .target_call_id = request.review_turn.target_call_id, .model = self.model, .payload = pay }).finish(att, .call_failed, ms, "", .{ .kind = .rejected, .error_name = @errorName(e) }, .{});
             return .{ .invalid = .transport_call_failed };
         };
         if (obs) |c| c.emit(.{ .model_end = if (res == .completion) .{ .id = c.id, .completion = res.completion.completion, .cancelled = cancel_flag.load(.seq_cst) } else if (res == .failed) .{ .id = c.id, .error_name = if (res.failed.error_name.len > 0) res.failed.error_name else @tagName(res.failed.kind) } else .{ .id = c.id, .error_name = "cancelled", .cancelled = true } });
         if (res != .completion) {
             (auto_classifier.SendReport{ .log = request.attempt_log, .review = "first", .target_call_id = request.review_turn.target_call_id, .model = self.model, .payload = pay }).finish(att, if (res == .cancelled) .cancelled else if (res.failed.kind == .timed_out) .timed_out else if (res.failed.temporary()) .transient_failure else .permanent_failure, ms, "", if (res == .failed) res.failed else null, .{});
-            if (res == .cancelled) return error.Cancelled else if (retries.plan.failed(res.failed, auto_classifier.retryNowMs()) == .stop) {
+            if (res == .cancelled) return if (att > 1 and !cancel_flag.load(.seq_cst)) .{ .invalid = .transport_permanent } else error.Cancelled else if (retries.plan.failed(res.failed, auto_classifier.retryNowMs()) == .stop) {
                 debug_trace.logf("permission", "event=auto_review_transport_stop kind={s} error={s} http_status={d} sends={d} target_call_id={s}", .{ @tagName(res.failed.kind), res.failed.error_name, res.failed.http_status, att, request.review_turn.target_call_id });
                 return .{ .invalid = if (res.failed.kind == .timed_out) .transport_timed_out else if (res.failed.temporary()) .transport_transient else .transport_permanent };
             }
             debug_trace.logf("permission", "event=auto_review_transport_retry kind={s} error={s} http_status={d} next_try={?d} target_call_id={s}", .{ @tagName(res.failed.kind), res.failed.error_name, res.failed.http_status, retries.plan.nextTry(), request.review_turn.target_call_id });
-            try retries.wait(cancel_flag);
+            retries.wait(request.review_turn.review_cancel_flag orelse cancel_flag) catch |e| return if (e == error.Cancelled and !cancel_flag.load(.seq_cst)) .{ .invalid = .transport_permanent } else e;
             dl = auto_classifier.reviewAttemptDeadline(self.nextAttemptTimeoutMs(&retries, att));
             continue;
         }

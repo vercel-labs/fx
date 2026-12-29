@@ -480,9 +480,9 @@ fn expectedEffect(cfg: Config, kind: Kind, decision: Decision) Effect {
     if (decision == .allow) return .{ .prompt = false, .exec = true };
     const run_or_prompt = if (!requiresApproval(kind)) Effect{ .prompt = false, .exec = true } else Effect{ .prompt = true, .exec = false };
     return switch (cfg.block) {
-        .a => if (cfg.rule_state == .ask) (if (cfg.mode == .auto and (kind == .a_edit_in or kind == .a_edit_out)) Effect{ .prompt = false, .exec = false } else Effect{ .prompt = true, .exec = false }) else if (cfg.mode == .auto and (kind == .a_write_in or kind == .a_edit_in or kind == .a_shell_interact)) Effect{ .prompt = false, .exec = true } else run_or_prompt,
-        .b => if (kind != .b_bridge and (kind == .b_open or (cfg.rule_state_b == .allow_alias and !cfg.mcp_loaded))) Effect{ .prompt = false, .exec = true } else Effect{ .prompt = true, .exec = false },
-        .c => if (cEffectiveMode(cfg) == .auto and kind == .c_write) Effect{ .prompt = false, .exec = true } else run_or_prompt,
+        .a => if (cfg.rule_state == .ask) (if (cfg.mode == .auto and (kind == .a_edit_in or kind == .a_edit_out)) Effect{ .prompt = false, .exec = false } else Effect{ .prompt = true, .exec = false }) else if (cfg.mode == .auto and (kind == .a_write_in or kind == .a_edit_in or kind == .a_shell_interact or kind == .a_shell_run_in)) Effect{ .prompt = false, .exec = true } else if (cfg.mode == .auto and requiresApproval(kind)) Effect{ .prompt = false, .exec = false } else run_or_prompt,
+        .b => if (kind != .b_bridge and (kind == .b_open or (cfg.rule_state_b == .allow_alias and !cfg.mcp_loaded))) Effect{ .prompt = false, .exec = true } else if (cfg.mode == .auto and (kind == .b_bridge or cfg.rule_state_b != .allow_perm or !cfg.mcp_loaded)) Effect{ .prompt = false, .exec = false } else Effect{ .prompt = true, .exec = false },
+        .c => if (cEffectiveMode(cfg) == .auto and kind == .c_write) Effect{ .prompt = false, .exec = true } else if (cEffectiveMode(cfg) == .auto and requiresApproval(kind)) Effect{ .prompt = false, .exec = false } else run_or_prompt,
         .r => .{ .prompt = requiresApproval(kind), .exec = !requiresApproval(kind) },
     };
 }
@@ -721,6 +721,7 @@ test "permission decision matrix: built-in tools, modes, rules, grants, MCP, pro
     };
     const shell_identity = try alloc.print("@fx-terminal-env:user:{d}:{s}::echo hi", .{ shell_path.len, shell_path });
     defer alloc.free(shell_identity);
+    shell_snapshot.processOwner().checkStartupFiles();
     const epoch = shell_snapshot.processOwner().approvalEpoch();
     var parsed_schema = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"object\",\"properties\":{}}", .{});
     defer parsed_schema.deinit();

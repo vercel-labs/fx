@@ -1159,6 +1159,11 @@ pub fn Runtime(comptime App: type) type {
                         else => {},
                     }
                 }
+                if (comptime @hasDecl(@TypeOf(agent.worker), "setSafetyReviewRetry")) switch (event) {
+                    .route_recovery_status => |s| agent.worker.setSafetyReviewRetry(s.safety_review and (s.kind == .waiting or s.kind == .retrying)),
+                    .clear_route_recovery_status => agent.worker.setSafetyReviewRetry(false),
+                    else => {},
+                };
             }
             if (comptime @hasDecl(App, "pushWorkerEvent")) {
                 const owned = try worker_runtime.dupeWorkerEvent(std.heap.c_allocator, event);

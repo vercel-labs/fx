@@ -5772,6 +5772,9 @@ pub const Session = struct {
     /// and keeps what later appends compare against: the last turn, the turn
     /// behind each history entry, and the stored usage and language.
     pub fn restore(self: *Session, alloc: Allocator) !Restored {
+        return self.restoreWithVerified(alloc, true);
+    }
+    fn restoreWithVerified(self: *Session, alloc: Allocator, collect_verified_turns: bool) !Restored {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -5780,7 +5783,7 @@ pub const Session = struct {
         const state = try self.handle.state(sa);
         self.last_turn = state.last_turn;
         self.turn_numbers.clearRetainingCapacity();
-        var restored = try restoreFrom(self.source(), alloc, sa, state, .{ .alloc = self.alloc, .list = &self.turn_numbers, .trim = &self.trim });
+        var restored = try restoreFrom(self.source(), alloc, sa, state, .{ .alloc = self.alloc, .list = &self.turn_numbers, .trim = &self.trim, .collect_verified_turns = collect_verified_turns });
         errdefer restored.deinit(alloc);
         if (self.first_title) |value| self.alloc.free(value);
         self.first_title = null;
@@ -6370,7 +6373,10 @@ pub const Session = struct {
     /// The session as v1's `DurableSessionState`, for hosts that restore
     /// through it, and its stored title. Caller owns both.
     pub fn durableState(self: *Session, alloc: Allocator, workspace: []const u8) !Resumed {
-        var restored = try self.restore(alloc);
+        return self.durableStateWithVerified(alloc, workspace, true);
+    }
+    pub fn durableStateWithVerified(self: *Session, alloc: Allocator, workspace: []const u8, collect_verified_turns: bool) !Resumed {
+        var restored = try self.restoreWithVerified(alloc, collect_verified_turns);
         defer restored.deinit(alloc);
         return resumedOf(alloc, &restored, self.id(), self.handle.createdIn(), workspace);
     }
@@ -8423,6 +8429,7 @@ const TurnNumbers = struct {
     alloc: Allocator,
     list: *std.ArrayList(?u64),
     trim: *Trim,
+    collect_verified_turns: bool = true,
 };
 
 /// Rebuilds fx's history and settings from `state` and its log: the newest
@@ -8430,11 +8437,10 @@ const TurnNumbers = struct {
 /// kept). A turn a crash or close ended has no `interruption` item and
 /// comes back interrupted: `failed` after a crash, `cancelled` after a
 /// close. Caller owns the result.
-const VerifiedTurns = struct { items: [][]u8, complete: bool, damaged: bool };
-fn collectVerifiedUserTurnsBefore(src: Source, alloc: Allocator, stop_offset: u64) !VerifiedTurns {
+fn fillVerifiedUserTurnsBefore(src: Source, alloc: Allocator, stop_offset: u64, out: *types.CompactedSummaryHistoryTurn) !void {
     var scratch = std.heap.ArenaAllocator.init(src.store.manager.gpa);
     defer scratch.deinit();
-    const Collector = struct {
+    var col: struct {
         sa: Allocator,
         turns: std.ArrayList([]const u8) = .empty,
         pub fn turn(self: *@This(), v: types.HistoryTurn, _: ?u64) !void {
@@ -8442,15 +8448,16 @@ fn collectVerifiedUserTurnsBefore(src: Source, alloc: Allocator, stop_offset: u6
             if (v != .compacted_summary and (if (v == .assistant) v.assistant.user else v.interrupted.user).author == .user and (if (v == .assistant) v.assistant.user else v.interrupted.user).text.len > 0) try self.turns.append(self.sa, try self.sa.dupe(u8, (if (v == .assistant) v.assistant.user else v.interrupted.user).text));
         }
         pub fn summary(_: *@This(), _: []const u8) !void {}
-    };
-    var col: Collector = .{ .sa = scratch.allocator() };
+    } = .{ .sa = scratch.allocator() };
     var damaged = false;
     var sink = ReplaySink.init(&col);
     sink.damaged = &damaged;
     sink.stop_offset = stop_offset;
-    try replay(src, col.sa, .start, null, sink);
+    if (stop_offset > 0) replay(src, col.sa, .start, null, sink) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else {};
     const p = try auto_classifier_context.packVerifiedUserTurns(alloc, col.turns.items, !damaged);
-    return .{ .items = p.items, .complete = p.complete, .damaged = damaged };
+    out.root_user_messages = p.items;
+    out.root_user_messages_complete = p.complete;
+    out.verified_root_user_messages = !damaged;
 }
 fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, numbers: ?TurnNumbers) !Restored {
     var restored = try settingsFrom(alloc, sa, state);
@@ -8503,10 +8510,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             covered = .{ .tool_steps = start.keep_tool_steps, .steering = start.keep_steering };
             from = .{ .at = try src.findTurnStart(cursor, start.keep_from_turn.?) };
         };
-        const res: VerifiedTurns = if ((if (from == .at) from.at.offset else offset) == 0) .{ .items = history.items[0].compacted_summary.root_user_messages, .complete = true, .damaged = false } else collectVerifiedUserTurnsBefore(src, alloc, if (from == .at) from.at.offset else offset) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else .{ .items = history.items[0].compacted_summary.root_user_messages, .complete = false, .damaged = true };
-        history.items[0].compacted_summary.root_user_messages = res.items;
-        history.items[0].compacted_summary.root_user_messages_complete = res.complete;
-        history.items[0].compacted_summary.verified_root_user_messages = !res.damaged;
+        if (numbers != null and numbers.?.collect_verified_turns) try fillVerifiedUserTurnsBefore(src, alloc, if (from == .at) from.at.offset else offset, &history.items[0].compacted_summary);
     }
     const cycle_start: u64 = switch (from) {
         .at => |cursor| cursor.offset,

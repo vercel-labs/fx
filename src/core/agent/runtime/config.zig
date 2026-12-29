@@ -49,6 +49,7 @@ pub const Config = struct {
     agent_step_limit: usize,
     step_limit_notice: []const u8 = default_step_limit_notice,
     cancel_flag: *std.atomic.Value(bool),
+    review_cancel_flag: ?*std.atomic.Value(bool) = null,
     /// Set by a host that can ask the user, which only the TUI does: a
     /// request that needs the user then waits for this flag or the cancel
     /// flag. Without it, such a request ends the turn.

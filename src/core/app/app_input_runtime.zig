@@ -5964,6 +5964,7 @@ pub fn Runtime(comptime App: type) type {
                 }
                 // Interrupting active work requires a confirming second Esc
                 // within the gesture window. The first press only arms.
+                if (comptime @hasField(@TypeOf(agent.*), "worker") and @hasDecl(@TypeOf(agent.worker), "setSafetyReviewRetry")) agent.worker.setSafetyReviewRetry(null);
                 const first_esc_ms = app.input_runtime.gestures.escapeInterruptArmedAt();
                 const transition = gesture_state.pressEscapeInterrupt(
                     app.input_runtime.gestures,

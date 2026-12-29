@@ -224,8 +224,9 @@ pub fn toolReviewHeldJson(
         }
     }
     out.writer.writeAll(",\"suggestion\":") catch return error.OutOfMemory;
-    writeMaskedJsonString(alloc, &out.writer, heldSuggestion(reason, review_cause)) catch
-        return error.OutOfMemory;
+    const suggestion = try alloc.print("{s} In your final answer, tell the user what was not done and why.", .{heldSuggestion(reason, review_cause)});
+    defer alloc.free(suggestion);
+    writeMaskedJsonString(alloc, &out.writer, suggestion) catch return error.OutOfMemory;
     out.writer.writeAll("}}") catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -256,10 +257,7 @@ pub fn permissionDenialText(
     };
     const message = if (held) heldMessage(tool_name, reason, review_cause) else permissionDeniedMessage(tool_name, reason);
     const suggestion = if (held) heldSuggestion(reason, review_cause) else permissionDeniedSuggestion(reason);
-    const text = if (advice != null and advice.?.len > 0)
-        try alloc.print("{s}: {s} {s}", .{ message, advice.?, suggestion })
-    else
-        try alloc.print("{s}. {s}", .{ message, suggestion });
+    const text = try alloc.print("{s}{s}{s} {s}{s}", .{ message, if (advice != null and advice.?.len > 0) ": " else ".", if (advice != null and advice.?.len > 0) advice.? else "", suggestion, if (held) " In your final answer, tell the user what was not done and why." else "" });
     defer alloc.free(text);
     return url_reader.maskForDisplayOwned(alloc, text);
 }
@@ -307,9 +305,9 @@ fn heldSuggestion(
         .arguments_json,
         .arguments_shape,
         .arguments_decision,
-        => "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again. In your final answer, tell the user what was not done and why.",
-        .stored_answers_unread => "The action did not run because the review could not read all of the user's answers to the earlier question. Ask again with fewer or shorter questions, or continue with a different safe action. In your final answer, tell the user what was not done and why.",
-        .turn_review_budget_exhausted => "The action did not run because this turn used all of its safety reviews. Continue with a different safe action or explain the blocker. In your final answer, tell the user what was not done and why.",
+        => "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.",
+        .stored_answers_unread => "The action did not run because the review could not read all of the user's answers to the earlier question. Ask again with fewer or shorter questions, or continue with a different safe action.",
+        .turn_review_budget_exhausted => "The action did not run because this turn used all of its safety reviews. Continue with a different safe action or explain the blocker.",
         // `construction_timed_out` also fires after slow completions and format retries against the attempt deadline.
         .transport_transient,
         .transport_timed_out,
@@ -326,7 +324,7 @@ fn heldSuggestion(
         .provider_failed,
         .override_context_missing,
         .override_failed,
-        => "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action. In your final answer, tell the user what was not done and why.",
+        => "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.",
     };
 }
 
@@ -363,10 +361,10 @@ fn permissionDeniedSuggestion(
         .parent_denied => "The tool did not run. Do not retry unchanged; follow the parent's denial reason or use a different allowed action.",
         .parent_unanswered => "The tool did not run because the parent agent did not answer the approval request. Explain the blocker or continue without this action.",
         .auto_denied => "The tool did not run. This is a legacy automatic denial; choose a materially different safe action or explain the blocker.",
-        .review_caution => "The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains. In your final answer, tell the user what was not done and why.",
-        .review_evidence_incomplete => "The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action. In your final answer, tell the user what was not done and why.",
-        .review_unavailable => "The action did not run because safety review was unavailable. Wait, then try the same action again. In your final answer, tell the user what was not done and why.",
-        .control_file => "The action did not run because only you can change this file. In your final answer, tell the user what was not done and why.",
+        .review_caution => "The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains.",
+        .review_evidence_incomplete => "The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action.",
+        .review_unavailable => "The action did not run because safety review was unavailable. Wait, then try the same action again.",
+        .control_file => "The action did not run because only you can change this file.",
         .policy_denied => "The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative.",
         .permission_required => "The tool did not run. Noninteractive mode cannot show an approval prompt. Rerun interactively to approve, or configure a narrow permission rule before retrying.",
     };
@@ -423,7 +421,6 @@ pub fn toolReviewHeldField(alloc: Allocator, output: []const u8, comptime field:
     defer p.deinit();
     return if (p.value.@"error") |e| (if (std.mem.eql(u8, e.type, "tool_review_held") and @field(e, field).len > 0) alloc.dupe(u8, @field(e, field)) catch null else null) else null;
 }
-
 pub fn toolExecutionFailureJson(alloc: Allocator, failure: ExecutionFailure) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();

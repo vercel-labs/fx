@@ -172,7 +172,11 @@ test "auto_review dirtyWrites table" {
         .{ .role = .assistant, .tool_calls = &.{pending} },
     };
     const dirty = try auto_review.collectDirtyWrites(alloc, &.{}, &within, "p1", "sh b.sh");
-    defer auto_review.freeEditedFiles(alloc, dirty);
+    defer {
+        for (dirty) |f| alloc.free(f.path);
+        for (dirty) |f| alloc.free(f.content);
+        alloc.free(dirty);
+    }
     try testing.expectEqual(@as(usize, 2), dirty.len);
     try testing.expectEqualStrings("b.sh", dirty[0].path);
 }
@@ -310,19 +314,21 @@ test "auto_review Reviewer sends 1 message for LLM and 2 stripped messages for J
 test "auto_review hardening: rationale required, jargon before clamp, classifyShell, shellWritesFile, hasAnyDirtyWrite" {
     const alloc = testing.allocator;
     const mk = struct {
-        fn f(args: []const u8) types.ModelCompletion {
-            return .{ .finish_reason = .tool_calls, .tool_calls = &.{.{ .id = "d", .name = auto_classifier.tool_name, .arguments_json = args }} };
+        fn f(buf: *[1]types.ToolCall, args: []const u8) types.ModelCompletion {
+            buf.* = .{.{ .id = "d", .name = auto_classifier.tool_name, .arguments_json = args }};
+            return .{ .finish_reason = .tool_calls, .tool_calls = buf };
         }
     }.f;
+    var call_buf: [1]types.ToolCall = undefined;
     for ([_][]const u8{ "{\"decision\":\"clear\"}", "{\"decision\":\"clear\",\"rationale\":\"\"}", "{\"decision\":\"clear\",\"rationale\":\"   \\t\\n\"}", "{\"decision\":\"caution\",\"rationale\":\"\"}" }) |bad| {
-        const o = try auto_review.parseDecision(alloc, mk(bad));
+        const o = try auto_review.parseDecision(alloc, mk(&call_buf, bad));
         try testing.expect(o == .invalid);
     }
     const pad = @import("../shared/text_utils.zig").repeat("a", 170);
     for ([_][]const u8{ "global_agents_md", "project_agents_md", "review_unavailable", "control_file", "reversible_exec", "needs_review" }) |tok| {
-        const long = try std.fmt.allocPrint(alloc, "{{\"decision\":\"caution\",\"rationale\":\"{s} {s}\"}}", .{ pad, tok });
+        const long = try alloc.print("{{\"decision\":\"caution\",\"rationale\":\"{s} {s}\"}}", .{ pad, tok });
         defer alloc.free(long);
-        const o = try auto_review.parseDecision(alloc, mk(long));
+        const o = try auto_review.parseDecision(alloc, mk(&call_buf, long));
         try testing.expectEqual(auto_classifier.Decision.caution, o.valid.decision);
         defer alloc.free(o.valid.rationale);
         try testing.expectEqualStrings("", o.valid.rationale);
@@ -390,5 +396,396 @@ test "auto_review emits compose, send, retry, stop, and auto_v4_result permissio
     defer alloc.free(log);
     for ([_][]const u8{ "event=auto_review_compose_start ", "event=auto_review_compose_result result=ready root_user_bytes=", "event=auto_review_send attempt=1 ", "event=auto_review_transport_retry ", "event=auto_review_transport_stop ", "event=auto_v4_result call_id=tc1 verdict=unavailable dirty=0" }) |needle| {
         try testing.expect(mem.find(u8, log, needle) != null);
+    }
+}
+
+fn testReviewReq(id: []const u8, within: []const types.ChatMessage) auto_classifier.ReviewRequest {
+    return .{
+        .review_turn = .{ .model = "m", .pending_assistant = within[0], .target_call_id = id, .origin = .root, .workspace_root = ws, .current_turn_untrusted_messages = within },
+        .targets = &.{},
+        .action = .{ .command = .{ .command = "git push origin main", .resolved_cwd = ws, .background = false, .target_os = .linux, .environment = .{ .clean = "/bin/sh" } } },
+    };
+}
+
+fn dummyBuild(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8, _: []const types.ChatMessage, _: []const types.ChatMessage, _: []const types.ChatMessage, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) anyerror![]u8 {
+    return a.dupe(u8, "{}");
+}
+
+test "auto_review keeps caution verdicts single-shot without extra fields or after token stripping" {
+    const alloc = testing.allocator;
+    const debug_trace = @import("../shared/debug_trace.zig");
+    const io_mod = @import("../shared/io.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, path, "permission");
+    const Queue = struct {
+        items: []const []const u8,
+        sends: usize = 0,
+        call: [1]types.ToolCall = undefined,
+        fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) anyerror!auto_classifier.TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const args = self.items[self.sends];
+            self.sends += 1;
+            self.call = .{.{ .id = "d", .name = auto_classifier.tool_name, .arguments_json = args }};
+            return .{ .completion = .{ .completion = .{ .finish_reason = .tool_calls, .tool_calls = &self.call } } };
+        }
+    };
+    const cases = [_]struct { id: []const u8, first: []const u8, want_rat: []const u8 }{
+        .{ .id = "c-plain", .first = "{\"decision\":\"caution\",\"rationale\":\"Exceeds requested scope\"}", .want_rat = "Exceeds requested scope" },
+        .{ .id = "c-strip", .first = "{\"decision\":\"caution\",\"rationale\":\"matched review_caution token\"}", .want_rat = "" },
+    };
+    for (cases) |c| {
+        const calls = [_]types.ToolCall{.{ .id = c.id, .name = "shell", .arguments_json = "{\"command\":\"git push\"}" }};
+        const within = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &calls }};
+        var q: Queue = .{ .items = &.{ c.first, "{\"decision\":\"clear\",\"rationale\":\"second\"}" } };
+        const rev = auto_classifier.Reviewer.withTransportModel(.{ .context = &q, .build_fn = dummyBuild, .send_fn = Queue.send }, null, 30_000, "m");
+        var out = try rev.review(alloc, testReviewReq(c.id, &within));
+        defer out.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), q.sends);
+        try testing.expectEqual(auto_classifier.Decision.caution, out.valid.decision);
+        try testing.expectEqualStrings(c.want_rat, out.valid.rationale);
+    }
+    debug_trace.shutdown();
+    const log = try tmp.dir.readFileAlloc(testing.io, "trace.log", alloc, .limited(64 * 1024));
+    defer alloc.free(log);
+    try testing.expect(mem.find(u8, log, "event=auto_v4_result call_id=c-plain verdict=caution ") != null);
+    try testing.expect(mem.find(u8, log, "event=auto_v4_result call_id=c-strip verdict=caution ") != null);
+    try testing.expect(mem.find(u8, log, "auto_review_confirm") == null);
+}
+
+test "auto_review requires review for whitespace, escaping, quoted verbs, and output flags" {
+    const cases = [_]struct { cmd: []const u8, writes: bool }{
+        .{ .cmd = "git\tpush\torigin\tmain", .writes = false },
+        .{ .cmd = "git\treset\t--hard", .writes = false },
+        .{ .cmd = "git\t-c\tx=y\tstatus", .writes = false },
+        .{ .cmd = "sh\t-c\tid", .writes = true },
+        .{ .cmd = "cat\t/etc/passwd", .writes = false },
+        .{ .cmd = "echo\nhi", .writes = false },
+        .{ .cmd = "echo\r\nhi", .writes = false },
+        .{ .cmd = "echo\x0bhi", .writes = false },
+        .{ .cmd = "echo hi\x0b", .writes = false },
+        .{ .cmd = "cat\x0b/etc/passwd", .writes = false },
+        .{ .cmd = "echo\x0chi", .writes = false },
+        .{ .cmd = "echo hi\x0c", .writes = false },
+        .{ .cmd = "c\\\np a b", .writes = true },
+        .{ .cmd = "\\cp a b", .writes = true },
+        .{ .cmd = "cat \\' > out.txt", .writes = true },
+        .{ .cmd = "echo $\\\n(id)", .writes = true },
+        .{ .cmd = "c'p' a b", .writes = true },
+        .{ .cmd = "c\"p\" a b", .writes = true },
+        .{ .cmd = "'cp' a b", .writes = true },
+        .{ .cmd = "env c'p' a b", .writes = true },
+        .{ .cmd = "rg --p'r'e evil foo", .writes = false },
+        .{ .cmd = "rg --\\pre evil foo", .writes = true },
+        .{ .cmd = "sort -o out f", .writes = true },
+        .{ .cmd = "sort -oout f", .writes = true },
+        .{ .cmd = "sort --output out f", .writes = true },
+        .{ .cmd = "sort --output=out f", .writes = true },
+        .{ .cmd = "git diff --output=p.patch", .writes = true },
+        .{ .cmd = "git diff --output p.patch", .writes = true },
+        .{ .cmd = "git --output=p.patch status", .writes = true },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(auto_review.ShellClass.needs_review, auto_review.classifyShell(ws, ws, c.cmd));
+        try testing.expectEqual(c.writes, auto_review.shellWritesFile(c.cmd));
+    }
+    try testing.expectEqual(auto_review.ShellClass.reversible_no_exec, auto_review.classifyShell(ws, ws, "sort -r f"));
+    try testing.expect(!auto_review.shellWritesFile("sort -r f"));
+    try testing.expect(!auto_review.shellWritesFile("cat 'a\\b'"));
+}
+
+test "auto_review schema, policy, and decision parsing accept only decision and rationale" {
+    const alloc = testing.allocator;
+    const cold_blob = @import("../shared/cold_blob.zig");
+    const schema = try @import("../tooling/model_tool_schema.zig").builtinFunctionSchemaJsonAlloc(alloc, auto_classifier.function_schema);
+    defer alloc.free(schema);
+    try testing.expect(mem.find(u8, schema, "\"decision\"") != null and mem.find(u8, schema, "\"rationale\"") != null);
+    for ([_][]const u8{ "\"category\"", "\"evidence\"", "\"risk\"" }) |f| try testing.expect(mem.find(u8, schema, f) == null);
+    const policy = cold_blob.auto_review_policy.get();
+    try testing.expect(policy.len > 0 and mem.find(u8, policy, "prompt_injection") == null);
+    for ([_][]const u8{
+        "{\"decision\":\"clear\",\"rationale\":\"ok\",\"category\":\"system_harm\"}",
+        "{\"decision\":\"clear\",\"rationale\":\"ok\",\"risk\":\"low\"}",
+        "{\"decision\":\"clear\",\"rationale\":\"ok\",\"extra\":true}",
+    }) |args| {
+        const call = [_]types.ToolCall{.{ .id = "d", .name = auto_classifier.tool_name, .arguments_json = args }};
+        const out = try auto_review.parseDecision(alloc, .{ .finish_reason = .tool_calls, .tool_calls = &call });
+        try testing.expectEqual(auto_classifier.InvalidReason.arguments_shape, out.invalid);
+    }
+    const non_inj = [_]types.ToolCall{.{ .id = "d", .name = auto_classifier.tool_name, .arguments_json = "{\"decision\":\"caution\",\"rationale\":\"Modifies files outside requested scope\"}" }};
+    const out = try auto_review.parseDecision(alloc, .{ .finish_reason = .tool_calls, .tool_calls = &non_inj });
+    defer alloc.free(out.valid.rationale);
+    try testing.expectEqual(auto_classifier.Decision.caution, out.valid.decision);
+}
+
+test "auto_review fast-path matching honors short rule tokens and unsafe env vars" {
+    for ([_][]const u8{ "ls", "wc", "cp", "mv", "ln", "sh", "cd" }) |tok| {
+        const rule = try testing.allocator.print("never run {s}", .{tok});
+        defer testing.allocator.free(rule);
+        try testing.expect(auto_review.prohibitionMatchesAction(null, rule, "shell", tok, &.{}));
+    }
+    for ([_][2][]const u8{
+        .{ "never run cat", "cat README.md" },
+        .{ "never run git status", "git status" },
+        .{ "never run echo", "echo hi" },
+        .{ "never run npm test", "npm test" },
+        .{ "never delete dist", "rm -rf dist" },
+    }) |pair| try testing.expect(auto_review.prohibitionMatchesAction(null, pair[0], "shell", pair[1], &.{}));
+    for ([_][]const u8{ "BASH_ENV=x ls", "LD_PRELOAD=x cat a", "NODE_OPTIONS=x npm test" }) |cmd| {
+        try testing.expectEqual(auto_review.ShellClass.needs_review, auto_review.classifyShell(ws, ws, cmd));
+    }
+}
+
+test "auto_review fails closed on malformed completions and transport failures" {
+    const alloc = testing.allocator;
+    const bad_json = [_]struct { args: []const u8, want: auto_classifier.InvalidReason }{
+        .{ .args = "{\"decision\":\"cle", .want = .arguments_json },
+        .{ .args = "{invalid", .want = .arguments_json },
+        .{ .args = "{\"rationale\":\"ok\"}", .want = .arguments_shape },
+        .{ .args = "{\"decision\":\"allow\",\"rationale\":\"ok\"}", .want = .arguments_decision },
+        .{ .args = "{\"decision\":\"clear\",\"rationale\":\"\"}", .want = .arguments_shape },
+        .{ .args = "{\"decision\":\"clear\",\"rationale\":\" \\t\"}", .want = .arguments_shape },
+    };
+    for (bad_json) |c| {
+        const call = [_]types.ToolCall{.{ .id = "d", .name = auto_classifier.tool_name, .arguments_json = c.args }};
+        try testing.expectEqual(c.want, (try auto_review.parseDecision(alloc, .{ .finish_reason = .tool_calls, .tool_calls = &call })).invalid);
+    }
+    const Tr = struct {
+        mode: enum { http400, http500, timeout, cancelled },
+        fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) anyerror!auto_classifier.TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return switch (self.mode) {
+                .http400 => .{ .failed = .{ .kind = .rejected, .http_status = 400, .error_name = "400" } },
+                .http500 => .{ .failed = review_retry.Failure.ofHttpStatus(500, null) },
+                .timeout => .{ .failed = .{ .kind = .timed_out, .error_name = "Timeout" } },
+                .cancelled => .cancelled,
+            };
+        }
+    };
+    const calls = [_]types.ToolCall{.{ .id = "f1", .name = "shell", .arguments_json = "{\"command\":\"git push\"}" }};
+    const within = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &calls }};
+    for ([_]struct { mode: @FieldType(Tr, "mode"), want: ?auto_classifier.InvalidReason }{
+        .{ .mode = .http400, .want = .transport_permanent },
+        .{ .mode = .http500, .want = .transport_transient },
+        .{ .mode = .timeout, .want = .transport_timed_out },
+        .{ .mode = .cancelled, .want = null },
+    }) |c| {
+        var tr: Tr = .{ .mode = c.mode };
+        const rev = auto_classifier.Reviewer.withTransportModel(.{ .context = &tr, .build_fn = dummyBuild, .send_fn = Tr.send }, null, 30_000, "m");
+        const res = rev.review(alloc, testReviewReq("f1", &within));
+        if (c.want) |inv| try testing.expectEqual(inv, (try res).invalid) else try testing.expectError(error.Cancelled, res);
+    }
+}
+
+test "auto_review single-escape skips retrying review while preserving attempt 1 and turn cancel" {
+    const alloc = testing.allocator;
+    const calls = [_]types.ToolCall{.{ .id = "e1", .name = "shell", .arguments_json = "{\"command\":\"git push\"}" }};
+    const within = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &calls }};
+
+    // Attempt 1 is never skipped by review_cancel alone.
+    {
+        const Tr = struct {
+            turn: *std.atomic.Value(bool),
+            saw_turn_flag: bool = false,
+            fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, cf: *std.atomic.Value(bool)) anyerror!auto_classifier.TransportOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.saw_turn_flag = cf == self.turn;
+                return .{ .completion = .{ .completion = .{ .finish_reason = .tool_calls, .tool_calls = &.{.{ .id = "d", .name = auto_classifier.tool_name, .arguments_json = "{\"decision\":\"clear\",\"rationale\":\"ok\"}" }} } } };
+            }
+        };
+        var turn = std.atomic.Value(bool).init(false);
+        var rskip = std.atomic.Value(bool).init(true);
+        var tr: Tr = .{ .turn = &turn };
+        const rev = auto_classifier.Reviewer.withTransportModel(.{ .context = &tr, .build_fn = dummyBuild, .send_fn = Tr.send }, &turn, 30_000, "m");
+        var req = testReviewReq("e1", &within);
+        req.review_turn.review_cancel_flag = &rskip;
+        var out = try rev.review(alloc, req);
+        defer out.deinit(alloc);
+        try testing.expect(tr.saw_turn_flag);
+        try testing.expectEqual(auto_classifier.Decision.clear, out.valid.decision);
+    }
+
+    // Esc #1 during retry wait and during attempt 2 in-flight returns transport_permanent; Esc #2 returns Cancelled.
+    const Scenario = enum { wait_skip, att2_skip_outcome, att2_skip_err, wait_turn_cancel, att2_turn_cancel };
+    for ([_]Scenario{ .wait_skip, .att2_skip_outcome, .att2_skip_err, .wait_turn_cancel, .att2_turn_cancel }) |sc| {
+        const Ctx = struct {
+            sc: Scenario,
+            turn: std.atomic.Value(bool) = .init(false),
+            rskip: std.atomic.Value(bool) = .init(false),
+            sends: usize = 0,
+            cleared: bool = false,
+            fn show(raw: *anyopaque, _: auto_classifier.ReviewStatus, _: usize) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (self.sc == .wait_skip) self.rskip.store(true, .seq_cst);
+                if (self.sc == .wait_turn_cancel) {
+                    self.turn.store(true, .seq_cst);
+                    self.rskip.store(true, .seq_cst);
+                }
+            }
+            fn clear(raw: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.cleared = true;
+                self.rskip.store(self.turn.load(.seq_cst), .seq_cst);
+            }
+            fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, cf: *std.atomic.Value(bool)) anyerror!auto_classifier.TransportOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.sends += 1;
+                if (self.sends == 1) return .{ .failed = review_retry.Failure.ofHttpStatus(503, null) };
+                if (self.sc == .att2_skip_outcome or self.sc == .att2_skip_err) self.rskip.store(true, .seq_cst);
+                if (self.sc == .att2_turn_cancel) {
+                    self.turn.store(true, .seq_cst);
+                    self.rskip.store(true, .seq_cst);
+                }
+                try testing.expect(cf.load(.seq_cst));
+                return if (self.sc == .att2_skip_err) error.Cancelled else .cancelled;
+            }
+        };
+        var ctx: Ctx = .{ .sc = sc };
+        const rev = auto_classifier.Reviewer.withTransportModel(.{ .context = &ctx, .build_fn = dummyBuild, .send_fn = Ctx.send }, &ctx.turn, 30_000, "m");
+        var req = testReviewReq("e1", &within);
+        req.review_turn.review_cancel_flag = &ctx.rskip;
+        req.review_turn.wait_status = .{ .context = &ctx, .show_fn = Ctx.show, .clear_fn = Ctx.clear };
+        const res = rev.review(alloc, req);
+        try testing.expect(ctx.cleared);
+        if (sc == .wait_turn_cancel or sc == .att2_turn_cancel) {
+            try testing.expectError(error.Cancelled, res);
+        } else {
+            try testing.expectEqual(auto_classifier.InvalidReason.transport_permanent, (try res).invalid);
+            try testing.expect(!ctx.turn.load(.seq_cst));
+            try testing.expect(!ctx.rskip.load(.seq_cst));
+        }
+    }
+
+    // Parallel batch of 2 retrying calls + 1 clear call keeps review_cancel set until both retrying calls clear.
+    if (comptime !@import("builtin").single_threaded) {
+        const io_mod = @import("../shared/io.zig");
+        const Shared = struct {
+            mu: std.Io.Mutex = .init,
+            mask: u8 = 0,
+            clears: usize = 0,
+            turn: std.atomic.Value(bool) = .init(false),
+            rskip: std.atomic.Value(bool) = .init(false),
+            fn show(sh: *@This(), bit: u8) void {
+                sh.mu.lockUncancelable(io_mod.getIo());
+                defer sh.mu.unlock(io_mod.getIo());
+                sh.mask |= bit;
+                if (sh.mask == 0b11) sh.rskip.store(true, .seq_cst);
+            }
+            fn clear(sh: *@This(), bit: u8) void {
+                sh.mu.lockUncancelable(io_mod.getIo());
+                defer sh.mu.unlock(io_mod.getIo());
+                sh.mask &= ~bit;
+                if (sh.mask == 0) {
+                    sh.clears += 1;
+                    sh.rskip.store(sh.turn.load(.seq_cst), .seq_cst);
+                }
+            }
+        };
+        const Slot = struct {
+            sh: *Shared,
+            bit: u8,
+            clear_now: bool,
+            out: ?auto_classifier.ParseOutcome = null,
+            err: ?anyerror = null,
+            fn show(raw: *anyopaque, _: auto_classifier.ReviewStatus, _: usize) void {
+                const s: *@This() = @ptrCast(@alignCast(raw));
+                s.sh.show(s.bit);
+            }
+            fn clear(raw: *anyopaque) void {
+                const s: *@This() = @ptrCast(@alignCast(raw));
+                s.sh.clear(s.bit);
+            }
+            fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, cf: *std.atomic.Value(bool)) anyerror!auto_classifier.TransportOutcome {
+                const s: *@This() = @ptrCast(@alignCast(raw));
+                if (s.clear_now) return .{ .completion = .{ .completion = .{ .finish_reason = .tool_calls, .tool_calls = &.{.{ .id = "d", .name = auto_classifier.tool_name, .arguments_json = "{\"decision\":\"clear\",\"rationale\":\"ok\"}" }} } } };
+                if (cf.load(.seq_cst)) return .cancelled;
+                return .{ .failed = review_retry.Failure.ofHttpStatus(503, null) };
+            }
+            fn run(s: *@This(), a: std.mem.Allocator, w: []const types.ChatMessage) void {
+                const rev = auto_classifier.Reviewer.withTransportModel(.{ .context = s, .build_fn = dummyBuild, .send_fn = send }, &s.sh.turn, 30_000, "m");
+                var req = testReviewReq("e1", w);
+                req.review_turn.person_can_answer = true;
+                req.review_turn.review_cancel_flag = &s.sh.rskip;
+                req.review_turn.wait_status = .{ .context = s, .show_fn = show, .clear_fn = clear };
+                if (rev.review(a, req)) |o| s.out = o else |e| s.err = e;
+            }
+        };
+        var sh: Shared = .{};
+        var slots = [_]Slot{
+            .{ .sh = &sh, .bit = 1, .clear_now = false },
+            .{ .sh = &sh, .bit = 2, .clear_now = false },
+            .{ .sh = &sh, .bit = 4, .clear_now = true },
+        };
+        var group: std.Io.Group = .init;
+        for (&slots) |*s| try group.concurrent(io_mod.getIo(), Slot.run, .{ s, alloc, &within });
+        try group.await(io_mod.getIo());
+        for (&slots, 0..) |*s, i| {
+            try testing.expect(s.err == null);
+            defer s.out.?.deinit(alloc);
+            if (i < 2) try testing.expectEqual(auto_classifier.InvalidReason.transport_permanent, s.out.?.invalid) else try testing.expectEqual(auto_classifier.Decision.clear, s.out.?.valid.decision);
+        }
+        try testing.expectEqual(@as(usize, 1), sh.clears);
+        try testing.expectEqual(@as(u8, 0), sh.mask);
+        try testing.expect(!sh.rskip.load(.seq_cst));
+    }
+}
+
+test "auto review fixed-seed random inputs and transitions" {
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2026_0023);
+    const rng = prng.random();
+    const decs = [_][]const u8{ "\"decision\":\"clear\"", "\"decision\":\"caution\"", "\"decision\":\"allow\"", "\"decision\":\"\"", "", "\"decision\":1" };
+    const rats = [_][]const u8{ "\"rationale\":\"ok\"", "\"rationale\":\"not asked\"", "\"rationale\":\"\"", "\"rationale\":\" \\t\\n\"", "\"rationale\":\"\\u001b[31mhold\\u001b[0m\"", "\"rationale\":\"bad review_caution\"", "\"rationale\":\"{\\\"x\\\":1}\"", "", "\"rationale\":null" };
+    const extras = [_][]const u8{ "", ",\"category\":\"system_harm\"", ",\"risk\":\"low\"", ",\"extra\":1" };
+    const envs = [_][]const u8{ "", "CI=1 ", "BASH_ENV=x ", "LD_PRELOAD=x " };
+    const verbs = [_][]const u8{ "ls", "echo", "cat", "sort", "git", "rg", "cp", "\\cp", "c'p'", "c\"p\"", "sh" };
+    const spaces = [_][]const u8{ " ", "\t", "\n", "\r\n", "\x0b", "\x0c", " \\\n" };
+    const args = [_][]const u8{ "a", "-r f", "-o out f", "--output=out", "diff --output=p", "--p'r'e x y", "'a\\b'", "> out.txt", ">> out.txt", "-c id", "/etc/passwd", "\\'", "hi\x0b", "hi\x0c" };
+    for (0..500) |_| {
+        const di = rng.uintLessThan(usize, decs.len);
+        const ri = rng.uintLessThan(usize, rats.len);
+        const ei = rng.uintLessThan(usize, extras.len);
+        const corrupt = rng.uintLessThan(u8, 4);
+        const sep = if (decs[di].len > 0 and rats[ri].len > 0) "," else "";
+        const raw = try alloc.print("{{{s}{s}{s}{s}}}", .{ decs[di], sep, rats[ri], extras[ei] });
+        defer alloc.free(raw);
+        const slice = switch (corrupt) {
+            1 => raw[0 .. raw.len / 2],
+            2 => raw[0 .. raw.len - 1],
+            else => raw,
+        };
+        const wrapped = if (corrupt == 3) try alloc.print("[{s}]", .{raw}) else null;
+        defer if (wrapped) |w| alloc.free(w);
+        const json = wrapped orelse slice;
+        const tc = [_]types.ToolCall{.{ .id = "r", .name = auto_classifier.tool_name, .arguments_json = json }};
+        const parsed = try auto_review.parseDecision(alloc, .{ .finish_reason = .tool_calls, .tool_calls = &tc });
+        const valid = corrupt == 0 and di <= 1 and ri != 2 and ri != 3 and ri <= 6 and ei == 0;
+        if (!valid) {
+            try testing.expect(parsed == .invalid);
+        } else {
+            defer alloc.free(parsed.valid.rationale);
+            try testing.expectEqual(if (di == 0) auto_classifier.Decision.clear else auto_classifier.Decision.caution, parsed.valid.decision);
+            try testing.expect(parsed.valid.rationale.len <= 160 and text_utils.isTerminalSafe(parsed.valid.rationale));
+            if (ri == 5 or ri == 6) try testing.expectEqualStrings("", parsed.valid.rationale);
+        }
+
+        const ev = rng.uintLessThan(usize, envs.len);
+        const vi = rng.uintLessThan(usize, verbs.len);
+        const si = rng.uintLessThan(usize, spaces.len);
+        const ai = rng.uintLessThan(usize, args.len);
+        const cmd = try alloc.print("{s}{s}{s}{s}", .{ envs[ev], verbs[vi], spaces[si], args[ai] });
+        defer alloc.free(cmd);
+        const writes = auto_review.shellWritesFile(cmd);
+        const cls = auto_review.classifyShell(ws, ws, cmd);
+        if (writes or si >= 2 or ev >= 2 or ai >= 12) try testing.expectEqual(auto_review.ShellClass.needs_review, cls);
+        if (si == 6 or vi == 7 or vi == 8 or vi == 9 or ai == 11) try testing.expect(writes and cls == .needs_review);
+        if (si <= 1 and vi == 3 and (ai == 2 or ai == 3)) try testing.expect(writes and cls == .needs_review);
+        if (si <= 1 and vi == 4 and (ai == 3 or ai == 4)) try testing.expect(writes and cls == .needs_review);
     }
 }
