@@ -22,7 +22,7 @@ test "the libfx hooks front door exports the contract" {
     _ = &hooks_lib.encodeInput;
     _ = &hooks_lib.readAnswer;
     _ = &hooks_lib.merge;
-    _ = &hooks_lib.messages.writeDuplicateAcross;
+    _ = &hooks_lib.messages.writeSharedId;
     _ = &hooks_lib.messages.writeTrustRefused;
     _ = &hooks_lib.messages.writeNewOwnHooks;
     _ = &hooks_lib.messages.writeNewProjectHooks;

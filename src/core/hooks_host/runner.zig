@@ -710,7 +710,7 @@ fn joinHookNames(arena: Allocator, hooks: []const loader.Entry) Allocator.Error!
     defer out.deinit();
     for (hooks, 0..) |entry, index| {
         if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
-        out.writer.writeAll(entry.hook.id) catch return error.OutOfMemory;
+        out.writer.writeAll(entry.trace_name) catch return error.OutOfMemory;
     }
     return arena.dupe(u8, out.written());
 }
@@ -805,7 +805,7 @@ fn Shared(comptime tag: Tag) type {
 
 const DirectLog = struct { alloc: Allocator, home: []const u8 };
 const LogTarget = union(enum) { hooks: *Hooks, direct: DirectLog };
-const TraceRun = struct { agent: []const u8, run_id: u32, input_hash: []const u8 };
+const TraceRun = struct { agent: []const u8, run_id: u32, name: []const u8, input_hash: []const u8 };
 const CommandRun = struct { answer: ?hooks_lib.Answer = null, duration_ms: i64, stopped: bool };
 
 fn writeRunLog(target: LogTarget, event: []const u8, hook: []const u8, decision: []const u8, time_ms: i64, duration_ms: i64) void {
@@ -838,7 +838,7 @@ fn runCommand(
     const command = try resolveCommand(arena, hook.command, file_path);
     const started_wall_ms = io_mod.milliTimestamp();
     const started_ms = io_mod.awakeMilliTimestamp();
-    if (trace) |run| steps.start(run.agent, run.run_id, hook.id, run.input_hash);
+    if (trace) |run| steps.start(run.agent, run.run_id, run.name, run.input_hash);
     const finished = try process.runProcess(arena, io, .{
         .command = command,
         .args = hook.args,
@@ -849,13 +849,13 @@ fn runCommand(
         .cancel_extra = stop_extra,
     }, cancel.flag);
     const duration_ms = io_mod.awakeMilliTimestamp() - started_ms;
-    if (trace) |run| steps.exit(run.agent, run.run_id, hook.id, finished.exit);
+    if (trace) |run| steps.exit(run.agent, run.run_id, run.name, finished.exit);
     if (finished.exit == .stopped) {
         writeRunLog(log_target, tag.fileName(), hook.id, "stopped", started_wall_ms, duration_ms);
         return .{ .duration_ms = duration_ms, .stopped = true };
     }
     const answer = try hooks_lib.readAnswer(arena, tag, finished.exit, finished.output);
-    if (trace) |run| steps.answer(run.agent, run.run_id, hook.id, answerValue(answer));
+    if (trace) |run| steps.answer(run.agent, run.run_id, run.name, answerValue(answer));
     writeRunLog(log_target, tag.fileName(), hook.id, answerLogDecision(answer), started_wall_ms, duration_ms);
     return .{ .answer = answer, .duration_ms = duration_ms, .stopped = false };
 }
@@ -901,7 +901,7 @@ fn TaskSlot(comptime tag: Tag) type {
                 return;
             }
             const trust_state = try hooks.trustNow(self.shared.snapshot, self.entry);
-            steps.trust(agent, self.shared.run_id, hook.id, trust_state);
+            steps.trust(agent, self.shared.run_id, self.entry.trace_name, trust_state);
             switch (trust_state) {
                 .trusted => {
                     const arena = self.arena.allocator();
@@ -916,7 +916,7 @@ fn TaskSlot(comptime tag: Tag) type {
                         self.shared.cancel,
                         &hooks.stop,
                         .{ .hooks = hooks },
-                        .{ .agent = agent, .run_id = self.shared.run_id, .input_hash = self.shared.input_hash },
+                        .{ .agent = agent, .run_id = self.shared.run_id, .name = self.entry.trace_name, .input_hash = self.shared.input_hash },
                     );
                     if (command_run.stopped) {
                         self.stopped = true;
@@ -925,7 +925,7 @@ fn TaskSlot(comptime tag: Tag) type {
                     self.verdict = .{ .answer = command_run.answer.? };
                 },
                 .changed => {
-                    steps.answer(agent, self.shared.run_id, hook.id, .changed);
+                    steps.answer(agent, self.shared.run_id, self.entry.trace_name, .changed);
                     self.verdict = .changed;
                 },
                 .new => {},
@@ -2109,7 +2109,7 @@ test "C06 to C18 messages appear once for each session" {
     for (first.messages) |message| {
         if (std.mem.eql(u8, message, "~/.fx/hooks.json: fx has no event \"PreModelSwitch\". This hook does not run.")) has_event = true;
         if (std.mem.eql(u8, message, "~/.fx/hooks.json: hook \"guard\" has the tool \"Bash\", but fx calls it \"shell\". This hook does not run.")) has_tool = true;
-        if (std.mem.eql(u8, message, ".fx/hooks.json: the id \"ok\" is already in ~/.fx/hooks.json. This hook does not run.")) has_duplicate = true;
+        if (std.mem.eql(u8, message, ".fx/hooks.json: the id \"ok\" is also in ~/.fx/hooks.json. These are two hooks. Give one another id to manage them separately.")) has_duplicate = true;
     }
     try std.testing.expect(has_event and has_tool and has_duplicate);
     const second = try hooks.check(arena, scope, Cancel.none);

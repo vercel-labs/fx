@@ -112,9 +112,12 @@ pub const Entry = struct {
     file_display: []const u8,
     source: hooks_lib.Source,
     trust_state: trust.State,
+    /// The name in the trace: the id, or `project:<id>` when the own file has a hook with the same id.
+    trace_name: []const u8,
 };
 
-/// A hook that does not run because the file `other_display` has its id.
+/// An id that both files have. The two hooks stay separate: each has its own trust, and each can block. A rule that
+/// kept only one of them would let a hook that does not run, or not for this event, take away the other one's guard.
 pub const Duplicate = struct { id: []const u8, file_display: []const u8, other_display: []const u8 };
 pub const Gone = struct { id: []const u8, file_display: []const u8 };
 
@@ -255,34 +258,28 @@ pub fn load(
     var seen = std.StringHashMap(void).init(arena);
     if (snapshot.own.state == .ok) {
         for (snapshot.own.hooks) |hook| {
-            const own_state = stateOf(view, workspace_root, snapshot.own.path, .own, hook);
-            if (own_state == .new and approvedInProject(view, workspace_root, &snapshot.project, hook.id)) {
-                try duplicates.append(arena, .{ .id = hook.id, .file_display = ownDisplay(), .other_display = project_display });
-                continue;
-            }
             try seen.put(hook.id, {});
             try entries.append(arena, .{
                 .hook = hook,
                 .file_path = snapshot.own.path,
                 .file_display = ownDisplay(),
                 .source = .own,
-                .trust_state = own_state,
+                .trust_state = stateOf(view, workspace_root, snapshot.own.path, .own, hook),
+                .trace_name = hook.id,
             });
         }
     }
     if (snapshot.project.state == .ok) {
         for (snapshot.project.hooks) |hook| {
-            if (seen.contains(hook.id)) {
-                try duplicates.append(arena, .{ .id = hook.id, .file_display = project_display, .other_display = ownDisplay() });
-                continue;
-            }
-            try seen.put(hook.id, {});
+            const shared = seen.contains(hook.id);
+            if (shared) try duplicates.append(arena, .{ .id = hook.id, .file_display = project_display, .other_display = ownDisplay() });
             try entries.append(arena, .{
                 .hook = hook,
                 .file_path = snapshot.project.path,
                 .file_display = project_display,
                 .source = .project,
                 .trust_state = stateOf(view, workspace_root, snapshot.project.path, .project, hook),
+                .trace_name = if (shared) try arena.print("project:{s}", .{hook.id}) else hook.id,
             });
         }
     }
@@ -314,20 +311,6 @@ pub fn load(
     }
     snapshot.gone = try gone.toOwnedSlice(arena);
     return snapshot;
-}
-
-/// Whether the person approved a hook of the project file with this id. A new hook in the own file never takes
-/// its place: a new hook does not run, so nothing would guard the action.
-fn approvedInProject(view: trust.View, workspace_root: []const u8, project: *const File, id: []const u8) bool {
-    if (project.state != .ok) return false;
-    for (project.hooks) |hook| {
-        if (!std.mem.eql(u8, hook.id, id)) continue;
-        return switch (stateOf(view, workspace_root, project.path, .project, hook)) {
-            .trusted, .changed => true,
-            .new, .disabled => false,
-        };
-    }
-    return false;
 }
 
 fn stateOf(
@@ -492,7 +475,7 @@ pub fn problemText(arena: Allocator, file_name: []const u8, problem: hooks_lib.P
 }
 
 pub fn duplicateText(arena: Allocator, duplicate: Duplicate) Allocator.Error![]const u8 {
-    return writtenSafe(arena, hooks_lib.messages.writeDuplicateAcross, .{ duplicate.file_display, duplicate.id, duplicate.other_display });
+    return writtenSafe(arena, hooks_lib.messages.writeSharedId, .{ duplicate.file_display, duplicate.id, duplicate.other_display });
 }
 
 pub fn oldFormatText(arena: Allocator, file_name: []const u8, old: hooks_lib.OldFormat) Allocator.Error![]const u8 {

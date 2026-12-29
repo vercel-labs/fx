@@ -478,7 +478,9 @@ describe("[dev-experiment:hooks] the hook file", () => {
     expect(second.code, second.stderr).toBe(0);
   }, HOOK_TIMEOUT);
 
-  test("[C10] the same id in both files: the own hook runs, and the project hook shows a message and does not run", async () => {
+  const SHARED_ID = '.fx/hooks.json: the id "guard" is also in ~/.fx/hooks.json. These are two hooks. Give one another id to manage them separately.';
+
+  test("[C10] the same id in both files: both hooks run, with one message", async () => {
     const world = makeWorld();
     const ownScript = world.script("own-hook");
     const projectScript = world.script("project-hook", "", join(world.workspace, ".fx"));
@@ -486,57 +488,46 @@ describe("[dev-experiment:hooks] the hook file", () => {
     world.writeProject({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: projectScript }] } });
     await world.trust();
     const turn = await world.ask("Make the file.", toolTurn(world.toolRan));
-    expectMessageOnce(
-      turn,
-      '.fx/hooks.json: the id "guard" is already in ~/.fx/hooks.json. This hook does not run.',
-      "C10",
-    );
+    expectMessageOnce(turn, SHARED_ID, "C10");
     expectHookRan(world, "own-hook");
-    expect(world.runsOf("project-hook").length, "C10: the project hook with the same id must not run").toBe(0);
+    expectHookRan(world, "project-hook");
     expect(turn.code, turn.stderr).toBe(0);
     expect(existsSync(world.toolRan), "C10: the tool runs").toBe(true);
-  }, HOOK_TIMEOUT);
 
-  test("[C20] a hook that waits for trust never takes the place of a trusted project hook with the same id", async () => {
-    const world = makeWorld();
-    const guard = world.answers("project-guard", { decision: "deny", reason: "the project says no" });
-    world.writeProject({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: guard }] } });
-    await world.trust();
-    const ownScript = world.script("own-hook");
-    world.writeOwn({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: ownScript }] } });
-    chmodSync(world.ownFile, 0o666);
-
-    const guarded = await world.ask("Make the file.", toolTurn(world.toolRan));
-    expect(existsSync(world.toolRan), "C20: the trusted project hook still blocks the tool").toBe(false);
-    expectHookRan(world, "project-guard");
-    expect(world.runsOf("own-hook").length, "C20: the new hook must not run").toBe(0);
-    expectMessageOnce(guarded, '~/.fx/hooks.json: the id "guard" is already in .fx/hooks.json. This hook does not run.', "C20");
-    const list = await world.fx(["hook", "list", "--json"]);
-    expect(list.code, list.stderr).toBe(0);
-    expect(list.stdout).toContain("project-guard");
-
-    // Under a name of its own, the hook can be trusted, and then both run.
-    world.writeOwn({ hooks: { PreToolUse: [{ id: "own-guard", tool: "shell", command: ownScript }] } });
-    chmodSync(world.ownFile, 0o600);
-    await world.trust();
+    // The id names both for fx hook disable.
+    expect((await world.fx(["hook", "disable", "guard"])).code).toBe(0);
     await world.ask("Make the file.", toolTurn(world.toolRan));
-    expectHookRan(world, "own-hook");
-    expect(world.runsOf("project-guard").length, "C20: the project hook runs in both turns").toBe(2);
-    expect(existsSync(world.toolRan), "C20: the project hook still blocks").toBe(false);
+    expect(world.runsOf("own-hook").length).toBe(1);
+    expect(world.runsOf("project-hook").length).toBe(1);
   }, HOOK_TIMEOUT);
 
-  test("[C20] a changed project hook still blocks when a new own hook has its id", async () => {
-    const world = makeWorld();
-    const guard = world.script("project-guard", "", join(world.workspace, ".fx"));
-    world.writeProject({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: guard }] } });
-    await world.trust();
-    world.writeProject({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: guard, timeout: 7 }] } });
-    world.writeOwn({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: world.script("own-hook") }] } });
-    await world.ask("Make the file.", toolTurn(world.toolRan));
-    expect(existsSync(world.toolRan), "C20: the changed project hook blocks the tool").toBe(false);
-    expect(world.runsOf("own-hook").length).toBe(0);
-    expect(world.runsOf("project-guard").length).toBe(0);
-  }, HOOK_TIMEOUT);
+  // The own hook in each state where it gives no answer for this tool. The trusted project hook must block in all of them.
+  for (const state of ["new", "changed", "trusted for another event", "changed to another event"] as const) {
+    test(`[C20] an own hook with the same id that is ${state} never takes away a trusted project hook`, async () => {
+      const world = makeWorld();
+      const guard = world.answers("project-guard", { decision: "deny", reason: "the project says no" });
+      const ownScript = world.script("own-hook");
+      const own = (event: string, timeout: number) => ({
+        hooks: { [event]: [{ id: "guard", command: ownScript, timeout, ...(event === "PreToolUse" ? { tool: "shell" } : {}) }] },
+      });
+      const last = state.endsWith("another event") ? "Notification" : "PreToolUse";
+      if (state !== "new") {
+        world.writeOwn(own(state === "changed to another event" ? "PreToolUse" : last, 5));
+        await world.trust();
+        world.writeOwn({ hooks: {} });
+      }
+      world.writeProject({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: guard }] } });
+      await world.trust();
+      world.writeOwn(own(last, state.startsWith("changed") ? 6 : 5));
+      chmodSync(world.ownFile, 0o666);
+
+      const turn = await world.ask("Make the file.", toolTurn(world.toolRan));
+      expect(existsSync(world.toolRan), "C20: the trusted project hook blocks the tool").toBe(false);
+      expectHookRan(world, "project-guard");
+      expect(world.runsOf("own-hook").length, "C20: the own hook must not run").toBe(0);
+      expectMessageOnce(turn, SHARED_ID, "C20");
+    }, HOOK_TIMEOUT);
+  }
 
   test("[C11] \"./guard.sh\" in the own file starts from ~/.fx/ in two different project folders", async () => {
     const world = makeWorld();

@@ -1,7 +1,9 @@
 // Reads hook_step lines of an fx trace and checks them as a strict state machine (sequences.md Q1-Q24).
 import { existsSync, readFileSync } from "node:fs";
 export type Step = { at: number; line: number; step: string } & { [field: string]: string | number };
-export type CheckOptions = { nonBlocking?: string[]; killed?: boolean; cutTrace?: boolean };
+/// `emptyTurns`: the test cancels turns before their first step, so two turn_end steps can follow each other. Such a
+/// test counts its turn_end steps itself.
+export type CheckOptions = { nonBlocking?: string[]; killed?: boolean; cutTrace?: boolean; emptyTurns?: boolean };
 const LINE = /^(\d+) \[hook_step\] event=(\S+)(.*)$/;
 export function parseSteps(trace: string): Step[] {
   const steps: Step[] = [];
@@ -28,16 +30,18 @@ const MAX_AT_ONCE = 8, MAX_STOP_CONTINUES = 3;
 const EVENTS = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionStart", "Notification"];
 const oneOf = (...values: string[]) => (value: string) => values.includes(value);
 const token = /^[\w.-]+$/, positiveInt = /^[1-9]\d*$/, inputHash = /^[0-9a-f]{1,8}$/;
+// A project hook whose id the own file has too is `project:<id>`.
+const hookName = /^(project:)?[\w.-]+$/;
 const exitHow = /^(exit:\d+|signal:\d+|timeout|not_started|stopped)$/;
-const hooksList = (value: string) => value === "-" || (value.split(",").every((name) => token.test(name)) && new Set(value.split(",")).size === value.split(",").length);
+const hooksList = (value: string) => value === "-" || (value.split(",").every((name) => hookName.test(name)) && new Set(value.split(",")).size === value.split(",").length);
 const STEP_FIELDS: Record<string, { required: string[]; optional?: string[]; values?: Record<string, (value: string) => boolean> }> = {
   load: { required: ["file", "state", "loop"], values: { file: oneOf("own", "project"), state: oneOf("ok", "missing", "invalid", "untrusted"), loop: oneOf("yes", "no") } },
   fire: { required: ["run", "on"], optional: ["call"], values: { run: (v) => positiveInt.test(v), on: oneOf(...EVENTS), call: (v) => token.test(v) } },
   match: { required: ["run", "hooks"], values: { run: (v) => positiveInt.test(v), hooks: hooksList } },
-  trust: { required: ["run", "hook", "state", "loop"], values: { run: (v) => positiveInt.test(v), hook: (v) => token.test(v), state: oneOf("trusted", "new", "changed"), loop: oneOf("yes", "no") } },
-  start: { required: ["run", "hook", "input"], values: { run: (v) => positiveInt.test(v), hook: (v) => token.test(v), input: (v) => inputHash.test(v) } },
-  exit: { required: ["run", "hook", "how"], values: { run: (v) => positiveInt.test(v), hook: (v) => token.test(v), how: (v) => exitHow.test(v) } },
-  answer: { required: ["run", "hook", "value"], values: { run: (v) => positiveInt.test(v), hook: (v) => token.test(v), value: oneOf("none", "allow", "deny", "continue", "context", "broken", "changed") } },
+  trust: { required: ["run", "hook", "state", "loop"], values: { run: (v) => positiveInt.test(v), hook: (v) => hookName.test(v), state: oneOf("trusted", "new", "changed"), loop: oneOf("yes", "no") } },
+  start: { required: ["run", "hook", "input"], values: { run: (v) => positiveInt.test(v), hook: (v) => hookName.test(v), input: (v) => inputHash.test(v) } },
+  exit: { required: ["run", "hook", "how"], values: { run: (v) => positiveInt.test(v), hook: (v) => hookName.test(v), how: (v) => exitHow.test(v) } },
+  answer: { required: ["run", "hook", "value"], values: { run: (v) => positiveInt.test(v), hook: (v) => hookName.test(v), value: oneOf("none", "allow", "deny", "continue", "context", "broken", "changed") } },
   result: { required: ["run", "value"], values: { run: (v) => positiveInt.test(v), value: oneOf("none", "allow", "deny", "continue", "context", "cancelled") } },
   act: { required: ["run", "do"], values: { run: (v) => positiveInt.test(v), do: oneOf("block", "allow", "ask", "send", "add", "continue", "end", "none") } },
   permission: { required: ["call", "result", "by"], values: { call: (v) => token.test(v), result: oneOf("allowed", "denied"), by: oneOf("hook", "rule", "mode", "reviewer", "person") } },
@@ -318,7 +322,7 @@ function checkAgent(steps: Step[], options: CheckOptions): string[] {
         break;
       }
       case "turn_end": {
-        if (ends > 0 && sinceEnd === 0) fail("Q16", step, "two turn_end steps with nothing between");
+        if (ends > 0 && sinceEnd === 0 && !options.emptyTurns) fail("Q16", step, "two turn_end steps with nothing between");
         for (const item of runs.values()) {
           if (item.on !== "Notification" && !done(item)) fail("Q16", step, `run ${item.id} has no act before turn_end`);
           if (item.on === "Notification" && item.matched?.length && !item.question) fail("Q16", step, `Notification run ${item.id} has no question before turn_end`);

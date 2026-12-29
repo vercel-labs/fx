@@ -44,9 +44,9 @@ pub fn writeCause(writer: *Writer, cause: answer.Cause) Writer.Error!void {
     }
 }
 
-/// C10: a project hook whose id the own file already uses.
-pub fn writeDuplicateAcross(writer: *Writer, file_name: []const u8, id: []const u8, other_file: []const u8) Writer.Error!void {
-    try writer.print("{s}: the id \"{s}\" is already in {s}. This hook does not run.", .{ file_name, id, other_file });
+/// C10: a project hook whose id the own file uses too.
+pub fn writeSharedId(writer: *Writer, file_name: []const u8, id: []const u8, other_file: []const u8) Writer.Error!void {
+    try writer.print("{s}: the id \"{s}\" is also in {s}. These are two hooks. Give one another id to manage them separately.", .{ file_name, id, other_file });
 }
 
 /// D09: the trust file cannot be read, with the reason words.
@@ -255,7 +255,7 @@ test "the loader messages have the exact texts of behaviors.md" {
     const alloc = std.testing.allocator;
     var out: Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeDuplicateAcross(&out.writer, ".fx/hooks.json", "guard", "~/.fx/hooks.json");
+    try writeSharedId(&out.writer, ".fx/hooks.json", "guard", "~/.fx/hooks.json");
     try out.writer.writeByte('\n');
     try writeTrustRefused(&out.writer, "~/.fx/hooks-trust.json", "it is not valid JSON.");
     try out.writer.writeByte('\n');
@@ -265,7 +265,7 @@ test "the loader messages have the exact texts of behaviors.md" {
     try out.writer.writeByte('\n');
     try writeGoneHook(&out.writer, "no-rm", "~/.fx/hooks.json");
     try std.testing.expectEqualStrings(
-        ".fx/hooks.json: the id \"guard\" is already in ~/.fx/hooks.json. This hook does not run.\n" ++
+        ".fx/hooks.json: the id \"guard\" is also in ~/.fx/hooks.json. These are two hooks. Give one another id to manage them separately.\n" ++
             "fx cannot read ~/.fx/hooks-trust.json: it is not valid JSON.\n" ++
             "~/.fx/hooks.json has 1 new hook (no-rm). It doesn't run until you trust it. Run fx hook trust.\n" ++
             "This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder. Run /trust.\n" ++

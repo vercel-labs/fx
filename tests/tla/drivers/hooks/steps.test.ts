@@ -1400,3 +1400,35 @@ describe("a stop of fx while a hook runs", () => {
     expect(brokenRules(trace(TOOL), { killed: true, cutTrace: true }).join("\n")).toContain("Q16");
   });
 });
+
+describe("the same id in both hook files", () => {
+  const TWO_FILES = `
+    model_request n=1
+    fire run=1 on=PreToolUse call=c1
+    match run=1 hooks=guard,project:guard${hook(1, "guard", "none")}${hook(1, "project:guard", "deny")}
+    result run=1 value=deny
+    act run=1 do=block
+    model_request n=2
+    turn_end`;
+
+  test("both hooks run under their own names, and one deny blocks", () => {
+    expect(brokenRules(trace(TWO_FILES))).toEqual([]);
+  });
+
+  test("a project hook that gives no answer is missed, also when the own hook answers", () => {
+    const dropped = TWO_FILES.replace(hook(1, "project:guard", "deny"), "").replace("result run=1 value=deny", "result run=1 value=none").replace("do=block", "do=ask");
+    expect(brokenRules(trace(dropped)).join("\n")).toContain("project:guard");
+  });
+
+  test("any other name with a colon is refused", () => {
+    expect(brokenRules(trace(TWO_FILES.replaceAll("project:guard", "own:guard"))).join("\n")).toContain("Q18");
+  });
+});
+
+describe("turns that a cancel ends before their first step", () => {
+  const EMPTY = DENY + "\n  turn_end";
+  test("a second turn_end is refused, and allowed only for a test that says so", () => {
+    expect(brokenRules(trace(EMPTY)).join("\n")).toContain("two turn_end steps with nothing between");
+    expect(brokenRules(trace(EMPTY), { emptyTurns: true })).toEqual([]);
+  });
+});
