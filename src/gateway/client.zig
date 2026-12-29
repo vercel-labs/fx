@@ -19128,3 +19128,551 @@ test "streaming repetition breaker: SSE error marks connection closing without r
     harness.fixture.deinit();
     if (harness.fixture.failure) |err| return err;
 }
+
+test "GatewayReplayBuilder deduplicates identical vertex thoughtSignature keeping googleVertex" {
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        fn expectJsonEq(expected: std.json.Value, actual: std.json.Value) anyerror!void {
+            try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+            switch (expected) {
+                .null => {},
+                .bool => |b| try std.testing.expectEqual(b, actual.bool),
+                .integer => |n| try std.testing.expectEqual(n, actual.integer),
+                .float => |f| try std.testing.expectEqual(f, actual.float),
+                .number_string => |s| try std.testing.expectEqualStrings(s, actual.number_string),
+                .string => |s| try std.testing.expectEqualStrings(s, actual.string),
+                .array => |arr| {
+                    try std.testing.expectEqual(arr.items.len, actual.array.items.len);
+                    for (arr.items, actual.array.items) |ev, av| try expectJsonEq(ev, av);
+                },
+                .object => |obj| {
+                    try std.testing.expectEqual(obj.count(), actual.object.count());
+                    var it = obj.iterator();
+                    while (it.next()) |entry| {
+                        const got = actual.object.get(entry.key_ptr.*) orelse return error.TestExpectedEqual;
+                        try expectJsonEq(entry.value_ptr.*, got);
+                    }
+                },
+            }
+        }
+
+        fn snapshot(a: std.mem.Allocator, value: std.json.Value) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(a);
+            errdefer out.deinit();
+            try text_utils.writeJsonCompact(value, &out.writer);
+            return out.toOwnedSlice();
+        }
+
+        fn runEvents(
+            a: std.mem.Allocator,
+            events: []const []const u8,
+            content: []const u8,
+            calls: []const types.ToolCall,
+        ) ![]u8 {
+            var replay = GatewayReplayBuilder{ .alloc = a };
+            defer replay.deinit();
+            for (events) |event| {
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, event, .{});
+                defer parsed.deinit();
+                const before = try snapshot(a, parsed.value);
+                defer a.free(before);
+                try replay.observe(parsed.value, 0, false);
+                const after = try snapshot(a, parsed.value);
+                defer a.free(after);
+                try std.testing.expectEqualStrings(before, after);
+            }
+            return (try replay.finish(content, calls, .keep)) orelse error.TestUnexpectedResult;
+        }
+
+        fn expectSingleOptions(
+            a: std.mem.Allocator,
+            events: []const []const u8,
+            content: []const u8,
+            calls: []const types.ToolCall,
+            expected_type: []const u8,
+            expected_opts_json: []const u8,
+        ) !void {
+            const raw = try runEvents(a, events, content, calls);
+            defer a.free(raw);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+            const part = parsed.value.array.items[0].object;
+            try std.testing.expectEqualStrings(expected_type, part.get("type").?.string);
+            const opts = part.get("providerOptions") orelse return error.TestUnexpectedResult;
+            const expected = try std.json.parseFromSlice(std.json.Value, a, expected_opts_json, .{});
+            defer expected.deinit();
+            try expectJsonEq(expected.value, opts);
+        }
+    };
+
+    const call_c1 = [_]types.ToolCall{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }};
+    const call_c2 = [_]types.ToolCall{.{ .id = "c2", .name = "read_file", .arguments_json = "{}" }};
+    const call_prov = [_]types.ToolCall{.{ .id = "c1", .provisional_id = "p1", .name = "read_file", .arguments_json = "{}" }};
+    const dup = "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":\"SIG\"}}";
+    const rev = "{\"vertex\":{\"thoughtSignature\":\"SIG\"},\"googleVertex\":{\"thoughtSignature\":\"SIG\"}}";
+    const gv_only = "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"}}";
+    const v_only = "{\"vertex\":{\"thoughtSignature\":\"SIG\"}}";
+
+    // (a) Same-event duplicate on reasoning, tool-call, tool-input-start, and text.
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ dup ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"read_file\",\"input\":{},\"providerMetadata\":" ++ dup ++ "}",
+    }, "", &call_c1, "tool-call", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"tool-input-start\",\"id\":\"c2\",\"toolName\":\"read_file\",\"providerMetadata\":" ++ dup ++ "}",
+    }, "", &call_c2, "tool-call", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"text-start\",\"id\":\"t1\",\"providerMetadata\":" ++ dup ++ "}",
+        "{\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}",
+        "{\"type\":\"text-end\",\"id\":\"t1\"}",
+    }, "hi", &.{}, "text", gv_only);
+
+    // (b) Reversed key order.
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ rev ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", gv_only);
+
+    // (c) Cross-event merge in both orders (reasoning, tool-input-start/tool-call, and provisional_id finish merge).
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ gv_only ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\",\"providerMetadata\":" ++ v_only ++ "}",
+    }, "", &.{}, "reasoning", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ v_only ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\",\"providerMetadata\":" ++ gv_only ++ "}",
+    }, "", &.{}, "reasoning", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\",\"providerMetadata\":" ++ gv_only ++ "}",
+        "{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"read_file\",\"input\":{},\"providerMetadata\":" ++ v_only ++ "}",
+    }, "", &call_c1, "tool-call", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"tool-input-start\",\"id\":\"p1\",\"toolName\":\"read_file\",\"providerMetadata\":" ++ v_only ++ "}",
+        "{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"read_file\",\"input\":{},\"providerMetadata\":" ++ gv_only ++ "}",
+    }, "", &call_prov, "tool-call", gv_only);
+
+    // (d) Sibling keys on vertex: keep sibling, drop thoughtSignature, and never mutate caller ObjectMap.
+    const sib_expected = "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"serverToolCallId\":\"x\"}}";
+    const sib_events = [_][]const u8{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":\"SIG\",\"serverToolCallId\":\"x\"}}}",
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"vertex\":{\"serverToolCallId\":\"x\",\"thoughtSignature\":\"SIG\"},\"googleVertex\":{\"thoughtSignature\":\"SIG\"}}}",
+    };
+    for (sib_events) |start_event| {
+        var replay = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay.deinit();
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, start_event, .{});
+        defer parsed.deinit();
+        try replay.observe(parsed.value, 0, false);
+        const caller_vertex = parsed.value.object.get("providerMetadata").?.object.get("vertex").?.object;
+        try std.testing.expectEqual(@as(usize, 2), caller_vertex.count());
+        try std.testing.expectEqualStrings("SIG", caller_vertex.get("thoughtSignature").?.string);
+        try std.testing.expectEqualStrings("x", caller_vertex.get("serverToolCallId").?.string);
+        const end_ev = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}", .{});
+        defer end_ev.deinit();
+        try replay.observe(end_ev.value, 0, false);
+        const raw = (try replay.finish("", &.{}, .keep)).?;
+        defer alloc.free(raw);
+        const out_parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer out_parsed.deinit();
+        const expected = try std.json.parseFromSlice(std.json.Value, alloc, sib_expected, .{});
+        defer expected.deinit();
+        try Helper.expectJsonEq(expected.value, out_parsed.value.array.items[0].object.get("providerOptions").?);
+    }
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ gv_only ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\",\"providerMetadata\":{\"vertex\":{\"thoughtSignature\":\"SIG\",\"serverToolCallId\":\"x\"}}}",
+    }, "", &.{}, "reasoning", sib_expected);
+
+    // (e) Sibling keys on googleVertex stay intact while duplicate vertex is removed.
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"googleVertex\":{\"thoughtSignature\":\"SIG\",\"extra\":1},\"vertex\":{\"thoughtSignature\":\"SIG\"}}}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", "{\"googleVertex\":{\"thoughtSignature\":\"SIG\",\"extra\":1}}");
+
+    // (f) Differing thoughtSignature kept; empty identical strings deduped; empty vs non-empty kept.
+    const diff_meta = "{\"googleVertex\":{\"thoughtSignature\":\"SIG_A\"},\"vertex\":{\"thoughtSignature\":\"SIG_B\"}}";
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ diff_meta ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", diff_meta);
+    const empty_vs_non = "{\"googleVertex\":{\"thoughtSignature\":\"\"},\"vertex\":{\"thoughtSignature\":\"SIG_B\"}}";
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ empty_vs_non ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", empty_vs_non);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"googleVertex\":{\"thoughtSignature\":\"\"},\"vertex\":{\"thoughtSignature\":\"\"}}}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", "{\"googleVertex\":{\"thoughtSignature\":\"\"}}");
+
+    // (g) Non-string/null thoughtSignature values are kept unchanged; non-object namespaces stay rejected.
+    for ([_][]const u8{
+        "{\"googleVertex\":{\"thoughtSignature\":null},\"vertex\":{\"thoughtSignature\":null}}",
+        "{\"googleVertex\":{\"thoughtSignature\":123},\"vertex\":{\"thoughtSignature\":123}}",
+        "{\"googleVertex\":{\"thoughtSignature\":\"123\"},\"vertex\":{\"thoughtSignature\":123}}",
+        "{\"googleVertex\":{\"thoughtSignature\":true},\"vertex\":{\"thoughtSignature\":true}}",
+        "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":null}}",
+    }) |meta| {
+        const start_ev = try std.fmt.allocPrint(alloc, "{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{meta});
+        defer alloc.free(start_ev);
+        try Helper.expectSingleOptions(alloc, &.{ start_ev, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}" }, "", &.{}, "reasoning", meta);
+    }
+    for ([_][]const u8{
+        "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":null}",
+        "{\"googleVertex\":null,\"vertex\":{\"thoughtSignature\":\"SIG\"}}",
+    }) |invalid_meta| {
+        var replay = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay.deinit();
+        const ev = try std.fmt.allocPrint(alloc, "{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{invalid_meta});
+        defer alloc.free(ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, ev, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidProviderState, replay.observe(parsed.value, 0, false));
+        const parsed_meta = try std.json.parseFromSlice(std.json.Value, alloc, invalid_meta, .{});
+        defer parsed_meta.deinit();
+        try std.testing.expectError(error.InvalidProviderState, mergeReplayMetadata(alloc, null, parsed_meta.value));
+    }
+
+    // (h) google namespace is untouched.
+    const google_pair = "{\"google\":{\"thoughtSignature\":\"SIG\"},\"googleVertex\":{\"thoughtSignature\":\"SIG\"}}";
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ google_pair ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", google_pair);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"google\":{\"thoughtSignature\":\"SIG\"},\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":\"SIG\"}}}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", google_pair);
+
+    // (i) 2.5 MiB duplicated thoughtSignature (5 MiB raw > 4 MiB cap) fits inside ProviderReplay.max_bytes.
+    const big_len: usize = 5 * 512 * 1024;
+    const big_sig = try alloc.alloc(u8, big_len);
+    defer alloc.free(big_sig);
+    @memset(big_sig, 'A');
+    const big_same = try std.fmt.allocPrint(
+        alloc,
+        "{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{{\"googleVertex\":{{\"thoughtSignature\":\"{s}\"}},\"vertex\":{{\"thoughtSignature\":\"{s}\"}}}}}}",
+        .{ big_sig, big_sig },
+    );
+    defer alloc.free(big_same);
+    try std.testing.expect(big_same.len > types.ProviderReplay.max_bytes);
+    {
+        var replay = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay.deinit();
+        const ev1 = try std.json.parseFromSlice(std.json.Value, alloc, big_same, .{});
+        defer ev1.deinit();
+        try replay.observe(ev1.value, 0, false);
+        const ev2 = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}", .{});
+        defer ev2.deinit();
+        try replay.observe(ev2.value, 0, false);
+        const raw = (try replay.finish("", &.{}, .keep)).?;
+        defer alloc.free(raw);
+        try std.testing.expect(raw.len <= types.ProviderReplay.max_bytes);
+        try std.testing.expect(replay.retained_bytes <= types.ProviderReplay.max_bytes);
+        const out_parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer out_parsed.deinit();
+        const opts = out_parsed.value.array.items[0].object.get("providerOptions").?.object;
+        try std.testing.expectEqual(big_len, opts.get("googleVertex").?.object.get("thoughtSignature").?.string.len);
+        try std.testing.expect(opts.get("vertex") == null);
+    }
+
+    // Allocation-failure safety on dedupe with sibling key (no leak, no caller mutation).
+    const OomCheck = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var replay = GatewayReplayBuilder{ .alloc = a };
+            defer replay.deinit();
+            const parsed = try std.json.parseFromSlice(
+                std.json.Value,
+                a,
+                "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":\"SIG\",\"serverToolCallId\":\"x\"}}}",
+                .{},
+            );
+            defer parsed.deinit();
+            try replay.observe(parsed.value, 0, false);
+            const end_ev = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}", .{});
+            defer end_ev.deinit();
+            try replay.observe(end_ev.value, 0, false);
+            const raw = (replay.finish("", &.{}, .keep) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            }).?;
+            defer a.free(raw);
+            try std.testing.expect(parsed.value.object.get("providerMetadata").?.object.get("vertex").?.object.get("thoughtSignature") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, OomCheck.run, .{});
+}
+
+test "GatewayReplayBuilder fuzz vertex thoughtSignature deduplication" {
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        const SigChoice = enum { missing, sig_a, sig_b, empty_str, null_val, int_val };
+        const ns_names = [_][]const u8{ "googleVertex", "vertex", "google", "other" };
+        const field_names = [_][]const u8{ "thoughtSignature", "serverToolCallId", "extra", "tag" };
+
+        fn writeEventWithMeta(
+            out: *std.Io.Writer,
+            kind: vercel_protocol.ReplayPartKind,
+            event_index: usize,
+            num_events: usize,
+            meta_json: []const u8,
+        ) !void {
+            switch (kind) {
+                .reasoning => {
+                    if (event_index == 0) {
+                        try out.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else if (event_index == 1 and num_events == 3) {
+                        try out.print("{{\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else {
+                        try out.print("{{\"type\":\"reasoning-end\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{meta_json});
+                    }
+                },
+                .text => {
+                    if (event_index == 0) {
+                        try out.print("{{\"type\":\"text-start\",\"id\":\"t1\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else if (event_index == 1 and num_events == 3) {
+                        try out.print("{{\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else {
+                        try out.print("{{\"type\":\"text-end\",\"id\":\"t1\",\"providerMetadata\":{s}}}", .{meta_json});
+                    }
+                },
+                .tool_call => {
+                    if (event_index + 1 == num_events) {
+                        try out.print("{{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"read_file\",\"input\":{{}},\"providerMetadata\":{s}}}", .{meta_json});
+                    } else if (event_index == 0) {
+                        try out.print("{{\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else {
+                        try out.print("{{\"type\":\"tool-input-delta\",\"id\":\"c1\",\"delta\":\"{{}}\",\"providerMetadata\":{s}}}", .{meta_json});
+                    }
+                },
+                .custom => unreachable,
+            }
+        }
+
+        fn jsonEq(a: std.json.Value, b: std.json.Value) bool {
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            return switch (a) {
+                .null => true,
+                .bool => |v| v == b.bool,
+                .integer => |v| v == b.integer,
+                .float => |v| v == b.float,
+                .number_string => |v| std.mem.eql(u8, v, b.number_string),
+                .string => |v| std.mem.eql(u8, v, b.string),
+                .array => |arr| blk: {
+                    if (arr.items.len != b.array.items.len) break :blk false;
+                    for (arr.items, b.array.items) |x, y| if (!jsonEq(x, y)) break :blk false;
+                    break :blk true;
+                },
+                .object => |obj| blk: {
+                    if (obj.count() != b.object.count()) break :blk false;
+                    var it = obj.iterator();
+                    while (it.next()) |entry| {
+                        const other = b.object.get(entry.key_ptr.*) orelse break :blk false;
+                        if (!jsonEq(entry.value_ptr.*, other)) break :blk false;
+                    }
+                    break :blk true;
+                },
+            };
+        }
+
+        fn snapshot(a: std.mem.Allocator, value: std.json.Value) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(a);
+            errdefer out.deinit();
+            try text_utils.writeJsonCompact(value, &out.writer);
+            return out.toOwnedSlice();
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1234);
+    const rand = prng.random();
+    const kinds = [_]vercel_protocol.ReplayPartKind{ .reasoning, .text, .tool_call };
+    const calls = [_]types.ToolCall{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }};
+
+    for (0..500) |trial| {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+
+        const kind = kinds[rand.uintLessThan(usize, kinds.len)];
+        const num_events = rand.intRangeAtMost(usize, 1, 3);
+        const sig_a = if (trial % 17 == 0)
+            try std.fmt.allocPrint(arena, "sig\\a\"{d}", .{trial})
+        else
+            try std.fmt.allocPrint(arena, "sig-a-{d}", .{trial});
+        const sig_b = try std.fmt.allocPrint(arena, "sig-b-{d}", .{trial});
+
+        var ns_sigs: [4]Helper.SigChoice = undefined;
+        for (&ns_sigs) |*choice| {
+            choice.* = switch (rand.intRangeAtMost(u8, 0, 7)) {
+                0, 1, 2 => .sig_a,
+                3 => .sig_b,
+                4 => .empty_str,
+                5 => .null_val,
+                6 => .int_val,
+                else => .missing,
+            };
+        }
+
+        var raw_merged: std.json.ObjectMap = .empty;
+        var replay = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay.deinit();
+
+        var trace_events: std.Io.Writer.Allocating = .init(arena);
+        errdefer std.debug.print("fuzz trial {d} failed; events={s}\n", .{ trial, trace_events.written() });
+
+        for (0..num_events) |ev_idx| {
+            var meta_out: std.Io.Writer.Allocating = .init(arena);
+            try meta_out.writer.writeByte('{');
+            var wrote_ns = false;
+            var ns_order = [_]usize{ 0, 1, 2, 3 };
+            rand.shuffle(usize, &ns_order);
+            for (ns_order) |ni| {
+                if (rand.intRangeAtMost(u8, 0, 99) >= 65) continue;
+                const ns_name = Helper.ns_names[ni];
+                if (wrote_ns) try meta_out.writer.writeByte(',');
+                wrote_ns = true;
+                try text_utils.writeJsonCompact(ns_name, &meta_out.writer);
+                try meta_out.writer.writeAll(":{");
+                var wrote_field = false;
+                var field_order = [_]usize{ 0, 1, 2, 3 };
+                rand.shuffle(usize, &field_order);
+                for (field_order) |fi| {
+                    if (fi == 0) {
+                        if (ns_sigs[ni] == .missing or rand.intRangeAtMost(u8, 0, 99) >= 75) continue;
+                        if (wrote_field) try meta_out.writer.writeByte(',');
+                        wrote_field = true;
+                        try meta_out.writer.writeAll("\"thoughtSignature\":");
+                        const val: std.json.Value = switch (ns_sigs[ni]) {
+                            .sig_a => .{ .string = sig_a },
+                            .sig_b => .{ .string = sig_b },
+                            .empty_str => .{ .string = "" },
+                            .null_val => .null,
+                            .int_val => .{ .integer = @intCast(trial) },
+                            .missing => unreachable,
+                        };
+                        try text_utils.writeJsonCompact(val, &meta_out.writer);
+                    } else {
+                        if (rand.intRangeAtMost(u8, 0, 99) >= 30) continue;
+                        if (wrote_field) try meta_out.writer.writeByte(',');
+                        wrote_field = true;
+                        try text_utils.writeJsonCompact(Helper.field_names[fi], &meta_out.writer);
+                        try meta_out.writer.writeByte(':');
+                        const val: std.json.Value = switch (fi) {
+                            1 => .{ .string = try std.fmt.allocPrint(arena, "srv-{d}-{d}", .{ trial, ev_idx }) },
+                            2 => .{ .integer = @intCast(ev_idx + 1) },
+                            3 => if (rand.boolean()) .{ .bool = rand.boolean() } else .null,
+                            else => unreachable,
+                        };
+                        try text_utils.writeJsonCompact(val, &meta_out.writer);
+                    }
+                }
+                try meta_out.writer.writeByte('}');
+            }
+            try meta_out.writer.writeByte('}');
+
+            const meta_parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, meta_out.written(), .{});
+            var ns_it = meta_parsed.object.iterator();
+            while (ns_it.next()) |ns_entry| {
+                const slot = try raw_merged.getOrPut(arena, ns_entry.key_ptr.*);
+                if (!slot.found_existing) slot.value_ptr.* = .{ .object = .empty };
+                var f_it = ns_entry.value_ptr.object.iterator();
+                while (f_it.next()) |f_entry| {
+                    try slot.value_ptr.object.put(arena, f_entry.key_ptr.*, f_entry.value_ptr.*);
+                }
+            }
+
+            var ev_out: std.Io.Writer.Allocating = .init(arena);
+            try Helper.writeEventWithMeta(&ev_out.writer, kind, ev_idx, num_events, meta_out.written());
+            try trace_events.writer.print("{s}\n", .{ev_out.written()});
+
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, ev_out.written(), .{});
+            defer parsed.deinit();
+            const before = try Helper.snapshot(arena, parsed.value);
+            try replay.observe(parsed.value, 0, false);
+            const after = try Helper.snapshot(arena, parsed.value);
+            try std.testing.expectEqualStrings(before, after);
+        }
+
+        if (num_events == 1 and (kind == .reasoning or kind == .text)) {
+            const close_json = if (kind == .reasoning) "{\"type\":\"reasoning-end\",\"id\":\"r1\"}" else "{\"type\":\"text-end\",\"id\":\"t1\"}";
+            const close_parsed = try std.json.parseFromSlice(std.json.Value, alloc, close_json, .{});
+            defer close_parsed.deinit();
+            try replay.observe(close_parsed.value, 0, false);
+        }
+
+        const gv_raw = if (raw_merged.get("googleVertex")) |v| v.object else null;
+        const v_raw = if (raw_merged.get("vertex")) |v| v.object else null;
+        const gv_sig: ?[]const u8 = if (gv_raw) |obj| if (obj.get("thoughtSignature")) |val| if (val == .string) val.string else null else null else null;
+        const v_sig: ?[]const u8 = if (v_raw) |obj| if (obj.get("thoughtSignature")) |val| if (val == .string) val.string else null else null else null;
+        const should_dedupe = gv_sig != null and v_sig != null and std.mem.eql(u8, gv_sig.?, v_sig.?);
+        const vertex_had_only_sig = v_raw != null and v_raw.?.count() == 1 and v_raw.?.get("thoughtSignature") != null;
+
+        var expected_opts: std.json.ObjectMap = .empty;
+        var raw_it = raw_merged.iterator();
+        while (raw_it.next()) |ns_entry| {
+            const ns_name = ns_entry.key_ptr.*;
+            var dst: std.json.ObjectMap = .empty;
+            var f_it = ns_entry.value_ptr.object.iterator();
+            while (f_it.next()) |f_entry| {
+                if (should_dedupe and std.mem.eql(u8, ns_name, "vertex") and std.mem.eql(u8, f_entry.key_ptr.*, "thoughtSignature")) continue;
+                try dst.put(arena, f_entry.key_ptr.*, f_entry.value_ptr.*);
+            }
+            if (dst.count() > 0) try expected_opts.put(arena, ns_name, .{ .object = dst });
+        }
+
+        const finished = try replay.finish("", if (kind == .tool_call) &calls else &.{}, .keep);
+        defer if (finished) |buf| alloc.free(buf);
+
+        if (expected_opts.count() == 0) {
+            if (kind == .reasoning) {
+                const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, finished.?, .{});
+                try std.testing.expectEqual(@as(usize, 1), parsed.array.items.len);
+                try std.testing.expect(parsed.array.items[0].object.get("providerOptions") == null);
+            } else {
+                try std.testing.expect(finished == null);
+            }
+            continue;
+        }
+
+        const parsed_out = try std.json.parseFromSliceLeaky(std.json.Value, arena, finished.?, .{});
+        try std.testing.expectEqual(@as(usize, 1), parsed_out.array.items.len);
+        const actual_val = parsed_out.array.items[0].object.get("providerOptions") orelse return error.TestUnexpectedResult;
+        const actual_opts = actual_val.object;
+        try std.testing.expect(Helper.jsonEq(.{ .object = expected_opts }, actual_val));
+
+        const actual_vertex = actual_opts.get("vertex");
+        if (should_dedupe) {
+            if (vertex_had_only_sig) {
+                try std.testing.expect(actual_vertex == null);
+            } else {
+                try std.testing.expect(actual_vertex != null);
+                try std.testing.expect(actual_vertex.?.object.get("thoughtSignature") == null);
+            }
+        } else if (v_raw != null and v_raw.?.get("thoughtSignature") != null) {
+            try std.testing.expect(actual_vertex != null);
+            try std.testing.expect(actual_vertex.?.object.get("thoughtSignature") != null);
+        }
+
+        // Idempotence: feeding the emitted providerOptions back through a fresh builder yields the same output.
+        const first_opts_json = try Helper.snapshot(arena, actual_val);
+        var replay2 = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay2.deinit();
+        const rerun_start_json = try std.fmt.allocPrint(arena, "{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{first_opts_json});
+        const rerun_start = try std.json.parseFromSlice(std.json.Value, alloc, rerun_start_json, .{});
+        defer rerun_start.deinit();
+        try replay2.observe(rerun_start.value, 0, false);
+        const rerun_end = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}", .{});
+        defer rerun_end.deinit();
+        try replay2.observe(rerun_end.value, 0, false);
+        const finished2 = (try replay2.finish("", &.{}, .keep)).?;
+        defer alloc.free(finished2);
+        const parsed2 = try std.json.parseFromSliceLeaky(std.json.Value, arena, finished2, .{});
+        const actual2 = parsed2.array.items[0].object.get("providerOptions") orelse return error.TestUnexpectedResult;
+        const second_opts_json = try Helper.snapshot(arena, actual2);
+        try std.testing.expectEqualStrings(first_opts_json, second_opts_json);
+    }
+}
