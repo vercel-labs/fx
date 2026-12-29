@@ -503,7 +503,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/shared/testing_listener.zig", "start"),
     ("src/core/shared/testing_signal_storm.zig", "start"),
     ("src/core/shared/testing_threads.zig", "spawn"),
-    ("src/core/subagent/approval_registry.zig", "expectChangeEndsWait"),
     ("src/core/subagent/managed_owner.zig", "startSlot"),
     ("src/core/subagent/managed_owner.zig", "testCancellationJoin"),
     ("src/core/subagent/tool_host.zig", "start"),

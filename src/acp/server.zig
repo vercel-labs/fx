@@ -212,8 +212,6 @@ pub const OutboundKind = enum {
     permission,
     elicitation,
     host_tool,
-    /// MCP over ACP request to a client-served MCP server.
-    mcp_message,
     /// libfx journal flush: the host answers once it holds every event.
     journal,
 };
@@ -338,7 +336,6 @@ pub const ActiveSessionState = struct {
     /// The host asked the running libfx turn to stop at its next safe point
     /// (`libfx/yield`). Cleared when a prompt starts.
     yield_requested: std.atomic.Value(bool) = .init(false),
-    pending_prompt_id: ?jsonrpc.RequestId,
     steering: libfx_steering.Runtime = .{},
     /// Images the host staged from its store for the journal it opens next.
     /// Owned by the server allocator; cleared once the journal opens.
@@ -418,9 +415,6 @@ pub const ServerState = struct {
     store_notices: std.ArrayList([]u8) = .empty,
     /// Selects fx's terminal or embedded base prompt for this connection.
     terminal_ui: bool = true,
-    client_fs_read: bool = false,
-    client_fs_write: bool = false,
-    client_terminal: bool = false,
     /// The client applies `config_option_update` (`clientCapabilities._meta.fx.configOptionUpdates`),
     /// so setup replies answer before the model catalog and its options follow
     /// in an update (`catalog_update`). Without it, they wait for the catalog.
@@ -533,7 +527,6 @@ pub const ServerState = struct {
     catalog_follow_up: ?catalog_update.FollowUp = null,
     /// Wakes the reader when a catalog load ends; closed after the resolver.
     catalog_wake: catalog_update.Wake = .{},
-    terminate_connection: bool = false,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{}),
     /// The hooks front door for this process, or null when hooks are off or on Wasm.
@@ -1314,10 +1307,6 @@ fn destroyActiveSession(state: *ServerState) void {
     state.active_session = null;
 }
 
-pub fn enableSubagentHost(state: *ServerState) void {
-    enableSubagentHostResuming(state, .now);
-}
-
 /// When a new host posts the reports a restart left owed.
 pub const OwedReports = enum {
     now,
@@ -1489,7 +1478,7 @@ pub const QueuedReport = struct {
 /// Fixed-capacity batch of trailing queued ACP reports returned by
 /// `takeQueuedReportContinuations` without heap allocation, so popping after
 /// copying can never fail mid-batch (`RULES.md` D9).
-pub const QueuedReportBatch = struct {
+const QueuedReportBatch = struct {
     items: [worker_runtime.max_absorbed_continuations]QueuedReport = undefined,
     len: usize = 0,
 
@@ -1506,7 +1495,7 @@ pub const QueuedReportBatch = struct {
 /// Trailing matching `.report` continuations copied into the turn's arena for
 /// step-0 steering alongside their popped queue entries (released via
 /// `batch.deinit(std.heap.c_allocator)`).
-pub const DrainedReportContinuations = struct {
+const DrainedReportContinuations = struct {
     messages: []worker_runtime.SteeringMessage = &.{},
     batch: QueuedReportBatch = .{},
 };
@@ -1818,7 +1807,7 @@ fn serve(
     defer reader.deinit();
     state.input_reader = &reader;
     catalog_update.openWake(&state, &reader);
-    while (!state.terminate_connection) {
+    while (true) {
         reapActivePrompt(&state, false);
         takeEndedStartupRead(&state);
         catalog_update.sendLanded(&state, alloc);
@@ -1865,7 +1854,6 @@ fn serve(
         if (!shouldRespondToMessage(&msg)) {
             // JSON-RPC notifications have no id to reply to; ignore dispatch errors.
             dispatchNotification(&state, alloc, &msg) catch {};
-            if (state.terminate_connection) break;
             continue;
         }
 
@@ -1874,7 +1862,6 @@ fn serve(
             answerDispatchFailure(&state, alloc, msg.id, err) catch break;
         };
         state.handled_request = null;
-        if (state.terminate_connection) break;
     }
     endOfInput(&state);
 }
@@ -2580,29 +2567,6 @@ fn handleSessionUsage(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
     try state.writer.writeResponse(alloc, msg.id, result);
 }
 
-fn requestIdsEqual(lhs: jsonrpc.RequestId, rhs: jsonrpc.RequestId) bool {
-    return switch (lhs) {
-        .integer => |value| switch (rhs) {
-            .integer => |other| value == other,
-            else => false,
-        },
-        .string => |value| switch (rhs) {
-            .string => |other| std.mem.eql(u8, value, other),
-            else => false,
-        },
-        .null => rhs == .null,
-    };
-}
-
-fn requestIdFromValue(value: std.json.Value) ?jsonrpc.RequestId {
-    return switch (value) {
-        .integer => |id| .{ .integer = id },
-        .string => |id| .{ .string = id },
-        .null => .null,
-        else => null,
-    };
-}
-
 fn handleRequestCancellation(
     state: *ServerState,
     alloc: Allocator,
@@ -2613,10 +2577,10 @@ fn handleRequestCancellation(
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const value = parsed.value.object.get("requestId") orelse return;
-    const requested = requestIdFromValue(value) orelse return;
+    const requested = jsonrpc.RequestId.fromJson(value) orelse return;
     if (state.active_prompt) |active| {
         if (active.msg.id) |active_id| {
-            if (requestIdsEqual(active_id, requested)) {
+            if (active_id.eql(requested)) {
                 // `$/cancel_request` is a notification: no answer either way.
                 _ = handleUserCancel(state);
                 return;
@@ -4014,9 +3978,6 @@ const InitializeRequest = struct {
     /// False when the client presents fx inside an application rather than a
     /// terminal, set through `_meta.fx.terminal`.
     terminal_ui: bool = true,
-    client_fs_read: bool = false,
-    client_fs_write: bool = false,
-    client_terminal: bool = false,
     /// The client runs terminal auth methods (`clientCapabilities.auth.terminal`,
     /// or `_meta.terminal-auth` in clients that predate that field).
     client_terminal_auth: bool = false,
@@ -4059,25 +4020,12 @@ fn parseInitializeRequest(
     const capabilities = parsed.value.object.get("clientCapabilities") orelse
         return request;
     if (capabilities != .object) return request;
-    if (capabilities.object.get("fs")) |fs| {
-        if (fs == .object) {
-            if (fs.object.get("readTextFile")) |value| {
-                request.client_fs_read = value == .bool and value.bool;
-            }
-            if (fs.object.get("writeTextFile")) |value| {
-                request.client_fs_write = value == .bool and value.bool;
-            }
-        }
-    }
     if (capabilities.object.get("session")) |session| {
         // ACP v1 advertises notices with an object, `{}`. Omitted, null,
         // and any value v1 doesn't define, such as `false`, all mean no.
         if (session == .object) if (session.object.get("notices")) |notices| {
             request.client_notices = notices == .object;
         };
-    }
-    if (capabilities.object.get("terminal")) |value| {
-        request.client_terminal = value == .bool and value.bool;
     }
     if (capabilities.object.get("auth")) |auth| {
         if (auth == .object) if (auth.object.get("terminal")) |value| {
@@ -4157,7 +4105,7 @@ test "ordinary ACP ignores private libfx capabilities" {
 /// Asks whether the credential's team has Token Pass. A team with Token Pass
 /// starts new sessions on the Token Pass default when nothing chose the
 /// model. `initialize` never waits for the check; a new session and a prompt
-/// do (`awaitTokenPassForNewSession`, `awaitTokenPassForPrompt`).
+/// do (`awaitTokenPassForSessionStart`, `awaitTokenPassForPrompt`).
 fn startTokenPassCheck(state: *ServerState, alloc: Allocator, model_source: config_runtime.ModelSource) void {
     if (state.provider != .gateway) return;
     const source = state.credential_source orelse return;
@@ -4179,20 +4127,9 @@ fn startTokenPassCheck(state: *ServerState, alloc: Allocator, model_source: conf
     applyTokenPassStartModel(state);
 }
 
-const TokenPassNeed = enum { take, wait };
-
 /// For every request: takes the answer if it has arrived, and never waits.
 fn takeTokenPassAnswer(state: *ServerState) void {
-    settleTokenPassAnswer(state, .take);
-}
-
-/// Clients read a new session's model from the `session/new` reply, so it
-/// waits for the answer when nothing chose the model. Called once the
-/// request is checked, so a request that fails never waits, and once the
-/// session it replaces has ended its prompt. A catalog with Token Pass marks
-/// answers for the team, so the catalog comes first.
-fn awaitTokenPassForNewSession(state: *ServerState) !void {
-    return awaitTokenPassForSessionStart(state, launchStartModel(state), null);
+    settleTokenPassAnswer(state);
 }
 
 /// Whether `initialize` found that nothing chose the model for the launch
@@ -4216,8 +4153,8 @@ pub fn settleStartupCredentialForSessionStart(state: *ServerState, start_model: 
     try settleStartupCredential(state);
 }
 
-/// `awaitTokenPassForNewSession` for a session whose own pair says whether
-/// nothing chose its model (`PairPlan.waitsForTeam`), in any workspace.
+/// Waits for the Token Pass check and catalog for a session whose own pair says
+/// whether nothing chose its model (`PairPlan.waitsForTeam`), in any workspace.
 /// `credential` is the server provider's credential that the session takes
 /// once it starts, when the server holds another provider's, as after
 /// opening that provider's saved chat; null for the server's own.
@@ -4232,7 +4169,7 @@ pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool, cre
     // that nothing chose waits: the catalog's Token Pass marks can choose it.
     // A chosen model's session answers with what fx holds, and its options
     // follow the catalog (`catalog_update`).
-    if (state.client_config_option_updates and !start_model) return settleTokenPassAnswer(state, .take);
+    if (state.client_config_option_updates and !start_model) return settleTokenPassAnswer(state);
     try awaitFirstCatalogLoad(state, credential);
     if (start_model) {
         if (state.token_pass_run) |*check| {
@@ -4243,20 +4180,12 @@ pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool, cre
             try stopWatchAfterWait(&watch);
         }
     }
-    settleTokenPassAnswer(state, .take);
+    settleTokenPassAnswer(state);
 }
 
-fn settleTokenPassAnswer(state: *ServerState, need: TokenPassNeed) void {
+fn settleTokenPassAnswer(state: *ServerState) void {
     const check = if (state.token_pass_run) |*value| value else return;
-    switch (need) {
-        .take => check.takeAnswer(state.alloc),
-        .wait => {
-            var watch = inputWatch(state);
-            watch.start();
-            defer watch.stop();
-            check.awaitAnswer(state.alloc, &watch.cancelled);
-        },
-    }
+    check.takeAnswer(state.alloc);
     // A prompt's thread can take the answer too; new sessions follow it here.
     const start = state.token_pass_start orelse return;
     if (check.hasPass() != start.has_pass) applyTokenPassStartModel(state);
@@ -4518,7 +4447,7 @@ test "ACP's reader waits for an unanswered Token Pass check only in a new sessio
     // A model that the profile or a flag chose does not wait on the answer.
     const start = state.token_pass_start;
     state.token_pass_start = null;
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForSessionStart(state, launchStartModel(state), null);
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     state.token_pass_start = start;
 }
@@ -4534,7 +4463,7 @@ test "ACP session/new waits for an unanswered Token Pass check until the wait fr
     // The client lists its sessions first; on the fake clock this sleep
     // only moves the time on.
     io_mod.sleep(500 * std.time.ns_per_ms);
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForSessionStart(state, launchStartModel(state), null);
 
     try std.testing.expectEqual(token_pass_check.first_prompt_wait_ms, FakeAwakeClock.elapsedMs());
     try std.testing.expect(fixture.check().lookup.task != null);
@@ -4556,7 +4485,7 @@ test "ACP session/new takes a Token Pass answer that arrived after initialize an
     startTokenPassCheck(state, state.alloc, .compiled_default);
 
     fixture.answer();
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForSessionStart(state, launchStartModel(state), null);
 
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
@@ -4579,7 +4508,7 @@ test "ACP session/new takes the catalog's Token Pass marks without waiting for t
         .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language"), .token_pass = true },
     };
     @import("../core/gateway/token_pass_team.zig").publishCatalog(&entries);
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForSessionStart(state, launchStartModel(state), null);
 
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     try std.testing.expect(fixture.check().lookup.task != null);
@@ -4703,7 +4632,7 @@ test "ACP session/new wakes as soon as the Token Pass answer arrives, not at its
 
     // The credits reply comes 3 ms into the new session's wait.
     FakeAwakeClock.deliverAt(3, &fixture.credits.released, fixture.lookupDone());
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForSessionStart(state, launchStartModel(state), null);
 
     try std.testing.expectEqual(@as(i64, 3), FakeAwakeClock.elapsedMs());
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
@@ -4736,7 +4665,7 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
 
     const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fixture.credits, fixture.lookupSleepers(), 2 * token_pass_check.first_prompt_wait_ms });
     const started_ms = io_mod.awakeMilliTimestamp();
-    const waited = awaitTokenPassForNewSession(state);
+    const waited = awaitTokenPassForSessionStart(state, launchStartModel(state), null);
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
     // Joined before the wait's error returns, since the thread reads the
     // fixture, which the deinit frees.
@@ -5111,9 +5040,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (!try applyUltrafastOverride(state, alloc, msg, state.turn_settings.ultrafast_mode, override_check)) return;
 
     state.terminal_ui = request.terminal_ui;
-    state.client_fs_read = request.client_fs_read;
-    state.client_fs_write = request.client_fs_write;
-    state.client_terminal = request.client_terminal;
     state.client_notices = request.client_notices;
     state.client_config_option_updates = request.client_config_option_updates;
     state.client_elicitation = request.client_elicitation;
@@ -5136,10 +5062,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .mcp_servers = state.cfg.allowsAcpMcp(),
         .steering = !host_target.is_wasm and !state.cfg.minimalKernel(),
         .system_prompt = !host_target.is_wasm and !state.cfg.minimalKernel(),
-        // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and
-        // HTTP.
-        .mcp_over_acp = false,
-        .mcp_sse = false,
         .history_pages = session_sink.hostReadsHistoryPages(),
         .session_usage = state.cfg.google_usage != null and state.cfg.auth_mode == .local,
         // A host that manages auth supplies the credential itself, so the
@@ -5282,10 +5204,6 @@ pub fn startupReadProgress(state: *const ServerState) catalog_update.Progress {
     const pending = state.startup_credential orelse return .none;
     const read = pending.read orelse return .none;
     return if (read.isFinished()) .ended else .running;
-}
-
-fn startupReadRunning(state: *const ServerState) bool {
-    return startupReadProgress(state) == .running;
 }
 
 /// Whether the launch credential read is the credential `provider` takes:
@@ -6725,9 +6643,9 @@ fn applyActiveSessionUltrafast(
     if (ultrafast) {
         if (!try requireUltrafastSupport(state, alloc, msg, session)) return false;
         // Fast and Ultrafast are exclusive, as in the CLI.
-        if (session.turn_settings.fast_mode and !try storeSessionFast(state, alloc, msg, session, false)) return false;
+        if (session.turn_settings.fast_mode and !try storeSessionSpeed(.fast, state, alloc, msg, session, false)) return false;
     }
-    return storeSessionUltrafast(state, alloc, msg, session, ultrafast);
+    return storeSessionSpeed(.ultrafast, state, alloc, msg, session, ultrafast);
 }
 
 /// Writes the model's error and returns false when the active model has no Ultrafast lane; true otherwise.
@@ -6759,23 +6677,33 @@ fn requireUltrafastSupport(
     return true;
 }
 
-/// Saves the session's ultrafast preference without admission checks.
+/// Saves the session's fast or ultrafast preference without admission checks.
 /// Returns false after writing the error response.
-fn storeSessionUltrafast(
+fn storeSessionSpeed(
+    comptime lane: enum { fast, ultrafast },
     state: *ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
     session: *ActiveSessionState,
-    ultrafast: bool,
+    enabled: bool,
 ) !bool {
     if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and !session.sink.keeps(.whole_session)) {
-        session.turn_settings.ultrafast_mode = ultrafast;
+        switch (lane) {
+            .fast => session.turn_settings.fast_mode = enabled,
+            .ultrafast => session.turn_settings.ultrafast_mode = enabled,
+        }
         return true;
     }
-    commitActiveSessionUltrafast(alloc, session, ultrafast) catch {
+    (switch (lane) {
+        .fast => commitActiveSessionFast(alloc, session, enabled),
+        .ultrafast => commitActiveSessionUltrafast(alloc, session, enabled),
+    }) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
-            .message = "Failed to persist session ultrafast preference",
+            .message = switch (lane) {
+                .fast => "Failed to persist session fast preference",
+                .ultrafast => "Failed to persist session ultrafast preference",
+            },
         });
         return false;
     };
@@ -6794,9 +6722,9 @@ fn applyActiveSessionFast(
 ) !bool {
     if (fast) {
         if (!try requireFastSupport(state, alloc, msg, session)) return false;
-        if (session.turn_settings.ultrafast_mode and !try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
+        if (session.turn_settings.ultrafast_mode and !try storeSessionSpeed(.ultrafast, state, alloc, msg, session, false)) return false;
     }
-    return storeSessionFast(state, alloc, msg, session, fast);
+    return storeSessionSpeed(.fast, state, alloc, msg, session, fast);
 }
 
 /// Writes the model's error and returns false when the active model has no Fast lane; true otherwise.
@@ -6819,29 +6747,6 @@ fn requireFastSupport(
         },
     });
     return false;
-}
-
-/// Saves the session's fast preference without admission checks.
-/// Returns false after writing the error response.
-fn storeSessionFast(
-    state: *ServerState,
-    alloc: Allocator,
-    msg: *jsonrpc.Message,
-    session: *ActiveSessionState,
-    fast: bool,
-) !bool {
-    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and !session.sink.keeps(.whole_session)) {
-        session.turn_settings.fast_mode = fast;
-        return true;
-    }
-    commitActiveSessionFast(alloc, session, fast) catch {
-        try state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.internal_error,
-            .message = "Failed to persist session fast preference",
-        });
-        return false;
-    };
-    return true;
 }
 
 fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast: bool) !void {
@@ -6913,11 +6818,11 @@ fn dropUnsupportedSpeeds(
     );
     if (session.turn_settings.ultrafast_mode and !kept.ultrafast) {
         debug_trace.logf("acp", "ultrafast mode turned off: model={s} does not offer it", .{session.model});
-        if (!try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
+        if (!try storeSessionSpeed(.ultrafast, state, alloc, msg, session, false)) return false;
     }
     if (session.turn_settings.fast_mode and !kept.fast) {
         debug_trace.logf("acp", "fast mode turned off: model={s} does not offer it", .{session.model});
-        if (!try storeSessionFast(state, alloc, msg, session, false)) return false;
+        if (!try storeSessionSpeed(.fast, state, alloc, msg, session, false)) return false;
     }
     return true;
 }
@@ -7138,7 +7043,6 @@ test "applySessionMode uses registered mode policy and ignores unknown modes" {
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
 
     try std.testing.expectEqualStrings("apply", applySessionMode(registry, &session, "apply").?.id);
@@ -7236,14 +7140,11 @@ test "ACP initialize request reads the client's terminal auth support" {
 
 test "ACP initialize request validation requires a uint16 protocol version" {
     const alloc = std.testing.allocator;
-    const valid = try parseInitializeRequest(
+    _ = try parseInitializeRequest(
         alloc,
         "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true},\"terminal\":true}}",
         false,
     );
-    try std.testing.expect(valid.client_fs_read);
-    try std.testing.expect(!valid.client_fs_write);
-    try std.testing.expect(valid.client_terminal);
 
     _ = try parseInitializeRequest(alloc, "{\"protocolVersion\":0}", false);
     _ = try parseInitializeRequest(alloc, "{\"protocolVersion\":2}", false);
@@ -7735,7 +7636,7 @@ test "ACP session/load sent at once after initialize answers before a slow Keych
     try fixture.expectNoHeldReadWaitedOut();
     try fixture.expectResultReply(2);
     // The session opened while the read still runs, with no sign-in yet.
-    try std.testing.expect(startupReadRunning(&fixture.state));
+    try std.testing.expect(startupReadProgress(&fixture.state) == .running);
     try std.testing.expectEqual(@as(usize, 0), fixture.state.active_session.?.api_key.len);
 
     // The prompt waits for the read; its cancel ends the wait, and no turn
@@ -7744,7 +7645,7 @@ test "ACP session/load sent at once after initialize answers before a slow Keych
     try fixture.sessionRequest(3, "session/prompt", saved, prompt_params);
     try fixture.expectStopReason(3, "cancelled");
     try fixture.expectNoHeldReadWaitedOut();
-    try std.testing.expect(startupReadRunning(&fixture.state));
+    try std.testing.expect(startupReadProgress(&fixture.state) == .running);
 
     // The next prompt's step before its turn takes the read's login.
     fixture.keychain.release();
@@ -7778,7 +7679,7 @@ test "ACP /rename with a title answers while the launch Keychain read still runs
     reapActivePrompt(&fixture.state, true);
     try fixture.expectNoHeldReadWaitedOut();
     try fixture.expectStopReason(3, "end_turn");
-    try std.testing.expect(startupReadRunning(&fixture.state));
+    try std.testing.expect(startupReadProgress(&fixture.state) == .running);
     const info = (try fixture.state.active_session.?.sink.info(alloc)).?;
     defer if (info.title) |title| alloc.free(title);
     try std.testing.expectEqualStrings("Release checklist", info.title.?);
@@ -7828,7 +7729,7 @@ test "a bare ACP /rename with nothing to name answers while the launch Keychain 
     try fixture.expectNoHeldReadWaitedOut();
     try fixture.expectStopReason(3, "end_turn");
     try std.testing.expect(std.mem.find(u8, fixture.replies.items, "nothing to name yet") != null);
-    try std.testing.expect(startupReadRunning(&fixture.state));
+    try std.testing.expect(startupReadProgress(&fixture.state) == .running);
 }
 
 test "a bare ACP /rename on a provider with no title model answers while the launch Keychain read still runs" {
@@ -7850,7 +7751,7 @@ test "a bare ACP /rename on a provider with no title model answers while the lau
     try fixture.expectNoHeldReadWaitedOut();
     try fixture.expectStopReason(3, "end_turn");
     try std.testing.expect(std.mem.find(u8, fixture.replies.items, "this provider has no title model") != null);
-    try std.testing.expect(startupReadRunning(&fixture.state));
+    try std.testing.expect(startupReadProgress(&fixture.state) == .running);
 }
 
 test "ACP session/new with a chosen model answers before a slow Keychain read ends" {
@@ -7865,7 +7766,7 @@ test "ACP session/new with a chosen model answers before a slow Keychain read en
     try fixture.request(new_session_line_2);
     try fixture.expectNoHeldReadWaitedOut();
     try fixture.expectResultReply(2);
-    try std.testing.expect(startupReadRunning(&fixture.state));
+    try std.testing.expect(startupReadProgress(&fixture.state) == .running);
 
     fixture.keychain.release();
     try prepareTurn(&fixture.state, alloc);
@@ -7938,7 +7839,7 @@ test "a Keychain read that ends between the ACP loop's take and its wait still w
     // The loop's steps before its wait, while the read still runs.
     takeEndedStartupRead(&fixture.state);
     catalog_update.sendLanded(&fixture.state, std.testing.allocator);
-    try std.testing.expect(startupReadRunning(&fixture.state));
+    try std.testing.expect(startupReadProgress(&fixture.state) == .running);
     // The read ends now, before the loop decides how to wait.
     fixture.keychain.release();
     fixture.awaitReadEnded();
@@ -8449,7 +8350,7 @@ test "a cancel of session/load or session/resume that waits for the Keychain rea
         try fixture.expectNoHeldReadWaitedOut();
         try std.testing.expect(fixture.state.active_session == null);
         try std.testing.expect(std.mem.find(u8, fixture.replies.items, "session/update") == null);
-        try std.testing.expect(startupReadRunning(&fixture.state));
+        try std.testing.expect(startupReadProgress(&fixture.state) == .running);
     }
 }
 
@@ -9280,7 +9181,6 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     const session = &state.active_session.?;
     session.steering.open(alloc);
@@ -9319,7 +9219,6 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     // Only its presence is read.
     var prompt: ActivePrompt = undefined;
@@ -9387,7 +9286,6 @@ test "a host's cancel aborts its open request only after fx marks the turn cance
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     const session = &state.active_session.?;
     session.steering.open(alloc);
@@ -9438,7 +9336,6 @@ test "a session/cancel request after a close was taken gets an error that fx is 
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     closer.resetForTest();
     defer closer.resetForTest();
@@ -9607,7 +9504,6 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
 
     const before_cancel = (try beginOutboundRequest(&state, .permission)).?;
@@ -10175,7 +10071,6 @@ test "eb03: ACP steering records input_accepted in the session log" {
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
     try v2.beginTurn();
@@ -10231,7 +10126,6 @@ test "an ACP steer on a journaled session queues with no id, and its journal kee
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
     try state.active_session.?.sink.openJournalForTest(alloc, state.active_session.?.session_id, prompt_handler.journalWire(&state), false);
@@ -10285,7 +10179,6 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
     try state.active_session.?.sink.openJournalForTest(alloc, state.active_session.?.session_id, prompt_handler.journalWire(&state), false);
@@ -10350,7 +10243,6 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
     try v2.beginTurn();
@@ -10418,7 +10310,6 @@ test "eb03: turn end withdraws queued v2 steering ids in chunks even when active
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
     try v2.beginTurn();
@@ -10483,7 +10374,6 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
     state.active_session.?.steering.open(alloc);
@@ -10557,7 +10447,6 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
 
@@ -10639,7 +10528,6 @@ test "ACP setConfigOption model on a provider with its own catalog answers cance
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
 
@@ -10753,7 +10641,6 @@ test "cache warming stop: ACP credential and config commits stop stale warming" 
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(4),
         .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
     const active = &state.active_session.?;
@@ -10883,7 +10770,6 @@ fn testServerStateWithActiveSession(
             .permission_rules = .{},
             .session_rt = session_runtime.SessionRuntime.init(4),
             .cancel_flag = std.atomic.Value(bool).init(false),
-            .pending_prompt_id = null,
         },
     };
 }

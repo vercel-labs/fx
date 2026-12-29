@@ -18,7 +18,7 @@ const workspace_access = @import("../core/workspace/workspace_access.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const PrepareError = Allocator.Error || error{
+const PrepareError = Allocator.Error || error{
     InvalidParams,
     InvalidCwd,
     CwdNotAbsolute,

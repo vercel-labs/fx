@@ -159,7 +159,6 @@ fn Runtime(comptime App: type) type {
         /// of its agents the person looks at.
         fn turnEndHeld(app: *App) bool {
             if (app.pacer.hasPending()) return true;
-            if (comptime !@hasDecl(App, "runWorkGoing")) return false;
             return app.runWorkGoing();
         }
 
@@ -170,7 +169,6 @@ fn Runtime(comptime App: type) type {
         /// one.
         fn monitorKeepsRunGoing(app: *App, notification: Notification) bool {
             if (notification.kind != .turn_end or !notification.monitor_events_only) return false;
-            if (comptime !@hasDecl(App, "monitorsRunning")) return false;
             return app.monitorsRunning();
         }
 

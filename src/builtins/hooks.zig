@@ -128,8 +128,8 @@ test "an app that knows its busiest agent reports the pane state only on a chang
     const view = app.lifecycle_view;
     // One agent's turn ending says nothing about the others, so no
     // lifecycle hook reports.
-    try std.testing.expect(!view.hasPostTurnEnd());
-    try std.testing.expect(!view.hasAttentionRequired());
+    try std.testing.expect(view.post_turn_end == null);
+    try std.testing.expect(view.attention_required == null);
 
     Provider.reconcile(&app);
     app.busiest = .working;
@@ -217,8 +217,8 @@ test "disabled built-in Herdr provider registers no lifecycle hooks" {
     try std.testing.expect(!app.herdr.announced);
     try std.testing.expect(app.herdr.session_id == null);
     try std.testing.expectEqual(@as(usize, 0), app.herdr.report_count);
-    try std.testing.expect(!view.hasPostTurnEnd());
-    try std.testing.expect(!view.hasAttentionRequired());
+    try std.testing.expect(view.post_turn_end == null);
+    try std.testing.expect(view.attention_required == null);
 }
 
 fn expectReport(actual: RecordingClient.Report, state: herdr.State, status: ?[]const u8) !void {

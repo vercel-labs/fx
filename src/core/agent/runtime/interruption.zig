@@ -313,7 +313,6 @@ fn persistInterruptedTurnWithPresentation(
             std.heap.c_allocator,
             .{
                 .turn = turn,
-                .terminal_projection = .assistant_text,
                 .presentation_text = assistant.presentation,
             },
         );
@@ -454,7 +453,6 @@ fn persistFailedTurn(
         std.heap.c_allocator,
         .{
             .turn = turn,
-            .terminal_projection = .assistant_text,
         },
     );
 

@@ -105,10 +105,6 @@ pub const Observer = struct {
         self.step_index.store(0, .release);
     }
 
-    pub fn beginModel(self: *Observer, request: provider.RequestData, purpose: ModelPurpose) ModelCall {
-        return self.beginModelForTool(request, purpose, null);
-    }
-
     pub fn beginModelForTool(self: *Observer, request: provider.RequestData, purpose: ModelPurpose, parent_call_id: ?[]const u8) ModelCall {
         return self.beginModelWithSchemas(request, purpose, parent_call_id, null);
     }
@@ -145,9 +141,6 @@ pub const McpCall = struct {
     observer: *Observer,
     id: usize,
     step: usize,
-    pub fn request(self: McpCall, request_id: u64) void {
-        self.observer.sink.emit_fn(self.observer.sink.context, self.step, .{ .mcp_request = .{ .id = self.id, .request_id = request_id } });
-    }
     pub fn engineRequest(self: McpCall, request_id: u64) void {
         self.observer.sink.emit_fn(self.observer.sink.context, self.step, .{ .mcp_request = .{ .id = self.id, .request_id = request_id, .kind = .engine } });
     }
@@ -187,7 +180,7 @@ test "semantic observer model identities are independent of debug IDs and captur
     var observer = Observer{ .sink = .{ .context = &capture, .emit_fn = Capture.emit } };
     observer.beginStep(1);
     const data = provider.RequestData{ .model = "fixture", .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
-    var call = observer.beginModel(data, .agent);
+    var call = observer.beginModelForTool(data, .agent, null);
     try std.testing.expectEqual(@as(usize, 1), call.id);
     observer.beginStep(2);
     call.output();

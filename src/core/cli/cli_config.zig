@@ -20,7 +20,6 @@ const settings_messages = @import("settings_messages.zig");
 const settings_store = @import("../config/settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
 const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");

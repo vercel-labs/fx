@@ -23,11 +23,7 @@ const InputRuntime = core_input_runtime.Runtime;
 const RenderContext = render_input.RenderContext;
 
 const max_status_line_len: usize = 512;
-pub const max_top_row_len = row_text.max_top_row_len;
 pub const max_model_picker_rows: u16 = list_window.default_max_picker_rows;
-pub const composeDividerRow = row_text.composeDividerRow;
-pub const appendClipped = row_text.appendClipped;
-pub const appendAbsoluteColumn = row_text.appendAbsoluteColumn;
 
 pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, monitors, usage, auth };
 const CappedInputRows = struct {
@@ -41,7 +37,6 @@ const RawInputGeometry = struct {
     window: visual_layout.VisibleWindow,
     total_lines: u16,
     input_extra: u16,
-    slash_completion_count: usize,
     show_slash_query: bool,
     picker_start_col: u16,
 };
@@ -336,50 +331,6 @@ fn slashRawAnchor(input_items: []const u8, prefix: []const u8) ?usize {
     return leading_ws + slash_anchor;
 }
 
-pub fn measureRawInputGeometry(
-    ctx: RenderContext,
-    terminal_cols: u16,
-    content_bottom: u16,
-    input_visible: bool,
-    modal_active: bool,
-    show_model_query: bool,
-    show_file_query: bool,
-) RawInputGeometry {
-    return measureRawInputGeometryPrepared(
-        ctx,
-        terminal_cols,
-        content_bottom,
-        input_visible,
-        modal_active,
-        show_model_query,
-        show_file_query,
-        null,
-    );
-}
-
-fn measureRawInputGeometryPrepared(
-    ctx: RenderContext,
-    terminal_cols: u16,
-    content_bottom: u16,
-    input_visible: bool,
-    modal_active: bool,
-    show_model_query: bool,
-    show_file_query: bool,
-    prepared_slash_completion_count: ?usize,
-) RawInputGeometry {
-    return measureRawInputGeometryPreparedWithProvider(
-        ctx,
-        terminal_cols,
-        content_bottom,
-        input_visible,
-        modal_active,
-        show_model_query,
-        false,
-        show_file_query,
-        prepared_slash_completion_count,
-    );
-}
-
 pub fn measureRawInputGeometryPreparedWithProvider(
     ctx: RenderContext,
     terminal_cols: u16,
@@ -435,7 +386,6 @@ pub fn measureRawInputGeometryPreparedWithProvider(
         .window = window,
         .total_lines = capped.total_lines,
         .input_extra = capped.input_extra,
-        .slash_completion_count = slash_completion_count,
         .show_slash_query = show_slash_query,
         .picker_start_col = picker_start_col,
     };
@@ -1630,8 +1580,8 @@ test "footer raw input row composition matches hard newlines and soft wraps" {
     try soft_input.edit_state.input.appendSlice(alloc, "abcdefgh");
     soft_input.edit_state.cursor = soft_input.edit_state.input.items.len;
 
-    const hard = measureRawInputGeometry(testRenderContext(&hard_input), 6, 20, true, false, false, false);
-    const soft = measureRawInputGeometry(testRenderContext(&soft_input), 6, 20, true, false, false, false);
+    const hard = measureRawInputGeometryPreparedWithProvider(testRenderContext(&hard_input), 6, 20, true, false, false, false, false, null);
+    const soft = measureRawInputGeometryPreparedWithProvider(testRenderContext(&soft_input), 6, 20, true, false, false, false, false, null);
     try std.testing.expectEqual(@as(u16, 2), hard.total_lines);
     try std.testing.expectEqual(hard.total_lines, soft.total_lines);
 }
@@ -1647,7 +1597,7 @@ test "footer tabs are modeled spaces and anchors use modeled columns" {
     ctx.model_completion_anchor = 1;
     // The tab consumes 6 cells, leaving 4 on row 0; "/model" (6 cells) word
     // wraps whole onto row 1, so the anchor projects to column 3.
-    const geometry = measureRawInputGeometry(ctx, 10, 20, true, false, true, false);
+    const geometry = measureRawInputGeometryPreparedWithProvider(ctx, 10, 20, true, false, true, false, false, null);
     try std.testing.expectEqual(@as(u16, 3), geometry.picker_start_col);
 }
 
@@ -1657,7 +1607,7 @@ test "footer raw geometry windows capped input around the cursor" {
     defer input.deinit(alloc);
     try input.edit_state.input.appendSlice(alloc, text_utils.repeat("x", 5000));
     input.edit_state.cursor = input.edit_state.input.items.len;
-    const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 8, true, false, false, false);
+    const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 8, true, false, false, false, false, null);
     try std.testing.expect(geometry.summary.total_rows > geometry.window.row_count);
     try std.testing.expect(geometry.window.first_row <= geometry.summary.cursor.row_index);
     try std.testing.expect(geometry.summary.cursor.row_index < geometry.window.first_row + geometry.window.row_count);
@@ -1682,7 +1632,7 @@ test "footer image badges wrap atomically and close clipped OSC output" {
     ctx.file_query_active = true;
     ctx.file_completion_anchor = "a[Image #5]".len;
 
-    const geometry = measureRawInputGeometry(ctx, 10, 20, true, false, false, true);
+    const geometry = measureRawInputGeometryPreparedWithProvider(ctx, 10, 20, true, false, false, false, true, null);
     try std.testing.expect(geometry.summary.total_rows > 1);
     try std.testing.expect(geometry.picker_start_col > 1);
 }
@@ -1695,7 +1645,7 @@ test "footer unknown and overflowing placeholders stay literal" {
     try input.edit_state.input.appendSlice(alloc, text);
     input.edit_state.cursor = input.edit_state.input.items.len;
 
-    const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expectEqual(text.len, geometry.summary.cursor.raw_offset);
     try std.testing.expectEqual(@as(u16, 1), geometry.picker_start_col);
 }
@@ -1720,11 +1670,11 @@ test "footer picker anchors project raw offsets before inside and after badges" 
     ctx.file_query_active = true;
 
     ctx.file_completion_anchor = 0;
-    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometry(ctx, 80, 20, true, false, false, true).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometryPreparedWithProvider(ctx, 80, 20, true, false, false, false, true, null).picker_start_col);
     ctx.file_completion_anchor = 3;
-    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometry(ctx, 80, 20, true, false, false, true).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometryPreparedWithProvider(ctx, 80, 20, true, false, false, false, true, null).picker_start_col);
     ctx.file_completion_anchor = "[Image #5]".len;
-    try std.testing.expectEqual(@as(u16, 12), measureRawInputGeometry(ctx, 80, 20, true, false, false, true).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 12), measureRawInputGeometryPreparedWithProvider(ctx, 80, 20, true, false, false, false, true, null).picker_start_col);
 }
 
 test "footer model and file anchors on earlier soft rows project to cursor row start" {
@@ -1736,12 +1686,12 @@ test "footer model and file anchors on earlier soft rows project to cursor row s
     var ctx = testRenderContext(&input);
     ctx.model_query_active = true;
     ctx.model_completion_anchor = 1;
-    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometry(ctx, 5, 20, true, false, true, false).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometryPreparedWithProvider(ctx, 5, 20, true, false, true, false, false, null).picker_start_col);
 
     ctx.model_query_active = false;
     ctx.file_query_active = true;
     ctx.file_completion_anchor = 1;
-    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometry(ctx, 5, 20, true, false, false, true).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometryPreparedWithProvider(ctx, 5, 20, true, false, false, false, true, null).picker_start_col);
 }
 
 test "footer slash anchor contract handles top level and argument completions" {
@@ -1751,7 +1701,7 @@ test "footer slash anchor contract handles top level and argument completions" {
         defer input.deinit(alloc);
         try input.edit_state.input.appendSlice(alloc, text);
         input.edit_state.cursor = input.edit_state.input.items.len;
-        const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+        const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
         try std.testing.expect(geometry.summary.anchor == null);
         try std.testing.expectEqual(@as(u16, 1), geometry.picker_start_col);
     }
@@ -1760,7 +1710,7 @@ test "footer slash anchor contract handles top level and argument completions" {
     defer arg.deinit(alloc);
     try arg.edit_state.input.appendSlice(alloc, "  /permissions ");
     arg.edit_state.cursor = arg.edit_state.input.items.len;
-    const arg_geometry = measureRawInputGeometry(testRenderContext(&arg), 80, 20, true, false, false, false);
+    const arg_geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&arg), 80, 20, true, false, false, false, false, null);
     try std.testing.expectEqual(@as(usize, 2 + "/permissions ".len), arg_geometry.summary.anchor.?.raw_offset);
     try std.testing.expectEqual(@as(usize, 2 + "/permissions ".len), arg_geometry.summary.anchor.?.content_column);
     try std.testing.expectEqual(@as(u16, 3 + 2 + "/permissions ".len), arg_geometry.picker_start_col);
@@ -1779,19 +1729,17 @@ test "footer slash completion remains active across capped input rows" {
     defer roomy.deinit(alloc);
     try roomy.edit_state.input.appendSlice(alloc, "       /mo");
     roomy.edit_state.cursor = roomy.edit_state.input.items.len;
-    const roomy_geometry = measureRawInputGeometry(testRenderContext(&roomy), 8, 10, true, false, false, false);
+    const roomy_geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&roomy), 8, 10, true, false, false, false, false, null);
     try std.testing.expect(roomy_geometry.input_extra > 0);
     try std.testing.expect(roomy_geometry.show_slash_query);
-    try std.testing.expect(roomy_geometry.slash_completion_count > 0);
 
     const capped = cappedInputRows(3, 4, true);
     try std.testing.expectEqual(@as(usize, 1), capped.row_limit);
     try std.testing.expectEqual(@as(u16, 1), capped.total_lines);
     try std.testing.expectEqual(@as(u16, 0), capped.input_extra);
 
-    const tiny_geometry = measureRawInputGeometry(testRenderContext(&roomy), 8, 4, true, false, false, false);
+    const tiny_geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&roomy), 8, 4, true, false, false, false, false, null);
     try std.testing.expect(tiny_geometry.show_slash_query);
-    try std.testing.expect(tiny_geometry.slash_completion_count > 0);
 }
 
 test "footer slash completion follows candidate visibility transitions" {
@@ -1800,19 +1748,16 @@ test "footer slash completion follows candidate visibility transitions" {
     defer input.deinit(alloc);
 
     try input.textReplacementState().replace(alloc, "/mo");
-    const matching = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const matching = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(matching.show_slash_query);
-    try std.testing.expect(matching.slash_completion_count > 0);
 
     try input.textReplacementState().replace(alloc, "/mozzzzz");
-    const no_match = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const no_match = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(!no_match.show_slash_query);
-    try std.testing.expectEqual(@as(usize, 0), no_match.slash_completion_count);
 
     try input.textReplacementState().replace(alloc, "/mo");
-    const restored = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const restored = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(restored.show_slash_query);
-    try std.testing.expect(restored.slash_completion_count > 0);
 }
 
 test "footer slash completion preserves command argument ownership" {
@@ -1821,14 +1766,13 @@ test "footer slash completion preserves command argument ownership" {
     defer input.deinit(alloc);
 
     try input.textReplacementState().replace(alloc, "/resume ");
-    const no_args = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const no_args = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(!no_args.show_slash_query);
-    try std.testing.expectEqual(@as(usize, 0), no_args.slash_completion_count);
 
     try input.textReplacementState().replace(alloc, "/permissions ");
-    const arguments = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const arguments = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(arguments.show_slash_query);
-    try std.testing.expectEqual(@as(usize, 6), arguments.slash_completion_count);
+    try std.testing.expectEqual(@as(usize, 6), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 }
 
 test "footer slash completion opens after multiline whitespace" {
@@ -1837,10 +1781,9 @@ test "footer slash completion opens after multiline whitespace" {
     defer input.deinit(alloc);
     try input.textReplacementState().replace(alloc, "\n   /");
 
-    const geometry = measureRawInputGeometry(testRenderContext(&input), 72, 12, true, false, false, false);
+    const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 72, 12, true, false, false, false, false, null);
     try std.testing.expectEqual(@as(u16, 1), geometry.input_extra);
     try std.testing.expect(geometry.show_slash_query);
-    try std.testing.expect(geometry.slash_completion_count > 0);
 }
 
 test "footer slash completion projection honors dismissed input state" {
@@ -1854,8 +1797,7 @@ test "footer slash completion projection honors dismissed input state" {
     input.picker.dismissInlinePicker(&input.edit_state, .slash);
     try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 
-    const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
-    try std.testing.expectEqual(@as(usize, 0), geometry.slash_completion_count);
+    const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(!geometry.show_slash_query);
     try std.testing.expectEqualStrings("/mo", input.edit_state.input.items);
 }
@@ -1894,8 +1836,7 @@ test "footer suppresses slash rows for streaming model-shaped input" {
         ctx.stream = .{ .active = true };
 
         try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(ctx, false, false, false));
-        const geometry = measureRawInputGeometry(ctx, 80, 20, true, false, false, false);
-        try std.testing.expectEqual(@as(usize, 0), geometry.slash_completion_count);
+        const geometry = measureRawInputGeometryPreparedWithProvider(ctx, 80, 20, true, false, false, false, false, null);
         try std.testing.expect(!geometry.show_slash_query);
     }
 

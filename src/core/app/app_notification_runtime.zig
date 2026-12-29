@@ -3,7 +3,6 @@ const notification_contract = @import("../notifications/notification_contract.zi
 
 pub const Preferences = notification_contract.Preferences;
 pub const Notification = notification_contract.Notification;
-const Kind = notification_contract.Kind;
 const Cue = notification_contract.Cue;
 const Provider = notification_contract.Provider;
 
@@ -170,7 +169,7 @@ test "notification runtime routes the full contract through its provider" {
     try std.testing.expect(TestRuntime.maxEnabled(&app));
 
     TestRuntime.queue(&app, .{ .kind = .turn_end, .cue = .@"error" });
-    try std.testing.expectEqual(Kind.turn_end, app.queued.?.kind);
+    try std.testing.expectEqual(notification_contract.Kind.turn_end, app.queued.?.kind);
     try std.testing.expectEqual(Cue.@"error", app.queued.?.cue);
 
     TestRuntime.presentationFinished(&app);

@@ -18,7 +18,7 @@ pub const PendingPhase = enum {
     queued,
 };
 
-pub const PendingPhaseError = error{InvalidPendingPhase};
+const PendingPhaseError = error{InvalidPendingPhase};
 
 /// Where the agent of a waiting prompt is: on screen, or hidden behind another agent.
 pub const PromptView = enum { on_screen, off_screen };
@@ -76,7 +76,7 @@ pub const PendingSubmission = struct {
 
     /// Whether the person signs in for the prompt, the one wait on the person
     /// that holds its clock still.
-    pub fn waitsOnPerson(self: PendingSubmission) bool {
+    fn waitsOnPerson(self: PendingSubmission) bool {
         return self.phase == .awaiting_auth;
     }
 

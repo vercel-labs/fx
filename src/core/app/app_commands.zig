@@ -441,7 +441,7 @@ pub fn Handlers(comptime App: type) type {
             try command_router.route(app.slashRegistry(), &handlers, cmd);
         }
 
-        pub fn commandHandlers(app: *App) command_router.CommandHandlers {
+        fn commandHandlers(app: *App) command_router.CommandHandlers {
             return .{
                 .ctx = @ptrCast(app),
                 .quit = commandQuit,
@@ -2355,7 +2355,7 @@ test "workspace mutation admission rejects queue-zero processing gap" {
         .history = try alloc.alloc(types.HistoryTurn, 0),
         .grants = try alloc.alloc(types.PermissionGrant, 0),
     });
-    const active = (try app.agent().worker.waitAndTakeNextPrompt(alloc)).?;
+    const active = (try app.agent().worker.waitAndTakeNextWork(alloc)).?.prompt;
     defer worker_runtime.freeQueuedPrompt(alloc, active);
 
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
@@ -2408,7 +2408,7 @@ test "workspace list refresh waits for an idle turn" {
         .history = try alloc.alloc(types.HistoryTurn, 0),
         .grants = try alloc.alloc(types.PermissionGrant, 0),
     });
-    const queued = (try app.agent().worker.waitAndTakeNextPrompt(alloc)).?;
+    const queued = (try app.agent().worker.waitAndTakeNextWork(alloc)).?.prompt;
     defer worker_runtime.freeQueuedPrompt(alloc, queued);
 
     try refreshWorkspaceAvailabilityForList(&app);
@@ -3847,6 +3847,7 @@ test "copy command reports missing replies and host failures" {
 }
 
 test "skills install groups command notice fragments for entry replay" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3882,7 +3883,7 @@ test "skills install groups command notice fragments for entry replay" {
         app.shell.notebook.entries.items[1].semantic_notice.body,
     );
 
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.startsWith(u8, rendered, "» skills: Installing from "));
     try std.testing.expect(std.mem.find(u8, rendered, "\n\n» skills: Installed: root-skill") != null);
@@ -3914,7 +3915,7 @@ test "skills install: the input loop never waits for a held clone, and the tick 
     try std.testing.expect(waitFor(&app.skills_install_job.job.?.done, 5_000));
     try app.tick();
     try std.testing.expect(app.shows("Installed: held/pack"));
-    try std.testing.expect(!app.skills_install_job.running());
+    try std.testing.expect(app.skills_install_job.job == null);
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
 }
 
@@ -3939,7 +3940,7 @@ test "skills install: a newer install drops the older result, and an interrupt s
     try app.tick();
     try std.testing.expect(app.skills_install_job.retired == null);
     try std.testing.expect(!app.shows("Stopped installing from old/pack."));
-    try std.testing.expect(app.skills_install_job.running());
+    try std.testing.expect(app.skills_install_job.job != null);
 
     // Esc twice stops the newer clone, and the tick says so.
     try std.testing.expect(app.skills_install_job.cancelable());
@@ -3972,6 +3973,7 @@ test "help command opens the catalog without writing transcript output" {
 }
 
 test "skills list opens menu without transcript inventory" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
         .{
@@ -3998,12 +4000,13 @@ test "skills list opens menu without transcript inventory" {
     try std.testing.expectEqual(@as(usize, 0), app.skills.menu.selected_index);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "Visible skills (") == null);
 }
 
 test "skills list keeps a bounded discovery warning in the full transcript only" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
         .path = "/tmp/hostile\npath/body-sentinel",
@@ -4029,12 +4032,13 @@ test "skills list keeps a bounded discovery warning in the full transcript only"
     try std.testing.expect(std.mem.find(u8, notice.body, "skill discovery warning:") != null);
     try std.testing.expect(std.mem.find(u8, notice.body, "hostile&#x0a;path/body-sentinel") != null);
     try std.testing.expect(std.mem.find(u8, notice.body, "metadata is invalid (missing_name)") != null);
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "skill discovery warning:") == null);
 }
 
 test "skills list shows an unreadable root warning inline once per session and keeps repeats full-only" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
         .path = "/Users/example/.fx/skills",
@@ -4059,12 +4063,13 @@ test "skills list shows an unreadable root warning inline once per session and k
     try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
     try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
 
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
     defer alloc.free(rendered);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
 }
 
 test "skills list keeps an already-claimed unreadable root warning full-only after startup or refresh" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
         .path = "/Users/example/.fx/skills",
@@ -4089,7 +4094,7 @@ test "skills list keeps an already-claimed unreadable root warning full-only aft
     try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
     try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
 
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
     defer alloc.free(rendered);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
 }
@@ -4259,6 +4264,7 @@ test "an ambiguous /skills show that runs out of memory gives back the draft it 
 }
 
 test "skills remove prefers a managed match after a workspace duplicate" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4294,7 +4300,7 @@ test "skills remove prefers a managed match after a workspace duplicate" {
 
     try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "remove review");
 
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "Removed skill 'review'.") != null);
     try std.testing.expectEqual(@as(usize, 1), app.reload_count);
@@ -4306,6 +4312,7 @@ test "skills remove prefers a managed match after a workspace duplicate" {
 }
 
 test "skills show missing name keeps not found notice" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{.{
         .name = "managed",
@@ -4321,7 +4328,7 @@ test "skills show missing name keeps not found notice" {
     try std.testing.expectEqual(@as(usize, 1), app.reload_count);
     try std.testing.expectEqual(@as(usize, 1), app.write_count);
     try std.testing.expect(!app.skills.menu.active);
-    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
+    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "Skill 'missing' not found.") != null);
 }
@@ -4523,25 +4530,6 @@ test "trustFolder reloads host and writes neutral notice on success, and warning
         "This folder's .mcp.json has no servers to trust.",
         app.notice_body.items,
     );
-}
-
-test "trustRefusal blocks root, home parents, and profile folders, and requires a workspace server" {
-    const ws_only = [_]test_mcp_config.Server{testServer(.workspace, .waiting_for_approval)};
-    const profile_only = [_]test_mcp_config.Server{testServer(.profile, null)};
-    const home = "/Users/example";
-    const profile = "/Users/example/.fx";
-
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("///", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/", "/Users/example/", profile, &ws_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example", home, profile, &ws_only));
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/", home, profile, &ws_only));
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx/x", home, profile, &ws_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example2", home, profile, &ws_only));
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.no_servers, app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &profile_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &ws_only));
 }
 
 fn testServer(source: test_mcp_contract.ConfigSource, held: ?test_mcp_config.Held) test_mcp_config.Server {

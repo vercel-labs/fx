@@ -127,7 +127,7 @@ pub fn InterruptRuntime(comptime App: type) type {
                 );
                 if (!cancelled) return;
                 stop.stopped = .compaction;
-                app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_compaction");
+                app_worker_runtime.Runtime(App).clearPacer(app, "cancel_compaction");
                 if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
                 app.shell.render_requests.request(.footer);
                 return;
@@ -155,7 +155,7 @@ pub fn InterruptRuntime(comptime App: type) type {
                 stop.turn_id = turn.id();
             }
             try app.shell.freezeAssistantTail(app.alloc, "cancel");
-            app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel");
+            app_worker_runtime.Runtime(App).clearPacer(app, "cancel");
             if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
             if (compacting) {
                 app.shell.render_requests.request(.footer);
@@ -662,7 +662,7 @@ test "a stop key that stopped the turn is kept even when the screen update after
     try std.testing.expect(agent.worker.isTurnCancelRequested());
     var stops: [1]diagnostics.KeyStop = undefined;
     try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotKeyStops(&stops));
-    try std.testing.expectEqual(diagnostics.KeyStopped.turn, stops[0].stopped);
+    try std.testing.expectEqual(.turn, stops[0].stopped);
     try std.testing.expectEqual(@as(u64, 7), stops[0].turn_id);
 }
 
@@ -687,7 +687,7 @@ test "a cancel of a later turn parks the notice of an earlier turn that did not 
             question_prompt: Prompt = .{},
             session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
             cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
-            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+            closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
         shell: struct {
@@ -744,7 +744,7 @@ test "a cancel pressed after a turn ended on its own leaves room for every later
             question_prompt: Prompt = .{},
             session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
             cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
-            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+            closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
         shell: struct {
@@ -833,7 +833,7 @@ test "a cancel pressed after the worker ended its turn on its own writes no Canc
             question_prompt: Prompt = .{},
             session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
             cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
-            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+            closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
         shell: struct {
@@ -900,7 +900,7 @@ test "with no saved session, a press that cancelled no turn writes no Cancelled 
             question_prompt: Prompt = .{},
             session_persistence: struct { v2: ?*const u8 = null } = .{},
             cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
-            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+            closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
         shell: struct {
@@ -980,7 +980,7 @@ test "cancel clears route recovery immediately after reading cancelQuestion with
             question_prompt: Prompt = .{},
             session_persistence: struct { v2: ?*const u8 = null } = .{},
             cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
-            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+            closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
         shell: struct {

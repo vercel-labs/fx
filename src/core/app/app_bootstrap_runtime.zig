@@ -184,7 +184,7 @@ fn launchCursorOf(app: anytype) ?*shell_runtime.launch_cursor.LaunchCursor {
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
-        pub const LaunchOverrides = struct {
+        const LaunchOverrides = struct {
             provider: ?model_provider.ProviderId = null,
             model: ?[]const u8 = null,
             effort: ?types.ReasoningEffort = null,
@@ -551,14 +551,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
-                if (startup.theme_background_probe_write_uncertain or
-                    app.terminal_input_runtime.terminal_launch_cursor.startup_da1_write_uncertain)
-                {
+                if (startup.theme_background_probe_write_uncertain) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 } else if (startup.theme_background_probe_asked) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, shared_io.milliTimestamp());
-                } else if (app.terminal_input_runtime.terminal_launch_cursor.startup_da1_outstanding) {
-                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
                 }
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.
@@ -1156,8 +1152,6 @@ fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !startup_s
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     };
     if (capture.bootstrap_error) |err| {
         if (capture.bootstrap_init_backing_before_error) {

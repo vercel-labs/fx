@@ -61,7 +61,6 @@ test {
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
-    _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/app/input_submit_runtime.zig");
     _ = @import("core/session/session_display_metadata.zig");
     _ = @import("core/session/session_commands.zig");
@@ -147,7 +146,6 @@ test {
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");
     _ = @import("core/skills/skill_contract.zig");
-    _ = @import("core/skills/skill_invocation.zig");
     _ = @import("core/subagent/child_state.zig");
     _ = @import("core/subagent/live_metrics.zig");
     _ = @import("core/subagent/reports.zig");
@@ -206,7 +204,6 @@ test {
     _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("core/flight_recorder/gaps_fuzz.zig");
     _ = @import("ui/transcript/transcript_window_fuzz.zig");
-    _ = @import("core/runner/vercel/vercel.zig");
     _ = @import("core/runner/config.zig");
     _ = @import("core/runner/consent.zig");
     _ = @import("core/runner/vercel/api.zig");

@@ -48,10 +48,10 @@ pub fn path(alloc: std.mem.Allocator, home: []const u8) ![]u8 {
 pub const Source = struct { path: []const u8, workspace: ?[]const u8 = null };
 
 /// One approved hook source and the hash of its hooks when the person approved it. Owns its strings.
-pub const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHex };
+const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHex };
 
 /// One hook the person disabled for one workspace. Both strings are owned.
-pub const Disabled = struct { workspace: []u8, id: []u8 };
+const Disabled = struct { workspace: []u8, id: []u8 };
 
 /// One approved hook of the hooks trust list: its hook file, its id, and the SHA-256 of its values. Owns its
 /// strings.
@@ -153,7 +153,7 @@ pub const Store = struct {
     }
 
     /// The hash the person approved for `source`, or null when they never approved it.
-    pub fn approvalOf(self: *const Store, source: Source) ?HashHex {
+    fn approvalOf(self: *const Store, source: Source) ?HashHex {
         const index = self.approvalIndex(source) orelse return null;
         return self.approved.items[index].hooks_sha256;
     }
@@ -276,7 +276,7 @@ fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
 const FolderRefusal = enum { filesystem_root, parent_of_home, inside_profile };
 
 /// The refusal for `folder`, or null when the person may trust it. Every path is a real path; a trailing `/` is ignored.
-pub fn folderRefusal(folder: []const u8, home: ?[]const u8, profile_root: ?[]const u8) ?FolderRefusal {
+fn folderRefusal(folder: []const u8, home: ?[]const u8, profile_root: ?[]const u8) ?FolderRefusal {
     const workspace = trimTrailingSlashes(folder);
     if (std.mem.eql(u8, workspace, "/")) return .filesystem_root;
     if (home) |home_path| {
@@ -801,7 +801,7 @@ pub fn refusedForAgent(ai_agent: ?[]const u8) bool {
 }
 
 /// Lowercase hex of a hash.
-pub fn hex(value: Hash) HashHex {
+fn hex(value: Hash) HashHex {
     return std.fmt.bytesToHex(value, .lower);
 }
 

@@ -139,7 +139,6 @@ const PermissionMode = types.PermissionMode;
 const SessionRuntime = session_runtime.SessionRuntime;
 const ToolCall = types.ToolCall;
 const ToolExecutionResult = agent_runtime.ToolExecutionResult;
-const ToolPermissionDecision = types.ToolPermissionDecision;
 const WorkerEvent = worker_runtime.WorkerEvent;
 const WorkerRuntime = worker_runtime.WorkerRuntime;
 
@@ -403,7 +402,6 @@ fn runAskChild(
         .project_context = ctx.modelVisibleProjectContext(),
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
         .hooks = if (ctx.hooks) |*h| h else null,
-        .hooks_trust_required = true,
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
     }, turn, message, admission, cancel);
 }
@@ -735,7 +733,6 @@ const HungUpFn = *const fn (?*anyopaque) bool;
 const ReadStdinLineFn = *const fn (?*anyopaque, Allocator) anyerror![]u8;
 /// The final `?[]const u8` is the run's --model, which stands in for a provider without a saved model.
 const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
-const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
 const InitializeSessionStoresFn = *const fn (*AskContext) anyerror!void;
 const LoadSkillsFn = *const fn (
     Allocator,
@@ -760,7 +757,6 @@ const RunDeps = struct {
     stdout_is_tty: IsTtyFn = realStdoutIsTty,
     stderr_is_tty: IsTtyFn = realStderrIsTty,
     load_startup_state: LoadStartupStateFn = loadStartupStateDefault,
-    load_startup_state_with_auth_mode: LoadStartupStateWithAuthModeFn = startup_state.loadStartupStateForRunWithOverrides,
     initialize_session_stores: InitializeSessionStoresFn = initializeSessionStoresDefault,
     load_skills: LoadSkillsFn = skill_loading.loadSkills,
     context_registry: context_contract.Registry,
@@ -769,7 +765,6 @@ const RunDeps = struct {
     process_queued_prompt: ProcessQueuedPromptFn = processQueuedPromptDefault,
     persist_yolo_acknowledgment: PersistYoloAcknowledgmentFn = persistYoloAcknowledgmentDefault,
     install_headless_interrupt: bool = false,
-    stdin_source: StdinSource = .real,
 };
 
 const OutputMode = enum {
@@ -833,13 +828,6 @@ fn buildAskGatewayToolProjection(
         .runner = sandbox_on,
     });
 }
-
-const StdinSource = union(enum) {
-    real,
-    tty,
-    bytes: []const u8,
-    read_error,
-};
 
 const stdin_prompt_resource_byte_limit: usize = 8 * 1024 * 1024;
 
@@ -1512,7 +1500,6 @@ const AskContext = struct {
             .model = self.model,
             .gateway_retry_count = self.cfg.gateway_retry_count,
             .gateway_chat_url = self.cfg.gateway_chat_url,
-            .gateway_models_path = self.cfg.gateway_models_path,
             .agent_step_limit = self.agent_step_limit,
             .permission_mode = self.permission_mode,
             .permission_grants = &.{},
@@ -1527,8 +1514,6 @@ const AskContext = struct {
             .session_allocator = self.alloc,
             .skills_dir = self.skills_dir,
             .context_limits = self.context_limits,
-            .context_enabled = self.context_enabled,
-            .context_registry = self.deps.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
@@ -1967,7 +1952,7 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
 
     var problem: AskUsageProblem = .none;
     const agent_is_fx = folder_trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
-    var options = parseAskOptions(alloc, args, deps.stdin_source, agent_is_fx, &problem) catch |err| {
+    var options = parseAskOptions(alloc, args, std.Io.File.stdin(), agent_is_fx, &problem) catch |err| {
         return handleParseAskError(alloc, args, cfg, deps, problem, err);
     };
     defer options.deinit(alloc);
@@ -2542,7 +2527,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .cancel_until_sent = true,
     };
     var startup = if (cfg.auth_mode == .host_managed)
-        try options.deps.load_startup_state_with_auth_mode(
+        try startup_state.loadStartupStateForRunWithOverrides(
             alloc,
             startup_transport.provider(),
             cfg.secret_store,
@@ -3070,7 +3055,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .provider = ctx.provider,
         .permission_mode = ctx.permission_mode,
         .history = context_history,
-        .unversioned_history_count = ctx.session.unversionedHistoryEnd(),
         .grants = &.{},
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
@@ -3107,7 +3091,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .toolbox_mcp_tools = toolbox_mcp_tools,
         .toolbox_behind = tool_projection.toolbox_builtins,
         .gateway_retry_count = cfg.gateway_retry_count,
-        .gateway_chat_url = cfg.gateway_chat_url,
         .advertised_tool_names = tool_projection.advertised_names,
         .advertised_functions = tool_projection.advertised_functions,
         .provider_capabilities = cfg.provider_set.select(ctx.provider).capabilities,
@@ -3188,7 +3171,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.untrusted_context = null;
         follow.authorized_image_catalog = image_catalog;
         follow.history = history;
-        follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
         try stopTreeOnTerminalHangUp(&ctx, tree, .dropped);
         debug_trace.eventf("mailbox", "ask_next_turn", .{ .turn_id = ctx.active_turn_id }, "author={s}", .{@tagName(next.author)});
         // runAskTurn ends the turn the take marked.
@@ -3619,7 +3601,6 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .push_event = pushEvent,
         .push_text = pushText,
         .push_tool_lifecycle = pushToolLifecycle,
-        .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
         .push_turn_failure_notice = pushTurnFailureNotice,
         .turn_failure_told = &ctx.turn_failure_told,
@@ -4003,25 +3984,6 @@ fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, a
             arena,
             call,
             prepared,
-            permission_mode,
-            local_grants,
-        ),
-    );
-}
-
-fn requestToolPermissionOutcome(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    const tool_ctx = cliAdmissionContext(ctx, advertised_dynamic_tool_names, null);
-    return finishCliPermissionOutcome(
-        ctx,
-        tool_ctx,
-        arena,
-        call,
-        permission_mode,
-        try tool_admission.requestPermissionOutcome(
-            tool_ctx.admissionInput(),
-            arena,
-            call,
             permission_mode,
             local_grants,
         ),
@@ -4433,7 +4395,6 @@ fn executeToolCallAuthorized(
     }
     var tool_ctx = ctx.toolContext();
     tool_ctx.root_user_intent_context = request.root_user_intent_context;
-    tool_ctx.root_user_messages = request.root_user_messages;
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
     tool_ctx.session_grants = request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
@@ -4501,10 +4462,6 @@ fn captureToolExecutionResult(
                 null,
             null,
         );
-    }
-    if (result.status == .failure and result.finish_turn) {
-        ctx.failed = true;
-        ctx.typed_error_code = result.status_detail;
     }
 }
 
@@ -5144,20 +5101,6 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
 /// end open answer text end no line here. A leading run of them is dropped,
 /// and only one is written when it ends fx's own open line on stderr. A text
 /// ends its own line with at most one, so no blank line follows it either.
-/// `text` on stderr as `writeSeparateStderr` writes it, cut as free text
-/// (`ask_tool_call_json.maskFreeText`); a cut keeps the text's own last line
-/// break.
-fn writeFreeTextStderr(ctx: *AskContext, text: []const u8) !void {
-    const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, text);
-    defer ctx.alloc.free(shown);
-    if (std.mem.endsWith(u8, text, "\n") and !std.mem.endsWith(u8, shown, "\n")) {
-        const ended = try ctx.alloc.print("{s}\n", .{shown});
-        defer ctx.alloc.free(ended);
-        return writeSeparateStderr(ctx, ended);
-    }
-    try writeSeparateStderr(ctx, shown);
-}
-
 fn writeSeparateStderr(ctx: *AskContext, text: []const u8) !void {
     const rest = std.mem.trimStart(u8, text, "\n");
     if (rest.len < text.len and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
@@ -5682,21 +5625,18 @@ fn clearPendingToolProgress(ctx: *AskContext) void {
 }
 
 fn onWebSearchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebSearchProgress) void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.output_mode.isTerminal()) return;
-    const alloc = std.heap.c_allocator;
-    const line = tool_presentation.formatWebSearchProgressPlain(alloc, progress) catch return;
-    defer alloc.free(line);
-    ctx.web_search_progress_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.web_search_progress_mutex.unlock(io_mod.getIo());
-    ctx.writeLine(line) catch {};
+    writeWebProgress(raw_ctx, progress, tool_presentation.formatWebSearchProgressPlain);
 }
 
 fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFetchProgress) void {
+    writeWebProgress(raw_ctx, progress, tool_presentation.formatWebFetchProgressPlain);
+}
+
+fn writeWebProgress(raw_ctx: *anyopaque, progress: anytype, comptime format_fn: anytype) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) return;
     const alloc = std.heap.c_allocator;
-    const line = tool_presentation.formatWebFetchProgressPlain(alloc, progress) catch return;
+    const line = format_fn(alloc, progress) catch return;
     defer alloc.free(line);
     ctx.web_search_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.web_search_progress_mutex.unlock(io_mod.getIo());
@@ -5851,15 +5791,6 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
     if (!notice) return;
     var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try pushSystemNotice(raw_ctx, status.label(&label_buf));
-}
-
-fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.presenter) |presenter| return presenter.pushDiffBlock(payload);
-    defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    // A diff shows a file's lines, which are free text.
-    if (ctx.output_mode.capturesJson()) return writeFreeTextStderr(ctx, payload.preview);
-    try ctx.writeStderr(payload.preview);
 }
 
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId) !void {
@@ -6528,15 +6459,10 @@ const AskFlag = enum {
 
 const ask_flag_ids = cli_flags.idTable(AskFlag, builtin_commands.ask_options);
 
-fn parseOptionsWithStdin(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource) !AskOptions {
-    var problem: AskUsageProblem = .none;
-    return parseAskOptions(alloc, args, stdin, false, &problem);
-}
-
 /// Parses `fx ask` arguments. On `error.InvalidAskArgs`, `problem` says why;
 /// its slices borrow from `args`. When a flag repeats or conflicts with
 /// another, the last one wins.
-fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource, agent_is_fx: bool, problem: *AskUsageProblem) !AskOptions {
+fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: std.Io.File, agent_is_fx: bool, problem: *AskUsageProblem) !AskOptions {
     var opts: AskOptions = .{ .prompt = &.{} };
     errdefer opts.deinit(alloc);
 
@@ -6743,28 +6669,18 @@ fn joinPromptSlices(alloc: Allocator, args: []const []const u8) ![]u8 {
     return try out.toOwnedSlice();
 }
 
-fn readPromptFromStdinSource(alloc: Allocator, stdin: StdinSource) ![]u8 {
+fn readPromptFromStdinSource(alloc: Allocator, stdin: std.Io.File) ![]u8 {
     return readPromptFromStdinSourceWithLimit(alloc, stdin, stdin_prompt_resource_byte_limit);
 }
 
 fn readPromptFromStdinSourceWithLimit(
     alloc: Allocator,
-    stdin: StdinSource,
+    stdin: std.Io.File,
     resource_byte_limit: usize,
 ) ![]u8 {
-    const input = switch (stdin) {
-        .real => blk: {
-            if (terminal_hangup.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
-            if (try std.Io.File.stdin().isTty(io_mod.getIo())) return error.MissingPrompt;
-            break :blk try readPromptFromStdin(alloc, resource_byte_limit);
-        },
-        .tty => return error.MissingPrompt,
-        .bytes => |bytes| blk: {
-            if (bytes.len > resource_byte_limit) return error.PromptResourceLimitExceeded;
-            break :blk try alloc.dupe(u8, bytes);
-        },
-        .read_error => return error.PromptInputReadFailed,
-    };
+    if (terminal_hangup.terminalHungUp(stdin.handle)) return error.TerminalHungUp;
+    if (try stdin.isTty(io_mod.getIo())) return error.MissingPrompt;
+    const input = try readPromptFromFile(alloc, stdin, resource_byte_limit);
     errdefer alloc.free(input);
 
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
@@ -6774,10 +6690,6 @@ fn readPromptFromStdinSourceWithLimit(
     const owned = try alloc.dupe(u8, trimmed);
     alloc.free(input);
     return owned;
-}
-
-fn readPromptFromStdin(alloc: Allocator, resource_byte_limit: usize) ![]u8 {
-    return readPromptFromFile(alloc, std.Io.File.stdin(), resource_byte_limit);
 }
 
 fn readPromptFromFile(alloc: Allocator, file: std.Io.File, resource_byte_limit: usize) ![]u8 {
@@ -6881,10 +6793,6 @@ fn renderResultObject(alloc: Allocator, result: PromptRunResult, stream_events: 
     try writeFinalJsonFields(&out.writer, result);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
-}
-
-fn renderFinalJsonResult(alloc: Allocator, result: PromptRunResult) ![]u8 {
-    return renderResultObject(alloc, result, false);
 }
 
 fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
@@ -7172,20 +7080,31 @@ const WriteFnWriter = struct {
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *WriteFnWriter = @alignCast(@fieldParentPtr("interface", w));
-        const buffered = w.buffered();
-        w.end = 0;
-        try self.emit(buffered);
-        var n: usize = 0;
-        for (data[0 .. data.len - 1]) |d| {
-            try self.emit(d);
-            n += d.len;
-        }
-        const last = data[data.len - 1];
-        if (last.len > 0) for (0..splat) |_| try self.emit(last);
-        return n + last.len * splat;
+        return drainEmittingWriter(WriteFnWriter, emit, w, data, splat);
     }
 };
+
+pub fn drainEmittingWriter(
+    comptime WriterType: type,
+    comptime emit_fn: anytype,
+    w: *std.Io.Writer,
+    data: []const []const u8,
+    splat: usize,
+) std.Io.Writer.Error!usize {
+    const self: *WriterType = @alignCast(@fieldParentPtr("interface", w));
+    // A stream that failed drops what it could not write, so the next write starts from an empty buffer.
+    const buffered = w.buffered();
+    w.end = 0;
+    try emit_fn(self, buffered);
+    var n: usize = 0;
+    for (data[0 .. data.len - 1]) |d| {
+        try emit_fn(self, d);
+        n += d.len;
+    }
+    const last = data[data.len - 1];
+    if (last.len > 0) for (0..splat) |_| try emit_fn(self, last);
+    return n + last.len * splat;
+}
 
 noinline fn writeSafeField(w: *std.Io.Writer, pre: []const u8, raw: []const u8, nl: bool) std.Io.Writer.Error!void {
     try w.writeAll(pre);
@@ -7743,7 +7662,6 @@ fn testProcessQueuedPromptChecksTimeout(_: *agent_runtime.Agent, deps: *const ag
         try std.testing.expectEqualStrings(ctx.cfg.gateway_chat_url, live.gateway_chat_url);
     }
     try std.testing.expect(ctx.web_search_runtime.provider.?.execute_fn == ctx.cfg.provider_set.gateway.fx_search.?.execute_fn);
-    try std.testing.expectEqualStrings("/models", tool_ctx.gateway_models_path);
     try testPushAssistantText(deps, "assistant text");
 }
 
@@ -7763,7 +7681,9 @@ fn testProcessQueuedPromptChecksExecOnlyTerminal(_: *agent_runtime.Agent, deps: 
     } else return error.TestExpectedEqual;
     // The process-only shell is flat and leaves out the terminal fields.
     try std.testing.expectEqualStrings("action", advertised_shell.input_schema.propertyName(0));
-    try std.testing.expect(!advertised_shell.input_schema.hasProperty("tty"));
+    for (0..advertised_shell.input_schema.propertyCount()) |i| {
+        try std.testing.expect(!std.mem.eql(u8, advertised_shell.input_schema.propertyName(i), "tty"));
+    }
     try std.testing.expect(std.mem.find(u8, advertised_shell.description, "action=interact") != null);
     try std.testing.expect(std.mem.find(u8, advertised_shell.description, "tty") == null);
     try std.testing.expectEqualStrings(builtin_tools.web_search.description, cfg.custom_tool_guidance);
@@ -8060,8 +7980,6 @@ const TestContextRegistryFixture = struct {
         } else {
             try std.testing.expect(ctx.context_snapshot.contribution == null);
         }
-        const tool_context = ctx.toolContext();
-        try std.testing.expectEqualStrings("test.cli_context", tool_context.context_registry.defaultProvider().id);
         if (expected_static_context != null) {
             try std.testing.expectEqual(@as(usize, 1), job.context_snapshot.delivered_sources.len);
             try std.testing.expectEqualStrings(delivered_source, job.context_snapshot.delivered_sources[0]);
@@ -8141,6 +8059,11 @@ fn testPromptRunDepsWithProcess(stdout_capture: *TestCapture, stderr_capture: *T
     var deps = testPromptRunDeps(stdout_capture, stderr_capture, testPresentKeyStartup);
     deps.process_queued_prompt = process;
     return deps;
+}
+
+fn requestPermissionForTest(ctx: *AskContext, arena: Allocator, call: ToolCall, permission_mode: PermissionMode) !command_admission.PermissionOutcome {
+    const review_turn = TestReviewTurn.init("", call);
+    return requestToolPermissionOutcomeWithRequest(ctx, arena, call, review_turn.context(), permission_mode, &.{}, null, null, &.{}, null);
 }
 
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
@@ -8225,7 +8148,7 @@ test "fx ask warm disk_copy honors --no-save and never falsely rejects unlisted 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
 
-    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null);
+    const access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", null, null);
     const name = model_catalog_cache.fileName("ask-test-scope", .init(access));
     const seed_bytes = "{\"version\":1,\"models\":[{\"id\":\"provider/warm\",\"model_type\":\"language\",\"has_reasoning\":true,\"reasoning_efforts\":[\"low\"],\"context_window\":128000}]}";
     try model_catalog_cache.writeBytes(alloc, home, &name, seed_bytes);
@@ -8377,7 +8300,7 @@ test "fx ask's end collects the fx mcp call bridge's stop, so no task of the bri
     // The run's command still runs after its shell call returned, as a
     // background command's does, so the run's end ends the bridge's last
     // registration (`agentEnded`).
-    const registration = mcp_call_bridge.register(ctx.mcpCallAgent(), null, "", .{}) catch |err| {
+    const registration = mcp_call_bridge.registerForBuild(true, ctx.mcpCallAgent(), null, "", .{}) catch |err| {
         ctx.deinit();
         return err;
     };
@@ -8851,7 +8774,8 @@ test "fx ask deps reject malformed native web_search calls" {
 }
 
 test "parse options preserves active ask flags and operands" {
-    var options = try parseOptionsWithStdin(std.testing.allocator, &.{
+    var problem: AskUsageProblem = .none;
+    var options = try parseAskOptions(std.testing.allocator, &.{
         "--auto",
         "--image",
         "a.png",
@@ -8868,7 +8792,7 @@ test "parse options preserves active ask flags and operands" {
         "123",
         "hello",
         "world",
-    }, .tty);
+    }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(?PermissionMode, .auto), options.agent.permission);
@@ -8886,10 +8810,11 @@ test "parse options preserves active ask flags and operands" {
 }
 
 test "parse options accepts permission modes and the last one wins" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
     const aliases = [_][:0]const u8{ "--full-access", "--yolo" };
     for (aliases) |alias| {
-        var options = try parseOptionsWithStdin(alloc, &.{ alias, "hello" }, .tty);
+        var options = try parseAskOptions(alloc, &.{ alias, "hello" }, std.Io.File.stdin(), false, &problem);
         defer options.deinit(alloc);
         try std.testing.expectEqual(@as(?PermissionMode, .yolo), options.agent.permission);
         try std.testing.expectEqualStrings("hello", options.prompt);
@@ -8903,16 +8828,17 @@ test "parse options accepts permission modes and the last one wins" {
         .{ .args = &.{ "--full-access", "--permission-mode=ask", "hello" }, .mode = .ask },
     };
     for (cases) |case| {
-        var options = try parseOptionsWithStdin(alloc, case.args, .tty);
+        var options = try parseAskOptions(alloc, case.args, std.Io.File.stdin(), false, &problem);
         defer options.deinit(alloc);
         try std.testing.expectEqual(@as(?PermissionMode, case.mode), options.agent.permission);
     }
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--permission-mode", "sometimes", "hello" }, .tty));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--permission-mode", "sometimes", "hello" }, std.Io.File.stdin(), false, &problem));
 }
 
 test "parse options preserves full access aliases after the delimiter as prompt text" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
-    var literal = try parseOptionsWithStdin(alloc, &.{ "--", "--full-access", "--yolo", "--auto" }, .tty);
+    var literal = try parseAskOptions(alloc, &.{ "--", "--full-access", "--yolo", "--auto" }, std.Io.File.stdin(), false, &problem);
     defer literal.deinit(alloc);
     try std.testing.expectEqual(@as(?PermissionMode, null), literal.agent.permission);
     try std.testing.expectEqualStrings("--full-access --yolo --auto", literal.prompt);
@@ -8926,7 +8852,7 @@ test "parse options preserves full access aliases after the delimiter as prompt 
         .{ .flag = "--yolo", .mode = .yolo },
     };
     for (cases) |case| {
-        var options = try parseOptionsWithStdin(alloc, &.{ case.flag, "--", "--full-access", "--yolo", "--auto" }, .tty);
+        var options = try parseAskOptions(alloc, &.{ case.flag, "--", "--full-access", "--yolo", "--auto" }, std.Io.File.stdin(), false, &problem);
         defer options.deinit(alloc);
         try std.testing.expectEqual(@as(?PermissionMode, case.mode), options.agent.permission);
         try std.testing.expectEqualStrings("--full-access --yolo --auto", options.prompt);
@@ -8934,15 +8860,16 @@ test "parse options preserves full access aliases after the delimiter as prompt 
 }
 
 test "parse options preserves model effort and fast overrides" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
-    var options = try parseOptionsWithStdin(alloc, &.{
+    var options = try parseAskOptions(alloc, &.{
         "--model",
         "provider/override-model",
         "--effort",
         "high",
         "--fast",
         "hello",
-    }, .tty);
+    }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(alloc);
 
     try std.testing.expectEqualStrings("provider/override-model", options.agent.model.?);
@@ -8950,46 +8877,48 @@ test "parse options preserves model effort and fast overrides" {
     try std.testing.expectEqual(@as(?bool, true), options.agent.fast);
     try std.testing.expectEqualStrings("hello", options.prompt);
 
-    var off = try parseOptionsWithStdin(alloc, &.{ "--no-fast", "hello" }, .tty);
+    var off = try parseAskOptions(alloc, &.{ "--no-fast", "hello" }, std.Io.File.stdin(), false, &problem);
     defer off.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, false), off.agent.fast);
 
-    var defaulted = try parseOptionsWithStdin(alloc, &.{"hello"}, .tty);
+    var defaulted = try parseAskOptions(alloc, &.{"hello"}, std.Io.File.stdin(), false, &problem);
     defer defaulted.deinit(alloc);
     try std.testing.expectEqual(@as(?[]u8, null), defaulted.agent.model);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), defaulted.agent.effort);
     try std.testing.expectEqual(@as(?bool, null), defaulted.agent.fast);
 
-    var last_model = try parseOptionsWithStdin(alloc, &.{ "--model", "first/model", "--model", "second/model", "hello" }, .tty);
+    var last_model = try parseAskOptions(alloc, &.{ "--model", "first/model", "--model", "second/model", "hello" }, std.Io.File.stdin(), false, &problem);
     defer last_model.deinit(alloc);
     try std.testing.expectEqualStrings("second/model", last_model.agent.model.?);
 }
 
 test "parse options accepts a per-run provider and the last one wins" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
 
-    var spaced = try parseOptionsWithStdin(alloc, &.{ "--provider", "codex", "hello" }, .tty);
+    var spaced = try parseAskOptions(alloc, &.{ "--provider", "codex", "hello" }, std.Io.File.stdin(), false, &problem);
     defer spaced.deinit(alloc);
     try std.testing.expect(spaced.agent.provider.?.eql(.codex));
     try std.testing.expectEqualStrings("hello", spaced.prompt);
 
-    var last = try parseOptionsWithStdin(alloc, &.{ "--provider", "codex", "--provider=grok", "hello" }, .tty);
+    var last = try parseAskOptions(alloc, &.{ "--provider", "codex", "--provider=grok", "hello" }, std.Io.File.stdin(), false, &problem);
     defer last.deinit(alloc);
     try std.testing.expect(last.agent.provider.?.eql(.grok));
 
-    var defaulted = try parseOptionsWithStdin(alloc, &.{"hello"}, .tty);
+    var defaulted = try parseAskOptions(alloc, &.{"hello"}, std.Io.File.stdin(), false, &problem);
     defer defaulted.deinit(alloc);
     try std.testing.expectEqual(@as(?model_provider.ProviderId, null), defaulted.agent.provider);
 
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{"--provider"}, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--provider", "not a provider!", "hello" }, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--verbose", "hello" }, .tty));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{"--provider"}, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--provider", "not a provider!", "hello" }, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--verbose", "hello" }, std.Io.File.stdin(), false, &problem));
 }
 
 test "parse options accepts provider routing flags and rejects malformed values" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
 
-    var options = try parseOptionsWithStdin(alloc, &.{ "--provider-order", "azure,anthropic", "--provider-strict", "hello" }, .tty);
+    var options = try parseAskOptions(alloc, &.{ "--provider-order", "azure,anthropic", "--provider-strict", "hello" }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(alloc);
     const order = options.agent.provider_order.?;
     try std.testing.expectEqual(@as(usize, 2), order.len);
@@ -8998,41 +8927,42 @@ test "parse options accepts provider routing flags and rejects malformed values"
     try std.testing.expectEqual(@as(?bool, true), options.agent.provider_strict);
     try std.testing.expectEqualStrings("hello", options.prompt);
 
-    var equals_form = try parseOptionsWithStdin(alloc, &.{ "--provider-order=bedrock", "--no-provider-strict", "hello" }, .tty);
+    var equals_form = try parseAskOptions(alloc, &.{ "--provider-order=bedrock", "--no-provider-strict", "hello" }, std.Io.File.stdin(), false, &problem);
     defer equals_form.deinit(alloc);
     try std.testing.expectEqualStrings("bedrock", equals_form.agent.provider_order.?[0]);
     try std.testing.expectEqual(@as(?bool, false), equals_form.agent.provider_strict);
 
-    var defaulted = try parseOptionsWithStdin(alloc, &.{"hello"}, .tty);
+    var defaulted = try parseAskOptions(alloc, &.{"hello"}, std.Io.File.stdin(), false, &problem);
     defer defaulted.deinit(alloc);
     try std.testing.expectEqual(@as(?[][]const u8, null), defaulted.agent.provider_order);
     try std.testing.expectEqual(@as(?bool, null), defaulted.agent.provider_strict);
 
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{"--provider-order"}, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--provider-order=Bad Slug", "hello" }, .tty));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{"--provider-order"}, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--provider-order=Bad Slug", "hello" }, std.Io.File.stdin(), false, &problem));
 
-    var last_strict = try parseOptionsWithStdin(alloc, &.{ "--provider-strict", "--no-provider-strict", "hello" }, .tty);
+    var last_strict = try parseAskOptions(alloc, &.{ "--provider-strict", "--no-provider-strict", "hello" }, std.Io.File.stdin(), false, &problem);
     defer last_strict.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, false), last_strict.agent.provider_strict);
 }
 
 test "parse options rejects invalid model and effort values and keeps the last fast flag" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{"--model"}, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--model", "  ", "hello" }, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{"--effort"}, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--effort", "not an effort", "hello" }, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--fast=yes", "hello" }, .tty));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{"--model"}, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--model", "  ", "hello" }, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{"--effort"}, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--effort", "not an effort", "hello" }, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--fast=yes", "hello" }, std.Io.File.stdin(), false, &problem));
 
-    var fast_off = try parseOptionsWithStdin(alloc, &.{ "--fast", "--no-fast", "hello" }, .tty);
+    var fast_off = try parseAskOptions(alloc, &.{ "--fast", "--no-fast", "hello" }, std.Io.File.stdin(), false, &problem);
     defer fast_off.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, false), fast_off.agent.fast);
-    var fast_on = try parseOptionsWithStdin(alloc, &.{ "--no-fast", "--fast", "--model=a/b", "hello" }, .tty);
+    var fast_on = try parseAskOptions(alloc, &.{ "--no-fast", "--fast", "--model=a/b", "hello" }, std.Io.File.stdin(), false, &problem);
     defer fast_on.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, true), fast_on.agent.fast);
     try std.testing.expectEqualStrings("a/b", fast_on.agent.model.?);
 
-    var literal = try parseOptionsWithStdin(alloc, &.{ "--", "--model", "--fast" }, .tty);
+    var literal = try parseAskOptions(alloc, &.{ "--", "--model", "--fast" }, std.Io.File.stdin(), false, &problem);
     defer literal.deinit(alloc);
     try std.testing.expectEqual(@as(?[]u8, null), literal.agent.model);
     try std.testing.expectEqual(@as(?bool, null), literal.agent.fast);
@@ -9365,9 +9295,9 @@ test "preflightAskImages draws a refused image path terminal-safe" {
 
 test "fx ask refuses an agent-run flag's value with the rule its global launch flag says" {
     var problem: AskUsageProblem = .none;
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, std.Io.File.stdin(), false, &problem));
     try std.testing.expectEqualStrings(agent_run_flags.valueRule(.provider_order).?, problem.invalid_value.rule.?);
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, std.Io.File.stdin(), false, &problem));
     try std.testing.expect(problem.invalid_value.rule == null);
 }
 
@@ -9375,17 +9305,17 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, .tty, false, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectEqualStrings("--not-a-flag", problem.flag.unknown.flag);
 
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, .tty, false, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectEqualStrings("--timeout", problem.invalid_value.flag);
 
-    var options = try parseOptionsWithStdin(std.testing.allocator, &.{ "--timeout=5", "--", "--not-a-flag", "prompt" }, .tty);
+    var options = try parseAskOptions(std.testing.allocator, &.{ "--timeout=5", "--", "--not-a-flag", "prompt" }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(?usize, 5 * std.time.ms_per_s), options.timeout_ms);
@@ -9395,19 +9325,36 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
 test "parse options names a missing flag value and reports empty tty input as missing prompt" {
     for ([_][:0]const u8{ "--image", "--system", "--timeout" }) |flag| {
         var problem: AskUsageProblem = .none;
-        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, .tty, false, &problem));
+        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, std.Io.File.stdin(), false, &problem));
         try std.testing.expectEqualStrings(flag, problem.flag.missing_value);
     }
-    try std.testing.expectError(error.MissingPrompt, parseOptionsWithStdin(std.testing.allocator, &.{}, .tty));
+    const test_pty = @import("../shared/test_pty.zig");
+    if (test_pty.supports_test_pty) {
+        const pty = try test_pty.TestPty.open();
+        const master: std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+        defer master.close(io_mod.getIo());
+        const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+        defer slave.close(io_mod.getIo());
+        var problem: AskUsageProblem = .none;
+        try std.testing.expectError(error.MissingPrompt, parseAskOptions(std.testing.allocator, &.{}, slave, false, &problem));
+    }
+}
+
+fn openPromptPipeForTest(bytes: []const u8) !std.Io.File {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    errdefer read_end.close(io_mod.getIo());
+    var write_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    {
+        defer write_end.close(io_mod.getIo());
+        try write_end.writeStreamingAll(io_mod.getIo(), bytes);
+    }
+    return read_end;
 }
 
 fn promptFromPipeForTest(alloc: Allocator, bytes: []const u8, resource_byte_limit: usize) ![]u8 {
-    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    const read_end = try openPromptPipeForTest(bytes);
     defer read_end.close(io_mod.getIo());
-    var write_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
-    try write_end.writeStreamingAll(io_mod.getIo(), bytes);
-    write_end.close(io_mod.getIo());
     return readPromptFromFile(alloc, read_end, resource_byte_limit);
 }
 
@@ -9445,15 +9392,6 @@ test "stdin prompt resource limit accepts exact bytes and rejects one over witho
     try std.testing.expectError(
         error.PromptResourceLimitExceeded,
         promptFromPipeForTest(alloc, "123456789", 8),
-    );
-
-    try std.testing.expectError(
-        error.PromptResourceLimitExceeded,
-        readPromptFromStdinSourceWithLimit(alloc, .{ .bytes = "123456789" }, 8),
-    );
-    try std.testing.expectError(
-        error.PromptInputReadFailed,
-        readPromptFromStdinSourceWithLimit(alloc, .read_error, 8),
     );
 }
 
@@ -9536,7 +9474,7 @@ test "final ask json lists the notices the run showed, in order, and counts the 
         .notices_dropped = log.dropped,
     };
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -9618,12 +9556,11 @@ test "stdin read failure has distinct text and JSON output contracts" {
     defer stdout_capture.deinit(alloc);
     var stderr_capture: TestCapture = .{};
     defer stderr_capture.deinit(alloc);
-    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
-    deps.stdin_source = .read_error;
+    const deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
 
     try std.testing.expectEqual(
         @as(u8, 1),
-        try runWithDeps(alloc, &.{}, testConfig(), deps),
+        try handleParseAskError(alloc, &.{}, testConfig(), deps, .none, error.PromptInputReadFailed),
     );
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings(
@@ -9635,7 +9572,7 @@ test "stdin read failure has distinct text and JSON output contracts" {
     stderr_capture.bytes.clearRetainingCapacity();
     try std.testing.expectEqual(
         @as(u8, 1),
-        try runWithDeps(alloc, &.{"--json"}, testConfig(), deps),
+        try handleParseAskError(alloc, &.{"--json"}, testConfig(), deps, .none, error.PromptInputReadFailed),
     );
     try std.testing.expectEqualStrings(
         "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"PromptInputReadFailed\",\"notices\":[]}\n",
@@ -9680,10 +9617,10 @@ test "cli ask admits default-safe web_search without a rule" {
         .arguments_json = "{\"query\":\"current news\"}",
     };
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestToolPermissionOutcome(&ctx, arena, call, .auto, &.{}, &.{})).decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionForTest(&ctx, arena, call, .auto)).decision);
 
     ctx.permission_rules = try testPermissionRuleSet(alloc, "web_search", "*", .allow);
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestToolPermissionOutcome(&ctx, arena, call, .auto, &.{}, &.{})).decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionForTest(&ctx, arena, call, .auto)).decision);
 }
 
 test "fx ask default user commands require configured authority or review" {
@@ -9698,24 +9635,24 @@ test "fx ask default user commands require configured authority or review" {
     var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
     defer ctx.deinit();
 
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "direct",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
 
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "blocked",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch blocked.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
 
     ctx.permission_rules = try testPermissionRuleSet(alloc, "bash", "touch *", .allow);
-    const configured = (try requestToolPermissionOutcome(&ctx, arena, .{
+    const configured = (try requestPermissionForTest(&ctx, arena, .{
         .id = "configured",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch configured.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     switch ((configured.execution_authority orelse return error.TestExpectedEqual).run_command) {
         .direct_only => return error.TestExpectedShellAllowed,
         .shell_allowed => |authority| try std.testing.expectEqual(command_admission.ShellAuthorizationSource.configured_rule, authority.source),
@@ -9723,12 +9660,12 @@ test "fx ask default user commands require configured authority or review" {
 
     ctx.permission_rules.deinit(alloc);
     ctx.permission_rules = .{};
-    const automatic = try requestToolPermissionOutcome(&ctx, arena, .{
+    const automatic = try requestPermissionForTest(&ctx, arena, .{
         .id = "automatic",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch automatic.txt\"}",
-    }, .auto, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.deny, automatic.decision);
+    }, .auto);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, automatic.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, automatic.denial_reason.?);
 }
 
@@ -9858,8 +9795,6 @@ test "installing fx ask's Ctrl+C clears an old stop, and a Ctrl+C after it stays
         .content_bottom = 20,
         .divider_top_row = 20,
         .input_row = 20,
-        .divider_bottom_row = 20,
-        .hint_row = 20,
     }, .{ .row = 1, .col = 1 }, true);
     defer presenter.deinit();
     try std.testing.expect(ask_presentation.stopWaitingRequestedForTest());
@@ -10520,7 +10455,7 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     };
     var check_review = TestReviewTurn.init("Check this command.", check_call);
     const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, check_call, check_review.context(), .auto, &.{}, null, null, &.{}, null);
-    try std.testing.expectEqual(ToolPermissionDecision.deny, blocked.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, blocked.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, blocked.denial_reason.?);
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
@@ -10775,11 +10710,11 @@ test "fx ask terminal permission prompt approves and denies run_command" {
     var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
     defer ctx.deinit();
 
-    const approved = (try requestToolPermissionOutcome(&ctx, arena, .{
+    const approved = (try requestPermissionForTest(&ctx, arena, .{
         .id = "approved",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch approved.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     switch ((approved.execution_authority orelse return error.TestExpectedEqual).run_command) {
         .direct_only => return error.TestExpectedShellAllowed,
         .shell_allowed => |authority| try std.testing.expectEqual(
@@ -10795,12 +10730,12 @@ test "fx ask terminal permission prompt approves and denies run_command" {
     stderr_capture.bytes.clearRetainingCapacity();
     prompt.result = .deny;
 
-    const denied = try requestToolPermissionOutcome(&ctx, arena, .{
+    const denied = try requestPermissionForTest(&ctx, arena, .{
         .id = "denied",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch denied.txt\"}",
-    }, .ask, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.deny, denied.decision);
+    }, .ask);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, denied.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, denied.denial_reason.?);
     try std.testing.expect(denied.execution_authority == null);
     try std.testing.expectEqual(@as(usize, 2), prompt.calls);
@@ -10858,17 +10793,17 @@ test "fx ask permission attention fires once after a prompt is published" {
     ctx.hooks = try initAskHooks(alloc, true, home);
     ctx.hooks.?.notice_sink = .{ .ctx = &ctx, .deliver = deliverAskHookNotice };
 
-    _ = try requestToolPermissionOutcome(&ctx, arena, .{
+    _ = try requestPermissionForTest(&ctx, arena, .{
         .id = "attention",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch attention.txt\"}",
-    }, .ask, &.{}, &.{});
+    }, .ask);
     prompt.result = .unavailable;
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "unavailable",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch unavailable.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     ctx.hooks.?.notify_group.await(io_mod.getIo()) catch {};
 
     var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/attention.log", .{});
@@ -10924,8 +10859,8 @@ test "fx ask skips sound notification handlers and terminal bells even when soun
             job: worker_runtime.QueuedPrompt,
         ) !void {
             calls += 1;
-            saw_post_turn_end = lifecycle.view.hasPostTurnEnd();
-            saw_attention_required = lifecycle.view.hasAttentionRequired();
+            saw_post_turn_end = lifecycle.view.post_turn_end != null;
+            saw_attention_required = lifecycle.view.attention_required != null;
             lifecycle.view.runAttentionRequired(.{
                 .invocation = .{ .scope = lifecycle.scope, .turn_id = job.turn_id },
                 .kind = .permission,
@@ -10976,11 +10911,11 @@ test "fx ask captured and quiet permission paths bypass terminal prompt" {
     defer ctx.deinit();
 
     ctx.output_mode = .json;
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "captured",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch captured.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expectEqual(@as(usize, 1), ctx.tool_call_records.items.len);
     try std.testing.expectEqualStrings("shell", ctx.tool_call_records.items[0].name);
@@ -10990,11 +10925,11 @@ test "fx ask captured and quiet permission paths bypass terminal prompt" {
 
     stderr_capture.bytes.clearRetainingCapacity();
     ctx.output_mode = .quiet;
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "quiet",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "fx ask: this action needs your approval, and fx ask can't ask you\n") != null);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "reason=") == null);
@@ -11067,32 +11002,32 @@ test "fx ask captured permission prompt opt in uses the existing prompter" {
     ctx.prompt_permissions = true;
 
     ctx.output_mode = .json;
-    const approved = try requestToolPermissionOutcome(&ctx, arena, .{
+    const approved = try requestPermissionForTest(&ctx, arena, .{
         .id = "captured-approved",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch captured-approved.txt\"}",
-    }, .ask, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.once, approved.decision);
+    }, .ask);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, approved.decision);
     try std.testing.expectEqual(@as(usize, 1), prompt.calls);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "Approve? [y/N]") != null);
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
 
     prompt.result = .deny;
     ctx.output_mode = .quiet;
-    const denied = try requestToolPermissionOutcome(&ctx, arena, .{
+    const denied = try requestPermissionForTest(&ctx, arena, .{
         .id = "quiet-denied",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet-denied.txt\"}",
-    }, .ask, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.deny, denied.decision);
+    }, .ask);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, denied.decision);
     try std.testing.expectEqual(@as(usize, 2), prompt.calls);
 
     ctx.deps.stdin_is_tty = TestTty.no;
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "quiet-non-tty",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet-non-tty.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     try std.testing.expectEqual(@as(usize, 2), prompt.calls);
 }
 
@@ -11126,11 +11061,11 @@ test "fx ask terminal permission prompt propagates prompt hook errors" {
     var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
     defer ctx.deinit();
 
-    try std.testing.expectError(error.PromptFailure, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.PromptFailure, requestPermissionForTest(&ctx, arena, .{
         .id = "prompt-failure",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompt-failure.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "noninteractive_permission_prompt_unavailable") == null);
 }
 
@@ -11194,7 +11129,7 @@ test "fx ask prepared file mutation callback preserves terminal permission promp
     );
 
     try std.testing.expectEqual(@as(usize, 1), prompt.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, accepted.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, accepted.decision);
     const authorization = switch (accepted.execution_authority orelse return error.TestExpectedEqual) {
         .file_mutation => |authorization| authorization,
         else => return error.TestExpectedEqual,
@@ -11271,7 +11206,7 @@ test "fx ask auto mode uses automatic allow for external prepared file mutation"
 
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expectEqualStrings("Write hello to desktop-test.txt.", fake.root_text);
-    try std.testing.expectEqual(ToolPermissionDecision.once, accepted.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, accepted.decision);
     const authorization = switch (accepted.execution_authority orelse return error.TestExpectedEqual) {
         .file_mutation => |authorization| authorization,
         else => return error.TestExpectedEqual,
@@ -11309,13 +11244,11 @@ test "fx ask preserves CLI headless blocker diagnostics" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch configured.txt\"}",
     };
     const configured_label = try tool_presentation.formatPlainAction(arena, .{ .tool_registry = ctx.toolRegistry(), .call = configured_rule_ask });
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(
         &ctx,
         arena,
         configured_rule_ask,
         .ask,
-        &.{},
-        &.{},
     ));
     const expected_configured_stderr = try arena.print(
         "fx ask: a permission rule asks before this action, and fx ask can't ask you\n" ++
@@ -11337,13 +11270,11 @@ test "fx ask preserves CLI headless blocker diagnostics" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch approval.txt\"}",
     };
     const approval_label = try tool_presentation.formatPlainAction(arena, .{ .tool_registry = ctx.toolRegistry(), .call = approval_required });
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(
         &ctx,
         arena,
         approval_required,
         .ask,
-        &.{},
-        &.{},
     ));
     const expected_approval_stderr = try arena.print(
         "fx ask: this action needs your approval, and fx ask can't ask you\n" ++
@@ -11357,15 +11288,13 @@ test "fx ask preserves CLI headless blocker diagnostics" {
     stdout_capture.bytes.clearRetainingCapacity();
     stderr_capture.bytes.clearRetainingCapacity();
 
-    const auto_approval = try requestToolPermissionOutcome(
+    const auto_approval = try requestPermissionForTest(
         &ctx,
         arena,
         approval_required,
         .auto,
-        &.{},
-        &.{},
     );
-    try std.testing.expectEqual(ToolPermissionDecision.deny, auto_approval.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, auto_approval.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, auto_approval.denial_reason.?);
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
@@ -11373,7 +11302,7 @@ test "fx ask preserves CLI headless blocker diagnostics" {
     stdout_capture.bytes.clearRetainingCapacity();
     stderr_capture.bytes.clearRetainingCapacity();
 
-    const default_safe_web_search = try requestToolPermissionOutcome(
+    const default_safe_web_search = try requestPermissionForTest(
         &ctx,
         arena,
         .{
@@ -11382,10 +11311,8 @@ test "fx ask preserves CLI headless blocker diagnostics" {
             .arguments_json = "{\"query\":\"current news\"}",
         },
         .auto,
-        &.{},
-        &.{},
     );
-    try std.testing.expectEqual(ToolPermissionDecision.once, default_safe_web_search.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, default_safe_web_search.decision);
     try std.testing.expect(default_safe_web_search.execution_authority != null);
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
@@ -11453,7 +11380,7 @@ test "final ask json keeps shell tool call shape and adds command result" {
     };
     defer result.deinit(alloc);
 
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -11476,7 +11403,7 @@ test "final ask json reports the resolved provider or null" {
         .resolved_provider = try alloc.dupe(u8, "bedrock"),
     };
     defer routed.deinit(alloc);
-    const routed_json = try renderFinalJsonResult(alloc, routed);
+    const routed_json = try renderResultObject(alloc, routed, false);
     defer alloc.free(routed_json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, routed_json, .{});
     defer parsed.deinit();
@@ -11487,7 +11414,7 @@ test "final ask json reports the resolved provider or null" {
         .assistant_output = try alloc.dupe(u8, "ok"),
     };
     defer unrouted.deinit(alloc);
-    const unrouted_json = try renderFinalJsonResult(alloc, unrouted);
+    const unrouted_json = try renderResultObject(alloc, unrouted, false);
     defer alloc.free(unrouted_json);
     var parsed_unrouted = try std.json.parseFromSlice(std.json.Value, alloc, unrouted_json, .{});
     defer parsed_unrouted.deinit();
@@ -11970,20 +11897,26 @@ test "saved ask initializes the direct subagent host" {
 }
 
 test "parse options trims explicit stdin fallback" {
-    var options = try parseOptionsWithStdin(std.testing.allocator, &.{}, .{ .bytes = " \n prompt from stdin \t" });
+    const stdin_file = try openPromptPipeForTest(" \n prompt from stdin \t");
+    defer stdin_file.close(io_mod.getIo());
+    var problem: AskUsageProblem = .none;
+    var options = try parseAskOptions(std.testing.allocator, &.{}, stdin_file, false, &problem);
     defer options.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("prompt from stdin", options.prompt);
 }
 
 test "parse options rejects model-unsafe prompt text from arguments and stdin" {
+    var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidPromptText,
-        parseOptionsWithStdin(std.testing.allocator, &.{"bad\x00prompt"}, .tty),
+        parseAskOptions(std.testing.allocator, &.{"bad\x00prompt"}, std.Io.File.stdin(), false, &problem),
     );
+    const stdin_file = try openPromptPipeForTest("bad\xffprompt");
+    defer stdin_file.close(io_mod.getIo());
     try std.testing.expectError(
         error.InvalidPromptText,
-        parseOptionsWithStdin(std.testing.allocator, &.{}, .{ .bytes = "bad\xffprompt" }),
+        parseAskOptions(std.testing.allocator, &.{}, stdin_file, false, &problem),
     );
 }
 
@@ -11991,7 +11924,7 @@ test "fx ask --resume refuses a folder that is not a session folder in the profi
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, false, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectEqualStrings("/Users/example/outside/session-789", problem.resume_folder);
 }
@@ -12000,7 +11933,7 @@ test "the removed --resume-id spelling fails with a hint" {
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, .tty, false, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectEqualStrings("use --resume <id>", problem.flag.removed.replacement);
 }
@@ -12010,44 +11943,33 @@ test "fx ask --config refuses authority keys for fx's own agent and allows them 
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, true, &problem),
+        parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, std.Io.File.stdin(), true, &problem),
     );
     const message = try cli_config.formatOverrideProblem(alloc, problem.config);
     defer alloc.free(message);
     try std.testing.expect(std.mem.find(u8, message, "only a person can change this setting, not fx's own agent") != null);
 
-    var person = try parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, false, &problem);
+    var person = try parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, std.Io.File.stdin(), false, &problem);
     defer person.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), person.settings_overrides.items.len);
 
-    var harmless = try parseAskOptions(alloc, &.{ "--config", "fast_mode=on", "hi" }, .tty, true, &problem);
+    var harmless = try parseAskOptions(alloc, &.{ "--config", "fast_mode=on", "hi" }, std.Io.File.stdin(), true, &problem);
     defer harmless.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), harmless.settings_overrides.items.len);
 }
 
 test "parse options keeps the last resume target and rejects no-save resume" {
-    var options = try parseOptionsWithStdin(
-        std.testing.allocator,
-        &.{ "--resume", "last", "--resume", "session.v3", "continue" },
-        .tty,
-    );
+    var problem: AskUsageProblem = .none;
+    var options = try parseAskOptions(std.testing.allocator, &.{ "--resume", "last", "--resume", "session.v3", "continue" }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("session.v3", options.resume_target.?.id);
     try std.testing.expectError(
         error.NoSaveResumeConflict,
-        parseOptionsWithStdin(
-            std.testing.allocator,
-            &.{ "--no-save", "--resume", "last", "continue" },
-            .tty,
-        ),
+        parseAskOptions(std.testing.allocator, &.{ "--no-save", "--resume", "last", "continue" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectError(
         error.NoSaveResumeConflict,
-        parseOptionsWithStdin(
-            std.testing.allocator,
-            &.{ "--resume", "session.v3", "--no-save", "continue" },
-            .tty,
-        ),
+        parseAskOptions(std.testing.allocator, &.{ "--resume", "session.v3", "--no-save", "continue" }, std.Io.File.stdin(), false, &problem),
     );
 }
 
@@ -12236,11 +12158,11 @@ test "ask JSON usage sums every main turn and subagents lists the work, however 
 
 test "ask usage JSON distinguishes unavailable totals from reported zero" {
     const alloc = std.testing.allocator;
-    const json = try renderFinalJsonResult(alloc, .{
+    const json = try renderResultObject(alloc, .{
         .exit_code = 0,
         .assistant_output = &.{},
         .usage = .{ .input_tokens = 0 },
-    });
+    }, false);
     defer alloc.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
@@ -12258,12 +12180,12 @@ test "ask JSON lists each subagent with its own usage in the shape of the result
         .{ .id = &alpha_id, .name = &alpha_name, .usage = .{ .input_tokens = 7000, .output_tokens = 70, .cache_read_tokens = 700, .cache_write_tokens = 0 } },
         .{ .id = &other_id, .name = null },
     };
-    const json = try renderFinalJsonResult(alloc, .{
+    const json = try renderResultObject(alloc, .{
         .exit_code = 0,
         .assistant_output = &.{},
         .usage = .{ .input_tokens = 1, .output_tokens = 2 },
         .subagents = &entries,
-    });
+    }, false);
     defer alloc.free(json);
     try std.testing.expectEqualStrings(
         "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[]," ++
@@ -12276,11 +12198,11 @@ test "ask JSON lists each subagent with its own usage in the shape of the result
 
 test "ask JSON has no subagents field when no subagent worked" {
     const alloc = std.testing.allocator;
-    const json = try renderFinalJsonResult(alloc, .{
+    const json = try renderResultObject(alloc, .{
         .exit_code = 0,
         .assistant_output = &.{},
         .usage = .{ .input_tokens = 1, .output_tokens = 2 },
-    });
+    }, false);
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "subagents") == null);
     try std.testing.expectEqualStrings(
@@ -12310,7 +12232,7 @@ test "render final JSON preserves shape escaping order and newline" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
 
     try std.testing.expectEqualStrings(
@@ -12327,7 +12249,7 @@ test "render final JSON emits empty tool call array" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
 
     try std.testing.expectEqualStrings(
@@ -12348,7 +12270,7 @@ test "render final JSON reports the successful recovery attempt" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
     // The module shape (decision 38): `recovered` carries the attempt and,
     // when a send failed, the cause. This status has no failure, so it
@@ -12370,7 +12292,7 @@ test "render final JSON names what a needs-you status needs" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
@@ -12397,7 +12319,7 @@ test "render final JSON includes the latest terminal recovery diagnostic" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
@@ -12424,7 +12346,7 @@ test "cli json records built in web_search completion" {
     };
     defer result.deinit(alloc);
 
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -12646,7 +12568,7 @@ test "fx ask JSON names a toolbox run by the tool it ran, with that tool's field
         .tool_calls = records,
     };
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -12699,7 +12621,7 @@ test "fx ask JSON hides URL userinfo of a refused toolbox run of web_fetch" {
         .tool_calls = records,
     };
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "example.com") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "hunter2") == null);
@@ -12750,7 +12672,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .tool_calls = records,
     };
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -13043,7 +12965,7 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "FAKEVALUE") == null);
     try std.testing.expect(std.mem.find(u8, rendered, "secret-value") == null);
@@ -13090,7 +13012,7 @@ test "fx ask json shows a tool call's own final output, and none for a call the 
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     try std.testing.expectEqualStrings("FIRST-RAW", result.tool_calls[0].result_preview.?.text);
     try std.testing.expectEqualStrings("SECOND-RAW", result.tool_calls[1].result_preview.?.text);
@@ -13180,7 +13102,7 @@ test "fx ask JSON records ask_user_question text for matching assertions" {
     };
     defer result.deinit(alloc);
 
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -13246,7 +13168,7 @@ test "fx ask JSON clips ask_user_question text at a UTF-8 boundary" {
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -14085,7 +14007,7 @@ test "CLI tagged stream routes source output rendering and diagnostics by mode" 
 
     const result = try takePromptRunResult(&json_ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -14430,7 +14352,6 @@ test "CLI final output joins completed turns and preserves prior answer on failu
     const turn_config: agent_runtime.Config = .{
         .system_prompt = "",
         .gateway_retry_count = 0,
-        .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel_flag,
         .recovery_retry_budget_ms = null,
@@ -14651,7 +14572,6 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
         const turn_config: agent_runtime.Config = .{
             .system_prompt = "",
             .gateway_retry_count = 0,
-            .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel_flag,
             .recovery_retry_budget_ms = null,
@@ -15079,8 +14999,6 @@ test "a model request refused after the terminal hung up writes no error line an
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         false,
@@ -15319,8 +15237,6 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         true,
@@ -15367,8 +15283,6 @@ test "an MCP question that waits for another's prompt after a hang-up writes not
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         true,
@@ -15426,8 +15340,6 @@ test "a hang-up inside an MCP question stops presentation and cancels the parent
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         true,
@@ -15756,8 +15668,6 @@ test "an MCP question on a stdin that hung up leaves the presentation untouched"
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         true,
@@ -15947,7 +15857,7 @@ test "renderFinalJsonResult sets partial true only when failed with output and e
         .error_code = "ModelError",
     };
     defer partial_fail.deinit(alloc);
-    const partial_json = try renderFinalJsonResult(alloc, partial_fail);
+    const partial_json = try renderResultObject(alloc, partial_fail, false);
     defer alloc.free(partial_json);
     var parsed_partial = try std.json.parseFromSlice(std.json.Value, alloc, partial_json, .{});
     defer parsed_partial.deinit();
@@ -15967,7 +15877,7 @@ test "renderFinalJsonResult sets partial true only when failed with output and e
         .error_code = "ModelError",
     };
     defer empty_fail.deinit(alloc);
-    const empty_json = try renderFinalJsonResult(alloc, empty_fail);
+    const empty_json = try renderResultObject(alloc, empty_fail, false);
     defer alloc.free(empty_json);
     try std.testing.expect(std.mem.find(u8, empty_json, "\"partial\"") == null);
 
@@ -15978,7 +15888,7 @@ test "renderFinalJsonResult sets partial true only when failed with output and e
         .final_output = try alloc.dupe(u8, "full reply"),
     };
     defer ok_res.deinit(alloc);
-    const ok_json = try renderFinalJsonResult(alloc, ok_res);
+    const ok_json = try renderResultObject(alloc, ok_res, false);
     defer alloc.free(ok_json);
     try std.testing.expect(std.mem.find(u8, ok_json, "\"partial\"") == null);
 }
@@ -16002,7 +15912,7 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
             try setup(&ctx);
             const result = try takePromptRunResult(&ctx, a);
             defer result.deinit(a);
-            return try renderFinalJsonResult(a, result);
+            return try renderResultObject(a, result, false);
         }
     }.run;
 
@@ -16058,23 +15968,24 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
 }
 
 test "parse options applies last flag wins for --stream-events, --json, and --quiet" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
-    var ok = try parseOptionsWithStdin(alloc, &.{ "--stream-events", "hello" }, .tty);
+    var ok = try parseAskOptions(alloc, &.{ "--stream-events", "hello" }, std.Io.File.stdin(), false, &problem);
     defer ok.deinit(alloc);
     try std.testing.expect(ok.stream_events);
     try std.testing.expect(!ok.json_output);
 
-    var json_wins = try parseOptionsWithStdin(alloc, &.{ "--stream-events", "--json", "hello" }, .tty);
+    var json_wins = try parseAskOptions(alloc, &.{ "--stream-events", "--json", "hello" }, std.Io.File.stdin(), false, &problem);
     defer json_wins.deinit(alloc);
     try std.testing.expect(json_wins.json_output);
     try std.testing.expect(!json_wins.stream_events);
 
-    var stream_wins = try parseOptionsWithStdin(alloc, &.{ "--json", "--stream-events", "hello" }, .tty);
+    var stream_wins = try parseAskOptions(alloc, &.{ "--json", "--stream-events", "hello" }, std.Io.File.stdin(), false, &problem);
     defer stream_wins.deinit(alloc);
     try std.testing.expect(stream_wins.stream_events);
     try std.testing.expect(!stream_wins.json_output);
 
-    var stream_quiet = try parseOptionsWithStdin(alloc, &.{ "--stream-events", "--quiet", "hello" }, .tty);
+    var stream_quiet = try parseAskOptions(alloc, &.{ "--stream-events", "--quiet", "hello" }, std.Io.File.stdin(), false, &problem);
     defer stream_quiet.deinit(alloc);
     try std.testing.expect(stream_quiet.stream_events);
     try std.testing.expect(stream_quiet.quiet);
@@ -16162,7 +16073,7 @@ test "stream event JSON lines encode turn_start, tool_start, tool_end, and resul
         .step_count = 1,
     };
     defer sample_result.deinit(alloc);
-    const json_out = try renderFinalJsonResult(alloc, sample_result);
+    const json_out = try renderResultObject(alloc, sample_result, false);
     defer alloc.free(json_out);
     const stream_result = try renderResultObject(alloc, sample_result, true);
     defer alloc.free(stream_result);
@@ -16306,7 +16217,7 @@ test "fx ask shows the same start and end times for a tool call in its stream ev
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -16415,14 +16326,16 @@ test "stream-events error exits emit result line on stdout with stderr diagnosti
     for (usage_cases) |case| {
         stdout_capture.bytes.clearRetainingCapacity();
         stderr_capture.bytes.clearRetainingCapacity();
-        var usage_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
-        usage_deps.stdin_source = .tty;
-        const code = try runWithDeps(
-            alloc,
-            case.args,
-            testConfig(),
-            usage_deps,
-        );
+        const usage_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+        const code = if (std.mem.eql(u8, case.expected_error, "MissingPrompt"))
+            try handleParseAskError(alloc, case.args, testConfig(), usage_deps, .none, error.MissingPrompt)
+        else
+            try runWithDeps(
+                alloc,
+                case.args,
+                testConfig(),
+                usage_deps,
+            );
         try std.testing.expectEqual(output_contracts.usage_exit_code, code);
         try std.testing.expect(stderr_capture.bytes.items.len > 0);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stdout_capture.bytes.items, "\n"));

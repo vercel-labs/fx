@@ -14,7 +14,7 @@ const io_mod = @import("../shared/io.zig");
 /// A `.git` file larger than this is not a gitdir file.
 pub const max_metadata_bytes: usize = 4096;
 
-pub const Found = struct {
+const Found = struct {
     /// The worktree root: the start folder or one of its ancestors, as a
     /// slice of the start path.
     root: []const u8,
@@ -24,7 +24,7 @@ pub const Found = struct {
     git_dir: []u8,
 };
 
-pub const Lookup = union(enum) {
+const Lookup = union(enum) {
     found: Found,
     missing,
     invalid,

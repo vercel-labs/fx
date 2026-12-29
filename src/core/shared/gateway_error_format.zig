@@ -1134,7 +1134,7 @@ fn appendSafeToken(writer: *std.Io.Writer, raw: []const u8) !void {
     if (!wrote) try writer.writeAll("unknown");
 }
 
-fn jsonKindName(value: std.json.Value) []const u8 {
+pub fn jsonKindName(value: std.json.Value) []const u8 {
     return switch (value) {
         .null => "null",
         .bool => "bool",

@@ -109,7 +109,7 @@ const StatuslineChoice = struct {
     description: []const u8,
     setting: SettingId,
 
-    pub fn isEnabled(self: StatuslineChoice, snapshot: Snapshot) bool {
+    fn isEnabled(self: StatuslineChoice, snapshot: Snapshot) bool {
         return std.mem.eql(u8, snapshot.value(self.setting), "on");
     }
 
@@ -222,7 +222,7 @@ pub const StatuslineMenu = struct {
         return true;
     }
 
-    pub fn selectedChoice(self: *const StatuslineMenu) ?StatuslineChoice {
+    fn selectedChoice(self: *const StatuslineMenu) ?StatuslineChoice {
         if (!self.active) return null;
         return statuslineChoiceAt(self.selected_index % packed_catalog.choices.len);
     }

@@ -19,12 +19,11 @@ const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_args = @import("../tooling/tool_args.zig");
-const output_contracts = @import("../output/output_contracts.zig");
 const types = @import("../shared/types.zig");
 const tool_names = @import("../mcp/tool_names.zig");
 
-pub const PermissionMode = types.PermissionMode;
-pub const ToolPermissionDecision = types.ToolPermissionDecision;
+const PermissionMode = types.PermissionMode;
+const ToolPermissionDecision = types.ToolPermissionDecision;
 pub const isAuthorityKey = control_file_targets.isAuthorityKey;
 
 pub const PermissionCallTarget = struct {
@@ -1053,7 +1052,7 @@ pub const InstructionReadRules = struct {
     rules: types.PermissionRuleSet,
     workspace_root: []const u8,
 
-    pub fn allowsPath(self: *const InstructionReadRules, path: []const u8) bool {
+    fn allowsPath(self: *const InstructionReadRules, path: []const u8) bool {
         if (self.mode == .yolo) return true;
         if (rulesHideTool(self.rules, "read_file")) return false;
         return switch (fileTargetRuleDecision(self.rules, self.workspace_root, "read_file", path)) {
@@ -1105,11 +1104,9 @@ fn normalizeFileTargetResolverError(err: FileTargetResolverError) FileTargetEval
         error.NameTooLong => .name_too_long,
         error.BadPathName => .bad_path_name,
         error.NotLink, error.IsDir, error.PathAlreadyExists => .path_state_changed,
-        error.OperationUnsupported, error.UnsupportedReparsePointType => .unsupported_path_operation,
+        error.UnsupportedReparsePointType => .unsupported_path_operation,
         error.NoDevice,
         error.NetworkNotFound,
-        error.UnrecognizedVolume,
-        error.InputOutput,
         error.FileSystem,
         error.FileTooBig,
         error.NoSpaceLeft,
@@ -1611,7 +1608,7 @@ test "a control file named through another spelling of its folder is still a con
     }
     // The person's own skills and global rules still go to the reviewer in auto mode.
     const skill = try std.mem.print(&path_buf, "{s}/home/.fx/skills/new/SKILL.md", .{alias});
-    try std.testing.expect(try control_file_targets.guidesAgent(alloc, null, skill));
+    try std.testing.expect(try control_file_targets.inFxFolderOrGuidesAgent(alloc, null, skill));
 }
 
 test "a symlinked guidance file's destination named in another Unicode form still guides the agent" {
@@ -1642,17 +1639,16 @@ test "a symlinked guidance file's destination named in another Unicode form stil
     defer io_mod.resetEnvironForTest();
 
     // An edit of the file the link leads to, named as the link names it, changes the person's global rules.
-    try std.testing.expect(try control_file_targets.guidesAgent(alloc, null, destination));
+    try std.testing.expect(try control_file_targets.inFxFolderOrGuidesAgent(alloc, null, destination));
     const nfc_destination = try std.Io.Dir.path.join(alloc, &.{ nfc, "AGENTS.md" });
     defer alloc.free(nfc_destination);
-    try std.testing.expect(try control_file_targets.guidesAgent(alloc, null, nfc_destination));
+    try std.testing.expect(try control_file_targets.inFxFolderOrGuidesAgent(alloc, null, nfc_destination));
     const beside = try std.Io.Dir.path.join(alloc, &.{ nfd, "notes.md" });
     defer alloc.free(beside);
-    try std.testing.expect(!try control_file_targets.guidesAgent(alloc, null, beside));
+    try std.testing.expect(!try control_file_targets.inFxFolderOrGuidesAgent(alloc, null, beside));
 }
 
 test "a FIFO where a control file goes does not hold up a file tool's check" {
-    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -2464,23 +2460,6 @@ fn appendOwnedGrant(
     });
 }
 
-fn formatPermissionsStatus(
-    alloc: std.mem.Allocator,
-    workspace_root: []const u8,
-    mode: types.PermissionMode,
-    grants: []const types.PermissionGrant,
-    rules: types.PermissionRuleSet,
-) ![]u8 {
-    const live = try liveSessionGrants(alloc, grants);
-    defer alloc.free(live);
-    return (output_contracts.PermissionsSnapshot{
-        .workspace_root = workspace_root,
-        .mode = mode,
-        .grants = live,
-        .rules = rules,
-    }).renderText(alloc);
-}
-
 /// Reports whether a remembered session grant still applies. A shell refresh
 /// retires the shell command grants made before it.
 fn sessionGrantIsLive(grant: types.PermissionGrant) bool {
@@ -2515,38 +2494,6 @@ pub fn permissionNameForTool(tool_name: []const u8) []const u8 {
     if (isWebFetchToolName(tool_name)) return web_fetch_permission;
     if (std.mem.eql(u8, tool_name, "skill") or std.mem.eql(u8, tool_name, "install_skill")) return "skill";
     return tool_name;
-}
-
-/// Returns the persistent rule pattern for a session grant. Caller owns the returned slice.
-fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: []const u8, permission_name: []const u8, pattern: []const u8) ![]u8 {
-    const permission = permissionNameForTool(permission_name);
-    if (isWebSearchToolName(permission)) return alloc.dupe(u8, "*");
-    if (std.mem.eql(u8, permission, web_fetch_permission)) return canonicalWebFetchDomainPattern(alloc, pattern);
-    if (std.mem.eql(u8, permission, "bash")) {
-        return alloc.dupe(u8, commandIdentityOfTarget(pattern));
-    }
-
-    if (std.mem.eql(u8, permission, "url") or
-        std.mem.eql(u8, permission, "skill"))
-    {
-        return alloc.dupe(u8, pattern);
-    }
-
-    if (std.Io.Dir.path.isAbsolute(pattern) and pathing.pathInside(workspace_root, pattern)) {
-        if (directoryTreePatternMatches(pattern, workspace_root)) return alloc.dupe(u8, "*");
-
-        // Out of memory is returned: rules match paths relative to the
-        // workspace, so the absolute pattern in its place would save a rule
-        // that matches nothing.
-        const relative = try std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, pattern);
-        if (relative.len == 0) {
-            alloc.free(relative);
-            return alloc.dupe(u8, "*");
-        }
-        return relative;
-    }
-
-    return alloc.dupe(u8, pattern);
 }
 
 fn patternForRuleMatch(alloc: std.mem.Allocator, workspace_root: []const u8, tool_name: []const u8, target_path: []const u8, target_kind: PermissionTargetKind) ![]u8 {
@@ -3088,10 +3035,6 @@ fn ownedRuleSet(alloc: std.mem.Allocator, permission: []const u8, pattern: []con
         .action = action,
     };
     return rules;
-}
-
-fn expectContains(haystack: []const u8, needle: []const u8) !void {
-    try std.testing.expect(std.mem.find(u8, haystack, needle) != null);
 }
 
 fn expectGrant(grant: types.PermissionGrant, permission: []const u8, pattern: []const u8) !void {
@@ -3759,16 +3702,6 @@ test "out of memory while showing a command's folder relative to the workspace i
     try testing_allocator.expectEachAllocationFailureReturned(checkCommandTargetAllocationFailures, .{});
 }
 
-fn checkGrantRulePatternAllocationFailures(alloc: std.mem.Allocator) !void {
-    const pattern = try permissionRulePatternForGrant(alloc, "/tmp/workspace", "edit", "/tmp/workspace/src/*");
-    defer alloc.free(pattern);
-    try std.testing.expectEqualStrings("src/*", pattern);
-}
-
-test "out of memory while saving a grant's pattern relative to the workspace is returned, never an absolute pattern" {
-    try testing_allocator.expectEachAllocationFailureReturned(checkGrantRulePatternAllocationFailures, .{});
-}
-
 fn checkExternalGrantAllocationFailures(alloc: std.mem.Allocator, external_path: []const u8, expected_pattern: []const u8) !void {
     const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", external_path, .path_existing, shell_snapshot.processOwner().approvalEpoch());
     defer types.freePermissionGrantSlice(alloc, grants);
@@ -4381,46 +4314,6 @@ test "web_fetch allow with uppercase letters still authorizes nothing" {
     try std.testing.expectEqual(RuleDecision.none, try ruleDecisionFor(alloc, rules, "/tmp/workspace", "web_fetch", "domain:example.com", .none));
 }
 
-test "permissionRulePatternForGrant preserves explicit command environment identity" {
-    const alloc = std.testing.allocator;
-
-    const command = try permissionRulePatternForGrant(alloc, "/tmp/workspace", "bash", "/tmp/workspace::zig build");
-    defer alloc.free(command);
-    try std.testing.expectEqualStrings("zig build", command);
-
-    const explicit_identity = try command_environment.permissionCommandIdentity(
-        alloc,
-        .{ .user = "/opt/bin::zsh" },
-        "zig build",
-    );
-    defer alloc.free(explicit_identity);
-    const explicit_target = try alloc.print("/tmp/workspace::{s}", .{explicit_identity});
-    defer alloc.free(explicit_target);
-    const explicit_command = try permissionRulePatternForGrant(alloc, "/tmp/workspace", "bash", explicit_target);
-    defer alloc.free(explicit_command);
-    try std.testing.expectEqualStrings(explicit_identity, explicit_command);
-    const bare_explicit_command = try permissionRulePatternForGrant(
-        alloc,
-        "/tmp/workspace",
-        "bash",
-        explicit_identity,
-    );
-    defer alloc.free(bare_explicit_command);
-    try std.testing.expectEqualStrings(explicit_identity, bare_explicit_command);
-
-    const path = try permissionRulePatternForGrant(alloc, "/tmp/workspace", "edit", "/tmp/workspace/src/*");
-    defer alloc.free(path);
-    try std.testing.expectEqualStrings("src/*", path);
-
-    const workspace = try permissionRulePatternForGrant(alloc, "/tmp/workspace", "edit", "/tmp/workspace/**");
-    defer alloc.free(workspace);
-    try std.testing.expectEqualStrings("*", workspace);
-
-    const external = try permissionRulePatternForGrant(alloc, "/tmp/workspace", "read", "/tmp/external/**");
-    defer alloc.free(external);
-    try std.testing.expectEqualStrings("/tmp/external/**", external);
-}
-
 test "configured command rules match explicit environments by command" {
     const alloc = std.testing.allocator;
     var rules_buf = [_]types.PermissionRule{
@@ -4799,29 +4692,6 @@ test "generic session matcher retains wildcard tree semantics" {
         "write_file",
         "/tmp/workspaceZZliteral/escaped.txt",
     ));
-}
-
-test "formatPermissionsStatus adapts core grants and rules without taking field ownership" {
-    const alloc = std.testing.allocator;
-
-    var grants = [_]types.PermissionGrant{try types.dupePermissionGrant(alloc, .{
-        .shell_epoch = 0,
-        .tool_name = @constCast("edit"),
-        .target_path = @constCast("/tmp/workspace/src/main.zig"),
-    })};
-    defer types.freePermissionGrant(alloc, grants[0]);
-
-    var rules = try ownedRuleSet(alloc, "edit", "src/*", .allow);
-    defer rules.deinit(alloc);
-
-    const text = try formatPermissionsStatus(alloc, "/tmp/workspace", .ask, grants[0..], rules);
-    defer alloc.free(text);
-
-    try expectContains(text, "[permissions] mode=ask\n");
-    try expectContains(text, "[permissions] configured rules:\n");
-    try expectContains(text, " - allow edit -> src/*\n");
-    try expectContains(text, "[permissions] session grants:\n");
-    try expectContains(text, " - edit -> src/main.zig\n");
 }
 
 test "allowToolForSession cleans up all partial allocation failures" {
@@ -5244,10 +5114,10 @@ test "a shell refresh resets remembered command grants only" {
 
     // Listings and counts show only the grants that still apply.
     try std.testing.expectEqual(@as(usize, 1), liveSessionGrantCount(&grants));
-    const listing = try formatPermissionsStatus(std.testing.allocator, "/tmp/workspace", .ask, &grants, .{});
-    defer std.testing.allocator.free(listing);
-    try std.testing.expect(std.mem.find(u8, listing, " - bash -> ") == null);
-    try std.testing.expect(std.mem.find(u8, listing, " - edit -> ") != null);
+    const live = try liveSessionGrants(std.testing.allocator, &grants);
+    defer std.testing.allocator.free(live);
+    try std.testing.expectEqual(@as(usize, 1), live.len);
+    try expectGrant(live[0], "edit", "/tmp/workspace/**");
 
     // A grant made after the refresh carries the new epoch and matches again.
     const later = [_]types.PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast(command), .shell_epoch = owner.approvalEpoch() }};

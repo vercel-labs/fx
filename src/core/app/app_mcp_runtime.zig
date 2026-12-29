@@ -186,7 +186,7 @@ pub const State = struct {
         self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read }));
     }
 
-    pub const RefreshCheck = enum {
+    const RefreshCheck = enum {
         /// Only a change a `/mcp` command made, or the one more reload a
         /// change during the last one asked for.
         requested,
@@ -521,7 +521,7 @@ pub const State = struct {
         };
     }
 
-    pub const HostLease = struct {
+    const HostLease = struct {
         state: *State,
         host: *mcp_host.Host,
 
@@ -655,7 +655,7 @@ pub const State = struct {
 
     /// What the host and `/mcp` threads have to say, until the UI thread
     /// takes it. Everything in it is from `std.heap.c_allocator`.
-    pub const HostSink = struct {
+    const HostSink = struct {
         mutex: std.Io.Mutex = .init,
         notices: std.ArrayList(HostNotice) = .empty,
         /// Servers whose sign-in was typed as `/mcp login NAME`: its outcome
@@ -1381,7 +1381,7 @@ pub const State = struct {
         return rows;
     }
 
-    pub const MenuTools = struct { load: usize, arena: std.heap.ArenaAllocator, tools: mcp_menu.Tools };
+    const MenuTools = struct { load: usize, arena: std.heap.ArenaAllocator, tools: mcp_menu.Tools };
 
     const MenuLoadedAs = struct {
         state: @import("../mcp_host/runtime.zig").State,
@@ -1600,27 +1600,7 @@ pub const State = struct {
 
 pub const startup_trust_notice = "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
 
-pub const TrustRefusal = enum { special_folder, no_servers };
-
-/// Why `/trust` does nothing for the MCP servers of `workspace_root`: fx does not trust the folder as a whole (the
-/// rule `fx hook trust` keeps too), or its .mcp.json has no servers.
-pub fn trustRefusal(
-    workspace_root: []const u8,
-    home: ?[]const u8,
-    profile_root: ?[]const u8,
-    servers: []const mcp_config.Server,
-) ?TrustRefusal {
-    if (folder_trust.folderRefusal(workspace_root, home, profile_root) != null) return .special_folder;
-    if (hasWorkspaceServer(servers)) return null;
-    return .no_servers;
-}
-
-fn hasWorkspaceServer(servers: []const mcp_config.Server) bool {
-    for (servers) |s| {
-        if (s.source == .workspace) return true;
-    }
-    return false;
-}
+const TrustRefusal = enum { special_folder, no_servers };
 
 /// Whether the .mcp.json on disk now has servers for `/trust` to trust, read from that file as it is now. The host
 /// loads the change in the background, as for /mcp; nothing waits for that reload.

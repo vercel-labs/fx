@@ -24,14 +24,11 @@ const submission_state = @import("../session/submission_state.zig");
 const composer_menu = @import("composer_menu.zig");
 const wait = @import("../wait/wait.zig");
 const status_note = @import("../output/status_note.zig");
-pub const PendingPhase = submission_state.PendingPhase;
-const PendingPhaseError = submission_state.PendingPhaseError;
 pub const PendingPromptDraft = submission_state.PendingPromptDraft;
 pub const PendingSubmission = submission_state.PendingSubmission;
 pub const PromptView = submission_state.PromptView;
 pub const PendingSkillRefresh = submission_state.PendingSkillRefresh;
 pub const PendingMcpReload = submission_state.PendingMcpReload;
-pub const State = submission_state.State;
 
 fn buildPendingPromptDraft(
     alloc: std.mem.Allocator,
@@ -2019,13 +2016,12 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         fn recordAcceptedInput(app: *App, text: []const u8) void {
             if (comptime !@hasField(App, "prompt_history")) return;
-            const outcome = app.prompt_history.recordAccepted(
+            if (!app.prompt_history.recordAccepted(
                 app.alloc,
                 io_mod.milliTimestamp(),
                 app.workspace_root,
                 text,
-            );
-            if (outcome != .warning) return;
+            )) return;
             const err = app.prompt_history.lastAppendError() orelse
                 error.PromptHistoryWriteFailed;
             const notice = app.alloc.print(
@@ -2706,22 +2702,22 @@ test "pending submission phase methods keep hold ownership explicit" {
     ));
     defer pending.deinit(alloc);
 
-    try std.testing.expectEqual(PendingPhase.awaiting_frame, pending.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_frame, pending.phase);
     try std.testing.expect(pending.ownsTurnStartHold());
     try std.testing.expectError(error.InvalidPendingPhase, pending.markAdopted());
 
     try std.testing.expect(pending.markFrameCommitted());
-    try std.testing.expectEqual(PendingPhase.awaiting_adoption, pending.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_adoption, pending.phase);
     try std.testing.expect(pending.ownsTurnStartHold());
     try std.testing.expect(!pending.markFrameCommitted());
 
     try pending.markAdopted();
-    try std.testing.expectEqual(PendingPhase.adopted, pending.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, pending.phase);
     try std.testing.expect(pending.ownsTurnStartHold());
     try std.testing.expectError(error.InvalidPendingPhase, pending.markAdopted());
 
     try std.testing.expect(pending.markQueued());
-    try std.testing.expectEqual(PendingPhase.queued, pending.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, pending.phase);
     try std.testing.expect(!pending.ownsTurnStartHold());
     try std.testing.expect(!pending.markQueued());
     try std.testing.expectEqual(@as(u64, 41), pending.draft.turn_id);
@@ -2764,7 +2760,7 @@ test "pending draft construction frees every partial allocation" {
 const CompactionAdmissionFake = struct {
     alloc: std.mem.Allocator = std.testing.allocator,
     main_agent: struct {
-        submission: State = .{},
+        submission: submission_state.State = .{},
         worker: struct {
             busy: bool = false,
             queued: usize = 0,
@@ -2963,13 +2959,13 @@ const PendingLifecycleFake = struct {
     prompt_history: struct {
         accepted: std.ArrayList([]u8) = .empty,
 
-        fn recordAccepted(self: *@This(), alloc: std.mem.Allocator, _: i64, _: []const u8, text: []const u8) enum { appended, warning } {
-            const copy = alloc.dupe(u8, text) catch return .warning;
+        fn recordAccepted(self: *@This(), alloc: std.mem.Allocator, _: i64, _: []const u8, text: []const u8) bool {
+            const copy = alloc.dupe(u8, text) catch return true;
             self.accepted.append(alloc, copy) catch {
                 alloc.free(copy);
-                return .warning;
+                return true;
             };
-            return .appended;
+            return false;
         }
 
         fn lastAppendError(_: *const @This()) ?anyerror {
@@ -2984,7 +2980,7 @@ const PendingLifecycleFake = struct {
         }
     } = .{},
     main_agent: struct {
-        submission: State = .{},
+        submission: submission_state.State = .{},
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         worker: struct {
             held: bool = true,
@@ -3335,13 +3331,13 @@ test "post-commit adoption failure keeps one retryable owner and hold" {
     app.adoption_failures_remaining = 1;
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.awaiting_adoption, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_adoption, app.agent().submission.pending.?.phase);
     try std.testing.expect(app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 0), app.adoption_count);
     try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
 
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expect(!app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
     try std.testing.expectEqual(@as(usize, 1), app.adoption_count);
@@ -3364,13 +3360,13 @@ test "a prompt sent while fx refuses the pane's size starts its turn without a f
 
     // A size fx takes waits for the frame that shows the prompt.
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), app.adoption_count);
 
     // Below the rows the footer needs, no frame commits, so none is waited for.
     app.shell.terminal_dimensions_invalid = true;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.adoption_count);
     try std.testing.expect(!app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
@@ -3383,7 +3379,7 @@ test "a hidden agent's prompt still waits for its own frame while the size is re
     app.shell.terminal_dimensions_invalid = true;
 
     Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), app.adoption_count);
 }
 
@@ -3395,7 +3391,7 @@ test "pending submission waits for its skill catalog generation before queueing"
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expect(app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
     try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
@@ -3406,7 +3402,7 @@ test "pending submission waits for its skill catalog generation before queueing"
 
     app.skill_refresh = .current;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expect(!app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
@@ -3433,21 +3429,21 @@ test "pending submission goes with the current skill catalog when its refresh pa
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.skill_refresh_wait_started_ms);
     try std.testing.expect(app.agent().worker.held);
 
     // One millisecond before the limit, the prompt still waits.
     app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms - 1;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expect(app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
 
     // At the limit, the refresh still has not finished: the prompt goes.
     app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expect(!app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
     try std.testing.expectEqual(@as(usize, 0), app.notice_count);
@@ -3473,7 +3469,7 @@ test "a waiting prompt waits for the MCP reload that runs, names the wait, and i
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expect(app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
     const waiting = app.agent().submission.wait().?;
@@ -3487,7 +3483,7 @@ test "a waiting prompt waits for the MCP reload that runs, names the wait, and i
     // The reload lands before the limit: the turn starts with its servers, and nothing is said.
     app.mcp_reload = .current;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expect(!app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
     try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_held_past_turn);
@@ -3519,14 +3515,14 @@ test "a prompt that waits for an MCP reload goes with the servers fx has at the 
     // One millisecond before the limit, the prompt still waits.
     app.awake_now_ms = started_ms + submission_state.mcp_reload_wait_ms - 1;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_held_past_turn);
 
     // At the limit the reload is changing the host right then: the prompt waits for that, and says nothing.
     app.awake_now_ms = started_ms + submission_state.mcp_reload_wait_ms;
     app.mcp_reload_changing = true;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expect(app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
     try std.testing.expectEqual(@as(usize, 0), app.notice_count);
@@ -3536,7 +3532,7 @@ test "a prompt that waits for an MCP reload goes with the servers fx has at the 
     // writes no notice; the trace line below keeps the record.
     app.mcp_reload_changing = false;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expect(!app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
     try std.testing.expectEqual(@as(usize, 1), app.mcp_reload_held_past_turn);
@@ -3571,7 +3567,7 @@ test "a prompt that waited its limit for its skill refresh does not wait for the
     // At the limit the skill refresh is skipped, and the MCP wait counts from the same start, so the prompt goes now.
     app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.mcp_reload_wait_started_ms);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
     try std.testing.expectEqual(@as(usize, 1), app.mcp_reload_held_past_turn);
@@ -3608,7 +3604,7 @@ test "post-ack finalization failure leaves notice and consumes pending owner" {
     app.finalization_error = true;
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
 
     try std.testing.expect(app.agent().submission.pending == null);
@@ -3632,7 +3628,7 @@ test "Ctrl+C cancels pending ownership from every pre-worker phase" {
     defer awaiting_adoption.deinit();
     awaiting_adoption.adoption_failures_remaining = 1;
     Runtime.noteCommittedFrame(&awaiting_adoption, (&awaiting_adoption).agent());
-    try std.testing.expectEqual(PendingPhase.awaiting_adoption, awaiting_adoption.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_adoption, awaiting_adoption.agent().submission.pending.?.phase);
     try std.testing.expect(Runtime.cancelPendingSubmission(&awaiting_adoption, (&awaiting_adoption).agent()));
     try std.testing.expect(awaiting_adoption.agent().submission.pending == null);
     try std.testing.expectEqual(@as(usize, 1), awaiting_adoption.agent().worker.release_count);
@@ -3642,7 +3638,7 @@ test "Ctrl+C cancels pending ownership from every pre-worker phase" {
     var adopted = try pendingLifecycleFake(std.testing.allocator, 803);
     defer adopted.deinit();
     Runtime.noteCommittedFrame(&adopted, (&adopted).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, adopted.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, adopted.agent().submission.pending.?.phase);
     try std.testing.expect(Runtime.cancelPendingSubmission(&adopted, (&adopted).agent()));
     try std.testing.expect(adopted.agent().submission.pending == null);
     try std.testing.expectEqual(@as(usize, 1), adopted.agent().worker.release_count);
@@ -3651,7 +3647,7 @@ test "Ctrl+C cancels pending ownership from every pre-worker phase" {
     defer queued.deinit();
     Runtime.noteCommittedFrame(&queued, (&queued).agent());
     Runtime.collectPendingSubmissionFacts(&queued, (&queued).agent());
-    try std.testing.expectEqual(PendingPhase.queued, queued.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, queued.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(?u64, 804), queued.agent().worker.queued_turn_id);
     try std.testing.expect(Runtime.cancelPendingSubmission(&queued, (&queued).agent()));
     try std.testing.expect(queued.agent().submission.pending == null);
@@ -3672,7 +3668,7 @@ test "a session change counts the prompts it dropped that the worker never had" 
     var adopted = try pendingLifecycleFake(std.testing.allocator, 812);
     defer adopted.deinit();
     Runtime.noteCommittedFrame(&adopted, (&adopted).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, adopted.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, adopted.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), Runtime.clearPendingSubmissionForSessionTransition(&adopted, (&adopted).agent()));
     try std.testing.expect(adopted.agent().submission.pending == null);
 
@@ -3693,7 +3689,7 @@ test "a session change counts the prompts it dropped that the worker never had" 
     defer queued.deinit();
     Runtime.noteCommittedFrame(&queued, (&queued).agent());
     Runtime.collectPendingSubmissionFacts(&queued, (&queued).agent());
-    try std.testing.expectEqual(PendingPhase.queued, queued.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, queued.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), Runtime.clearPendingSubmissionForSessionTransition(&queued, (&queued).agent()));
     try std.testing.expect(queued.agent().submission.pending == null);
 
@@ -3724,7 +3720,7 @@ test "dropping the submissions at exit counts the prompts the worker never had" 
     defer queued.deinit();
     Runtime.noteCommittedFrame(&queued, (&queued).agent());
     Runtime.collectPendingSubmissionFacts(&queued, (&queued).agent());
-    try std.testing.expectEqual(PendingPhase.queued, queued.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, queued.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), Runtime.discardSubmissions(&queued, (&queued).agent(), "shutdown"));
 
     var none: PendingLifecycleFake = .{ .alloc = alloc };
@@ -3753,7 +3749,7 @@ test "prompts held behind a waiting prompt reach the worker after it, in order, 
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
 
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
     try std.testing.expectEqual(@as(usize, 2), app.held_admission_count);
     try std.testing.expectEqual(second, app.held_admissions[0].turn_id);
@@ -3780,7 +3776,7 @@ test "held prompts that the worker refuses are counted in a notice and freed" {
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
 
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(second, app.held_admissions[0].turn_id);
     try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
@@ -3825,7 +3821,7 @@ test "Ctrl+C on a waiting prompt puts the first prompt held behind it in its pla
     var app = try pendingLifecycleFake(std.testing.allocator, 611);
     defer app.deinit();
     Runtime.noteCommittedFrame(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     const second = try holdPrompt(&app, "second");
     const third = try holdPrompt(&app, "third");
 
@@ -3834,7 +3830,7 @@ test "Ctrl+C on a waiting prompt puts the first prompt held behind it in its pla
     const promoted = app.agent().submission.pending.?;
     try std.testing.expectEqual(second, promoted.draft.turn_id);
     try std.testing.expectEqualStrings("second", promoted.draft.prompt);
-    try std.testing.expectEqual(PendingPhase.awaiting_frame, promoted.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_frame, promoted.phase);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
     try std.testing.expectEqual(third, app.agent().submission.held.items[0].turn_id);
     // The hold moved to the promoted prompt: it was never let go and taken again.
@@ -3846,7 +3842,7 @@ test "Ctrl+C on a waiting prompt puts the first prompt held behind it in its pla
     // The promoted prompt goes on as any waiting prompt does.
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(second, app.agent().worker.queued_turn_id.?);
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(third, app.held_admissions[0].turn_id);
@@ -3864,7 +3860,7 @@ test "a prompt sent after its skill refresh ran while it was written waits on th
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_checks);
     try std.testing.expectEqual(@as(usize, 0), app.skill_refresh_requests);
 }
@@ -3879,7 +3875,7 @@ test "a prompt sent with no skill refresh from its writing asks for one of its o
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_requests);
 }
 
@@ -3907,7 +3903,7 @@ test "a waiting prompt's row counts from its Enter through fx's own setup, and h
         app.token_pass = step.token_pass;
         app.skill_refresh = step.skill_refresh;
         Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-        try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+        try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
         try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 10_000 } }, app.agent().submission.row());
     }
 
@@ -3916,14 +3912,14 @@ test "a waiting prompt's row counts from its Enter through fx's own setup, and h
     app.credential_holds = false;
     app.credential = .{ .pending = .refreshing_sign_in };
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 10_000 } }, app.agent().submission.row());
 
     // The person signs in for 10 s: the row shows the sign-in, and that time is left out.
     app.credential = .rejected;
     app.wall_now_ms = 19_000;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(submission_state.PromptRow.own_state, app.agent().submission.row());
     app.wall_now_ms = 25_000;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
@@ -3935,7 +3931,7 @@ test "a waiting prompt's row counts from its Enter through fx's own setup, and h
     // Queued for the worker, the same clock goes on, and the turn of this prompt takes it.
     app.wall_now_ms = 30_000;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 20_000 } }, app.agent().submission.row());
     const clock = app.agent().submission.pending.?.clock;
     try std.testing.expectEqual(@as(i64, 20_000), turn_clock.turnStartMs(clock, turn_id, 31_000));
@@ -3972,7 +3968,7 @@ test "a waiting prompt notes the setup step it waits for, and each step's wait s
 
     // The frame and the adoption are part of starting.
     Runtime.noteCommittedFrame(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(installed, app.agent().submission.wait().?);
 
     const steps = [_]struct { credential: PendingLifecycleFake.CredentialReadiness, token_pass: @TypeOf(app.token_pass), skill_refresh: @TypeOf(app.skill_refresh), expected: wait.Name }{
@@ -3988,7 +3984,7 @@ test "a waiting prompt notes the setup step it waits for, and each step's wait s
         app.token_pass = step.token_pass;
         app.skill_refresh = step.skill_refresh;
         Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-        try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+        try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
         const current = app.agent().submission.wait().?;
         try std.testing.expectEqual(step.expected, current.name);
         try std.testing.expect(current.started_ms >= previous.started_ms);
@@ -4001,7 +3997,7 @@ test "a waiting prompt notes the setup step it waits for, and each step's wait s
     // Queued, the prompt waits for the worker to start its turn.
     app.skill_refresh = .current;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(wait.Name.starting_turn, app.agent().submission.wait().?.name);
     try std.testing.expect(app.agent().submission.wait().?.started_ms >= previous.started_ms);
 }
@@ -4042,7 +4038,7 @@ test "a hidden prompt names the same waits as one on screen, and keeps its wait 
     app.configured = false;
     app.skill_refresh = .current;
     Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(wait.Name.starting_turn, app.agent().submission.wait().?.name);
 }
 
@@ -4057,7 +4053,7 @@ test "a prompt held for a sign-in publishes no wait, since the sign-in shows its
 
     app.credential = .rejected;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(?wait.Wait, null), app.agent().submission.wait());
 
     // Once the sign-in lets it go on, its next wait starts then, not at the first refresh.
@@ -4106,7 +4102,7 @@ test "a waiting prompt that fails to queue puts the first prompt held behind it 
 
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqual(second, app.agent().submission.pending.?.draft.turn_id);
-    try std.testing.expectEqual(PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
     try std.testing.expect(app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.release_count);
@@ -4114,7 +4110,7 @@ test "a waiting prompt that fails to queue puts the first prompt held behind it 
     app.finalization_error = false;
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(second, app.agent().worker.queued_turn_id.?);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
 }
@@ -4125,7 +4121,7 @@ test "/sandbox setup while the waiting prompt is queued sends its prompt to the 
     defer app.deinit();
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
 
     try Runtime.submitUserPrompt(&app, "Help me choose where fx runs remote shell commands.");
 
@@ -4179,7 +4175,7 @@ test "a held prompt that takes the place of one that waited for a sign-in does n
 
     // The promoted prompt starts over, so a sign-in it needs asks again at its own credential check.
     try std.testing.expectEqual(second, app.agent().submission.pending.?.draft.turn_id);
-    try std.testing.expectEqual(PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
     try std.testing.expect(!app.agent().submission.retry_after_auth);
 }
 
@@ -4189,7 +4185,7 @@ test "a queued prompt that leaves keeps a sign-in retry, which is the composer's
     defer app.deinit();
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     // A prompt sent behind the queued one was refused for its credential and stays in the composer.
     Runtime.requestPromptRetryAfterAuth(app.agent());
 
@@ -4213,7 +4209,7 @@ test "a session change forgets a sign-in retry when no prompt waits or the waiti
     defer queued.deinit();
     Runtime.noteCommittedFrame(&queued, (&queued).agent());
     Runtime.collectPendingSubmissionFacts(&queued, (&queued).agent());
-    try std.testing.expectEqual(PendingPhase.queued, queued.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, queued.agent().submission.pending.?.phase);
     Runtime.requestPromptRetryAfterAuth(queued.agent());
     try std.testing.expectEqual(@as(usize, 0), Runtime.clearPendingSubmissionForSessionTransition(&queued, (&queued).agent()));
     try std.testing.expect(!queued.agent().submission.retry_after_auth);
@@ -4294,15 +4290,15 @@ test "a held prompt's image snapshots go to the worker with it, and are deleted 
 
 test "a prompt that waited for a sign-in records that it went on" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
-    sign_in_trace.reset();
-    defer sign_in_trace.reset();
+    sign_in_trace.resetForTest();
+    defer sign_in_trace.resetForTest();
     var app = try pendingLifecycleFake(std.testing.allocator, 807);
     defer app.deinit();
     Runtime.noteCommittedFrame(&app, (&app).agent());
     app.agent().submission.pending.?.phase = .awaiting_auth;
 
     try std.testing.expect(Runtime.resumePendingPromptAfterAuth(&app, (&app).agent(), "auth_completion"));
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     var events: [1]sign_in_trace.Event = undefined;
     try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshot(&events));
     try std.testing.expectEqualStrings("prompt", events[0].name());
@@ -4334,7 +4330,7 @@ test "a configured prompt waiting on screen checks its credential again when a c
     app.credential_holds = false;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expect(app.credential_holds);
 }
 
@@ -4349,7 +4345,7 @@ test "a waiting prompt whose credential another agent's check replaced checks it
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
 
     try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
 }
 
 test "off screen, a waiting prompt past its credential check goes on to the worker" {
@@ -4360,7 +4356,7 @@ test "off screen, a waiting prompt past its credential check goes on to the work
 
     Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
 
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(?u64, 702), app.agent().worker.queued_turn_id);
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
@@ -4374,7 +4370,7 @@ test "off screen, a waiting prompt whose credential no longer serves its provide
 
     Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
 
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, app.agent().submission.pending.?.phase);
     try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
     try std.testing.expectEqual(@as(?u64, null), app.agent().worker.queued_turn_id);
@@ -4382,7 +4378,7 @@ test "off screen, a waiting prompt whose credential no longer serves its provide
     // Shown again, the prompt checks its credential, which chooses one for its own provider, and goes on.
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
 }
 
 test "off screen, a waiting prompt checks no credential and is adopted only on its screen" {
@@ -4392,7 +4388,7 @@ test "off screen, a waiting prompt checks no credential and is adopted only on i
     defer adopted.deinit();
     Runtime.noteCommittedFrame(&adopted, (&adopted).agent());
     Runtime.collectHiddenPendingSubmissionFacts(&adopted, (&adopted).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, adopted.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.adopted, adopted.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), adopted.credential_checks);
 
     var awaiting_adoption = try pendingLifecycleFake(std.testing.allocator, 705);
@@ -4400,13 +4396,13 @@ test "off screen, a waiting prompt checks no credential and is adopted only on i
     awaiting_adoption.adoption_failures_remaining = 1;
     Runtime.noteCommittedFrame(&awaiting_adoption, (&awaiting_adoption).agent());
     Runtime.collectHiddenPendingSubmissionFacts(&awaiting_adoption, (&awaiting_adoption).agent());
-    try std.testing.expectEqual(PendingPhase.awaiting_adoption, awaiting_adoption.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_adoption, awaiting_adoption.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), awaiting_adoption.adoption_count);
 
     var awaiting_frame = try pendingLifecycleFake(std.testing.allocator, 706);
     defer awaiting_frame.deinit();
     Runtime.collectHiddenPendingSubmissionFacts(&awaiting_frame, (&awaiting_frame).agent());
-    try std.testing.expectEqual(PendingPhase.awaiting_frame, awaiting_frame.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_frame, awaiting_frame.agent().submission.pending.?.phase);
 }
 
 test "a hidden prompt held for a sign-in clears its stale check, and a cancelled sign-in drops it with the prompts behind it" {
@@ -4421,7 +4417,7 @@ test "a hidden prompt held for a sign-in clears its stale check, and a cancelled
 
     Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
     try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
-    try std.testing.expectEqual(PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
 
     Runtime.cancelPromptRetryAfterAuth(&app, (&app).agent());
@@ -4446,7 +4442,7 @@ test "a configured prompt's passed check is cleared when its agent leaves the sc
     try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
 }
 
 test "a built-in provider's passed check stays when its agent leaves the screen while the credential serves it" {
@@ -4560,7 +4556,7 @@ test "a waiting prompt and the prompts held behind it are recorded when they lea
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     // OneRecord: three records, each handed to the worker once and never withdrawn.
     try std.testing.expectEqual(@as(usize, 3), app.agent().worker.log.len);
     for (app.agent().worker.log.all()) |record| {
@@ -4697,7 +4693,7 @@ test "a session that saves no log records nothing, and its waiting prompts still
 
     Runtime.noteCommittedFrame(&app, (&app).agent());
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.log.len);
 }

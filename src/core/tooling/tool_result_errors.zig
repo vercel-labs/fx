@@ -36,10 +36,8 @@ const ExecutionFailure = struct {
 pub const TerminalActionFieldConflict = [2][]const u8;
 
 pub const TerminalActionFieldCorrection = struct {
-    action: []const u8,
     invalid_fields: []const []const u8,
     missing_fields: []const []const u8,
-    allowed_fields: []const []const u8,
     conflicts: []const TerminalActionFieldConflict,
 };
 
@@ -48,23 +46,6 @@ const TerminalActionFieldCorrectionView = struct {
 };
 
 const terminal_action_field_error_code = "invalid_action_fields";
-
-pub fn terminalActionFieldCorrectionJson(
-    alloc: Allocator,
-    correction: TerminalActionFieldCorrection,
-) Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    std.json.Stringify.value(.{ .@"error" = .{
-        .code = terminal_action_field_error_code,
-        .action = correction.action,
-        .invalid_fields = correction.invalid_fields,
-        .missing_fields = correction.missing_fields,
-        .allowed_fields = correction.allowed_fields,
-        .conflicts = correction.conflicts,
-    } }, .{}, &out.writer) catch return error.OutOfMemory;
-    return try out.toOwnedSlice();
-}
 
 /// Code of the shell failure for a terminal that ended with the fx process
 /// that started it. Such terminals are never reattached.
@@ -316,7 +297,6 @@ fn heldSuggestion(
         .construction_failed,
         .provider_context_missing,
         .provider_failed,
-        .override_context_missing,
         .override_failed,
         => "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.",
     };
@@ -752,7 +732,6 @@ test "non-retryable unavailable review causes do not advise waiting and retrying
         .construction_failed,
         .provider_context_missing,
         .provider_failed,
-        .override_context_missing,
         .override_failed,
     };
     for (non_retryable) |cause| {
